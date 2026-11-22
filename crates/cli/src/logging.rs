@@ -24,6 +24,15 @@ pub fn init_service_logging(profile: &Profile, to_stderr: bool) -> Result<Worker
             exit::USAGE,
         )
     })?;
+    init_service_logging_with(profile, to_stderr, filter)
+}
+
+/// As `init_service_logging`, with `filter` in place of `MASSORCA_LOG`; the frame-dump guard still applies.
+pub fn init_service_logging_with(
+    profile: &Profile,
+    to_stderr: bool,
+    filter: EnvFilter,
+) -> Result<WorkerGuard, CliError> {
     let file = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix("service")

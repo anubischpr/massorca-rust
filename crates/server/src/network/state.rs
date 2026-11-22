@@ -53,6 +53,14 @@ fn machine_name() -> String {
     }
 }
 
+/// Test-only: parks `authenticate` before it registers a connection, so a test can act in between.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct AdmissionHold {
+    pub(crate) reached: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
+}
+
 #[derive(Debug)]
 pub struct NetworkState {
     /// The server's pin; `None` when the service has no network listener.
@@ -62,6 +70,9 @@ pub struct NetworkState {
     listeners: Mutex<Vec<(ListenSpec, ListenerState)>>,
     pub(crate) pairing: Arc<Pairing>,
     pub(crate) live: Arc<LiveDevices>,
+    /// Test-only: parks `authenticate` before it registers a connection.
+    #[cfg(test)]
+    pub(crate) admission_hold: Option<Arc<AdmissionHold>>,
 }
 
 impl NetworkState {
@@ -77,6 +88,8 @@ impl NetworkState {
             ),
             pairing: Arc::default(),
             live: Arc::new(LiveDevices::default()),
+            #[cfg(test)]
+            admission_hold: None,
         }
     }
 

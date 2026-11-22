@@ -51,6 +51,8 @@ pub(crate) async fn authenticate(
             ));
         }
     };
+    #[cfg(test)]
+    hold_before_admission(state).await;
     let live = state
         .network
         .live
@@ -69,6 +71,15 @@ pub(crate) async fn authenticate(
 async fn still_revoked(state: &AppState, id: String) -> Result<bool, ErrorBody> {
     let row = store_blocking::run(state, move |store| store.get_device(&id)).await?;
     Ok(row.is_none_or(|row| row.revoked_at.is_some()))
+}
+
+/// Test-only: lets a test revoke between the device row read and the registration.
+#[cfg(test)]
+async fn hold_before_admission(state: &AppState) {
+    if let Some(hold) = &state.network.admission_hold {
+        hold.reached.notify_one();
+        hold.release.notified().await;
+    }
 }
 
 async fn known_device(state: &AppState, client_pin: Pin) -> Result<(String, Scopes), ErrorBody> {
@@ -151,4 +162,130 @@ fn device_name(name: &str) -> Result<String, ErrorBody> {
         ));
     }
     Ok(name.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use massorca_core_agents::{Agents, AgentsConfig};
+    use massorca_core_git::Git;
+    use massorca_core_store::Store;
+    use massorca_core_terminal::shell::EnvSnapshot;
+    use massorca_core_terminal::{ManagerConfig, TerminalManager};
+    use massorca_core_workspace::Workspaces;
+    use massorca_profile::Profile;
+    use massorca_protocol::PeerInfo;
+    use tokio::sync::broadcast;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::activity::Activity;
+    use crate::context::Registries;
+    use crate::event_bus::EventBus;
+    use crate::network::NetworkState;
+    use crate::network::state::AdmissionHold;
+    use crate::shutdown;
+
+    /// Built as `Service::start_with_network` builds its state, which that service keeps private.
+    fn service_state(home: &Path) -> AppState {
+        let profile =
+            Profile::resolve_with(Some(home.to_path_buf()), Some("test".to_owned()), |_| None)
+                .expect("the profile resolves");
+        let store = Store::open_in_memory().expect("an in-memory store");
+        let workspaces = Arc::new(Workspaces::new(
+            store.clone(),
+            Git::with_binary("git"),
+            home.to_path_buf(),
+        ));
+        let terminals = TerminalManager::new(ManagerConfig::new(
+            EnvSnapshot::current(),
+            "0.0.0-test".to_owned(),
+        ));
+        let agents = Agents::new(AgentsConfig {
+            store: store.clone(),
+            terminals: terminals.clone(),
+            workspaces: Arc::clone(&workspaces),
+            profile_dir: profile.dir().to_path_buf(),
+            massorca_bin: std::env::current_exe().expect("the test binary's path"),
+        });
+        let (shutdown, _signal) = shutdown::channel();
+        AppState {
+            profile,
+            store,
+            events: EventBus::new(),
+            shutdown,
+            registries: Registries::default(),
+            workspaces,
+            terminals,
+            agents,
+            agent_changes: broadcast::channel(1).0,
+            server: PeerInfo {
+                name: "massorca-test".to_owned(),
+                version: "0.0.0-test".to_owned(),
+            },
+            network: NetworkState::new(None, &[]),
+            started_at_ms: now_ms(),
+            activity: Activity::default(),
+        }
+    }
+
+    /// A revoke between a device's row read and its registration refuses the device and stays unregistered.
+    #[tokio::test]
+    async fn a_revoke_between_the_row_read_and_registration_refuses_the_device() {
+        let home = tempfile::tempdir().expect("a temporary home");
+        let mut state = service_state(home.path());
+        let hold = Arc::new(AdmissionHold::default());
+        state.network.admission_hold = Some(Arc::clone(&hold));
+        let client_pin: Pin = format!("sha256:{}", "A".repeat(43))
+            .parse()
+            .expect("a pin of 32 bytes");
+        let id = "device-1".to_owned();
+        state
+            .store
+            .insert_device(&DeviceRow {
+                id: id.clone(),
+                name: "laptop".to_owned(),
+                key_pin: client_pin.to_string(),
+                scopes: Scopes::STANDARD.names(),
+                paired_at: now_ms(),
+                last_seen_at: None,
+                revoked_at: None,
+            })
+            .expect("the device is paired");
+        let auth = AuthRequest::Device {}.to_auth();
+        let peer = SocketAddr::from(([127, 0, 0, 1], 9));
+        let revoking = async {
+            hold.reached.notified().await;
+            // The steps of `device.revoke`, so the race is the one a real revoke makes.
+            let revoked = id.clone();
+            store_blocking::run(&state, move |store| store.revoke_device(&revoked, now_ms()))
+                .await
+                .expect("the device is revoked");
+            assert_eq!(
+                state.network.live.revoke(&id),
+                0,
+                "no connection of the device is open yet"
+            );
+            hold.release.notify_one();
+        };
+        let (admitted, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                authenticate(&state, client_pin, peer, Some(&auth)),
+                revoking
+            )
+        })
+        .await
+        .expect("authentication and the revoke both finish");
+        let Err(error) = admitted else {
+            panic!("a device revoked before its connection registered was admitted");
+        };
+        assert_eq!(error.code, codes::AUTH_DEVICE_REVOKED);
+        assert_eq!(
+            state.network.live.revoke(&id),
+            0,
+            "a refused connection stays unregistered"
+        );
+    }
 }

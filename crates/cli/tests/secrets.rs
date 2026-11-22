@@ -1,12 +1,11 @@
 //! Secrets never reach a log line or an error's text (decisions 0041, 0047): the pairing offer and its secret, a wrong
-//! secret, and the key files. Its own test binary, because it captures every log event of the process.
+//! secret, and the key files. Logged through the service's own logging setup, so it is its own test binary.
 
-use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use massorca_cli::logging::init_service_logging_with;
 use massorca_client::{Client, ConnectOptions, Hosts};
 use massorca_profile::Profile;
 use massorca_protocol::PeerInfo;
@@ -17,42 +16,6 @@ use massorca_protocol::pairing::Offer;
 use massorca_server::{ListenSpec, NetworkConfig, Service, ServiceConfig};
 use tokio::time::{sleep, timeout};
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::fmt::MakeWriter;
-use tracing_subscriber::layer::SubscriberExt as _;
-use tracing_subscriber::util::SubscriberInitExt as _;
-
-/// Every formatted log line of the process.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Captured {
-    fn text(&self) -> String {
-        let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-}
-
-impl Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Captured {
-    type Writer = Self;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
 
 fn profile(home: &Path, name: &str) -> Profile {
     Profile::resolve_with(Some(home.to_path_buf()), Some(name.to_owned()), |_| None)
@@ -83,21 +46,39 @@ fn key_bodies(dir: &Path, found: &mut Vec<String>) {
     }
 }
 
+/// Everything the service wrote to its log files.
+fn logged_text(logs_dir: &Path) -> String {
+    let mut text = String::new();
+    for entry in std::fs::read_dir(logs_dir)
+        .expect("the logs directory")
+        .flatten()
+    {
+        let bytes = std::fs::read(entry.path()).expect("a readable log file");
+        text.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    text
+}
+
+/// A value as a log dump may print it: its text, and its bytes in hex, lower or upper case, joined or spaced.
+fn encodings(value: &str) -> Vec<String> {
+    let lower: Vec<String> = value.bytes().map(|byte| format!("{byte:02x}")).collect();
+    let upper: Vec<String> = value.bytes().map(|byte| format!("{byte:02X}")).collect();
+    vec![
+        value.to_owned(),
+        lower.concat(),
+        upper.concat(),
+        lower.join(" "),
+        upper.join(" "),
+    ]
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn secrets_never_reach_logs_or_error_text() {
-    // The service's logger with `MASSORCA_LOG=trace`: everything, behind the frame-dump guard.
-    let captured = Captured::default();
-    tracing_subscriber::registry()
-        .with(EnvFilter::new("trace"))
-        .with(massorca_net::frame_dump_guard())
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer(captured.clone()),
-        )
-        .init();
-
     let server_home = tempfile::tempdir().expect("a temporary home");
+    let server_profile = profile(server_home.path(), "server");
+    // The service's logging at the most verbose level it allows, behind the frame-dump guard.
+    let logging = init_service_logging_with(&server_profile, false, EnvFilter::new("trace"))
+        .expect("the service logs");
     let network = NetworkConfig {
         listen: vec![ListenSpec::Address(SocketAddr::from((
             Ipv4Addr::LOCALHOST,
@@ -187,6 +168,8 @@ async fn secrets_never_reach_logs_or_error_text() {
         .await
         .expect("the service stops in time")
         .expect("the service stops cleanly");
+    // Dropping the guard flushes the queued lines into the file read below.
+    drop(logging);
 
     let mut keys = Vec::new();
     key_bodies(server_home.path(), &mut keys);
@@ -196,7 +179,7 @@ async fn secrets_never_reach_logs_or_error_text() {
         "both the server and the device key were read"
     );
 
-    let logs = captured.text();
+    let logs = logged_text(&server_profile.logs_dir());
     assert!(
         logs.contains("a device paired"),
         "the capture sees the service's logs"
@@ -206,7 +189,9 @@ async fn secrets_never_reach_logs_or_error_text() {
         .into_iter()
         .chain(keys.iter().map(String::as_str));
     for value in secrets {
-        assert!(!logs.contains(value), "a secret reached a log line");
+        for form in encodings(value) {
+            assert!(!logs.contains(form.as_str()), "a secret reached a log line");
+        }
         assert!(!errors.contains(value), "a secret reached an error's text");
     }
 }
