@@ -1,5 +1,6 @@
 //! The network side of the service (decisions 0040 to 0045): listeners, the server identity, pairing and devices.
 
+mod address_group;
 mod admission;
 mod auth;
 mod listen;

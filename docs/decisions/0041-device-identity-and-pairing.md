@@ -48,8 +48,10 @@ continues as that device. The client stores the host (0046).
 - An offer expires after 10 minutes by default, 1 hour at most. A used,
   unknown or wrong secret is `pairing.invalid`; an expired one is
   `pairing.expired`. At most 16 offers are pending.
-- Failed pairing attempts are limited per source (5 in 5 minutes; an IPv4
-  address, or an IPv6 /64). Past the limit every pairing attempt from that
+- Failed pairing attempts are limited per source (5 in 5 minutes). A source is
+  an IPv4 address, an IPv6 address inside Tailscale's `fd7a:115c:a1e0::/48`
+  (every tailnet node has its own address in one shared /64), or the /64 of
+  any other IPv6 address. Past the limit every pairing attempt from that
   source, right or wrong, is `pairing.rate_limited` until the window passes.
   Once 30 failures from all sources together are in the window, any source
   that has failed at least once is limited too; a source with no failures

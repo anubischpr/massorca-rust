@@ -14,6 +14,7 @@ use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq;
 
+use super::address_group::AddressGroup;
 use crate::permission::Scopes;
 
 pub(crate) const DEFAULT_TTL: Duration = Duration::from_secs(600);
@@ -37,30 +38,7 @@ struct PendingOffer {
 #[derive(Default)]
 struct Inner {
     offers: Vec<PendingOffer>,
-    failures: VecDeque<(Instant, FailureSource)>,
-}
-
-/// Where failed attempts are counted: one IPv4 address, or one IPv6 /64 (a host can use any address in its /64).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FailureSource {
-    V4([u8; 4]),
-    V6([u8; 8]),
-}
-
-impl FailureSource {
-    fn of(peer: IpAddr) -> Self {
-        match peer {
-            IpAddr::V4(ip) => Self::V4(ip.octets()),
-            IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
-                Some(v4) => Self::V4(v4.octets()),
-                None => {
-                    let mut prefix = [0_u8; 8];
-                    prefix.copy_from_slice(&ip.octets()[..8]);
-                    Self::V6(prefix)
-                }
-            },
-        }
-    }
+    failures: VecDeque<(Instant, AddressGroup)>,
 }
 
 /// An offer taken out of the pending list while its device is stored. Dropping it without [`commit`](Self::commit)
@@ -148,7 +126,7 @@ impl Pairing {
     ) -> Result<Reservation<'_>, ErrorBody> {
         let mut inner = self.lock();
         inner.prune(now);
-        let source = FailureSource::of(peer);
+        let source = AddressGroup::of(peer);
         let from_peer = inner
             .failures
             .iter()
@@ -212,7 +190,7 @@ impl Pairing {
 }
 
 impl Inner {
-    fn record_failure(&mut self, now: Instant, source: FailureSource) {
+    fn record_failure(&mut self, now: Instant, source: AddressGroup) {
         if self.failures.len() >= FAILURES_REMEMBERED {
             self.failures.pop_front();
         }
@@ -343,35 +321,51 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ipv6_failures_count_per_64_prefix() {
-        let pairing = Pairing::default();
-        let now = Instant::now();
-        let secret = pairing.create(DEFAULT_TTL, Scopes::STANDARD, now).unwrap();
+    fn fail_from_each(pairing: &Pairing, now: Instant, address: impl Fn(u16) -> IpAddr) {
         for host in 0..FAILURES_PER_ADDRESS {
-            let ip = IpAddr::V6(Ipv6Addr::new(
-                0xfd7a,
-                0x115c,
-                0xa1e0,
-                0,
-                0,
-                0,
-                0,
-                u16::try_from(host).unwrap() + 1,
-            ));
+            let ip = address(u16::try_from(host).unwrap() + 1);
             assert_eq!(
                 code(pairing.redeem("wrong", ip, now)),
                 codes::PAIRING_INVALID
             );
         }
-        let same_prefix = IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0xab, 0, 0, 0x99));
+    }
+
+    #[test]
+    fn public_ipv6_failures_count_per_64_prefix() {
+        let pairing = Pairing::default();
+        let now = Instant::now();
+        let secret = pairing.create(DEFAULT_TTL, Scopes::STANDARD, now).unwrap();
+        fail_from_each(&pairing, now, |host| {
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, host))
+        });
+        let same_prefix = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0xab, 0, 0, 0x99));
         assert_eq!(
             code(pairing.redeem(secret.expose(), same_prefix, now)),
             codes::PAIRING_RATE_LIMITED
         );
-        let other_prefix = IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 1, 0, 0, 0, 1));
+        let other_prefix = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 1));
         assert_eq!(
             spend(&pairing, secret.expose(), other_prefix, now),
+            Scopes::STANDARD
+        );
+    }
+
+    #[test]
+    fn a_tailnet_peer_is_not_limited_by_other_tailnet_peers_failures() {
+        let pairing = Pairing::default();
+        let now = Instant::now();
+        let secret = pairing.create(DEFAULT_TTL, Scopes::STANDARD, now).unwrap();
+        // Every tailnet node shares one /64; each one's failures are its own.
+        let failed = IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1));
+        fail_from_each(&pairing, now, |_| failed);
+        assert_eq!(
+            code(pairing.redeem(secret.expose(), failed, now)),
+            codes::PAIRING_RATE_LIMITED
+        );
+        let neighbour = IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0x99));
+        assert_eq!(
+            spend(&pairing, secret.expose(), neighbour, now),
             Scopes::STANDARD
         );
     }

@@ -8,9 +8,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use massorca_net::PreAuthOpener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use super::address_group::AddressGroup;
+
 /// Connections between accept and `welcome`, from every address.
 pub(crate) const MAX_PENDING: usize = 32;
-/// Connections between accept and `welcome` from one address.
+/// Connections between accept and `welcome` from one address group (one address, or a public IPv6 /64).
 pub(crate) const MAX_PENDING_PER_ADDRESS: usize = 4;
 /// The largest frame read before authentication; a `hello` is far smaller.
 pub(crate) const PRE_AUTH_MAX_FRAME: u32 = 64 * 1024;
@@ -18,7 +20,7 @@ pub(crate) const PRE_AUTH_MAX_FRAME: u32 = 64 * 1024;
 #[derive(Debug)]
 pub(crate) struct Admission {
     slots: Arc<Semaphore>,
-    per_address: Mutex<HashMap<IpAddr, usize>>,
+    per_address: Mutex<HashMap<AddressGroup, usize>>,
 }
 
 impl Default for Admission {
@@ -35,7 +37,7 @@ impl Default for Admission {
 #[derive(Debug)]
 pub(crate) struct Pending {
     admission: Arc<Admission>,
-    address: IpAddr,
+    address: AddressGroup,
     _slot: OwnedSemaphorePermit,
     opener: Option<PreAuthOpener>,
 }
@@ -43,6 +45,7 @@ pub(crate) struct Pending {
 impl Admission {
     /// A place for a new connection from `address`, or `None` when either limit is reached.
     pub(crate) fn try_enter(self: &Arc<Self>, address: IpAddr) -> Option<Pending> {
+        let address = AddressGroup::of(address);
         let slot = Arc::clone(&self.slots).try_acquire_owned().ok()?;
         let mut per_address = self.lock();
         let count = per_address.entry(address).or_default();
@@ -58,7 +61,7 @@ impl Admission {
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<AddressGroup, usize>> {
         self.per_address
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -92,7 +95,7 @@ impl Drop for Pending {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
 
@@ -131,6 +134,29 @@ mod tests {
         assert!(admission.try_enter(ip(200)).is_none());
         drop(held);
         assert!(admission.try_enter(ip(200)).is_some());
+    }
+
+    #[test]
+    fn a_public_ipv6_64_shares_one_allowance() {
+        let admission = Arc::new(Admission::default());
+        let v6 = |host| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, host));
+        let held: Vec<_> = (1..=MAX_PENDING_PER_ADDRESS)
+            .map(|host| {
+                admission
+                    .try_enter(v6(u16::try_from(host).unwrap()))
+                    .expect("admitted")
+            })
+            .collect();
+        assert!(admission.try_enter(v6(0x99)).is_none(), "same /64");
+        let tailnet = |host| IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, host));
+        let tailnet_held: Vec<_> = (1..=MAX_PENDING_PER_ADDRESS)
+            .map(|host| {
+                admission
+                    .try_enter(tailnet(u16::try_from(host).unwrap()))
+                    .expect("each tailnet address counts alone")
+            })
+            .collect();
+        drop((held, tailnet_held));
     }
 
     #[test]

@@ -101,11 +101,11 @@ Tailscale coordination server beyond what TLS pinning already covers.
 |---|---|
 | Network frame | 1 MiB |
 | Network connections | 128 (closed before TLS over that) |
-| Unauthenticated connections | 32, and 4 per address |
+| Unauthenticated connections | 32, and 4 per address (public IPv6: per /64) |
 | Frame read before `welcome` | one, at most 64 KiB |
 | Time to complete TLS, upgrade and `hello` | 10 s |
 | Ping interval, silence before close | 20 s, 60 s |
 | Pairing offer lifetime | 10 min default, 1 h maximum |
 | Pending offers | 16 |
-| Failed pairing attempts | 5 per address (IPv6: per /64) in 5 minutes; past 30 overall, addresses that failed are limited too |
+| Failed pairing attempts | 5 per address (public IPv6: per /64; tailnet IPv6: per address) in 5 minutes; past 30 overall, addresses that failed are limited too |
 | Default port | 7347 |
