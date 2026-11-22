@@ -47,19 +47,11 @@ pub fn restrict_to_owner(path: &Path) -> io::Result<()> {
 
 /// Restricts `path` to its owner unless it already is, so a correct path is not rewritten; returns whether it changed.
 pub fn restrict_to_owner_if_needed(path: &Path) -> io::Result<bool> {
-    let sid = current_user_sid()?;
-    if is_owner_only_dacl(&dacl_sddl(path)?, &sid) {
+    if is_owner_only(path)? {
         return Ok(false);
     }
     restrict_to_owner(path)?;
     Ok(true)
-}
-
-/// Whether `dacl` is protected and grants `sid` alone, the shape `owner_only_sddl` produces.
-fn is_owner_only_dacl(dacl: &str, sid: &str) -> bool {
-    dacl.starts_with("D:P(A;;")
-        && dacl.matches('(').count() == 1
-        && dacl.ends_with(&format!(";;;{sid})"))
 }
 
 /// Replaces the DACL of an existing file or directory with the one in `sddl`. A `D:P` DACL is stored protected; any
@@ -363,7 +355,7 @@ mod tests {
 
     use super::{
         OwnedSid, SecurityDescriptor, current_user_sid, dacl_sddl, is_owner_only,
-        is_owner_only_dacl, is_owner_only_for, owner_only_sddl, owner_only_security_descriptor,
+        is_owner_only_for, owner_only_sddl, owner_only_security_descriptor,
         process_belongs_to_current_user, restrict_to_owner, restrict_to_owner_if_needed,
         set_dacl_sddl, wide_to_string,
     };
@@ -375,24 +367,8 @@ mod tests {
         std::fs::write(&file, b"x").expect("write");
         set_dacl_sddl(&file, "D:(A;;GA;;;WD)").expect("widen the file");
         assert!(restrict_to_owner_if_needed(&file).expect("restrict"));
-        let sid = current_user_sid().expect("the current user's SID");
-        assert_eq!(
-            dacl_sddl(&file).expect("the file DACL"),
-            format!("D:P(A;;FA;;;{sid})")
-        );
+        assert!(is_owner_only(&file).expect("read the DACL"));
         assert!(!restrict_to_owner_if_needed(&file).expect("restrict again"));
-    }
-
-    #[test]
-    fn is_owner_only_dacl_accepts_a_protected_dacl_for_the_user_alone() {
-        let sid = "S-1-5-21-1-2-3-1001";
-        assert!(is_owner_only_dacl(&format!("D:P(A;;FA;;;{sid})"), sid));
-        assert!(!is_owner_only_dacl(&format!("D:(A;;FA;;;{sid})"), sid));
-        assert!(!is_owner_only_dacl("D:P(A;;FA;;;WD)", sid));
-        assert!(!is_owner_only_dacl(
-            &format!("D:P(A;;FA;;;{sid})(A;;FA;;;WD)"),
-            sid
-        ));
     }
 
     #[test]
