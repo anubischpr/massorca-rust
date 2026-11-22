@@ -40,6 +40,23 @@ pub fn restrict_to_owner(path: &Path) -> io::Result<()> {
     set_dacl_sddl(path, &owner_only_sddl()?)
 }
 
+/// Restricts `path` to its owner unless it already is, so a correct path is not rewritten; returns whether it changed.
+pub fn restrict_to_owner_if_needed(path: &Path) -> io::Result<bool> {
+    let sid = current_user_sid()?;
+    if is_owner_only_dacl(&dacl_sddl(path)?, &sid) {
+        return Ok(false);
+    }
+    restrict_to_owner(path)?;
+    Ok(true)
+}
+
+/// Whether `dacl` is protected and grants `sid` alone, the shape `owner_only_sddl` produces.
+fn is_owner_only_dacl(dacl: &str, sid: &str) -> bool {
+    dacl.starts_with("D:P(A;;")
+        && dacl.matches('(').count() == 1
+        && dacl.ends_with(&format!(";;;{sid})"))
+}
+
 /// Replaces the DACL of an existing file or directory with the one in `sddl`. A `D:P` DACL is stored protected; any
 /// other is stored unprotected, so its inheritable entries apply to new children.
 pub fn set_dacl_sddl(path: &Path, sddl: &str) -> io::Result<()> {
@@ -242,10 +259,37 @@ mod tests {
     use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 
     use super::{
-        SecurityDescriptor, current_user_sid, dacl_sddl, owner_only_sddl,
+        SecurityDescriptor, current_user_sid, dacl_sddl, is_owner_only_dacl, owner_only_sddl,
         owner_only_security_descriptor, process_belongs_to_current_user, restrict_to_owner,
-        set_dacl_sddl, wide_to_string,
+        restrict_to_owner_if_needed, set_dacl_sddl, wide_to_string,
     };
+
+    #[test]
+    fn restrict_to_owner_if_needed_rewrites_only_a_wide_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("secret");
+        std::fs::write(&file, b"x").expect("write");
+        set_dacl_sddl(&file, "D:(A;;GA;;;WD)").expect("widen the file");
+        assert!(restrict_to_owner_if_needed(&file).expect("restrict"));
+        let sid = current_user_sid().expect("the current user's SID");
+        assert_eq!(
+            dacl_sddl(&file).expect("the file DACL"),
+            format!("D:P(A;;FA;;;{sid})")
+        );
+        assert!(!restrict_to_owner_if_needed(&file).expect("restrict again"));
+    }
+
+    #[test]
+    fn is_owner_only_dacl_accepts_a_protected_dacl_for_the_user_alone() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        assert!(is_owner_only_dacl(&format!("D:P(A;;FA;;;{sid})"), sid));
+        assert!(!is_owner_only_dacl(&format!("D:(A;;FA;;;{sid})"), sid));
+        assert!(!is_owner_only_dacl("D:P(A;;FA;;;WD)", sid));
+        assert!(!is_owner_only_dacl(
+            &format!("D:P(A;;FA;;;{sid})(A;;FA;;;WD)"),
+            sid
+        ));
+    }
 
     #[test]
     fn restrict_to_owner_replaces_an_inherited_wide_dacl_with_a_protected_owner_only_one() {

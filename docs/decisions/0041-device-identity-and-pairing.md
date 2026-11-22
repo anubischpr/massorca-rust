@@ -93,7 +93,7 @@ handshakes fail with `auth.device_revoked`. Rows stay listed as revoked.
 | Platform | Client key | Server key |
 |---|---|---|
 | Linux, macOS | `<profile>/hosts/<host>/device.key`, mode `0600`, directory `0700` | `<profile>/network/identity.key`, `0600` |
-| Windows | the same path under `%APPDATA%\MassOrca`, which only the user can read | the same |
+| Windows | the same path under `%APPDATA%\MassOrca`, with a protected owner-only DACL on the key and its directory, re-applied on load to keys written by older builds | the same |
 | Android (Phase 6) | app-private storage; moving the key into the Android Keystore is a Phase 6 decision | not applicable |
 
 ## Alternatives

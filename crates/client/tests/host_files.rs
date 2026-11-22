@@ -57,3 +57,36 @@ fn device_key_and_host_directories_are_owner_only_under_a_wide_inheritable_profi
     assert_owner_only(&hosts.join("laptop"));
     assert_owner_only(&hosts.join("laptop").join("device.key"));
 }
+
+#[test]
+fn a_device_key_written_before_the_owner_only_fix_is_restricted_when_loaded() {
+    let home = tempfile::tempdir().expect("a temporary home");
+    let profile = Profile::resolve_with(
+        Some(home.path().to_path_buf()),
+        Some("default".to_owned()),
+        |_| None,
+    )
+    .expect("the profile resolves");
+    let record = HostRecord {
+        name: "laptop".to_owned(),
+        server: "server".to_owned(),
+        addresses: vec!["127.0.0.1:1".to_owned()],
+        pin: "sha256:none".to_owned(),
+        device_id: "device".to_owned(),
+        device_name: "this-device".to_owned(),
+        scopes: Vec::new(),
+        paired_at_ms: 0,
+    };
+    let identity = TlsIdentity::generate("this-device").expect("an identity");
+    let hosts = Hosts::of(&profile);
+    hosts.add(&record, &identity).expect("add the host");
+    let host_dir = profile.dir().join("hosts").join("laptop");
+    let key = host_dir.join("device.key");
+    massorca_profile::set_dacl_sddl(&host_dir, "D:(A;OICI;GA;;;WD)").expect("widen the host");
+    massorca_profile::set_dacl_sddl(&key, "D:(A;;GA;;;WD)").expect("widen the key");
+
+    hosts.identity("laptop").expect("load the device key");
+
+    assert_owner_only(&key);
+    assert_owner_only(&host_dir);
+}

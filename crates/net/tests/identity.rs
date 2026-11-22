@@ -177,3 +177,38 @@ fn a_created_key_directory_is_owner_only_under_a_wide_inheritable_directory() {
     assert_owner_only(&network);
     assert_owner_only(&key);
 }
+
+/// A key and directory as a build from before the owner-only fix left them: the key readable through wide ACLs.
+#[cfg(windows)]
+#[test]
+fn loading_a_key_written_before_the_owner_only_fix_restricts_the_key_and_its_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let network = dir.path().join("network");
+    let key = network.join("identity.key");
+    let cert = network.join("identity.crt");
+    TlsIdentity::load_or_create(&key, &cert, "server").expect("create");
+    massorca_profile::set_dacl_sddl(&network, "D:(A;OICI;GA;;;WD)").expect("widen the directory");
+    massorca_profile::set_dacl_sddl(&key, "D:(A;;GA;;;WD)").expect("widen the key");
+
+    TlsIdentity::load(&key, &cert).expect("load");
+
+    assert_owner_only(&key);
+    assert_owner_only(&network);
+}
+
+#[cfg(windows)]
+#[test]
+fn loading_an_owner_only_key_leaves_its_descriptor_unchanged() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key = dir.path().join("identity.key");
+    let cert = dir.path().join("identity.crt");
+    TlsIdentity::load_or_create(&key, &cert, "server").expect("create");
+    let before = massorca_profile::dacl_sddl(&key).expect("the key DACL");
+
+    TlsIdentity::load(&key, &cert).expect("load");
+
+    assert_eq!(
+        massorca_profile::dacl_sddl(&key).expect("the key DACL"),
+        before
+    );
+}

@@ -76,6 +76,7 @@ impl TlsIdentity {
                 key_path.display()
             )));
         }
+        relock_key(key_path);
         Ok(Self { key, cert, pin })
     }
 
@@ -170,6 +171,22 @@ fn write_atomically(path: &Path, contents: &[u8], secret: bool) -> Result<(), Ne
     fs::rename(&tmp, path)?;
     Ok(())
 }
+
+/// Restricts a loaded key and its directory that an older build left readable; a failure only warns, so the service keeps running.
+#[cfg(windows)]
+fn relock_key(key_path: &Path) {
+    let parent = key_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    for path in parent.into_iter().chain([key_path]) {
+        if let Err(error) = massorca_profile::restrict_to_owner_if_needed(path) {
+            tracing::warn!(path = %path.display(), %error, "cannot restrict an existing key path to its owner");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn relock_key(_key_path: &Path) {}
 
 fn create_private_dirs(dir: &Path) -> Result<(), NetError> {
     let mut builder = fs::DirBuilder::new();
