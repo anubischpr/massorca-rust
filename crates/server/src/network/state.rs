@@ -60,7 +60,7 @@ pub struct NetworkState {
     /// This machine's name, offered to new devices as the default host name.
     pub(crate) machine_name: String,
     listeners: Mutex<Vec<(ListenSpec, ListenerState)>>,
-    pub(crate) pairing: Pairing,
+    pub(crate) pairing: Arc<Pairing>,
     pub(crate) live: Arc<LiveDevices>,
 }
 
@@ -75,7 +75,7 @@ impl NetworkState {
                     .map(|spec| (spec.clone(), ListenerState::Starting))
                     .collect(),
             ),
-            pairing: Pairing::default(),
+            pairing: Arc::default(),
             live: Arc::new(LiveDevices::default()),
         }
     }

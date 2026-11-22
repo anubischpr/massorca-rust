@@ -57,7 +57,9 @@ continues as that device. The client stores the host (0046).
   that has failed at least once is limited too; a source with no failures
   can always pair, so nobody can lock pairing for everyone.
 - An offer is spent only when its device is stored. If storing the device
-  fails, the offer stays usable.
+  fails, the offer stays usable. The store task settles the offer itself, so a
+  connection dropped while its device is being stored cannot keep the device
+  and give the offer back.
 - A device connection is registered for revocation before its row is checked
   a second time, so a revocation that lands while the device authenticates
   either closes the connection or refuses it. With a 256-bit secret, guessing is not the threat; the limit bounds

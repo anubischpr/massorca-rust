@@ -12,6 +12,7 @@ use massorca_protocol::{Auth, ErrorBody, codes};
 
 use crate::context::AppState;
 use crate::network::live::{LiveGuard, revoked_error};
+use crate::network::pairing::HeldOffer;
 use crate::permission::{Principal, Scopes};
 use crate::store_blocking;
 
@@ -40,9 +41,7 @@ pub(crate) async fn authenticate(
                     .pairing
                     .redeem(secret.expose(), peer.ip(), Instant::now())?;
             let scopes = reservation.scopes();
-            let id = pair(state, client_pin, name, scopes).await?;
-            // Spent only once the device is stored; a failed insert leaves the offer usable.
-            reservation.commit();
+            let id = pair(state, client_pin, name, scopes, reservation.hold()).await?;
             (id, scopes)
         }
         Some(AuthRequest::Unknown) | None => {
@@ -101,6 +100,7 @@ async fn pair(
     client_pin: Pin,
     name: String,
     scopes: Scopes,
+    offer: HeldOffer,
 ) -> Result<String, ErrorBody> {
     let now = now_ms();
     let row = DeviceRow {
@@ -113,10 +113,19 @@ async fn pair(
         revoked_at: None,
     };
     let id = row.id.clone();
-    let inserted = store_blocking::run(state, move |store| match store.insert_device(&row) {
-        Ok(()) => Ok(Ok(())),
-        Err(StoreError::Conflict { .. }) => Ok(Err(())),
-        Err(error) => Err(error),
+    let pairing = Arc::clone(&state.network.pairing);
+    // The offer is settled inside the store task, which runs to the end even if this connection is dropped: spent
+    // with the stored device, or restored when nothing was stored.
+    let inserted = store_blocking::run(state, move |store| {
+        let result = store.insert_device(&row);
+        if result.is_err() {
+            pairing.restore(offer);
+        }
+        match result {
+            Ok(()) => Ok(Ok(())),
+            Err(StoreError::Conflict { .. }) => Ok(Err(())),
+            Err(error) => Err(error),
+        }
     })
     .await?;
     if inserted.is_err() {

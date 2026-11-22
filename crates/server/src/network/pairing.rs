@@ -41,8 +41,8 @@ struct Inner {
     failures: VecDeque<(Instant, AddressGroup)>,
 }
 
-/// An offer taken out of the pending list while its device is stored. Dropping it without [`commit`](Self::commit)
-/// returns the offer, so a failed store does not spend it.
+/// An offer taken out of the pending list while its device is stored. Dropping it returns the offer; the store task
+/// takes it with [`hold`](Self::hold) and settles it.
 pub(crate) struct Reservation<'a> {
     pairing: &'a Pairing,
     offer: Option<PendingOffer>,
@@ -56,11 +56,15 @@ impl Reservation<'_> {
             .unwrap_or_default()
     }
 
-    /// Spends the offer.
-    pub(crate) fn commit(mut self) {
-        self.offer = None;
+    /// Detaches the offer from this borrow, for the task that stores the device to settle. Unlike a reservation, a
+    /// [`HeldOffer`] that is dropped is spent: only [`Pairing::restore`] gives it back.
+    pub(crate) fn hold(mut self) -> HeldOffer {
+        HeldOffer(self.offer.take())
     }
 }
+
+/// An offer taken out of the pending list and owned by the task storing its device.
+pub(crate) struct HeldOffer(Option<PendingOffer>);
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
@@ -116,8 +120,8 @@ impl Pairing {
     }
 
     /// Takes the offer `secret` belongs to out of the pending list and holds it for the caller. Rate limiting is
-    /// checked first, so a limited address learns nothing about the secret. The offer is spent only by
-    /// [`Reservation::commit`]; dropping the reservation (the device could not be stored) puts it back.
+    /// checked first, so a limited address learns nothing about the secret. Dropping the reservation puts the
+    /// offer back; [`Reservation::hold`] hands it to the task that stores the device.
     pub(crate) fn redeem(
         &self,
         secret: &str,
@@ -173,6 +177,13 @@ impl Pairing {
             pairing: self,
             offer: Some(offer),
         })
+    }
+
+    /// Returns a held offer to the pending list, after its device could not be stored.
+    pub(crate) fn restore(&self, held: HeldOffer) {
+        if let Some(offer) = held.0 {
+            self.lock().offers.push(offer);
+        }
     }
 
     /// Offers that can still be used.
@@ -233,7 +244,7 @@ mod tests {
     fn spend(pairing: &Pairing, secret: &str, peer: IpAddr, now: Instant) -> Scopes {
         let reservation = pairing.redeem(secret, peer, now).expect("redeemed");
         let scopes = reservation.scopes();
-        reservation.commit();
+        let _spent = reservation.hold();
         scopes
     }
 
@@ -371,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reservation_dropped_without_commit_keeps_the_offer() {
+    fn a_reservation_dropped_before_the_store_task_keeps_the_offer() {
         let pairing = Pairing::default();
         let now = Instant::now();
         let secret = pairing.create(DEFAULT_TTL, Scopes::ADMIN, now).unwrap();
@@ -385,6 +396,26 @@ mod tests {
         drop(reservation);
         assert_eq!(pairing.pending(now), 1);
         assert_eq!(spend(&pairing, secret.expose(), PEER, now), Scopes::ADMIN);
+    }
+
+    #[test]
+    fn a_held_offer_is_spent_unless_restored() {
+        let pairing = Pairing::default();
+        let now = Instant::now();
+        let secret = pairing.create(DEFAULT_TTL, Scopes::ADMIN, now).unwrap();
+        let held = pairing.redeem(secret.expose(), PEER, now).unwrap().hold();
+        assert_eq!(pairing.pending(now), 0);
+        pairing.restore(held);
+        assert_eq!(pairing.pending(now), 1);
+
+        {
+            let _dropped = pairing.redeem(secret.expose(), PEER, now).unwrap().hold();
+        }
+        assert_eq!(pairing.pending(now), 0);
+        assert_eq!(
+            code(pairing.redeem(secret.expose(), OTHER, now)),
+            codes::PAIRING_INVALID
+        );
     }
 
     #[test]
