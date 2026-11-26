@@ -14,6 +14,8 @@ use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams};
 use massorca_protocol::{ErrorBody, codes};
 
 use super::completion::settle_session;
+use super::launch_options::stored_args;
+use crate::features::teams::store_error;
 use crate::features::teams::worktree_name;
 
 /// Why a run receives no vault secrets: an automation records no host-admin creator.
@@ -33,7 +35,7 @@ pub(super) fn dispatch(
     automation: &AutomationRow,
     run: &AutomationRunRow,
 ) -> Option<String> {
-    let (started, made) = match start(agents, workspaces, automation, run) {
+    let (started, made) = match start(store, agents, workspaces, automation, run) {
         Ok((session, workspace, made)) => (Ok((session, workspace)), made),
         Err(error) => (Err(error), None),
     };
@@ -74,6 +76,7 @@ fn record(mut write: impl FnMut() -> Result<bool, massorca_core_store::StoreErro
 
 /// The session and workspace of the started agent, and the workspace made for it when one was made.
 fn start(
+    store: &Store,
     agents: &Agents,
     workspaces: &Workspaces,
     automation: &AutomationRow,
@@ -87,12 +90,21 @@ fn start(
     })?;
     let project = workspaces.show_project(project_id)?;
     let (workspace, made) = place(workspaces, automation, &project, run)?;
+    if automation.reuse_session
+        && let Some(session) = store
+            .latest_automation_session(&automation.id)
+            .map_err(store_error)?
+    {
+        // Reuse submits the prompt to the previous session, which the refusal gate found still live (AUTO-06).
+        agents.prompt(&session, &automation.prompt, false)?;
+        return Ok((session, workspace.id, None));
+    }
     let session = agents.start(
         AgentStartParams {
             workspace: Some(workspace.id.clone()),
             kind: automation.agent_kind.clone(),
             prompt: Some(automation.prompt.clone()),
-            args: Vec::new(),
+            args: stored_args(automation.extra_args.as_deref()),
             env: BTreeMap::new(),
             read_only: false,
             title: Some(automation.name.clone()),

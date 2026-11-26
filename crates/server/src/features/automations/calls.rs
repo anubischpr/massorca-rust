@@ -14,6 +14,7 @@ use super::definition::{
     HostZone, cadence_name, check, check_grace, keep_for, next_run, time_kept, weekday_name,
 };
 use super::destination::{self, Stored};
+use super::launch_options::{check_extra_args, check_reuse, stored_args};
 use super::selectors::automation;
 use super::view::automation_view;
 use crate::context::RequestCtx;
@@ -245,6 +246,12 @@ fn new_row(
 ) -> Result<AutomationRow, ErrorBody> {
     let (project_id, _) = project_of(domain, &params.project)?;
     let stored = destination::check(domain, git, &project_id, params.destination.as_ref())?;
+    let extra_args = match &params.extra_args {
+        Some(args) => check_extra_args(&params.agent, args)?,
+        None => None,
+    };
+    let reuse_session = params.reuse_session.unwrap_or(false);
+    check_reuse(reuse_session, stored.kind, extra_args.is_some())?;
     let cadence = cadence_name(params.cadence)?;
     let weekday = params
         .weekday
@@ -273,6 +280,8 @@ fn new_row(
         destination_workspace_id: stored.workspace_id,
         destination_path: stored.path,
         base_branch: stored.base_branch,
+        extra_args,
+        reuse_session,
         created_at: now,
         updated_at: now,
     })
@@ -347,6 +356,21 @@ fn apply_edit(
         row.destination_path = stored.path;
         row.base_branch = stored.base_branch;
     }
+    if let Some(args) = &params.extra_args {
+        row.extra_args = check_extra_args(&row.agent_kind, args)?;
+    }
+    if let Some(reuse) = params.reuse_session {
+        row.reuse_session = reuse;
+    }
+    // Stored arguments must still suit the kind the automation now runs, and reuse must still fit its destination.
+    if let Some(stored) = &row.extra_args {
+        check_extra_args(&row.agent_kind, &stored_args(Some(stored)))?;
+    }
+    check_reuse(
+        row.reuse_session,
+        &row.destination,
+        row.extra_args.is_some(),
+    )?;
     row.updated_at = now;
     Ok(before != schedule_fields(row))
 }
@@ -431,6 +455,8 @@ mod tests {
             destination_workspace_id: None,
             destination_path: None,
             base_branch: None,
+            extra_args: None,
+            reuse_session: false,
             created_at: 1,
             updated_at: 1,
         };

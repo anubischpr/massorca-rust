@@ -23,6 +23,7 @@ use super::completion::{follow_runs, settle_forgotten, settle_session};
 use super::definition::compile;
 use super::destination::{Refusal, refusal};
 use super::launch::{RUN_REQUEST_PREFIX, dispatch};
+use super::launch_options::session_refusal;
 use super::runs::{TRIGGER_SCHEDULE, missed_run, placed_run, prune, publish};
 
 /// How often the host checks for due automations (AUTO-03).
@@ -127,7 +128,10 @@ async fn check(state: &Arc<AppState>) {
         tick(
             store,
             now,
-            &mut |automation| refusal(&workspaces, automation),
+            &mut |automation| {
+                refusal(&workspaces, automation)
+                    .or_else(|| session_refusal(store, agents, automation))
+            },
             &mut |automation, run| dispatch(store, agents, &workspaces, automation, run),
         )
     })

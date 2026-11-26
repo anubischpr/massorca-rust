@@ -1,0 +1,194 @@
+//! The extra arguments and session reuse of an automation (AUTO-06): which kinds take extra arguments, the safe subset of
+//! them, the rule that reuse needs an existing workspace and no extra arguments, and the refusal of a run whose reused
+//! session has ended. Argument values never reach a message or a log: a refusal names the rule, not the value.
+
+use massorca_core_agents::Agents;
+use massorca_core_store::{AutomationRow, Store, destination};
+use massorca_protocol::methods::terminals::TerminalState;
+use massorca_protocol::{ErrorBody, codes};
+
+use super::destination::Refusal;
+
+/// The agent kinds that take extra arguments (AUTO-06).
+const KINDS: [&str; 6] = ["claude", "codex", "codebuddy", "cursor", "grok", "omp"];
+/// The flags the safe subset takes, each with one value.
+const FLAGS: [&str; 3] = ["--model", "--effort", "--add-dir"];
+/// Most extra arguments one automation keeps.
+const MAX_ARGS: usize = 16;
+/// Longest one extra argument, in characters.
+const MAX_ARG_CHARS: usize = 512;
+
+/// A run whose reused session has ended.
+pub(super) const SESSION_GONE: Refusal = Refusal {
+    code: codes::AUTOMATION_SESSION_GONE,
+    sentence: "The session this automation reuses has ended, so the run did not start.",
+};
+
+/// Checks the extra arguments for `kind`, and returns them as the JSON text the store keeps; `None` when there are none.
+pub(super) fn check_extra_args(kind: &str, args: &[String]) -> Result<Option<String>, ErrorBody> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    if !KINDS.contains(&kind) {
+        return Err(invalid(format!(
+            "the agent kind {kind} takes no extra arguments"
+        )));
+    }
+    if args.len() > MAX_ARGS {
+        return Err(invalid(format!(
+            "at most {MAX_ARGS} extra arguments are kept"
+        )));
+    }
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg.is_empty() || arg.chars().count() > MAX_ARG_CHARS || arg.contains(['\0', '\n', '\r'])
+        {
+            return Err(invalid(
+                "an extra argument is empty, too long or has a control character",
+            ));
+        }
+        if let Some((flag, value)) = arg.split_once('=') {
+            check_flag(flag)?;
+            check_value(value)?;
+            continue;
+        }
+        check_flag(arg)?;
+        match rest.next() {
+            Some(value) => check_value(value)?,
+            None => return Err(invalid("each extra argument flag needs its value")),
+        }
+    }
+    serde_json::to_string(args)
+        .map(Some)
+        .map_err(|_| invalid("the extra arguments cannot be kept"))
+}
+
+fn check_flag(flag: &str) -> Result<(), ErrorBody> {
+    if FLAGS.contains(&flag) {
+        return Ok(());
+    }
+    Err(invalid(
+        "only --model, --effort and --add-dir, each with its value, are allowed as extra arguments",
+    ))
+}
+
+fn check_value(value: &str) -> Result<(), ErrorBody> {
+    if value.is_empty() || value.starts_with('-') {
+        return Err(invalid("an extra argument flag needs its value"));
+    }
+    Ok(())
+}
+
+/// The extra arguments a stored automation keeps. A value the store cannot read is none, so the run starts plainly.
+pub(super) fn stored_args(stored: Option<&str>) -> Vec<String> {
+    stored
+        .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
+        .unwrap_or_default()
+}
+
+/// Reuse needs an existing workspace, and it cannot be combined with extra arguments.
+pub(super) fn check_reuse(
+    reuse: bool,
+    destination_kind: &str,
+    has_extra_args: bool,
+) -> Result<(), ErrorBody> {
+    if !reuse {
+        return Ok(());
+    }
+    if destination_kind != destination::EXISTING_WORKSPACE {
+        return Err(reuse_invalid(
+            "Session reuse requires an existing workspace target.",
+        ));
+    }
+    if has_extra_args {
+        return Err(reuse_invalid(
+            "Extra arguments cannot be combined with session reuse.",
+        ));
+    }
+    Ok(())
+}
+
+/// The refusal a run meets when it would reuse a session that has ended. A session the host cannot prove either way is
+/// not evidence it ended, so it is no refusal; a run with no earlier session starts one.
+pub(super) fn session_refusal(
+    store: &Store,
+    agents: &Agents,
+    row: &AutomationRow,
+) -> Option<Refusal> {
+    if !row.reuse_session {
+        return None;
+    }
+    let session = match store.latest_automation_session(&row.id) {
+        Ok(Some(session)) => session,
+        _ => return None,
+    };
+    match agents.show(&session) {
+        Ok(view) if view.execution.state == TerminalState::Exited => Some(SESSION_GONE),
+        Ok(_) => None,
+        Err(error) if error.code == codes::AGENT_NOT_FOUND => Some(SESSION_GONE),
+        Err(_) => None,
+    }
+}
+
+fn invalid(message: impl Into<String>) -> ErrorBody {
+    ErrorBody::new(codes::AUTOMATION_EXTRA_ARGS_INVALID, message)
+}
+
+fn reuse_invalid(message: impl Into<String>) -> ErrorBody {
+    ErrorBody::new(codes::AUTOMATION_REUSE_INVALID, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_extra_args, check_reuse, stored_args};
+    use massorca_protocol::codes;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn only_the_safe_subset_is_kept_for_a_kind_that_takes_arguments() {
+        let kept = check_extra_args("claude", &args(&["--model", "sonnet", "--effort=high"]))
+            .unwrap()
+            .expect("kept");
+        assert_eq!(
+            stored_args(Some(&kept)),
+            args(&["--model", "sonnet", "--effort=high"])
+        );
+        assert_eq!(check_extra_args("claude", &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_flag_outside_the_subset_or_without_its_value_is_refused_without_echoing_it() {
+        let error =
+            check_extra_args("claude", &args(&["--dangerously-skip-permissions"])).unwrap_err();
+        assert_eq!(error.code, codes::AUTOMATION_EXTRA_ARGS_INVALID);
+        assert!(!error.message.contains("dangerously"), "{}", error.message);
+        let error = check_extra_args("claude", &args(&["--model"])).unwrap_err();
+        assert_eq!(error.code, codes::AUTOMATION_EXTRA_ARGS_INVALID);
+        let error = check_extra_args("claude", &args(&["--model", "--effort"])).unwrap_err();
+        assert_eq!(error.code, codes::AUTOMATION_EXTRA_ARGS_INVALID);
+    }
+
+    #[test]
+    fn a_kind_outside_the_list_takes_no_extra_arguments() {
+        let error = check_extra_args("fake", &args(&["--model", "x"])).unwrap_err();
+        assert_eq!(error.code, codes::AUTOMATION_EXTRA_ARGS_INVALID);
+        assert!(check_extra_args("grok", &args(&["--model", "x"])).is_ok());
+    }
+
+    #[test]
+    fn reuse_needs_an_existing_workspace_and_no_extra_arguments() {
+        assert!(check_reuse(false, "project_default", true).is_ok());
+        let error = check_reuse(true, "project_default", false).unwrap_err();
+        assert_eq!(error.code, codes::AUTOMATION_REUSE_INVALID);
+        assert_eq!(
+            error.message,
+            "Session reuse requires an existing workspace target."
+        );
+        let error = check_reuse(true, "existing_workspace", true).unwrap_err();
+        assert_eq!(error.code, codes::AUTOMATION_REUSE_INVALID);
+        assert!(check_reuse(true, "existing_workspace", false).is_ok());
+    }
+}

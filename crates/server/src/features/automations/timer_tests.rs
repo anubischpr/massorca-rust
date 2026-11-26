@@ -51,6 +51,8 @@ fn store_with(next_run_at: i64, with_project: bool) -> (Store, String) {
         destination_workspace_id: None,
         destination_path: None,
         base_branch: None,
+        extra_args: None,
+        reuse_session: false,
         created_at: 1,
         updated_at: 1,
     };

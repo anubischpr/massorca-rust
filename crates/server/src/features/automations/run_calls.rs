@@ -12,6 +12,7 @@ use massorca_protocol::{ErrorBody, codes};
 
 use super::destination::refusal;
 use super::launch::dispatch;
+use super::launch_options::session_refusal;
 use super::runs::{TRIGGER_MANUAL, placed_run, prune, publish, run_view};
 use super::selectors::automation;
 use crate::context::RequestCtx;
@@ -26,7 +27,8 @@ pub(super) async fn run_now(
     let (run, made) = blocking(&ctx, move |store, agents| {
         let row = automation(store, &params.automation)?;
         let now = now_ms();
-        let mut run = placed_run(&row, TRIGGER_MANUAL, now, refusal(&workspaces, &row), now);
+        let refused = refusal(&workspaces, &row).or_else(|| session_refusal(store, agents, &row));
+        let mut run = placed_run(&row, TRIGGER_MANUAL, now, refused, now);
         let starts = run.state == run_state::DISPATCHING;
         store
             .insert_automation_run(&mut run, starts.then_some(now))
