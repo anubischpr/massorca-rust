@@ -712,6 +712,15 @@ ALTER TABLE automations ADD COLUMN base_branch TEXT;
 "#,
         foreign_keys_off: false,
     },
+    // Agent launch for runs (AUTO-06): extra agent arguments, a JSON array, and whether later runs reuse the previous live
+    // session. A row stored before this step has none and runs as before.
+    Migration {
+        sql: r#"
+ALTER TABLE automations ADD COLUMN extra_args TEXT;
+ALTER TABLE automations ADD COLUMN reuse_session INTEGER NOT NULL DEFAULT 0 CHECK(reuse_session IN (0,1));
+"#,
+        foreign_keys_off: false,
+    },
 ];
 
 /// Applies every step newer than the database's `user_version`. A newer database is refused before anything is written;
@@ -1190,5 +1199,13 @@ mod tests {
             (kind.as_str(), workspace, path, base),
             ("project_default", None, None, None)
         );
+        let (extra, reuse): (Option<String>, i64) = connection
+            .query_row(
+                "SELECT extra_args, reuse_session FROM automations WHERE id = 'old'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((extra, reuse), (None, 0));
     }
 }

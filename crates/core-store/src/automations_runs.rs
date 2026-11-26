@@ -292,6 +292,15 @@ impl Store {
         Ok(Some(ended))
     }
 
+    /// The agent session of the automation's newest run that has one, which later runs reuse (AUTO-06).
+    pub fn latest_automation_session(&self, automation_id: &str) -> Result<Option<String>, StoreError> {
+        self.query_optional(
+            "SELECT session_id FROM automation_runs WHERE automation_id = ?1 AND session_id IS NOT NULL ORDER BY number DESC LIMIT 1",
+            [automation_id],
+            |row| row.get(0),
+        )
+    }
+
     /// The runs of one automation, newest first: at most `limit`, numbered below `before` when it is given.
     pub fn list_automation_runs(
         &self,
