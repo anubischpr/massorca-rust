@@ -139,6 +139,12 @@ pub struct Automation {
     /// Where its runs work; the project's own place when the automation sets none (decision 0127).
     #[serde(default)]
     pub destination: AutomationDestination,
+    /// Extra arguments added after the agent's own on each fresh run (AUTO-06, capability `automation-launch/1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
+    /// Whether later runs are submitted to the previous live session (existing-workspace automations only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reuse_session: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at_ms: Option<i64>,
     /// When its last run started; absent until runs are recorded.
@@ -174,6 +180,12 @@ pub struct AutomationCreateParams {
     /// Absent keeps the project's own place. An existing workspace belongs to `project`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<AutomationDestination>,
+    /// Extra agent arguments for each fresh run, from the allowed subset for the kind (capability `automation-launch/1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_args: Option<Vec<String>>,
+    /// Submit later runs to the previous live session; only for an existing-workspace destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_session: Option<bool>,
 }
 
 /// Params of `automation.update`. Only the fields given change. A blank `zone` returns the automation to the host's
@@ -205,6 +217,12 @@ pub struct AutomationUpdateParams {
     /// Replaces the destination when given (capability `automation-destinations/1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<AutomationDestination>,
+    /// Extra agent arguments for each fresh run, from the allowed subset for the kind (capability `automation-launch/1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_args: Option<Vec<String>>,
+    /// Replaces the extra arguments when given (capability `automation-launch/1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_session: Option<bool>,
 }
 
 /// Selects one automation by id or exact name: `automation.show`, `automation.rm`, `automation.enable` and

@@ -25,6 +25,8 @@ fn create_params() -> AutomationCreateParams {
         grace_minutes: None,
         creation_key: None,
         destination: None,
+        extra_args: None,
+        reuse_session: None,
     }
 }
 
@@ -43,6 +45,8 @@ fn update_params(automation: &str) -> AutomationUpdateParams {
         zone: None,
         grace_minutes: None,
         destination: None,
+        extra_args: None,
+        reuse_session: None,
     }
 }
 
@@ -70,6 +74,8 @@ fn sample_automation() -> Automation {
         grace_minutes: automations::DEFAULT_GRACE_MINUTES,
         enabled: false,
         destination: AutomationDestination::default(),
+        extra_args: Vec::new(),
+        reuse_session: false,
         next_run_at_ms: None,
         last_run_at_ms: None,
         created_at_ms: 10,
@@ -308,4 +314,37 @@ fn the_destination_capability_and_refusal_codes_have_their_wire_values() {
         codes::AUTOMATION_BASE_BRANCH_UNKNOWN,
         "automation.base_branch_unknown"
     );
+}
+
+#[test]
+fn extra_arguments_and_reuse_use_the_documented_names_and_stay_off_when_unset() {
+    let params = AutomationCreateParams {
+        extra_args: Some(vec!["--model".to_owned(), "sonnet".to_owned()]),
+        reuse_session: Some(true),
+        ..create_params()
+    };
+    let value = serde_json::to_value(&params).unwrap();
+    assert_eq!(value["extra_args"], json!(["--model", "sonnet"]));
+    assert_eq!(value["reuse_session"], true);
+    let plain = serde_json::to_value(create_params()).unwrap();
+    assert!(plain.get("extra_args").is_none() && plain.get("reuse_session").is_none());
+}
+
+#[test]
+fn an_automation_without_launch_fields_reads_them_as_none() {
+    let mut value = serde_json::to_value(sample_automation()).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.remove("extra_args");
+    object.remove("reuse_session");
+    let old: Automation = serde_json::from_value(value).unwrap();
+    assert!(old.extra_args.is_empty());
+    assert!(!old.reuse_session);
+}
+
+#[test]
+fn the_launch_capability_and_codes_have_their_wire_values() {
+    assert_eq!(capabilities::AUTOMATION_LAUNCH, "automation-launch/1");
+    assert_eq!(codes::AUTOMATION_EXTRA_ARGS_INVALID, "automation.extra_args_invalid");
+    assert_eq!(codes::AUTOMATION_REUSE_INVALID, "automation.reuse_invalid");
+    assert_eq!(codes::AUTOMATION_SESSION_GONE, "automation.session_gone");
 }

@@ -110,3 +110,5 @@ pub const CALENDAR: &str = "calendar/1";
 pub const AUTOMATION_RUNS: &str = "automation-runs/1";
 /// Automation destinations (decision 0127): `destination` on create, update and show, and the refusals of a run.
 pub const AUTOMATION_DESTINATIONS: &str = "automation-destinations/1";
+/// Extra arguments and session reuse for automation runs (AUTO-06).
+pub const AUTOMATION_LAUNCH: &str = "automation-launch/1";

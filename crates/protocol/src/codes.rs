@@ -398,3 +398,10 @@ pub const AUTOMATION_PATH_CHANGED: &str = "automation.path_changed";
 pub const AUTOMATION_DESTINATION_INVALID: &str = "automation.destination_invalid";
 /// A new worktree per run names a base branch that is not a commit of its project's repository (decision 0127).
 pub const AUTOMATION_BASE_BRANCH_UNKNOWN: &str = "automation.base_branch_unknown";
+/// An automation's extra arguments are refused: a kind without them, an argument outside the safe subset, or a value the
+/// subset does not take (AUTO-06).
+pub const AUTOMATION_EXTRA_ARGS_INVALID: &str = "automation.extra_args_invalid";
+/// Session reuse is refused: its destination is not an existing workspace, or it is combined with extra arguments (AUTO-06).
+pub const AUTOMATION_REUSE_INVALID: &str = "automation.reuse_invalid";
+/// A run did not start because the session it would reuse has ended (AUTO-06).
+pub const AUTOMATION_SESSION_GONE: &str = "automation.session_gone";
