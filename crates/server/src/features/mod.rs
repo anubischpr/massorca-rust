@@ -30,6 +30,7 @@ mod tools;
 mod workspace_archive;
 mod workspace_domain;
 mod workspace_setup;
+mod workspace_startup_agent;
 mod workspaces;
 
 pub(crate) use config::default_workspace_root;

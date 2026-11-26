@@ -48,4 +48,5 @@ mod terminal_wait;
 mod tools;
 mod workspace_archive;
 mod workspace_setup;
+mod workspace_startup_agent;
 mod workspaces;
