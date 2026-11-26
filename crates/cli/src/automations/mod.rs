@@ -84,6 +84,7 @@ pub async fn execute(
         AutomationsCommand::Create(args) => {
             let params = create_params(&client, target, args).await?;
             require_destinations(&client, params.destination.as_ref())?;
+            require_launch(&client, params.extra_args.as_deref(), params.reuse_session)?;
             let created = client
                 .automation_create(&params)
                 .await
@@ -94,6 +95,7 @@ pub async fn execute(
             check_time_given(&client, &args).await?;
             let update = update_params(args);
             require_destinations(&client, update.destination.as_ref())?;
+            require_launch(&client, update.extra_args.as_deref(), update.reuse_session)?;
             let edited = client
                 .automation_update(&update)
                 .await
@@ -300,6 +302,8 @@ async fn create_params(
         grace_minutes: args.grace,
         creation_key: args.creation_key,
         destination,
+        extra_args: extra_args_of(args.extra_arg),
+        reuse_session: reuse_of(args.reuse_session, args.fresh_session),
     })
 }
 
@@ -317,5 +321,42 @@ fn update_params(args: EditArgs) -> AutomationUpdateParams {
         zone: args.zone,
         grace_minutes: args.grace,
         destination: destination::from_flags(args.workspace, args.new_worktree, args.base_branch),
+        extra_args: if args.no_extra_args {
+            Some(Vec::new())
+        } else {
+            extra_args_of(args.extra_arg)
+        },
+        reuse_session: reuse_of(args.reuse_session, args.fresh_session),
     }
+}
+
+/// The extra arguments a create or edit gives; none when no option was given.
+fn extra_args_of(args: Vec<String>) -> Option<Vec<String>> {
+    (!args.is_empty()).then_some(args)
+}
+
+/// Session reuse as the flags set it: on, off, or unchanged when neither flag is given.
+fn reuse_of(reuse: bool, fresh: bool) -> Option<bool> {
+    match (reuse, fresh) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// The launch options need a host that knows `automation-launch/1`; an older one would drop them.
+fn require_launch(
+    client: &Client,
+    extra_args: Option<&[String]>,
+    reuse: Option<bool>,
+) -> Result<(), CliError> {
+    let given = extra_args.is_some() || reuse.is_some();
+    if given && !client.has_capability(capabilities::AUTOMATION_LAUNCH) {
+        return Err(CliError::new(
+            codes::METHOD_NOT_FOUND,
+            "this host is too old for automation launch options; update it",
+            exit::ERROR,
+        ));
+    }
+    Ok(())
 }

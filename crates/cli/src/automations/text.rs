@@ -18,18 +18,19 @@ pub fn automation_line(automation: &Automation, verb: &str) -> String {
     )
 }
 
-/// One row per automation: name, schedule, state, id and destination, tab separated.
+/// One row per automation: name, schedule, state, id, destination and launch, tab separated.
 pub fn automation_table(automations: &[Automation]) -> Vec<String> {
     automations
         .iter()
         .map(|automation| {
             format!(
-                "{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}",
                 automation.name,
                 schedule_text(automation),
                 state_text(automation),
                 automation.id,
-                destination_text(&automation.destination)
+                destination_text(&automation.destination),
+                launch_text(automation)
             )
         })
         .collect()
@@ -42,6 +43,7 @@ pub fn automation_details(automation: &Automation) -> Vec<String> {
         format!("id: {}", automation.id),
         format!("project: {}", project_text(automation)),
         format!("destination: {}", destination_text(&automation.destination)),
+        format!("launch: {}", launch_text(automation)),
         format!("agent: {}", automation.agent),
         format!("schedule: {}", schedule_text(automation)),
         format!("state: {}", state_text(automation)),
@@ -67,6 +69,23 @@ pub fn destination_text(destination: &AutomationDestination) -> String {
             }
         }
         AutomationDestinationKind::Unknown => "a destination this version does not know".to_owned(),
+    }
+}
+
+/// How each run launches: the previous session reused, or a fresh one, and the extra arguments added to it.
+pub fn launch_text(automation: &Automation) -> String {
+    let session = if automation.reuse_session {
+        "reuse the previous session"
+    } else {
+        "fresh session"
+    };
+    if automation.extra_args.is_empty() {
+        session.to_owned()
+    } else {
+        format!(
+            "{session}, extra arguments {}",
+            automation.extra_args.join(" ")
+        )
     }
 }
 
