@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::methods::agents::AgentSession;
+
 /// Params: [`WorkspaceCreateParams`]. Result: [`Workspace`].
 pub const CREATE: &str = "workspace.create";
 /// Params: [`WorkspaceListParams`]. Result: [`WorkspaceList`].
@@ -69,6 +71,55 @@ pub struct WorkspaceCreateParams {
     /// `branch` or `existing_branch`, whose branch is the person's (`workspace-rename/1`, decision 0111).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub name_generated: bool,
+    /// An agent to start in the new workspace once it exists, in the same call (capability `workspace-startup-agent/1`,
+    /// decision 0175). Absent creates the workspace alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_agent: Option<WorkspaceStartupAgent>,
+}
+
+/// The agent a `workspace.create` starts in the workspace it makes (decision 0175). The options are those of
+/// `agent.start`, which takes the new workspace as its `workspace`. A start that fails never fails the create.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceStartupAgent {
+    /// The agent kind, for example `claude`.
+    pub kind: String,
+    /// The first prompt, at most 8 KiB and without NUL, as `agent.start` takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Starts the run as a structured chat (`agent.chat.start`). A kind that cannot chat is not started; the workspace
+    /// stays and no terminal starts instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat: bool,
+    /// The account the run uses, instead of the project's choice or the kind's active account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// The model, passed to the kind's model flag (`agent.start`'s `model`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// One of the kind's permission modes (`agent.start`'s `permission_mode`); the kind's default when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// The reasoning effort, passed to the kind's effort flag (`agent.start`'s `effort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Fast mode for the start (`agent.start`'s `fast`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
+}
+
+/// What a create's `startup_agent` did (decision 0175). The workspace exists in either case: a start that failed is
+/// reported here with the protocol code it was refused with, and the workspace is never removed for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum StartupAgentOutcome {
+    /// The agent runs in the new workspace as `session`.
+    Started { session: Box<AgentSession> },
+    /// The agent did not start, and the workspace exists without it. `code` is the refusal's protocol code, for example
+    /// `agent.kind_not_found`, and `message` says what refused it.
+    NotStarted { code: String, message: String },
+    /// An outcome from a newer peer that this build does not know; never sent by this build.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Params of `workspace.list`.
@@ -253,6 +304,9 @@ pub struct Workspace {
     /// The service chose the name (decision 0111), so `workspace.rename` may replace it; a typed name is never renamed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub name_generated: bool,
+    /// Only in the reply of a create that named a `startup_agent`: whether the agent started (decision 0175).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_agent: Option<StartupAgentOutcome>,
 }
 
 /// What a create did with the project's setup script. A setup that cannot start never fails the create.

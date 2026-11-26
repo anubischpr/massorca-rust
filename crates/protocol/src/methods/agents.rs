@@ -543,6 +543,11 @@ pub struct AgentStartParams {
     /// that declares no fast mode, or a model that does not take it, refuses it with `agent.option_unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast: Option<bool>,
+    /// The account the run uses, instead of the project's choice or the kind's active account (capability
+    /// `workspace-startup-agent/1`, decision 0175). An account the kind does not have is refused with
+    /// `agent.account_not_found`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// Params of `agent.list`.

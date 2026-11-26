@@ -19,6 +19,9 @@ pub const WORKSPACE_CURRENT: &str = "workspace-current/1";
 pub const WORKSPACE_UNIQUE_NAME: &str = "workspace-unique-name/1";
 /// `workspace.rename` (decision 0111): replacing a name the service chose, and its branch.
 pub const WORKSPACE_RENAME: &str = "workspace-rename/1";
+/// `startup_agent` on `workspace.create`: an agent started in the workspace the create makes, in the same call (decision
+/// 0175). The same capability offers `account` on `agent.start`, which names the account a start uses.
+pub const WORKSPACE_STARTUP_AGENT: &str = "workspace-startup-agent/1";
 pub const EVENTS: &str = "events/1";
 pub const CONFIG: &str = "config/1";
 /// Paired devices and pairing offers (decision 0041).

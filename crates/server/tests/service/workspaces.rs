@@ -52,6 +52,7 @@ fn git(dir: &Path, args: &[&str]) {
 
 fn create_params(project: &str, name: &str) -> WorkspaceCreateParams {
     WorkspaceCreateParams {
+        startup_agent: None,
         project: project.to_owned(),
         name: name.to_owned(),
         branch: None,

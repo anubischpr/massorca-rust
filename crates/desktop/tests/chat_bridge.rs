@@ -258,6 +258,7 @@ async fn a_chat_started_through_the_bridge_streams_answers_an_approval_and_inter
         .expect("the project is added");
     let workspace = handle
         .create_workspace(WorkspaceCreateParams {
+            startup_agent: None,
             project: project.id,
             name: "main".to_owned(),
             branch: None,
@@ -277,6 +278,7 @@ async fn a_chat_started_through_the_bridge_streams_answers_an_approval_and_inter
     let started = handle
         .start_session(
             AgentStartParams {
+                account: None,
                 workspace: Some(workspace.id),
                 kind: "fakeclaude".to_owned(),
                 prompt: Some("say hello".to_owned()),

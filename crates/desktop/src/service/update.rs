@@ -789,6 +789,7 @@ pub(crate) mod fixtures {
 
     pub fn workspace(id: &str, project_id: &str, name: &str, created: i64) -> Workspace {
         Workspace {
+            startup_agent: None,
             id: id.into(),
             project_id: project_id.into(),
             kind: WorkspaceKind::Worktree,

@@ -232,6 +232,7 @@ pub fn start_params(
     grid: (u16, u16),
 ) -> AgentStartParams {
     AgentStartParams {
+        account: None,
         workspace: workspace.map(str::to_owned),
         kind: kind.to_owned(),
         prompt: Some(prompt.to_owned()),
