@@ -16,6 +16,7 @@ pub enum Field {
     Time,
     Cron,
     Destination,
+    ExtraArgs,
 }
 
 /// A field that cannot be sent as it stands, and what to change.
@@ -204,6 +205,12 @@ pub struct AutomationForm {
     pub destination_supported: bool,
     /// Whether the person changed the destination or the project: an edit sends the destination only then.
     pub destination_edited: bool,
+    /// The extra agent arguments, separated by spaces; blank is none (AUTO-06).
+    pub extra_args: String,
+    /// Whether later runs reuse the previous session. It counts only for an existing-workspace destination.
+    pub reuse_session: bool,
+    /// Whether the service offers launch options (`automation-launch/1`); without it none are sent.
+    pub launch_supported: bool,
 }
 
 impl AutomationForm {
@@ -222,6 +229,9 @@ impl AutomationForm {
             destination: FormDestination::default(),
             destination_supported: true,
             destination_edited: true,
+            extra_args: String::new(),
+            reuse_session: false,
+            launch_supported: true,
         }
     }
 
@@ -244,6 +254,9 @@ impl AutomationForm {
             destination: FormDestination::of(&automation.destination),
             destination_supported: true,
             destination_edited: false,
+            extra_args: automation.extra_args.join(" "),
+            reuse_session: automation.reuse_session,
+            launch_supported: true,
         }
     }
 
@@ -266,6 +279,8 @@ impl AutomationForm {
             grace_minutes: None,
             creation_key,
             destination: self.destination_payload()?,
+            extra_args: self.extra_args_payload().filter(|args| !args.is_empty()),
+            reuse_session: self.reuse_payload()?.filter(|reuse| *reuse),
         })
     }
 
@@ -290,7 +305,36 @@ impl AutomationForm {
             } else {
                 None
             },
+            extra_args: self.extra_args_payload(),
+            reuse_session: self.reuse_payload()?,
         })
+    }
+
+    /// The extra arguments a request sends: none when the host predates launch options, else the words the field holds.
+    fn extra_args_payload(&self) -> Option<Vec<String>> {
+        self.launch_supported.then(|| {
+            self.extra_args
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect()
+        })
+    }
+
+    /// The reuse a request sends: only for an existing-workspace destination, and never beside extra arguments.
+    fn reuse_payload(&self) -> Result<Option<bool>, FormError> {
+        if !self.launch_supported {
+            return Ok(None);
+        }
+        let reuse =
+            self.reuse_session && matches!(self.destination, FormDestination::Workspace { .. });
+        let has_extra_args = self.extra_args.split_whitespace().next().is_some();
+        if reuse && has_extra_args {
+            return Err(error(
+                Field::ExtraArgs,
+                "Extra arguments cannot be combined with session reuse.",
+            ));
+        }
+        Ok(Some(reuse))
     }
 
     /// The destination a request sends: none when the host predates destinations or the kind is unknown.
@@ -418,6 +462,8 @@ mod tests {
             grace_minutes: 720,
             enabled: true,
             destination: AutomationDestination::default(),
+            extra_args: Vec::new(),
+            reuse_session: false,
             next_run_at_ms: None,
             last_run_at_ms: None,
             created_at_ms: 0,
@@ -702,5 +748,63 @@ mod tests {
             &FormDestination::ProjectDefault,
             false
         ));
+    }
+
+    #[test]
+    fn extra_arguments_are_sent_as_words_and_not_at_all_without_launch_options() {
+        let form = AutomationForm {
+            extra_args: "  --model   sonnet --effort high ".to_owned(),
+            ..filled()
+        };
+        assert_eq!(
+            form.create_params(None).unwrap().extra_args,
+            Some(vec![
+                "--model".to_owned(),
+                "sonnet".to_owned(),
+                "--effort".to_owned(),
+                "high".to_owned(),
+            ])
+        );
+        let unsupported = AutomationForm {
+            launch_supported: false,
+            ..form
+        };
+        let edit = unsupported.update_params("a1").expect("valid");
+        assert_eq!(edit.extra_args, None);
+        assert_eq!(edit.reuse_session, None);
+    }
+
+    #[test]
+    fn reuse_is_sent_only_for_an_existing_workspace_and_never_beside_extra_arguments() {
+        let on_default = AutomationForm {
+            reuse_session: true,
+            ..filled()
+        };
+        assert_eq!(on_default.create_params(None).unwrap().reuse_session, None);
+        assert_eq!(
+            on_default.update_params("a1").unwrap().reuse_session,
+            Some(false)
+        );
+
+        let in_workspace = AutomationForm {
+            destination: FormDestination::Workspace {
+                workspace: "ws-1".to_owned(),
+            },
+            reuse_session: true,
+            ..filled()
+        };
+        assert_eq!(
+            in_workspace.create_params(None).unwrap().reuse_session,
+            Some(true)
+        );
+
+        let combined = AutomationForm {
+            extra_args: "--effort high".to_owned(),
+            ..in_workspace
+        };
+        assert_eq!(
+            combined.create_params(None).unwrap_err().field,
+            Field::ExtraArgs
+        );
     }
 }
