@@ -344,7 +344,10 @@ fn an_automation_without_launch_fields_reads_them_as_none() {
 #[test]
 fn the_launch_capability_and_codes_have_their_wire_values() {
     assert_eq!(capabilities::AUTOMATION_LAUNCH, "automation-launch/1");
-    assert_eq!(codes::AUTOMATION_EXTRA_ARGS_INVALID, "automation.extra_args_invalid");
+    assert_eq!(
+        codes::AUTOMATION_EXTRA_ARGS_INVALID,
+        "automation.extra_args_invalid"
+    );
     assert_eq!(codes::AUTOMATION_REUSE_INVALID, "automation.reuse_invalid");
     assert_eq!(codes::AUTOMATION_SESSION_GONE, "automation.session_gone");
 }
