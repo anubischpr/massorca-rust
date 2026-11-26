@@ -99,3 +99,34 @@ unavailable rows for this version.
 - A select limited to the automation's own project. The project field is free text, so the select cannot follow it
   without a rebuild on every keystroke; the service enforces the project instead (D13).
 - The check and the launch are not atomic: a race between them is recorded `dispatch_failed`, not as a refusal (D8).
+
+## Launch (AUTO-06): extra arguments and session reuse
+
+- D15 Store. One migration step appended to the list adds `extra_args` (a JSON array of strings, NULL when none) and
+  `reuse_session` (0 or 1, default 0) to `automations`. Rows stored before it run as before. The definition write
+  carries both and still never writes `next_run_at` or `last_run_at`.
+- D16 Extra arguments. A run's agent starts with them after its own arguments, through the same `agent.start` path the
+  CLI's `agent start -- ARGS` uses. Only the kinds `claude`, `codex`, `codebuddy`, `cursor`, `grok` and `omp` take them,
+  and only `--model`, `--effort` and `--add-dir`, each with a value (`--flag value` or `--flag=value`). At most 16
+  arguments of 512 characters. Anything else is refused with `automation.extra_args_invalid` and a message that names
+  the rule, never the value. `agent.start` itself passes arguments through unchecked; the stricter rule is the
+  automation's. Arguments are never logged.
+- D17 Reuse rules. Reuse needs an existing-workspace destination and cannot be combined with extra arguments. Each
+  breach is refused with `automation.reuse_invalid`: "Session reuse requires an existing workspace target." and
+  "Extra arguments cannot be combined with session reuse."
+- D18 Reuse runs. The first run starts a session as a fresh run does. A later run submits the automation's prompt to the
+  session of its newest run that has one, with `agent.prompt` through the core API, not `agent.resume`: `agent.prompt`
+  continues a live session, while `agent.resume` restarts an exited one. A session that has ended, or that the agents
+  domain no longer knows, refuses the run before its row is written: `automation.session_gone`, with the sentence "The
+  session this automation reuses has ended, so the run did not start." It is recorded as a skipped row and folds like
+  other refusals. A session the host cannot prove either way is not evidence it ended, so it is not refused; if the
+  prompt then fails, the run is `dispatch_failed` with the agent's error.
+- D19 Capability. `automation-launch/1`, registered by the server. The CLI refuses the launch flags on a host without it,
+  and the desktop replaces the fields with a note and sends none of them.
+- D20 Interpretation. The inventory says later runs go to the previous live session "when it is still available"; this
+  version refuses the run instead of starting a new session, as the coordinator set it. `--fresh-session` turns reuse
+  off, as the inventory names it.
+- Gaps. Two runs can reference one session, and a session's Done ends one dispatched row, so a reused session can end the
+  wrong row when both are open. A reused session still working refuses the new prompt as busy, which is recorded as
+  `dispatch_failed`. The desktop splits extra arguments on spaces; quoted values are not supported. Session reuse
+  is not covered by a test against a real agent.
