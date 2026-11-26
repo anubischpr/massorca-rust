@@ -293,7 +293,10 @@ impl Store {
     }
 
     /// The agent session of the automation's newest run that has one, which later runs reuse (AUTO-06).
-    pub fn latest_automation_session(&self, automation_id: &str) -> Result<Option<String>, StoreError> {
+    pub fn latest_automation_session(
+        &self,
+        automation_id: &str,
+    ) -> Result<Option<String>, StoreError> {
         self.query_optional(
             "SELECT session_id FROM automation_runs WHERE automation_id = ?1 AND session_id IS NOT NULL ORDER BY number DESC LIMIT 1",
             [automation_id],
