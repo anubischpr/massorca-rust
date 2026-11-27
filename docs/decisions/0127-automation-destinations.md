@@ -116,17 +116,21 @@ unavailable rows for this version.
   "Extra arguments cannot be combined with session reuse."
 - D18 Reuse runs. The first run starts a session as a fresh run does. A later run submits the automation's prompt to the
   session of its newest run that has one, with `agent.prompt` through the core API, not `agent.resume`: `agent.prompt`
-  continues a live session, while `agent.resume` restarts an exited one. A session that has ended, or that the agents
-  domain no longer knows, refuses the run before its row is written: `automation.session_gone`, with the sentence "The
-  session this automation reuses has ended, so the run did not start." It is recorded as a skipped row and folds like
-  other refusals. A session the host cannot prove either way is not evidence it ended, so it is not refused; if the
-  prompt then fails, the run is `dispatch_failed` with the agent's error.
+  continues a live session, while `agent.resume` restarts an exited one. A session the host cannot prove either way is
+  not evidence it ended: it is treated as live, and the prompt decides; a failed prompt is `dispatch_failed` with the
+  agent's error.
+- D18a Fallback. A session that has exited, or that the agents domain no longer knows, does not end the run. The run
+  starts a fresh session in the automation's existing workspace, as the first run does, and records the ended session in
+  `fallback_from_session` on its row (the protocol shows it on the run). A fallback is possible whenever the destination
+  is an existing workspace that is set, which reuse already requires; only when that is not so is the run refused, before
+  its row is written, with `automation.session_gone` and the sentence "The session this automation reuses has ended, so
+  the run did not start." That refusal is recorded as a skipped row and folds like other refusals.
 - D19 Capability. `automation-launch/1`, registered by the server. The CLI refuses the launch flags on a host without it,
   and the desktop replaces the fields with a note and sends none of them.
-- D20 Interpretation. The inventory says later runs go to the previous live session "when it is still available"; this
-  version refuses the run instead of starting a new session, as the coordinator set it. `--fresh-session` turns reuse
+- D20 Interpretation. The inventory says later runs go to the previous live session "when it is still available": a
+  live session takes the prompt, and an ended one gets a fresh session for that run (D18a). `--fresh-session` turns reuse
   off, as the inventory names it.
-- Gaps. Two runs can reference one session, and a session's Done ends one dispatched row, so a reused session can end the
+- Gaps. A run that falls back is not announced in the CLI's run table, only in the run's JSON. Two runs can reference one session, and a session's Done ends one dispatched row, so a reused session can end the
   wrong row when both are open. A reused session still working refuses the new prompt as busy, which is recorded as
-  `dispatch_failed`. The desktop splits extra arguments on spaces; quoted values are not supported. Session reuse
-  is not covered by a test against a real agent.
+  `dispatch_failed`. The desktop splits extra arguments on spaces; quoted values are not supported. Session reuse is covered
+  by the fake agent only, not by a real agent.

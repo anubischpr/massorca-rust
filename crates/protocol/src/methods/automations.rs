@@ -39,11 +39,12 @@ pub const DEFAULT_GRACE_MINUTES: i64 = 720;
 pub const MAX_GRACE_MINUTES: i64 = 10_080;
 
 /// How an automation repeats. A value this build does not know decodes as `Unknown`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutomationCadence {
     /// Every hour, at the minute of `time`.
     Hourly,
+    #[default]
     Daily,
     /// Monday to Friday, at `time`.
     Weekdays,
@@ -157,7 +158,7 @@ pub struct Automation {
 /// Params of `automation.create`. `project` selects a project by id, exact name or path. Blank or unset `zone` means the
 /// host's zone. Unset `grace_minutes` means the default. A `creation_key` a client repeats returns the automation the
 /// first create made, instead of a second one. `weekday` is kept only by a weekly cadence and `cron` only by a cron one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationCreateParams {
     pub project: String,
     pub name: String,
@@ -372,4 +373,7 @@ pub struct AutomationRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at_ms: Option<i64>,
     pub created_at_ms: i64,
+    /// The previous session a reusing automation found ended, so this run started a fresh one (AUTO-06).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_from_session: Option<String>,
 }

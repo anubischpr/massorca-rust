@@ -131,6 +131,7 @@ mod tests {
 
     fn run(id: &str, state: AutomationRunState) -> AutomationRun {
         AutomationRun {
+            fallback_from_session: None,
             id: id.to_owned(),
             automation_id: "a1".to_owned(),
             number: 1,

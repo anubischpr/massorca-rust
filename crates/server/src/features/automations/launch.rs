@@ -14,8 +14,7 @@ use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams};
 use massorca_protocol::{ErrorBody, codes};
 
 use super::completion::settle_session;
-use super::launch_options::stored_args;
-use crate::features::teams::store_error;
+use super::launch_options::{Previous, previous_session, stored_args};
 use crate::features::teams::worktree_name;
 
 /// Why a run receives no vault secrets: an automation records no host-admin creator.
@@ -36,14 +35,17 @@ pub(super) fn dispatch(
     run: &AutomationRunRow,
 ) -> Option<String> {
     let (started, made) = match start(store, agents, workspaces, automation, run) {
-        Ok((session, workspace, made)) => (Ok((session, workspace)), made),
+        Ok((session, workspace, made, fallback)) => (Ok((session, workspace, fallback)), made),
         Err(error) => (Err(error), None),
     };
     match started {
-        Ok((session, workspace)) => {
+        Ok((session, workspace, fallback)) => {
             record(|| {
                 store.mark_automation_run_dispatched(&run.id, &session, &workspace, now_ms())
             });
+            if let Some(previous) = &fallback {
+                record(|| store.set_automation_run_fallback(&run.id, previous));
+            }
             // A Done that landed before the run named its session would never reach the listener otherwise.
             if let Ok(view) = agents.show(&session)
                 && let Err(error) = settle_session(store, &view)
@@ -81,7 +83,7 @@ fn start(
     workspaces: &Workspaces,
     automation: &AutomationRow,
     run: &AutomationRunRow,
-) -> Result<(String, String, Option<String>), ErrorBody> {
+) -> Result<(String, String, Option<String>, Option<String>), ErrorBody> {
     let project_id = automation.project_id.as_deref().ok_or_else(|| {
         ErrorBody::new(
             codes::AUTOMATION_NO_PROJECT,
@@ -90,15 +92,16 @@ fn start(
     })?;
     let project = workspaces.show_project(project_id)?;
     let (workspace, made) = place(workspaces, automation, &project, run)?;
-    if automation.reuse_session
-        && let Some(session) = store
-            .latest_automation_session(&automation.id)
-            .map_err(store_error)?
-    {
-        // Reuse submits the prompt to the previous session, which the refusal gate found still live (AUTO-06).
-        agents.prompt(&session, &automation.prompt, false)?;
-        return Ok((session, workspace.id, None));
-    }
+    // Reuse submits the prompt to a live previous session. One that has ended starts a fresh session here, recorded on
+    // the run (AUTO-06).
+    let fallback = match previous_session(store, agents, automation)? {
+        Previous::Live(session) => {
+            agents.prompt(&session, &automation.prompt, false)?;
+            return Ok((session, workspace.id, None, None));
+        }
+        Previous::Ended(session) => Some(session),
+        Previous::None => None,
+    };
     let session = agents.start(
         AgentStartParams {
             workspace: Some(workspace.id.clone()),
@@ -120,7 +123,7 @@ fn start(
         SecretGrant::Withhold(WITHHELD),
     )?;
     let made = made.then(|| workspace.id.clone());
-    Ok((session.id, workspace.id, made))
+    Ok((session.id, workspace.id, made, fallback))
 }
 
 /// Where the automation's runs work, and whether this call made it: its destination's workspace, a worktree made for

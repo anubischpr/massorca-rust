@@ -101,3 +101,37 @@ fn the_latest_session_is_the_newest_run_that_has_one() {
         Some("session-3")
     );
 }
+
+#[test]
+fn a_run_records_the_previous_session_it_started_fresh_after() {
+    let (store, row) = store_with_automation(None);
+    let mut first = dispatched(&row.id, 1, "session-1");
+    store.insert_automation_run(&mut first, None).unwrap();
+    assert_eq!(
+        store
+            .get_automation_run(&first.id)
+            .unwrap()
+            .unwrap()
+            .fallback_from_session,
+        None
+    );
+
+    let mut fresh = dispatched(&row.id, 2, "session-2");
+    store.insert_automation_run(&mut fresh, None).unwrap();
+    assert!(
+        store
+            .set_automation_run_fallback(&fresh.id, "session-1")
+            .unwrap()
+    );
+
+    let read = store
+        .get_automation_run(&fresh.id)
+        .unwrap()
+        .expect("stored");
+    assert_eq!(read.fallback_from_session.as_deref(), Some("session-1"));
+    assert_eq!(read.session_id.as_deref(), Some("session-2"));
+    assert_eq!(
+        store.latest_automation_session(&row.id).unwrap().as_deref(),
+        Some("session-2")
+    );
+}

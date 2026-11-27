@@ -47,9 +47,11 @@ pub struct AutomationRunRow {
     /// When the run reached its final state.
     pub ended_at: Option<i64>,
     pub created_at: i64,
+    /// The previous session a reusing automation found gone, so this run started a fresh one (AUTO-06).
+    pub fallback_from_session: Option<String>,
 }
 
-const SELECT_RUNS: &str = "SELECT id, automation_id, number, trigger, scheduled_for, occurrences, state, outcome, session_id, workspace_id, reason, reason_code, result, input_tokens, output_tokens, started_at, ended_at, created_at FROM automation_runs";
+const SELECT_RUNS: &str = "SELECT id, automation_id, number, trigger, scheduled_for, occurrences, state, outcome, session_id, workspace_id, reason, reason_code, result, input_tokens, output_tokens, started_at, ended_at, created_at, fallback_from_session FROM automation_runs";
 
 /// The states a run is in progress in, as an SQL list.
 const IN_PROGRESS: &str = "('dispatching','dispatched')";
@@ -73,6 +75,7 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<AutomationRunRow> {
         output_tokens: row.get("output_tokens")?,
         started_at: row.get("started_at")?,
         ended_at: row.get("ended_at")?,
+        fallback_from_session: row.get("fallback_from_session")?,
         created_at: row.get("created_at")?,
     })
 }
@@ -84,8 +87,8 @@ fn insert_run(connection: &Connection, row: &mut AutomationRunRow) -> Result<(),
         return Ok(());
     }
     connection.execute(
-        "INSERT INTO automation_runs (id, automation_id, number, trigger, scheduled_for, occurrences, state, outcome, session_id, workspace_id, reason, reason_code, result, input_tokens, output_tokens, started_at, ended_at, created_at) \
-         VALUES (?1, ?2, (SELECT COALESCE(MAX(number), 0) + 1 FROM automation_runs WHERE automation_id = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        "INSERT INTO automation_runs (id, automation_id, number, trigger, scheduled_for, occurrences, state, outcome, session_id, workspace_id, reason, reason_code, result, input_tokens, output_tokens, started_at, ended_at, created_at, fallback_from_session) \
+         VALUES (?1, ?2, (SELECT COALESCE(MAX(number), 0) + 1 FROM automation_runs WHERE automation_id = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             row.id,
             row.automation_id,
@@ -103,7 +106,8 @@ fn insert_run(connection: &Connection, row: &mut AutomationRunRow) -> Result<(),
             row.output_tokens,
             row.started_at,
             row.ended_at,
-            row.created_at
+            row.created_at,
+            row.fallback_from_session
         ],
     )?;
     row.number = connection.query_row(
@@ -335,6 +339,19 @@ impl Store {
             [automation_id],
         )?;
         Ok(removed)
+    }
+
+    /// Records that a dispatched run started a fresh session because the session it would reuse had ended (AUTO-06).
+    pub fn set_automation_run_fallback(
+        &self,
+        id: &str,
+        previous_session: &str,
+    ) -> Result<bool, StoreError> {
+        let changed = self.lock().execute(
+            "UPDATE automation_runs SET fallback_from_session = ?2 WHERE id = ?1",
+            params![id, previous_session],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Fails every run created before `created_before` that is still dispatching: the service stopped before its agent

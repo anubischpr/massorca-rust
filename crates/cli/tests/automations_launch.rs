@@ -331,28 +331,38 @@ fn a_later_run_of_a_reusing_automation_goes_to_the_same_live_session() {
 }
 
 #[test]
-fn a_run_is_refused_with_its_sentence_when_the_reused_session_has_ended() {
+fn a_run_starts_a_fresh_session_and_records_the_one_that_ended() {
     let sandbox = Sandbox::new();
     let id = reusing_automation(&sandbox);
 
     let first = sandbox.json_ok("default", &["automations", "run", &id, "--now"]);
-    let session = first["session_id"]
+    let previous = first["session_id"]
         .as_str()
         .expect("the first run started a session")
         .to_owned();
     eventually("the first run completes", || {
         (newest_run(&sandbox, &id)["state"] == "completed").then_some(())
     });
-    sandbox.json_ok("default", &["agent", "stop", &session, "--force"]);
+    sandbox.json_ok("default", &["agent", "stop", &previous, "--force"]);
 
-    let refused = sandbox.json_ok("default", &["automations", "run", &id, "--now"]);
-    assert_eq!(refused["state"], "skipped_unavailable", "{refused}");
+    let fallback = sandbox.json_ok("default", &["automations", "run", &id, "--now"]);
+    assert_ne!(fallback["session_id"], previous.as_str(), "{fallback}");
     assert_eq!(
-        refused["reason_code"], "automation.session_gone",
-        "{refused}"
+        fallback["fallback_from_session"],
+        previous.as_str(),
+        "{fallback}"
+    );
+    let completed = eventually("the fallback run completes", || {
+        let run = newest_run(&sandbox, &id);
+        (run["state"] == "completed").then_some(run)
+    });
+    assert_eq!(
+        completed["fallback_from_session"],
+        previous.as_str(),
+        "{completed}"
     );
     assert_eq!(
-        refused["reason"],
-        "The session this automation reuses has ended, so the run did not start."
+        completed["result"], "done: Summarise the open pull requests",
+        "{completed}"
     );
 }

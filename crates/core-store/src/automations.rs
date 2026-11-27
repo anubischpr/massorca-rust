@@ -14,7 +14,7 @@ pub mod destination {
 }
 
 /// One row of `automations` (decision 0123): a scheduled agent run, defined and listed. Its runs are `automation_runs`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutomationRow {
     pub id: String,
     /// The project the runs work in; `None` once that project is removed, so the automation never starts.

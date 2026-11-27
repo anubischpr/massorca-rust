@@ -102,6 +102,7 @@ async fn routines_and_automations_share_one_window_and_the_kind_filter_separates
             grace_minutes: None,
             creation_key: None,
             destination: None,
+            ..Default::default()
         })
         .await
         .expect("automation.create");

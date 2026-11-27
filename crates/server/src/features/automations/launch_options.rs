@@ -8,6 +8,7 @@ use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::{ErrorBody, codes};
 
 use super::destination::Refusal;
+use crate::features::teams::store_error;
 
 /// The agent kinds that take extra arguments (AUTO-06).
 const KINDS: [&str; 6] = ["claude", "codex", "codebuddy", "cursor", "grok", "omp"];
@@ -108,26 +109,61 @@ pub(super) fn check_reuse(
     Ok(())
 }
 
-/// The refusal a run meets when it would reuse a session that has ended. A session the host cannot prove either way is
-/// not evidence it ended, so it is no refusal; a run with no earlier session starts one.
+/// The session a reusing automation's newest run used, and what the host can say about it. Loss of contact is never
+/// read as an end: a session the host cannot prove either way is `Live`, and the prompt decides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Previous {
+    /// No earlier run has a session, or the automation does not reuse one.
+    None,
+    Live(String),
+    /// The session exited, or the agents domain no longer knows it.
+    Ended(String),
+}
+
+pub(super) fn previous_session(
+    store: &Store,
+    agents: &Agents,
+    row: &AutomationRow,
+) -> Result<Previous, ErrorBody> {
+    if !row.reuse_session {
+        return Ok(Previous::None);
+    }
+    let Some(session) = store
+        .latest_automation_session(&row.id)
+        .map_err(store_error)?
+    else {
+        return Ok(Previous::None);
+    };
+    Ok(match agents.show(&session) {
+        Ok(view) if view.execution.state == TerminalState::Exited => Previous::Ended(session),
+        Ok(_) => Previous::Live(session),
+        Err(error) if error.code == codes::AGENT_NOT_FOUND => Previous::Ended(session),
+        Err(_) => Previous::Live(session),
+    })
+}
+
+/// A run that would reuse an ended session starts a fresh one when it has an existing workspace to start in. Only when
+/// there is none is the run refused, with `automation.session_gone`.
+pub(super) fn gate(previous: &Previous, row: &AutomationRow) -> Option<Refusal> {
+    match previous {
+        Previous::Ended(_) if !fallback_possible(row) => Some(SESSION_GONE),
+        _ => None,
+    }
+}
+
+/// The refusal a run meets from its reused session, judged before its row is written.
 pub(super) fn session_refusal(
     store: &Store,
     agents: &Agents,
     row: &AutomationRow,
 ) -> Option<Refusal> {
-    if !row.reuse_session {
-        return None;
-    }
-    let session = match store.latest_automation_session(&row.id) {
-        Ok(Some(session)) => session,
-        _ => return None,
-    };
-    match agents.show(&session) {
-        Ok(view) if view.execution.state == TerminalState::Exited => Some(SESSION_GONE),
-        Ok(_) => None,
-        Err(error) if error.code == codes::AGENT_NOT_FOUND => Some(SESSION_GONE),
-        Err(_) => None,
-    }
+    let previous = previous_session(store, agents, row).ok()?;
+    gate(&previous, row)
+}
+
+/// Whether a run whose reused session has ended can start a fresh session where the automation runs.
+pub(super) fn fallback_possible(row: &AutomationRow) -> bool {
+    row.destination == destination::EXISTING_WORKSPACE && row.destination_workspace_id.is_some()
 }
 
 fn invalid(message: impl Into<String>) -> ErrorBody {
@@ -140,8 +176,10 @@ fn reuse_invalid(message: impl Into<String>) -> ErrorBody {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_extra_args, check_reuse, stored_args};
+    use massorca_core_store::{AutomationRow, destination};
     use massorca_protocol::codes;
+
+    use super::{Previous, SESSION_GONE, check_extra_args, check_reuse, gate, stored_args};
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| (*arg).to_owned()).collect()
@@ -176,6 +214,24 @@ mod tests {
         let error = check_extra_args("fake", &args(&["--model", "x"])).unwrap_err();
         assert_eq!(error.code, codes::AUTOMATION_EXTRA_ARGS_INVALID);
         assert!(check_extra_args("grok", &args(&["--model", "x"])).is_ok());
+    }
+
+    #[test]
+    fn a_reused_session_that_ended_falls_back_when_the_run_has_a_workspace() {
+        let mut row = AutomationRow {
+            destination: destination::EXISTING_WORKSPACE.to_owned(),
+            destination_workspace_id: Some("ws-1".to_owned()),
+            ..AutomationRow::default()
+        };
+        assert_eq!(gate(&Previous::Ended("s".to_owned()), &row), None);
+        assert_eq!(gate(&Previous::Live("s".to_owned()), &row), None);
+        assert_eq!(gate(&Previous::None, &row), None);
+        row.destination_workspace_id = None;
+        assert_eq!(
+            gate(&Previous::Ended("s".to_owned()), &row),
+            Some(SESSION_GONE)
+        );
+        assert_eq!(gate(&Previous::Live("s".to_owned()), &row), None);
     }
 
     #[test]
