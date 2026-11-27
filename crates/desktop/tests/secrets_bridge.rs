@@ -492,14 +492,31 @@ async fn an_agent_request_is_drawn_in_its_session_until_it_is_answered() {
     })
     .await;
 
-    let cards = session_secret_rows(&state.secrets, &[], "s1", "Claude Code", None, None);
+    let cards = session_secret_rows(
+        &state.secrets,
+        &[],
+        "s1",
+        "Claude Code",
+        "this PC",
+        None,
+        None,
+    );
     let card = secret_of(&cards, &asked.id).expect("the session's card is drawn");
     assert_eq!(card.name.as_ref(), "OPENAI_API_KEY");
     assert_eq!(card.title.as_ref(), "Claude Code needs a secret");
     assert_eq!(card.state, SecretState::Pending);
     assert_eq!(cards[0].at_ms, asked.created_at_ms);
     assert!(
-        session_secret_rows(&state.secrets, &[], "s2", "Claude Code", None, None).is_empty(),
+        session_secret_rows(
+            &state.secrets,
+            &[],
+            "s2",
+            "Claude Code",
+            "this PC",
+            None,
+            None
+        )
+        .is_empty(),
         "another session draws no card of this request"
     );
 
@@ -513,7 +530,15 @@ async fn an_agent_request_is_drawn_in_its_session_until_it_is_answered() {
     })
     .await;
 
-    let cards = session_secret_rows(&state.secrets, &[], "s1", "Claude Code", None, None);
+    let cards = session_secret_rows(
+        &state.secrets,
+        &[],
+        "s1",
+        "Claude Code",
+        "this PC",
+        None,
+        None,
+    );
     assert_eq!(
         secret_of(&cards, &asked.id).map(|secret| secret.state.clone()),
         Some(SecretState::Declined)

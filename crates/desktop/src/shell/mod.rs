@@ -310,6 +310,8 @@ pub struct Shell {
     vault_remove: Option<settings_remove_dialog::RemoveDialog>,
     /// The last refused answer to a secret request, with the request it concerns (decision 0071).
     request_notice: Option<(String, String)>,
+    /// Each request's card focus handles, by request id: focus returns to a card when its Add dialog closes.
+    secret_focus: HashMap<String, massorca_ui::components::secret_request_card::SecretFocus>,
     /// The Marketplace data source: the sample, or none while no service answers (decision 0059).
     marketplace: Box<dyn MarketplaceSource>,
     /// The catalogue's search field; its settled text becomes the Marketplace query.
@@ -703,6 +705,7 @@ impl Shell {
             vault_dialog: None,
             vault_remove: None,
             request_notice: None,
+            secret_focus: HashMap::new(),
             marketplace,
             marketplace_search,
             _marketplace_search_changes: marketplace_search_changes,

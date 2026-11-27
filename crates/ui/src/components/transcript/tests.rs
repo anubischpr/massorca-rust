@@ -245,6 +245,8 @@ fn secret(id: &str, state: SecretState, storable: bool) -> TranscriptRow {
             scope: "for project alpha".into(),
             state,
             storable,
+            host: "this PC".into(),
+            focus: None,
         },
     }
 }

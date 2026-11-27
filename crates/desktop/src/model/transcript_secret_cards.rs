@@ -25,6 +25,7 @@ pub fn session_secret_rows(
     projects: &[Project],
     session: &str,
     agent: &str,
+    host: &str,
     notice: Option<&(String, String)>,
     entering: Option<&str>,
 ) -> Vec<SecretCard> {
@@ -49,6 +50,8 @@ pub fn session_secret_rows(
                 scope: scope_text(request, entries, projects).into(),
                 state,
                 storable: storable.contains(&request.scope),
+                host: host.into(),
+                focus: None,
             };
             Some(SecretCard {
                 at_ms: request.created_at_ms,
@@ -183,6 +186,7 @@ mod tests {
             &[project("p1", "alpha")],
             "s1",
             "Claude Code",
+            "this PC",
             None,
             None,
         );
@@ -213,7 +217,7 @@ mod tests {
             Vec::new(),
         );
 
-        let cards = session_secret_rows(&secrets, &[], "s1", "Claude Code", None, None);
+        let cards = session_secret_rows(&secrets, &[], "s1", "Claude Code", "this PC", None, None);
 
         assert!(cards.is_empty());
     }
@@ -241,6 +245,7 @@ mod tests {
             &[project("p1", "alpha")],
             "s1",
             "Claude Code",
+            "this PC",
             None,
             None,
         );
@@ -273,6 +278,7 @@ mod tests {
             &[project("p1", "alpha")],
             "s1",
             "Claude Code",
+            "this PC",
             Some(&notice),
             Some("r2"),
         );
@@ -292,6 +298,23 @@ mod tests {
     }
 
     #[test]
+    fn a_card_names_the_host_that_runs_the_session() {
+        let secrets = secrets(vec![request("r1", Some("s1"), "pending", 10)], Vec::new());
+
+        let cards = session_secret_rows(
+            &secrets,
+            &[project("p1", "alpha")],
+            "s1",
+            "Claude Code",
+            "gpu",
+            None,
+            None,
+        );
+
+        assert_eq!(secret_of(&cards[0]).host.as_ref(), "gpu");
+    }
+
+    #[test]
     fn cards_come_oldest_first_and_a_team_scope_cannot_be_stored_here() {
         let team = SecretRequest {
             scope: "team:t1".to_owned(),
@@ -307,6 +330,7 @@ mod tests {
             &[project("p1", "alpha")],
             "s1",
             "Claude Code",
+            "this PC",
             None,
             None,
         );

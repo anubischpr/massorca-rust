@@ -47,6 +47,8 @@ pub(super) struct VaultDialog {
     pub(super) scope_locked: bool,
     /// The request this add answers, by id, when it was opened for one: the transcript card shows it as entering.
     pub(super) request: Option<String>,
+    /// Whether the service accepted a save for the request, so its card settles as the dialog closes.
+    pub(super) saved: bool,
     /// Keeps the select's choices reaching the dialog.
     _project_events: Option<Subscription>,
 }
@@ -177,6 +179,7 @@ impl Shell {
             project_scopes,
             scope_locked: request.is_some(),
             request: request.map(|request| request.id.clone()),
+            saved: false,
             _project_events: project_events,
         });
         cx.notify();
@@ -202,6 +205,7 @@ impl Shell {
             project_scopes: Vec::new(),
             scope_locked: true,
             request: None,
+            saved: false,
             _project_events: None,
         });
         cx.notify();
@@ -325,7 +329,12 @@ impl Shell {
             return;
         }
         match result {
-            Ok(_) => self.close_secret_dialog(window, cx),
+            Ok(_) => {
+                if let Some(dialog) = self.vault_dialog.as_mut() {
+                    dialog.saved = true;
+                }
+                self.close_secret_dialog(window, cx)
+            }
             Err(refusal) => {
                 if let Some(dialog) = self.vault_dialog.as_mut() {
                     dialog.form.refused(refusal_sentence(&refusal, name));
@@ -342,6 +351,9 @@ impl Shell {
             dialog
                 .value_field
                 .update(cx, |field, cx| field.clear_text(window, cx));
+            if let Some(request) = dialog.request.as_deref() {
+                self.return_secret_focus(request, dialog.saved, window, cx);
+            }
         }
         cx.notify();
     }

@@ -297,6 +297,8 @@ mod tests {
                     scope: "for project alpha".into(),
                     state: SecretState::Pending,
                     storable: true,
+                    host: "this PC".into(),
+                    focus: None,
                 },
             },
         }

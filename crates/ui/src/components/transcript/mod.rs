@@ -12,7 +12,7 @@ use gpui::{
 
 use crate::components::diff_view::DiffModel;
 use crate::components::plan_view::Plan;
-use crate::components::secret_request_card::{SecretAction, SecretState};
+use crate::components::secret_request_card::{SecretAction, SecretFocus, SecretState};
 use crate::theme::ActiveTheme;
 use crate::tokens::{LAYOUT_CONVERSATION_READING, Palette, SPACE_3, SPACE_4, SPACE_12};
 
@@ -142,6 +142,10 @@ pub struct SecretRow {
     pub state: SecretState,
     /// Whether this app can store a value for the request's scope; a team's cannot be answered here.
     pub storable: bool,
+    /// The host the card names as storing the value: the paired host that runs the session, else "this PC".
+    pub host: SharedString,
+    /// The card's focus handles, so the view can return focus to it when the Add dialog closes.
+    pub focus: Option<SecretFocus>,
 }
 
 /// Only `Allowed` authorizes the tool. `Cancelled` covers every end without an answer.

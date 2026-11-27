@@ -21,6 +21,7 @@ pub fn secret_card(
         secret.state.clone(),
     )
     .scope(secret.scope.clone())
+    .host(secret.host.clone())
     .storable(secret.storable)
     .unreachable(host_unreachable)
     .on_action(move |action, window, cx| {
@@ -35,6 +36,9 @@ pub fn secret_card(
             );
         }
     });
+    if let Some(focus) = secret.focus.clone() {
+        card = card.focus(focus);
+    }
     if let Some(reason) = &secret.reason {
         card = card.reason(reason.clone());
     }
