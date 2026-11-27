@@ -35,6 +35,7 @@ pub mod regions;
 pub mod remote_sessions;
 pub mod roving;
 pub mod secret_form;
+pub mod secret_link;
 pub mod secret_requests;
 pub mod secret_vault;
 pub mod service_view;

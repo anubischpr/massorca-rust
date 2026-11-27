@@ -153,6 +153,8 @@ mod session_view_tests;
 #[cfg(test)]
 mod settings_git_tests;
 #[cfg(test)]
+mod settings_secret_link_tests;
+#[cfg(test)]
 mod settings_tests;
 #[cfg(test)]
 mod shared_folder_tests;
