@@ -2,6 +2,8 @@
 //! host. The scan is `core-extensions`' discovery and runs on the blocking pool; a scan is shared for ten seconds.
 //! Read only. The paths of this host reach a host administrator only.
 
+pub(super) mod commands;
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};

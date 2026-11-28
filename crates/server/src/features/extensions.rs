@@ -5,6 +5,8 @@
 //! The wire types are `massorca_protocol::methods::extensions`. They are built from the service's own serialisable
 //! views, so the two shapes cannot drift: a test decodes a real item, review and removal into them.
 
+pub(super) mod commands;
+
 use std::sync::Arc;
 
 use base64::Engine as _;

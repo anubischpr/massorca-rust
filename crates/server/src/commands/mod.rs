@@ -3,15 +3,7 @@
 //! Each feature declares its descriptors beside it, in `features/<feature>/commands.rs`, and registers them with
 //! its methods at startup; nothing here lists the features.
 
-mod automation_table;
-mod calendar_table;
 mod core_table;
-mod extension_table;
-mod git_table;
-mod hosted_service_table;
-mod secret_table;
-mod skill_table;
-mod team_table;
 
 use serde_json::{Map, Value, json};
 
@@ -42,28 +34,14 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
         .collect()
 }
 
-/// The tables not yet declared beside their feature.
-fn tables() -> Vec<CommandDescriptor> {
-    let mut commands = core_table::core_commands();
-    commands.extend(git_table::git_commands());
-    commands.extend(secret_table::secret_commands());
-    commands.extend(team_table::team_commands());
-    commands.extend(automation_table::automation_commands());
-    commands.extend(calendar_table::calendar_commands());
-    commands.extend(extension_table::extension_commands());
-    commands.extend(skill_table::skill_commands());
-    commands.extend(hosted_service_table::hosted_service_commands());
-    commands
-}
-
 /// Command descriptors keyed by id.
 pub type CommandRegistry = Registry<CommandDescriptor>;
 
-/// Registers the tables not yet declared beside their feature under the core owner.
+/// Registers the core table, whose descriptors are not yet declared beside their feature, under the core owner.
 pub(crate) fn register_core(
     registry: &CommandRegistry,
 ) -> Result<Vec<RegistrationHandle>, RegistrationError> {
-    register(registry, tables())
+    register(registry, core_table::core_commands())
 }
 
 /// Registers one feature's descriptors under the core owner. An id that is taken is refused with its name.

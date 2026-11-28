@@ -1,6 +1,8 @@
 //! Scheduled automation definitions (decision 0123): `automation.create`, `list`, `show`, `update`, `rm`, `enable` and
 //! `disable` under capability `automations/1`. A definition is stored and listed here; no run is started.
 
+pub(super) mod commands;
+
 mod calls;
 mod definition;
 mod occurrences;

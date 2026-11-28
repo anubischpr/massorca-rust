@@ -1,6 +1,8 @@
 //! Bot Teams (capability `teams/1`, decision 0072): teams, their bots, projects and memory, and the tasks on their Boards.
 //! Store calls run on the blocking pool, and each change publishes its event after it is committed.
 
+pub(super) mod commands;
+
 mod board;
 mod bot;
 mod memory;

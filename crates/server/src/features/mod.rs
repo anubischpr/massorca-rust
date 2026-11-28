@@ -44,6 +44,7 @@ pub(crate) use usage::{UsageBook, follow_usage};
 
 use serde::Deserialize;
 
+use crate::commands::CommandDescriptor;
 use crate::context::Registries;
 use crate::error::ServiceError;
 use crate::permission::{Permission, Principal, authorize};
@@ -78,17 +79,63 @@ pub(crate) fn register_core(
     handles.extend(terminal_attach::register(registries)?);
     handles.extend(agents::register(registries)?);
     handles.extend(agent_chat::register(registries)?);
-    handles.extend(extensions::register(registries)?);
+    handles.extend(feature(
+        registries,
+        extensions::register,
+        extensions::commands::descriptors,
+    )?);
     handles.extend(extension_points::register(registries)?);
-    handles.extend(skills::register(registries)?);
+    handles.extend(feature(
+        registries,
+        skills::register,
+        skills::commands::descriptors,
+    )?);
     handles.extend(skill_placement::register(registries)?);
-    handles.extend(hosted_services::register(registries)?);
-    handles.extend(git::register(registries)?);
-    handles.extend(secrets::register(registries)?);
-    handles.extend(teams::register(registries)?);
-    handles.extend(automations::register(registries)?);
-    handles.extend(calendar::register(registries)?);
+    handles.extend(feature(
+        registries,
+        hosted_services::register,
+        hosted_services::commands::descriptors,
+    )?);
+    handles.extend(feature(
+        registries,
+        git::register,
+        git::commands::descriptors,
+    )?);
+    handles.extend(feature(
+        registries,
+        secrets::register,
+        secrets::commands::descriptors,
+    )?);
+    handles.extend(feature(
+        registries,
+        teams::register,
+        teams::commands::descriptors,
+    )?);
+    handles.extend(feature(
+        registries,
+        automations::register,
+        automations::commands::descriptors,
+    )?);
+    handles.extend(feature(
+        registries,
+        calendar::register,
+        calendar::commands::descriptors,
+    )?);
     handles.extend(command_schema::register(registries)?);
     handles.extend(crate::commands::register_core(&registries.commands)?);
+    Ok(handles)
+}
+
+/// Registers one feature: its capabilities and methods, then the command descriptors declared beside it.
+fn feature(
+    registries: &Registries,
+    register: fn(&Registries) -> Result<Vec<RegistrationHandle>, ServiceError>,
+    descriptors: fn() -> Vec<CommandDescriptor>,
+) -> Result<Vec<RegistrationHandle>, ServiceError> {
+    let mut handles = register(registries)?;
+    handles.extend(crate::commands::register(
+        &registries.commands,
+        descriptors(),
+    )?);
     Ok(handles)
 }
