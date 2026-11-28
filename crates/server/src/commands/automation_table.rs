@@ -2,8 +2,7 @@
 
 use serde_json::json;
 
-use super::CommandDescriptor;
-use super::core_table::{command, no_args};
+use super::{CommandDescriptor, command, no_args};
 
 pub(super) fn automation_commands() -> Vec<CommandDescriptor> {
     vec![

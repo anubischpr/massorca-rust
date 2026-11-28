@@ -2,8 +2,7 @@
 
 use serde_json::json;
 
-use super::CommandDescriptor;
-use super::core_table::command;
+use super::{CommandDescriptor, command};
 
 pub(super) fn calendar_commands() -> Vec<CommandDescriptor> {
     vec![command(

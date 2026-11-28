@@ -1,8 +1,8 @@
 //! The core command table: every Phase 1 command, with the request it issues and its argument schema.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
-use super::CommandDescriptor;
+use super::{CommandDescriptor, command, no_args, selector};
 
 /// The core commands. Ids are the CLI paths. `service.status` and `service.restart` are CLI compositions, so their `method` is the first request they issue; a palette must not run them as a single call.
 pub fn core_commands() -> Vec<CommandDescriptor> {
@@ -1045,29 +1045,4 @@ fn usage_args() -> Value {
             "account": { "type": "string" }
         }
     })
-}
-
-pub(super) fn command(
-    id: &str,
-    title: &str,
-    method: &str,
-    args_schema: Value,
-) -> CommandDescriptor {
-    CommandDescriptor {
-        id: id.to_owned(),
-        title: title.to_owned(),
-        method: method.to_owned(),
-        args_schema,
-    }
-}
-
-pub(super) fn no_args() -> Value {
-    json!({ "type": "object", "properties": {} })
-}
-
-/// Arguments that name one project or workspace by selector.
-pub(super) fn selector(name: &str) -> Value {
-    let mut properties = Map::new();
-    properties.insert(name.to_owned(), json!({ "type": "string" }));
-    json!({ "type": "object", "required": [name], "properties": properties })
 }
