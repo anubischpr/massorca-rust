@@ -7,6 +7,7 @@ mod access_token;
 pub mod account_check;
 pub mod account_credential;
 pub mod accounts;
+mod attachments;
 pub mod catalog;
 pub mod chat;
 pub mod credentials;
@@ -34,6 +35,7 @@ pub mod sources;
 mod state_file;
 pub mod status;
 pub mod title;
+pub mod usage;
 pub mod vendor_endpoint;
 
 pub use account_credential::{CredentialAccessError, Secret, USAGE_ENABLED_SETTING, UsageGate};
