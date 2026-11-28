@@ -2,6 +2,8 @@
 //! terminal's processes, and the listening sockets those processes hold, read on this host when asked. Nothing is
 //! pushed; clients poll.
 
+pub(super) mod commands;
+
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::net::IpAddr;

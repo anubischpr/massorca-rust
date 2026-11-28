@@ -1,5 +1,7 @@
 //! `config.get`, `config.set` and `config.list` (capability `config/1`) over the settings registry.
 
+pub(super) mod commands;
+
 use std::collections::HashMap;
 
 use massorca_core_store::{Store, StoreError};

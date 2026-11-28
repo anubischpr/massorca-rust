@@ -1,5 +1,7 @@
 //! `commands.describe`: the command table, each command with the capability and permission of the method it issues.
 
+pub(super) mod commands;
+
 use massorca_protocol::ErrorBody;
 use massorca_protocol::capabilities::COMMANDS;
 use massorca_protocol::methods::commands::{self, CommandEntry, CommandTable};

@@ -1,119 +1,12 @@
 //! The core command table: every Phase 1 command, with the request it issues and its argument schema.
 
-use serde_json::{Value, json};
+use serde_json::json;
 
-use super::{CommandDescriptor, command, no_args, selector};
+use crate::commands::{CommandDescriptor, command, no_args, selector};
 
 /// The core commands. Ids are the CLI paths. `service.status` and `service.restart` are CLI compositions, so their `method` is the first request they issue; a palette must not run them as a single call.
 pub fn core_commands() -> Vec<CommandDescriptor> {
     vec![
-        command(
-            "service.info",
-            "Show the service identity and capabilities",
-            "service.info",
-            no_args(),
-        ),
-        command(
-            "service.status",
-            "Show whether the service is running",
-            "service.info",
-            no_args(),
-        ),
-        command(
-            "service.stop",
-            "Stop the service",
-            "service.shutdown",
-            no_args(),
-        ),
-        command(
-            "service.restart",
-            "Restart the service",
-            "service.shutdown",
-            no_args(),
-        ),
-        command(
-            "service.tools",
-            "Show the git, forge CLI and shell tools on the service's host",
-            "service.tools",
-            json!({
-                "type": "object",
-                "properties": { "refresh": { "type": "boolean" } }
-            }),
-        ),
-        command(
-            "usage",
-            "Show each agent account's usage and limits on the service's host",
-            "usage.list",
-            usage_args(),
-        ),
-        command(
-            "usage.refresh",
-            "Read each agent account's usage again, then show it",
-            "usage.refresh",
-            usage_args(),
-        ),
-        command(
-            "agent-context",
-            "List every command with its method, permission and parameters",
-            "commands.describe",
-            no_args(),
-        ),
-        command(
-            "host.memory",
-            "Show the memory of the service and its terminals",
-            "host.memory",
-            no_args(),
-        ),
-        command(
-            "host.ports",
-            "Show the listening ports of the terminals' processes",
-            "host.ports",
-            no_args(),
-        ),
-        // A CLI composition like `service.status`: its method is the first request, `service.info`, on the host.
-        command(
-            "host.self-test",
-            "Check a paired host step by step, or this computer's own service: address, port, key, protocol, pairing, service and round trip",
-            "service.info",
-            json!({ "type": "object", "properties": { "name": { "type": "string" } } }),
-        ),
-        command(
-            "events.subscribe",
-            "Stream change events",
-            "events.subscribe",
-            no_args(),
-        ),
-        command(
-            "settings.get",
-            "Read a setting",
-            "config.get",
-            json!({
-                "type": "object",
-                "required": ["key"],
-                "properties": { "owner": { "type": "string" }, "key": { "type": "string" } }
-            }),
-        ),
-        command(
-            "settings.set",
-            "Change a setting",
-            "config.set",
-            json!({
-                "type": "object",
-                "required": ["key", "value"],
-                "properties": { "owner": { "type": "string" }, "key": { "type": "string" }, "value": {} }
-            }),
-        ),
-        command("settings.list", "List settings", "config.list", no_args()),
-        command(
-            "settings.reset",
-            "Restore a setting's default",
-            "config.reset",
-            json!({
-                "type": "object",
-                "required": ["key"],
-                "properties": { "owner": { "type": "string" }, "key": { "type": "string" } }
-            }),
-        ),
         command(
             "project.add",
             "Register a project",
@@ -1034,15 +927,4 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
             }),
         ),
     ]
-}
-
-/// The selection `usage.list` and `usage.refresh` take.
-fn usage_args() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "kind": { "type": "string" },
-            "account": { "type": "string" }
-        }
-    })
 }

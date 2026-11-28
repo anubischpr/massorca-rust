@@ -1,6 +1,8 @@
 //! `usage.list` and `usage.refresh` (capability `usage/1`, decision 0154): each agent account's usage, read on this host
 //! from its local logs into one cache that a refresher fills while `usage.enabled` is on. Reads never fetch.
 
+pub(super) mod commands;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;

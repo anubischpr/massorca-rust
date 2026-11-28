@@ -65,12 +65,36 @@ pub(crate) fn sees_account_details(principal: &Principal) -> bool {
 pub(crate) fn register_core(
     registries: &Registries,
 ) -> Result<Vec<RegistrationHandle>, ServiceError> {
-    let mut handles = service::register(registries)?;
-    handles.extend(events::register(registries)?);
-    handles.extend(host::register(registries)?);
-    handles.extend(usage::register(registries)?);
-    handles.extend(tools::register(registries)?);
-    handles.extend(config::register(registries)?);
+    let mut handles = feature(
+        registries,
+        service::register,
+        service::commands::descriptors,
+    )?;
+    handles.extend(feature(
+        registries,
+        events::register,
+        events::commands::descriptors,
+    )?);
+    handles.extend(feature(
+        registries,
+        host::register,
+        host::commands::descriptors,
+    )?);
+    handles.extend(feature(
+        registries,
+        usage::register,
+        usage::commands::descriptors,
+    )?);
+    handles.extend(feature(
+        registries,
+        tools::register,
+        tools::commands::descriptors,
+    )?);
+    handles.extend(feature(
+        registries,
+        config::register,
+        config::commands::descriptors,
+    )?);
     handles.extend(projects::register(registries)?);
     handles.extend(script_trust::register(registries)?);
     handles.extend(devices::register(registries)?);
@@ -121,7 +145,11 @@ pub(crate) fn register_core(
         calendar::register,
         calendar::commands::descriptors,
     )?);
-    handles.extend(command_schema::register(registries)?);
+    handles.extend(feature(
+        registries,
+        command_schema::register,
+        command_schema::commands::descriptors,
+    )?);
     handles.extend(crate::commands::register_core(&registries.commands)?);
     Ok(handles)
 }
