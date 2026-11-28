@@ -66,6 +66,7 @@ Notation: `<NAME>` is required, `[NAME]` is optional, `[--flag]` is an optional 
 - `massorca workspace update <WORKSPACE> [--name <NAME>] [--comment <COMMENT>]`: Renames a workspace or sets its comment. A worktree's directory and branch keep their names.
 - `massorca workspace rename <WORKSPACE> <NEW_NAME> --from-generated [--expected-branch <BRANCH>]`: Renames a workspace whose name the service chose, and its unpublished branch. The folder keeps its name.
 - `massorca workspace check <WORKSPACE>`: Checks that a workspace's folder exists and is readable and, for a worktree, that git still lists it.
+- `massorca workspace sessions <WORKSPACE> [--stop]`: Lists a workspace's agent sessions and terminals, or with --stop ends every live run and terminal in it; the workspace itself stays.
 
 ### terminal
 
@@ -186,6 +187,7 @@ Notation: `<NAME>` is required, `[NAME]` is optional, `[--flag]` is an optional 
 - `massorca git push [REMOTE] [--force-with-lease <COMMIT>] [--workspace <WORKSPACE>]`: Pushes the branch to its upstream, creating it on the remote if needed. Never forces.
 - `massorca git remotes [--workspace <WORKSPACE>] [--project <PROJECT>]`: Lists the hosting provider, owner and repository of each network remote, and a fork's upstream.
 - `massorca git abort [--workspace <WORKSPACE>]`: Aborts the merge, rebase, cherry-pick or revert in progress.
+- `massorca git rebase-base [--refresh] [--workspace <WORKSPACE>]`: Rebases the branch onto its base; a conflict aborts the rebase and lists the files.
 - `massorca git watch [--workspace <WORKSPACE>] [--max-events <MAX_EVENTS>]`: Prints what changes in a workspace (working tree, index, HEAD, refs) until interrupted.
 - `massorca git diff [--workspace <WORKSPACE>] [--staged] [--head] [--from <REV>] [--to <REV>] [--limit <LIMIT>]`: Lists the files a comparison changes, with line counts.
 - `massorca git log [REVISION] [--workspace <WORKSPACE>] [--limit <LIMIT>] [--cursor <CURSOR>]`: Shows the history, newest first, a page at a time.
@@ -289,9 +291,10 @@ Notation: `<NAME>` is required, `[NAME]` is optional, `[--flag]` is an optional 
 
 - `massorca skills installed`: Lists the skills the agent tools and the registered projects keep on this host.
 - `massorca skills roots`: Lists the skill roots this host reads, and the roots it skipped and why.
-- `massorca skills preview <SKILL_ID> --agent <AGENTS>...`: Shows what placing a skill for agent tools would do. Changes nothing. `--agent` takes codex, claude, cursor, gemini, droid, continue, trae, grok, aug, muse, zcode.
-- `massorca skills place <SKILL_ID> --agent <AGENTS>...`: Copies a skill the agent tools keep into the chosen agents' folders, and records the copies. `--agent` takes codex, claude, cursor, gemini, droid, continue, trae, grok, aug, muse, zcode.
-- `massorca skills unplace <NAME> [--agent <AGENTS>]...`: Removes the copies MassOrca placed for a skill. A copy the user changed is kept. `--agent` takes codex, claude, cursor, gemini, droid, continue, trae, grok, aug, muse, zcode.
+- `massorca skills preview <SKILL_ID> --agent <AGENTS>... [--workspace <WORKSPACE>]`: Shows what placing a skill for agent tools would do. Changes nothing. `--agent` takes codex, claude, cursor, gemini, droid, continue, trae, grok, aug, muse, zcode.
+- `massorca skills place <SKILL_ID> --agent <AGENTS>... [--workspace <WORKSPACE>]`: Copies a skill the agent tools keep into the chosen agents' folders, and records the copies. `--agent` takes codex, claude, cursor, gemini, droid, continue, trae, grok, aug, muse, zcode.
+- `massorca skills unplace <NAME> [--agent <AGENTS>]... [--workspace <WORKSPACE>]`: Removes the copies MassOrca placed for a skill. A copy the user changed is kept. `--agent` takes codex, claude, cursor, gemini, droid, continue, trae, grok, aug, muse, zcode.
+- `massorca skills agents <NAME> [--add <ADD>]... [--drop <DROP>]... [--workspace <WORKSPACE>]`: Adds agents to, or drops agents from, a placed skill in one scope; the agents not named stay as they are. `--add` takes codex, claude, cursor, gemini, droid, continue, trae, grok, aug, muse, zcode. `--drop` takes codex, claude, cursor, gemini, droid, continue, trae, grok, aug, muse, zcode.
 - `massorca skills managed`: Lists the skills MassOrca placed on this host.
 - `massorca skills bundled list`: Lists the skills MassOrca ships, and whether each is placed on this host.
 - `massorca skills bundled install <NAME> [--agent <AGENTS>]...`: Places a skill MassOrca ships for the chosen agents; without --agent, for every agent folder on this host. `--agent` takes codex, claude, cursor, gemini, droid, continue, trae, grok, aug, muse, zcode.
