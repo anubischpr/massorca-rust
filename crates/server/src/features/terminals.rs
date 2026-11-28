@@ -1,6 +1,8 @@
 //! The terminal methods except the attach stream (capability `terminals/1`, decision 0035). Blocking manager calls run on the
 //! blocking pool; the attach stream lives in `terminal_attach`.
 
+pub(super) mod commands;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
