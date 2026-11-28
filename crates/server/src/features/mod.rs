@@ -182,7 +182,6 @@ pub(crate) fn register_core(
         command_schema::register,
         command_schema::commands::descriptors,
     )?);
-    handles.extend(crate::commands::register_core(&registries.commands)?);
     Ok(handles)
 }
 

@@ -3,8 +3,6 @@
 //! Each feature declares its descriptors beside it, in `features/<feature>/commands.rs`, and registers them with
 //! its methods at startup; nothing here lists the features.
 
-mod core_table;
-
 use serde_json::{Map, Value, json};
 
 use crate::context::Registries;
@@ -36,13 +34,6 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
 
 /// Command descriptors keyed by id.
 pub type CommandRegistry = Registry<CommandDescriptor>;
-
-/// Registers the core table, whose descriptors are not yet declared beside their feature, under the core owner.
-pub(crate) fn register_core(
-    registry: &CommandRegistry,
-) -> Result<Vec<RegistrationHandle>, RegistrationError> {
-    register(registry, core_table::core_commands())
-}
 
 /// Registers one feature's descriptors under the core owner. An id that is taken is refused with its name.
 pub(crate) fn register(
