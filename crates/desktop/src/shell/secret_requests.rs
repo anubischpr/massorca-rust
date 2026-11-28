@@ -98,7 +98,7 @@ impl Shell {
                 .vault_dialog
                 .as_ref()
                 .and_then(|dialog| dialog.request.as_deref());
-            let host = host_label_of_session(&state, session);
+            let host = host_label_of_session(state, session);
             session_secret_rows(
                 &state.secrets,
                 &state.projects,

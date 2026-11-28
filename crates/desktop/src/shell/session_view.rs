@@ -685,7 +685,7 @@ impl Shell {
             can_delegate: self.service.is_some()
                 && session.execution.state != TerminalState::Exited,
             host_unreachable: self.service.is_none(),
-            host_label: host_label_of_session(&self.store.read(cx).state(), &id),
+            host_label: host_label_of_session(self.store.read(cx).state(), &id),
             transcript,
         })
     }

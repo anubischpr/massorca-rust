@@ -380,7 +380,7 @@ impl Shell {
         let fixed_name = dialog
             .request
             .as_ref()
-            .and_then(|_| dialog.name_field.as_ref())
+            .and(dialog.name_field.as_ref())
             .map(|field| field.read(cx).text().to_owned());
         let scope = dialog.form.scope.clone();
         let (entries, projects) = {
