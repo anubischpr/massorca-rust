@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use crate::commands::{CommandDescriptor, command};
+use crate::commands::{CommandDescriptor, command, selector};
 
 pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
     vec![
@@ -30,6 +30,71 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             "List workspaces",
             "workspace.list",
             json!({ "type": "object", "properties": { "project": { "type": "string" } } }),
+        ),
+        command(
+            "workspace.show",
+            "Show a workspace",
+            "workspace.show",
+            selector("workspace"),
+        ),
+        command(
+            "workspace.current",
+            "Show the workspace that contains a directory",
+            "workspace.current",
+            json!({
+                "type": "object",
+                "required": ["path"],
+                "properties": { "path": { "type": "string" } }
+            }),
+        ),
+        command(
+            "workspace.rm",
+            "Remove a workspace",
+            "workspace.remove",
+            json!({
+                "type": "object",
+                "required": ["workspace"],
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "force": { "type": "boolean" },
+                    "allow_failed_archive": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
+            "workspace.update",
+            "Rename a workspace or set its comment",
+            "workspace.update",
+            json!({
+                "type": "object",
+                "required": ["workspace"],
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "name": { "type": "string" },
+                    "comment": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "workspace.rename",
+            "Rename a workspace whose name the service chose, and its branch",
+            "workspace.rename",
+            json!({
+                "type": "object",
+                "required": ["workspace", "name", "from_generated"],
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "name": { "type": "string" },
+                    "from_generated": { "type": "boolean" },
+                    "expected_branch": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "workspace.check",
+            "Check a workspace's folder and its git registration",
+            "workspace.check",
+            selector("workspace"),
         ),
     ]
 }

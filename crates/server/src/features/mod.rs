@@ -105,7 +105,11 @@ pub(crate) fn register_core(
         script_trust::register,
         script_trust::commands::descriptors,
     )?);
-    handles.extend(devices::register(registries)?);
+    handles.extend(feature(
+        registries,
+        devices::register,
+        devices::commands::descriptors,
+    )?);
     handles.extend(feature(
         registries,
         workspaces::register,
