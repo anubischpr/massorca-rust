@@ -680,7 +680,7 @@ mod tests {
             vec![with_usage(turn("t1", 1, wire::TurnState::Completed), usage)],
             None,
         );
-        let rows = transcript_rows(&completed);
+        let rows = transcript_rows(&completed, &[]);
         let [
             TranscriptRow::Turn {
                 state, usage: line, ..
@@ -707,7 +707,7 @@ mod tests {
             )],
             None,
         );
-        let rows = transcript_rows(&running);
+        let rows = transcript_rows(&running, &[]);
         let [
             TranscriptRow::Turn {
                 state, usage: line, ..
