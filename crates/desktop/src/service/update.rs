@@ -78,10 +78,18 @@ pub enum StoreUpdate {
     AgentChatOffered(bool),
     /// Whether the service offers a fast speed on `agent.start` (`agent-fast/1`), read on each connect.
     AgentFastOffered(bool),
+    /// Whether the service changes a session's model, effort and fast mode while it runs (`agent-options-live/1`).
+    AgentOptionsLiveOffered(bool),
     /// Whether the service makes a taken workspace name unique itself (`workspace-unique-name/1`), read on each connect.
     WorkspaceUniqueNameOffered(bool),
     /// Whether the service renames a name it chose (`workspace-rename/1`), read on each connect.
     WorkspaceRenameOffered(bool),
+    /// Whether the service registers a project's own checkout as a workspace (`workspace-in-place/1`), read on each connect.
+    WorkspaceInPlaceOffered(bool),
+    /// Whether the service lists a project's local branches without a workspace (`git-project-branches/1`), read on each connect.
+    GitProjectBranchesOffered(bool),
+    /// Whether the service turns a folder project into a git project (`project-init-git/1`), read on each connect.
+    ProjectInitGitOffered(bool),
     /// Whether the service offers git sync (`git/1`): the Source control panel's Fetch, Pull and Push.
     GitSyncOffered(bool),
     /// Whether the service offers `projects/1`: Remove project and the project's base branch.
@@ -327,11 +335,21 @@ pub struct StoreState {
     pub agent_chat: bool,
     /// Whether the service offers a fast speed (`agent-fast/1`); without it Fast is off, with its reason.
     pub agent_fast: bool,
+    /// Whether the service offers `agent.set_options` (`agent-options-live/1`); without it a session has no picker.
+    pub agent_options_live: bool,
     /// Whether the service makes a taken workspace name unique itself (`workspace-unique-name/1`); without it a derived
     /// name is retried with a suffix on the client.
     pub workspace_unique_name: bool,
     /// Whether the service renames a name it chose (`workspace-rename/1`); without it a derived name is not marked as renamable.
     pub workspace_rename: bool,
+    /// Whether the service registers a project's own checkout as a workspace (`workspace-in-place/1`); without it the
+    /// "New worktree" switch stays on.
+    pub workspace_in_place: bool,
+    /// Whether the service lists a project's local branches without a workspace (`git-project-branches/1`).
+    pub git_project_branches: bool,
+    /// Whether the service turns a folder project into a git project (`project-init-git/1`), so the No Git warning
+    /// offers Initialize Git.
+    pub project_init_git: bool,
     /// Whether the service offers git sync (`git/1`), so the panel draws Fetch, Pull and Push.
     pub git_sync: bool,
     /// Whether the service offers `projects/1`, so the Project sidebar offers project edits.
@@ -391,8 +409,12 @@ impl Default for StoreState {
             agent_options: false,
             agent_chat: false,
             agent_fast: false,
+            agent_options_live: false,
             workspace_unique_name: false,
             workspace_rename: false,
+            workspace_in_place: false,
+            git_project_branches: false,
+            project_init_git: false,
             git_sync: false,
             project_edits: false,
             agent_archive: false,
@@ -507,10 +529,14 @@ impl StoreState {
             StoreUpdate::AgentOptionsOffered(offered) => self.agent_options = offered,
             StoreUpdate::AgentChatOffered(offered) => self.agent_chat = offered,
             StoreUpdate::AgentFastOffered(offered) => self.agent_fast = offered,
+            StoreUpdate::AgentOptionsLiveOffered(offered) => self.agent_options_live = offered,
             StoreUpdate::WorkspaceUniqueNameOffered(offered) => {
                 self.workspace_unique_name = offered;
             }
             StoreUpdate::WorkspaceRenameOffered(offered) => self.workspace_rename = offered,
+            StoreUpdate::WorkspaceInPlaceOffered(offered) => self.workspace_in_place = offered,
+            StoreUpdate::GitProjectBranchesOffered(offered) => self.git_project_branches = offered,
+            StoreUpdate::ProjectInitGitOffered(offered) => self.project_init_git = offered,
             StoreUpdate::GitSyncOffered(offered) => self.git_sync = offered,
             StoreUpdate::ProjectEditsOffered(offered) => self.project_edits = offered,
             StoreUpdate::AgentArchiveOffered(offered) => self.agent_archive = offered,
@@ -1023,6 +1049,14 @@ pub(crate) mod fixtures {
     pub fn base_agent_mode_set() -> massorca_protocol::methods::agents::AgentModeSet {
         massorca_protocol::methods::agents::AgentModeSet {
             applied: massorca_protocol::methods::agents::ModeApplied::NextResume,
+            session: crate::service::fixtures::base_agent_session(),
+        }
+    }
+
+    /// An `agent.set_options` answer that changed nothing; tests set the options they apply.
+    pub fn base_agent_options_set() -> massorca_protocol::methods::agents::AgentOptionsSet {
+        massorca_protocol::methods::agents::AgentOptionsSet {
+            applied: massorca_protocol::methods::agents::OptionsApplied::default(),
             session: crate::service::fixtures::base_agent_session(),
         }
     }
@@ -1938,6 +1972,14 @@ mod tests {
         );
         state.apply(StoreUpdate::AgentOptionsOffered(true), Instant::now());
         assert!(state.agent_options);
+    }
+
+    #[test]
+    fn the_store_holds_whether_the_service_offers_live_agent_options() {
+        let mut state = StoreState::default();
+        assert!(!state.agent_options_live, "no read yet: no session picker");
+        state.apply(StoreUpdate::AgentOptionsLiveOffered(true), Instant::now());
+        assert!(state.agent_options_live);
     }
 
     #[test]

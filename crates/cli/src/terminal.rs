@@ -432,7 +432,7 @@ fn path_source_text(source: TerminalPathSource) -> &'static str {
     }
 }
 
-fn terminal_table(terminals: &[Terminal]) -> Vec<String> {
+pub fn terminal_table(terminals: &[Terminal]) -> Vec<String> {
     let rows = terminals
         .iter()
         .map(|terminal| {
