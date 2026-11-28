@@ -61,140 +61,67 @@ pub(crate) fn sees_account_details(principal: &Principal) -> bool {
     authorize(principal, Permission::Workspace).is_ok()
 }
 
-/// Registers every core feature and returns the handles that keep them offered.
+/// How a feature registers its capabilities and methods.
+type Register = fn(&Registries) -> Result<Vec<RegistrationHandle>, ServiceError>;
+
+/// The command descriptors a feature declares beside it, in `<feature>/commands.rs`.
+type Descriptors = fn() -> Vec<CommandDescriptor>;
+
+/// Every core feature in registration order, with its descriptors. A new feature adds one row here.
+const FEATURES: &[(Register, Descriptors)] = &[
+    (service::register, service::commands::descriptors),
+    (events::register, events::commands::descriptors),
+    (host::register, host::commands::descriptors),
+    (usage::register, usage::commands::descriptors),
+    (tools::register, tools::commands::descriptors),
+    (config::register, config::commands::descriptors),
+    (projects::register, projects::commands::descriptors),
+    (script_trust::register, script_trust::commands::descriptors),
+    (devices::register, devices::commands::descriptors),
+    (workspaces::register, workspaces::commands::descriptors),
+    (terminals::register, terminals::commands::descriptors),
+    (
+        terminal_attach::register,
+        terminal_attach::commands::descriptors,
+    ),
+    (agents::register, agents::commands::descriptors),
+    (agent_chat::register, agent_chat::commands::descriptors),
+    (extensions::register, extensions::commands::descriptors),
+    (extension_points::register, no_descriptors),
+    (skills::register, skills::commands::descriptors),
+    (skill_placement::register, no_descriptors),
+    (
+        hosted_services::register,
+        hosted_services::commands::descriptors,
+    ),
+    (git::register, git::commands::descriptors),
+    (secrets::register, secrets::commands::descriptors),
+    (teams::register, teams::commands::descriptors),
+    (automations::register, automations::commands::descriptors),
+    (calendar::register, calendar::commands::descriptors),
+    (
+        command_schema::register,
+        command_schema::commands::descriptors,
+    ),
+];
+
+/// Registers every core feature, its capabilities and methods and then its descriptors, and returns the handles
+/// that keep them offered.
 pub(crate) fn register_core(
     registries: &Registries,
 ) -> Result<Vec<RegistrationHandle>, ServiceError> {
-    let mut handles = feature(
-        registries,
-        service::register,
-        service::commands::descriptors,
-    )?;
-    handles.extend(feature(
-        registries,
-        events::register,
-        events::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        host::register,
-        host::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        usage::register,
-        usage::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        tools::register,
-        tools::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        config::register,
-        config::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        projects::register,
-        projects::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        script_trust::register,
-        script_trust::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        devices::register,
-        devices::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        workspaces::register,
-        workspaces::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        terminals::register,
-        terminals::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        terminal_attach::register,
-        terminal_attach::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        agents::register,
-        agents::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        agent_chat::register,
-        agent_chat::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        extensions::register,
-        extensions::commands::descriptors,
-    )?);
-    handles.extend(extension_points::register(registries)?);
-    handles.extend(feature(
-        registries,
-        skills::register,
-        skills::commands::descriptors,
-    )?);
-    handles.extend(skill_placement::register(registries)?);
-    handles.extend(feature(
-        registries,
-        hosted_services::register,
-        hosted_services::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        git::register,
-        git::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        secrets::register,
-        secrets::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        teams::register,
-        teams::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        automations::register,
-        automations::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        calendar::register,
-        calendar::commands::descriptors,
-    )?);
-    handles.extend(feature(
-        registries,
-        command_schema::register,
-        command_schema::commands::descriptors,
-    )?);
+    let mut handles = Vec::new();
+    for (register, descriptors) in FEATURES {
+        handles.extend(register(registries)?);
+        handles.extend(crate::commands::register(
+            &registries.commands,
+            descriptors(),
+        )?);
+    }
     Ok(handles)
 }
 
-/// Registers one feature: its capabilities and methods, then the command descriptors declared beside it.
-fn feature(
-    registries: &Registries,
-    register: fn(&Registries) -> Result<Vec<RegistrationHandle>, ServiceError>,
-    descriptors: fn() -> Vec<CommandDescriptor>,
-) -> Result<Vec<RegistrationHandle>, ServiceError> {
-    let mut handles = register(registries)?;
-    handles.extend(crate::commands::register(
-        &registries.commands,
-        descriptors(),
-    )?);
-    Ok(handles)
+/// The descriptors of a feature whose methods run from another feature's commands.
+fn no_descriptors() -> Vec<CommandDescriptor> {
+    Vec::new()
 }
