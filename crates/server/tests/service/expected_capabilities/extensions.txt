@@ -1,0 +1,4 @@
+extensions/1
+extensions-rollback/1
+extensions-programs/1
+extensions-log/1
