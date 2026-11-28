@@ -3,7 +3,9 @@
 mod actions;
 mod add_host;
 mod app_theme;
+mod automations;
 mod bring_back;
+mod calendar;
 mod canvas;
 mod close_confirm;
 mod debug_focus;
@@ -34,6 +36,7 @@ mod session_child_wait;
 mod session_grid;
 mod session_rename;
 mod session_view;
+mod setting_rows;
 mod settings;
 mod settings_remove_dialog;
 mod settings_secret_dialog;
@@ -150,6 +153,8 @@ mod session_menu_tests;
 mod session_secret_card_tests;
 #[cfg(test)]
 mod session_view_tests;
+#[cfg(test)]
+mod setting_rows_tests;
 #[cfg(test)]
 mod settings_git_tests;
 #[cfg(test)]
@@ -349,6 +354,16 @@ pub struct Shell {
     marketplace_pick: marketplace::HostPick,
     /// The hosts the Marketplace's picker offers, in its order.
     marketplace_offers: Vec<crate::model::marketplace::HostTarget>,
+    /// The Automations page's list, editor target, delete question and notice (decision 0123).
+    automations: crate::model::automations::AutomationsState,
+    /// The automation editor's fields, while it is open.
+    automation_editor: Option<automations::AutomationEditor>,
+    /// Whether a read of the automations is on its way to the service.
+    automations_loading: bool,
+    /// The Calendar page's week, mode, Show done switch and last answer (decision 0124).
+    calendar: crate::model::calendar::CalendarState,
+    /// Whether the Calendar was on screen at the last render, so opening it reads the week again.
+    calendar_on_screen: bool,
     /// The Marketplace's host picker, and the subscription that picks the host chosen in it.
     marketplace_host_select: Entity<SelectView>,
     _marketplace_host_changes: Subscription,
@@ -356,6 +371,10 @@ pub struct Shell {
     marketplace_skills_request: u64,
     /// Whether the Skills section's "Where MassOrca looked" report is open.
     marketplace_roots_open: bool,
+    /// The request number of the newest placement call; only its answer is shown.
+    marketplace_placement_request: u64,
+    /// The placement the owner must confirm in the Skills section, if one is open.
+    marketplace_placement_review: Option<marketplace::PlacementReview>,
     /// The terminal views of the Work panel, by terminal id; a view exists while its pane does.
     terminal_views: BTreeMap<String, work_panel::TerminalView>,
     /// The terminal of the open remote session, attached over its paired host's own connection (STAT-16).
@@ -390,8 +409,10 @@ pub struct Shell {
     applied_status_items: Vec<crate::model::status_items::StatusItem>,
     /// Follows the operating system's appearance, which the `system` choice shows.
     _appearance_changes: Subscription,
-    /// The projects the Sidebar shows collapsed. Kept for the app run only.
+    /// The projects the Sidebar shows collapsed; saved in the UI state (SET-02).
     collapsed_projects: BTreeSet<String>,
+    /// The last refused write of a live Settings row, as `(key, the service's sentence)` (SET-01).
+    setting_notice: Option<(String, String)>,
 }
 
 impl Shell {
@@ -436,6 +457,11 @@ impl Shell {
     /// Opens the Activity rail mode the last run left (SET-02); called before the first frame.
     pub fn restore_mode(&mut self, mode: crate::model::navigation::Mode) {
         self.model.restore_mode(mode);
+    }
+
+    /// Folds the projects the last run left folded in the Sidebar (SET-02); called before the first frame.
+    pub fn restore_collapsed_projects(&mut self, collapsed: BTreeSet<String>) {
+        self.collapsed_projects = collapsed;
     }
 
     fn with_store(
@@ -504,6 +530,7 @@ impl Shell {
             if let Some(teams) = store.read(cx).teams() {
                 shell.model.refresh_teams(teams);
             }
+            shell.follow_bot_skills(cx);
             if !store.read(cx).is_sample() {
                 let state = store.read(cx).state();
                 shell.marketplace.follow_agent_kinds(&state.agent_kinds);
@@ -533,14 +560,26 @@ impl Shell {
             }
             cx.notify();
         });
-        // Every change is checked for the open regions and rail mode, so the next start opens the same ones.
+        // Every change is checked for the open regions, rail mode and folded projects, so the next start opens the same.
         cx.observe_self(|shell, cx| {
             let open = shell.model.regions().open().to_vec();
             let mode = shell.model.navigation().mode;
+            let collapsed = shell.collapsed_projects.clone();
             ui_state::remember(cx, |state| {
                 state.open_regions = open;
                 state.mode = mode;
+                state.collapsed_projects = collapsed;
             });
+        })
+        .detach();
+        cx.observe_window_activation(window, |shell, window, cx| {
+            if window.is_window_active() {
+                shell.fetch_on_focus(cx);
+            }
+        })
+        .detach();
+        cx.observe_window_bounds(window, |_, window, cx| {
+            ui_state::remember_window(cx, ui_state::WindowLayout::of(window.window_bounds()));
         })
         .detach();
         let rail = RailState::new(snapshot.usage.len(), cx);
@@ -728,10 +767,22 @@ impl Shell {
                 ui_state::saved_marketplace_host(cx).unwrap_or_default(),
             ),
             marketplace_offers: vec![crate::model::marketplace::HostTarget::Local],
+            automations: Default::default(),
+            automation_editor: None,
+            automations_loading: false,
+            calendar: {
+                let mut calendar =
+                    crate::model::calendar::CalendarState::new(crate::model::calendar::today());
+                calendar.set_show_done(ui_state::saved_calendar_show_done(cx));
+                calendar
+            },
+            calendar_on_screen: false,
             marketplace_host_select,
             _marketplace_host_changes: marketplace_host_changes,
             marketplace_skills_request: 0,
             marketplace_roots_open: false,
+            marketplace_placement_request: 0,
+            marketplace_placement_review: None,
             terminal_views: BTreeMap::new(),
             remote_terminal: None,
             work_panel_size: Rc::default(),
@@ -750,6 +801,7 @@ impl Shell {
             applied_status_items: crate::model::status_items::StatusItem::ALL.to_vec(),
             _appearance_changes: appearance_changes,
             collapsed_projects: BTreeSet::new(),
+            setting_notice: None,
         }
     }
 
@@ -910,6 +962,8 @@ impl Render for Shell {
         self.model
             .set_window_width(f32::from(window.viewport_size().width));
         self.drive_debug_page(window, cx);
+        self.ensure_automations_loaded(cx);
+        self.ensure_calendar_loaded(cx);
         self.focus_started_terminal(window, cx);
         self.focus_started_chat(window, cx);
         self.focus_session_rename(window, cx);
@@ -1012,6 +1066,8 @@ impl Render for Shell {
                 crate::model::git_availability::git_row(state.service_git.as_ref())
             },
             request_notice: self.request_notice.clone(),
+            config: self.store.read(cx).state().config.clone(),
+            setting_notice: self.setting_notice.clone(),
         };
         let pairing = pairing::PairingFrame {
             state: self.pairing.clone(),
@@ -1053,6 +1109,10 @@ impl Render for Shell {
             &self.zones,
             canvas::PageFrames {
                 settings,
+                automations: (self.model.canvas() == Canvas::Page(Page::Automations))
+                    .then(|| self.automations_frame(&shell)),
+                calendar: (self.model.canvas() == Canvas::Page(Page::Calendar))
+                    .then(|| self.calendar_frame(&shell)),
                 start,
                 home,
                 setup_rows,
@@ -1215,6 +1275,15 @@ impl Render for Shell {
             .team_confirm
             .as_ref()
             .map(|confirm| teams::team_confirm_view(confirm, &shell, cx));
+        let automation_editor = self
+            .automation_editor
+            .as_ref()
+            .map(|editor| automations::editor_dialog(editor, &shell, cx));
+        let automation_delete = self
+            .automations
+            .delete_target()
+            .and_then(|id| self.automations.find(id))
+            .map(|automation| automations::delete_dialog(&automation.name, &shell, &theme));
         let team_menu = self
             .team_menu
             .as_ref()
@@ -1341,6 +1410,8 @@ impl Render for Shell {
             .when_some(receiver_menu, |el, menu| el.child(menu))
             .when_some(filter_menu, |el, menu| el.child(menu))
             .when_some(team_dialog, |el, dialog| el.child(dialog))
+            .when_some(automation_editor, |el, dialog| el.child(dialog))
+            .when_some(automation_delete, |el, dialog| el.child(dialog))
             .when_some(team_confirm, |el, dialog| el.child(dialog))
             .when_some(routine_confirm, |el, dialog| el.child(dialog))
             .when_some(revoke, |el, dialog| el.child(dialog))

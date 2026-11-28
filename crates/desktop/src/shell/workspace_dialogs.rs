@@ -108,6 +108,11 @@ pub(super) enum MenuTarget {
     StartProject(Vec<Option<ProjectMenuChoice>>),
     /// The project menu of the start page with no workspace: chosen to create the workspace in.
     HomeProject(Vec<Option<ProjectMenuChoice>>),
+    /// A Marketplace item card's More menu: the item and its rows.
+    MarketplaceItem {
+        item: crate::model::marketplace::MarketplaceItemId,
+        rows: Vec<crate::model::marketplace::ItemMenuId>,
+    },
 }
 
 #[derive(Debug)]
@@ -641,6 +646,7 @@ impl Shell {
             ProjectIconChoice::Lucide(name) => self.set_add_project_icon(
                 Some(massorca_protocol::methods::projects::ProjectIcon::Lucide {
                     name: name.to_owned(),
+                    color: None,
                 }),
                 cx,
             ),
@@ -796,6 +802,11 @@ impl Shell {
                 // A row that is off, such as "No project" before the service offers it, stands for nothing.
                 None => {}
             },
+            MenuTarget::MarketplaceItem { item, rows } => {
+                if let Some(action) = rows.get(row).copied() {
+                    self.run_item_menu(item, action, cx);
+                }
+            }
         }
     }
 
