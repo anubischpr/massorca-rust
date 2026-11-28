@@ -95,10 +95,22 @@ pub(crate) fn register_core(
         config::register,
         config::commands::descriptors,
     )?);
-    handles.extend(projects::register(registries)?);
-    handles.extend(script_trust::register(registries)?);
+    handles.extend(feature(
+        registries,
+        projects::register,
+        projects::commands::descriptors,
+    )?);
+    handles.extend(feature(
+        registries,
+        script_trust::register,
+        script_trust::commands::descriptors,
+    )?);
     handles.extend(devices::register(registries)?);
-    handles.extend(workspaces::register(registries)?);
+    handles.extend(feature(
+        registries,
+        workspaces::register,
+        workspaces::commands::descriptors,
+    )?);
     handles.extend(terminals::register(registries)?);
     handles.extend(terminal_attach::register(registries)?);
     handles.extend(agents::register(registries)?);

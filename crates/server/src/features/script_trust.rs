@@ -3,6 +3,8 @@
 //! when the owner trusted its exact content: the store keeps one SHA-256 per project and kind, so changed content needs
 //! trust again.
 
+pub(super) mod commands;
+
 use std::path::{Path, PathBuf};
 
 use massorca_core_extensions::source::sha256_hex;
