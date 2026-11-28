@@ -130,7 +130,11 @@ pub(crate) fn register_core(
         agents::register,
         agents::commands::descriptors,
     )?);
-    handles.extend(agent_chat::register(registries)?);
+    handles.extend(feature(
+        registries,
+        agent_chat::register,
+        agent_chat::commands::descriptors,
+    )?);
     handles.extend(feature(
         registries,
         extensions::register,

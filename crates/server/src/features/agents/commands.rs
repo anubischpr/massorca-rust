@@ -296,5 +296,69 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 "properties": { "workspace": { "type": "string" }, "session": { "type": "string" } }
             }),
         ),
+        command(
+            "agent.delegate",
+            "Start a child session for a parent session",
+            "agent.delegate",
+            json!({
+                "type": "object",
+                "required": ["parent", "prompt"],
+                "properties": {
+                    "parent": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "name": { "type": "string" },
+                    "read_only": { "type": "boolean" },
+                    "request_id": { "type": "string" },
+                    "permission_mode": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.tree",
+            "Show an agent session's delegation tree",
+            "agent.tree",
+            selector("session"),
+        ),
+        command(
+            "agent.bring-back",
+            "Merge a finished child session back into its parent",
+            "agent.bring_back",
+            json!({
+                "type": "object",
+                "required": ["child"],
+                "properties": {
+                    "child": { "type": "string" },
+                    "merge": { "type": "boolean" },
+                    "prompt": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
+            "agent.attach",
+            "Attach to an agent session's terminal",
+            "agent.show",
+            selector("session"),
+        ),
+        command(
+            "agent.credentials.import",
+            "Copy an agent kind's login files into this profile",
+            "agent.credentials.import",
+            json!({
+                "type": "object",
+                "required": ["kind", "from"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "from": { "type": "string" },
+                    "replace": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
+            "agent.credentials.show",
+            "Show an agent kind's credential home in this profile",
+            "agent.credentials.show",
+            selector("kind"),
+        ),
     ]
 }
