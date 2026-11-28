@@ -2,6 +2,8 @@
 //! handlers run its blocking calls on the blocking pool. `core-agents` announces every status change; the service
 //! turns each into `agent.changed` on the event bus and an item for `agent.watch` (0052).
 
+pub(super) mod commands;
+
 use std::path::Path;
 
 use massorca_core_agents::oneshot::{TitleRequest, title_timeout};

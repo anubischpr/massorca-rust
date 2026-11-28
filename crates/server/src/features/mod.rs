@@ -125,7 +125,11 @@ pub(crate) fn register_core(
         terminal_attach::register,
         terminal_attach::commands::descriptors,
     )?);
-    handles.extend(agents::register(registries)?);
+    handles.extend(feature(
+        registries,
+        agents::register,
+        agents::commands::descriptors,
+    )?);
     handles.extend(agent_chat::register(registries)?);
     handles.extend(feature(
         registries,
