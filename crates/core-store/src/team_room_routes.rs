@@ -108,6 +108,15 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// Every route still waiting for its query, oldest first, for the sweep that recovers routes a crash left open.
+    pub fn open_team_room_routes(&self) -> Result<Vec<TeamRoomRouteRow>, StoreError> {
+        self.query_all(
+            &format!("{SELECT_ROUTE} WHERE state = 'open' ORDER BY created_at, rowid"),
+            params![],
+            route_from_row,
+        )
+    }
+
     /// Makes the posted line `id` a conversation of `bot_id` whose reply is open; `false` when it already is one.
     pub fn open_team_room_reply(&self, id: &str, bot_id: Option<&str>) -> Result<bool, StoreError> {
         let changed = self.lock().execute(

@@ -93,3 +93,26 @@ fn a_posted_line_opens_as_a_conversation_once() {
     let row = store.get_team_room_message(&line.id).unwrap().unwrap();
     assert_eq!(row.reply_state.as_deref(), Some("open"));
 }
+
+#[test]
+fn the_open_routes_are_listed_oldest_first_and_a_settled_one_is_not() {
+    let store = store();
+    let alpha = team(&store);
+    let first = person_line(&store, &alpha.id);
+    let second = person_line(&store, &alpha.id);
+    store
+        .insert_team_room_route(&TeamRoomRouteRow::open(&second.id, &alpha.id, true, false, 9))
+        .unwrap();
+    store
+        .insert_team_room_route(&TeamRoomRouteRow::open(&first.id, &alpha.id, true, false, 4))
+        .unwrap();
+    let open: Vec<String> = store
+        .open_team_room_routes()
+        .unwrap()
+        .into_iter()
+        .map(|route| route.message_id)
+        .collect();
+    assert_eq!(open, [first.id.clone(), second.id.clone()]);
+    store.settle_team_room_route(&first.id).unwrap();
+    assert_eq!(store.open_team_room_routes().unwrap().len(), 1);
+}
