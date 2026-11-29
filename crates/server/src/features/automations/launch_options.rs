@@ -2,6 +2,8 @@
 //! them, the rule that reuse needs an existing workspace and no extra arguments, and the refusal of a run whose reused
 //! session has ended. Argument values never reach a message or a log: a refusal names the rule, not the value.
 
+use std::path::{Component, Path};
+
 use massorca_core_agents::Agents;
 use massorca_core_store::{AutomationRow, Store, destination};
 use massorca_protocol::methods::terminals::TerminalState;
@@ -78,6 +80,64 @@ fn check_value(value: &str) -> Result<(), ErrorBody> {
         return Err(invalid("an extra argument flag needs its value"));
     }
     Ok(())
+}
+
+/// Checks each `--add-dir` folder: it must lie inside the run's workspace or the automation's project once links are
+/// resolved, and a `..` part is refused outright (AUTO-06). A relative folder is taken from the workspace, where the agent
+/// starts. Call after [`check_extra_args`].
+pub(super) fn check_add_dirs(
+    args: &[String],
+    workspace: &Path,
+    project: &Path,
+) -> Result<(), ErrorBody> {
+    for (flag, value) in flag_pairs(args) {
+        if flag == "--add-dir" && !inside_a_folder(Path::new(value), workspace, project) {
+            return Err(invalid(
+                "an --add-dir folder must lie inside the automation's project or its workspace",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The flag and value pairs of `args`, in order. Call after [`check_extra_args`], which gives each flag its value.
+fn flag_pairs(args: &[String]) -> Vec<(&str, &str)> {
+    let mut pairs = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.split_once('=') {
+            Some(pair) => pairs.push(pair),
+            None => {
+                if let Some(value) = rest.next() {
+                    pairs.push((arg.as_str(), value.as_str()));
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// Whether `value` names a folder, once links are resolved, inside `workspace` or `project`.
+fn inside_a_folder(value: &Path, workspace: &Path, project: &Path) -> bool {
+    if value.components().any(|part| part == Component::ParentDir) {
+        return false;
+    }
+    let candidate = if value.is_absolute() {
+        value.to_path_buf()
+    } else {
+        workspace.join(value)
+    };
+    // A folder that does not exist, or a link that cannot be followed, is not inside anything.
+    let Ok(folder) = candidate.canonicalize() else {
+        return false;
+    };
+    if !folder.is_dir() {
+        return false;
+    }
+    [workspace, project]
+        .into_iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| folder.starts_with(root))
 }
 
 /// The extra arguments a stored automation keeps. A value the store cannot read is none, so the run starts plainly.
@@ -179,7 +239,11 @@ mod tests {
     use massorca_core_store::{AutomationRow, destination};
     use massorca_protocol::codes;
 
-    use super::{Previous, SESSION_GONE, check_extra_args, check_reuse, gate, stored_args};
+    use std::path::Path;
+
+    use super::{
+        Previous, SESSION_GONE, check_add_dirs, check_extra_args, check_reuse, gate, stored_args,
+    };
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| (*arg).to_owned()).collect()
@@ -261,5 +325,73 @@ mod tests {
         let error = check_reuse(true, "existing_workspace", true).unwrap_err();
         assert_eq!(error.code, codes::AUTOMATION_REUSE_INVALID);
         assert!(check_reuse(true, "existing_workspace", false).is_ok());
+    }
+
+    fn add_dir_allowed(list: &[&str], workspace: &Path, project: &Path) -> bool {
+        check_add_dirs(&args(list), workspace, project).is_ok()
+    }
+
+    #[test]
+    fn an_add_dir_folder_must_lie_inside_the_workspace_or_the_project() {
+        let root = tempfile::tempdir().expect("a temporary folder");
+        let project = root.path().join("app");
+        let workspace = project.join("worktree");
+        let shared = project.join("shared");
+        let outside = root.path().join("outside");
+        for folder in [workspace.join("sub"), shared.clone(), outside.clone()] {
+            std::fs::create_dir_all(folder).expect("folder made");
+        }
+        std::fs::write(workspace.join("file.txt"), "text").expect("file made");
+        let shared_text = shared.to_str().expect("utf-8 path");
+        let outside_text = outside.to_str().expect("utf-8 path");
+        assert!(add_dir_allowed(&["--add-dir", "sub"], &workspace, &project));
+        assert!(add_dir_allowed(&["--add-dir=sub"], &workspace, &project));
+        assert!(add_dir_allowed(
+            &["--add-dir", shared_text],
+            &workspace,
+            &project
+        ));
+        assert!(!add_dir_allowed(
+            &["--add-dir", outside_text],
+            &workspace,
+            &project
+        ));
+        assert!(!add_dir_allowed(
+            &["--add-dir", "../outside"],
+            &workspace,
+            &project
+        ));
+        assert!(!add_dir_allowed(
+            &["--add-dir", "../worktree/sub"],
+            &workspace,
+            &project
+        ));
+        assert!(!add_dir_allowed(
+            &["--add-dir", "missing"],
+            &workspace,
+            &project
+        ));
+        assert!(!add_dir_allowed(
+            &["--add-dir", "file.txt"],
+            &workspace,
+            &project
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_add_dir_link_that_leaves_the_folders_is_refused() {
+        let root = tempfile::tempdir().expect("a temporary folder");
+        let project = root.path().join("app");
+        let workspace = project.join("worktree");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&workspace).expect("workspace made");
+        std::fs::create_dir_all(&outside).expect("outside made");
+        std::os::unix::fs::symlink(&outside, workspace.join("escape")).expect("link made");
+        assert!(!add_dir_allowed(
+            &["--add-dir", "escape"],
+            &workspace,
+            &project
+        ));
     }
 }

@@ -4,6 +4,7 @@
 //! agent's default permission mode.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use massorca_core_agents::{Agents, SecretGrant};
 use massorca_core_store::{AutomationRow, AutomationRunRow, Store, destination, now_ms};
@@ -14,7 +15,9 @@ use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams};
 use massorca_protocol::{ErrorBody, codes};
 
 use super::completion::settle_session;
-use super::launch_options::{Previous, previous_session, stored_args};
+use super::launch_options::{
+    Previous, check_add_dirs, check_extra_args, previous_session, stored_args,
+};
 use crate::features::teams::worktree_name;
 
 /// Why a run receives no vault secrets: an automation records no host-admin creator.
@@ -102,28 +105,52 @@ fn start(
         Previous::Ended(session) => Some(session),
         Previous::None => None,
     };
+    let args = launch_args(automation, &workspace, &project)?;
     let session = agents.start(
-        AgentStartParams {
-            workspace: Some(workspace.id.clone()),
-            kind: automation.agent_kind.clone(),
-            prompt: Some(automation.prompt.clone()),
-            args: stored_args(automation.extra_args.as_deref()),
-            env: BTreeMap::new(),
-            read_only: false,
-            title: Some(automation.name.clone()),
-            cols: None,
-            rows: None,
-            // A retry of this run finds its session instead of starting a second one.
-            request_id: Some(format!("{RUN_REQUEST_PREFIX}{}", run.id)),
-            permission_mode: None,
-            model: None,
-            fast: None,
-            effort: None,
-        },
+        start_params(automation, &workspace.id, run, args),
         SecretGrant::Withhold(WITHHELD),
     )?;
     let made = made.then(|| workspace.id.clone());
     Ok((session.id, workspace.id, made, fallback))
+}
+
+/// The extra arguments a fresh run starts its agent with, checked again at start: a value stored before a rule changed is
+/// refused here, and `--add-dir` must name a folder inside the run's workspace or the project (AUTO-06).
+fn launch_args(
+    automation: &AutomationRow,
+    workspace: &Workspace,
+    project: &Project,
+) -> Result<Vec<String>, ErrorBody> {
+    let args = stored_args(automation.extra_args.as_deref());
+    check_extra_args(&automation.agent_kind, &args)?;
+    check_add_dirs(&args, Path::new(&workspace.path), Path::new(&project.path))?;
+    Ok(args)
+}
+
+/// The request a run's agent start sends: the automation's prompt and agent, with its extra arguments after the agent's own.
+fn start_params(
+    automation: &AutomationRow,
+    workspace_id: &str,
+    run: &AutomationRunRow,
+    args: Vec<String>,
+) -> AgentStartParams {
+    AgentStartParams {
+        workspace: Some(workspace_id.to_owned()),
+        kind: automation.agent_kind.clone(),
+        prompt: Some(automation.prompt.clone()),
+        args,
+        env: BTreeMap::new(),
+        read_only: false,
+        title: Some(automation.name.clone()),
+        cols: None,
+        rows: None,
+        // A retry of this run finds its session instead of starting a second one.
+        request_id: Some(format!("{RUN_REQUEST_PREFIX}{}", run.id)),
+        permission_mode: None,
+        model: None,
+        fast: None,
+        effort: None,
+    }
 }
 
 /// Where the automation's runs work, and whether this call made it: its destination's workspace, a worktree made for
@@ -249,7 +276,9 @@ fn folder(workspaces: &Workspaces, project: &Project) -> Result<(Workspace, bool
 
 #[cfg(test)]
 mod tests {
-    use super::id_tail;
+    use massorca_core_store::{AutomationRow, AutomationRunRow};
+
+    use super::{id_tail, start_params, stored_args};
     use crate::features::teams::worktree_name;
 
     #[test]
@@ -257,5 +286,23 @@ mod tests {
         let tail = id_tail("0192f3a4-7b1c-7e2d-9f00-1a2b3c4d5e6f");
         assert_eq!(tail, "4d5e6f");
         assert_eq!(worktree_name("Morning PRs", &tail), "morning-prs-4d5e6f");
+    }
+
+    #[test]
+    fn the_stored_extra_arguments_reach_the_agent_start() {
+        let automation = AutomationRow {
+            agent_kind: "claude".to_owned(),
+            extra_args: Some(r#"["--model","sonnet","--effort=high"]"#.to_owned()),
+            ..AutomationRow::default()
+        };
+        let run = AutomationRunRow {
+            id: "run-1".to_owned(),
+            ..AutomationRunRow::default()
+        };
+        let args = stored_args(automation.extra_args.as_deref());
+        let params = start_params(&automation, "ws-1", &run, args);
+        assert_eq!(params.args, ["--model", "sonnet", "--effort=high"]);
+        assert_eq!(params.workspace.as_deref(), Some("ws-1"));
+        assert_eq!(params.request_id.as_deref(), Some("automation.run:run-1"));
     }
 }
