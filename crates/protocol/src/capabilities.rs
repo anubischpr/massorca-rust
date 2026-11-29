@@ -10,6 +10,9 @@ pub const PROJECT_INIT_GIT: &str = "project-init-git/1";
 pub const PROJECT_UPDATE: &str = "project-update/1";
 /// The colour of a Lucide project icon (`ProjectIcon::Lucide` `color`): an older service would drop it silently.
 pub const PROJECT_ICON_COLOR: &str = "project-icon-color/1";
+/// `refresh_icon` on `project.update`: the project's icon is detected again, from its files and then its GitHub owner's
+/// avatar (decision 0182). An older service would ignore the flag and keep the icon.
+pub const PROJECT_ICON_REFRESH: &str = "project-icon-refresh/1";
 /// Per-script trust of a project's `orca.yaml` scripts (`project.scripts`, `project.trust_script`, decision 0095).
 pub const SCRIPT_TRUST: &str = "script-trust/1";
 pub const WORKSPACES: &str = "workspaces/1";

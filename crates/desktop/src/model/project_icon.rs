@@ -87,6 +87,7 @@ pub fn update_params(project: &str, icon: Option<ProjectIcon>) -> ProjectUpdateP
     ProjectUpdateParams {
         project: project.to_owned(),
         icon: Some(icon),
+        refresh_icon: false,
     }
 }
 
@@ -150,6 +151,7 @@ mod tests {
         let icon = ProjectIcon::Image {
             src: data_uri("data:image/png;base64,", bytes),
             source: massorca_protocol::methods::projects::ProjectIconSource::Upload,
+            origin: None,
             label: Some("logo".into()),
         };
         assert_eq!(
@@ -168,6 +170,7 @@ mod tests {
         let icon = ProjectIcon::Image {
             src: data_uri("data:image/webp;base64,", bytes),
             source: massorca_protocol::methods::projects::ProjectIconSource::File,
+            origin: None,
             label: None,
         };
         let ProjectGlyph::Image(image) = ProjectGlyph::of(Some(&icon)) else {
@@ -182,6 +185,7 @@ mod tests {
         let icon = ProjectIcon::Image {
             src: "data:image/png;base64,!!not base64!!".into(),
             source: massorca_protocol::methods::projects::ProjectIconSource::Upload,
+            origin: None,
             label: None,
         };
         assert_eq!(ProjectGlyph::of(Some(&icon)), ProjectGlyph::Folder);

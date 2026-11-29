@@ -32,7 +32,9 @@ fn write(path: &Path, contents: &[u8]) {
 /// The source and label of a detected image icon; `None` when there is no icon.
 fn detected(icon: Option<ProjectIcon>) -> Option<(ProjectIconSource, Option<String>)> {
     match icon? {
-        ProjectIcon::Image { src, source, label } => {
+        ProjectIcon::Image {
+            src, source, label, ..
+        } => {
             assert!(src.starts_with("data:image/"), "{src}");
             Some((source, label))
         }
@@ -227,6 +229,7 @@ fn a_package_json_icon_may_be_a_png_data_uri() {
         Some(ProjectIcon::Image {
             src: "data:image/png;base64,iVBORw0KGgpmaWxsZXI=".to_owned(),
             source: ProjectIconSource::File,
+            origin: None,
             label: Some("package.json".to_owned()),
         })
     );

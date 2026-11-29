@@ -20,6 +20,14 @@ Decisions taken while the owner was away (night of 2026-11-12). Each follows the
 | 12 | **Terminal keys on Windows and Linux**: while a terminal has focus, the shell keeps Ctrl+F, Ctrl+E, Ctrl+K, Ctrl+P, Ctrl+T and Ctrl+W; app shortcuts work again when focus leaves it. `Mod+W` elsewhere closes the active Work panel tab, never the window. | App shortcuts win inside the terminal. | Shell users lose those keys inside MassOrca. |
 | 13 | **Keep running keeps the tab in the strip**: it hides the terminal's pane, and the process goes on in the service. The spec says the pane closes (D-TM-04, A9, app-flow J5 step 4). No screen lists terminals that run in no pane (app-flow G6), and this design does not invent one, so the tab is the only way back to a kept process. | The pane closes and the tab leaves the strip. | A kept process has no way back in the UI until the owner names a screen that lists kept terminals. |
 
+## Folder trust outside MassOrca account homes (2026-11-29)
+
+MassOrca now records a session's folder as trusted at session start, but only in the vendor files of a MassOrca account home (decision 0099, amendment 2026-11-28). A session with no MassOrca account, and every Antigravity session, runs on the person's own vendor home, so nothing is written and the session shows "Folder not trusted for <agent>: no MassOrca account home". Nothing is built for option B until the owner answers.
+
+| # | Decision taken | Alternative | What changes with the alternative |
+|---|---|---|---|
+| T1 | **A: write trust only into MassOrca account homes.** The owner's own `~/.claude.json`, `~/.codex/config.toml` and Antigravity's `~/.gemini/antigravity-cli/settings.json` are never edited. | **B: also edit the owner's real vendor home**, with the same limits: only the exact folder, only at session start, additive and idempotent, a store that does not parse left untouched, atomic write. | Sessions without an account, and Antigravity sessions, stop asking to trust the folder. MassOrca then edits the owner's own data outside the project, including a file the vendor CLI may be writing at the same moment. Antigravity also needs its folder spelling confirmed, since its documentation names only the `trustedWorkspaces` key. |
+
 ## Smaller decisions (confirm in one pass)
 
 Navigation and pages

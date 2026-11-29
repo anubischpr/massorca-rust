@@ -123,15 +123,15 @@ pub(crate) fn ensure(home: &Path, rule: &StateDecl) -> Result<Repair, String> {
     Ok(Repair::Merged)
 }
 
-fn to_bytes(state: Map<String, Value>) -> Vec<u8> {
+pub(crate) fn to_bytes(state: Map<String, Value>) -> Vec<u8> {
     let mut bytes = serde_json::to_vec_pretty(&Value::Object(state)).unwrap_or_default();
     bytes.push(b'\n');
     bytes
 }
 
 /// Writes `name` in `home` atomically: a new owner-only sibling file, renamed over it. A rename replaces a link at the
-/// path itself and never writes through it.
-fn replace(home: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+/// path itself and never writes through it. Folder trust writes its stores the same way.
+pub(crate) fn replace(home: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     let temporary = home.join(format!("{name}.massorca-new"));
     if let Ok(meta) = fs::symlink_metadata(&temporary) {
         // A leftover of an interrupted write; only a file or a link is removed, never followed.

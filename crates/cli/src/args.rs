@@ -326,7 +326,8 @@ pub enum ProjectCommand {
         #[arg(long, conflicts_with = "base")]
         clear: bool,
     },
-    /// Changes a project's icon: `--icon` sets it, `--clear-icon` removes it so the project shows the default one.
+    /// Changes a project's icon: `--icon` sets it, `--clear-icon` removes it so the project shows the default one, and
+    /// `--refresh-icon` detects it again.
     Update {
         /// Project id, name or path.
         project: String,
@@ -334,13 +335,16 @@ pub enum ProjectCommand {
         #[arg(
             long,
             value_name = "ICON",
-            conflicts_with = "clear_icon",
-            required_unless_present = "clear_icon"
+            conflicts_with_all = ["clear_icon", "refresh_icon"],
+            required_unless_present_any = ["clear_icon", "refresh_icon"]
         )]
         icon: Option<String>,
         /// Removes the icon, so the project shows the default one.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "refresh_icon")]
         clear_icon: bool,
+        /// Detects the icon again: the repository's files, then its GitHub owner's avatar. An icon the owner set is kept.
+        #[arg(long)]
+        refresh_icon: bool,
     },
     /// Turns a folder project into a git project: `git init` and an empty first commit in its folder. Its folder workspaces stay.
     InitGit {

@@ -62,7 +62,10 @@ pub use team_room::TeamRoomMessageRow;
 pub use team_room_routes::TeamRoomRouteRow;
 pub use team_routines::{TeamRoutineRow, TeamRoutineRunRow};
 pub use teams::TeamRow;
-pub use workspaces::{WorkspaceKind, WorkspaceRow, WorkspaceState};
+pub use workspaces::{
+    TASK_START_REQUEST_PREFIX, TASK_WORKTREE_REQUEST_PREFIX, WorkspaceKind, WorkspaceRow,
+    WorkspaceState,
+};
 
 /// A new UUID v7 string; ids sort by creation time.
 pub fn new_id() -> String {

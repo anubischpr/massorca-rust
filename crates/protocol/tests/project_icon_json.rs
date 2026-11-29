@@ -4,8 +4,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use massorca_protocol::capabilities;
 use massorca_protocol::methods::projects::{
-    self, IconColor, Project, ProjectAddParams, ProjectIcon, ProjectIconSource, ProjectKind,
-    ProjectUpdateParams,
+    self, IconColor, IconOrigin, Project, ProjectAddParams, ProjectIcon, ProjectIconSource,
+    ProjectKind, ProjectUpdateParams,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -46,6 +46,7 @@ fn upload(src: String) -> ProjectIcon {
     ProjectIcon::Image {
         src,
         source: ProjectIconSource::Upload,
+        origin: None,
         label: None,
     }
 }
@@ -69,6 +70,7 @@ fn each_icon_kind_has_the_documented_wire_shape() {
         &ProjectIcon::Image {
             src: png_data_url(&png_bytes()),
             source: ProjectIconSource::Upload,
+            origin: None,
             label: Some("logo.png".to_owned()),
         },
         &json!({
@@ -179,6 +181,7 @@ fn an_image_icon_must_be_an_image_of_its_source_and_size() {
     let file = ProjectIcon::Image {
         src: webp_data_url(),
         source: ProjectIconSource::File,
+        origin: None,
         label: None,
     };
     assert!(file.normalized().is_ok());
@@ -216,6 +219,7 @@ fn an_image_is_built_from_the_bytes_of_a_png_or_webp_file() {
         Ok(ProjectIcon::Image {
             src: webp_data_url(),
             source: ProjectIconSource::File,
+            origin: None,
             label: Some("public/favicon.webp".to_owned()),
         })
     );
@@ -239,6 +243,7 @@ fn the_label_is_trimmed_and_capped_at_eighty_characters() {
     let icon = ProjectIcon::Image {
         src: png_data_url(&png_bytes()),
         source: ProjectIconSource::Upload,
+        origin: None,
         label: Some(format!("  {}  ", "x".repeat(100))),
     };
     match icon.normalized() {
@@ -253,6 +258,7 @@ fn project_update_params_tell_an_absent_icon_from_a_null_one() {
         &ProjectUpdateParams {
             project: "app".to_owned(),
             icon: None,
+            refresh_icon: false,
         },
         &json!({ "project": "app" }),
     );
@@ -260,6 +266,7 @@ fn project_update_params_tell_an_absent_icon_from_a_null_one() {
         &ProjectUpdateParams {
             project: "app".to_owned(),
             icon: Some(None),
+            refresh_icon: false,
         },
         &json!({ "project": "app", "icon": null }),
     );
@@ -269,6 +276,7 @@ fn project_update_params_tell_an_absent_icon_from_a_null_one() {
             icon: Some(Some(ProjectIcon::Emoji {
                 emoji: "🚀".to_owned(),
             })),
+            refresh_icon: false,
         },
         &json!({ "project": "app", "icon": { "type": "emoji", "emoji": "🚀" } }),
     );
@@ -343,4 +351,138 @@ fn an_unknown_lucide_colour_token_is_refused_by_validation() {
         }
     );
     assert!(icon.normalized().is_err(), "an unknown colour is refused");
+}
+
+#[test]
+fn an_avatar_is_a_file_icon_with_origin_avatar_so_older_clients_still_read_it() {
+    let avatar =
+        ProjectIcon::avatar_from_bytes(&png_bytes(), Some("github.com/example-owner".to_owned()))
+            .expect("a PNG avatar");
+    assert_wire(
+        &avatar,
+        &json!({
+            "type": "image",
+            "src": png_data_url(&png_bytes()),
+            "source": "file",
+            "origin": "avatar",
+            "label": "github.com/example-owner"
+        }),
+    );
+    assert!(avatar.is_detected());
+    assert!(avatar.normalized().is_ok());
+    // An avatar is a PNG or a WebP, as a file icon is; the data must match its prefix.
+    assert!(ProjectIcon::avatar_from_bytes(&webp_bytes(), None).is_ok());
+    assert!(ProjectIcon::avatar_from_bytes(b"plain text", None).is_err());
+}
+
+#[test]
+fn an_origin_is_only_an_avatar_of_a_file_icon_and_an_unknown_origin_is_refused() {
+    let with_origin = |source, origin| ProjectIcon::Image {
+        src: png_data_url(&png_bytes()),
+        source,
+        origin,
+        label: None,
+    };
+    assert!(
+        with_origin(ProjectIconSource::File, Some(IconOrigin::Avatar))
+            .normalized()
+            .is_ok()
+    );
+    assert!(
+        with_origin(ProjectIconSource::Upload, Some(IconOrigin::Avatar))
+            .normalized()
+            .is_err()
+    );
+    assert!(
+        with_origin(ProjectIconSource::File, Some(IconOrigin::Unknown))
+            .normalized()
+            .is_err()
+    );
+    let newer: ProjectIcon = serde_json::from_value(json!({
+        "type": "image",
+        "src": png_data_url(&png_bytes()),
+        "source": "file",
+        "origin": "remote"
+    }))
+    .expect("a newer origin decodes");
+    assert!(matches!(
+        newer,
+        ProjectIcon::Image {
+            origin: Some(IconOrigin::Unknown),
+            ..
+        }
+    ));
+    assert!(newer.normalized().is_err(), "an unknown origin is refused");
+}
+
+#[test]
+fn a_source_from_a_newer_peer_decodes_as_unknown_and_is_refused() {
+    let icon: ProjectIcon = serde_json::from_value(json!({
+        "type": "image",
+        "src": png_data_url(&png_bytes()),
+        "source": "remote"
+    }))
+    .expect("a newer source decodes");
+    assert!(matches!(
+        icon,
+        ProjectIcon::Image {
+            source: ProjectIconSource::Unknown,
+            ..
+        }
+    ));
+    assert!(
+        !icon.is_detected(),
+        "an icon of a source this build does not know is kept as the user's"
+    );
+    assert!(icon.normalized().is_err(), "an unknown source is refused");
+}
+
+#[test]
+fn only_a_file_icon_counts_as_detected() {
+    let image = |source| ProjectIcon::Image {
+        src: png_data_url(&png_bytes()),
+        source,
+        origin: None,
+        label: None,
+    };
+    assert!(image(ProjectIconSource::File).is_detected());
+    assert!(!image(ProjectIconSource::Upload).is_detected());
+    assert!(
+        !ProjectIcon::Emoji {
+            emoji: "🚀".to_owned()
+        }
+        .is_detected()
+    );
+    assert!(
+        !ProjectIcon::Lucide {
+            name: "Rocket".to_owned(),
+            color: None,
+        }
+        .is_detected()
+    );
+}
+
+#[test]
+fn project_update_params_ask_for_a_refresh_only_when_they_say_so() {
+    assert_wire(
+        &ProjectUpdateParams {
+            project: "app".to_owned(),
+            icon: None,
+            refresh_icon: false,
+        },
+        &json!({ "project": "app" }),
+    );
+    assert_wire(
+        &ProjectUpdateParams {
+            project: "app".to_owned(),
+            icon: None,
+            refresh_icon: true,
+        },
+        &json!({ "project": "app", "refresh_icon": true }),
+    );
+}
+
+#[test]
+fn the_refresh_capability_is_named_as_documented() {
+    assert_eq!(capabilities::PROJECT_ICON_REFRESH, "project-icon-refresh/1");
 }
