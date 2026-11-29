@@ -6,7 +6,9 @@ use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, point, 
 use massorca_protocol::methods::usage::{
     AccountUsage, UsageList, UsageState, UsageWindow, WindowKind,
 };
-use massorca_ui::tokens::{DURATION_BASE, DURATION_TOOLTIP_DELAY, SPACE_3};
+use massorca_ui::tokens::{
+    DURATION_BASE, DURATION_TOOLTIP_DELAY, SIZE_RAIL_BUTTON, SIZE_USAGE_RING, SPACE_2, SPACE_3,
+};
 
 use super::service_tests::{Rig, click, draw, rig};
 use crate::model::usage::now_ms;
@@ -250,4 +252,34 @@ fn the_more_caption_sits_12_px_below_the_last_window_shown(cx: &mut TestAppConte
     let more = bounds_of(cx, "usage-more");
     let gap = f32::from(more.origin.y) - f32::from(last.origin.y + last.size.height);
     assert_eq!(gap, SPACE_3, "the caption sits 12 px below the last window");
+}
+
+#[gpui::test]
+fn the_popover_top_lines_up_with_the_top_of_the_ring(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    // The rings sit at the foot of the rail, so a popover fits below the first ring only when more rings stand above
+    // the last one.
+    let usage = UsageList::on(vec![
+        reading("claude", "a-1", "work", 62.0),
+        reading("codex", "a-2", "home", 35.0),
+        reading("claude", "a-3", "side", 10.0),
+    ]);
+    offer_usage(&rig, cx, true, Some(usage));
+    open_first_popover(cx);
+    cx.executor().advance_clock(DURATION_BASE);
+    cx.run_until_parked();
+    draw(cx);
+    let item = bounds_of(cx, "rail-usage-0");
+    let panel = bounds_of(cx, "popover-panel");
+    let ring_top = f32::from(item.origin.y) + (SIZE_RAIL_BUTTON - SIZE_USAGE_RING) / 2.0;
+    let viewport = cx.update(|window, _| f32::from(window.viewport_size().height));
+    assert!(
+        ring_top + f32::from(panel.size.height) + SPACE_2 <= viewport,
+        "the popover fits below the ring, so the window does not snap it up"
+    );
+    assert_eq!(
+        f32::from(panel.origin.y),
+        ring_top,
+        "the panel's top edge lines up with the ring's top edge, 2 px below the item's"
+    );
 }

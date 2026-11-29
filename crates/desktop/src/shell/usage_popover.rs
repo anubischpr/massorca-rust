@@ -16,8 +16,8 @@ use massorca_ui::components::usage_ring::{
 use massorca_ui::icon::{Icon, IconSize};
 use massorca_ui::style::FocusRing;
 use massorca_ui::tokens::{
-    DURATION_BASE, DURATION_TOOLTIP_DELAY, Palette, RADIUS_MD, SIZE_RAIL_BUTTON, SPACE_1, SPACE_2,
-    SPACE_3, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION,
+    DURATION_BASE, DURATION_TOOLTIP_DELAY, Palette, RADIUS_MD, SIZE_RAIL_BUTTON, SIZE_USAGE_RING,
+    SPACE_1, SPACE_2, SPACE_3, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION,
 };
 use massorca_ui::{IconName, TextStyled, Theme};
 
@@ -30,6 +30,8 @@ const MAX_BARS: usize = 4;
 /// The label and reset lines of a loading window, in px (A103). Its bar fills the window's width.
 const LOADING_LABEL_WIDTH: f32 = 96.0;
 const LOADING_RESET_WIDTH: f32 = 120.0;
+/// How far the ring's top edge sits below its item's: the 32 px ring is centred in the 36 px item (A102).
+const RING_TOP_INSET: f32 = (SIZE_RAIL_BUTTON - SIZE_USAGE_RING) / 2.0;
 
 /// Whether a ring's popover is open, and how: opened by hover (it closes when the pointer leaves both the ring and the
 /// popover), or pinned by a click or a key (it stays until a second click, a click outside or Escape).
@@ -148,6 +150,7 @@ pub(super) fn usage_ring(
         .variant(PopoverVariant::Info)
         .width(PopoverWidth::Small)
         .placement(PopoverPlacement::Right)
+        .top_inset(RING_TOP_INSET)
         .trigger_focus(focus.ring.clone())
         .on_dismiss(move |_, cx| change(&dismiss, cx, |shell| shell.model.close_usage_popover()))
         .on_panel_hover(move |hovered, _, cx| {
