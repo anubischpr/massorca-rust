@@ -259,6 +259,7 @@ impl Service {
             discovery,
             None,
             Some(avatar),
+            SelfUpdateOptions::from_env(),
         )
         .await
     }
@@ -278,6 +279,7 @@ impl Service {
             discovery_options,
             checked,
             None,
+            self_update,
         )
         .await
     }
@@ -289,6 +291,7 @@ impl Service {
         discovery_options: DiscoveryOptions,
         checked: Option<RootAccess>,
         avatar: Option<Arc<dyn AvatarTransport>>,
+        self_update: SelfUpdateOptions,
     ) -> Result<RunningService, ServiceError> {
         let mut timings = StartTimings::new();
         let ServiceConfig {
