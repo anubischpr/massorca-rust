@@ -832,6 +832,14 @@ impl Agents {
         // The gate holds from the account's resolution until the run is registered, so a removal of the account sees it.
         let gate = credentials::lock_homes();
         let access = self.resolve_home(&gate, &decl, &workspace.project_id)?;
+        // Only at a session's start, under the homes gate: its exact folder is trusted in the account home's vendor
+        // store (decision 0099, amended 2026-11-28). A store that cannot take it only loses the trust, with a note.
+        let trust_note = crate::folder_trust::trust_folder(
+            &decl,
+            access.home.as_deref(),
+            Path::new(&workspace.path),
+            crate::sources::service_home().as_deref(),
+        );
         let plan = launch::plan(&LaunchInput {
             decl: &decl,
             program: &program,
@@ -865,10 +873,9 @@ impl Agents {
         // a mark the next service start finds (docs/architecture/agents.md, "Crash-safe start").
         mark_starting(&run_dir).inspect_err(|_| remove_dir(&run_dir))?;
         instructions::record_withheld(&run_dir, instructions_withheld.as_deref());
-        run_notes::record(
-            &run_dir,
-            fork.map(|fork| fork.notes.as_slice()).unwrap_or_default(),
-        );
+        let mut notes = fork.map(|fork| fork.notes.clone()).unwrap_or_default();
+        notes.extend(trust_note);
+        run_notes::record(&run_dir, &notes);
         fast_mode::record(&run_dir, fast.is_some());
         // What the resume state reads later (decision 0160): the account this run uses, and no resume to classify.
         resume_state::record_probe(&run_dir, &decl, None)

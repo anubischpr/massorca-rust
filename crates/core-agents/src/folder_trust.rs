@@ -569,4 +569,133 @@ mod tests {
         );
         assert!(fixture.entries().is_empty());
     }
+
+    /// Sessions started through [`Agents::start`] on a kind `trusting`, whose program is the platform shell, which exits
+    /// at once: no vendor CLI runs. The kind reads Claude Code's home variable.
+    mod started {
+        use std::collections::BTreeMap;
+
+        use massorca_core_store::{AgentAccountRow, new_id, now_ms};
+        use massorca_protocol::methods::agents::{AgentSession, AgentStartParams};
+
+        use super::*;
+        use crate::{Agents, SecretGrant, credentials, paths, sessions::tests::service};
+
+        /// A service with kind `trusting` declared and a workspace at `folder`; returns it, the workspace and the profile.
+        fn service_in(folder: &Path) -> (Agents, String, tempfile::TempDir) {
+            let (agents, base, profile) = service();
+            let mut workspace = agents.store().get_workspace(&base).unwrap().unwrap();
+            workspace.id = new_id();
+            workspace.name = "trusted".to_owned();
+            workspace.path = folder.to_string_lossy().into_owned();
+            workspace.path_key = workspace.path.clone();
+            agents.store().insert_workspace(&workspace).unwrap();
+
+            let (program, args) = if cfg!(windows) {
+                ("cmd", ["/C", "exit"])
+            } else {
+                ("sh", ["-c", "exit 0"])
+            };
+            let kinds = paths::kinds_dir(profile.path());
+            fs::create_dir_all(&kinds).unwrap();
+            let declared = json!({
+                "id": "trusting",
+                "name": "Trusting",
+                "program": [program],
+                "args": args,
+                "prompt": { "mode": "argv" },
+                "status": { "mechanism": "none" },
+                "credentials": { "home_env": "CLAUDE_CONFIG_DIR", "files": ["token.json"] }
+            });
+            fs::write(kinds.join("trusting.json"), declared.to_string()).unwrap();
+            (agents, workspace.id, profile)
+        }
+
+        fn start(agents: &Agents, workspace: &str) -> AgentSession {
+            agents
+                .start(
+                    AgentStartParams {
+                        workspace: Some(workspace.to_owned()),
+                        kind: "trusting".to_owned(),
+                        prompt: None,
+                        args: Vec::new(),
+                        env: BTreeMap::new(),
+                        read_only: true,
+                        title: None,
+                        cols: None,
+                        rows: None,
+                        request_id: None,
+                        permission_mode: None,
+                        model: None,
+                        effort: None,
+                        fast: None,
+                    },
+                    SecretGrant::Withhold("test"),
+                )
+                .expect("the session starts")
+        }
+
+        /// The note is on the started session and stays on it when it is shown again.
+        fn assert_noted(agents: &Agents, session: &AgentSession, note: &str) {
+            assert!(
+                session.notes.contains(&note.to_owned()),
+                "{:?}",
+                session.notes
+            );
+            assert!(
+                agents
+                    .show(&session.id)
+                    .unwrap()
+                    .notes
+                    .contains(&note.to_owned()),
+                "the note stays on the session"
+            );
+        }
+
+        #[test]
+        fn a_session_on_an_account_home_records_its_folder_and_shows_the_note() {
+            let folder = tempfile::tempdir().unwrap();
+            let (agents, workspace, profile) = service_in(folder.path());
+            let account = AgentAccountRow {
+                id: new_id(),
+                kind: "trusting".to_owned(),
+                label: "work".to_owned(),
+                created_at: now_ms(),
+                identity: None,
+                state: "signed_in".to_owned(),
+                origin: "import".to_owned(),
+            };
+            agents.store().insert_agent_account(&account).unwrap();
+            let home = {
+                let _gate = credentials::lock_homes();
+                credentials::create_account_home(profile.path(), "trusting", &account.id).unwrap()
+            };
+            agents
+                .store()
+                .set_active_agent_account("trusting", &account.id)
+                .unwrap();
+
+            let session = start(&agents, &workspace);
+
+            assert_noted(&agents, &session, "Folder trusted for Trusting");
+            assert_eq!(
+                json_of(&home.join(".claude.json"))["projects"][claude_key(folder.path())]["hasTrustDialogAccepted"],
+                json!(true)
+            );
+        }
+
+        #[test]
+        fn a_session_without_an_account_home_shows_that_its_folder_is_not_trusted() {
+            let folder = tempfile::tempdir().unwrap();
+            let (agents, workspace, _profile) = service_in(folder.path());
+
+            let session = start(&agents, &workspace);
+
+            assert_noted(
+                &agents,
+                &session,
+                "Folder not trusted for Trusting: no MassOrca account home",
+            );
+        }
+    }
 }
