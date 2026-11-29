@@ -150,4 +150,27 @@ describe('workspaces of a host', () => {
 
     expect(await screen.findByText('No changes')).toBeTruthy();
   });
+
+  it('opens the latest session of a workspace that has one, on its session pill', async () => {
+    const fake = new FakeMassOrca({
+      hosts: [hostSummary()],
+      protocol: { protocol: 16, serverName: 'home', serverVersion: '0.9.4', capabilities: ['agents/1'] },
+      workspaces: [workspace({ id: 'ws-1', projectId: PROJECT_A, branch: 'feat/billing-export' })],
+    });
+    fake.scriptAgentWatch([
+      {
+        tag: 'Item',
+        item: {
+          tag: 'Snapshot',
+          sessions: [agentSession({ id: 's-1', workspaceId: 'ws-1', activityState: 'waiting', terminalId: 't-1', createdAtMs: 1n, updatedAtMs: 2n })],
+        },
+      },
+    ]);
+    await openProjects(fake, 'Connected');
+
+    await fireEvent.press(await screen.findByRole('button', { name: 'ws-1, Needs you' }));
+
+    expect(await screen.findByTestId('session-pill')).toBeTruthy();
+    expect(screen.queryByText('No changes')).toBeNull();
+  });
 });

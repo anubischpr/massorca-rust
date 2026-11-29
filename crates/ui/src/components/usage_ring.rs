@@ -8,8 +8,9 @@ use crate::tokens::{
     SIZE_USAGE_RING,
 };
 use gpui::{
-    App, AppContext, Bounds, Div, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
-    RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, px,
+    App, AppContext, Bounds, Corners, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
+    Pixels, RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
+    div, fill, point, px, size,
 };
 
 /// Usage from which the arc turns to the warning colour (design-system 2.12).
@@ -256,14 +257,31 @@ fn paint_ring(window: &mut Window, bounds: Bounds<Pixels>, track: Hsla, arc: Opt
         true,
     );
     if let Some(arc) = arc {
+        let points = arc_points(centre, radius, arc.start, arc.sweep);
+        let colour = Hsla::from(arc.color);
         stroke_polyline(
             window,
-            &arc_points(centre, radius, arc.start, arc.sweep),
+            &points,
             BORDER_WIDTH_THICK,
-            Hsla::from(arc.color),
+            colour,
             arc.sweep >= 360.0,
         );
+        if arc.sweep < 360.0 {
+            for end in [points.first(), points.last()].into_iter().flatten() {
+                round_end(window, *end, colour);
+            }
+        }
     }
+}
+
+/// A dot the width of the stroke, centred on an arc's end, so the arc ends round as the artboard draws them.
+fn round_end(window: &mut Window, (x, y): (f32, f32), colour: Hsla) {
+    let radius = BORDER_WIDTH_THICK / 2.0;
+    let at = Bounds::new(
+        point(px(x - radius), px(y - radius)),
+        size(px(BORDER_WIDTH_THICK), px(BORDER_WIDTH_THICK)),
+    );
+    window.paint_quad(fill(at, colour).corner_radii(Corners::all(px(radius))));
 }
 
 /// A 32 px ring around a provider's mark, showing one provider's usage. It is a read-only meter.

@@ -20,6 +20,7 @@ const FFI_TAGS: ReadonlySet<string> = new Set([
   'HostExists',
   'HostNotFound',
   'InvalidHostName',
+  'CapabilityMissing',
   'Remote',
   'Storage',
   'Internal',
@@ -59,6 +60,8 @@ function ffiError(raw: RustFfiError): FfiError {
       return { tag: 'HostNotFound', message: raw.inner.message };
     case 'InvalidHostName':
       return { tag: 'InvalidHostName', message: raw.inner.message };
+    case 'CapabilityMissing':
+      return { tag: 'CapabilityMissing', message: raw.inner.message, capability: raw.inner.capability };
     case 'Remote':
       return { tag: 'Remote', code: raw.inner.code, message: raw.inner.message };
     case 'Storage':

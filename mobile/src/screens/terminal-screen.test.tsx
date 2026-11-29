@@ -181,6 +181,34 @@ describe('terminal screen', () => {
     await waitFor(() => expect(viewOf(fake).resizes).toEqual([[100, 30]]));
   });
 
+  it('a terminal the phone can type into shows its input', async () => {
+    const fake = new FakeMassOrca({ hosts: [hostSummary()] });
+    await render(
+      <BindingProvider binding={fake}>
+        <HostStoreProvider binding={fake}>
+          <TerminalScreen host="home-pc" terminal="t-1" onOpenDetails={jest.fn()} />
+        </HostStoreProvider>
+      </BindingProvider>,
+    );
+
+    expect(screen.getByTestId('terminal-input')).toBeTruthy();
+  });
+
+  it('a view-only terminal shows its screen with no key row and no input', async () => {
+    const fake = new FakeMassOrca({ hosts: [hostSummary()] });
+    await render(
+      <BindingProvider binding={fake}>
+        <HostStoreProvider binding={fake}>
+          <TerminalScreen host="home-pc" terminal="t-1" viewOnly onOpenDetails={jest.fn()} />
+        </HostStoreProvider>
+      </BindingProvider>,
+    );
+    await readyPage();
+
+    expect(webViews.length).toBeGreaterThan(0);
+    expect(screen.queryByTestId('terminal-input')).toBeNull();
+  });
+
   it('shows the agent state of its workspace in the status pill', async () => {
     const fake = new FakeMassOrca({ hosts: [hostSummary()] });
     fake.scriptAgentWatch([

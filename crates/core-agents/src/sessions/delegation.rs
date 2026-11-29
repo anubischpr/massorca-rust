@@ -240,6 +240,7 @@ impl Agents {
         };
         let started = self.start_session(
             AgentStartParams {
+                account: None,
                 workspace: Some(workspace),
                 kind,
                 title: child_title(params.title.as_deref(), &params.prompt),
@@ -373,7 +374,7 @@ impl Agents {
             )
         } else {
             let text = bring_back_prompt(&child, &child_workspace.name, merge_commit.as_deref());
-            match self.send_prompt(&parent.id, &text, false, false) {
+            match self.send_prompt(&parent.id, &text, false, false, &[]) {
                 Ok(_) => (true, None),
                 Err(error) => (
                     false,
@@ -579,6 +580,7 @@ impl Agents {
         }
         let create = |name: String| {
             workspaces.create_workspace(WorkspaceCreateParams {
+                startup_agent: None,
                 in_place: false,
                 project: parent.project_id.clone(),
                 name,
@@ -972,6 +974,7 @@ impl Agents {
             at: now_ms(),
             // The service writes it and it holds no secret, so a parent run that holds vault secrets still takes it.
             host_admin: true,
+            attachments_json: "[]".to_owned(),
         });
         match stored {
             Ok(row) => {
@@ -1215,6 +1218,7 @@ then report"
                 token: token.to_owned(),
                 rules: HookRules::default(),
                 prompt: PromptRules {
+                    mention: None,
                     has_status: true,
                     paste: PasteMode::Plain,
                     submit: "\r".to_owned(),
@@ -1343,6 +1347,7 @@ then report"
         let start = agents
             .start(
                 AgentStartParams {
+                    account: None,
                     workspace: Some(workspace_id.clone()),
                     kind: "any".to_owned(),
                     prompt: None,
@@ -1430,6 +1435,7 @@ then report"
         let failed = agents
             .start(
                 AgentStartParams {
+                    account: None,
                     workspace: Some(workspace_id.clone()),
                     kind: "broken".to_owned(),
                     prompt: None,
@@ -1472,6 +1478,7 @@ then report"
             .unwrap();
         let lead = workspaces
             .create_workspace(WorkspaceCreateParams {
+                startup_agent: None,
                 in_place: false,
                 project: project.id.clone(),
                 name: "lead".to_owned(),

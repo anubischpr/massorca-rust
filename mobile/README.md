@@ -125,7 +125,10 @@ wrong key. CI runs `scripts/ci/kotlin-bindings-test.sh` (needs `uniffi-bindgen` 
 - **Not checked on a device:** the emulator flow loads the terminal page and types one line. Key sequences, the Ctrl key
   and resizing still need a run on a phone or an emulator.
 - Emulator flow (A11): the `android-emulator` job in `.github/workflows/ci.yml` runs `.maestro/pairing-home-workspaces.yaml`
-  (screens 1, 2, 4 and 6) against a massorca service on the runner, reached at `10.0.2.2`. The job starts one shell in the
+  (screens 1, 2, 4, 6 and 7) against a massorca service on the runner, reached at `10.0.2.2`. The job starts one shell in the
   `e2e-folder` workspace. The flow opens it from the workspace's Terminal view, types `echo ma''rker6` and waits for
   `marker6` on screen. A failed run keeps the terminal's screen text (`terminal-screen.txt`). The phone validation (A12)
   is not started.
+- Screen 7 (M-SE-02, M-SE-03): the job also starts one agent session, `e2e-session`, in the `e2e-agent` workspace. Its row
+  opens the session read only: the flow checks the pill ("Session 1 of 1"), the shell prompt, and that no input is offered.
+  The pill opens the Sessions sheet, which lists `e2e-session`. Not run locally: the emulator job is the check.

@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use massorca_protocol::methods::config::ConfigList;
 use massorca_protocol::methods::skill_placement as placement;
 use massorca_protocol::methods::{
-    config, events, extension_points, extensions, hosted_services, projects, service, skills,
-    workspaces,
+    agents, config, events, extension_points, extensions, hosted_services, projects, service,
+    skills, workspaces,
 };
 use massorca_protocol::{ErrorBody, PROTOCOL_VERSION, capabilities, codes};
 use massorca_server::{
@@ -76,6 +76,9 @@ const AGENT_METHODS: &[&str] = &[
     "agent.credentials.import",
     "agent.credentials.show",
     "agent.credentials.remove",
+    "agent.settings.get",
+    "agent.settings.set",
+    "agent.settings.clear",
 ];
 
 /// The Bot Teams methods this build registers (capability `teams/1`).
@@ -144,15 +147,46 @@ const OWN_CAPABILITY_METHODS: &[(&str, &str, Permission)] = &[
         Permission::HostAdmin,
     ),
     (
+        extensions::PROGRAM_REINSTALL_REVIEW,
+        capabilities::EXTENSIONS_REINSTALL,
+        Permission::Read,
+    ),
+    (
+        extensions::PROGRAM_REINSTALL,
+        capabilities::EXTENSIONS_REINSTALL,
+        Permission::HostAdmin,
+    ),
+    (
         extension_points::POINTS,
         capabilities::EXTENSION_POINTS,
         Permission::Read,
+    ),
+    // A kind's standing launch settings choose what every run of it executes (decision 0174).
+    (
+        agents::SETTINGS_GET,
+        capabilities::AGENT_SETTINGS,
+        Permission::HostAdmin,
+    ),
+    (
+        agents::SETTINGS_SET,
+        capabilities::AGENT_SETTINGS,
+        Permission::HostAdmin,
+    ),
+    (
+        agents::SETTINGS_CLEAR,
+        capabilities::AGENT_SETTINGS,
+        Permission::HostAdmin,
     ),
 ];
 
 /// The skill methods this build registers: discovery (`skills/1`), and placement (`skills-place/1`, where the writes need
 /// host administration and the preview and the list only read).
-const SKILL_METHODS: [(&str, &str, Permission); 5] = [
+const SKILL_METHODS: [(&str, &str, Permission); 6] = [
+    (
+        placement::AGENTS,
+        capabilities::SKILLS_PLACE_SCOPES,
+        Permission::HostAdmin,
+    ),
     (skills::DISCOVER, capabilities::SKILLS, Permission::Read),
     (
         placement::PREVIEW,

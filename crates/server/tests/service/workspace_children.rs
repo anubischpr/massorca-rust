@@ -309,6 +309,7 @@ fn main_worktree_row(store: &Store, project_id: &str, repo: &Path) -> Workspace 
         .insert_workspace(&row)
         .expect("insert the main worktree row");
     Workspace {
+        startup_agent: None,
         id: row.id,
         project_id: row.project_id,
         kind: workspaces::WorkspaceKind::Worktree,

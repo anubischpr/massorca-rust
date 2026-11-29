@@ -39,9 +39,11 @@ use massorca_protocol::methods::workspaces::{Workspace, WorkspaceKind, Workspace
 use massorca_protocol::{ErrorBody, codes};
 use serde_json::{Value, json};
 
+use crate::attachments::{self, Attachment};
 use crate::catalog::Catalog;
 use crate::instructions::{self, DELEGATION_INSTRUCTIONS};
 use crate::kind::{KindDecl, PasteMode, PromptMode, StatusMechanism};
+use crate::kind_settings::StandingSettings;
 use crate::launch::{self, LaunchError, LaunchInput, LaunchPlan, Run};
 use crate::modes;
 use crate::packages::KindPackages;
@@ -50,7 +52,7 @@ use crate::prompt;
 use crate::provided_env::{
     EnvProvider, PROVIDER_TIMEOUT, ProvidedEnv, SecretGrant, provide_bounded,
 };
-use crate::resolve::{SearchEnv, VendorSearch, resolve_first};
+use crate::resolve::{SearchEnv, VendorSearch};
 use crate::resume_state::{self, ResumeInputs};
 use crate::run_notes;
 use crate::session_options::{self, ChosenOptions};
@@ -61,6 +63,7 @@ mod chat;
 mod delegation;
 mod fork;
 mod queue;
+mod settings;
 
 pub use chat::ChatOpened;
 use chat::{ChatRun, RunStart, Started};
@@ -122,8 +125,9 @@ pub enum Change {
     Account(AccountsChanged),
     /// A session's prompt queue changed; the session id (decision 0084). Not a session change, so watchers do not get it.
     Queue(String),
-    /// A kind's models were listed in the background for `agent.kinds` (decision 0166, amendment); the kind id. Announced
-    /// as an account change of the kind, so a client reads the kinds again. Watchers do not get it.
+    /// A kind's models were listed in the background for `agent.kinds` (decision 0166, amendment), or a background retry
+    /// of its version probe decided (decision 0059, amended 2026-11-27); the kind id. Announced as an account change of
+    /// the kind, so a client reads the kinds again. Watchers do not get it.
     Models(String),
     /// A chat session's journal changed (decision 0101). Not a session change, so watchers do not get it; the chat streams
     /// of the session do.
@@ -282,6 +286,7 @@ impl From<LaunchError> for AgentError {
             LaunchError::NotForkable => codes::AGENT_FORK_UNAVAILABLE,
             LaunchError::ReservedName(_) => codes::AGENT_SECRETS_UNAVAILABLE,
             LaunchError::DangerousCallerEnv(_) => codes::REQUEST_INVALID_PARAMS,
+            LaunchError::DangerousStandingEnv(_) => codes::AGENT_SECRETS_UNAVAILABLE,
         };
         Self::new(code, error.to_string())
     }
@@ -310,6 +315,12 @@ pub struct AgentsConfig {
     /// The search path agent programs are found on when kinds are listed and started: the host's, as the extension
     /// install check searches it (decision 0164).
     pub vendor_search: VendorSearch,
+    /// The global `usage.enabled` switch, asked at every [`Agents::with_account_credential`] call (decision 0176);
+    /// [`crate::UsageGate::default`] is off.
+    pub usage_gate: crate::UsageGate,
+    /// Where each kind's standing launch settings are kept (decision 0174); `None` keeps none, and every kind starts as
+    /// declared.
+    pub kind_settings: Option<crate::KindSettingsStore>,
 }
 
 /// The agents service. Cheap to clone; every clone is the same service.
@@ -367,6 +378,23 @@ struct Inner {
     /// How long a sign-in terminal may stay open with no result (decision 0059). Read from the test hook when the service
     /// starts; see [`crate::sign_in::SIGN_IN_TIMEOUT`].
     sign_in_timeout: Duration,
+    /// How account checks run: their time limit and the waits before a timed-out check is retried (decision 0059, amended
+    /// 2026-11-27). Tests change it; see [`crate::check_retry`].
+    check_settings: Mutex<crate::check_retry::CheckSettings>,
+    /// The background retries of timed-out checks, one per account at most. Taken after the homes gate and the account
+    /// busy lock when they are held; nothing else is taken while it is held.
+    check_retries: Mutex<crate::check_retry::CheckRetries>,
+}
+
+/// A handle on the service that does not keep it alive, for a background thread that must end with it.
+#[derive(Clone)]
+pub(crate) struct WeakAgents(Weak<Inner>);
+
+impl WeakAgents {
+    /// The service, while it exists.
+    pub(crate) fn upgrade(&self) -> Option<Agents> {
+        self.0.upgrade().map(|inner| Agents { inner })
+    }
 }
 
 /// A run whose exit the service has not seen yet.
@@ -406,6 +434,8 @@ struct PromptRules {
     has_status: bool,
     paste: PasteMode,
     submit: String,
+    /// How the kind names an attached file, `{path}` standing for its path (decision 0172).
+    mention: Option<String>,
 }
 
 impl PromptRules {
@@ -414,6 +444,7 @@ impl PromptRules {
             has_status: decl.status.mechanism != StatusMechanism::None,
             paste: decl.prompt.paste,
             submit: decl.prompt.submit.clone(),
+            mention: decl.prompt.mention.clone(),
         }
     }
 }
@@ -481,6 +512,8 @@ impl Agents {
                         .ok()
                         .as_deref(),
                 ),
+                check_settings: Mutex::new(crate::check_retry::CheckSettings::default()),
+                check_retries: Mutex::new(crate::check_retry::CheckRetries::default()),
             }),
         };
         let weak = Arc::downgrade(&agents.inner);
@@ -533,6 +566,27 @@ impl Agents {
         self.inner.sign_in_timeout
     }
 
+    /// A handle on the service that does not keep it alive.
+    pub(crate) fn downgrade(&self) -> WeakAgents {
+        WeakAgents(Arc::downgrade(&self.inner))
+    }
+
+    /// How account checks run, as a copy (decision 0059, amended 2026-11-27).
+    pub(crate) fn check_settings(&self) -> crate::check_retry::CheckSettings {
+        lock(&self.inner.check_settings).clone()
+    }
+
+    /// Replaces how account checks run, for a test.
+    #[cfg(test)]
+    pub(crate) fn set_check_settings(&self, settings: crate::check_retry::CheckSettings) {
+        *lock(&self.inner.check_settings) = settings;
+    }
+
+    /// The background check retries, under their lock.
+    pub(crate) fn check_retries(&self) -> MutexGuard<'_, crate::check_retry::CheckRetries> {
+        lock(&self.inner.check_retries)
+    }
+
     /// The accounts a call is working on (sign-ins open, removals running), under the account busy lock.
     pub(crate) fn account_busy(&self) -> MutexGuard<'_, crate::accounts::AccountBusy> {
         lock(&self.inner.accounts)
@@ -556,6 +610,10 @@ impl Agents {
         self.inner.config.kind_packages.as_ref()
     }
 
+    pub(crate) fn usage_gate(&self) -> &crate::UsageGate {
+        &self.inner.config.usage_gate
+    }
+
     /// The search path agent programs are found on: the host's, or the one the config names (decision 0164).
     pub(crate) fn program_search(&self) -> SearchEnv {
         self.inner.config.vendor_search.env()
@@ -565,7 +623,18 @@ impl Agents {
     pub fn kinds(&self) -> AgentKinds {
         let profile_dir = self.profile_dir();
         let catalog = Catalog::load(self.kind_packages(), profile_dir);
-        let mut kinds = catalog.views(profile_dir, &self.program_search());
+        let settings = self.check_settings();
+        let (mut kinds, probes_timed_out) = catalog.views_with(
+            profile_dir,
+            &self.program_search(),
+            settings.probe_timeout,
+            settings.runner.as_ref(),
+        );
+        // A version probe stopped at its time limit is no answer yet: it is retried in the background, and the kind is
+        // announced once a retry decides (decision 0059, amended 2026-11-27).
+        for kind in probes_timed_out {
+            self.schedule_probe_retry(&kind);
+        }
         // A kind is imported when its active account has a usable home (decision 0059).
         for kind in &mut kinds {
             kind.credentials.imported = self.has_usable_account(&kind.id);
@@ -699,13 +768,17 @@ impl Agents {
             Some(selector) => Some(self.started_workspace(selector)?),
             None => None,
         };
-        let (decl, program) = self.startable_kind(&params.kind)?;
+        let (decl, program, standing) = self.installed_kind_with(&params.kind, true)?;
+        // The kind's standing arguments come before the start's, and its standing variables under the start's (decision
+        // 0174): what a start names wins. The variables reach a host-admin caller's run only, which then holds secrets.
+        let caller_args = standing.args_with(&params.args);
+        let run_env = standing.env_for(grant, &params.env);
         let mode = modes::plan_start(
             &decl,
             params.permission_mode.as_deref(),
             Some(program.as_path()),
         )?
-        .with_caller_args(&params.args);
+        .with_caller_args(&caller_args);
         // The model and effort the kind's declared flags take (decision 0094), after the mode's own arguments.
         let mode_args = [
             mode.args.clone(),
@@ -770,12 +843,17 @@ impl Agents {
 
         // Before the homes gate and the status lock: the provider reads the vault, bounded by its timeout.
         let provided = self.provided_env(&workspace.project_id, grant)?;
-        let holds_secrets = !provided.is_empty() || parent_holds;
+        let holds_secrets = !provided.is_empty() || parent_holds || run_env.holds_secrets;
         let token = new_token();
         let new_ref = uuid::Uuid::new_v4().to_string();
         // The gate holds from the account's resolution until the run is registered, so a removal of the account sees it.
         let gate = credentials::lock_homes();
-        let access = self.resolve_home(&gate, &decl, &workspace.project_id)?;
+        let access = self.resolve_home(
+            &gate,
+            &decl,
+            &workspace.project_id,
+            params.account.as_deref(),
+        )?;
         let plan = launch::plan(&LaunchInput {
             decl: &decl,
             program: &program,
@@ -795,10 +873,11 @@ impl Agents {
             massorca_bin: &self.inner.config.massorca_bin,
             credential_home: access.home.as_deref(),
             mode_args: &mode_args,
-            caller_args: &params.args,
+            caller_args: &caller_args,
             provided_env: &provided,
             holds_secrets,
-            caller_env: &params.env,
+            caller_env: &run_env.env,
+            standing_env_names: &run_env.standing,
             instructions,
             inherited_path: inherited_path.as_deref(),
             fast,
@@ -857,7 +936,14 @@ impl Agents {
                 .spawn_run(plan, &workspace.id, &workspace.path, title, size)
                 .map(Started::Terminal),
             RunStart::Chat(adapter) => self
-                .spawn_chat_run(&session_id, plan, &workspace.id, &workspace.path, adapter)
+                .spawn_chat_run(
+                    &session_id,
+                    plan,
+                    &workspace.id,
+                    &workspace.path,
+                    adapter,
+                    decl.prompt.mention.clone(),
+                )
                 .map(Started::Chat),
         }
         .inspect_err(|_| {
@@ -971,6 +1057,8 @@ impl Agents {
         permission_mode: Option<&str>,
         grant: SecretGrant,
     ) -> Result<AgentSession, AgentError> {
+        // No gate is held here, so a chat's pending version probe is waited for first.
+        self.prepare_chat_resume(selector);
         self.resume_at(selector, permission_mode, grant, None, None)
     }
 
@@ -984,8 +1072,9 @@ impl Agents {
         rows: Option<u16>,
     ) -> Result<AgentSession, AgentError> {
         let row = self.resolve(selector)?;
-        // A chat session resumes as a chat (decision 0101, D9), never as a terminal run. Its kind's version probe can take
-        // seconds, so it runs before the start gate is taken; a chat resume needs the same support as a chat start.
+        // A chat session resumes as a chat (decision 0101, D9), never as a terminal run; it needs the same support as a chat
+        // start. A caller may hold a gate, so the support is read from the cache with no wait: the caller waits for a
+        // pending probe before its gates with `prepare_chat_resume`, as `resume` does.
         let chat = self.run_type_of(&row.id)? == RunType::Chat;
         let mut adapter = if chat {
             let (decl, program) = self.resumable_kind(&row)?;
@@ -1013,7 +1102,7 @@ impl Agents {
             .agent_ref
             .clone()
             .ok_or_else(|| resume_unavailable(&row.id, "its agent ref is not known"))?;
-        let (decl, program) = self.resumable_kind(&row)?;
+        let (decl, program, standing) = self.resumable_kind_with(&row)?;
         // The CLI saved no conversation for the ref, or a resume already found none (decision 0160): refused before a run
         // that would only fail.
         let state = resume_state::resume_state(&ResumeInputs {
@@ -1040,6 +1129,12 @@ impl Agents {
                 ),
             ));
         }
+        // Besides the mode and the kept options, a resumed run takes the kind's resume arguments and its standing
+        // settings only (decision 0174): the caller's arguments and environment of the first start are not kept with the
+        // session (docs/architecture/agents.md). Standing arguments come after the mode's own, so they leave it
+        // unconfirmed, as at a start; standing variables reach a host-admin caller's run only, which then holds secrets.
+        let standing_args = standing.args_with(&[]);
+        let standing_env = standing.env_for(grant, &BTreeMap::new());
         let (mode, still_pending) = modes::plan_resume(
             &decl,
             permission_mode,
@@ -1047,6 +1142,7 @@ impl Agents {
             row.pending_permission_mode.as_deref(),
             Some(program.as_path()),
         )?;
+        let mode = mode.with_caller_args(&standing_args);
         let workspace = self
             .inner
             .config
@@ -1106,11 +1202,12 @@ impl Agents {
             None => false,
         };
         // Sticky: once a run of the session got secrets, its scrollback may hold them, so the mark never clears.
-        let holds_secrets = !provided.is_empty() || parent_holds || row.holds_secrets;
+        let holds_secrets =
+            !provided.is_empty() || parent_holds || row.holds_secrets || standing_env.holds_secrets;
         let token = new_token();
         // The gate holds from the account's resolution until the run is registered (see `start`).
         let gate = credentials::lock_homes();
-        let access = self.resolve_home(&gate, &decl, &workspace.project_id)?;
+        let access = self.resolve_home(&gate, &decl, &workspace.project_id, None)?;
         // What the session records is kept (decision 0168): the model and the effort it names, where the kind still takes
         // them. The fast mode is the one `agent.set_options` chose for it (decision 0171).
         let origin = self
@@ -1124,9 +1221,6 @@ impl Agents {
             .unwrap_or(false);
         let mode_args = [mode.args.clone(), kept.args.clone()].concat();
         let fast = decl.fast_for(kept.model.as_deref(), chosen_fast)?;
-        // Besides those options, a resumed run takes the kind's resume arguments only: the caller's arguments and
-        // environment of the first start are not kept with the session (docs/architecture/agents.md).
-        let no_env = BTreeMap::new();
         let plan = launch::plan(&LaunchInput {
             decl: &decl,
             program: &program,
@@ -1139,10 +1233,11 @@ impl Agents {
             massorca_bin: &self.inner.config.massorca_bin,
             credential_home: access.home.as_deref(),
             mode_args: &mode_args,
-            caller_args: &[],
+            caller_args: &standing_args,
             provided_env: &provided,
             holds_secrets,
-            caller_env: &no_env,
+            caller_env: &standing_env.env,
+            standing_env_names: &standing_env.standing,
             instructions,
             inherited_path: inherited_path.as_deref(),
             // A resume takes the fast mode `agent.set_options` chose for the session, if any (decisions 0165, 0171).
@@ -1199,7 +1294,14 @@ impl Agents {
                 .spawn_run(plan, &workspace.id, &workspace.path, title, size)
                 .map(Started::Terminal),
             Some(adapter) => self
-                .spawn_chat_run(&row.id, plan, &workspace.id, &workspace.path, adapter)
+                .spawn_chat_run(
+                    &row.id,
+                    plan,
+                    &workspace.id,
+                    &workspace.path,
+                    adapter,
+                    decl.prompt.mention.clone(),
+                )
                 .map(Started::Chat),
         }
         .inspect_err(|_| {
@@ -1320,6 +1422,15 @@ impl Agents {
 
     /// The declaration and program a resume starts with: declared, valid, with a resume form, and installed (0054).
     fn resumable_kind(&self, row: &AgentSessionRow) -> Result<(KindDecl, PathBuf), AgentError> {
+        self.resumable_kind_with(row)
+            .map(|(decl, program, _)| (decl, program))
+    }
+
+    /// [`Agents::resumable_kind`], with the kind's standing launch settings (decision 0174), whose program it resolved.
+    fn resumable_kind_with(
+        &self,
+        row: &AgentSessionRow,
+    ) -> Result<(KindDecl, PathBuf, StandingSettings), AgentError> {
         let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
         let entry = catalog.find(&row.kind).ok_or_else(|| {
             resume_unavailable(&row.id, &format!("kind {} is no longer declared", row.kind))
@@ -1334,16 +1445,9 @@ impl Agents {
                 &format!("kind {} declares no resume form", row.kind),
             ));
         }
-        let program = resolve_first(&decl.program, &self.program_search()).ok_or_else(|| {
-            AgentError::new(
-                codes::AGENT_NOT_INSTALLED,
-                format!(
-                    "agent kind {} is not installed: none of its programs was found",
-                    row.kind
-                ),
-            )
-        })?;
-        Ok((decl.clone(), program))
+        let settings = self.standing_settings(&row.kind)?;
+        let program = self.program_for(decl, &settings)?;
+        Ok((decl.clone(), program, settings))
     }
 
     /// Whether `token` is the run token of a live run of `session`, compared in constant time.
@@ -1486,7 +1590,50 @@ impl Agents {
         text: &str,
         force: bool,
     ) -> Result<PromptReceipt, AgentError> {
-        self.send_prompt(selector, text, force, true)
+        self.send_prompt(selector, text, force, true, &[])
+    }
+
+    /// `agent.prompt` with files of the session's workspace (decision 0172). Each file is named in the text: a terminal run
+    /// types a mention for it, and a chat run sends the same mention in its message. The names are checked here, against
+    /// the workspace of the session, and again when a queued prompt is typed.
+    pub fn prompt_with_attachments(
+        &self,
+        selector: &str,
+        text: &str,
+        force: bool,
+        attachments: &[String],
+    ) -> Result<PromptReceipt, AgentError> {
+        self.send_prompt(selector, text, force, true, attachments)
+    }
+
+    /// The files a prompt names, resolved inside the workspace `workspace_id` and checked for the kind of run it goes to: a
+    /// terminal run takes no images (decision 0172).
+    pub(crate) fn attachments_in(
+        &self,
+        workspace_id: &str,
+        names: &[String],
+        chat: bool,
+    ) -> Result<Vec<Attachment>, AgentError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let workspace = self.inner.config.workspaces.show_workspace(workspace_id)?;
+        let files = attachments::resolve(Path::new(&workspace.path), names)?;
+        if !chat {
+            attachments::refuse_images(&files, attachments::TERMINAL_IMAGE_REFUSAL)?;
+        }
+        Ok(files)
+    }
+
+    /// Types a system prompt, such as a teammate's message (decision 0129). Unlike [`Agents::prompt`] it does not lift
+    /// the session's queue pauses and is not announced as the person's prompt.
+    pub fn system_prompt(
+        &self,
+        selector: &str,
+        text: &str,
+        force: bool,
+    ) -> Result<PromptReceipt, AgentError> {
+        self.send_prompt(selector, text, force, false, &[])
     }
 
     /// The typing [`Agents::prompt`] does. `lift_queue_pauses` says the person sent it, which lifts the session's queue
@@ -1497,10 +1644,11 @@ impl Agents {
         text: &str,
         force: bool,
         lift_queue_pauses: bool,
+        attachments: &[String],
     ) -> Result<PromptReceipt, AgentError> {
         launch::check_prompt(text)?;
         let row = self.resolve(selector)?;
-        let receipt = self.type_prompt(&row, text, force, lift_queue_pauses)?;
+        let receipt = self.type_prompt(&row, text, force, lift_queue_pauses, attachments)?;
         // Only the person's prompts are announced: a system prompt, such as a delegated child's report, is not work.
         if lift_queue_pauses {
             self.announce_prompt(&row.id, text);
@@ -1508,21 +1656,25 @@ impl Agents {
         Ok(receipt)
     }
 
-    /// Types `text` into the session `row` names, a terminal or a chat, as [`Agents::send_prompt`] does.
+    /// Types `text` into the session `row` names, a terminal or a chat, as [`Agents::send_prompt`] does, with the
+    /// workspace files `attachments` names.
     fn type_prompt(
         &self,
         row: &AgentSessionRow,
         text: &str,
         force: bool,
         lift_queue_pauses: bool,
+        attachments: &[String],
     ) -> Result<PromptReceipt, AgentError> {
+        let chat = self.run_type_of(&row.id)? == RunType::Chat;
+        let files = self.attachments_in(&row.workspace_id, attachments, chat)?;
         // A chat session takes a stream-json message instead of typing (decision 0101, D7). A chat parent waits for its
         // writing child as a terminal one does (decision 0170).
-        if self.run_type_of(&row.id)? == RunType::Chat {
+        if chat {
             if !force && let Some(child) = self.writing_child(&lock(&self.inner.status), row) {
                 return Err(child_writing(&row.id, &child));
             }
-            return self.chat_prompt(row, text, force, lift_queue_pauses);
+            return self.chat_prompt(row, text, &files, force, lift_queue_pauses);
         }
         // The readiness check and the copy of the input rules happen under the status lock. The write does not: it can
         // wait for the agent to read, and the agent's own hook reports need the lock to return.
@@ -1544,7 +1696,9 @@ impl Agents {
             if let Some(refusal) = input_refusal(run, &session.id, state, force) {
                 return Err(refusal);
             }
-            let bytes = prompt::input_bytes(text, run.prompt.paste, &run.prompt.submit);
+            let typed = attachments::with_mentions(text, run.prompt.mention.as_deref(), &files);
+            launch::check_prompt(&typed)?;
+            let bytes = prompt::input_bytes(&typed, run.prompt.paste, &run.prompt.submit);
             let Some(terminal) = session.terminal_id.clone() else {
                 return Err(not_live(&session.id));
             };
@@ -2287,6 +2441,16 @@ impl Agents {
         id: &str,
         gated: bool,
     ) -> Result<(crate::KindDecl, PathBuf), AgentError> {
+        self.installed_kind_with(id, gated)
+            .map(|(decl, program, _)| (decl, program))
+    }
+
+    /// [`Agents::installed_kind`], with the kind's standing launch settings (decision 0174), whose program it resolved.
+    fn installed_kind_with(
+        &self,
+        id: &str,
+        gated: bool,
+    ) -> Result<(crate::KindDecl, PathBuf, StandingSettings), AgentError> {
         let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
         let entry = catalog.find(id).ok_or_else(|| {
             AgentError::new(codes::AGENT_KIND_NOT_FOUND, format!("no agent kind {id}"))
@@ -2300,13 +2464,9 @@ impl Agents {
                 format!("agent kind {id} is invalid: {}", entry.problems.join("; ")),
             )
         })?;
-        let program = resolve_first(&decl.program, &self.program_search()).ok_or_else(|| {
-            AgentError::new(
-                codes::AGENT_NOT_INSTALLED,
-                format!("agent kind {id} is not installed: none of its programs was found"),
-            )
-        })?;
-        Ok((decl.clone(), program))
+        let settings = self.standing_settings(id)?;
+        let program = self.program_for(decl, &settings)?;
+        Ok((decl.clone(), program, settings))
     }
 
     /// Refuses `kind` with `agent.kind_not_enabled` when it is declared by a package that is not enabled (decision
@@ -3166,6 +3326,25 @@ pub(crate) mod tests {
         packages: Arc<dyn KindPackages>,
         vendor_search: VendorSearch,
     ) -> (Agents, String, tempfile::TempDir) {
+        service_built(packages, vendor_search, crate::UsageGate::default())
+    }
+
+    /// [`service`], with the `usage.enabled` switch asked through `usage_gate` (decision 0176).
+    pub(crate) fn service_gated(
+        usage_gate: crate::UsageGate,
+    ) -> (Agents, String, tempfile::TempDir) {
+        service_built(
+            Arc::new(crate::BuiltInPackages),
+            VendorSearch::fixed(SearchEnv::current()),
+            usage_gate,
+        )
+    }
+
+    fn service_built(
+        packages: Arc<dyn KindPackages>,
+        vendor_search: VendorSearch,
+        usage_gate: crate::UsageGate,
+    ) -> (Agents, String, tempfile::TempDir) {
         let profile = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
         let project = ProjectRow {
@@ -3213,6 +3392,8 @@ pub(crate) mod tests {
             kind_packages: packages,
             vendor_env: None,
             vendor_search,
+            usage_gate,
+            kind_settings: Some(crate::KindSettingsStore::in_memory()),
         });
         (agents, workspace.id, profile)
     }
@@ -3309,6 +3490,7 @@ pub(crate) mod tests {
             token: "t".to_owned(),
             rules: HookRules::default(),
             prompt: PromptRules {
+                mention: None,
                 has_status: true,
                 paste: PasteMode::Plain,
                 submit: "\r".to_owned(),
@@ -3358,6 +3540,7 @@ pub(crate) mod tests {
             token: "t".to_owned(),
             rules: HookRules::default(),
             prompt: PromptRules {
+                mention: None,
                 has_status: true,
                 paste: PasteMode::Plain,
                 submit: "\r".to_owned(),
@@ -3404,6 +3587,7 @@ pub(crate) mod tests {
                 token: "t".to_owned(),
                 rules: HookRules::default(),
                 prompt: PromptRules {
+                    mention: None,
                     has_status: true,
                     paste: PasteMode::Plain,
                     submit: "\r".to_owned(),
@@ -3598,6 +3782,7 @@ pub(crate) mod tests {
                 token: "t".to_owned(),
                 rules: HookRules::default(),
                 prompt: PromptRules {
+                    mention: None,
                     has_status: true,
                     paste: PasteMode::Plain,
                     submit: "\r".to_owned(),

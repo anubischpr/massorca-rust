@@ -13,6 +13,7 @@ use massorca_protocol::methods::agents::{
     AgentKind, AgentListParams, AgentModels, AgentModelsParams, AgentPromptParams,
     AgentResumeParams, AgentSession, AgentSessionList, AgentSetModeParams, AgentSetOptionsParams,
     AgentStartParams, AgentWatchEvent, AgentWatchParams, KindEffort, KindModel, ModelSource,
+    PromptAttachment,
 };
 use massorca_protocol::methods::agents::{AgentQueueEditParams, AgentQueueParams};
 use massorca_protocol::methods::terminals::TerminalState;
@@ -20,6 +21,7 @@ use massorca_protocol::methods::terminals::TerminalState;
 use crate::agent_accounts::{self, AccountsCommand};
 use crate::agent_credentials::{self, CredentialsCommand};
 use crate::agent_hook::{ENV_SESSION, ENV_TOKEN};
+use crate::agent_settings::{self, SettingsCommand};
 use crate::agent_text;
 use crate::agent_title::{self, AgentTitleArgs};
 use crate::connect::connect;
@@ -199,6 +201,12 @@ pub enum AgentCommand {
         #[command(subcommand)]
         command: CredentialsCommand,
     },
+    /// A kind's standing launch settings: the program, arguments and variables every run of it starts with (decision
+    /// 0174). Prints variable names, never values.
+    Settings {
+        #[command(subcommand)]
+        command: SettingsCommand,
+    },
     /// A kind's accounts: sign in, import, activate for the kind or a project, check and remove (decision 0059).
     Accounts {
         #[command(subcommand)]
@@ -358,6 +366,10 @@ pub struct AgentStartArgs {
     /// chat (no chat support, or a CLI version outside its range) is refused with agent.chat_unsupported.
     #[arg(long, conflicts_with = "args")]
     pub chat: bool,
+    /// A variable set in the run, repeatable. It replaces the kind's standing variable of the same name (`agent
+    /// settings`, decision 0174).
+    #[arg(long = "env", value_name = "KEY=VALUE", value_parser = agent_settings::EnvParser)]
+    pub env: Vec<agent_settings::EnvVar>,
     /// Arguments passed to the agent after its own, given after `--`.
     #[arg(last = true, value_name = "ARGS")]
     pub args: Vec<String>,
@@ -373,6 +385,10 @@ pub struct AgentPromptArgs {
     /// Type the text even while the agent works or waits, for example to answer its question.
     #[arg(long)]
     pub force: bool,
+    /// A file of the session's workspace to send with the prompt, by its path from the workspace root. Repeat it for more,
+    /// up to 10. A terminal run names each file in the text; an image goes to a chat session only.
+    #[arg(long = "attach", value_name = "PATH")]
+    pub attach: Vec<String>,
 }
 
 /// The prompt queue's subcommands (decision 0084).
@@ -554,11 +570,12 @@ pub async fn execute(
         }
         AgentCommand::Start(args) => {
             let params = AgentStartParams {
+                account: None,
                 workspace: args.workspace,
                 kind: args.kind,
                 prompt: args.prompt,
                 args: args.args,
-                env: Default::default(),
+                env: agent_settings::env_map(args.env),
                 read_only: args.read_only,
                 title: args.title,
                 cols: None,
@@ -620,6 +637,11 @@ pub async fn execute(
                     session: args.session,
                     text: args.text,
                     force: args.force,
+                    attachments: args
+                        .attach
+                        .into_iter()
+                        .map(|path| PromptAttachment { path })
+                        .collect(),
                 })
                 .await?;
             let lines = [format!("handed to the terminal: {} bytes", receipt.bytes)];
@@ -831,6 +853,9 @@ pub async fn execute(
         AgentCommand::Credentials { command } => {
             agent_credentials::execute(&client, command, output).await?;
         }
+        AgentCommand::Settings { command } => {
+            agent_settings::execute(&client, command, output).await?;
+        }
         AgentCommand::Attach { .. } => unreachable!("attach returned above"),
         AgentCommand::Hook(_) => unreachable!("hook runs without a connection, from app"),
     }
@@ -861,6 +886,7 @@ async fn queue_command(
                     session,
                     text,
                     request_id: None,
+                    attachments: Vec::new(),
                 })
                 .await?;
             output.success(&queued, &agent_text::queued_lines(&queued));
