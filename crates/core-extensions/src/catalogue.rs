@@ -225,6 +225,52 @@ mod tests {
         }
     }
 
+    /// A winget step names its package with `--id` and matches it exactly with `-e`, as the tools' steps do.
+    #[test]
+    fn every_winget_step_names_its_package_by_id_and_matches_exactly() {
+        for entry in entries() {
+            let bytes = entry.file("extension.json").expect("manifest");
+            let loaded = manifest::load(bytes).expect("valid");
+            for (_, cli) in loaded.program_clis() {
+                for step in cli.install.iter().chain(&cli.update).chain(&cli.uninstall) {
+                    if step
+                        .command
+                        .first()
+                        .is_some_and(|program| program == "winget")
+                    {
+                        let by_id = step.command.iter().any(|part| part == "--id");
+                        let exact = step.command.iter().any(|part| part == "-e");
+                        assert!(by_id && exact, "{}: {:?}", entry.id, step.command);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A Unix uninstall that uses the home folder writes `${HOME:?}`, so an unset or empty home stops it.
+    #[test]
+    fn a_unix_uninstall_that_uses_home_stops_when_home_is_unset() {
+        for entry in entries() {
+            let bytes = entry.file("extension.json").expect("manifest");
+            let loaded = manifest::load(bytes).expect("valid");
+            for (_, cli) in loaded.program_clis() {
+                for step in &cli.uninstall {
+                    if let [shell, flag, script] = step.command.as_slice()
+                        && matches!(shell.as_str(), "bash" | "sh")
+                        && flag == "-c"
+                        && script.contains("$HOME")
+                    {
+                        assert!(
+                            !script.replace("${HOME:?}", "").contains("$HOME"),
+                            "{}: {script}",
+                            entry.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn find_knows_only_catalogue_ids() {
         assert!(find("massorca.claude").is_some());

@@ -27,8 +27,8 @@
         ],
         "uninstall": [
           { "os": "windows", "command": ["powershell", "-NoProfile", "-Command", "$p = Join-Path $env:LOCALAPPDATA 'agy\\bin\\agy.exe'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }"] },
-          { "os": "linux", "command": ["bash", "-c", "set -o pipefail; rm -f \"$HOME/.local/bin/agy\""] },
-          { "os": "macos", "command": ["bash", "-c", "set -o pipefail; rm -f \"$HOME/.local/bin/agy\""] }
+          { "os": "linux", "command": ["bash", "-c", "set -o pipefail; rm -f \"${HOME:?}/.local/bin/agy\""] },
+          { "os": "macos", "command": ["bash", "-c", "set -o pipefail; rm -f \"${HOME:?}/.local/bin/agy\""] }
         ]
       }
     }]

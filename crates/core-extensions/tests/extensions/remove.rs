@@ -34,7 +34,7 @@ fn installed_claude() -> Setup {
 /// The uninstall command the built-in Claude declares for this host.
 fn claude_uninstall() -> Vec<String> {
     let argv: &[&str] = match current_os() {
-        Some(CliOs::Windows) => &["winget", "uninstall", "Anthropic.ClaudeCode"],
+        Some(CliOs::Windows) => &["winget", "uninstall", "--id", "Anthropic.ClaudeCode", "-e"],
         Some(CliOs::Macos) => &["brew", "uninstall", "--cask", "claude-code"],
         _ => &["npm", "uninstall", "-g", "@anthropic-ai/claude-code"],
     };
