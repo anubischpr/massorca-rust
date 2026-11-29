@@ -29,7 +29,7 @@ use super::workspace_setup::{add_project, repo_with_setup};
 const DAY_MS: i64 = 86_400_000;
 const NINE_AM_MS: i64 = 9 * 3_600_000;
 
-fn create_params(project: &str, name: &str) -> AutomationCreateParams {
+pub(super) fn create_params(project: &str, name: &str) -> AutomationCreateParams {
     AutomationCreateParams {
         project: project.to_owned(),
         name: name.to_owned(),
@@ -49,7 +49,7 @@ fn create_params(project: &str, name: &str) -> AutomationCreateParams {
 }
 
 /// Update params that change nothing until a field is set.
-fn update_of(automation: &str) -> AutomationUpdateParams {
+pub(super) fn update_of(automation: &str) -> AutomationUpdateParams {
     AutomationUpdateParams {
         automation: automation.to_owned(),
         project: None,
@@ -65,17 +65,18 @@ fn update_of(automation: &str) -> AutomationUpdateParams {
         destination: None,
         extra_args: None,
         reuse_session: None,
+        expected_owner: None,
     }
 }
 
-fn reference(automation: &str) -> AutomationRef {
+pub(super) fn reference(automation: &str) -> AutomationRef {
     AutomationRef {
         automation: automation.to_owned(),
     }
 }
 
 /// A folder project named `name`, at a folder of the same name inside `home`.
-async fn folder_project(client: &Client, home: &Path, name: &str) -> Project {
+pub(super) async fn folder_project(client: &Client, home: &Path, name: &str) -> Project {
     let folder = home.join(name);
     std::fs::create_dir_all(&folder).expect("create the folder");
     let params = ProjectAddParams {

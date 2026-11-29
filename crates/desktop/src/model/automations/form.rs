@@ -307,6 +307,7 @@ impl AutomationForm {
             },
             extra_args: self.extra_args_payload(),
             reuse_session: self.reuse_payload()?,
+            expected_owner: None,
         })
     }
 
@@ -468,6 +469,7 @@ mod tests {
             last_run_at_ms: None,
             created_at_ms: 0,
             updated_at_ms: 0,
+            owner: None,
         }
     }
 

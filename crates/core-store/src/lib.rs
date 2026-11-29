@@ -5,6 +5,7 @@ mod agent_accounts;
 mod agent_chat;
 mod agent_prompt_queue;
 mod agent_sessions;
+mod automation_owners;
 mod automations;
 mod automations_runs;
 mod backup;
@@ -22,6 +23,7 @@ mod script_trust;
 mod secret_key_check;
 mod secrets;
 mod settings;
+mod ssh_targets;
 mod store;
 mod tasks;
 mod team_memory;
@@ -43,6 +45,9 @@ pub use agent_prompt_queue::{NewQueuedPrompt, QueuedPromptRow, QueuedState};
 pub use agent_sessions::{
     AgentSessionArchive, AgentSessionRow, PREVIEW_SOURCE_CHARS, RunExit, RunExitReason, RunMode,
     SessionDetails, SessionOrigin, StoredActivity,
+};
+pub use automation_owners::{
+    AutomationOwnerRow, OwnerHost, SshTargetRow, automation_owner_reason, automation_owner_state,
 };
 pub use automations::{AutomationRow, destination};
 pub use automations_runs::{AutomationRunRow, run_state};

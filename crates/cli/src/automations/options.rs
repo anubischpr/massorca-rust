@@ -1,7 +1,9 @@
 //! The options of `massorca automations create` and `edit` (decision 0123), and their wire values.
 
 use clap::{Args, ValueEnum};
-use massorca_protocol::methods::automations::{AutomationCadence, AutomationWeekday};
+use massorca_protocol::methods::automations::{
+    AutomationCadence, AutomationOwner, AutomationWeekday,
+};
 
 /// How often an automation runs.
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -155,4 +157,15 @@ pub struct EditArgs {
     /// Clears the extra arguments; the runs take the agent's own again.
     #[arg(long, conflicts_with = "extra_arg")]
     pub no_extra_args: bool,
+    /// The owner token `show` printed; the edit is refused when the owner changed since (AUTO-08).
+    #[arg(long, value_name = "TOKEN", value_parser = owner_token)]
+    pub expect_owner: Option<AutomationOwner>,
+}
+
+/// Reads an owner token, as `automations show` prints it.
+pub fn owner_token(text: &str) -> Result<AutomationOwner, String> {
+    AutomationOwner::parse_token(text).ok_or_else(|| {
+        "expected the owner token `automations show` prints, such as <host-id>/this_host/1"
+            .to_owned()
+    })
 }

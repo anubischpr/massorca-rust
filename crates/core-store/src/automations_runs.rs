@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::error::StoreError;
 use crate::store::Store;
@@ -178,18 +178,24 @@ fn set_last_run(
 }
 
 impl Store {
-    /// Automations that are enabled and whose next run is at or before `now`, earliest first.
+    /// Automations that are enabled, owned (AUTO-08: an orphan never runs) and whose next run is at or before `now`,
+    /// earliest first.
     pub fn due_automations(&self, now: i64) -> Result<Vec<crate::AutomationRow>, StoreError> {
+        let owned = crate::automation_owners::owned_ids(&self.lock())?;
         Ok(self
             .list_automations()?
             .into_iter()
-            .filter(|row| row.enabled && row.next_run_at.is_some_and(|at| at <= now))
+            .filter(|row| {
+                row.enabled
+                    && row.next_run_at.is_some_and(|at| at <= now)
+                    && owned.contains(&row.id)
+            })
             .collect())
     }
 
     /// Claims one due occurrence: moves `next_run_at` from `expected_next` to `new_next`, sets `last_run_at` when given,
     /// and stores `runs` with their numbers, in one transaction. Returns `false`, and writes nothing, when `next_run_at`
-    /// is no longer `expected_next`: another check claimed it.
+    /// is no longer `expected_next` (another check claimed it) or the automation is no longer owned (AUTO-08).
     pub fn claim_automation_runs(
         &self,
         automation_id: &str,
@@ -201,7 +207,8 @@ impl Store {
         let mut connection = self.lock();
         let transaction = connection.transaction()?;
         let changed = transaction.execute(
-            "UPDATE automations SET next_run_at = ?1 WHERE id = ?2 AND next_run_at = ?3",
+            "UPDATE automations SET next_run_at = ?1 WHERE id = ?2 AND next_run_at = ?3 \
+             AND EXISTS (SELECT 1 FROM automation_owners WHERE automation_id = ?2 AND state = 'owned')",
             params![new_next, automation_id, expected_next],
         )?;
         if changed == 0 {
@@ -211,6 +218,31 @@ impl Store {
         for run in runs.iter_mut() {
             insert_run(&transaction, run)?;
         }
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// Like `insert_automation_run`, only while the automation is owned, and at `revision` when given (AUTO-08). The
+    /// check and the insert hold the write lock together, so an owner changed meanwhile records nothing. Returns whether
+    /// the run was stored.
+    pub fn insert_automation_run_if_owned(
+        &self,
+        row: &mut AutomationRunRow,
+        last_run_at: Option<i64>,
+        revision: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owned: bool = transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM automation_owners WHERE automation_id = ?1 AND state = 'owned' AND (?2 IS NULL OR revision = ?2))",
+            params![row.automation_id, revision],
+            |found| found.get(0),
+        )?;
+        if !owned {
+            return Ok(false);
+        }
+        insert_run(&transaction, row)?;
+        set_last_run(&transaction, &row.automation_id, last_run_at)?;
         transaction.commit()?;
         Ok(true)
     }

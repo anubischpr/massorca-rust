@@ -457,6 +457,22 @@ pub const AUTOMATION_EXTRA_ARGS_INVALID: &str = "automation.extra_args_invalid";
 pub const AUTOMATION_REUSE_INVALID: &str = "automation.reuse_invalid";
 /// A run did not start because the session it would reuse has ended (AUTO-06).
 pub const AUTOMATION_SESSION_GONE: &str = "automation.session_gone";
+/// The owner a client echoed on a run or an edit is not the automation's owner now: another host, or a newer revision
+/// (AUTO-08). Read the automation again before retrying.
+pub const AUTOMATION_OWNER_CHANGED: &str = "automation.owner_changed";
+/// The SSH target an automation's owner names is not registered (AUTO-08); the automation is an orphan.
+pub const AUTOMATION_SSH_TARGET_REMOVED: &str = "automation.ssh_target_removed";
+/// The automation's owner must be adopted again before it runs: its SSH target was registered again since the owner
+/// was captured, or its owner fields contradict each other (AUTO-08).
+pub const AUTOMATION_FENCING_REQUIRED: &str = "automation.fencing_required";
+/// Orphan reason: the SSH target was registered again under the same id after the owner was captured (AUTO-08).
+pub const AUTOMATION_SSH_GENERATION_CHANGED: &str = "automation.ssh_generation_changed";
+/// Orphan reason: the automation's project lives on another host than its owner (AUTO-08).
+pub const AUTOMATION_WORKSPACE_SPANS_HOSTS: &str = "automation.workspace_spans_hosts";
+/// Orphan reason: the automation's owner is an SSH target, where this service cannot run anything yet (AUTO-08, AUTO-09).
+pub const AUTOMATION_SSH_RUNS_UNAVAILABLE: &str = "automation.ssh_runs_unavailable";
+/// Orphan reason: the automation's owner fields contradict each other (AUTO-08).
+pub const AUTOMATION_OWNER_AMBIGUOUS: &str = "automation.owner_ambiguous";
 /// A room line mentions a bot, team, project or file the room does not know (AUTO-13); `data` names the mention and its
 /// kind.
 pub const TEAM_ROOM_MENTION_UNKNOWN: &str = "team.room_mention_unknown";

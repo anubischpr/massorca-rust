@@ -86,6 +86,7 @@ mod tests {
             last_run_at_ms: None,
             created_at_ms: 0,
             updated_at_ms: 0,
+            owner: None,
         }
     }
 

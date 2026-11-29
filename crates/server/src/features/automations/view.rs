@@ -1,4 +1,5 @@
-//! An automation as the protocol shows it: its project's name while the project exists, and the zone it runs in.
+//! An automation as the protocol shows it: its project's name while the project exists, the zone it runs in, and its
+//! owner (AUTO-08).
 
 use massorca_core_store::{AutomationRow, Store};
 use massorca_protocol::ErrorBody;
@@ -7,6 +8,7 @@ use massorca_protocol::methods::automations::{self, Automation};
 use super::definition::{HostZone, cadence_of, weekday_of};
 use super::destination;
 use super::launch_options::stored_args;
+use super::ownership::ownership;
 use crate::features::teams::store_error;
 
 pub(super) fn automation_view(
@@ -45,5 +47,6 @@ pub(super) fn automation_view(
         last_run_at_ms: row.last_run_at,
         created_at_ms: row.created_at,
         updated_at_ms: row.updated_at,
+        owner: ownership(store, &row.id)?,
     })
 }
