@@ -178,12 +178,18 @@ fn set_last_run(
 }
 
 impl Store {
-    /// Automations that are enabled and whose next run is at or before `now`, earliest first.
+    /// Automations that are enabled, owned (AUTO-08: an orphan never runs) and whose next run is at or before `now`,
+    /// earliest first.
     pub fn due_automations(&self, now: i64) -> Result<Vec<crate::AutomationRow>, StoreError> {
+        let owned = crate::automation_owners::owned_ids(&self.lock())?;
         Ok(self
             .list_automations()?
             .into_iter()
-            .filter(|row| row.enabled && row.next_run_at.is_some_and(|at| at <= now))
+            .filter(|row| {
+                row.enabled
+                    && row.next_run_at.is_some_and(|at| at <= now)
+                    && owned.contains(&row.id)
+            })
             .collect())
     }
 

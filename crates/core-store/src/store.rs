@@ -49,7 +49,13 @@ impl Store {
         )?;
         enable_wal(&connection)?;
         step("store wal");
-        Ok(Self::from_connection(connection))
+        let store = Self::from_connection(connection);
+        // The AUTO-08 load pass: owners stored by an older build are classified before anything reads them.
+        let written = store.classify_automation_owners()?;
+        if written > 0 {
+            tracing::info!(written, "classified automation owners");
+        }
+        Ok(store)
     }
 
     /// An in-memory database with the latest schema; nothing is persisted or backed up.

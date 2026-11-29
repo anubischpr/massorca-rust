@@ -89,10 +89,12 @@ fn automation_from_row(row: &Row<'_>) -> rusqlite::Result<AutomationRow> {
 }
 
 impl Store {
-    /// Inserts an automation. An unknown project, a cadence the table refuses, or a grace window out of range is
+    /// Inserts an automation, owned by this host (AUTO-08). An unknown project, a cadence the table refuses, or a grace window out of range is
     /// `StoreError::Constraint`, and a repeated creation key is `StoreError::Conflict`.
     pub fn insert_automation(&self, row: &AutomationRow) -> Result<(), StoreError> {
-        self.lock().execute(
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        transaction.execute(
             "INSERT INTO automations (id, project_id, name, prompt, agent_kind, cadence, time, weekday, cron, zone, grace_minutes, enabled, creation_key, next_run_at, last_run_at, destination, destination_workspace_id, destination_path, base_branch, extra_args, reuse_session, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 row.id,
@@ -120,6 +122,8 @@ impl Store {
                 row.updated_at
             ],
         )?;
+        crate::automation_owners::insert_owned(&transaction, &row.id)?;
+        transaction.commit()?;
         Ok(())
     }
 
