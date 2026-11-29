@@ -75,8 +75,7 @@ for _ in $(seq 1 30); do
 done
 "$bin" --json terminal screen "$session_terminal" | jq -e '.result.lines | any(test("e2e-session-alive"))' >/dev/null
 # A failed flow keeps the server's text of this session's terminal too.
-printf 'MASSORCA_E2E_SESSION_TERMINAL=%s
-' "$session_terminal" >> "$GITHUB_ENV"
+printf 'MASSORCA_E2E_SESSION_TERMINAL=%s\n' "$session_terminal" >> "$GITHUB_ENV"
 # A third folder with one idle sh terminal, which the evidence flow attaches to after the main flow passes.
 idle_dir="$root/e2e-idle"
 mkdir -p "$idle_dir"
