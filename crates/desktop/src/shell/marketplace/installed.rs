@@ -104,7 +104,10 @@ pub(super) fn row_offers_of(shell: &Shell, cx: &App) -> BTreeMap<MarketplaceItem
         .map(|item| {
             let updatable = shell.updatable_program(item.id, cx).is_some();
             let reinstallable = shell.reinstallable_program(item.id, cx).is_some();
-            (item.id, row_offers(item, snapshot, updatable, reinstallable, connected))
+            (
+                item.id,
+                row_offers(item, snapshot, updatable, reinstallable, connected),
+            )
         })
         .collect()
 }
@@ -424,7 +427,13 @@ mod tests {
         let menu = row_menu(Some("0.9.0"), all());
         assert_eq!(
             labels(&menu),
-            ["Update", "Reinstall", "Roll back to 0.9.0", "View log", "Remove"]
+            [
+                "Update",
+                "Reinstall",
+                "Roll back to 0.9.0",
+                "View log",
+                "Remove"
+            ]
         );
         assert!(matches!(menu[0].1, Some(RowAction::Update)));
         assert!(matches!(menu[1].1, Some(RowAction::Reinstall)));

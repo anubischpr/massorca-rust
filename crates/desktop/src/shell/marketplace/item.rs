@@ -162,16 +162,6 @@ fn header(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &mut App) -> Any
             move |shell, cx| shell.open_program_update(id, cx),
         ));
     }
-    if frame.reinstallable {
-        let id = item.id;
-        header = header.secondary_action(shell_button(
-            &frame.shell,
-            "marketplace-program-reinstall",
-            "Reinstall",
-            ButtonVariant::Secondary,
-            move |shell, cx| shell.open_program_reinstall(id, cx),
-        ));
-    }
     div()
         .debug_selector(|| "marketplace-part-logo".to_owned())
         .child(header)

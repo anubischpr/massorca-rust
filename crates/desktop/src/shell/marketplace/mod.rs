@@ -146,8 +146,6 @@ pub(super) struct MarketplaceFrame {
     offers: BTreeMap<MarketplaceItemId, RowOffers>,
     /// Whether the item page shows Update: a host program MassOrca installed, and the service offers updates.
     updatable: bool,
-    /// Whether the item page shows Reinstall: a host program MassOrca installed, and the service offers reinstalls.
-    reinstallable: bool,
     shell: WeakEntity<Shell>,
 }
 
@@ -188,10 +186,6 @@ pub(super) fn frame(
         offers,
         updatable: match page {
             MarketplacePage::Item(id) => shell.updatable_program(id, cx).is_some(),
-            _ => false,
-        },
-        reinstallable: match page {
-            MarketplacePage::Item(id) => shell.reinstallable_program(id, cx).is_some(),
             _ => false,
         },
         shell: weak,

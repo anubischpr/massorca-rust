@@ -236,7 +236,11 @@ fn installed_tool_with_program() -> ExtensionItem {
 fn installed_tool_with_updatable_program() -> ExtensionItem {
     let os = std::env::consts::OS;
     let mut item = installed_tool_with_program();
-    if let Some(cli) = item.programs.first_mut().and_then(|program| program.cli.as_mut()) {
+    if let Some(cli) = item
+        .programs
+        .first_mut()
+        .and_then(|program| program.cli.as_mut())
+    {
         cli.update = vec![CliStep {
             os: os.to_owned(),
             command: git_winget("upgrade"),
@@ -308,7 +312,12 @@ fn next_reinstall_review(
 
 /// Opens the More menu of the installed tool's row on the Installed page, once the service has listed the tool.
 fn open_installed_tool_menu(rig: &mut Rig, cx: &mut VisualTestContext) {
-    open_installed_menu_of(rig, cx, installed_tool_with_program(), ExtensionHistory::default());
+    open_installed_menu_of(
+        rig,
+        cx,
+        installed_tool_with_program(),
+        ExtensionHistory::default(),
+    );
 }
 
 #[gpui::test]
@@ -322,9 +331,14 @@ fn reinstall_is_not_in_the_row_menu_without_the_service_offer(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn reinstall_is_listed_in_the_row_menu_once_the_service_offers_it(cx: &mut TestAppContext) {
+fn reinstall_moves_from_the_item_page_into_the_row_menu_once_offered(cx: &mut TestAppContext) {
     let (mut rig, cx, _) = open_installed_tool(cx);
     offer_reinstall(&rig, cx);
+    assert!(
+        cx.debug_bounds("button:marketplace-program-reinstall")
+            .is_none(),
+        "the item page has no Reinstall button"
+    );
     open_installed_tool_menu(&mut rig, cx);
     assert!(
         shown(cx, "menu-item-2"),
@@ -333,9 +347,7 @@ fn reinstall_is_listed_in_the_row_menu_once_the_service_offers_it(cx: &mut TestA
 }
 
 #[gpui::test]
-fn reinstall_is_not_in_the_row_menu_for_a_package_without_its_own_program(
-    cx: &mut TestAppContext,
-) {
+fn reinstall_is_not_in_the_row_menu_for_a_package_without_its_own_program(cx: &mut TestAppContext) {
     let (mut rig, cx, _) = open_listed(
         cx,
         vec![installed_package(true)],
