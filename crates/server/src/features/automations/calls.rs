@@ -1,6 +1,7 @@
 //! The `automation.*` handlers. Each reads or writes the store on the blocking pool. A create or an edit resolves its
 //! project the way `project.show` does, through the workspace domain (decision 0123).
 
+use massorca_core_agents::Agents;
 use massorca_core_git::Git;
 use massorca_core_schedule::CompiledSchedule;
 use massorca_core_store::{AutomationRow, Store, StoreError, new_id, now_ms};
@@ -14,7 +15,7 @@ use super::definition::{
     HostZone, cadence_name, check, check_grace, keep_for, next_run, time_kept, weekday_name,
 };
 use super::destination::{self, Stored};
-use super::launch_options::{check_extra_args, check_reuse, stored_args};
+use super::launch_options::{check_effort_declared, check_extra_args, check_reuse, stored_args};
 use super::selectors::automation;
 use super::view::automation_view;
 use crate::context::RequestCtx;
@@ -61,7 +62,7 @@ pub(super) async fn create(
             return automation_view(store, &existing, &host);
         }
         let now = now_ms();
-        let row = new_row(&domain, &git, &params, now, key)?;
+        let row = new_row(&domain, &git, agents, &params, now, key)?;
         let compiled = check(&row, agents, &host)?;
         let row = AutomationRow {
             next_run_at: next_run(&row, &compiled, now),
@@ -97,7 +98,7 @@ pub(super) async fn update(
         let old = automation(store, &params.automation)?;
         let now = now_ms();
         let mut row = old.clone();
-        let schedule_moved = apply_edit(&mut row, &params, &domain, &git, now)?;
+        let schedule_moved = apply_edit(&mut row, &params, &domain, &git, agents, now)?;
         let compiled = check(&row, agents, &host)?;
         let next = if !row.enabled {
             NextRun::Clear
@@ -240,6 +241,7 @@ fn stored_row(store: &Store, id: &str) -> Result<AutomationRow, ErrorBody> {
 fn new_row(
     domain: &Workspaces,
     git: &Git,
+    agents: &Agents,
     params: &AutomationCreateParams,
     now: i64,
     key: Option<String>,
@@ -252,6 +254,9 @@ fn new_row(
     };
     let reuse_session = params.reuse_session.unwrap_or(false);
     check_reuse(reuse_session, stored.kind, extra_args.is_some())?;
+    if let Some(args) = &params.extra_args {
+        check_effort_declared(agents, &params.agent, args)?;
+    }
     let cadence = cadence_name(params.cadence)?;
     let weekday = params
         .weekday
@@ -294,6 +299,7 @@ fn apply_edit(
     params: &AutomationUpdateParams,
     domain: &Workspaces,
     git: &Git,
+    agents: &Agents,
     now: i64,
 ) -> Result<bool, ErrorBody> {
     let before = schedule_fields(row);
@@ -358,13 +364,16 @@ fn apply_edit(
     }
     if let Some(args) = &params.extra_args {
         row.extra_args = check_extra_args(&row.agent_kind, args)?;
+        check_effort_declared(agents, &row.agent_kind, args)?;
     }
     if let Some(reuse) = params.reuse_session {
         row.reuse_session = reuse;
     }
     // Stored arguments must still suit the kind the automation now runs, and reuse must still fit its destination.
     if let Some(stored) = &row.extra_args {
-        check_extra_args(&row.agent_kind, &stored_args(Some(stored)))?;
+        let stored = stored_args(Some(stored));
+        check_extra_args(&row.agent_kind, &stored)?;
+        check_effort_declared(agents, &row.agent_kind, &stored)?;
     }
     check_reuse(
         row.reuse_session,

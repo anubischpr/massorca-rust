@@ -17,7 +17,7 @@ use massorca_protocol::{ErrorBody, codes};
 
 use super::completion::settle_session;
 use super::launch_options::{
-    Previous, check_add_dirs, check_extra_args, previous_session, stored_args,
+    Previous, check_add_dirs, check_extra_args, previous_session, split_effort, stored_args,
 };
 use crate::features::teams::{store_error, worktree_name};
 
@@ -118,10 +118,10 @@ fn start(
         }
         previous => previous.fallback().map(str::to_owned),
     };
-    let args = launch_args(automation, &workspace, &project)?;
+    let (args, effort) = launch_args(automation, &workspace, &project)?;
     claim(store, run, None, &workspace.id, None, fallback.as_deref())?;
     let session = agents.start(
-        start_params(automation, &workspace.id, run, args),
+        start_params(automation, &workspace.id, run, args, effort),
         SecretGrant::Withhold(WITHHELD),
     )?;
     let made = made.then(|| workspace.id.clone());
@@ -158,11 +158,11 @@ fn launch_args(
     automation: &AutomationRow,
     workspace: &Workspace,
     project: &Project,
-) -> Result<Vec<String>, ErrorBody> {
+) -> Result<(Vec<String>, Option<String>), ErrorBody> {
     let args = stored_args(automation.extra_args.as_deref());
     check_extra_args(&automation.agent_kind, &args)?;
     check_add_dirs(&args, Path::new(&workspace.path), Path::new(&project.path))?;
-    Ok(args)
+    Ok(split_effort(&args))
 }
 
 /// The request a run's agent start sends: the automation's prompt and agent, with its extra arguments after the agent's own.
@@ -171,6 +171,7 @@ fn start_params(
     workspace_id: &str,
     run: &AutomationRunRow,
     args: Vec<String>,
+    effort: Option<String>,
 ) -> AgentStartParams {
     AgentStartParams {
         workspace: Some(workspace_id.to_owned()),
@@ -187,7 +188,7 @@ fn start_params(
         permission_mode: None,
         model: None,
         fast: None,
-        effort: None,
+        effort,
     }
 }
 
@@ -317,7 +318,7 @@ mod tests {
     use massorca_core_store::{AutomationRow, AutomationRunRow, Store, new_id, run_state};
     use massorca_protocol::codes;
 
-    use super::{claim, id_tail, start_params, stored_args};
+    use super::{claim, id_tail, split_effort, start_params, stored_args};
     use crate::features::teams::worktree_name;
 
     #[test]
@@ -338,9 +339,11 @@ mod tests {
             id: "run-1".to_owned(),
             ..AutomationRunRow::default()
         };
-        let args = stored_args(automation.extra_args.as_deref());
-        let params = start_params(&automation, "ws-1", &run, args);
-        assert_eq!(params.args, ["--model", "sonnet", "--effort=high"]);
+        let (args, effort) = split_effort(&stored_args(automation.extra_args.as_deref()));
+        let params = start_params(&automation, "ws-1", &run, args, effort);
+        // The level goes to the start, which applies the kind's declared effort (codex: `-c model_reasoning_effort=<level>`).
+        assert_eq!(params.args, ["--model", "sonnet"]);
+        assert_eq!(params.effort.as_deref(), Some("high"));
         assert_eq!(params.workspace.as_deref(), Some("ws-1"));
         assert_eq!(params.request_id.as_deref(), Some("automation.run:run-1"));
     }

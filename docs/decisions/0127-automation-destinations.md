@@ -111,7 +111,11 @@ unavailable rows for this version.
   arguments of 512 characters. Anything else is refused with `automation.extra_args_invalid` and a message that names
   the rule, never the value. A control character anywhere in an argument, flag or value, is refused. `--add-dir` names a
   folder inside the run's workspace or the automation's project once links are resolved; `..` and a folder outside are
-  refused, and the check runs again at each start. `agent.start` itself passes arguments through unchecked; the stricter
+  refused, and the check runs again at each start. `--effort` is not passed as an argument: its level reaches the start
+  as `AgentStartParams.effort`, and the kind's declared effort builds the launch line (codex: `-c model_reasoning_effort=
+  <level>`). A kind that declares no effort refuses `--effort` with `agent.option_unsupported`, at creation and edit when
+  the agents domain lists the kind and again at the start; a level the kind does not list is refused without its value,
+  and `--effort` given twice is refused. Other arguments reach the start as `agent.start` passes them, and the stricter
   rule is the automation's. Arguments are never logged.
 - D17 Reuse rules. Reuse needs an existing-workspace destination and cannot be combined with extra arguments. Each
   breach is refused with `automation.reuse_invalid`: "Session reuse requires an existing workspace target." and

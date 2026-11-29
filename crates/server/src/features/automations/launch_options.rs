@@ -6,7 +6,7 @@ use std::path::{Component, Path};
 
 use massorca_core_agents::Agents;
 use massorca_core_store::{AutomationRow, Store, destination};
-use massorca_protocol::methods::agents::AgentSession;
+use massorca_protocol::methods::agents::{AgentSession, KindEffort};
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::{ErrorBody, codes};
 
@@ -122,6 +122,70 @@ fn flag_pairs(args: &[String]) -> Vec<(&str, &str)> {
         }
     }
     pairs
+}
+
+/// Checks the `--effort` of the arguments against the kind's declared effort: a kind that declares none refuses it with
+/// `agent.option_unsupported`, and a level the kind does not list is refused without echoing it (AUTO-06). A kind the
+/// agents domain does not list is left to the start, which refuses it then. Call after [`check_extra_args`].
+pub(super) fn check_effort_declared(
+    agents: &Agents,
+    kind: &str,
+    args: &[String],
+) -> Result<(), ErrorBody> {
+    let values: Vec<&str> = flag_pairs(args)
+        .into_iter()
+        .filter(|(flag, _)| *flag == "--effort")
+        .map(|(_, value)| value)
+        .collect();
+    match values.as_slice() {
+        [] => Ok(()),
+        [value] => {
+            let listed = agents.kinds().kinds;
+            match listed.iter().find(|candidate| candidate.id == kind) {
+                Some(candidate) => effort_refusal(candidate.effort.as_ref(), value),
+                None => Ok(()),
+            }
+        }
+        _ => Err(invalid("--effort may be given once")),
+    }
+}
+
+/// The refusal of an `--effort` that the kind's declared effort does not take (AUTO-06).
+fn effort_refusal(effort: Option<&KindEffort>, value: &str) -> Result<(), ErrorBody> {
+    let Some(effort) = effort else {
+        return Err(ErrorBody::new(
+            codes::AGENT_OPTION_UNSUPPORTED,
+            "this agent kind declares no effort option",
+        ));
+    };
+    if effort.levels.is_empty() || effort.levels.iter().any(|level| level.id == value) {
+        return Ok(());
+    }
+    Err(invalid(
+        "the effort is not one of the levels this agent kind declares",
+    ))
+}
+
+/// The arguments without `--effort`, and the level it names. The level reaches the start as `AgentStartParams.effort`,
+/// which the kind's declared effort flag or args take, so no vendor's flag is written here (AUTO-06).
+pub(super) fn split_effort(args: &[String]) -> (Vec<String>, Option<String>) {
+    let mut kept = Vec::new();
+    let mut effort = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.split_once('=') {
+            Some(("--effort", value)) => effort = Some(value.to_owned()),
+            Some(_) => kept.push(arg.clone()),
+            None if arg.as_str() == "--effort" => effort = rest.next().cloned(),
+            None => {
+                kept.push(arg.clone());
+                if let Some(value) = rest.next() {
+                    kept.push(value.clone());
+                }
+            }
+        }
+    }
+    (kept, effort)
 }
 
 /// Whether `value` names a folder, once links are resolved, inside `workspace` or `project`.
@@ -279,12 +343,14 @@ mod tests {
 
     use massorca_core_store::{AutomationRow, destination};
     use massorca_protocol::codes;
-    use massorca_protocol::methods::agents::{AgentSession, Execution};
+    use massorca_protocol::methods::agents::{
+        AgentSession, Execution, KindEffort, KindEffortLevel,
+    };
     use massorca_protocol::methods::terminals::TerminalState;
 
     use super::{
-        Previous, SESSION_GONE, SESSION_UNFIT, check_add_dirs, check_extra_args, check_reuse, gate,
-        judge, stored_args,
+        Previous, SESSION_GONE, SESSION_UNFIT, check_add_dirs, check_extra_args, check_reuse,
+        effort_refusal, gate, judge, split_effort, stored_args,
     };
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -517,5 +583,36 @@ mod tests {
         assert_eq!(Previous::Unfit("b".to_owned()).fallback(), Some("b"));
         assert_eq!(Previous::Live("c".to_owned()).fallback(), None);
         assert_eq!(Previous::None.fallback(), None);
+    }
+
+    #[test]
+    fn a_kind_declaring_no_effort_refuses_the_flag_and_an_unlisted_level() {
+        let refusal = effort_refusal(None, "high").unwrap_err();
+        assert_eq!(refusal.code, codes::AGENT_OPTION_UNSUPPORTED);
+        let declared = KindEffort {
+            levels: vec![KindEffortLevel {
+                id: "low".to_owned(),
+                label: "Low".to_owned(),
+            }],
+            default: None,
+        };
+        assert!(effort_refusal(Some(&declared), "low").is_ok());
+        let unlisted = effort_refusal(Some(&declared), "ultra").unwrap_err();
+        assert_eq!(unlisted.code, codes::AUTOMATION_EXTRA_ARGS_INVALID);
+        assert!(!unlisted.message.contains("ultra"), "{}", unlisted.message);
+    }
+
+    #[test]
+    fn the_effort_leaves_the_arguments_in_either_form_and_reaches_the_start_as_its_level() {
+        let (kept, effort) = split_effort(&args(&["--model", "sonnet", "--effort", "high"]));
+        assert_eq!(kept, args(&["--model", "sonnet"]));
+        assert_eq!(effort.as_deref(), Some("high"));
+        let (kept, effort) = split_effort(&args(&["--effort=low", "--add-dir", "sub"]));
+        assert_eq!(kept, args(&["--add-dir", "sub"]));
+        assert_eq!(effort.as_deref(), Some("low"));
+        assert_eq!(
+            split_effort(&args(&["--model", "x"])),
+            (args(&["--model", "x"]), None)
+        );
     }
 }

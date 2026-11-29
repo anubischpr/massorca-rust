@@ -366,3 +366,161 @@ fn a_run_starts_a_fresh_session_and_records_the_one_that_ended() {
         "{completed}"
     );
 }
+
+/// Declares kind `id`, which runs the fake agent, with `effort` as its declared effort when one is given.
+fn declare_kind(sandbox: &Sandbox, id: &str, effort: Option<serde_json::Value>) {
+    sandbox.prepare_profile("default");
+    let mut kind = serde_json::json!({
+        "id": id,
+        "name": id,
+        "program": [env!("CARGO_BIN_EXE_massorca-fake-agent")],
+        "prompt": { "mode": "argv" },
+        "status": {
+            "mechanism": "env-command",
+            "events": {
+                "start": "idle", "prompt": "working", "ask": "waiting",
+                "stop": "done", "fail": "done:failure"
+            },
+            "result_field": "result"
+        }
+    });
+    if let Some(effort) = effort {
+        kind["effort"] = effort;
+    }
+    let dir = sandbox.profile_dir("default").join("agents").join("kinds");
+    std::fs::create_dir_all(&dir).expect("create the kinds directory");
+    std::fs::write(dir.join(format!("{id}.json")), kind.to_string()).expect("write a kind file");
+}
+
+/// Codex's effort declaration: the `-c` setting `model_reasoning_effort=<level>`, with two levels for these tests.
+fn codex_effort() -> serde_json::Value {
+    serde_json::json!({
+        "args": ["-c", "model_reasoning_effort={value}"],
+        "levels": [
+            { "id": "low", "label": "Low" },
+            { "id": "high", "label": "High" }
+        ]
+    })
+}
+
+#[test]
+fn an_effort_is_refused_for_a_kind_that_declares_none_and_when_given_twice() {
+    let sandbox = Sandbox::new();
+    project(&sandbox);
+    declare_kind(&sandbox, "omp", None);
+
+    let refused = error_of(
+        &sandbox,
+        &[
+            "automations",
+            "create",
+            "No effort",
+            "--project",
+            "app",
+            "--prompt",
+            "Summarise",
+            "--zone",
+            "UTC",
+            "--agent",
+            "omp",
+            "--extra-arg",
+            "--effort",
+            "--extra-arg",
+            "high",
+        ],
+    );
+    assert_eq!(refused["code"], "agent.option_unsupported", "{refused}");
+    assert!(
+        !refused["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("high"),
+        "{refused}"
+    );
+
+    let repeated = error_of(
+        &sandbox,
+        &[
+            "automations",
+            "create",
+            "Twice",
+            "--project",
+            "app",
+            "--prompt",
+            "Summarise",
+            "--zone",
+            "UTC",
+            "--agent",
+            "omp",
+            "--extra-arg",
+            "--effort",
+            "--extra-arg",
+            "high",
+            "--extra-arg",
+            "--effort",
+            "--extra-arg",
+            "low",
+        ],
+    );
+    assert_eq!(
+        repeated["code"], "automation.extra_args_invalid",
+        "{repeated}"
+    );
+}
+
+#[test]
+fn an_effort_reaches_the_start_as_the_level_the_kind_declares() {
+    let sandbox = Sandbox::new();
+    project(&sandbox);
+    declare_kind(&sandbox, "grok", Some(codex_effort()));
+    let workspace = feature_workspace(&sandbox);
+    let folder_id = workspace["id"]
+        .as_str()
+        .expect("the workspace id")
+        .to_owned();
+
+    let created = sandbox.json_ok(
+        "default",
+        &[
+            "automations",
+            "create",
+            "Tuned effort",
+            "--project",
+            "app",
+            "--agent",
+            "grok",
+            "--prompt",
+            "Summarise the open pull requests",
+            "--time",
+            "09:00",
+            "--zone",
+            "UTC",
+            "--workspace",
+            folder_id.as_str(),
+            "--extra-arg",
+            "--effort",
+            "--extra-arg",
+            "high",
+        ],
+    );
+    assert_eq!(
+        created["extra_args"],
+        serde_json::json!(["--effort", "high"]),
+        "{created}"
+    );
+    let automation = created["id"].as_str().expect("an id").to_owned();
+
+    let run = sandbox.json_ok("default", &["automations", "run", &automation, "--now"]);
+    let session = run["session_id"]
+        .as_str()
+        .expect("the run started a session")
+        .to_owned();
+    eventually("the session runs at the level the kind declares", || {
+        let listed = sandbox.json_ok("default", &["agent", "list"]);
+        listed["sessions"]
+            .as_array()
+            .and_then(|sessions| sessions.iter().find(|row| row["id"] == session.as_str()))
+            .filter(|row| row["effort"] == "high")
+            .map(|_| ())
+    });
+}
