@@ -40,7 +40,7 @@ use crate::model::agent_models::{choice_kind, declared_model, declared_models, p
 use crate::model::agent_sessions::agent_of_kind;
 use crate::model::home_start::{ADD_A_PROJECT, HOME_START, home_choice};
 use crate::model::marketplace::ItemKind;
-use crate::model::navigation::MarketplacePage;
+use crate::model::navigation::{MarketplacePage, Page};
 use crate::model::permission_modes::{DEFAULT_TAG, ModeChoice, remembered_mode, start_choices};
 use crate::model::start_page::{
     CHOOSE_AN_AGENT, ChatAvailability, GIT_LATER, KEY_HINTS, NO_AGENTS_INSTALLED, StartMode,
@@ -101,6 +101,9 @@ pub(super) struct StartComposer {
     pub chat: ChatAvailability,
     _events: Subscription,
 }
+
+/// The folder action beside a path-too-long refusal: it opens Settings at General, where the workspace folder is set.
+const CHANGE_FOLDER_ACTION: &str = "Change workspaces folder";
 
 /// The start page for one workspace, centred in the Canvas.
 pub(super) fn start_page(frame: StartFrame, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -744,6 +747,7 @@ impl Shell {
                                     shell.start_session(&workspace, prompt, composer.clone(), cx);
                                 }
                             }
+                            ComposerEvent::ErrorAction => shell.open_general_settings(cx),
                             ComposerEvent::OpenMarketplace => shell
                                 .open_marketplace(MarketplacePage::Category(ItemKind::Agent), cx),
                             ComposerEvent::AccessChanged(index) => {
@@ -1114,8 +1118,18 @@ impl Shell {
             Err(refusal) => composer.update(cx, |composer, cx| {
                 composer.set_draft(prompt, cx);
                 composer.set_error(Some(start_refusal_sentence(&refusal).into()), cx);
+                if matches!(refusal, Refusal::PathTooLong { .. }) {
+                    composer.set_error_action(Some(CHANGE_FOLDER_ACTION.into()), cx);
+                }
             }),
         }
+        cx.notify();
+    }
+
+    /// Opens Settings at General, where the workspace folder is set.
+    fn open_general_settings(&mut self, cx: &mut Context<Self>) {
+        self.model.open_page(Page::Settings);
+        self.settings.section = crate::model::settings_sections::SettingsSection::General;
         cx.notify();
     }
 

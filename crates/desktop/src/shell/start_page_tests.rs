@@ -784,6 +784,46 @@ fn a_refused_start_shows_the_services_sentence_and_keeps_the_prompt(cx: &mut Tes
 }
 
 #[gpui::test]
+fn a_path_past_the_windows_limit_offers_the_folder_setting_beside_retry(cx: &mut TestAppContext) {
+    let (mut rig, cx) = start_page_rig(
+        cx,
+        vec![agent_kind("claude", "Claude", PackageState::Enabled)],
+    );
+    type_and_send(&rig, cx, "fix the login");
+    cx.run_until_parked();
+    let (_, reply) = start_call(&mut rig._script).expect("the start is sent to the service");
+    let refusal = Refusal::PathTooLong {
+        message: "The worktree path is longer than Windows allows.".to_owned(),
+    };
+    reply
+        .send(Err(refusal.clone()))
+        .expect("the shell is waiting for the answer");
+    cx.run_until_parked();
+    draw(cx);
+    let composer = composer_of(&rig, cx);
+    let error = composer.read_with(cx, |composer, _| {
+        composer.error_reason().map(|reason| reason.to_string())
+    });
+    assert_eq!(error, Some(refusal.sentence()));
+    let button = cx
+        .debug_bounds("composer-error-action")
+        .expect("the folder action is drawn beside Retry")
+        .center();
+    cx.simulate_click(button, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let canvas = rig.shell.read_with(cx, |shell, _| shell.model.canvas());
+    assert_eq!(
+        canvas,
+        Canvas::Page(crate::model::navigation::Page::Settings)
+    );
+    let section = rig.shell.read_with(cx, |shell, _| shell.settings.section);
+    assert_eq!(
+        section,
+        crate::model::settings_sections::SettingsSection::General
+    );
+}
+
+#[gpui::test]
 fn nothing_shows_as_started_until_the_service_answers(cx: &mut TestAppContext) {
     let (mut rig, cx) = start_page_rig(
         cx,
