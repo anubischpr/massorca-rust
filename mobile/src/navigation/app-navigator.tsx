@@ -2,6 +2,7 @@ import { NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 
 import { CONNECTION_LOG_TITLE } from '../copy/connection';
+import { SESSION_TITLE } from '../copy/sessions';
 import { TERMINAL_TITLE } from '../copy/terminal';
 import { ROUTINES_TITLE } from '../copy/routines';
 import { PROJECTS_TITLE, WORKSPACE_TITLE } from '../copy/workspaces';
@@ -12,6 +13,7 @@ import { HomeScreen } from '../screens/home-screen';
 import { PairScreen } from '../screens/pair-screen';
 import { RoutinesScreen } from '../screens/routines-screen';
 import { ProtocolGateScreen } from '../screens/protocol-gate-screen';
+import { SessionScreen } from '../screens/session-screen';
 import { TerminalScreen } from '../screens/terminal-screen';
 import { WorkspaceScreen } from '../screens/workspace-screen';
 import { WorkspacesScreen } from '../screens/workspaces-screen';
@@ -49,6 +51,24 @@ export function AppNavigator() {
               onOpenDetails={() => navigation.navigate('ConnectionLog', { host: route.params.host })}
               onOpenTerminal={(terminal) =>
                 navigation.navigate('Terminal', { host: route.params.host, terminal, workspace: route.params.workspace })
+              }
+            />
+          )}
+        </Stack.Screen>
+        <Stack.Screen name="Session" options={{ title: SESSION_TITLE }}>
+          {({ route, navigation }) => (
+            <SessionScreen
+              host={route.params.host}
+              session={route.params.session}
+              workspace={route.params.workspace}
+              caption={route.params.caption}
+              onOpenDetails={() => navigation.navigate('ConnectionLog', { host: route.params.host })}
+              onOpenWorkspace={() =>
+                navigation.navigate('Workspace', {
+                  host: route.params.host,
+                  workspace: route.params.workspace,
+                  noGit: route.params.noGit,
+                })
               }
             />
           )}
