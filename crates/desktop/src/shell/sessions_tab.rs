@@ -18,8 +18,7 @@ use super::Shell;
 use super::rail::agent_kind;
 use super::session_tooltip::row_tooltip_lines;
 use super::sidebar_rows::glyph_state;
-use crate::model::agent_sessions::top_session_rows;
-use crate::model::sessions_tab::{TabRow, TabSection, sessions_tab_sections};
+use crate::model::sessions_tab::{TabRow, TabSection, is_dimmed, sessions_tab_sections};
 use crate::model::shell::SessionRow;
 use crate::model::usage;
 
@@ -30,7 +29,7 @@ const CHILD_STEP: f32 = SIZE_ICON_SM + SPACE_2;
 
 /// The Sessions tab's body: the project's sessions in their groups, or a note when it has none.
 pub(super) fn sessions_tab(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) -> AnyElement {
-    let sections = project_sessions(shell, cx)
+    let sections = project_sessions(shell)
         .map(|top| sessions_tab_sections(&top))
         .unwrap_or_default();
     if sections.is_empty() {
@@ -48,18 +47,24 @@ pub(super) fn sessions_tab(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) 
         .into_any_element()
 }
 
-/// The top sessions of the selected workspace's project, each with its children below it.
-fn project_sessions(shell: &Shell, cx: &App) -> Option<Vec<SessionRow>> {
-    let state = shell.store.read(cx).state();
-    let project = state
-        .workspace(shell.model.selected_workspace()?)?
-        .project_id
-        .clone();
-    Some(top_session_rows(state, |workspace| {
-        state
-            .workspace(workspace)
-            .is_some_and(|found| found.project_id == project)
-    }))
+/// The top sessions of the selected workspace's project across its hosts, each with its children below it. They come
+/// from the snapshot the sidebar tree draws, so the tab and the tree show the same sessions.
+fn project_sessions(shell: &Shell) -> Option<Vec<SessionRow>> {
+    let workspace = shell.model.selected_workspace()?;
+    let snapshot = shell.model.snapshot();
+    let project = snapshot.projects.iter().find(|project| {
+        project
+            .hosts
+            .iter()
+            .any(|host| host.workspaces.iter().any(|found| found.id == *workspace))
+    })?;
+    Some(
+        project
+            .hosts
+            .iter()
+            .flat_map(|host| host.sessions.clone())
+            .collect(),
+    )
 }
 
 /// One group: its heading, then its rows.
@@ -89,12 +94,13 @@ fn row_element(row: &TabRow, handle: &WeakEntity<Shell>, cx: &App) -> AnyElement
     let ago = row
         .last_activity_ms
         .map(|at| usage::age_text(usage::now_ms() - at));
+    let glyph = glyph_state(row.state);
     let first_line = div()
         .flex()
         .items_center()
         .gap(px(SPACE_2))
         .min_w_0()
-        .child(AgentStatus::new(glyph_state(row.state)).size(AgentStatusSize::Small))
+        .child(AgentStatus::new(glyph).size(AgentStatusSize::Small))
         .child(AgentIcon::new(agent_kind(row.agent)).size(AgentIconSize::Small))
         .child(
             div()
@@ -102,7 +108,11 @@ fn row_element(row: &TabRow, handle: &WeakEntity<Shell>, cx: &App) -> AnyElement
                 .min_w_0()
                 .truncate()
                 .text_style(TYPE_BODY)
-                .text_color(p.text.primary)
+                .text_color(if is_dimmed(row.state) {
+                    p.text.tertiary
+                } else {
+                    p.text.primary
+                })
                 .child(row.title.clone()),
         )
         .children(ago.map(|text| {
@@ -132,6 +142,7 @@ fn row_element(row: &TabRow, handle: &WeakEntity<Shell>, cx: &App) -> AnyElement
         .pl(px(SPACE_2 + indent))
         .pr(px(SPACE_2))
         .cursor_pointer()
+        .when_some(glyph.row_tint(&p), |element, tint| element.bg(tint))
         .hover(move |style| style.bg(p.fill.hover_raised))
         .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
         .tooltip(move |_, cx| cx.new(|_| RowTooltip(lines.clone())).into())

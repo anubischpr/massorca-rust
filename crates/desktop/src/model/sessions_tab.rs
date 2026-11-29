@@ -99,11 +99,30 @@ fn push_rows(rows: &mut Vec<TabRow>, session: &SessionRow, depth: usize) {
     }
 }
 
+/// Whether a row is drawn dimmed: its host is unreachable, so its label reads as tertiary (D-AG-22 States).
+pub fn is_dimmed(state: AgentState) -> bool {
+    matches!(state, AgentState::Unreachable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MINUTE_MS: i64 = 60_000;
+
+    #[test]
+    fn only_an_unreachable_row_is_dimmed() {
+        assert!(is_dimmed(AgentState::Unreachable));
+        for state in [
+            AgentState::Running,
+            AgentState::Waiting,
+            AgentState::Idle,
+            AgentState::Done,
+            AgentState::Error,
+        ] {
+            assert!(!is_dimmed(state), "{state:?}");
+        }
+    }
 
     fn session(id: &str, state: AgentState, last_activity_ms: Option<i64>) -> SessionRow {
         SessionRow {
