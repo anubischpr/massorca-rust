@@ -130,6 +130,8 @@ pub enum UsageStatus {
     NotReported,
     /// The usage cannot be had.
     Unavailable,
+    /// The account has no usable sign-in (missing credentials, a stale token): track only, named "Claude signed out".
+    SignedOut,
     /// The reading failed; the last value stays.
     Failed { last: Option<u8> },
     /// The service does not report usage (`usage/1`), so it needs a newer MassOrca.
@@ -150,6 +152,7 @@ impl UsageStatus {
                 "Usage could not be read. Last value {percent} percent"
             )),
             Self::Failed { last: None } => Some("Usage could not be read".into()),
+            Self::SignedOut => Some("Signed out".into()),
             Self::NeedsNewerService => Some("Needs a newer MassOrca".into()),
         }
     }
