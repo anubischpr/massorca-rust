@@ -63,4 +63,5 @@ mod usage;
 mod workspace_archive;
 mod workspace_children;
 mod workspace_setup;
+mod workspace_team_children;
 mod workspaces;

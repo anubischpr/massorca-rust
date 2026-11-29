@@ -28,7 +28,12 @@ use super::workspace_setup::{add_project, trust};
 use super::workspaces::{add_repo_project, create_params, git_repo, next_event, remove_params};
 
 /// An ended session in `workspace`, delegated from `parent` when given. Returns its id.
-fn session(store: &Store, workspace: &Workspace, parent: Option<&str>, read_only: bool) -> String {
+pub(super) fn session(
+    store: &Store,
+    workspace: &Workspace,
+    parent: Option<&str>,
+    read_only: bool,
+) -> String {
     let row = AgentSessionRow {
         id: new_id(),
         kind: "fake".to_owned(),
@@ -59,7 +64,7 @@ fn session(store: &Store, workspace: &Workspace, parent: Option<&str>, read_only
     row.id
 }
 
-fn with_children(workspace: &str, force: bool) -> WorkspaceRemoveParams {
+pub(super) fn with_children(workspace: &str, force: bool) -> WorkspaceRemoveParams {
     WorkspaceRemoveParams {
         with_children: true,
         ..remove_params(workspace, force)
@@ -67,7 +72,7 @@ fn with_children(workspace: &str, force: bool) -> WorkspaceRemoveParams {
 }
 
 /// The code, message and data of a failed call.
-fn error_body(error: &ClientError) -> (String, String, Value) {
+pub(super) fn error_body(error: &ClientError) -> (String, String, Value) {
     match error {
         ClientError::Remote(body) => (
             body.code.clone(),
@@ -78,14 +83,14 @@ fn error_body(error: &ClientError) -> (String, String, Value) {
     }
 }
 
-fn names(removed: &[WorkspaceRemoved]) -> Vec<String> {
+pub(super) fn names(removed: &[WorkspaceRemoved]) -> Vec<String> {
     removed
         .iter()
         .map(|child| child.workspace.name.clone())
         .collect()
 }
 
-async fn state_of(client: &Client, workspace: &Workspace) -> WorkspaceState {
+pub(super) async fn state_of(client: &Client, workspace: &Workspace) -> WorkspaceState {
     let shown: Workspace = client
         .call(
             workspaces::SHOW,
