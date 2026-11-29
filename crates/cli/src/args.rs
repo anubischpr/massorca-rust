@@ -126,8 +126,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: ServerCommand,
     },
-    /// Shows each agent account's usage and limits, read on the host that runs the agents. Works with --host. Off until
-    /// the setting usage.enabled is on.
+    /// Shows each agent account's usage and limits, read on the host that runs the agents. Works with --host.
     Usage(UsageArgs),
     /// Lists, checks, removes and discovers the hosts this client paired with, and installs new ones over SSH.
     Host {

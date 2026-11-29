@@ -3,8 +3,7 @@
 
 use clap::Args;
 use massorca_protocol::methods::usage::{
-    AccountUsage, Collection, SETTING_ENABLED, UsageList, UsageParams, UsageState, UsageWindow,
-    WindowKind,
+    AccountUsage, Collection, UsageList, UsageParams, UsageState, UsageWindow, WindowKind,
 };
 
 use crate::connect::connect;
@@ -49,14 +48,15 @@ pub async fn execute(
     Ok(())
 }
 
-/// The text answer: a line for collection off, otherwise one row per account.
+/// The text answer: a line for an older host whose collection is off, otherwise one row per account.
 pub fn lines(list: &UsageList) -> Vec<String> {
     match list.collection {
         Collection::On => {}
         Collection::Off => {
-            return vec![format!(
-                "usage collection is off on this host; turn it on with: massorca settings set {SETTING_ENABLED} true"
-            )];
+            return vec![
+                "usage collection is off on this host; it runs an older MassOrca that has a usage switch"
+                    .to_owned(),
+            ];
         }
         Collection::Unknown => return vec!["usage collection: unknown state".to_owned()],
     }
@@ -76,6 +76,7 @@ fn row(usage: &AccountUsage) -> Vec<String> {
         UsageState::Ok => "ok".to_owned(),
         UsageState::NoData => "no data".to_owned(),
         UsageState::Error => format!("error: {}", usage.error.as_deref().unwrap_or("unknown")),
+        UsageState::SignedOut => "signed out".to_owned(),
         UsageState::Unknown => "unknown".to_owned(),
     };
     let cell = |kind: WindowKind| {
@@ -123,10 +124,21 @@ mod tests {
     use super::lines;
 
     #[test]
-    fn off_says_how_to_turn_it_on() {
+    fn an_older_host_with_usage_off_says_so_and_names_no_setting() {
         let text = lines(&UsageList::off());
         assert_eq!(text.len(), 1);
-        assert!(text[0].contains("massorca settings set usage.enabled true"));
+        assert!(text[0].contains("usage collection is off"), "{}", text[0]);
+        assert!(!text[0].contains("settings set"), "{}", text[0]);
+    }
+
+    #[test]
+    fn a_signed_out_account_says_so() {
+        let usage = AccountUsage {
+            state: UsageState::SignedOut,
+            ..AccountUsage::pending("claude", "a-2", "home")
+        };
+        let text = lines(&UsageList::on(vec![usage]));
+        assert!(text[1].contains("signed out"), "{text:?}");
     }
 
     #[test]
