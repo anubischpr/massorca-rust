@@ -160,6 +160,11 @@ still runs it, and each automation now also names the one host it runs on.
   is refused with the code `run_now` gives it (A5). Disabling or removing an orphan stays allowed, so a person can clean
   up. The CLI's `enable`, `disable` and `remove` take `--expect-owner <TOKEN>`. These are new optional fields under
   `automation-owners/1`, which has not shipped without them, so no new capability.
+- A10 Fenced start. A recorded run starts its agent only while the automation is still owned at the revision it was
+  recorded at: `run_now`'s fence revision, or the revision the timer's claim now also requires. The dispatch checks it
+  under its serializing lock before a workspace is made, and again right before the agent is started or prompted. A run
+  that fails the check starts nothing and is failed with `automation.owner_changed`, or the code its orphan reason maps
+  to (A5).
 
 Not in this amendment:
 

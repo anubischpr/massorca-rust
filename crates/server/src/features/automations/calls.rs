@@ -558,7 +558,7 @@ mod tests {
             store,
             now,
             &mut |_automation| None,
-            &mut |_automation, _run| {
+            &mut |_automation, _run, _revision| {
                 launched += 1;
                 None
             },

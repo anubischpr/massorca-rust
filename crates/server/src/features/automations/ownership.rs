@@ -180,6 +180,27 @@ pub(super) fn runnable(ownership: &AutomationOwnership) -> Result<i64, ErrorBody
     }
 }
 
+/// The fence a recorded run passes again right before its agent starts: the automation is still owned at the revision
+/// the run was recorded at. Otherwise the owner-changed refusal, or the one its orphan reason maps to.
+pub(super) fn still_runnable(store: &Store, id: &str, revision: i64) -> Result<(), ErrorBody> {
+    let Some(ownership) = ownership(store, id)? else {
+        return Err(ErrorBody::new(
+            codes::AUTOMATION_FENCING_REQUIRED,
+            "the automation lost its owner before its agent started",
+        ));
+    };
+    if ownership.owner.revision != revision {
+        return Err(with_owner(
+            ErrorBody::new(
+                codes::AUTOMATION_OWNER_CHANGED,
+                "the automation's owner changed after the run was recorded, so its agent did not start",
+            ),
+            &ownership,
+        ));
+    }
+    runnable(&ownership).map(|_| ())
+}
+
 /// The refusal of a write whose owner check failed: the fence again with the owner it was given, which now names the
 /// change, or a fencing conflict when the owner moved and back.
 pub(super) fn lost_fence(store: &Store, id: &str, seen: &AutomationOwner, run: bool) -> ErrorBody {

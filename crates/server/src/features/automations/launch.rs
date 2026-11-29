@@ -19,6 +19,7 @@ use super::completion::settle_session;
 use super::launch_options::{
     Previous, check_add_dirs, check_extra_args, previous_session, split_effort, stored_args,
 };
+use super::ownership::still_runnable;
 use crate::features::teams::{store_error, worktree_name};
 
 /// Why a run receives no vault secrets: an automation records no host-admin creator.
@@ -37,15 +38,17 @@ static DISPATCH: Mutex<()> = Mutex::new(());
 
 /// Starts the agent of a stored dispatching run and records what happened on it: dispatched with its session, or failed
 /// with the reason. It never fails its caller. Returns the workspace it made, if any, so the caller can announce it.
+/// `revision` is the owner's revision the run was recorded at: an owner changed since starts nothing (AUTO-08).
 pub(super) fn dispatch(
     store: &Store,
     agents: &Agents,
     workspaces: &Workspaces,
     automation: &AutomationRow,
     run: &AutomationRunRow,
+    revision: i64,
 ) -> Option<String> {
     let _serial = DISPATCH.lock().unwrap_or_else(PoisonError::into_inner);
-    let (started, made) = match start(store, agents, workspaces, automation, run) {
+    let (started, made) = match start(store, agents, workspaces, automation, run, revision) {
         Ok((session, workspace, made)) => (Ok((session, workspace)), made),
         Err(error) => (Err(error), None),
     };
@@ -91,7 +94,10 @@ fn start(
     workspaces: &Workspaces,
     automation: &AutomationRow,
     run: &AutomationRunRow,
+    revision: i64,
 ) -> Result<(String, String, Option<String>), ErrorBody> {
+    // Before a workspace is made, and again right before the agent is asked for anything.
+    still_runnable(store, &automation.id, revision)?;
     let project_id = automation.project_id.as_deref().ok_or_else(|| {
         ErrorBody::new(
             codes::AUTOMATION_NO_PROJECT,
@@ -104,6 +110,7 @@ fn start(
     // the run before the start (AUTO-06).
     let fallback = match previous_session(store, agents, automation)? {
         Previous::Live(session) => {
+            still_runnable(store, &automation.id, revision)?;
             // The run is claimed before its prompt is typed, so a stop in between is settled at the next start (AUTO-06).
             claim(
                 store,
@@ -119,6 +126,7 @@ fn start(
         previous => previous.fallback().map(str::to_owned),
     };
     let (args, effort) = launch_args(automation, &workspace, &project)?;
+    still_runnable(store, &automation.id, revision)?;
     claim(store, run, None, &workspace.id, None, fallback.as_deref())?;
     let session = agents.start(
         start_params(automation, &workspace.id, run, args, effort),

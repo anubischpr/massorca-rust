@@ -349,3 +349,39 @@ fn a_delete_with_a_revision_removes_only_while_the_revision_holds() {
     assert!(store.get_automation(&row.id).unwrap().is_none());
     assert!(store.automation_owner(&row.id).unwrap().is_none());
 }
+
+#[test]
+fn a_claim_at_a_revision_holds_only_while_the_revision_does() {
+    let store = Store::open_in_memory().unwrap();
+    let row = automation(None, "Morning PRs");
+    store.insert_automation(&row).unwrap();
+    let run = || massorca_core_store::AutomationRunRow {
+        id: new_id(),
+        automation_id: row.id.clone(),
+        trigger: "schedule".to_owned(),
+        scheduled_for: 1_000,
+        occurrences: 1,
+        state: "dispatching".to_owned(),
+        created_at: 1_000,
+        ..Default::default()
+    };
+    assert!(
+        !store
+            .claim_automation_runs_at_revision(&row.id, 1_000, Some(2_000), None, &mut [run()], 2)
+            .unwrap(),
+        "stale revision"
+    );
+    assert_eq!(
+        store.get_automation(&row.id).unwrap().unwrap().next_run_at,
+        Some(1_000)
+    );
+    assert!(
+        store
+            .claim_automation_runs_at_revision(&row.id, 1_000, Some(2_000), None, &mut [run()], 1)
+            .unwrap()
+    );
+    assert_eq!(
+        store.list_automation_runs(&row.id, 10, None).unwrap().len(),
+        1
+    );
+}

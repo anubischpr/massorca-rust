@@ -44,7 +44,7 @@ pub(super) async fn run_now(
             });
         }
         let made = if starts {
-            dispatch(store, agents, &workspaces, &row, &run)
+            dispatch(store, agents, &workspaces, &row, &run, revision)
         } else {
             None
         };

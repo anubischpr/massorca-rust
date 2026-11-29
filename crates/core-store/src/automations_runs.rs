@@ -204,12 +204,53 @@ impl Store {
         last_run_at: Option<i64>,
         runs: &mut [AutomationRunRow],
     ) -> Result<bool, StoreError> {
+        self.claim_runs(
+            automation_id,
+            expected_next,
+            new_next,
+            last_run_at,
+            runs,
+            None,
+        )
+    }
+
+    /// Like `claim_automation_runs`, only while the owner is also at `revision` (AUTO-08), so the revision a run is
+    /// recorded at is the one its start checks again.
+    pub fn claim_automation_runs_at_revision(
+        &self,
+        automation_id: &str,
+        expected_next: i64,
+        new_next: Option<i64>,
+        last_run_at: Option<i64>,
+        runs: &mut [AutomationRunRow],
+        revision: i64,
+    ) -> Result<bool, StoreError> {
+        self.claim_runs(
+            automation_id,
+            expected_next,
+            new_next,
+            last_run_at,
+            runs,
+            Some(revision),
+        )
+    }
+
+    fn claim_runs(
+        &self,
+        automation_id: &str,
+        expected_next: i64,
+        new_next: Option<i64>,
+        last_run_at: Option<i64>,
+        runs: &mut [AutomationRunRow],
+        revision: Option<i64>,
+    ) -> Result<bool, StoreError> {
         let mut connection = self.lock();
         let transaction = connection.transaction()?;
         let changed = transaction.execute(
             "UPDATE automations SET next_run_at = ?1 WHERE id = ?2 AND next_run_at = ?3 \
-             AND EXISTS (SELECT 1 FROM automation_owners WHERE automation_id = ?2 AND state = 'owned')",
-            params![new_next, automation_id, expected_next],
+             AND EXISTS (SELECT 1 FROM automation_owners WHERE automation_id = ?2 AND state = 'owned' \
+             AND (?4 IS NULL OR revision = ?4))",
+            params![new_next, automation_id, expected_next, revision],
         )?;
         if changed == 0 {
             return Ok(false);
