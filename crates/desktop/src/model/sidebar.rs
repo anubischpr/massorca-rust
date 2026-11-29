@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use super::navigation::{Mode, Page};
 use super::project_icon::ProjectGlyph;
 use super::service_view::LOCAL_HOST;
+use super::session_tooltip::{SessionTooltip, session_tooltip};
 use super::shell::{Agent, AgentState, HostReach, ProjectGroup, SessionRow, ShellSnapshot};
 use super::workspace_flow::NO_PROJECT_LABEL;
 
@@ -70,8 +71,8 @@ pub enum TreeRow {
         unread: bool,
         /// Whether the row offers to bring this child back.
         can_bring_back: bool,
-        /// The row tooltip: "branch · worktree path", or the folder path (A97).
-        tooltip: Option<String>,
+        /// The row tooltip's facts: the title, the agent and model, the place and the last activity (A101).
+        tooltip: SessionTooltip,
         /// The workspace the session runs in, for the row menu.
         workspace_id: String,
         /// Its host is unreachable, so the row dims (A10).
@@ -188,11 +189,6 @@ fn unarchived(sessions: &[SessionRow]) -> Vec<SessionRow> {
         .collect()
 }
 
-/// The row tooltip of a session: "branch · worktree path", the path alone for a folder (A97).
-pub fn tooltip_of(session: &SessionRow) -> Option<String> {
-    tooltip_for(session.branch.as_deref(), session.path.as_deref())
-}
-
 /// The row tooltip of a worktree or a folder: "branch · path", the path alone for a folder (A97).
 pub fn tooltip_for(branch: Option<&str>, path: Option<&str>) -> Option<String> {
     match (branch, path) {
@@ -301,7 +297,7 @@ fn push_session(
         selected: active == Some(session.id.as_str()),
         unread: session.unread,
         can_bring_back: session.can_bring_back,
-        tooltip: tooltip_of(session),
+        tooltip: session_tooltip(session),
         workspace_id: session.workspace_id.clone(),
         dimmed,
         local,
@@ -316,6 +312,7 @@ fn push_session(
 mod tests {
     use super::*;
     use crate::data::{DataSource, SampleDataSource};
+    use crate::model::session_tooltip::SessionPlace;
     use crate::model::shell::{HostGroup, PlaceholderRow, StatusBarModel};
 
     fn sample() -> ShellSnapshot {
@@ -350,6 +347,9 @@ mod tests {
             unread: false,
             archived: false,
             last_activity_ms: None,
+            agent_name: String::new(),
+            model_label: None,
+            preview: None,
             children: Vec::new(),
         }
     }
@@ -457,32 +457,35 @@ mod tests {
                 tooltip,
                 workspace_id,
                 ..
-            } if id == "s2" => Some((tooltip, workspace_id)),
+            } if id == "s2" => Some((tooltip.place, workspace_id)),
             _ => None,
         });
         assert_eq!(
             row,
             Some((
-                Some("pr/store · D:/work/core-store".to_owned()),
+                Some(SessionPlace::Branch("pr/store".to_owned())),
                 "w2".to_owned()
             ))
         );
     }
 
     #[test]
-    fn a_folder_session_tooltip_is_the_folder_path_alone() {
+    fn a_folder_session_names_its_folder_path_and_no_branch() {
         let folder = SessionRow {
             branch: None,
             path: Some("D:/notes".into()),
             ..sample_session("f1")
         };
-        assert_eq!(tooltip_of(&folder), Some("D:/notes".to_owned()));
+        assert_eq!(
+            session_tooltip(&folder).place,
+            Some(SessionPlace::Folder("D:/notes".to_owned()))
+        );
         let bare = SessionRow {
             branch: None,
             path: None,
             ..sample_session("f2")
         };
-        assert_eq!(tooltip_of(&bare), None);
+        assert_eq!(session_tooltip(&bare).place, None);
     }
 
     #[test]

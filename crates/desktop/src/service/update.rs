@@ -471,7 +471,7 @@ impl Default for StoreState {
 
 impl StoreState {
     /// The kinds the store holds, each with the models its last listing adds to its choices (decision 0166).
-    fn listed_kinds(&self) -> Vec<AgentKind> {
+    pub fn listed_kinds(&self) -> Vec<AgentKind> {
         self.declared_agent_kinds
             .iter()
             .map(|kind| with_listed_models(kind, self.agent_model_listings.get(&kind.id)))

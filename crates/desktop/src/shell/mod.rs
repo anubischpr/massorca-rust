@@ -38,6 +38,7 @@ mod session_child_wait;
 mod session_grid;
 mod session_options;
 mod session_rename;
+mod session_tooltip;
 mod session_view;
 mod setting_rows;
 mod settings;
