@@ -7,8 +7,10 @@
 mod handle_path;
 mod location;
 mod open;
+mod pinned_dir;
 mod spelling;
 
 pub use location::{Refusal, check_location, is_within};
 pub use open::{Bounded, ContainedRoot, Containment, Located, OpenedFile, is_absent, read_bounded};
+pub use pinned_dir::{DirItem, EntryDetails, EntryKind, PinnedDir};
 pub use spelling::{PathRefusal, Spelling, spell};

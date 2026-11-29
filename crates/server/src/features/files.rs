@@ -5,15 +5,13 @@
 pub(super) mod commands;
 
 use std::cmp::Ordering;
-use std::fs::DirEntry;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::time::UNIX_EPOCH;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use massorca_core_files::{
-    Bounded, ContainedRoot, Containment, Located, PathRefusal, Refusal, Spelling, is_absent,
-    read_bounded, spell,
+    Bounded, ContainedRoot, Containment, DirItem, EntryDetails, EntryKind, Located, PathRefusal,
+    PinnedDir, Refusal, Spelling, is_absent, read_bounded, spell,
 };
 use massorca_protocol::methods::files::{
     self, DEFAULT_LIST_LIMIT, FileEntry, FileKind, FileList, FileListParams, FileRead,
@@ -62,10 +60,13 @@ async fn list(ctx: RequestCtx, params: FileListParams) -> Result<FileList, Error
     let dir = workspace_dir(&ctx, params.workspace).await?;
     on_pool(move || {
         let (root, located) = locate(&dir, &spelled, &requested)?;
-        let entries = root
-            .list_dir(&[], &located)
+        let pinned = root
+            .open_dir(&[], &located)
             .map_err(|error| containment_error(&requested, error))?;
-        Ok(listing(spelled, entries, limit))
+        let items = pinned
+            .items()
+            .map_err(|source| containment_error(&requested, Containment::Unreadable(source)))?;
+        Ok(listing(spelled, &pinned, items, limit))
     })
     .await
 }
@@ -149,6 +150,7 @@ fn spelled(path: &str) -> Result<String, ErrorBody> {
     })
 }
 
+/// The root and the location `spelled` resolves to; a location inside a git directory of any name is refused.
 fn locate(
     dir: &std::path::Path,
     spelled: &str,
@@ -167,6 +169,9 @@ fn locate(
         .locate(spelled)
         .map_err(|source| containment_error(requested, Containment::Unreadable(source)))?
         .ok_or_else(|| not_found(requested))?;
+    if root.inside_git_dir(located.location()) {
+        return Err(git_folder(requested));
+    }
     Ok((root, located))
 }
 
@@ -197,27 +202,27 @@ fn too_large(path: String, size: u64) -> FileRead {
     }
 }
 
-/// The entries sorted by name, `.git` left out, cut at `limit`. Each is described without following a link.
-fn listing(path: String, entries: Vec<DirEntry>, limit: usize) -> FileList {
-    let mut named: Vec<(String, bool, DirEntry)> = entries
+/// The entries sorted by name, `.git` left out, cut at `limit`. Each is described through the pinned handle without
+/// following a link.
+fn listing(path: String, pinned: &PinnedDir, items: Vec<DirItem>, limit: usize) -> FileList {
+    let mut named: Vec<(String, bool, DirItem)> = items
         .into_iter()
-        .filter(|entry| !entry.file_name().eq_ignore_ascii_case(".git"))
-        .map(|entry| {
-            let raw = entry.file_name();
-            let name = raw.to_string_lossy().into_owned();
-            let lossy = raw.to_str().is_none();
-            (name, lossy, entry)
+        .filter(|item| !item.name.eq_ignore_ascii_case(".git"))
+        .map(|item| {
+            let name = item.name.to_string_lossy().into_owned();
+            let lossy = item.name.to_str().is_none();
+            (name, lossy, item)
         })
         .collect();
     named.sort_by(|a, b| match a.0.cmp(&b.0) {
-        Ordering::Equal => a.2.file_name().cmp(&b.2.file_name()),
+        Ordering::Equal => a.2.name.cmp(&b.2.name),
         other => other,
     });
     let truncated = named.len() > limit;
     named.truncate(limit);
     let entries = named
         .into_iter()
-        .map(|(name, name_lossy, entry)| describe(name, name_lossy, &entry))
+        .map(|(name, name_lossy, item)| describe(name, name_lossy, pinned.describe(&item)))
         .collect();
     FileList {
         path,
@@ -226,29 +231,22 @@ fn listing(path: String, entries: Vec<DirEntry>, limit: usize) -> FileList {
     }
 }
 
-fn describe(name: String, name_lossy: bool, entry: &DirEntry) -> FileEntry {
-    // `DirEntry::metadata` does not follow a link; a failure leaves the details out rather than the entry.
-    let metadata = entry.metadata().ok();
-    let kind = match metadata.as_ref().map(std::fs::Metadata::file_type) {
-        Some(kind) if kind.is_symlink() => FileKind::Symlink,
-        Some(kind) if kind.is_dir() => FileKind::Dir,
-        Some(kind) if kind.is_file() => FileKind::File,
-        _ => FileKind::Other,
+/// An entry whose details could not be read is listed as `other`, without them.
+fn describe(name: String, name_lossy: bool, details: Option<EntryDetails>) -> FileEntry {
+    let kind = match details.map(|details| details.kind) {
+        Some(EntryKind::File) => FileKind::File,
+        Some(EntryKind::Dir) => FileKind::Dir,
+        Some(EntryKind::Symlink) => FileKind::Symlink,
+        Some(EntryKind::Other) | None => FileKind::Other,
     };
-    let size = metadata
-        .as_ref()
-        .filter(|_| kind == FileKind::File)
-        .map(std::fs::Metadata::len);
-    let modified_ms = metadata
-        .and_then(|metadata| metadata.modified().ok())
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok());
     FileEntry {
         name,
         name_lossy,
         kind,
-        size,
-        modified_ms,
+        size: details
+            .filter(|_| kind == FileKind::File)
+            .map(|details| details.size),
+        modified_ms: details.and_then(|details| details.modified_ms),
     }
 }
 
@@ -301,10 +299,5 @@ where
 {
     tokio::task::spawn_blocking(call)
         .await
-        .unwrap_or_else(|error| {
-            Err(ErrorBody::new(
-                codes::INTERNAL,
-                format!("the file task failed: {error}"),
-            ))
-        })
+        .unwrap_or_else(|_| Err(ErrorBody::new(codes::INTERNAL, "the file task failed")))
 }

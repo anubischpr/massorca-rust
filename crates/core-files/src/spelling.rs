@@ -67,16 +67,32 @@ fn is_foreign_root(path: &str) -> bool {
 }
 
 /// Windows drops trailing dots and spaces from a name, so `.git.` opens `.git` and `.. ` climbs; a colon names a drive
-/// or an alternate data stream.
+/// or an alternate data stream; a reserved name such as `NUL` or `COM1.txt` opens a device.
 fn windows_part(name: &str) -> Result<(), PathRefusal> {
     let trimmed = name.trim_end_matches(['.', ' ']);
     if trimmed.eq_ignore_ascii_case(".git") {
         return Err(PathRefusal::GitPart);
     }
-    if trimmed.is_empty() || trimmed == ".." || name.contains(':') {
+    if trimmed.is_empty() || trimmed == ".." || name.contains(':') || is_device_name(name) {
         return Err(PathRefusal::Outside);
     }
     Ok(())
+}
+
+/// Whether the part before the first dot, trailing spaces dropped, is one of the names Windows reserves for devices.
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        upper
+            .strip_prefix(prefix)
+            .is_some_and(|rest| matches!(rest, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+    };
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || numbered("COM")
+        || numbered("LPT")
 }
 
 #[cfg(test)]
@@ -150,10 +166,32 @@ mod tests {
                 "{path}"
             );
         }
-        for path in [".. /x", "a/.../b", "a/file.txt::$DATA", "a/b:stream"] {
+        for path in [
+            ".. /x",
+            "a/.../b",
+            "a/file.txt::$DATA",
+            "a/b:stream",
+            "NUL",
+            "a/con.txt",
+            "COM1",
+            "lpt9.log",
+            "CONIN$",
+        ] {
             assert_eq!(
                 spell(path, Spelling::Portable),
                 Err(PathRefusal::Outside),
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_names_that_only_start_like_a_device_are_ordinary() {
+        for path in ["console.txt", "a/COM10", "nullable.rs", "auxiliary/x"] {
+            assert_eq!(
+                spell(path, Spelling::Portable),
+                Ok(path.to_owned()),
                 "{path}"
             );
         }

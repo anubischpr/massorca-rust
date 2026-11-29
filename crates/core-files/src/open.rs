@@ -1,12 +1,13 @@
-//! Opening a file or listing a directory inside a root (decisions 0103, 0136): the location a path resolves to is
-//! checked before the open, and the opened handle again after it. Windows checks the handle's own final path; Unix checks
+//! Opening a file or a directory inside a root (decisions 0103, 0136): the location a path resolves to is checked before
+//! the open, and the opened handle again after it. Windows checks the handle's own final path; Unix checks
 //! the identity of the file the path names after the open, which leaves a window that decision 0103 records.
 
-use std::fs::{self, DirEntry, File, Metadata};
+use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::location::{Refusal, check_location};
+use crate::pinned_dir::PinnedDir;
 
 /// Why an open did not happen: a refusal, or a failure to read the disk.
 #[derive(Debug)]
@@ -100,23 +101,44 @@ impl ContainedRoot {
         Ok(Some(OpenedFile { file, metadata }))
     }
 
-    /// The entries of the directory at `located`, read only after its location passes [`check_location`]; after the
-    /// read the path must still resolve to the same location, so a directory swapped for a link while it was read is
-    /// refused. A swap and a swap back inside that window remains; decision 0136 records it.
-    pub fn list_dir(
+    /// Opens the directory at `located` for listing: its location must pass [`check_location`] before the open, and the
+    /// handle that was opened must pass it after. Its entries are read from that handle, so a folder swapped for a link
+    /// after the check cannot change what is listed (decision 0136).
+    pub fn open_dir(
         &self,
         forbidden: &[PathBuf],
         located: &Located,
-    ) -> Result<Vec<DirEntry>, Containment> {
+    ) -> Result<PinnedDir, Containment> {
         check_location(&self.canonical, forbidden, &located.location)?;
         if !fs::metadata(&located.location)?.is_dir() {
             return Err(Refusal::NotDirectory.into());
         }
-        let entries = fs::read_dir(&located.location)?.collect::<io::Result<Vec<DirEntry>>>()?;
-        match resolve(&located.joined)? {
-            Some(now) if now == located.location => Ok(entries),
-            _ => Err(Refusal::Outside.into()),
+        let (pinned, opened) = PinnedDir::open(&located.location)?;
+        if !opened.is_dir() {
+            return Err(Refusal::NotDirectory.into());
         }
+        confirm_opened(
+            pinned.handle(),
+            &opened,
+            &self.canonical,
+            forbidden,
+            &located.joined,
+        )?;
+        Ok(pinned)
+    }
+
+    /// Whether `location`, or a folder between it and the root, the root included, is a git directory by git's own test
+    /// (a `HEAD` file beside `objects` and `refs` folders), whatever its name: a bare repository or a separate git folder
+    /// such as `.bare` (decision 0136).
+    pub fn inside_git_dir(&self, location: &Path) -> bool {
+        location
+            .ancestors()
+            .take_while(|folder| crate::is_within(&self.canonical, folder))
+            .any(|folder| {
+                folder.join("HEAD").is_file()
+                    && folder.join("objects").is_dir()
+                    && folder.join("refs").is_dir()
+            })
     }
 }
 
@@ -233,6 +255,7 @@ mod tests {
 
     use super::{Bounded, ContainedRoot, Containment, read_bounded};
     use crate::location::Refusal;
+    use crate::pinned_dir::EntryKind;
 
     #[test]
     fn a_read_past_the_cap_reports_the_size_the_file_has_now() {
@@ -253,7 +276,7 @@ mod tests {
         let file = root.locate("a.txt").expect("locate").expect("exists");
         assert!(root.open_file(&[], &file).expect("open").is_some());
         assert!(matches!(
-            root.list_dir(&[], &file),
+            root.open_dir(&[], &file),
             Err(Containment::Refused(Refusal::NotDirectory))
         ));
         let docs = root.locate("docs").expect("locate").expect("exists");
@@ -261,8 +284,50 @@ mod tests {
             root.open_file(&[], &docs),
             Err(Containment::Refused(Refusal::Directory))
         ));
-        assert_eq!(root.list_dir(&[], &docs).expect("list").len(), 0);
+        std::fs::write(dir.path().join("docs").join("b.md"), "b").expect("write");
+        let listed = root.open_dir(&[], &docs).expect("open dir");
+        let items = listed.items().expect("items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "b.md");
+        let details = listed.describe(&items[0]).expect("details");
+        assert_eq!(details.kind, EntryKind::File);
+        assert_eq!(details.size, 1);
+        assert!(details.modified_ms.is_some());
         assert!(root.locate("missing").expect("locate").is_none());
+    }
+
+    #[test]
+    fn a_git_directory_by_shape_is_found_whatever_its_name_and_the_root_counts() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bare = dir.path().join(".bare");
+        std::fs::create_dir_all(bare.join("objects")).expect("create dir");
+        std::fs::create_dir_all(bare.join("refs")).expect("create dir");
+        std::fs::write(
+            bare.join("HEAD"),
+            "ref: refs/heads/main
+",
+        )
+        .expect("write");
+        std::fs::write(
+            bare.join("config"),
+            "[core]
+",
+        )
+        .expect("write");
+        std::fs::create_dir(dir.path().join("src")).expect("create dir");
+        std::fs::write(dir.path().join("src").join("HEAD"), "not git").expect("write");
+        let root = ContainedRoot::new(dir.path()).expect("root");
+
+        let config = root
+            .locate(".bare/config")
+            .expect("locate")
+            .expect("exists");
+        assert!(root.inside_git_dir(config.location()));
+        let src = root.locate("src/HEAD").expect("locate").expect("exists");
+        assert!(!root.inside_git_dir(src.location()));
+        let bare_root = ContainedRoot::new(&bare).expect("root");
+        let head = bare_root.locate("HEAD").expect("locate").expect("exists");
+        assert!(bare_root.inside_git_dir(head.location()));
     }
 
     #[cfg(unix)]
@@ -288,7 +353,7 @@ mod tests {
         ));
         let out_dir = root.locate("out").expect("locate").expect("exists");
         assert!(matches!(
-            root.list_dir(&[], &out_dir),
+            root.open_dir(&[], &out_dir),
             Err(Containment::Refused(Refusal::Outside))
         ));
     }
@@ -348,7 +413,7 @@ mod tests {
         std::fs::remove_dir_all(&sub).expect("remove");
         junction(outside.path(), &sub);
         let opened = root.open_file(&[], &located);
-        let listing = root.list_dir(&[], &listed);
+        let listing = root.open_dir(&[], &listed);
         std::fs::remove_dir(&sub).expect("remove the junction, not its target");
         assert!(matches!(
             opened,

@@ -292,6 +292,48 @@ async fn paths_that_could_leave_the_workspace_are_refused_with_typed_codes() {
 }
 
 #[tokio::test]
+async fn a_git_directory_with_another_name_is_refused_in_a_folder_workspace() {
+    let service = GitService::start().await;
+    let folder = service.folder_workspace().await;
+    let bare = Path::new(&folder.path).join(".bare");
+    std::fs::create_dir_all(bare.join("objects")).expect("create dir");
+    std::fs::create_dir_all(bare.join("refs")).expect("create dir");
+    std::fs::write(
+        bare.join("HEAD"),
+        "ref: refs/heads/main
+",
+    )
+    .expect("write");
+    std::fs::write(
+        bare.join("config"),
+        "[core]
+",
+    )
+    .expect("write");
+
+    assert_eq!(
+        read(&service, &read_params("notes", ".bare/config"))
+            .await
+            .err()
+            .as_deref(),
+        Some(codes::FILE_GIT_FOLDER)
+    );
+    assert_eq!(
+        list(&service, &list_params("notes", Some(".bare/refs")))
+            .await
+            .err()
+            .as_deref(),
+        Some(codes::FILE_GIT_FOLDER)
+    );
+    // The folder that holds it is an ordinary folder and lists it.
+    let root = list(&service, &list_params("notes", None))
+        .await
+        .expect("list");
+    assert_eq!(names(&root), [".bare"]);
+    service.stop().await;
+}
+
+#[tokio::test]
 async fn a_link_out_of_the_workspace_is_refused_and_a_link_inside_it_is_followed() {
     let service = GitService::start().await;
     let dir = service.dir();
