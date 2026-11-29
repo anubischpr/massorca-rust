@@ -10,6 +10,9 @@ pub const PROJECT_INIT_GIT: &str = "project-init-git/1";
 pub const PROJECT_UPDATE: &str = "project-update/1";
 /// The colour of a Lucide project icon (`ProjectIcon::Lucide` `color`): an older service would drop it silently.
 pub const PROJECT_ICON_COLOR: &str = "project-icon-color/1";
+/// `refresh_icon` on `project.update`: the project's icon is detected again, from its files and then its GitHub owner's
+/// avatar (decision 0182). An older service would ignore the flag and keep the icon.
+pub const PROJECT_ICON_REFRESH: &str = "project-icon-refresh/1";
 /// Per-script trust of a project's `orca.yaml` scripts (`project.scripts`, `project.trust_script`, decision 0095).
 pub const SCRIPT_TRUST: &str = "script-trust/1";
 pub const WORKSPACES: &str = "workspaces/1";
@@ -160,5 +163,10 @@ pub const CALENDAR: &str = "calendar/1";
 pub const AUTOMATION_RUNS: &str = "automation-runs/1";
 /// Automation destinations (decision 0127): `destination` on create, update and show, and the refusals of a run.
 pub const AUTOMATION_DESTINATIONS: &str = "automation-destinations/1";
+/// Extra arguments and session reuse for automation runs (AUTO-06).
+pub const AUTOMATION_LAUNCH: &str = "automation-launch/1";
+/// Automation owners (AUTO-08): `owner` on each automation, `orphan_count` on the list, and `expected_owner` on
+/// `automation.update` and `automation.run_now`, refused with a typed conflict when it is not the owner now.
+pub const AUTOMATION_OWNERS: &str = "automation-owners/1";
 /// Messages between the bots of a delegation (`team.message_send`, `team.message_reply`, `team.inbox`, decision 0129).
 pub const TEAM_MESSAGES: &str = "team-messages/1";

@@ -157,6 +157,13 @@ fn dispatch(cli: Cli, output: Output) -> Result<(), CliError> {
             let target = globals.target()?;
             block_on(host::ports::execute(&target, autostart, output))
         }
+        // Names this computer's ssh program only: no profile, no service, and no ssh is run.
+        Commands::Host {
+            command: HostCommand::SshInfo,
+        } => {
+            globals.local_only("host ssh-info")?;
+            host::ssh_info::execute(output)
+        }
         // The host is NAME, so `--host` is refused as for the other `host` commands.
         Commands::Host {
             command: HostCommand::Forward(args),

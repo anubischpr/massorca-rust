@@ -315,9 +315,6 @@ pub struct AgentsConfig {
     /// The search path agent programs are found on when kinds are listed and started: the host's, as the extension
     /// install check searches it (decision 0164).
     pub vendor_search: VendorSearch,
-    /// The global `usage.enabled` switch, asked at every [`Agents::with_account_credential`] call (decision 0176);
-    /// [`crate::UsageGate::default`] is off.
-    pub usage_gate: crate::UsageGate,
     /// Where each kind's standing launch settings are kept (decision 0174); `None` keeps none, and every kind starts as
     /// declared.
     pub kind_settings: Option<crate::KindSettingsStore>,
@@ -610,10 +607,6 @@ impl Agents {
         self.inner.config.kind_packages.as_ref()
     }
 
-    pub(crate) fn usage_gate(&self) -> &crate::UsageGate {
-        &self.inner.config.usage_gate
-    }
-
     /// The search path agent programs are found on: the host's, or the one the config names (decision 0164).
     pub(crate) fn program_search(&self) -> SearchEnv {
         self.inner.config.vendor_search.env()
@@ -854,6 +847,14 @@ impl Agents {
             &workspace.project_id,
             params.account.as_deref(),
         )?;
+        // Only at a session's start, under the homes gate: its exact folder is trusted in the account home's vendor
+        // store (decision 0099, amended 2026-11-28). A store that cannot take it only loses the trust, with a note.
+        let trust_note = crate::folder_trust::trust_folder(
+            &decl,
+            access.home.as_deref(),
+            Path::new(&workspace.path),
+            crate::sources::service_home().as_deref(),
+        );
         let plan = launch::plan(&LaunchInput {
             decl: &decl,
             program: &program,
@@ -888,10 +889,9 @@ impl Agents {
         // a mark the next service start finds (docs/architecture/agents.md, "Crash-safe start").
         mark_starting(&run_dir).inspect_err(|_| remove_dir(&run_dir))?;
         instructions::record_withheld(&run_dir, instructions_withheld.as_deref());
-        run_notes::record(
-            &run_dir,
-            fork.map(|fork| fork.notes.as_slice()).unwrap_or_default(),
-        );
+        let mut notes = fork.map(|fork| fork.notes.clone()).unwrap_or_default();
+        notes.extend(trust_note);
+        run_notes::record(&run_dir, &notes);
         fast_mode::record(&run_dir, fast.is_some());
         // What the resume state reads later (decision 0160): the account this run uses, and no resume to classify.
         resume_state::record_probe(&run_dir, &decl, None)
@@ -3326,25 +3326,6 @@ pub(crate) mod tests {
         packages: Arc<dyn KindPackages>,
         vendor_search: VendorSearch,
     ) -> (Agents, String, tempfile::TempDir) {
-        service_built(packages, vendor_search, crate::UsageGate::default())
-    }
-
-    /// [`service`], with the `usage.enabled` switch asked through `usage_gate` (decision 0176).
-    pub(crate) fn service_gated(
-        usage_gate: crate::UsageGate,
-    ) -> (Agents, String, tempfile::TempDir) {
-        service_built(
-            Arc::new(crate::BuiltInPackages),
-            VendorSearch::fixed(SearchEnv::current()),
-            usage_gate,
-        )
-    }
-
-    fn service_built(
-        packages: Arc<dyn KindPackages>,
-        vendor_search: VendorSearch,
-        usage_gate: crate::UsageGate,
-    ) -> (Agents, String, tempfile::TempDir) {
         let profile = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
         let project = ProjectRow {
@@ -3392,7 +3373,6 @@ pub(crate) mod tests {
             kind_packages: packages,
             vendor_env: None,
             vendor_search,
-            usage_gate,
             kind_settings: Some(crate::KindSettingsStore::in_memory()),
         });
         (agents, workspace.id, profile)

@@ -642,6 +642,7 @@ async fn project_update_sets_keeps_and_clears_the_icon_and_publishes_project_cha
     let update = |icon| ProjectUpdateParams {
         project: project.id.clone(),
         icon,
+        refresh_icon: false,
     };
 
     let set: Project = client
@@ -721,6 +722,7 @@ async fn project_update_keeps_a_lucide_colour_and_project_show_returns_it() {
             &ProjectUpdateParams {
                 project: project.id.clone(),
                 icon: Some(Some(icon.clone())),
+                refresh_icon: false,
             },
         )
         .await
@@ -746,6 +748,7 @@ async fn project_update_keeps_a_lucide_colour_and_project_show_returns_it() {
                     name: "Folder".to_owned(),
                     color: Some(IconColor::Unknown),
                 })),
+                refresh_icon: false,
             },
         )
         .await;
