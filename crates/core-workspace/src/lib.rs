@@ -17,6 +17,7 @@ mod names;
 mod path_limit;
 mod paths;
 mod project_icon_detection;
+mod project_icon_refresh;
 mod projects;
 mod rebase;
 mod remove;

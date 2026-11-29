@@ -98,7 +98,12 @@ pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
     }
     ShellSnapshot {
         projects,
-        usage: Vec::new(),
+        usage: super::usage::rings(
+            state.loaded,
+            state.usage_offered,
+            state.usage.as_ref(),
+            super::usage::now_ms(),
+        ),
         status: StatusBarModel {
             waiting: count_in(state, AgentState::Waiting),
             running: count_in(state, AgentState::Running),
@@ -114,7 +119,11 @@ pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
         prototypes: 0,
         service_status: Some(service_status(&state.connection, now)),
         service_notice: service_notice(state),
-        preflight: preflight_notice(state.connection.is_connected(), state.service_git.as_ref()),
+        preflight: preflight_notice(
+            state.connection.is_connected(),
+            state.tools.as_ref(),
+            state.service_git.as_ref(),
+        ),
     }
 }
 

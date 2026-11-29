@@ -39,11 +39,16 @@ pub fn is_vendor_program(argv: &[String]) -> bool {
         .is_some_and(|program| VENDOR_PROGRAMS.contains(&program.as_str()))
 }
 
-/// Whether an uninstall command may run: an allowlisted program, or the CLI's own `binary`, the program its `verify` step
-/// already runs. A vendor's own `self-uninstall` removes what its installer put in place (decision 0164). An install never
-/// gets this: it starts an allowlisted program only.
-pub fn is_uninstall_program(argv: &[String], binary: &str) -> bool {
-    is_vendor_program(argv) || argv.first().is_some_and(|program| program == binary)
+/// Why an uninstall command may not run, or `None` when it may. A vendor's `self-uninstall` never runs: it deletes the
+/// program's data by default (decision 0155). An uninstall starts an allowlisted program, never the CLI's own binary.
+pub fn uninstall_refusal(argv: &[String]) -> Option<&'static str> {
+    if argv.iter().any(|part| part.contains("self-uninstall")) {
+        Some("a vendor's self-uninstall deletes its data, so MassOrca never runs it")
+    } else if is_vendor_program(argv) {
+        None
+    } else {
+        Some("its program is not on the vendor allowlist")
+    }
 }
 
 /// Whether an id or publisher is the first party's: publisher `massorca` or an id `massorca.*`. Only the built-in
@@ -260,24 +265,23 @@ fn validate_cli(cli: &AgentCli, base: &str, problems: &mut Problems) {
             "must be an https URL to the vendor's official install docs",
         );
     }
-    check_steps(&cli.install, &at(base, "install"), true, None, problems);
-    check_steps(&cli.update, &at(base, "update"), false, None, problems);
+    check_steps(&cli.install, &at(base, "install"), true, false, problems);
+    check_steps(&cli.update, &at(base, "update"), false, false, problems);
     check_steps(
         &cli.uninstall,
         &at(base, "uninstall"),
         false,
-        Some(&cli.binary),
+        true,
         problems,
     );
 }
 
-/// Checks a list of steps. An install starts an allowlisted program; an uninstall, given the CLI's `own_binary`, may start
-/// that binary as well (decision 0164).
+/// Checks a list of steps. An install starts an allowlisted program; an uninstall must pass [`uninstall_refusal`].
 fn check_steps(
     steps: &[CliStep],
     base: &str,
     manual_allowed: bool,
-    own_binary: Option<&str>,
+    uninstall: bool,
     problems: &mut Problems,
 ) {
     let mut seen = HashSet::new();
@@ -298,18 +302,17 @@ fn check_steps(
                 "has one entry per operating system in this list",
             );
         }
-        let allowed = match own_binary {
-            Some(binary) => is_uninstall_program(&step.command, binary),
-            None => is_vendor_program(&step.command),
+        let refusal = if uninstall {
+            uninstall_refusal(&step.command).map(str::to_owned)
+        } else if is_vendor_program(&step.command) {
+            None
+        } else {
+            Some(format!(
+                "must start with an allowlisted program: {}",
+                VENDOR_PROGRAMS.join(", ")
+            ))
         };
-        if !allowed {
-            let programs = VENDOR_PROGRAMS.join(", ");
-            let message = match own_binary {
-                Some(binary) => format!(
-                    "must start with an allowlisted program: {programs}, or the CLI's own binary `{binary}`"
-                ),
-                None => format!("must start with an allowlisted program: {programs}"),
-            };
+        if let Some(message) = refusal {
             problems.add(at(&here, "command"), message);
         }
     }

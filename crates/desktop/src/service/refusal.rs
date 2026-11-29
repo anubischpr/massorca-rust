@@ -22,6 +22,9 @@ pub enum Refusal {
     /// The folder is missing, not a folder, already a project, or not a Git repository. Shown
     /// under the path field of "Add a project".
     PathProblem { message: String },
+    /// A worktree path past the Windows limit (decision 0183). Its sentence names the path and the setting that moves
+    /// it; the start page offers the folder action beside it.
+    PathTooLong { message: String },
     /// Any other answer of the service.
     Failed { code: String, message: String },
     /// A git refusal that names the files it would affect (decision 0013), in `paths`.
@@ -64,6 +67,7 @@ impl Refusal {
             | Self::MainWorktree { message }
             | Self::NameProblem { message }
             | Self::PathProblem { message }
+            | Self::PathTooLong { message }
             | Self::Failed { message, .. }
             | Self::GitRefused { message, .. }
             | Self::Unavailable { message } => message.clone(),
@@ -159,6 +163,9 @@ fn from_body(body: &ErrorBody) -> Refusal {
         | codes::PATH_NOT_DIRECTORY
         | codes::PROJECT_EXISTS
         | codes::PROJECT_NOT_GIT => Refusal::PathProblem {
+            message: body.message.clone(),
+        },
+        codes::WORKSPACE_PATH_TOO_LONG => Refusal::PathTooLong {
             message: body.message.clone(),
         },
         codes::GIT_DISCARD_UNTRACKED
@@ -414,5 +421,15 @@ mod tests {
                 "{code} belongs under the path field"
             );
         }
+    }
+
+    #[test]
+    fn a_path_past_the_windows_limit_keeps_the_service_sentence_under_its_own_refusal() {
+        assert_eq!(
+            Refusal::from(&remote(codes::WORKSPACE_PATH_TOO_LONG)),
+            Refusal::PathTooLong {
+                message: "the service says no".into()
+            }
+        );
     }
 }

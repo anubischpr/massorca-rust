@@ -36,6 +36,9 @@ pub enum FfiError {
     HostNotFound { message: String },
     #[error("{message}")]
     InvalidHostName { message: String },
+    /// The host does not offer what the call needs, so it needs a newer MassOrca; `capability` names what it lacks.
+    #[error("{message}")]
+    CapabilityMissing { message: String, capability: String },
     /// Any other refusal of the service, with its own code and sentence.
     #[error("{message}")]
     Remote { code: String, message: String },
@@ -59,6 +62,7 @@ impl FfiError {
             Self::HostExists { .. } => "host_exists",
             Self::HostNotFound { .. } => "host_not_found",
             Self::InvalidHostName { .. } => "invalid_host_name",
+            Self::CapabilityMissing { .. } => "capability_missing",
             Self::Remote { code, .. } => code,
             Self::Storage { .. } => "storage",
             Self::Internal { .. } => "internal",
@@ -88,6 +92,10 @@ impl FfiError {
                 supported.map(|range| (range.min, range.max)),
                 host,
             ),
+            ClientError::CapabilityMissing { what, capability } => Self::CapabilityMissing {
+                message: sentence(&format!("{host} needs a newer MassOrca for {what}")),
+                capability,
+            },
             error @ ClientError::HostExists(_) => Self::HostExists {
                 message: sentence(&error.to_string()),
             },
@@ -323,6 +331,23 @@ mod tests {
             "bye",
         )));
         assert!(leaving.is_transient());
+    }
+
+    #[test]
+    fn a_host_missing_a_capability_is_its_own_case_naming_the_feature() {
+        let mapped = of(ClientError::CapabilityMissing {
+            what: "archived sessions".into(),
+            capability: "agent-archive/1".into(),
+        });
+        assert_eq!(
+            mapped,
+            FfiError::CapabilityMissing {
+                message: "VPS needs a newer MassOrca for archived sessions.".into(),
+                capability: "agent-archive/1".into(),
+            }
+        );
+        assert_eq!(mapped.code(), "capability_missing");
+        assert!(!mapped.is_transient());
     }
 
     #[test]

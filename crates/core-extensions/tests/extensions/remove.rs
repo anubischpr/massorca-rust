@@ -34,7 +34,7 @@ fn installed_claude() -> Setup {
 /// The uninstall command the built-in Claude declares for this host.
 fn claude_uninstall() -> Vec<String> {
     let argv: &[&str] = match current_os() {
-        Some(CliOs::Windows) => &["winget", "uninstall", "Anthropic.ClaudeCode"],
+        Some(CliOs::Windows) => &["winget", "uninstall", "--id", "Anthropic.ClaudeCode", "-e"],
         Some(CliOs::Macos) => &["brew", "uninstall", "--cask", "claude-code"],
         _ => &["npm", "uninstall", "-g", "@anthropic-ai/claude-code"],
     };
@@ -202,13 +202,14 @@ fn npm_uninstall(package: &str) -> Vec<String> {
 
 #[test]
 fn codex_and_gentle_shell_uninstall_only_what_they_installed() {
-    // Gentle Shell removes itself through its own CLI (decision 0164); Codex through the npm package it installed.
-    let self_uninstall = ["gentle-shell", "self-uninstall", "--yes"]
-        .map(str::to_owned)
-        .to_vec();
+    // Both remove their npm package only: Gentle Shell's self-uninstall would delete its home (decision 0155).
     for (id, binary, command) in [
         ("massorca.codex", "codex", npm_uninstall("@openai/codex")),
-        ("massorca.gentle-shell", "gentle-shell", self_uninstall),
+        (
+            "massorca.gentle-shell",
+            "gentle-shell",
+            npm_uninstall("gentle-pi"),
+        ),
     ] {
         let s = setup(FakeHost::new());
         s.install(&Source::Catalogue(id.to_owned()), true)

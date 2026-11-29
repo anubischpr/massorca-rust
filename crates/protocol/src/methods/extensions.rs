@@ -36,6 +36,12 @@ pub const PROGRAM_UPDATE_REVIEW: &str = "extensions.program_update_review";
 /// Params: [`ProgramUpdateParams`]. Result: [`ProgramUpdated`]. Runs the reviewed vendor update command on the host.
 /// Capability `extensions-programs/1`.
 pub const PROGRAM_UPDATE: &str = "extensions.program_update";
+/// Params: [`ProgramReinstallParams`] without consent. Result: [`ProgramReinstallReview`]. Changes nothing. Refused with
+/// `extension.program_reinstall_refused` when the package did not install the program. Capability `extensions-reinstall/1`.
+pub const PROGRAM_REINSTALL_REVIEW: &str = "extensions.program_reinstall_review";
+/// Params: [`ProgramReinstallParams`]. Result: [`ProgramReinstalled`]. Runs the reviewed uninstall, install and verify
+/// commands on the host; the package and its data stay (decision 0155). Capability `extensions-reinstall/1`.
+pub const PROGRAM_REINSTALL: &str = "extensions.program_reinstall";
 
 /// Params of the host program update methods (decision 0151).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +75,49 @@ pub struct ProgramUpdated {
     pub id: String,
     pub program: String,
     pub command: Vec<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+}
+
+/// Params of the host program reinstall methods (decision 0155).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramReinstallParams {
+    pub id: String,
+    /// The host program's id in the package, such as `git`.
+    pub program: String,
+    /// The `consent` fingerprint of the review; the reinstall is refused without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent: Option<String>,
+    /// The run token of the agent that sent this request, when an agent sent it (`extension.needs_person`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token: Option<String>,
+}
+
+/// Result of `extensions.program_reinstall_review`: the three commands this OS runs, and the fingerprint that accepts them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramReinstallReview {
+    pub id: String,
+    pub program: String,
+    pub binary: String,
+    pub uninstall: Vec<String>,
+    pub install: Vec<String>,
+    #[serde(default)]
+    pub verify: Option<Vec<String>>,
+    /// The install runs over the existing install, with no uninstall first (decision 0155). Absent from an older host: false.
+    #[serde(default)]
+    pub over_install: bool,
+    pub consent: String,
+}
+
+/// Result of `extensions.program_reinstall`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramReinstalled {
+    pub id: String,
+    pub program: String,
+    pub uninstall: Vec<String>,
+    pub install: Vec<String>,
+    #[serde(default)]
+    pub over_install: bool,
     #[serde(default)]
     pub exit_code: Option<i32>,
 }
@@ -185,6 +234,8 @@ pub enum ExtensionRunAction {
     Update,
     Rollback,
     Remove,
+    /// A host program reinstalled with its vendor commands; the package did not change (decision 0155).
+    Reinstall,
     /// A value from a newer peer that this build does not know; never sent by this build.
     #[serde(other)]
     Unknown,
