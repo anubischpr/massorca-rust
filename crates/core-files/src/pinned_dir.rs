@@ -217,7 +217,7 @@ mod platform {
         let base = buffer.as_ptr().cast::<u8>();
         let header = offset_of!(FILE_FULL_DIR_INFO, FileName);
         let mut offset = 0_usize;
-        while offset + header <= bytes {
+        while offset + size_of::<FILE_FULL_DIR_INFO>() <= bytes {
             // SAFETY: a whole record header lies inside the buffer at `offset`, where the system wrote one.
             let info: FILE_FULL_DIR_INFO =
                 unsafe { std::ptr::read_unaligned(base.add(offset).cast()) };

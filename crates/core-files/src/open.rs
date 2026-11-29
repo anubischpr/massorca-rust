@@ -33,6 +33,7 @@ impl From<io::Error> for Containment {
 pub struct ContainedRoot {
     dir: PathBuf,
     canonical: PathBuf,
+    git_dirs: bool,
 }
 
 /// A spelled path joined to the root, and the canonical location it resolved to when it was looked up.
@@ -61,7 +62,21 @@ impl ContainedRoot {
         Ok(Self {
             dir: dir.to_path_buf(),
             canonical: dunce::canonicalize(dir)?,
+            git_dirs: false,
         })
+    }
+
+    /// Also refuses, before and after the open, a location inside a git directory of any name (decision 0136).
+    pub fn refusing_git_dirs(mut self) -> Self {
+        self.git_dirs = true;
+        self
+    }
+
+    fn check_git_dir(&self, location: &Path) -> Result<(), Refusal> {
+        if self.git_dirs && self.inside_git_dir(location) {
+            return Err(Refusal::GitFolder);
+        }
+        Ok(())
     }
 
     pub fn canonical(&self) -> &Path {
@@ -82,6 +97,7 @@ impl ContainedRoot {
         located: &Located,
     ) -> Result<Option<OpenedFile>, Containment> {
         check_location(&self.canonical, forbidden, &located.location)?;
+        self.check_git_dir(&located.location)?;
         let named = fs::metadata(&located.location)?;
         refuse_unless_regular(&named)?;
         let file = match open_nonblocking(&located.location) {
@@ -91,13 +107,14 @@ impl ContainedRoot {
         };
         let metadata = file.metadata()?;
         refuse_unless_regular(&metadata)?;
-        confirm_opened(
+        let confirmed = confirm_opened(
             &file,
             &metadata,
             &self.canonical,
             forbidden,
             &located.joined,
         )?;
+        self.check_git_dir(&confirmed)?;
         Ok(Some(OpenedFile { file, metadata }))
     }
 
@@ -110,6 +127,7 @@ impl ContainedRoot {
         located: &Located,
     ) -> Result<PinnedDir, Containment> {
         check_location(&self.canonical, forbidden, &located.location)?;
+        self.check_git_dir(&located.location)?;
         if !fs::metadata(&located.location)?.is_dir() {
             return Err(Refusal::NotDirectory.into());
         }
@@ -117,13 +135,14 @@ impl ContainedRoot {
         if !opened.is_dir() {
             return Err(Refusal::NotDirectory.into());
         }
-        confirm_opened(
+        let confirmed = confirm_opened(
             pinned.handle(),
             &opened,
             &self.canonical,
             forbidden,
             &located.joined,
         )?;
+        self.check_git_dir(&confirmed)?;
         Ok(pinned)
     }
 
@@ -178,7 +197,7 @@ fn open_nonblocking(location: &Path) -> io::Result<File> {
     File::open(location)
 }
 
-/// Checks that the handle that was opened is a file inside the root: on Windows by the handle's final path, which the
+/// Checks that the handle that was opened is inside the root, and returns where it is: on Windows by the handle's final path, which the
 /// handle itself names, so no later swap of a path can change it.
 #[cfg(windows)]
 fn confirm_opened(
@@ -187,12 +206,13 @@ fn confirm_opened(
     root: &Path,
     forbidden: &[PathBuf],
     _joined: &Path,
-) -> Result<(), Containment> {
+) -> Result<PathBuf, Containment> {
     let location = crate::handle_path::final_path(file)?;
-    Ok(check_location(root, forbidden, &location)?)
+    check_location(root, forbidden, &location)?;
+    Ok(location)
 }
 
-/// Checks that the handle that was opened is a file inside the root: on Unix by the identity of the file the path names
+/// Checks that the handle that was opened is inside the root, and returns where it is: on Unix by the identity of the file the path names
 /// now. A window between this check and the read remains; decision 0103 records it.
 #[cfg(unix)]
 fn confirm_opened(
@@ -201,13 +221,13 @@ fn confirm_opened(
     root: &Path,
     forbidden: &[PathBuf],
     joined: &Path,
-) -> Result<(), Containment> {
+) -> Result<PathBuf, Containment> {
     use std::os::unix::fs::MetadataExt;
     let location = resolve(joined)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     check_location(root, forbidden, &location)?;
     let named = fs::metadata(&location)?;
     if named.dev() == opened.dev() && named.ino() == opened.ino() {
-        Ok(())
+        Ok(location)
     } else {
         Err(Refusal::Outside.into())
     }
@@ -422,6 +442,51 @@ mod tests {
         assert!(matches!(
             listing,
             Err(Containment::Refused(Refusal::Outside))
+        ));
+    }
+
+    /// A plain folder checked, then swapped for a junction to a git directory of another name before the open: the
+    /// git-directory test runs again on the opened handle's location.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_swapped_for_a_junction_to_a_git_directory_is_refused_after_the_open() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bare = dir.path().join(".bare");
+        std::fs::create_dir_all(bare.join("objects")).expect("create dir");
+        std::fs::create_dir_all(bare.join("refs")).expect("create dir");
+        std::fs::write(
+            bare.join("HEAD"),
+            "ref: refs/heads/main
+",
+        )
+        .expect("write");
+        std::fs::write(
+            bare.join("config"),
+            "[core]
+",
+        )
+        .expect("write");
+        let x = dir.path().join("x");
+        std::fs::create_dir(&x).expect("create dir");
+        std::fs::write(x.join("config"), "plain").expect("write");
+        let root = ContainedRoot::new(dir.path())
+            .expect("root")
+            .refusing_git_dirs();
+        let file = root.locate("x/config").expect("locate").expect("exists");
+        let folder = root.locate("x").expect("locate").expect("exists");
+
+        std::fs::remove_dir_all(&x).expect("remove");
+        junction(&bare, &x);
+        let opened = root.open_file(&[], &file);
+        let listing = root.open_dir(&[], &folder);
+        std::fs::remove_dir(&x).expect("remove the junction, not its target");
+        assert!(matches!(
+            opened,
+            Err(Containment::Refused(Refusal::GitFolder))
+        ));
+        assert!(matches!(
+            listing,
+            Err(Containment::Refused(Refusal::GitFolder))
         ));
     }
 }

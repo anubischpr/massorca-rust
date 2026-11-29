@@ -150,28 +150,27 @@ fn spelled(path: &str) -> Result<String, ErrorBody> {
     })
 }
 
-/// The root and the location `spelled` resolves to; a location inside a git directory of any name is refused.
+/// The root, refusing git directories of any name, and the location `spelled` resolves to.
 fn locate(
     dir: &std::path::Path,
     spelled: &str,
     requested: &str,
 ) -> Result<(ContainedRoot, Located), ErrorBody> {
-    let root = ContainedRoot::new(dir).map_err(|source| {
-        ErrorBody::new(
-            codes::FILE_UNREADABLE,
-            format!(
-                "the workspace directory could not be read: {}",
-                source.kind()
-            ),
-        )
-    })?;
+    let root = ContainedRoot::new(dir)
+        .map(ContainedRoot::refusing_git_dirs)
+        .map_err(|source| {
+            ErrorBody::new(
+                codes::FILE_UNREADABLE,
+                format!(
+                    "the workspace directory could not be read: {}",
+                    source.kind()
+                ),
+            )
+        })?;
     let located = root
         .locate(spelled)
         .map_err(|source| containment_error(requested, Containment::Unreadable(source)))?
         .ok_or_else(|| not_found(requested))?;
-    if root.inside_git_dir(located.location()) {
-        return Err(git_folder(requested));
-    }
     Ok((root, located))
 }
 
