@@ -4,9 +4,9 @@
 use super::{InstallReview, RollbackConfirm, RunLogView, UninstallConfirm};
 use crate::model::marketplace::{
     CLI_REMOVAL_SENTENCE, MarketplaceSnapshot, ReviewOutcome, RunRow, SignInFlow, SignInStep,
-    offers_cli_removal, program_update_details, program_update_outcome, remove_details,
-    remove_outcome, review_details, review_outcome, rollback_details, rollback_outcome,
-    run_log_text, run_row,
+    offers_cli_removal, program_reinstall_details, program_reinstall_outcome,
+    program_update_details, program_update_outcome, remove_details, remove_outcome, review_details,
+    review_outcome, rollback_details, rollback_outcome, run_log_text, run_row,
 };
 use crate::shell::Shell;
 use gpui::{
@@ -68,9 +68,15 @@ fn install_review(
     let theme = *cx.theme();
     let p = &theme.palette;
     let (ok, dismiss, tick) = (weak.clone(), weak.clone(), weak.clone());
-    // An update of a host program reuses this dialog (decision 0151): its review comes from the update call.
-    let updating = review.program.is_some();
-    let outcome = if updating {
+    // An update or a reinstall of a host program reuses this dialog (decisions 0151, 0155): its review comes from that call.
+    let reinstalling = review.reinstalling;
+    let updating = review.program.is_some() && !reinstalling;
+    let outcome = if reinstalling {
+        review
+            .reinstall
+            .as_ref()
+            .map(|_| program_reinstall_outcome(&name))
+    } else if updating {
         review
             .update
             .as_ref()
@@ -85,15 +91,18 @@ fn install_review(
         .review
         .as_ref()
         .is_some_and(|answer| answer.runs_installer);
-    let may_install = if updating {
+    let may_install = if reinstalling {
+        review.reinstall.is_some() && !review.sending
+    } else if updating {
         review.update.is_some() && !review.sending
     } else {
         review.review.is_some() && !review.sending && (!runs_installer || review.run_installer)
     };
-    let (title, action_label) = outcome.as_ref().map_or_else(
-        || (format!("Install {name}"), "Add to MassOrca"),
-        |outcome| (outcome.title().to_owned(), outcome.button()),
-    );
+    let (title, action_label) = match (&outcome, reinstalling) {
+        (Some(outcome), _) => (outcome.title().to_owned(), outcome.button()),
+        (None, true) => (format!("Reinstall {name}"), "Reinstall"),
+        (None, false) => (format!("Install {name}"), "Add to MassOrca"),
+    };
     let sentence = |text: String| {
         div()
             .text_style(TYPE_BODY)
@@ -106,7 +115,11 @@ fn install_review(
             div()
                 .text_style(TYPE_BODY_SM)
                 .text_color(p.text.secondary)
-                .child("Reading what installing this package does."),
+                .child(if reinstalling {
+                    "Reading what reinstalling this program does."
+                } else {
+                    "Reading what installing this package does."
+                }),
         ),
         None => body,
         Some(ReviewOutcome::Add { body: text, .. })
@@ -134,10 +147,11 @@ fn install_review(
             body
         }
     };
-    let lines = match (&review.update, &review.review) {
-        (Some(update), _) => Some(program_update_details(update)),
-        (None, Some(answer)) => Some(review_details(answer)),
-        (None, None) => None,
+    let lines = match (&review.update, &review.reinstall, &review.review) {
+        (Some(update), _, _) => Some(program_update_details(update)),
+        (None, Some(reinstall), _) => Some(program_reinstall_details(reinstall)),
+        (None, None, Some(answer)) => Some(review_details(answer)),
+        (None, None, None) => None,
     };
     if let Some(lines) = lines {
         let (toggle, open) = (weak.clone(), review.details_open);
@@ -160,7 +174,9 @@ fn install_review(
         .action_disabled(!may_install)
         .on_action(move |_, cx| {
             let _ = ok.update(cx, |shell, cx| {
-                if updating {
+                if reinstalling {
+                    shell.confirm_program_reinstall(cx);
+                } else if updating {
                     shell.confirm_program_update(cx);
                 } else {
                     shell.confirm_extension_install(cx);

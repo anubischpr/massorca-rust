@@ -131,6 +131,7 @@ pub struct MarketplaceItemHeader {
     copy_link: Option<Button>,
     host: Option<AnyElement>,
     action: Option<Button>,
+    secondary: Option<Button>,
 }
 
 impl std::fmt::Debug for MarketplaceItemHeader {
@@ -158,6 +159,7 @@ impl MarketplaceItemHeader {
             copy_link: None,
             host: None,
             action: None,
+            secondary: None,
         }
     }
 
@@ -200,6 +202,12 @@ impl MarketplaceItemHeader {
     /// The primary action, beside the host selector.
     pub fn action(mut self, button: Button) -> Self {
         self.action = Some(button);
+        self
+    }
+
+    /// A secondary action, drawn beside the primary one.
+    pub fn secondary_action(mut self, button: Button) -> Self {
+        self.secondary = Some(button);
         self
     }
 }
@@ -250,7 +258,7 @@ impl RenderOnce for MarketplaceItemHeader {
             .gap(px(SPACE_3))
             .min_w_0()
             .child(name_row);
-        if self.host.is_some() || self.action.is_some() {
+        if self.host.is_some() || self.action.is_some() || self.secondary.is_some() {
             let host_row = div()
                 .flex()
                 .items_center()
@@ -258,6 +266,7 @@ impl RenderOnce for MarketplaceItemHeader {
                 .gap(px(SPACE_2))
                 .min_w_0()
                 .children(self.host.map(|host| div().flex_1().min_w_0().child(host)))
+                .children(self.secondary.map(|button| div().flex_none().child(button)))
                 .children(self.action.map(|action| div().flex_none().child(action)));
             root = root.child(host_row);
         }

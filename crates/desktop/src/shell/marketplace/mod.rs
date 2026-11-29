@@ -24,6 +24,7 @@ mod item_images_tests;
 mod log_view;
 mod more_menu;
 mod package;
+mod program_reinstall;
 mod program_update;
 mod review;
 mod rollback;
@@ -54,7 +55,9 @@ use gpui::{
     AnyElement, App, Context, Entity, IntoElement, ParentElement, SharedString, Styled, WeakEntity,
     Window, div, prelude::*, px,
 };
-use massorca_protocol::methods::extensions::{ExtensionReview, ProgramUpdateReview};
+use massorca_protocol::methods::extensions::{
+    ExtensionReview, ProgramReinstallReview, ProgramUpdateReview,
+};
 use massorca_ui::components::banner::{Banner, BannerVariant};
 use massorca_ui::components::search_field::SearchField;
 use massorca_ui::components::select::SelectView;
@@ -98,6 +101,10 @@ pub(super) struct InstallReview {
     /// For an update of a host program MassOrca installed: the program, and its review once read (decision 0151).
     pub program: Option<String>,
     pub update: Option<ProgramUpdateReview>,
+    /// For a reinstall of that program (decision 0155): its review once read.
+    pub reinstall: Option<ProgramReinstallReview>,
+    /// Whether the dialog is the reinstall of `program` rather than its update (decision 0155).
+    pub reinstalling: bool,
 }
 
 /// What the Marketplace pages draw for one frame, gathered by the shell.
@@ -139,6 +146,8 @@ pub(super) struct MarketplaceFrame {
     offers: BTreeMap<MarketplaceItemId, RowOffers>,
     /// Whether the item page shows Update: a host program MassOrca installed, and the service offers updates.
     updatable: bool,
+    /// Whether the item page shows Reinstall: a host program MassOrca installed, and the service offers reinstalls.
+    reinstallable: bool,
     shell: WeakEntity<Shell>,
 }
 
@@ -179,6 +188,10 @@ pub(super) fn frame(
         offers,
         updatable: match page {
             MarketplacePage::Item(id) => shell.updatable_program(id, cx).is_some(),
+            _ => false,
+        },
+        reinstallable: match page {
+            MarketplacePage::Item(id) => shell.reinstallable_program(id, cx).is_some(),
             _ => false,
         },
         shell: weak,
