@@ -82,6 +82,10 @@ export interface GitStatusSummary {
   readonly truncated: boolean;
 }
 
+/**
+ * One agent session of a host. `executionState` is `live`, `unverifiable` or `exited`: `unverifiable` means the host cannot
+ * prove the run is alive now, and is never read as dead.
+ */
 export interface AgentSessionSummary {
   readonly id: string;
   readonly kind: string;
@@ -89,6 +93,9 @@ export interface AgentSessionSummary {
   readonly title: string | undefined;
   readonly activityState: string | undefined;
   readonly executionState: string;
+  /** The terminal the session runs in; absent for a session with no terminal (a chat). */
+  readonly terminalId: string | undefined;
+  readonly createdAtMs: bigint;
   readonly updatedAtMs: bigint;
 }
 
@@ -230,6 +237,10 @@ export interface Host {
   gitStatus(workspace: string): Promise<GitStatusSummary>;
   watchGit(workspace: string): Watch<GitEvent>;
   watchAgents(workspace?: string): Watch<AgentEvent>;
+  /** The agent sessions of the host, or only those of `workspace` (its id), newest first. */
+  agentSessions(workspace?: string): Promise<AgentSessionSummary[]>;
+  /** One agent session by its id, or by a unique id prefix of at least 8 characters. */
+  agentSession(session: string): Promise<AgentSessionSummary>;
   /** Attaches to `terminal` at `cols` by `rows`: the first event is its screen. A refusal fails this call. */
   attachTerminal(terminal: string, cols: number, rows: number): Promise<TerminalView>;
 }
@@ -249,6 +260,8 @@ export type FfiError =
   | { readonly tag: 'HostExists'; readonly message: string }
   | { readonly tag: 'HostNotFound'; readonly message: string }
   | { readonly tag: 'InvalidHostName'; readonly message: string }
+  /** The host does not offer what the call needs, such as agents; `capability` names it. */
+  | { readonly tag: 'CapabilityMissing'; readonly message: string; readonly capability: string }
   | { readonly tag: 'Remote'; readonly code: string; readonly message: string }
   | { readonly tag: 'Storage'; readonly message: string }
   | { readonly tag: 'Internal'; readonly message: string };

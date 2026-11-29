@@ -10,7 +10,6 @@ use gpui::{
     Window, div, px, svg,
 };
 
-use super::ModelPicker;
 use super::reasoning_slider::effects::{
     clock_seconds, effects_fade_seconds, fade_progress, halo_fade_seconds, move_progress,
 };
@@ -18,6 +17,7 @@ use super::reasoning_slider::{
     ReasoningSlider, brand_colours, has_slider, is_top_level, name_colour,
 };
 use super::state::{AgentAvailability, PickerState, PickerView, RowRef};
+use super::{ModelPicker, ModelPickerAction};
 use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind, NameTooltip};
 use crate::components::button::ButtonSize;
 use crate::components::icon_button::IconButton;
@@ -182,7 +182,26 @@ impl ModelPicker {
             .child(mark)
     }
 
-    /// Search on top, then the model rows; "Show more" under the featured four.
+    /// The reason the open agent's model listing failed, under the search: the declared rows are still listed below it.
+    fn listing_reason_line(&self, p: &Palette) -> Option<Stateful<Div>> {
+        let PickerView::Agent(agent) = self.state.view() else {
+            return None;
+        };
+        let reason = self.state.agents().get(agent)?.listing_reason.clone()?;
+        Some(
+            div()
+                .id("model-picker-listing-reason")
+                .debug_selector(|| "model-picker-listing-reason".to_owned())
+                .mx(px(SPACE_2))
+                .mb(px(SPACE_1))
+                .px(px(SPACE_2))
+                .text_style(TYPE_BODY)
+                .text_color(p.text.secondary)
+                .child(reason),
+        )
+    }
+
+    /// Search on top, then the model rows; "More models" under the featured four.
     pub(super) fn model_column(&self, cx: &mut Context<Self>) -> Div {
         let theme = *cx.theme();
         let p = theme.palette;
@@ -220,7 +239,7 @@ impl ModelPicker {
             };
             list = list.child(self.model_row(item, cx));
         }
-        // A search reads every agent, so "Show more" waits until the search is cleared.
+        // A search reads every agent, so "More models" waits until the search is cleared.
         let more_available = self.state.query().is_empty()
             && matches!(self.state.view(), PickerView::Agent(agent)
                 if self.state.agents().get(agent).is_some_and(|option| option.models.len() > PickerState::FEATURED_ROWS));
@@ -233,6 +252,7 @@ impl ModelPicker {
             .border_r_1()
             .border_color(p.border.subtle)
             .child(self.search_row(&p))
+            .children(self.listing_reason_line(&p))
             .child(list);
         if more_available {
             let expanded = self.state.expanded();
@@ -259,7 +279,30 @@ impl ModelPicker {
                         }
                         cx.notify();
                     }))
-                    .child(if expanded { "Show fewer" } else { "Show more" }),
+                    .child(PickerState::fold_label(expanded)),
+            );
+        }
+        if let PickerView::Agent(agent) = self.state.view() {
+            let kind = self.state.agents()[agent].kind;
+            column = column.child(
+                div()
+                    .id("model-picker-refresh")
+                    .debug_selector(|| "model-picker-refresh".to_owned())
+                    .mx(px(SPACE_2))
+                    .mb(px(SPACE_1))
+                    .px(px(SPACE_2))
+                    .h(px(SIZE_CONTROL_COMFORTABLE))
+                    .flex()
+                    .items_center()
+                    .rounded(px(RADIUS_MD))
+                    .text_style(TYPE_BODY)
+                    .text_color(p.text.secondary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.fill.hover_overlay))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(ModelPickerAction::RefreshModels(kind));
+                    }))
+                    .child("Refresh models"),
             );
         }
         column

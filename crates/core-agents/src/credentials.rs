@@ -122,6 +122,7 @@ fn source_files(decl: &KindDecl, from: ImportFrom<'_>) -> Result<Vec<SourceFile>
         })?;
     match from {
         ImportFrom::Folder(from) => {
+            refuse_network_path(from).map_err(invalid)?;
             if !from.is_absolute() {
                 return Err(invalid(format!(
                     "the source {} is not an absolute path",
@@ -1199,6 +1200,33 @@ fn missing_entry(file: &SourceFile) -> Value {
     }
 }
 
+/// Refuses, on Windows, a source on another machine or a device: a UNC path (`\\server\share`, `\\?\UNC\...`) or a
+/// device path (`\\.\...`), judged from the text alone, before anything touches the path. Only a local verbatim path
+/// (`\\?\C:\...`) among those starting with `\\` passes.
+pub(crate) fn refuse_network_path(path: &Path) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let text = path
+        .as_os_str()
+        .to_string_lossy()
+        .replace('/', r"\")
+        .to_ascii_uppercase();
+    // A verbatim path passes only as `\\?\X:\...`; `\\?\UNC\`, `\\?\GLOBALROOT\` and the like do not.
+    let local_verbatim = text.strip_prefix(r"\\?\").is_some_and(|rest| {
+        let bytes = rest.as_bytes();
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+    });
+    let network = text.starts_with(r"\\") && !local_verbatim;
+    if network {
+        return Err(format!(
+            "{} is a network or device path; import only from a folder on this computer",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Whether an import would accept the file at `path`, at most `cap` bytes, judged from its metadata alone, without
 /// opening it; the reason when it would not (`missing`, `a link`, `a directory`, `larger than 1 MiB`...).
 pub(crate) fn judge(path: &Path, cap: u64) -> Result<(), String> {
@@ -1309,7 +1337,7 @@ fn check_staging(dir: &Path) -> Result<(), AgentError> {
 /// A new directory that only its owner can reach: `0700` on Unix; on Windows created with a protected owner-only DACL
 /// (the owner and SYSTEM), since the profile directory keeps its inherited access (0004). Its files inherit it.
 /// Creating fails when anything is at the path, so no link is followed.
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
