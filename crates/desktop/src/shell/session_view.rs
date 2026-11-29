@@ -42,9 +42,11 @@ use super::work_panel::{SESSION_ATTACH_FAILED, attach_failed_banner};
 use crate::model::agent_queue::{prompt_id, queued_items};
 use crate::model::agent_sessions::{agent_of_kind, session_state};
 use crate::model::canvas::Canvas;
+use crate::model::chat_transcript::ChatTranscript;
 use crate::model::pairing::now_ms;
 use crate::model::parent_wait::{child_wait, elapsed_words};
 use crate::model::permission_modes::{SessionModes, mode_to_set, session_modes};
+use crate::model::remote_sessions::host_label_of_session;
 use crate::model::session_ended::{
     ENDED, ENDED_NOT_RESUMABLE, START_NEW, ended_offer, refusal_says_conversation_gone,
     screen_says_conversation_gone,
@@ -195,6 +197,8 @@ pub(super) struct SessionFrame {
     pub can_delegate: bool,
     /// Whether the service cannot be reached, so a chat's answers would not reach the agent.
     pub host_unreachable: bool,
+    /// The host that runs the session, by name: the paired host that lists it, else "this PC".
+    pub host_label: String,
     /// A chat session's transcript rows; a session with rows shows them in place of the terminal.
     pub transcript: Option<Vec<TranscriptRow>>,
 }
@@ -209,9 +213,10 @@ fn transcript_body(
     shell: &WeakEntity<Shell>,
     session: &str,
     host_unreachable: bool,
+    host_label: &str,
 ) -> AnyElement {
     let (answers, older, session) = (shell.clone(), shell.clone(), session.to_owned());
-    let host = host_unreachable.then(|| SharedString::from("the host"));
+    let host = host_unreachable.then(|| SharedString::from(host_label));
     let for_answers = session.clone();
     let view = TranscriptView::new(format!("session-transcript-{session}"), rows)
         .host_unreachable(host)
@@ -352,9 +357,13 @@ pub(super) fn session_page(frame: SessionFrame, cx: &mut App) -> AnyElement {
         frame.terminal,
         frame.surface,
     ) {
-        (Some(rows), _, _, _) => {
-            transcript_body(rows, &frame.shell, &frame.session, frame.host_unreachable)
-        }
+        (Some(rows), _, _, _) => transcript_body(
+            rows,
+            &frame.shell,
+            &frame.session,
+            frame.host_unreachable,
+            &frame.host_label,
+        ),
         (_, Some(detail), Some(terminal), _) => {
             let (shell, workspace) = (frame.shell, frame.workspace);
             attach_failed_banner(SESSION_ATTACH_FAILED, detail, move |_, cx| {
@@ -540,17 +549,25 @@ impl Shell {
             )
         };
         // A chat session draws its transcript from its first frame, empty until the stream's snapshot arrives; a
-        // terminal session draws one only where a test holds a transcript for it.
+        // terminal session draws one only where a test holds a transcript for it. The secret requests the agent asked
+        // for sit in the transcript by their time (X-CH-07).
+        let agent = kinds
+            .iter()
+            .find(|kind| kind.id == session.kind)
+            .map_or("The agent", |kind| kind.name.as_str());
+        let secrets = self.session_secret_cards(&id, agent, cx);
         let held = {
             let state = self.store.read(cx).state();
             self.chat_transcripts
                 .get(&id)
                 .or_else(|| state.chat.get(&id))
-                .map(transcript_rows)
+                .map(|transcript| transcript_rows(transcript, &secrets))
         };
         let transcript = match held {
             Some(rows) => Some(rows),
-            None if !is_terminal_arm(&session) => Some(Vec::new()),
+            None if !is_terminal_arm(&session) => {
+                Some(transcript_rows(&ChatTranscript::default(), &secrets))
+            }
             None => None,
         };
         if let Some(terminal) = session.terminal_id.as_deref()
@@ -597,6 +614,7 @@ impl Shell {
                 }
             }
         });
+        self.sync_session_options(&id, &composer, cx);
         let terminal_arm = is_terminal_arm(&session) && transcript.is_none();
         let (mode_chip, mode_note) = match (&modes, terminal_arm) {
             (Some(modes), true) => (
@@ -668,6 +686,7 @@ impl Shell {
             can_delegate: self.service.is_some()
                 && session.execution.state != TerminalState::Exited,
             host_unreachable: self.service.is_none(),
+            host_label: host_label_of_session(self.store.read(cx).state(), &id),
             transcript,
         })
     }
@@ -831,6 +850,7 @@ impl Shell {
                 ComposerEvent::Stop => shell.stop_session(&id, cx),
                 ComposerEvent::Resume => shell.resume_session(&id, cx),
                 ComposerEvent::AccessChanged(index) => shell.set_session_mode(&id, *index, cx),
+                ComposerEvent::ModelChanged(choice) => shell.set_session_options(&id, choice, cx),
                 _ => {}
             },
         );
@@ -863,6 +883,7 @@ impl Shell {
             session: session.to_owned(),
             text,
             force: false,
+            attachments: Vec::new(),
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();
@@ -911,6 +932,7 @@ impl Shell {
             session: session.to_owned(),
             text,
             request_id: None,
+            attachments: Vec::new(),
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();
@@ -1002,7 +1024,12 @@ impl Shell {
         action: TranscriptAction,
         cx: &mut Context<Self>,
     ) {
-        let TranscriptAction::Answer { request_id, answer } = action;
+        let (request_id, answer) = match action {
+            TranscriptAction::Answer { request_id, answer } => (request_id, answer),
+            TranscriptAction::Secret { request_id, action } => {
+                return self.secret_card_action(&request_id, action, cx);
+            }
+        };
         let request_id = request_id.to_string();
         let Some(service) = self.service.clone() else {
             return;
@@ -1109,6 +1136,7 @@ impl Shell {
         let Some(service) = self.begin_session_call(session, SessionCall::Resuming, cx) else {
             return;
         };
+        self.session_live_options.resumed(session);
         let mode = self.pending_bypass(session, cx);
         // A chat has no terminal, so its run starts with no grid.
         let chat = self.is_chat_session(session, cx);

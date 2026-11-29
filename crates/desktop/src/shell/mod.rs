@@ -11,6 +11,7 @@ mod close_confirm;
 mod debug_focus;
 mod debug_page;
 mod delegate;
+mod diff_image_preview;
 mod diff_page;
 mod display_settings;
 mod home_start;
@@ -34,8 +35,10 @@ mod secret_requests;
 mod service_banner;
 mod session_child_wait;
 mod session_grid;
+mod session_options;
 mod session_rename;
 mod session_view;
+mod setting_rows;
 mod settings;
 mod settings_remove_dialog;
 mod settings_secret_dialog;
@@ -52,6 +55,7 @@ mod teams;
 mod title_bar;
 mod tooltip;
 mod transcript_rows;
+mod usage_sidebar;
 mod work_panel;
 mod workspace_dialog_views;
 mod workspace_dialogs;
@@ -119,6 +123,8 @@ mod debug_page_tests;
 #[cfg(test)]
 mod delegate_tests;
 #[cfg(test)]
+mod diff_image_preview_tests;
+#[cfg(test)]
 mod display_settings_tests;
 #[cfg(test)]
 mod home_start_tests;
@@ -149,9 +155,17 @@ mod session_chat_tests;
 #[cfg(test)]
 mod session_menu_tests;
 #[cfg(test)]
+mod session_options_tests;
+#[cfg(test)]
+mod session_secret_card_tests;
+#[cfg(test)]
 mod session_view_tests;
 #[cfg(test)]
+mod setting_rows_tests;
+#[cfg(test)]
 mod settings_git_tests;
+#[cfg(test)]
+mod settings_secret_link_tests;
 #[cfg(test)]
 mod settings_tests;
 #[cfg(test)]
@@ -172,6 +186,8 @@ mod tests;
 mod title_bar_tests;
 #[cfg(test)]
 mod ui_state_tests;
+#[cfg(test)]
+mod usage_sidebar_tests;
 #[cfg(test)]
 mod work_panel_tests;
 
@@ -265,6 +281,8 @@ pub struct Shell {
     session_calls: HashMap<String, session_view::SessionCall>,
     /// Why the last stop or resume of each session was refused, shown above its composer.
     session_notices: HashMap<String, String>,
+    /// Each session's model chip changes in flight and the notes their answers left (decision 0171).
+    session_live_options: session_options::LiveOptions,
     /// The session row whose title is being edited in place (A97 Rename).
     session_rename: Option<session_rename::SessionRename>,
     /// Chat sessions' transcripts. Only a fixture fills this until the chat arm turns on with `AgentSession.run`.
@@ -310,6 +328,8 @@ pub struct Shell {
     vault_remove: Option<settings_remove_dialog::RemoveDialog>,
     /// The last refused answer to a secret request, with the request it concerns (decision 0071).
     request_notice: Option<(String, String)>,
+    /// Each request's card focus handles, by request id: focus returns to a card when its Add dialog closes.
+    secret_focus: HashMap<String, massorca_ui::components::secret_request_card::SecretFocus>,
     /// The Marketplace data source: the sample, or none while no service answers (decision 0059).
     marketplace: Box<dyn MarketplaceSource>,
     /// The catalogue's search field; its settled text becomes the Marketplace query.
@@ -400,8 +420,10 @@ pub struct Shell {
     applied_status_items: Vec<crate::model::status_items::StatusItem>,
     /// Follows the operating system's appearance, which the `system` choice shows.
     _appearance_changes: Subscription,
-    /// The projects the Sidebar shows collapsed. Kept for the app run only.
+    /// The projects the Sidebar shows collapsed; saved in the UI state (SET-02).
     collapsed_projects: BTreeSet<String>,
+    /// The last refused write of a live Settings row, as `(key, the service's sentence)` (SET-01).
+    setting_notice: Option<(String, String)>,
 }
 
 impl Shell {
@@ -446,6 +468,11 @@ impl Shell {
     /// Opens the Activity rail mode the last run left (SET-02); called before the first frame.
     pub fn restore_mode(&mut self, mode: crate::model::navigation::Mode) {
         self.model.restore_mode(mode);
+    }
+
+    /// Folds the projects the last run left folded in the Sidebar (SET-02); called before the first frame.
+    pub fn restore_collapsed_projects(&mut self, collapsed: BTreeSet<String>) {
+        self.collapsed_projects = collapsed;
     }
 
     fn with_store(
@@ -544,14 +571,26 @@ impl Shell {
             }
             cx.notify();
         });
-        // Every change is checked for the open regions and rail mode, so the next start opens the same ones.
+        // Every change is checked for the open regions, rail mode and folded projects, so the next start opens the same.
         cx.observe_self(|shell, cx| {
             let open = shell.model.regions().open().to_vec();
             let mode = shell.model.navigation().mode;
+            let collapsed = shell.collapsed_projects.clone();
             ui_state::remember(cx, |state| {
                 state.open_regions = open;
                 state.mode = mode;
+                state.collapsed_projects = collapsed;
             });
+        })
+        .detach();
+        cx.observe_window_activation(window, |shell, window, cx| {
+            if window.is_window_active() {
+                shell.fetch_on_focus(cx);
+            }
+        })
+        .detach();
+        cx.observe_window_bounds(window, |_, window, cx| {
+            ui_state::remember_window(cx, ui_state::WindowLayout::of(window.window_bounds()));
         })
         .detach();
         let rail = RailState::new(snapshot.usage.len(), cx);
@@ -695,6 +734,7 @@ impl Shell {
             session_mode_chips: HashMap::new(),
             session_calls: HashMap::new(),
             session_notices: HashMap::new(),
+            session_live_options: session_options::LiveOptions::default(),
             session_rename: None,
             chat_transcripts: HashMap::new(),
             chat_watched: None,
@@ -718,6 +758,7 @@ impl Shell {
             vault_dialog: None,
             vault_remove: None,
             request_notice: None,
+            secret_focus: HashMap::new(),
             marketplace,
             marketplace_search,
             _marketplace_search_changes: marketplace_search_changes,
@@ -772,6 +813,7 @@ impl Shell {
             applied_status_items: crate::model::status_items::StatusItem::ALL.to_vec(),
             _appearance_changes: appearance_changes,
             collapsed_projects: BTreeSet::new(),
+            setting_notice: None,
         }
     }
 
@@ -950,6 +992,7 @@ impl Render for Shell {
             &theme,
         )
         .track_focus(self.zones.get(Zone::TitleBar));
+        self.rail.sync_rings(self.model.snapshot().usage.len(), cx);
         let rail = rail::rail(&self.model, &self.rail, cx).track_focus(self.zones.get(Zone::Rail));
         let resize_grabs = resize_edges::resize_grabs(window);
         self.refresh_folder(cx);
@@ -1036,6 +1079,8 @@ impl Render for Shell {
                 crate::model::git_availability::git_row(state.service_git.as_ref())
             },
             request_notice: self.request_notice.clone(),
+            config: self.store.read(cx).state().config.clone(),
+            setting_notice: self.setting_notice.clone(),
         };
         let pairing = pairing::PairingFrame {
             state: self.pairing.clone(),
@@ -1202,11 +1247,11 @@ impl Render for Shell {
             (Some(palette), Some(input)) => Some(palette::palette(palette, &input, cx)),
             _ => None,
         };
-        let add_project = self
-            .dialogs
-            .add_project
-            .as_ref()
-            .map(|dialog| workspace_dialog_views::add_project_dialog(dialog, &shell, cx));
+        let init_git = self.store.read(cx).state().project_init_git;
+        let add_project =
+            self.dialogs.add_project.as_ref().map(|dialog| {
+                workspace_dialog_views::add_project_dialog(dialog, &shell, init_git, cx)
+            });
         let remove = self
             .dialogs
             .remove

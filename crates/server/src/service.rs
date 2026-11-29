@@ -367,10 +367,12 @@ impl Service {
             started_at_ms,
             activity: Activity::default(),
             first_prompt_titles: Default::default(),
+            usage: Arc::default(),
         });
         let _ = first_prompt_state.set(Arc::downgrade(&state));
         // Subscribed before the first request is served, so no agent change is missed (decision 0072).
         let outcome_changes = state.agent_changes.subscribe();
+        let automation_changes = state.agent_changes.subscribe();
         service_json::write(&profile, &server_version, started_at_ms)?;
 
         // Terminals and chat runs end as soon as shutdown is requested, alongside the connections' grace period.
@@ -389,10 +391,16 @@ impl Service {
             outcome_changes,
             signal.clone(),
         ));
+        let automations_stop = tokio::spawn(features::follow_automations(
+            Arc::clone(&state),
+            automation_changes,
+            signal.clone(),
+        ));
         let routines_stop = tokio::spawn(features::follow_routines(
             Arc::clone(&state),
             signal.clone(),
         ));
+        let usage_stop = tokio::spawn(features::follow_usage(Arc::clone(&state), signal.clone()));
         let listeners = network::spawn_listeners(&network, acceptor, &state, &signal);
         let accept_state = Arc::clone(&state);
         let task = tokio::spawn(async move {
@@ -408,6 +416,8 @@ impl Service {
             let _ = terminals_stop.await;
             let _ = outcomes_stop.await;
             let _ = routines_stop.await;
+            let _ = automations_stop.await;
+            let _ = usage_stop.await;
         });
         timings.mark("serving");
         timings.report();

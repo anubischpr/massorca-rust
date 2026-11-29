@@ -138,7 +138,8 @@ directory that does not exist has no kinds.
 ```
 
 - `prompt.mode`: `argv` | `flag` (with `flag`) | `none`. `separator` puts `--`
-  before the text. `paste`: `plain` | `bracketed`.
+  before the text. `paste`: `plain` | `bracketed`. `mention` (optional, decision 0172): how a file
+  attached to a prompt is named, with `{path}` for its path, for example `"@{path}"` for Claude.
 - `session_ref.assign`: args added at the first launch with a generated
   UUID as `{ref}`. `learn`: payload field that carries the agent's own id.
 - `resume`: args for a new run of an exited session; absent means not
@@ -303,7 +304,7 @@ Capability `agents/1`, and `agent-modes/1` for permission modes (decision 0083).
 | `agent.release` | workspace | `session` | `AgentSession`, marked `released` (must be exited; a live run is refused with `agent.busy`; capability `agent-release/1`, decision 0090) |
 | `agent.retain` | workspace | `session`, `retained` | `AgentSession` with its `retained` flag (capability `agent-release/1`, decision 0090) |
 | `agent.archive` | read | `session` | `{ session, released, text?, truncated, withheld? }`: the archived output of a released session, withheld from callers below host-admin scope for a run holding secrets (capability `agent-release/1`, decision 0090) |
-| `agent.prompt` | workspace | `session`, `text`, `force?` | `{ receipt: "handed_to_terminal", bytes }` |
+| `agent.prompt` | workspace | `session`, `text`, `force?`, `attachments?` (`[{ path }]`, capability `agent-prompt-attachments/1`, decision 0172) | `{ receipt: "handed_to_terminal", bytes }` |
 | `agent.resume` | workspace | `session`, `permission_mode?` | `AgentSession` |
 | `agent.fork` | workspace | `session`, `prompt?`, `permission_mode?`, `title?` | `AgentSession`, the new session (capability `agent-fork/1`, decision 0168; the client refuses it before sending when the service does not offer it) |
 | `agent.set_mode` | workspace | `session`, `permission_mode`, `force?` | `{ applied: live \| next_resume, session: AgentSession }` (capability `agent-modes/1`) |
@@ -328,7 +329,8 @@ Capability `agents/1`, and `agent-modes/1` for permission modes (decision 0083).
 
 Errors: `agent.not_found`, `agent.kind_not_found`, `agent.kind_not_enabled`, `agent.not_installed`,
 `agent.workspace_busy`, `agent.not_live`, `agent.busy`,
-`agent.prompt_invalid`, `agent.resume_unavailable`, `agent.resume_not_found`, `agent.fork_unavailable`,
+`agent.prompt_invalid`, `agent.attachment_invalid`, `agent.attachment_unsupported`, `agent.resume_unavailable`,
+`agent.resume_not_found`, `agent.fork_unavailable`,
 `agent.hook_refused`,
 `agent.delegate_needs_git`, `agent.depth_exceeded`, `agent.parent_busy`,
 `agent.parent_dirty`, `agent.merge_conflict`, `agent.already_brought_back`,
@@ -531,6 +533,25 @@ session's `resume` state says so (below); `agent.not_installed`
 when no program of the kind resolves; `agent.workspace_busy` when another session writes in the
 worktree; a folder workspace takes several writers (decision 0169).
 
+### Attachments (decision 0172)
+
+`agent.prompt` and `agent.queue` name up to 10 files of the session's workspace (`attachments: [{ path }]`). The path is
+relative to the workspace root, or absolute when it names a file inside it. `regular_file_inside` in
+`massorca-core-workspace` resolves it: a `..`, a path outside the root, a link that reaches outside it (symlink or
+junction), a missing file, a directory or a name that is not text is refused with `agent.attachment_invalid`, and the path
+is in `data`. The caps are consts in `core-agents/src/attachments.rs`: 1 MiB for a file that is not an image, 3 MiB for an
+image.
+
+- A terminal run types the text, then a mention per file: the kind's `prompt.mention` template with `{path}` (`@{path}`
+  for Claude), or the plain paths, one to a line, for a kind without one. It refuses every image with
+  `agent.attachment_unsupported`.
+- A chat run mentions its text files the same way. Each image is a stream-json image block, after the text block; the
+  media type comes from the extension (png, jpeg, gif, webp). Other image formats are refused.
+- A queued prompt checks its files when queued and again when typed. The names are kept in
+  `agent_prompt_queue.attachments_json`. A prompt whose files no longer check is failed with the refusal as its reason.
+- Capability `agent-prompt-attachments/1`. The client refuses a request with attachments before sending it to a service
+  that does not offer the capability.
+
 ### Fork (decision 0168)
 
 `agent.fork` starts a new session from a copy of an exited session's conversation. A kind declares its fork form as
@@ -602,8 +623,8 @@ enable, so a release build carries neither the points nor the variable;
 A session's queue holds the prompts a person queued while its agent was busy, in position order, in the
 `agent_prompt_queue` table. The service keeps it, so it survives a client restart and serves every client.
 
-- `agent.queue {session, text, request_id?}` queues a prompt and returns it. A `request_id` the session already queued
-  returns the prompt it queued then.
+- `agent.queue {session, text, request_id?, attachments?}` queues a prompt and returns it. A `request_id` the session
+  already queued returns the prompt it queued then. `attachments` are checked when queued (decision 0172).
 - `agent.queue.list {session}` returns `{session, items}`, head first.
 - `agent.queue.edit {id, text}` and `agent.queue.remove {id}` change or remove a waiting or failed prompt and return it.
   A prompt being sent is refused with `agent.busy`.
@@ -801,6 +822,16 @@ and the result is kept per program path and modified time in the probe cache the
 `version_outside_range` below `min_version` or above `max_major`; `range` reads `>=MIN, <MAX+1.0.0`. The built-in
 `claude` kind declares `2.1.258` through `2.x`, the `codex` kind `0.172.0` through `0.x`. A test build probes only the programs
 `MASSORCA_TEST_VERSION_PROBE_ALLOW` lists, so no test runs a vendor CLI it finds on `PATH`.
+
+A version probe still running at its 5 s limit is no answer yet (decision 0059, amendment 2026-11-27): the kind reads
+`version_unknown` for now, the timeout is cached for 60 s marked as a timeout, and `agent.kinds` retries the probe in
+the background with the account check's retry (`check_retry.rs`: after 2 s, 5 s and 15 s, at most one retry per kind; a
+retry runs the program whatever is cached). When a retry decides, the kind is announced as `Change::Models`, published
+as `agent.accounts_changed` of the kind, so a client reads the kinds again. A chat start or resume whose probe times out
+starts that retry and waits for it, at most every retry's wait plus one probe limit per run, then reads the support
+again (`Agents::chat_support`); only then is it refused with `agent.chat_unsupported`. That wait happens before any gate:
+a chat start waits before the start gate, a resume in `prepare_chat_resume` before the server's and the service's start
+gates. Under a gate the support is read from the cache with no wait (`Agents::chat_support_now`).
 
 ## Archive and delete (decision 0163)
 
@@ -1060,7 +1091,8 @@ label, the identity the check captured, and the state. Ids are canonical lower-c
   - `signed_in` keeps the account decided, with the check's own identity, and clears its mark;
   - a check that cannot tell keeps the account decided as `unknown`, and clears its mark, while its
     declared files exist. A check cannot tell when the kind has no check, or when it did not finish
-    (a timeout, or a program that could not start). The account can then be activated;
+    (a timeout, or a program that could not start). The account can then be activated; a timeout
+    is also retried in the background (see Timed-out checks);
   - any other verdict (`expired`, or another exit) deletes the account, and so does a check that
     cannot tell when no declared file is left. Before a sign-in is deleted, the kind's
     `accounts.logout` runs against the home when it is declared (see Removal).
@@ -1121,8 +1153,9 @@ label, the identity the check captured, and the state. Ids are canonical lower-c
   output is read for at most one second after that, so a child that keeps the pipes open cannot
   hold the gate. At most 64 KiB of output is kept, which is matched and never logged or returned.
   An expired pattern match means `expired`; the signed-in exit means `signed_in`, with the identity
-  pattern's first group as the identity; another exit means `needs_sign_in`; a check that does not
-  finish means `unknown`. A captured identity is kept only when it is at most 256 characters with no
+  pattern's first group as the identity; another exit means `needs_sign_in`; a program that cannot
+  start means `unknown`. A check still running at the deadline is no verdict (see Timed-out checks
+  below). A captured identity is kept only when it is at most 256 characters with no
   control character. A different identity than the recorded one is `conflict`, and the recorded
   identity stays. The declaration has no way to name an offline failure, so a non-zero exit that is
   neither the signed-in exit nor an expired match stays `needs_sign_in`; a kind that cannot tell
@@ -1131,6 +1164,21 @@ label, the identity the check captured, and the state. Ids are canonical lower-c
   as a sign-in's end does (see Sign-in). A check of an account whose sign-in is open, or being
   decided, is refused with `agent.busy`; a check that decides an undecided account by signing it out
   answers `agent.account_not_found`, since the account is gone.
+- **Timed-out checks** (`check_retry.rs`, decision 0059 amendment 2026-11-27): a check stopped at its
+  time limit is `CheckOutcome::TimedOut`, not a verdict. Nothing is stored for it: the account keeps
+  its last known state (`unknown` for a new import or sign-in, which is kept as before; an undecided
+  account stays undecided; a sign-in again keeps its state and is announced with it). The check is
+  then retried in the background after 2 s, 5 s and 15 s (`CHECK_RETRY_DELAYS`), one retry thread per
+  account, holding only a weak handle on the service. Each retry runs the same body as
+  `agent.accounts.check` (`check_once`), so a decided result is stored the same way and a changed
+  state is announced with `agent.accounts_changed`; the retries stop at the first decided run, and
+  after the third timeout the state stays as it was. A decided verdict, `needs_sign_in` included, is
+  never retried. A newer `agent.accounts.check` supersedes a waiting retry once its busy checks let it
+  in (a check refused as busy leaves a running retry and its verdict alone), a removal (of the account
+  or of its package) cancels it, and a retry stores nothing once it is superseded, cancelled, or its
+  account is being removed. A guard ends each retry thread's entry when the thread ends, a panicking
+  run included. Unit tests set the time limit, the waits and a stand-in for the program
+  through `CheckSettings`.
 - **Import** copies the declared files into a new account (origin `import`), which stays undecided
   until its check decides it: a check that reports the login is not signed in deletes the new
   account without a sign-out, and the result is `failed`; any other result keeps it, and only then
