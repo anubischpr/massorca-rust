@@ -52,7 +52,7 @@ contents, and the rules around it.
 - **Official endpoint only.** `vendor_endpoint::official_origin(kind)` names the one https origin a kind's credential
   may go to: `https://api.anthropic.com` for `claude`, `https://chatgpt.com` for `codex`, none for any other kind. The
   table is code, not kind data, so a kind declared in a profile or a package never names where a credential goes. A
-  kind with no origin is refused before anything is read. `with_account_credential` itself calls `vendor_endpoint::check_url(kind, url)` before anything else but the switch, and
+  kind with no origin is refused before anything is read. `with_account_credential` itself calls `vendor_endpoint::check_url(kind, url)` before anything else, and
   a refused URL never reaches the store or the home. The check returns a `CheckedUrl`, which only the check can make,
   and the closure receives it beside the secret. The scheme must be https and the origin
   (host and port, the default port allowed written or not) exactly the official one. Its parse is strict on purpose, so

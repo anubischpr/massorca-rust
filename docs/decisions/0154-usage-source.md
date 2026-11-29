@@ -1,4 +1,4 @@
-# 0154: Agent account usage from local logs, behind one switch
+# 0154: Agent account usage from local logs
 
 Status: accepted, 2026-11-26. Covers ACC-09 (Claude usage and limits), ACC-10 (Codex usage and limits) and ACC-15
 (usage refresh cadence and caching) in `docs/inventory/coverage.md`, on top of the accounts of 0059 and the settings of

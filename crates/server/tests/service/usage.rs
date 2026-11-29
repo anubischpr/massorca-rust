@@ -120,7 +120,8 @@ async fn usage_is_on_with_no_setting_and_an_account_without_logs_has_no_data() {
             &json!({ "owner": "core", "key": "usage.enabled", "value": true }),
         )
         .await;
-    assert!(set.is_err(), "{set:?}");
+    let refused = set.expect_err("usage.enabled is no longer a setting");
+    assert_eq!(remote_code(&refused), codes::CONFIG_UNKNOWN_KEY);
     insert_account(home.path(), "claude", CLAUDE, 1);
     let answer = call(&client, usage::REFRESH, &UsageParams::default()).await;
     assert_eq!(answer.accounts[0].state, UsageState::NoData);
@@ -240,11 +241,13 @@ async fn a_failed_read_backs_off_and_a_refresh_keeps_to_it() {
         2 * MINUTE_MS,
         "one failure doubles the minute"
     );
+    // Wait past the 5 s refresh gap, so only the backoff can hold the next refresh back.
+    tokio::time::sleep(std::time::Duration::from_millis(5_500)).await;
     let again = call(&client, usage::REFRESH, &UsageParams::default()).await;
     assert_eq!(
         again.accounts[0].fetched_at_ms,
         Some(fetched),
-        "no read inside the backoff"
+        "no read inside the backoff, even past the refresh gap"
     );
     stop(running).await;
 }
