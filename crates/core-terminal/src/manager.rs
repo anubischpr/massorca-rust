@@ -22,10 +22,11 @@ use crate::attach::{
 use crate::process_tree::ProcessTree;
 use crate::pty::{self, ExitInfo, PtyChild, PtyError, PtyMaster, PtyReader, PtySize, SpawnSpec};
 pub use crate::queries::TerminalTheme;
-use crate::queries::{Query, QueryScanner, ThemeCell, colour_reply};
+use crate::queries::{Query, QueryScanner, ThemeCell, capability_reply, colour_reply};
 use crate::ring::{ByteRing, RING_CAPACITY};
 use crate::screen::{FrozenScreen, SCROLLBACK_ROWS, Screen};
 use crate::shell::{EnvSnapshot, TerminalEnv, build_environment, default_shell, resolve_program};
+use crate::terminal_path::{PathSource, start_environment};
 use massorca_host_stats::{MemorySample, ProcessTable};
 
 /// Largest input accepted per call (0033).
@@ -182,6 +183,8 @@ pub struct TerminalInfo {
     pub holds_secrets: bool,
     /// Set at creation for an agent run: git inside it never waits for a credential prompt (TERM-24).
     pub git_credential_guard: bool,
+    /// Where the PATH the program started with came from (TERM-17).
+    pub path_source: PathSource,
 }
 
 /// One terminal's process memory (`TerminalManager::memory`).
@@ -392,7 +395,8 @@ impl TerminalManager {
         }
         validate_size(spec.size)?;
         check_cwd(&spec.cwd)?;
-        let (program, args) = self.resolve_shell(spec.shell.as_ref())?;
+        let (env, path_source) = start_environment(&self.inner.config.base_env);
+        let (program, args) = Self::resolve_shell(spec.shell.as_ref(), &env)?;
         let seq = {
             let mut registry = lock(&self.inner.registry);
             if registry.live >= self.inner.config.max_live {
@@ -402,14 +406,18 @@ impl TerminalManager {
             registry.next_seq += 1;
             registry.next_seq
         };
-        self.start(spec, program, args, seq).inspect_err(|_| {
-            let mut registry = lock(&self.inner.registry);
-            registry.live = registry.live.saturating_sub(1);
-        })
+        self.start(spec, program, args, seq, &env, path_source)
+            .inspect_err(|_| {
+                let mut registry = lock(&self.inner.registry);
+                registry.live = registry.live.saturating_sub(1);
+            })
     }
 
-    fn resolve_shell(&self, shell: Option<&ShellChoice>) -> Result<(PathBuf, Vec<String>)> {
-        let env = &self.inner.config.base_env;
+    /// The program a terminal starts: the named one, found on the terminal's PATH, or the default shell.
+    fn resolve_shell(
+        shell: Option<&ShellChoice>,
+        env: &EnvSnapshot,
+    ) -> Result<(PathBuf, Vec<String>)> {
         match shell {
             Some(choice) => resolve_program(&choice.program, env)
                 .map(|program| (program, choice.args.clone()))
@@ -426,12 +434,14 @@ impl TerminalManager {
         program: PathBuf,
         args: Vec<String>,
         seq: u64,
+        base: &EnvSnapshot,
+        path_source: PathSource,
     ) -> Result<TerminalInfo> {
         let config = &self.inner.config;
         let id = uuid::Uuid::now_v7().to_string();
         let git_credential_guard = crate::credential_guard::requested(&spec.env);
         let env = build_environment(
-            &config.base_env,
+            base,
             &TerminalEnv {
                 terminal_id: &id,
                 workspace_id: &spec.workspace_id,
@@ -461,6 +471,7 @@ impl TerminalManager {
             request_id: spec.request_id.clone(),
             holds_secrets: spec.holds_secrets,
             git_credential_guard,
+            path_source,
             pid: spawned.master.pid(),
             master: Arc::new(spawned.master),
             tree: spawned.tree,
@@ -934,6 +945,13 @@ impl Core {
         }
     }
 
+    /// Whether an attached emulator answers queries, so the service must not (0036).
+    fn emulator_attached(&self) -> bool {
+        self.attachments
+            .iter()
+            .any(|attachment| attachment.answers == QueryAnswers::Client)
+    }
+
     /// Sets the model's size and tells every attachment. Never blocks.
     fn set_size(&mut self, size: PtySize) {
         self.screen.resize(size.cols, size.rows);
@@ -969,11 +987,7 @@ impl Core {
             if let Query::Colour { slot, st } = query {
                 // Never held: the desktop emulator does not answer colours, and the program
                 // must not wait on it. An attached emulator answers, or the program guesses.
-                if !self
-                    .attachments
-                    .iter()
-                    .any(|attachment| attachment.answers == QueryAnswers::Client)
-                {
+                if !self.emulator_attached() {
                     replies.extend_from_slice(&colour_reply(slot, st, theme));
                 }
                 continue;
@@ -981,6 +995,13 @@ impl Core {
             // The answer is the cursor as of the query, not as of the end of the read.
             self.screen.process(&chunk[fed..=index]);
             fed = index + 1;
+            if let Some(reply) = capability_reply(query, &self.screen) {
+                // Never held, as colours are: an attached emulator answers these itself (0036).
+                if !self.emulator_attached() {
+                    replies.extend_from_slice(&reply);
+                }
+                continue;
+            }
             let (row, col) = self.screen.cursor_position();
             let reply = format!("\x1b[{};{}R", u32::from(row) + 1, u32::from(col) + 1);
             // Only an emulator attached now can reply, so only it is a witness (0036).
@@ -1057,6 +1078,7 @@ pub(crate) struct Terminal {
     request_id: Option<String>,
     holds_secrets: bool,
     git_credential_guard: bool,
+    path_source: PathSource,
     pid: Option<u32>,
     master: Arc<PtyMaster>,
     tree: ProcessTree,
@@ -1115,6 +1137,7 @@ impl Terminal {
             exit,
             holds_secrets: self.holds_secrets,
             git_credential_guard: self.git_credential_guard,
+            path_source: self.path_source,
         }
     }
 
@@ -1473,6 +1496,136 @@ mod tests {
         // The cursor query is still held for it.
         assert!(core.ingest(b"\x1b[6n", TerminalTheme::Dark).is_empty());
         assert_eq!(core.held.len(), 1);
+    }
+
+    #[test]
+    fn the_service_answers_capability_queries_when_no_emulator_is_attached() {
+        use super::TerminalTheme;
+        let mut core = core_with(&[]);
+        // Version 0.1.0 packs to 100; bump this literal with the workspace version.
+        assert_eq!(core.ingest(b"\x1b[c", TerminalTheme::Dark), b"\x1b[?62;22c");
+        assert_eq!(
+            core.ingest(b"\x1b[0c", TerminalTheme::Dark),
+            b"\x1b[?62;22c"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[>c", TerminalTheme::Dark),
+            b"\x1b[>0;100;0c"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[>0c", TerminalTheme::Dark),
+            b"\x1b[>0;100;0c"
+        );
+        let xtversion = format!("\x1bP>|MassOrca {}\x1b\\", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            core.ingest(b"\x1b[>q", TerminalTheme::Dark),
+            xtversion.as_bytes()
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[>0q", TerminalTheme::Dark),
+            xtversion.as_bytes()
+        );
+        assert_eq!(core.ingest(b"\x1b[5n", TerminalTheme::Dark), b"\x1b[0n");
+        // Split across reads, the reply follows the read that completes the query.
+        assert!(core.ingest(b"\x1b[", TerminalTheme::Dark).is_empty());
+        assert_eq!(core.ingest(b"c", TerminalTheme::Dark), b"\x1b[?62;22c");
+        assert!(core.held.is_empty());
+    }
+
+    #[test]
+    fn an_attached_emulator_answers_capability_queries_and_the_service_repeats_none() {
+        use super::{QueryAnswers, TerminalTheme};
+        let mut core = core_with(&[QueryAnswers::Client]);
+        assert!(
+            core.ingest(b"\x1b[c\x1b[>q\x1b[5n", TerminalTheme::Dark)
+                .is_empty()
+        );
+        // Not held: an emulator that ignores these must not stall the program.
+        assert!(core.held.is_empty());
+        // A log tail answers nothing, so the service answers each query once.
+        let mut core = core_with(&[QueryAnswers::Service]);
+        assert_eq!(core.ingest(b"\x1b[c", TerminalTheme::Dark), b"\x1b[?62;22c");
+    }
+
+    #[test]
+    fn the_service_reports_the_private_modes_it_follows_and_no_others() {
+        use super::{QueryAnswers, TerminalTheme};
+        let mut core = core_with(&[]);
+        // Autowrap and the cursor start set; the rest start reset.
+        assert_eq!(
+            core.ingest(b"\x1b[?7$p", TerminalTheme::Dark),
+            b"\x1b[?7;1$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?25$p", TerminalTheme::Dark),
+            b"\x1b[?25;1$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?1$p", TerminalTheme::Dark),
+            b"\x1b[?1;2$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?6$p", TerminalTheme::Dark),
+            b"\x1b[?6;2$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?1049$p", TerminalTheme::Dark),
+            b"\x1b[?1049;2$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?2004$p", TerminalTheme::Dark),
+            b"\x1b[?2004;2$y"
+        );
+        // Split across reads, the reply follows the read that completes the query.
+        assert!(core.ingest(b"\x1b[?20", TerminalTheme::Dark).is_empty());
+        assert_eq!(core.ingest(b"04$p", TerminalTheme::Dark), b"\x1b[?2004;2$y");
+        // Set and reset change the answer.
+        core.ingest(
+            b"\x1b[?1h\x1b[?6h\x1b[?25l\x1b[?7l\x1b[?2004h",
+            TerminalTheme::Dark,
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?1$p", TerminalTheme::Dark),
+            b"\x1b[?1;1$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?6$p", TerminalTheme::Dark),
+            b"\x1b[?6;1$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?25$p", TerminalTheme::Dark),
+            b"\x1b[?25;2$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?7$p", TerminalTheme::Dark),
+            b"\x1b[?7;2$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?2004$p", TerminalTheme::Dark),
+            b"\x1b[?2004;1$y"
+        );
+        core.ingest(b"\x1b[?1049h", TerminalTheme::Dark);
+        assert_eq!(
+            core.ingest(b"\x1b[?1049$p", TerminalTheme::Dark),
+            b"\x1b[?1049;1$y"
+        );
+        // A mode the screen does not follow is not recognised, mouse reporting included.
+        assert_eq!(
+            core.ingest(b"\x1b[?1000$p", TerminalTheme::Dark),
+            b"\x1b[?1000;0$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?99999$p", TerminalTheme::Dark),
+            b"\x1b[?99999;0$y"
+        );
+        assert!(core.held.is_empty());
+        // An attached emulator answers the mode query itself.
+        let mut emulator = core_with(&[QueryAnswers::Client]);
+        assert!(
+            emulator
+                .ingest(b"\x1b[?7$p", TerminalTheme::Dark)
+                .is_empty()
+        );
     }
 
     #[test]

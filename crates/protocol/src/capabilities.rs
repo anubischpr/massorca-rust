@@ -69,6 +69,9 @@ pub const AGENT_PROMPT_ATTACHMENTS: &str = "agent-prompt-attachments/1";
 /// `agent.set_options` (decision 0171): a session's `model`, `effort` and `fast` change while it runs, typed into the run
 /// where its kind declares a live command for them, and kept for the session's next resume otherwise.
 pub const AGENT_OPTIONS_LIVE: &str = "agent-options-live/1";
+/// `agent.settings.get`, `agent.settings.set` and `agent.settings.clear` (decision 0174): a kind's standing program,
+/// arguments and environment, applied to every terminal and chat run of the kind.
+pub const AGENT_SETTINGS: &str = "agent-settings/1";
 /// `fast` on `agent.start` and `fast` on the kinds, models and sessions (decision 0165): fast mode passed to the settings the
 /// kind declares for it.
 pub const AGENT_FAST: &str = "agent-fast/1";
@@ -104,6 +107,9 @@ pub const TEAM_ROOM_CARDS: &str = "team-room/2";
 /// Conversation replies in a team's room: `ask` and `reply_to` of `team.room_post`, and the `quoted` and `typing` fields
 /// of `team.room_list` (decision 0122). A host that has it also keeps `team-room/1` and `team-room/2`.
 pub const TEAM_ROOM_REPLIES: &str = "team-room/3";
+/// Request routing and typed mentions in a team's room: `route` of `team.room_post`, `@team:`, `@project:` and `@file:`
+/// mentions, `team.room_mentions` and `team.room_resolve` (AUTO-13). A host that has it also keeps `team-room/1` to `/3`.
+pub const TEAM_ROOM_ROUTING: &str = "team-room/4";
 /// Bot delegation (`team.delegate`, `team.delegation_tree`, decision 0128). A host that has it also keeps `teams/1`.
 pub const TEAM_DELEGATE: &str = "team-delegate/1";
 /// Extension install and management (`extensions.*`, decision 0062).
@@ -127,10 +133,14 @@ pub const SKILLS_PLACE: &str = "skills-place/1";
 /// Workspace scope for placements and the agent switch (`skills.agents`, decision 0150). A client sends `scope: workspace`
 /// only to a service that offers it.
 pub const SKILLS_PLACE_SCOPES: &str = "skills-place/2";
+/// The skills MassOrca ships (`skills.bundled.list`, `skills.bundled.install`, `skills.bundled.refresh`, SKL-04).
+pub const SKILLS_BUNDLED: &str = "skills-bundled/1";
 /// Hosted-service connections (`marketplace.service.*`, SKL-35, decision 0097).
 pub const SERVICES: &str = "services/1";
 /// Figures read on the host that runs the service: `host.memory` (decision 0081).
 pub const HOST: &str = "host/1";
+/// Self-update over the paired link: `host.update_*` (decision 0132). A host with no supervisor refuses `update.unsupported`.
+pub const SELF_UPDATE: &str = "self-update/1";
 /// Port forwards to loopback ports on the host (`host.forward*`, decision 0131): needs `binary-frames/1` too.
 pub const PORT_FORWARD: &str = "port-forward/1";
 /// The command table: `commands.describe`, which lists every command with its method, permission and parameters.

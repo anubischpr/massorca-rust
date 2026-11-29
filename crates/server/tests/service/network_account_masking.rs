@@ -140,9 +140,9 @@ async fn a_device_below_workspace_sees_the_sign_in_terminal_without_its_cwd() {
     let seen: Value = worker.call(terminals::SHOW, &by_id).await.unwrap();
     assert_eq!(seen, full, "a workspace device sees the cwd");
 
-    let masked: Terminal = reader.call(terminals::SHOW, &by_id).await.unwrap();
-    assert_eq!(masked.cwd, "", "a read-only device sees no cwd");
-    let masked = serde_json::to_value(&masked).unwrap();
+    // Compared as JSON, so fields beyond `Terminal`, such as `path_source`, must survive the masking too.
+    let masked: Value = reader.call(terminals::SHOW, &by_id).await.unwrap();
+    assert_eq!(masked["cwd"], "", "a read-only device sees no cwd");
     assert_eq!(
         without(masked, "cwd"),
         without(full, "cwd"),
