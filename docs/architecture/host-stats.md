@@ -122,8 +122,8 @@ does not decide them.
 There is no event and no watch. A client polls while it shows the figure: every 2 seconds while a memory detail is
 open, otherwise with its usual status refresh. One sample reads the process table once (Unix) or each terminal's
 job (Windows), and a few system calls per process, so a poll costs little, but nothing samples while nobody asks. A sample is shared for about a second: a call within that
-time is answered with the sample already taken, and its `sampled_at_ms` is when that sample was taken. Ports are polled by the
-client: every 12 seconds, 30 while the port set is unchanged, and not while the window is hidden (REM-17, decision 0134).
+time is answered with the sample already taken, and its `sampled_at_ms` is when that sample was taken. A client that shows ports should poll
+them: every 12 seconds, 30 while the port set is unchanged, and not while the window is hidden (REM-17, decision 0134); no client polls them yet.
 
 A client that cannot reach the service shows `unverifiable`, never zero: the CLI exits 4 with `memory.unverifiable`
 (`ports.unverifiable` for ports), and never reports "no ports" for an answer it could not get.

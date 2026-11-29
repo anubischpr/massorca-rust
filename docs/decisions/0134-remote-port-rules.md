@@ -37,6 +37,10 @@ gave no owner. The port 22 exclusion and the cap were not in the protocol either
 
 ## Consequences
 
-- `HostPorts` gains `truncated`; the three in-repo literals of the struct (server, CLI test, protocol wire test) set it.
+- `HostPorts` gains `truncated`; every in-repo literal of the struct sets it.
 - A `sshd` a user runs in a terminal on port 22 is not listed.
 - A client that shows `host.ports` should say when `truncated` is set, as `host ports` does.
+- The cap counts sockets in terminal order, so an early terminal with many listeners can leave later terminals with no
+  entries while they still read as verifiable; `truncated` is the only sign of that.
+- `host forward` finds a port's printed URL through `host.ports`, so a forward to port 22 or to a port past the cap
+  prints the guessed `http://` URL.
