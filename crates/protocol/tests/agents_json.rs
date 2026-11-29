@@ -88,6 +88,14 @@ fn method_names_match_the_wire_table() {
         (agents::ACCOUNTS_ACTIVATE, "agent.accounts.activate"),
         (agents::ACCOUNTS_REMOVE, "agent.accounts.remove"),
         (agents::ACCOUNTS_CHECK, "agent.accounts.check"),
+        (
+            agents::ACCOUNTS_ELECTRON_PREVIEW,
+            "agent.accounts.electron_preview",
+        ),
+        (
+            agents::ACCOUNTS_ELECTRON_IMPORT,
+            "agent.accounts.electron_import",
+        ),
     ];
     for (constant, expected) in names {
         assert_eq!(constant, expected);

@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod chat;
 mod check_retry;
 pub mod credentials;
+pub mod electron_import;
 pub mod event;
 pub mod fast_mode;
 pub mod instructions;
