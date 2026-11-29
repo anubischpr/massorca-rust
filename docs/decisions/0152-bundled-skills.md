@@ -12,11 +12,17 @@ same placement, but its source is text the binary carries, not a folder the pers
 
 ## Decision
 
-- **Text.** `packages/skills/massorca/SKILL.md` is embedded in the binary (`include_bytes!`, as the built-in catalogue
-  embeds `packages/`). Its command reference is generated from the CLI's clap definitions (`massorca_cli::skill_guide`):
-  one bullet per command with its arguments and the values its options take, and the build's version in the text. A unit
-  test fails when the checked-in file differs from what the build renders. `massorca skills bundled show massorca`
-  prints that render, so regenerating the file is a redirect.
+- **Text.** `packages/skills/massorca/SKILL.md` is the hand-written part only: front matter, purpose, rules, and how to
+  find commands. It is embedded in the binary (`include_bytes!`, as the built-in catalogue embeds `packages/`) and holds
+  the line `<!-- massorca:commands -->` where the command reference goes. The text a host places is that part with the
+  reference in place of the marker. The reference is rendered from the CLI's clap definitions (`massorca_cli::skill_guide`):
+  one bullet per command with its arguments and the values its options take, and the build's version. Adding a command
+  changes no checked-in text. Tests check that the checked-in file has one marker and no command list, and that the
+  rendered skill names every command of the build. `massorca skills bundled show massorca` prints the text a placed copy
+  holds.
+- **Reference at the host.** Only the CLI holds the clap definitions, so the command sets the host's reference when it
+  starts the service (`massorca_core_extensions::skills::set_command_reference`). The placement functions render with that
+  reference. A host without one refuses to place or refresh the skill, since a copy with no commands would mislead an agent.
 - **Source.** The placement engine takes a folder. For a bundled skill the host writes the embedded files into
   `<profile>/skills/bundled/massorca/` and places that folder. The protocol takes a bundled name, never a path, so a
   client with host administration cannot place another folder through it.
@@ -31,7 +37,8 @@ same placement, but its source is text the binary carries, not a folder the pers
   nothing new is placed and the result says what was kept. Refresh never runs at startup: it writes into agent folders,
   so it runs when the person asks, from the CLI or the Marketplace's Update.
 - **Digest.** The folder digest is fed one entry at a time (`FolderDigest`), so a folder held in memory digests the same
-  as the folder written from the same bytes. The state of a skill is read without writing anything.
+  as the folder written from the same bytes. The digest covers the rendered text, so a build with other commands reports
+  its placed copies `outdated`. The state of a skill is read without writing anything.
 - **Marketplace.** The Skills section lists "MassOrca skills" above the discovered skills, each with its state and one
   action. Install and Update show the review that placement shows, naming the agent tools, and send the call after the
   person confirms. Remove uses the existing removal review.
@@ -49,7 +56,8 @@ same placement, but its source is text the binary carries, not a folder the pers
 
 ## Consequences
 
-- An installed copy is `outdated` after each build whose text changes, which includes a new version, until refresh.
+- An installed copy is `outdated` after each build whose text or command reference changes, which includes a new version,
+  until refresh.
 - Not built: the `extension-author` skill of `docs/architecture/extensions.md` section 11. Creator mode has no service path
   yet, so there is no session to load it into. Also not built: further bundled skills, guides with reference files
   (`skills get <topic>`), workspace scope, and install or update on a paired host or over SSH (SKL-15 to SKL-17).
