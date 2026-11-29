@@ -95,7 +95,8 @@ variable:
 ### Limits
 
 - Only the exact folder the session runs in. A folder that is the person's home, the account home, or a folder above
-  either is refused, and so is a path that is not absolute.
+  either is refused, and so are a path that is not absolute, a filesystem root, and on Windows a UNC path or one still
+  spelled with a `\\?\` or `\\.\` prefix, so a share or an alias cannot reach a home by another name.
 - Only at a session's start, forks and delegated children included. A resume writes nothing.
 - Only an account home MassOrca keeps, as the orchestrator ruled on 2026-11-29: "Write trust only into MassOrca
   account homes; never edit the owner's real vendor files (~/.claude.json, ~/.codex/config.toml, the Antigravity
@@ -104,15 +105,19 @@ variable:
   `~/.gemini/antigravity-cli/settings.json`) is documented, but not how it spells a folder. Whether MassOrca may also
   edit the owner's real vendor home is the owner's call, listed in `docs/design/pending-owner-review.md` (T1).
 - Additive and idempotent. Every other key is kept, a store that already trusts the folder is not written, and a
-  missing store is created with the folder alone. A Codex folder the person marked otherwise (`untrusted`) is left as
-  it is.
+  missing store is created with the folder alone. A Codex folder the person marked otherwise (`untrusted`) under any
+  spelling Codex reads as the folder's (on Windows, any case) is left as it is.
 - A store that is a link, not a regular file, over 64 MiB, or that does not parse is left as it is.
-- The write goes to an owner-only sibling renamed over the store, as the state file repair writes. Contents are never
-  logged.
+- The store is rewritten owner-only (mode 0600 on Unix, an owner-only inherited ACL on Windows): the write goes to an
+  owner-only sibling renamed over the store, as the state file repair writes. Contents are never logged.
+- Just before the rename, the store's length and modification time are checked against what was read. When either
+  changed, nothing is written and the session notes "Folder not trusted for <agent>: the store changed while it was
+  being updated", so another writer's update is never lost.
 
 ### Consequences of the amendment
 
 - The Claude store is rewritten as the state file repair rewrites it (keys sorted, reformatted). The Codex store keeps
   its comments and layout: only the new table is added.
-- A store that a running session of the same account writes may race this write, as with the state file repair; it
-  writes only when the folder is not trusted yet.
+- A store that a running session of the same account writes may race this write; the check before the rename keeps
+  the other write, and the write happens only when the folder is not trusted yet.
+- Trusting the folder lets the vendor CLI load that folder's own hooks, MCP servers and settings without a prompt.
