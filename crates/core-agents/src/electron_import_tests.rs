@@ -536,3 +536,35 @@ fn a_profile_folder_that_leads_outside_the_user_data_folder_is_refused() {
         refused.message
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn a_network_login_folder_in_the_settings_is_refused_before_it_is_resolved() {
+    let (agents, _profile) = service();
+    let electron = electron_folder();
+    let root = electron.path();
+    // The derived folder is gone, so the folder the settings name is the one tried.
+    fs::remove_dir_all(root.join("claude-profiles/c1")).unwrap();
+    let mut settings = settings(root);
+    settings["claudeManagedAccounts"][0]["managedAuthPath"] =
+        json!(r"\\localhost\massorca-no-such-share\home");
+    write(
+        &root.join("profiles/local-default/orca-data.json"),
+        &json!({ "settings": settings }).to_string(),
+    );
+
+    let preview = agents
+        .electron_import_preview(root.to_str().unwrap(), None)
+        .unwrap();
+    let owner = find(&preview.accounts, "c1");
+    assert!(!owner.importable, "{owner:?}");
+    assert!(
+        owner
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("network or device path"),
+        "{owner:?}"
+    );
+    assert!(find(&preview.accounts, "c2").importable);
+}

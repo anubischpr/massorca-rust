@@ -357,7 +357,13 @@ fn login_folder(
     let named = text(entry, provider.path_key).map(PathBuf::from);
     let candidates =
         std::iter::once((provider.home)(root, id)).chain(named.filter(|path| path.is_absolute()));
+    let mut refused = None;
     for candidate in candidates {
+        // A path from the settings is checked before anything touches it: resolving a UNC path opens a connection.
+        if let Err(reason) = credentials::refuse_network_path(&candidate) {
+            refused = Some(reason);
+            continue;
+        }
         let Ok(resolved) = fs::canonicalize(&candidate) else {
             continue;
         };
@@ -365,7 +371,10 @@ fn login_folder(
             return Ok(resolved);
         }
     }
-    Err("its login folder was not found inside the Electron app's user-data folder".to_owned())
+    Err(refused.map_or_else(
+        || "its login folder was not found inside the Electron app's user-data folder".to_owned(),
+        |reason| format!("its login folder cannot be used: {reason}"),
+    ))
 }
 
 /// The profile id read, the file its settings came from, and the settings object.
