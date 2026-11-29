@@ -62,7 +62,6 @@ The list scrolls inside the popover after 8 rows (max height 8 × 44 px plus hea
 | Unverifiable (`unverifiable`, macOS) | Status item "Ports unknown". In the popover: "Ports can't be read on this host" in `body-sm` `text.primary`, then "macOS does not let MassOrca list the ports of these terminals. You can still forward a port by number." in `caption` `text.secondary`, then the Button small "Forward a port…". Own forwards still show as rows, above the message, with the process "Process unknown". |
 | Partial (a terminal is `partial` or `unverifiable` while the host is not) | Rows as read, plus a note: "Some terminals could not be read, so ports may be missing." |
 | Truncated (`truncated`: the host lists at most 50) | Rows as returned, plus a note: "Showing the first 50 ports." The status item reads "50+ ports". |
-| No forward permission (device without `host-admin`, 0131 D4) | Forward is disabled with the tooltip "This device can't forward ports. It was paired with limited access." |
 | Disconnected host | Last known rows with line 1 in `text.tertiary`, no actions, footer "Last known state, 5 min ago". Forwards end with the connection (0131 D1); their badges go and they reopen on reconnect. |
 | Error (the read failed) | Last known rows kept, plus a row with octagon-alert 12 px, `space.1`, "Could not read ports. Showing the last list." in `body-sm` `status.danger.fg`. |
 
@@ -73,8 +72,7 @@ A URL the user clicks in a terminal (the terminal's link provider) is matched li
 1. The workspace is local: open the URL as printed.
 2. The workspace is remote and the URL's host is loopback or wildcard (`localhost`, 127.0.0.0/8, `::1`, `0.0.0.0`, `::`), with port P. This is the same set `host.ports` uses (0131 D10).
    - This device holds an open forward to P: open the URL with its host and port replaced by the local listener, keeping its path, query and fragment. The user clicked it in their own terminal, so the query is theirs to send. The link's hover tooltip reads "Open through forward on localhost:51234".
-   - No forward: a small confirm popover at the link: "Port 3000 is on build-box. Forward it to open it on this PC?", with buttons "Forward and open" (primary) and "Cancel". Forwarding follows the Forward rules above, then opens the local URL. Nothing forwards on its own: pv96 has no auto-forward, and a forward is host-level exposure (0131 D4).
-   - A device without forward permission gets the confirm text "Port 3000 is on build-box, and this device can't forward ports." with only "Close".
+   - No forward: a small confirm popover at the link: "Port 3000 is on build-box. Forward it to open it on this PC?", with buttons "Forward and open" (primary) and "Cancel". Forwarding follows the Forward rules above, then opens the local URL. Nothing forwards on its own: pv96 has no auto-forward, and a forward opens a listener on this PC.
 3. Any other host opens as printed.
 
 Ctrl+click (Cmd+click on macOS) is the terminal's existing link gesture; this rule changes only the URL that opens.
