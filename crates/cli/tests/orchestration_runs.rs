@@ -5,7 +5,7 @@
 mod harness;
 mod orchestration_support;
 
-use harness::{Sandbox, stdout_text};
+use harness::{Sandbox, eventually, stdout_text};
 use orchestration_support::*;
 use serde_json::json;
 
@@ -164,6 +164,108 @@ fn run_create_and_run_use_bind_the_calling_terminal() {
         count(&outside(&sandbox, &["orchestration", "run-list"]), "runs"),
         Some(2)
     );
+}
+
+#[test]
+fn a_retry_answers_from_its_receipt_even_after_its_terminal_is_gone() {
+    let sandbox = Sandbox::new();
+    let terminal = coordinator_terminal(&sandbox);
+    let inside = Some(terminal.as_str());
+    let create = [
+        "orchestration",
+        "run-create",
+        "--title",
+        "first",
+        "--request-id",
+        "req-run",
+    ];
+    let run = id_of(&ok_in(&sandbox, inside, &create)["run"]);
+    let use_args = [
+        "orchestration",
+        "run-use",
+        run.as_str(),
+        "--request-id",
+        "req-use",
+    ];
+    ok_in(&sandbox, inside, &use_args);
+
+    // Retried from outside the terminal, run-create reports the terminal the first call bound.
+    let elsewhere = outside(&sandbox, &create);
+    assert_eq!(elsewhere["repeated"], true, "{elsewhere}");
+    assert_eq!(elsewhere["terminal"], terminal.as_str(), "{elsewhere}");
+
+    sandbox.json_ok("default", &["terminal", "close", terminal.as_str()]);
+    for args in [&create[..], &use_args[..]] {
+        let retried = ok_in(&sandbox, inside, args);
+        assert_eq!(retried["repeated"], true, "{retried}");
+        assert_eq!(id_of(&retried["run"]), run);
+    }
+    // A new request still needs a terminal the host knows.
+    let fresh = ["orchestration", "run-create", "--request-id", "req-new"];
+    let refused = error_in(&sandbox, inside, &fresh);
+    assert_eq!(
+        refused["code"], "orchestration.terminal_unknown",
+        "{refused}"
+    );
+}
+
+#[test]
+fn an_exited_terminal_can_still_be_bound() {
+    let sandbox = Sandbox::new();
+    let terminal = coordinator_terminal(&sandbox);
+    sandbox.json_ok("default", &["terminal", "kill", terminal.as_str()]);
+    eventually("the terminal exits", || {
+        let shown = sandbox.json_ok("default", &["terminal", "show", terminal.as_str()]);
+        (shown["state"] == "exited").then_some(())
+    });
+    let created = ok_in(
+        &sandbox,
+        Some(terminal.as_str()),
+        &["orchestration", "run-create"],
+    );
+    assert_eq!(created["terminal"], terminal.as_str(), "{created}");
+}
+
+#[test]
+fn a_reused_request_id_with_other_parameters_is_refused() {
+    let sandbox = Sandbox::new();
+    let first = [
+        "orchestration",
+        "run-create",
+        "--title",
+        "one",
+        "--request-id",
+        "req-run",
+    ];
+    outside(&sandbox, &first);
+    let other = [
+        "orchestration",
+        "run-create",
+        "--title",
+        "two",
+        "--request-id",
+        "req-run",
+    ];
+    let refused = error_in(&sandbox, None, &other);
+    assert_eq!(refused["code"], "orchestration.request_reused", "{refused}");
+    let runs = outside(&sandbox, &["orchestration", "run-list"]);
+    assert_eq!(count(&runs, "runs"), Some(1), "{runs}");
+    assert_eq!(runs["runs"][0]["title"], "one");
+}
+
+#[test]
+fn the_terminal_is_sent_only_to_the_service_that_started_it() {
+    let sandbox = Sandbox::new();
+    let terminal = coordinator_terminal(&sandbox);
+    // A terminal of another profile's service: its id means nothing to this service.
+    let created = run_in_profile(
+        &sandbox,
+        Some(terminal.as_str()),
+        "other",
+        &["orchestration", "run-create"],
+    );
+    let created = harness::single_document(&created.success())["result"].clone();
+    assert!(created.get("terminal").is_none(), "{created}");
 }
 
 #[test]

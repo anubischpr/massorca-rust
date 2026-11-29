@@ -154,14 +154,50 @@ fn reset_clears_only_the_scope_it_names() {
     assert_eq!(retried["repeated"], true);
     assert_eq!(retried["cleared"]["tasks"], 2);
 
-    let all = outside(&sandbox, &["orchestration", "reset", "--scope", "all"]);
+    let reset_all = [
+        "orchestration",
+        "reset",
+        "--scope",
+        "all",
+        "--request-id",
+        "req-all",
+    ];
+    let all = outside(&sandbox, &reset_all);
     assert_eq!(all["cleared"]["runs"], 1, "{all}");
     assert_eq!(count(&outside(&sandbox, &runs), "runs"), Some(0));
     let receipt = outside(&sandbox, &["orchestration", "request-show", "req-run"]);
     assert_eq!(
-        receipt["state"], "unknown",
-        "a full reset forgets request ids: {receipt}"
+        receipt["state"], "applied",
+        "a reset keeps request ids: {receipt}"
     );
+
+    // New work after the resets survives a retry of either of them.
+    let fresh = id_of(&outside(&sandbox, &["orchestration", "run-create"])["run"]);
+    outside(
+        &sandbox,
+        &[
+            "orchestration",
+            "task-create",
+            "Three",
+            "--run",
+            fresh.as_str(),
+        ],
+    );
+    for retry in [&reset_all[..], &reset_tasks[..]] {
+        assert_eq!(outside(&sandbox, retry)["repeated"], true);
+    }
+    let fresh_list = ["orchestration", "task-list", "--run", fresh.as_str()];
+    assert_eq!(count(&outside(&sandbox, &fresh_list), "tasks"), Some(1));
+
+    // A retried create whose record a reset removed answers that it took effect, and creates nothing.
+    let retried_run = outside(
+        &sandbox,
+        &["orchestration", "run-create", "--request-id", "req-run"],
+    );
+    assert_eq!(retried_run["repeated"], true, "{retried_run}");
+    assert_eq!(retried_run["record_gone"], true, "{retried_run}");
+    assert!(retried_run.get("run").is_none(), "{retried_run}");
+    assert_eq!(count(&outside(&sandbox, &runs), "runs"), Some(1));
 
     text_run(&sandbox, &["orchestration", "reset"])
         .failure()
@@ -203,6 +239,37 @@ fn an_invalid_status_is_refused_and_changes_nothing() {
         "--request-id",
         "req-miss",
     ];
+    let other_status = [
+        "orchestration",
+        "task-update",
+        task.as_str(),
+        "--status",
+        "ready",
+        "--request-id",
+        "req-up",
+    ];
+    outside(&sandbox, &other_status);
+    let reused = [
+        "orchestration",
+        "task-update",
+        task.as_str(),
+        "--status",
+        "failed",
+        "--request-id",
+        "req-up",
+    ];
+    let refused = error_in(&sandbox, None, &reused);
+    assert_eq!(refused["code"], "orchestration.request_reused", "{refused}");
+    let ready_args = [
+        "orchestration",
+        "task-list",
+        "--run",
+        run.as_str(),
+        "--status",
+        "ready",
+    ];
+    assert_eq!(count(&outside(&sandbox, &ready_args), "tasks"), Some(1));
+
     let missing = error_in(&sandbox, None, &missing_args);
     assert_eq!(missing["code"], "orchestration.task_not_found", "{missing}");
     assert_eq!(

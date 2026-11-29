@@ -10,13 +10,26 @@ use crate::harness::{Sandbox, single_document, with_json};
 /// The variable the service sets to a terminal's id in every terminal it starts.
 pub const TERMINAL_ENV: &str = "MASSORCA_TERMINAL_ID";
 
-/// Runs `--json <args>` as if inside terminal `terminal`, or outside any MassOrca terminal.
+/// Runs `--json <args>` as if inside terminal `terminal` of the `default` profile's service, which sets the terminal's
+/// id, home and profile, or outside any MassOrca terminal.
 pub fn run_in(sandbox: &Sandbox, terminal: Option<&str>, args: &[&str]) -> Assert {
+    run_in_profile(sandbox, terminal, "default", args)
+}
+
+/// As [`run_in`], inside a terminal whose service runs profile `terminal_profile`.
+pub fn run_in_profile(
+    sandbox: &Sandbox,
+    terminal: Option<&str>,
+    terminal_profile: &str,
+    args: &[&str],
+) -> Assert {
     let args = with_json(args);
     let mut command = sandbox.command("default");
     command.args(&args);
     match terminal {
-        Some(id) => command.env(TERMINAL_ENV, id),
+        Some(id) => command
+            .env(TERMINAL_ENV, id)
+            .env("MASSORCA_PROFILE", terminal_profile),
         None => command.env_remove(TERMINAL_ENV),
     };
     sandbox.run_prepared("default", &args, &mut command)

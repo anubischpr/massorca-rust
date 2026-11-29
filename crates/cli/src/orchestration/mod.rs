@@ -2,15 +2,17 @@
 //! Apart from `massorca task`, the Bot Teams Board.
 //!
 //! A command run inside a MassOrca terminal reads the terminal's id from `MASSORCA_TERMINAL_ID`, which the service sets
-//! in every terminal it starts; outside one, `--run` names the Run.
+//! in every terminal it starts with its `MASSORCA_HOME` and `MASSORCA_PROFILE`. The id is sent only to that service:
+//! not with `--host`, and not to another home or profile. Elsewhere `--run` names the Run.
 
 mod text;
 
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Subcommand, ValueEnum};
-use massorca_client::Client;
+use massorca_client::ClientError;
 use massorca_protocol::methods::orchestration::{
     RequestShowParams, ResetParams, ResetScope, RunCreateParams, RunCurrentParams, RunRef,
     RunSelector, RunTaskCreateParams, RunTaskListParams, RunTaskStatus, RunTaskUpdateParams,
@@ -130,7 +132,7 @@ pub struct TaskUpdateArgs {
 
 #[derive(Debug, Args)]
 pub struct ResetArgs {
-    /// The one scope to clear: `all` (Runs, tasks, bindings, request ids), `tasks`, or `messages` (nothing yet).
+    /// The one scope to clear: `all` (Runs with their tasks and bindings), `tasks`, or `messages` (nothing yet).
     #[arg(long, value_enum, value_name = "SCOPE")]
     pub scope: ScopeArg,
     #[command(flatten)]
@@ -184,14 +186,30 @@ impl From<ScopeArg> for ResetScope {
     }
 }
 
-/// The calling terminal's id, from the variable its service set; `None` outside a MassOrca terminal.
-fn calling_terminal() -> Option<String> {
-    std::env::var(TERMINAL_ENV)
-        .ok()
-        .filter(|id| !id.trim().is_empty())
+/// The calling terminal's id when `target` is the service that started the terminal: the local service of the home and
+/// profile that service exported with the id. `None` outside a MassOrca terminal or for another service.
+pub fn terminal_for(
+    target: &Target,
+    terminal: Option<String>,
+    terminal_home: Option<String>,
+    terminal_profile: Option<String>,
+) -> Option<String> {
+    let terminal = terminal.filter(|id| !id.trim().is_empty())?;
+    let same_profile = terminal_profile.as_deref() == Some(target.profile.name());
+    let same_home = terminal_home.is_none_or(|home| Path::new(&home) == target.profile.home());
+    (target.is_local() && same_profile && same_home).then_some(terminal)
 }
 
-fn selector(run: RunArg) -> RunSelector {
+fn calling_terminal(target: &Target) -> Option<String> {
+    terminal_for(
+        target,
+        std::env::var(TERMINAL_ENV).ok(),
+        std::env::var("MASSORCA_HOME").ok(),
+        std::env::var("MASSORCA_PROFILE").ok(),
+    )
+}
+
+fn selector(target: &Target, run: RunArg) -> RunSelector {
     match run.run {
         Some(run) => RunSelector {
             run: Some(run),
@@ -199,7 +217,7 @@ fn selector(run: RunArg) -> RunSelector {
         },
         None => RunSelector {
             run: None,
-            terminal: calling_terminal(),
+            terminal: calling_terminal(target),
         },
     }
 }
@@ -208,7 +226,7 @@ fn not_in_terminal(what: &str) -> CliError {
     CliError::new(
         codes::ORCHESTRATION_NOT_BOUND,
         format!(
-            "{what} needs a MassOrca terminal ({TERMINAL_ENV} is not set); pass the run id instead"
+            "{what} needs a terminal of this service ({TERMINAL_ENV} is not set, or names another service's terminal); pass the run id instead"
         ),
         exit::ERROR,
     )
@@ -248,16 +266,28 @@ pub fn with_recovery(error: CliError, request: &str) -> CliError {
     }
 }
 
-/// An older host without `orchestration/1` gets no request, so nothing changes on it (CLI-03).
-fn require_contract(client: &Client) -> Result<(), CliError> {
-    if client.has_capability(capabilities::ORCHESTRATION) {
-        return Ok(());
+/// The error of an orchestration call. A host without `orchestration/1` got no request, so nothing changed on it
+/// (CLI-03).
+pub fn call_error(error: ClientError) -> CliError {
+    if let ClientError::CapabilityMissing { capability, .. } = &error
+        && capability == capabilities::ORCHESTRATION
+    {
+        return CliError::new(
+            codes::ORCHESTRATION_MIGRATION_REQUIRED,
+            "this host has no orchestration runs; update it, then retry",
+            exit::ERROR,
+        );
     }
-    Err(CliError::new(
-        codes::ORCHESTRATION_MIGRATION_REQUIRED,
-        "this host has no orchestration runs; update it, then retry",
-        exit::ERROR,
-    ))
+    error.into()
+}
+
+/// The error of a failed mutation, with its recovery command unless the request was never sent.
+fn mutation_error(error: ClientError, request: &str) -> CliError {
+    let error = call_error(error);
+    if error.code == codes::ORCHESTRATION_MIGRATION_REQUIRED {
+        return error;
+    }
+    with_recovery(error, request)
 }
 
 /// Runs one `orchestration` subcommand against the service of `profile`.
@@ -277,23 +307,22 @@ pub async fn execute(
         return Ok(());
     }
     let client = connect(target, autostart).await?;
-    require_contract(&client)?;
     match command {
         OrchestrationCommand::RunCreate(args) => {
             let request = request_id(args.request);
             let params = RunCreateParams {
                 title: args.title,
-                terminal: calling_terminal(),
+                terminal: calling_terminal(target),
                 request_id: Some(request.clone()),
             };
             let created = client
                 .orchestration_run_create(&params)
                 .await
-                .map_err(|error| with_recovery(error.into(), &request))?;
+                .map_err(|error| mutation_error(error, &request))?;
             output.success(&created, &text::run_mutation(&created, "created"));
         }
         OrchestrationCommand::RunUse(args) => {
-            let terminal = calling_terminal().ok_or_else(|| not_in_terminal("run-use"))?;
+            let terminal = calling_terminal(target).ok_or_else(|| not_in_terminal("run-use"))?;
             let request = request_id(args.request);
             let params = RunUseParams {
                 run: args.run,
@@ -303,18 +332,20 @@ pub async fn execute(
             let used = client
                 .orchestration_run_use(&params)
                 .await
-                .map_err(|error| with_recovery(error.into(), &request))?;
+                .map_err(|error| mutation_error(error, &request))?;
             output.success(&used, &text::run_mutation(&used, "bound to"));
         }
         OrchestrationCommand::RunCurrent => {
-            let terminal = calling_terminal().ok_or_else(|| not_in_terminal("run-current"))?;
+            let terminal =
+                calling_terminal(target).ok_or_else(|| not_in_terminal("run-current"))?;
             let run = client
                 .orchestration_run_current(&RunCurrentParams { terminal })
-                .await?;
+                .await
+                .map_err(call_error)?;
             output.success(&run, &[text::run_line(&run)]);
         }
         OrchestrationCommand::RunList => {
-            let list = client.orchestration_run_list().await?;
+            let list = client.orchestration_run_list().await.map_err(call_error)?;
             let lines = if list.runs.is_empty() {
                 vec!["no runs".to_owned()]
             } else {
@@ -323,13 +354,16 @@ pub async fn execute(
             output.success(&list, &lines);
         }
         OrchestrationCommand::RunShow { run } => {
-            let details = client.orchestration_run_show(&RunRef { run }).await?;
+            let details = client
+                .orchestration_run_show(&RunRef { run })
+                .await
+                .map_err(call_error)?;
             output.success(&details, &text::run_details(&details));
         }
         OrchestrationCommand::TaskCreate(args) => {
             let request = request_id(args.request);
             let params = RunTaskCreateParams {
-                selector: selector(args.run),
+                selector: selector(target, args.run),
                 title: args.title,
                 body: args.body,
                 request_id: Some(request.clone()),
@@ -337,15 +371,18 @@ pub async fn execute(
             let created = client
                 .orchestration_task_create(&params)
                 .await
-                .map_err(|error| with_recovery(error.into(), &request))?;
+                .map_err(|error| mutation_error(error, &request))?;
             output.success(&created, &[text::task_mutation(&created, "created")]);
         }
         OrchestrationCommand::TaskList(args) => {
             let params = RunTaskListParams {
-                selector: selector(args.run),
+                selector: selector(target, args.run),
                 status: args.status.map(RunTaskStatus::from),
             };
-            let list = client.orchestration_task_list(&params).await?;
+            let list = client
+                .orchestration_task_list(&params)
+                .await
+                .map_err(call_error)?;
             let lines = if list.tasks.is_empty() {
                 vec!["no tasks".to_owned()]
             } else {
@@ -363,13 +400,14 @@ pub async fn execute(
             let updated = client
                 .orchestration_task_update(&params)
                 .await
-                .map_err(|error| with_recovery(error.into(), &request))?;
+                .map_err(|error| mutation_error(error, &request))?;
             output.success(&updated, &[text::task_mutation(&updated, "updated")]);
         }
         OrchestrationCommand::RequestShow { request_id } => {
             let receipt = client
                 .orchestration_request_show(&RequestShowParams { request_id })
-                .await?;
+                .await
+                .map_err(call_error)?;
             output.success(&receipt, &text::receipt_lines(&receipt));
         }
         OrchestrationCommand::Reset(args) => {
@@ -381,7 +419,7 @@ pub async fn execute(
             let reset = client
                 .orchestration_reset(&params)
                 .await
-                .map_err(|error| with_recovery(error.into(), &request))?;
+                .map_err(|error| mutation_error(error, &request))?;
             output.success(&reset, &text::reset_lines(&reset));
         }
         OrchestrationCommand::CoordinatorStart(_) | OrchestrationCommand::CoordinatorStop(_) => {}
@@ -419,6 +457,58 @@ mod tests {
             "massorca orchestration request-show req-1"
         );
         assert_eq!(data["method"], "orchestration.reset");
+    }
+
+    fn target(home: &str, profile: &str, host: Option<&str>) -> Target {
+        let profile = massorca_profile::Profile::resolve_with(
+            Some(std::path::PathBuf::from(home)),
+            Some(profile.to_owned()),
+            |_| None,
+        )
+        .expect("the profile resolves");
+        Target::new(profile, host.map(str::to_owned))
+    }
+
+    #[test]
+    fn the_terminal_goes_only_to_the_service_that_started_it() {
+        let home = std::env::temp_dir().join("orchestration-home");
+        let home_text = home.to_string_lossy().into_owned();
+        let id = || Some("term-1".to_owned());
+        let same = || Some(home_text.clone());
+        let work = || Some("work".to_owned());
+
+        let local = target(&home_text, "work", None);
+        assert_eq!(terminal_for(&local, id(), same(), work()), id());
+        assert_eq!(terminal_for(&local, None, same(), work()), None);
+        assert_eq!(
+            terminal_for(&local, id(), same(), Some("default".to_owned())),
+            None
+        );
+        assert_eq!(terminal_for(&local, id(), same(), None), None);
+        let other_home = std::env::temp_dir()
+            .join("elsewhere")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(terminal_for(&local, id(), Some(other_home), work()), None);
+        let remote = target(&home_text, "work", Some("server"));
+        assert_eq!(terminal_for(&remote, id(), same(), work()), None);
+    }
+
+    #[test]
+    fn a_host_without_orchestration_is_reported_as_migration_required_without_a_hint() {
+        let missing = || ClientError::CapabilityMissing {
+            what: "orchestration runs".to_owned(),
+            capability: capabilities::ORCHESTRATION.to_owned(),
+        };
+        let error = call_error(missing());
+        assert_eq!(error.code, codes::ORCHESTRATION_MIGRATION_REQUIRED);
+        assert_eq!(error.exit_code, exit::ERROR);
+        let mutation = mutation_error(missing(), "req-1");
+        assert_eq!(mutation.code, codes::ORCHESTRATION_MIGRATION_REQUIRED);
+        assert!(
+            mutation.data.is_none(),
+            "nothing was sent, so there is nothing to recover"
+        );
     }
 
     #[test]
