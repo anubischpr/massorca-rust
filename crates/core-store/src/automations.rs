@@ -14,7 +14,7 @@ pub mod destination {
 }
 
 /// One row of `automations` (decision 0123): a scheduled agent run, defined and listed. Its runs are `automation_runs`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutomationRow {
     pub id: String,
     /// The project the runs work in; `None` once that project is removed, so the automation never starts.
@@ -50,11 +50,15 @@ pub struct AutomationRow {
     pub destination_path: Option<String>,
     /// The base a per-run worktree starts from; `None` is the project's base.
     pub base_branch: Option<String>,
+    /// The extra agent arguments, as a JSON array of strings; `None` is none (decision 0127, AUTO-06).
+    pub extra_args: Option<String>,
+    /// Whether later runs are submitted to the previous live session of the automation (AUTO-06).
+    pub reuse_session: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-const SELECT_AUTOMATIONS: &str = "SELECT id, project_id, name, prompt, agent_kind, cadence, time, weekday, cron, zone, grace_minutes, enabled, creation_key, next_run_at, last_run_at, destination, destination_workspace_id, destination_path, base_branch, created_at, updated_at FROM automations";
+const SELECT_AUTOMATIONS: &str = "SELECT id, project_id, name, prompt, agent_kind, cadence, time, weekday, cron, zone, grace_minutes, enabled, creation_key, next_run_at, last_run_at, destination, destination_workspace_id, destination_path, base_branch, extra_args, reuse_session, created_at, updated_at FROM automations";
 
 fn automation_from_row(row: &Row<'_>) -> rusqlite::Result<AutomationRow> {
     Ok(AutomationRow {
@@ -77,6 +81,8 @@ fn automation_from_row(row: &Row<'_>) -> rusqlite::Result<AutomationRow> {
         destination_workspace_id: row.get("destination_workspace_id")?,
         destination_path: row.get("destination_path")?,
         base_branch: row.get("base_branch")?,
+        extra_args: row.get("extra_args")?,
+        reuse_session: row.get::<_, i64>("reuse_session")? != 0,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -87,7 +93,7 @@ impl Store {
     /// `StoreError::Constraint`, and a repeated creation key is `StoreError::Conflict`.
     pub fn insert_automation(&self, row: &AutomationRow) -> Result<(), StoreError> {
         self.lock().execute(
-            "INSERT INTO automations (id, project_id, name, prompt, agent_kind, cadence, time, weekday, cron, zone, grace_minutes, enabled, creation_key, next_run_at, last_run_at, destination, destination_workspace_id, destination_path, base_branch, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            "INSERT INTO automations (id, project_id, name, prompt, agent_kind, cadence, time, weekday, cron, zone, grace_minutes, enabled, creation_key, next_run_at, last_run_at, destination, destination_workspace_id, destination_path, base_branch, extra_args, reuse_session, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 row.id,
                 row.project_id,
@@ -108,6 +114,8 @@ impl Store {
                 row.destination_workspace_id,
                 row.destination_path,
                 row.base_branch,
+                row.extra_args,
+                i64::from(row.reuse_session),
                 row.created_at,
                 row.updated_at
             ],
@@ -148,7 +156,7 @@ impl Store {
     /// exists. The creation key and the creation time never change.
     pub fn update_automation(&self, row: &AutomationRow) -> Result<bool, StoreError> {
         let changed = self.lock().execute(
-            "UPDATE automations SET project_id = ?2, name = ?3, prompt = ?4, agent_kind = ?5, cadence = ?6, time = ?7, weekday = ?8, cron = ?9, zone = ?10, grace_minutes = ?11, enabled = ?12, next_run_at = ?13, last_run_at = ?14, destination = ?15, destination_workspace_id = ?16, destination_path = ?17, base_branch = ?18, updated_at = ?19 WHERE id = ?1",
+            "UPDATE automations SET project_id = ?2, name = ?3, prompt = ?4, agent_kind = ?5, cadence = ?6, time = ?7, weekday = ?8, cron = ?9, zone = ?10, grace_minutes = ?11, enabled = ?12, next_run_at = ?13, last_run_at = ?14, destination = ?15, destination_workspace_id = ?16, destination_path = ?17, base_branch = ?18, extra_args = ?19, reuse_session = ?20, updated_at = ?21 WHERE id = ?1",
             params![
                 row.id,
                 row.project_id,
@@ -168,6 +176,8 @@ impl Store {
                 row.destination_workspace_id,
                 row.destination_path,
                 row.base_branch,
+                row.extra_args,
+                i64::from(row.reuse_session),
                 row.updated_at
             ],
         )?;
@@ -178,7 +188,7 @@ impl Store {
     /// Returns `false`, and writes nothing, when no such row exists.
     pub fn update_automation_definition(&self, row: &AutomationRow) -> Result<bool, StoreError> {
         let changed = self.lock().execute(
-            "UPDATE automations SET project_id = ?2, name = ?3, prompt = ?4, agent_kind = ?5, cadence = ?6, time = ?7, weekday = ?8, cron = ?9, zone = ?10, grace_minutes = ?11, enabled = ?12, destination = ?13, destination_workspace_id = ?14, destination_path = ?15, base_branch = ?16, updated_at = ?17 WHERE id = ?1",
+            "UPDATE automations SET project_id = ?2, name = ?3, prompt = ?4, agent_kind = ?5, cadence = ?6, time = ?7, weekday = ?8, cron = ?9, zone = ?10, grace_minutes = ?11, enabled = ?12, destination = ?13, destination_workspace_id = ?14, destination_path = ?15, base_branch = ?16, extra_args = ?17, reuse_session = ?18, updated_at = ?19 WHERE id = ?1",
             params![
                 row.id,
                 row.project_id,
@@ -196,6 +206,8 @@ impl Store {
                 row.destination_workspace_id,
                 row.destination_path,
                 row.base_branch,
+                row.extra_args,
+                i64::from(row.reuse_session),
                 row.updated_at
             ],
         )?;

@@ -6,6 +6,7 @@ use massorca_protocol::methods::automations::{self, Automation};
 
 use super::definition::{HostZone, cadence_of, weekday_of};
 use super::destination;
+use super::launch_options::stored_args;
 use crate::features::teams::store_error;
 
 pub(super) fn automation_view(
@@ -38,6 +39,8 @@ pub(super) fn automation_view(
             .unwrap_or(automations::DEFAULT_GRACE_MINUTES),
         enabled: row.enabled,
         destination: destination::view(store, row),
+        extra_args: stored_args(row.extra_args.as_deref()),
+        reuse_session: row.reuse_session,
         next_run_at_ms: row.next_run_at,
         last_run_at_ms: row.last_run_at,
         created_at_ms: row.created_at,

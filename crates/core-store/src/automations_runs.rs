@@ -47,9 +47,14 @@ pub struct AutomationRunRow {
     /// When the run reached its final state.
     pub ended_at: Option<i64>,
     pub created_at: i64,
+    /// The previous session a reusing automation found gone, so this run started a fresh one (AUTO-06).
+    pub fallback_from_session: Option<String>,
+    /// For a run that reuses a session: when its prompt was recorded, before it was typed. Only a Done after this time
+    /// completes the run, so a Done from an earlier turn never does (AUTO-06).
+    pub reuse_baseline_ms: Option<i64>,
 }
 
-const SELECT_RUNS: &str = "SELECT id, automation_id, number, trigger, scheduled_for, occurrences, state, outcome, session_id, workspace_id, reason, reason_code, result, input_tokens, output_tokens, started_at, ended_at, created_at FROM automation_runs";
+const SELECT_RUNS: &str = "SELECT id, automation_id, number, trigger, scheduled_for, occurrences, state, outcome, session_id, workspace_id, reason, reason_code, result, input_tokens, output_tokens, started_at, ended_at, created_at, fallback_from_session, reuse_baseline_ms FROM automation_runs";
 
 /// The states a run is in progress in, as an SQL list.
 const IN_PROGRESS: &str = "('dispatching','dispatched')";
@@ -73,6 +78,8 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<AutomationRunRow> {
         output_tokens: row.get("output_tokens")?,
         started_at: row.get("started_at")?,
         ended_at: row.get("ended_at")?,
+        fallback_from_session: row.get("fallback_from_session")?,
+        reuse_baseline_ms: row.get("reuse_baseline_ms")?,
         created_at: row.get("created_at")?,
     })
 }
@@ -84,8 +91,8 @@ fn insert_run(connection: &Connection, row: &mut AutomationRunRow) -> Result<(),
         return Ok(());
     }
     connection.execute(
-        "INSERT INTO automation_runs (id, automation_id, number, trigger, scheduled_for, occurrences, state, outcome, session_id, workspace_id, reason, reason_code, result, input_tokens, output_tokens, started_at, ended_at, created_at) \
-         VALUES (?1, ?2, (SELECT COALESCE(MAX(number), 0) + 1 FROM automation_runs WHERE automation_id = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        "INSERT INTO automation_runs (id, automation_id, number, trigger, scheduled_for, occurrences, state, outcome, session_id, workspace_id, reason, reason_code, result, input_tokens, output_tokens, started_at, ended_at, created_at, fallback_from_session, reuse_baseline_ms) \
+         VALUES (?1, ?2, (SELECT COALESCE(MAX(number), 0) + 1 FROM automation_runs WHERE automation_id = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             row.id,
             row.automation_id,
@@ -103,7 +110,9 @@ fn insert_run(connection: &Connection, row: &mut AutomationRunRow) -> Result<(),
             row.output_tokens,
             row.started_at,
             row.ended_at,
-            row.created_at
+            row.created_at,
+            row.fallback_from_session,
+            row.reuse_baseline_ms
         ],
     )?;
     row.number = connection.query_row(
@@ -240,6 +249,72 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Records what a dispatching run is about to do, before its agent is asked for anything (AUTO-06): the session it
+    /// reuses with the time its prompt is recorded, or the session a fresh run starts after. A stop in between is settled
+    /// at the next start. A reused session that another run holds in progress is refused, and nothing is written. Returns
+    /// whether the run was still dispatching and took the claim.
+    pub fn claim_automation_run(
+        &self,
+        id: &str,
+        session_id: Option<&str>,
+        workspace_id: &str,
+        reuse_baseline_ms: Option<i64>,
+        fallback_from: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        // A session serves one run in progress at a time: another run that holds it refuses this claim, atomically.
+        if let Some(session) = session_id {
+            let held: bool = transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM automation_runs WHERE session_id = ?1 AND state IN ('dispatching','dispatched') AND id <> ?2)",
+                params![session, id],
+                |row| row.get(0),
+            )?;
+            if held {
+                return Ok(false);
+            }
+        }
+        let changed = transaction.execute(
+            "UPDATE automation_runs SET session_id = ?2, workspace_id = ?3, reuse_baseline_ms = ?4, fallback_from_session = ?5 WHERE id = ?1 AND state = 'dispatching'",
+            params![id, session_id, workspace_id, reuse_baseline_ms, fallback_from],
+        )?;
+        transaction.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Ends the dispatched run of `session_id` as completed, with its outcome and result, when its Done at `done_at` is later
+    /// than its baseline: a reused run completes only on a Done after its prompt was recorded (AUTO-06). Returns the ended
+    /// run, or `None`. When several runs qualify, the newest ends.
+    pub fn complete_automation_run_by_session(
+        &self,
+        session_id: &str,
+        outcome: &str,
+        result: Option<&str>,
+        done_at: i64,
+        ended_at: i64,
+    ) -> Result<Option<AutomationRunRow>, StoreError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let id: Option<String> = transaction
+            .query_row(
+                "SELECT id FROM automation_runs WHERE session_id = ?1 AND state = 'dispatched' AND (reuse_baseline_ms IS NULL OR reuse_baseline_ms < ?2) ORDER BY created_at DESC, id DESC LIMIT 1",
+                params![session_id, done_at],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        transaction.execute(
+            "UPDATE automation_runs SET state = ?2, outcome = ?3, result = ?4, reason_code = NULL, reason = NULL, ended_at = ?5 WHERE id = ?1",
+            params![id, run_state::COMPLETED, outcome, result, ended_at],
+        )?;
+        let ended =
+            transaction.query_row(&format!("{SELECT_RUNS} WHERE id = ?1"), [&id], run_from_row)?;
+        transaction.commit()?;
+        Ok(Some(ended))
+    }
+
     /// A run in progress failed with `code` and `message`. A run already final keeps its state. Returns whether it
     /// moved.
     pub fn fail_automation_run(
@@ -259,7 +334,7 @@ impl Store {
     }
 
     /// Ends the dispatched run of `session_id` in `state`, with its outcome, result and reason. Returns the ended run,
-    /// or `None` when no dispatched run names the session, so a run ends once.
+    /// or `None` when no dispatched run names the session, so a run ends once. When several name it, the newest ends.
     pub fn end_automation_run_by_session(
         &self,
         session_id: &str,
@@ -274,7 +349,7 @@ impl Store {
         let transaction = connection.transaction()?;
         let id: Option<String> = transaction
             .query_row(
-                "SELECT id FROM automation_runs WHERE session_id = ?1 AND state = 'dispatched'",
+                "SELECT id FROM automation_runs WHERE session_id = ?1 AND state = 'dispatched' ORDER BY created_at DESC, id DESC LIMIT 1",
                 [session_id],
                 |row| row.get(0),
             )
@@ -290,6 +365,18 @@ impl Store {
             transaction.query_row(&format!("{SELECT_RUNS} WHERE id = ?1"), [&id], run_from_row)?;
         transaction.commit()?;
         Ok(Some(ended))
+    }
+
+    /// The agent session of the automation's newest run that has one, which later runs reuse (AUTO-06).
+    pub fn latest_automation_session(
+        &self,
+        automation_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.query_optional(
+            "SELECT session_id FROM automation_runs WHERE automation_id = ?1 AND session_id IS NOT NULL ORDER BY number DESC LIMIT 1",
+            [automation_id],
+            |row| row.get(0),
+        )
     }
 
     /// The runs of one automation, newest first: at most `limit`, numbered below `before` when it is given.
@@ -323,6 +410,20 @@ impl Store {
             [automation_id],
         )?;
         Ok(removed)
+    }
+
+    /// The dispatching runs created before `created_before` that recorded a reused session and when its prompt was
+    /// recorded, as `(run, session, recorded at)`: a stop came after the record. Each is attached when the agent reported
+    /// activity since, and otherwise settled as interrupted (AUTO-06).
+    pub fn reuse_intents_dispatching(
+        &self,
+        created_before: i64,
+    ) -> Result<Vec<(String, String, i64)>, StoreError> {
+        self.query_all(
+            "SELECT id, session_id, reuse_baseline_ms FROM automation_runs WHERE state = 'dispatching' AND created_at < ?1 AND session_id IS NOT NULL AND reuse_baseline_ms IS NOT NULL ORDER BY created_at, id",
+            [created_before],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
     }
 
     /// Fails every run created before `created_before` that is still dispatching: the service stopped before its agent

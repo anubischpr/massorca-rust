@@ -8,6 +8,7 @@ mod completion;
 mod definition;
 mod destination;
 mod launch;
+mod launch_options;
 mod occurrences;
 mod run_calls;
 mod runs;
@@ -89,6 +90,9 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::AUTOMATION_DESTINATIONS, Owner::Core)?,
+        registries
+            .capabilities
+            .register(capabilities::AUTOMATION_LAUNCH, Owner::Core)?,
         methods.register(
             Owner::Core,
             automations::RUN_NOW,

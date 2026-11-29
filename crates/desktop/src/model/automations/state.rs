@@ -186,6 +186,8 @@ mod tests {
             grace_minutes: 720,
             enabled: true,
             destination: AutomationDestination::default(),
+            extra_args: Vec::new(),
+            reuse_session: false,
             next_run_at_ms: None,
             last_run_at_ms: None,
             created_at_ms: 0,

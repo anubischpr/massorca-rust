@@ -96,6 +96,16 @@ pub struct CreateArgs {
     /// The branch a new worktree per run starts from; needs `--new-worktree`.
     #[arg(long, value_name = "BRANCH", requires = "new_worktree")]
     pub base_branch: Option<String>,
+    /// An argument added to each fresh run's agent, after its own: `--model`, `--effort` or `--add-dir` with its value.
+    /// Repeat the option for each argument.
+    #[arg(long = "extra-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub extra_arg: Vec<String>,
+    /// Submits later runs to the previous live session instead of starting a new one; needs an existing workspace.
+    #[arg(long, conflicts_with = "fresh_session")]
+    pub reuse_session: bool,
+    /// Starts a new session for each run, which turns session reuse off.
+    #[arg(long, conflicts_with = "reuse_session")]
+    pub fresh_session: bool,
 }
 
 /// Options of `automations edit`. Only the options given change; `--zone ""` returns it to the host's zone.
@@ -132,4 +142,17 @@ pub struct EditArgs {
     /// The branch a new worktree per run starts from; needs `--new-worktree`.
     #[arg(long, value_name = "BRANCH", requires = "new_worktree")]
     pub base_branch: Option<String>,
+    /// An argument added to each fresh run's agent, after its own: `--model`, `--effort` or `--add-dir` with its value.
+    /// Repeat the option for each argument.
+    #[arg(long = "extra-arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub extra_arg: Vec<String>,
+    /// Submits later runs to the previous live session instead of starting a new one; needs an existing workspace.
+    #[arg(long, conflicts_with = "fresh_session")]
+    pub reuse_session: bool,
+    /// Starts a new session for each run, which turns session reuse off.
+    #[arg(long, conflicts_with = "reuse_session")]
+    pub fresh_session: bool,
+    /// Clears the extra arguments; the runs take the agent's own again.
+    #[arg(long, conflicts_with = "extra_arg")]
+    pub no_extra_args: bool,
 }
