@@ -22,7 +22,7 @@ use crate::sessions::{AgentError, Agents};
 use crate::vendor_endpoint::{self, CheckedUrl, EndpointRefused};
 
 /// The settings key of the global switch, owned by `core`. Off (false) by default; there is no per-account opt-in.
-pub const USAGE_ENABLED_SETTING: &str = "usage.enabled";
+pub const USAGE_ENABLED_SETTING: &str = massorca_protocol::methods::usage::SETTING_ENABLED;
 
 /// Whether account credentials may be read now: the global `usage.enabled` switch. It is asked at every call, never
 /// cached, so turning the switch off takes effect for the next call. [`UsageGate::default`] is off.
