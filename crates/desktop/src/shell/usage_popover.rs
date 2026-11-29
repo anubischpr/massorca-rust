@@ -39,7 +39,7 @@ const RING_TOP_INSET: f32 = (SIZE_RAIL_BUTTON - SIZE_USAGE_RING) / 2.0;
 /// The refresh button's name and tooltip (A104).
 const REFRESH_LABEL: &str = "Refresh usage";
 /// The footer's reading while a refresh runs over a shown reading (A104).
-const CHECKING_LABEL: &str = "Checking...";
+const CHECKING_LABEL: &str = "Checking…";
 
 /// Whether a ring's popover is open, and how: opened by hover (it closes when the pointer leaves both the ring and the
 /// popover), or pinned by a click or a key (it stays until a second click, a click outside or Escape).
@@ -486,7 +486,7 @@ fn refresh_busy(status: UsageStatus, refreshing: bool) -> bool {
     refreshing || status == UsageStatus::Loading
 }
 
-/// The footer's reading: the age, or "Checking..." in its place while a refresh runs over a shown age (A104).
+/// The footer's reading: the age, or "Checking…" in its place while a refresh runs over a shown age (A104).
 fn footer_reading(checked: Option<String>, refreshing: bool) -> Option<String> {
     match checked {
         Some(_) if refreshing => Some(CHECKING_LABEL.to_owned()),
@@ -563,7 +563,7 @@ mod tests {
     fn the_footer_reads_checking_in_place_of_the_age_while_a_shown_reading_refreshes() {
         assert_eq!(
             footer_reading(Some("Checked 3 min ago".into()), true),
-            Some("Checking...".into())
+            Some("Checking…".into())
         );
         assert_eq!(
             footer_reading(Some("Checked 3 min ago".into()), false),
