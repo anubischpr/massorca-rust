@@ -74,7 +74,7 @@ machine.
 | `git show-file <PATH> -w WORKSPACE [--index \| --rev REV] [--out FILE]` | Shows one file's bytes: the working tree file, or with `--index` its index entry, or with `--rev REV` the file at that revision. Prints its size and, for a previewable image, its type, such as `image/png`; a file over 4 MiB, or a side with no file, is said so. `--out FILE` writes the decoded bytes, and refuses with `git.no_bytes` when there are none (decision 0103). |
 | `terminal create <WORKSPACE> [--shell PROGRAM [--arg ARG]...] [--cwd DIR] [--cols N --rows N] [--env KEY=VALUE]... [--title TITLE]` | Starts the default shell, or `--shell` program, in a workspace. Prints the terminal. |
 | `terminal list [--workspace WORKSPACE]` | Lists live and exited terminals, or those of one workspace. |
-| `terminal show <TERMINAL>` | Shows one terminal: id, state, shell, cwd, size and, once exited, how it ended. An agent run's terminal also shows `git credential guard: on`: git inside it never waits for a credential prompt. |
+| `terminal show <TERMINAL>` | Shows one terminal: id, state, shell, cwd, size and, once exited, how it ended. `path source` names where its PATH came from: `registry` (the machine and user PATH read when it started, see Terminals) or `inherited` (the service's own PATH). An agent run's terminal also shows `git credential guard: on`: git inside it never waits for a credential prompt. |
 | `terminal send <TERMINAL> <TEXT>... [--no-enter]` | Types the words joined by spaces, then Enter unless `--no-enter`. |
 | `terminal screen <TERMINAL> [--scrollback]` | Prints the visible screen as text. `--scrollback` prints the history above it first. |
 | `terminal attach <TERMINAL>` | Interactive: shows the terminal and types into it. `Ctrl+]` detaches. |
@@ -105,6 +105,7 @@ machine.
 | `host forward <NAME> --stop <FORWARD>` | Stops a forward on the host and every connection it carries; its `host forward` command prints `stopped` and exits 0. Needs `host-admin`. |
 | `usage [--kind <KIND>] [--account <ID>] [--refresh]` | Shows each agent account's usage and limits, read by the service on the host that runs the agents from the vendor CLI's own logs in the account's folder; nothing is fetched over the network (decision 0154). Off until `settings set usage.enabled true`: while off it prints how to turn it on, and `--json` answers `{"collection": "off", "accounts": []}`. When on, one row per Claude or Codex account: kind, label, state (`pending`, `ok`, `no data`, `error: ...`), the session and weekly windows as a percent, a token count or `limit reached`, with the reset time when known, and when the service last read it. The answer comes from the service's cache, which it refreshes about every minute and backs off on errors; `--refresh` reads the selected accounts again first, at most once every 5 seconds per account. Claude Code records no limit, so its windows show tokens unless a reply said the limit was reached. Works with `--host`, which reads the paired host's own accounts. |
 | `host add-ssh <SSH-TARGET> --binary <PATH> [--name <HOST>] [--listen <ADDR>]... [--ssh-arg <ARG>]... [--device-name <NAME>] [--tunnel]` | Installs or upgrades massorca on a Linux x86_64 or aarch64 host over SSH, as a systemd user unit, then pairs with it. Progress goes to stderr. A host that already exists is upgraded and not paired again. `--ssh-arg` takes one option per flag: `--ssh-arg -p --ssh-arg 2222`. `--tunnel` pairs through the same SSH target and options and saves them as the host's route (`host route`), for a host only SSH reaches. |
+| `host update <NAME> [--binary <PATH> --sha256 <HEX>] [--expect-version <V>] [--allow-downgrade] [--force] [--rollback] [--yes]` | Updates one paired host's service over its connection (decision 0132). Shows the host, its current version and the version to install, and asks for confirmation; without a terminal it needs `--yes`, or it fails with `update.confirmation_required` having sent nothing. Installs this `massorca` by default; another file needs the `--sha256` its release publishes, and `--expect-version` when it cannot run on this computer. An older version needs `--allow-downgrade`, the same one `--force`; the host checks both again, plus the sha256 and the binary's `--version`, keeps the replaced binary as `massorca.previous` and restarts through its systemd user unit. A host without that unit refuses with `update.unsupported`; one that predates the command with `service.capability_missing`. Waits up to 90 seconds for the new version to answer, else `update.not_confirmed` (exit 4). `--rollback` restores the kept binary after the same confirmation. Needs `host-admin`. |
 | `host route <NAME> (--ssh <TARGET> [--ssh-arg <ARG>]... [--forward <HOST:PORT>] \| --direct)` | Sets how a paired host is dialed (decision 0133). With `--ssh`, every later connection to it (`--host`, `host status`, the desktop) runs `ssh -o BatchMode=yes -W <forward> <TARGET>` with the `--ssh-arg` values, such as `--ssh-arg -J --ssh-arg bastion`, and runs the usual secure connection over it: the server key pinned at pairing is still checked, so a different key is refused with `host.identity_mismatch`. `<forward>` is the host's first address unless `--forward` gives one. `--direct` forgets the route. Makes no connection; `host show` prints the route. A route that fails (ssh missing, a refused login, a jump host that fails) is `host.unreachable`, exit 4, and the message names the route and ends with what ssh printed. The ssh process lives as long as its connection. `MASSORCA_SSH` names another ssh program by absolute path; a relative one is refused. `-f`, alone or in a cluster such as `-fN`, and `-o ForkAfterAuthentication` are refused in `--ssh-arg`, since a backgrounded ssh would outlive its connection; `host add-ssh --tunnel` checks the same before it installs anything. What ssh printed is quoted as printable text only. |
 | `agent kinds` | Lists the agent kinds: id, name, owner, package state (`installed`), whether a program resolves (`detected`: `yes`, `no` or `invalid`) and the resolved path. Then one `modes:` line per kind that declares permission modes: each mode's id and label, marked `default` (the vendor CLI's own default), `bypass` (lifts the vendor's prompts or sandbox), `live` (switches in a running session) and `may fall back` (the vendor may start in another mode without failing). Problems follow. Then one `models:` line and one `efforts:` line for each kind that declares model choices or effort levels, listing the ids with the default marked (decision 0096). |
 | `agent models <KIND> [--account <ACCOUNT>] [--refresh]` | Lists the models the kind's picker offers for an account: each model's id, label, `default` mark, `efforts` (the levels it takes, or `none`) and whether it is `declared` or `listed`. The declared models come first, then the models the account's vendor CLI lists. Without `--account`, the active account is listed, or the vendor's usual home when the kind has none. A failed listing prints `listing failed:` with its message and still lists the declared models. A listing is cached for 10 minutes; `--refresh` asks the vendor CLI again. Only `antigravity` and `claude` list models (decision 0166). `--json` prints the `agent.models` result. |
@@ -223,6 +224,12 @@ connect and disconnect on their own.
 - `--cwd` is relative to the workspace root, or absolute. Unlike the paths above, a
   relative `--cwd` is not taken from the directory the command runs in.
 - `--shell` names the program the terminal runs. Text typed into a shell is `terminal send`.
+- On Windows a terminal's PATH is the machine and user `Path` read from the registry when the
+  terminal starts, so a tool installed after the service started is found; entries only the
+  service's own PATH lists come after them. Elsewhere the terminal keeps the service's PATH.
+- A default Windows terminal runs `pwsh` 7 when it is on PATH, else Windows PowerShell 5.1. It
+  starts without `-NoProfile`, so the user's PowerShell profile loads as in any console, and its
+  errors are shown in the terminal.
 - `terminal screen` waits up to 5 seconds for the terminal's screen. It replays the screen
   in a local emulator, so colours and cursor movement are not printed, only the text.
 - `terminal attach` needs a terminal on stdin and stdout, else it exits 2 before starting
@@ -465,23 +472,46 @@ an offer's secret is shown only when it is made. `server status` shows the same 
 
 The service log goes to the profile's log files only unless `--log-stderr` is given.
 
-### Automations
+### Conference room mentions and routing
 
-Scheduled automation definitions (decision 0123). An automation is stored, listed and changed here; this version
-does not start its runs.
+A team's Conference room reads typed mentions (AUTO-13): `@Name` names a bot of the team, `@team:Name` another
+team, `@project:Name` a project of the team, and `@file:path` a file inside the folder of one of the team's projects
+(the mentioned project's when the line names one). A posted line that names another team, and none of its own bots,
+goes to that team's Todo; a project mention links the task to that project, and the project and file mentions are
+added to the task's body or the reply's prompt. A typed mention that names nothing is refused with
+`team.room_mention_unknown`; a file mention that leaves its project's folder (`..`, an absolute path or a link) with
+`team.room_file_outside`. A plain `@word` that names no bot stays text. These need a host with `team-room/4`.
 
 | Command | What it does |
 |---|---|
-| `automations create <NAME> --project <PROJECT> --prompt <TEXT> [--agent <KIND>] [--cadence hourly\|daily\|weekdays\|weekly\|cron] [--time <HH:MM>] [--weekday <DAY>] [--cron <EXPRESSION>] [--zone <ZONE>] [--grace <MINUTES>] [--creation-key <KEY>]` | Creates an automation in a project, enabled, with its next run from its schedule. `--project` takes an id, a name or a path. Defaults: agent `claude`, daily at `09:00`. `--cadence hourly` runs every hour at the minute of `--time`; `weekly` needs `--weekday` (`mon` to `sun`); `cron` needs `--cron` with five fields, such as `0 9 * * 1-5`, and ignores `--time`. Without `--zone` the host's zone is used; the create is refused when the host's zone cannot be read. `--grace` is 0 to 10080 minutes, 720 when unset. A retry with the same `--creation-key` returns the automation the first create made. |
-| `automations edit <AUTOMATION> [--name <NAME>] [--project <PROJECT>] [--prompt <TEXT>] [--agent <KIND>] [--cadence <CADENCE>] [--time <HH:MM>] [--weekday <DAY>] [--cron <EXPRESSION>] [--zone <ZONE>] [--grace <MINUTES>]` | Changes the options given and no others. A schedule change recomputes the next run. `--zone ""` returns the automation to the host's zone. |
+| `team room mentions <TEAM> [<QUERY>] [--limit <N>]` | Lists what an `@` typed so far can name: the bots, the other teams, the projects and `@file:`. A query starting with `file:` lists the files and folders of one folder of the team's projects (`file:src/` lists `src`); folders end with `/`. 20 without `--limit`, 100 at most. |
+| `team room resolve <TEAM> <TEXT>` | Shows what each mention of a line names, as a posted line reads it, and refuses an unknown one. |
+| `team room post <TEAM> <TEXT> --route [--no-start]` | Lets one routing query place a person's line that names no bot or team. The query runs the agent `agents.default_kind` names (else `claude`), read-only and without vault variables, and answers `route=bot:<name>`, `route=team:<name>`, `route=conversation` or `route=unclear`. The line goes to that bot as a task (or a one-time routine), to that team's Todo, to a conversation answered by the lead (else the first bot), or gets a choice card. The line waits in the room until the query answers; `team room list` shows where it went. Refused with `--bot`, `--to`, `--ask` and `--reply-to`. |
+
+### Automations
+
+Scheduled automations (decision 0123) and their runs (decision 0125). The service runs each enabled automation's
+agent in its project on its schedule, and keeps its run history.
+
+| Command | What it does |
+|---|---|
+| `automations create <NAME> [--project <PROJECT>] --prompt <TEXT> [--agent <KIND>] [--cadence hourly\|daily\|weekdays\|weekly\|cron] [--time <HH:MM>] [--weekday <DAY>] [--cron <EXPRESSION>] [--zone <ZONE>] [--grace <MINUTES>] [--creation-key <KEY>] [--workspace <WORKSPACE> \| --new-worktree [--base-branch <BRANCH>]]` | Creates an automation in a project, enabled, with its next run from its schedule. `--project` takes an id, a name or a path. Its runs go to the destination: `--workspace` every run goes to that workspace (its id, name or path); `--new-worktree` each run gets a new worktree titled with the automation's name, from `--base-branch` when given. Without a destination flag the MassOrca workspace the current directory is in is used, and its project when `--project` is not given (decision 0127). A host without destinations refuses the flags. Defaults: agent `claude`, daily at `09:00`. `--cadence hourly` runs every hour at the minute of `--time`; `weekly` needs `--weekday` (`mon` to `sun`); `cron` needs `--cron` with five fields, such as `0 9 * * 1-5`, and ignores `--time`. Without `--zone` the host's zone is used; the create is refused when the host's zone cannot be read. `--grace` is 0 to 10080 minutes, 720 when unset. A retry with the same `--creation-key` returns the automation the first create made. |
+| `automations edit <AUTOMATION> [--name <NAME>] [--project <PROJECT>] [--prompt <TEXT>] [--agent <KIND>] [--cadence <CADENCE>] [--time <HH:MM>] [--weekday <DAY>] [--cron <EXPRESSION>] [--zone <ZONE>] [--grace <MINUTES>] [--workspace <WORKSPACE> \| --new-worktree [--base-branch <BRANCH>]]` | Changes the options given and no others. A schedule change recomputes the next run. `--zone ""` returns the automation to the host's zone. Changing `--project` needs the destination given again when the automation has one (decision 0127). |
 | `automations show <AUTOMATION>` | Shows one automation, by id or by exact name. |
 | `automations list` | Lists the automations, in creation order. |
 | `automations remove <AUTOMATION>` | Removes an automation. It cannot be restored. |
 | `automations enable <AUTOMATION>` | Enables an automation and schedules its next run from now. |
 | `automations disable <AUTOMATION>` | Disables an automation; it has no next run until it is enabled. |
+| `automations run <AUTOMATION> --now` | Runs the automation now and prints the run it recorded. The schedule does not move. `--now` is required. A run that cannot start, such as one whose automation has no project, is still recorded with the reason. |
+| `automations runs <AUTOMATION> [--limit <N>] [--before <NUMBER>]` | Lists the automation's runs, newest first by run number: 20 when `--limit` is unset, 100 at most. Each run shows its number, its state (starting, running, completed, missed, not started or failed), the time it stands for in UTC and why it did not run. `--before` lists the runs numbered below it; the last line names the next page's `--before`. |
 
 An automation whose project was removed stays listed with no project and does not start. A name two automations
 share is refused until the one meant is named by its id.
+
+A scheduled occurrence runs once when the service claims it within the automation's grace; a later one, and earlier
+occurrences the service missed, are recorded as missed and never replayed. A run ends completed when its agent reports
+done, with the agent's result, or failed when the agent exits without reporting done. The newest 100 finished runs of
+each automation are kept. A host that does not offer `automation-runs/1` says it is too old.
 
 ### Calendar
 
@@ -489,10 +519,10 @@ The runs of routines and automations in a window of days, on the shared schedule
 
 | Command | What it does |
 |---|---|
-| `calendar [--from <DATE>] [--days <N>] [--kind routines\|automations] [--done]` | Lists the runs in a window that starts at `--from`, a UTC date (`YYYY-MM-DD`, today in UTC when unset), and lasts `--days` days (1 to 62, 7 when unset). `--kind routines` lists only Bot Teams routines and `automations` only Workspaces automations; both when unset. Each run shows its date and time on its routine's or automation's zone, or on the host's zone when it has none. Done routine runs show only with `--done`. |
+| `calendar [--from <DATE>] [--days <N>] [--kind routines\|automations] [--done]` | Lists the runs in a window that starts at `--from`, a UTC date (`YYYY-MM-DD`, today in UTC when unset), and lasts `--days` days (1 to 62, 7 when unset). `--kind routines` lists only Bot Teams routines and `automations` only Workspaces automations; both when unset. Each run shows its date and time on its routine's or automation's zone, or on the host's zone when it has none. Done routine runs and completed automation runs show only with `--done`. |
 
 Upcoming runs start at the time of the call. A paused routine and a disabled automation have no upcoming runs.
-Automations keep no run history yet, so they have no done runs. A host that does not offer `calendar/1` says it is too
+A host that does not offer `calendar/1` says it is too
 old for the calendar.
 
 ### Hosts and pairing
