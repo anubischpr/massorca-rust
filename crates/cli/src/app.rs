@@ -217,6 +217,12 @@ fn dispatch(cli: Cli, output: Output) -> Result<(), CliError> {
             let target = globals.target()?;
             block_on(crate::task::execute(&target, autostart, command, output))
         }
+        Commands::Orchestration { command } => {
+            let target = globals.target()?;
+            block_on(crate::orchestration::execute(
+                &target, autostart, command, output,
+            ))
+        }
         Commands::Automations { command } => {
             let target = globals.target()?;
             block_on(crate::automations::execute(

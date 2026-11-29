@@ -31,6 +31,8 @@ pub const LOCAL_COMMANDS: &[&str] = &[
     "host.ssh-info",
     "host.status",
     "open",
+    "orchestration.coordinator-start",
+    "orchestration.coordinator-stop",
     "pair.accept",
     "profile.secure",
     "service.log.path",

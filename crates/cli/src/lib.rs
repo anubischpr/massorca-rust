@@ -28,6 +28,7 @@ pub mod host;
 pub mod logging;
 pub mod marketplace;
 pub mod open;
+pub mod orchestration;
 pub mod output;
 pub mod pair;
 pub mod profile_secure;

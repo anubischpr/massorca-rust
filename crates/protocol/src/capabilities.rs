@@ -170,3 +170,6 @@ pub const AUTOMATION_LAUNCH: &str = "automation-launch/1";
 pub const AUTOMATION_OWNERS: &str = "automation-owners/1";
 /// Messages between the bots of a delegation (`team.message_send`, `team.message_reply`, `team.inbox`, decision 0129).
 pub const TEAM_MESSAGES: &str = "team-messages/1";
+/// Orchestration Runs and their tasks (`orchestration.*`, CLI-12, decision 0190), apart from the Bot Teams Board. A CLI
+/// refuses an orchestration mutation with `orchestration.migration_required` when the host does not offer it.
+pub const ORCHESTRATION: &str = "orchestration/1";

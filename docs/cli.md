@@ -546,6 +546,35 @@ Upcoming runs start at the time of the call. A paused routine and a disabled aut
 A host that does not offer `calendar/1` says it is too
 old for the calendar.
 
+### Orchestration
+
+Runs and their tasks for coordinator agents (decision 0190). A Run is a lightweight container for coordinated work.
+It is apart from the Bot Teams Board of `massorca task`. Inside a MassOrca terminal a command reads the terminal's id
+from `MASSORCA_TERMINAL_ID`, which the service sets in every terminal it starts. The id goes only to that service: not
+with `--host`, and not to another profile or home. Elsewhere, `--run` names the Run.
+
+| Command | What it does |
+|---|---|
+| `orchestration run-create [--title <TEXT>] [--request-id <ID>]` | Creates a Run and binds the calling terminal to it. Outside a terminal the Run is created unbound. A terminal id the host does not know is refused with `orchestration.terminal_unknown`. |
+| `orchestration run-use <RUN> [--request-id <ID>]` | Binds the calling terminal to an existing Run and replaces its earlier binding. Needs a terminal. |
+| `orchestration run-current` | Shows the Run the calling terminal is bound to. Outside a terminal, or when the terminal is unbound, it is refused with `orchestration.not_bound`. |
+| `orchestration run-list` | Lists the Runs, oldest first. |
+| `orchestration run-show <RUN>` | Shows a Run, its tasks and the terminals bound to it. |
+| `orchestration task-create <TITLE> [--body <TEXT>] [--run <RUN>] [--request-id <ID>]` | Creates a `pending` task in the bound Run, or in the Run `--run` names. |
+| `orchestration task-list [--status <STATUS>] [--run <RUN>]` | Lists a Run's tasks, oldest first. |
+| `orchestration task-update <TASK> --status <STATUS> [--request-id <ID>]` | Sets a task's status: `pending`, `ready`, `dispatched`, `completed`, `failed` or `blocked`. Any other word is a usage error (exit 2). |
+| `orchestration request-show <ID>` | Shows whether the mutation with this request id took effect: `applied`, with its method, Run and record, or `unknown`. An unknown id never took effect, so a retry with the same id is safe. |
+| `orchestration reset --scope all\|tasks\|messages [--request-id <ID>]` | Clears one scope. `all` clears every Run with its tasks and bindings. `tasks` clears every task and keeps the Runs. No reset forgets a request id. `messages` clears nothing until orchestration messages exist (CLI-13). |
+| `orchestration coordinator-start`, `coordinator-stop` | Retired. Each prints that coordination moved to the orchestration skill and does nothing. |
+
+Every mutation carries a request id: `--request-id`, or one the CLI generates. A retry with the same id takes effect
+once. It answers with the record as it is now and `repeated: true`, or with `record_gone: true` when a reset removed the
+record since. When a mutation fails, the error names
+`massorca orchestration request-show <ID>` in its message and in `data.recovery`, so a lost response can be resolved. An id
+used by another mutation, or with other parameters, is refused with `orchestration.request_reused`. A request id is
+at most 128 characters and a title 512. A host that does not offer `orchestration/1` is refused with
+`orchestration.migration_required` before any request is sent.
+
 ### Hosts and pairing
 
 A server is `massorca service run --listen <ADDR>` on another machine. `--listen` takes
