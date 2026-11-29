@@ -9,14 +9,14 @@ use std::collections::HashSet;
 
 use crate::shell::EnvSnapshot;
 #[cfg(windows)]
-use crate::windows_registry::{Hive, ReadError, RegistryPath, read_path};
+use crate::windows_registry::{Hive, RegistryPath, read_path};
 
 /// Where a terminal's PATH came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathSource {
     /// The machine and user PATH from the registry, merged with the service's own.
     Registry,
-    /// The service's own PATH: no registry value was found.
+    /// The service's own PATH: no registry value was set, or one could not be read.
     Inherited,
 }
 
@@ -45,27 +45,60 @@ pub fn start_environment(base: &EnvSnapshot) -> (Cow<'_, EnvSnapshot>, PathSourc
     (Cow::Borrowed(base), PathSource::Inherited)
 }
 
-/// The merged PATH, or `None` when neither registry value is set. A value that cannot be read counts as not set.
-#[cfg(windows)]
-fn registry_path(base: &EnvSnapshot) -> Option<String> {
-    let machine = read_path(Hive::Machine);
-    let user = read_path(Hive::User);
-    if !matches!(machine, Ok(Some(_))) && !matches!(user, Ok(Some(_))) {
+/// One registry `Path` value as the start reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HiveValue {
+    /// The value is not set.
+    Missing,
+    /// The value exists but could not be read.
+    Unreadable,
+    /// The value's text; `expandable` is true for `REG_EXPAND_SZ`.
+    Text { text: String, expandable: bool },
+}
+
+/// The merged PATH for these registry values, or `None` when the service's own PATH must be used: neither value is
+/// set, or one could not be read. A partial read would drop that hive's entries while still claiming the registry.
+pub fn registry_merge(machine: &HiveValue, user: &HiveValue, base: &EnvSnapshot) -> Option<String> {
+    let text = |value: &HiveValue| match value {
+        HiveValue::Text {
+            text,
+            expandable: true,
+        } => Some(expand_references(text, base)),
+        HiveValue::Text { text, .. } => Some(text.clone()),
+        HiveValue::Missing | HiveValue::Unreadable => None,
+    };
+    if matches!(machine, HiveValue::Unreadable) || matches!(user, HiveValue::Unreadable) {
+        return None;
+    }
+    let (machine, user) = (text(machine), text(user));
+    if machine.is_none() && user.is_none() {
         return None;
     }
     Some(merge_path(
-        &registry_text(machine, base),
-        &registry_text(user, base),
+        machine.as_deref().unwrap_or(""),
+        user.as_deref().unwrap_or(""),
         base.get("PATH").unwrap_or(""),
     ))
 }
 
 #[cfg(windows)]
-fn registry_text(value: Result<Option<RegistryPath>, ReadError>, env: &EnvSnapshot) -> String {
-    match value {
-        Ok(Some(path)) if path.expandable => expand_references(&path.text, env),
-        Ok(Some(path)) => path.text,
-        Ok(None) | Err(_) => String::new(),
+fn registry_path(base: &EnvSnapshot) -> Option<String> {
+    registry_merge(&hive_value(Hive::Machine), &hive_value(Hive::User), base)
+}
+
+#[cfg(windows)]
+fn hive_value(hive: Hive) -> HiveValue {
+    match read_path(hive) {
+        Ok(Some(RegistryPath { text, expandable })) => HiveValue::Text { text, expandable },
+        Ok(None) => HiveValue::Missing,
+        Err(error) => {
+            tracing::warn!(
+                ?hive,
+                ?error,
+                "a registry PATH value could not be read; the service PATH is used"
+            );
+            HiveValue::Unreadable
+        }
     }
 }
 

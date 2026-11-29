@@ -2,7 +2,9 @@
 //! a new process's environment, with the service's own entries kept after them.
 
 use massorca_core_terminal::shell::EnvSnapshot;
-use massorca_core_terminal::terminal_path::{PathSource, expand_references, merge_path};
+use massorca_core_terminal::terminal_path::{
+    HiveValue, PathSource, expand_references, merge_path, registry_merge,
+};
 
 #[test]
 fn the_path_sources_have_stable_names() {
@@ -43,9 +45,61 @@ fn empty_entries_are_dropped() {
     );
 }
 
+fn text(value: &str, expandable: bool) -> HiveValue {
+    HiveValue::Text {
+        text: value.to_owned(),
+        expandable,
+    }
+}
+
+fn service() -> EnvSnapshot {
+    EnvSnapshot::from_pairs([("PATH", r"C:\Service"), ("SystemRoot", r"C:\Windows")])
+}
+
 #[test]
-fn a_missing_registry_value_leaves_the_service_path() {
-    assert_eq!(merge_path("", "", r"C:\Service"), r"C:\Service");
+fn with_no_registry_value_the_service_path_is_used() {
+    assert_eq!(
+        registry_merge(&HiveValue::Missing, &HiveValue::Missing, &service()),
+        None
+    );
+}
+
+#[test]
+fn an_unreadable_hive_falls_back_to_the_service_path() {
+    let machine = text(r"C:\Machine", false);
+    assert_eq!(
+        registry_merge(&machine, &HiveValue::Unreadable, &service()),
+        None
+    );
+    assert_eq!(
+        registry_merge(&HiveValue::Unreadable, &machine, &service()),
+        None
+    );
+}
+
+#[test]
+fn one_missing_hive_still_uses_the_other() {
+    assert_eq!(
+        registry_merge(&text(r"C:\Machine", false), &HiveValue::Missing, &service()).as_deref(),
+        Some(r"C:\Machine;C:\Service")
+    );
+    assert_eq!(
+        registry_merge(&HiveValue::Missing, &text(r"C:\User", false), &service()).as_deref(),
+        Some(r"C:\User;C:\Service")
+    );
+}
+
+#[test]
+fn only_expandable_values_expand_references() {
+    let merged = registry_merge(
+        &text(r"%SystemRoot%\bin", true),
+        &text(r"%SystemRoot%\raw", false),
+        &service(),
+    );
+    assert_eq!(
+        merged.as_deref(),
+        Some(r"C:\Windows\bin;%SystemRoot%\raw;C:\Service")
+    );
 }
 
 #[test]

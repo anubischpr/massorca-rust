@@ -72,12 +72,18 @@ This amendment replaces the Windows PATH bullet above. Nothing else in this deci
   environment; a reference that does not resolve stays as written. A `REG_SZ` value is used
   as it is.
 - **Service entries.** Entries only the service's own PATH lists come after the registry
-  entries, so nothing the service added is dropped.
+  entries, so nothing the service added is dropped. Known gap: an entry the owner later
+  removed from the registry stays reachable through this tail until the service restarts.
+- **Account.** The user `Path` is the service account's own hive, with no impersonation. A
+  service running as another account (for example LocalSystem) reads that account's PATH,
+  not the signed-in owner's; terminals also run as that account.
 - **Dedupe.** A service entry that a registry entry already lists is not repeated. Entries
   compare without regard to ASCII case or a trailing `\` or `/`. Registry entries are not
   deduplicated among themselves.
-- **Unreadable values.** A value that cannot be read counts as not set. When neither value is
-  set, the terminal keeps the service's PATH and reports `inherited`.
+- **Unreadable values.** When either value exists but cannot be read, the service logs a
+  warning and the terminal keeps the service's PATH and reports `inherited`, so a partial read
+  never drops one hive's entries while claiming `registry`. When neither value is set, the
+  terminal also keeps the service's PATH and reports `inherited`.
 - **Other platforms.** The registry is read only on Windows (`cfg(windows)`). Elsewhere the
   terminal keeps the service's PATH unchanged and reports `inherited`.
 - **Shell.** The default shell and an explicit `--shell` name resolve against the merged PATH,
