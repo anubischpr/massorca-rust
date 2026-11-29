@@ -263,7 +263,7 @@ impl Store {
     }
 
     /// Ends the dispatched run of `session_id` in `state`, with its outcome, result and reason. Returns the ended run,
-    /// or `None` when no dispatched run names the session, so a run ends once.
+    /// or `None` when no dispatched run names the session, so a run ends once. When several name it, the newest ends.
     pub fn end_automation_run_by_session(
         &self,
         session_id: &str,
@@ -278,7 +278,7 @@ impl Store {
         let transaction = connection.transaction()?;
         let id: Option<String> = transaction
             .query_row(
-                "SELECT id FROM automation_runs WHERE session_id = ?1 AND state = 'dispatched'",
+                "SELECT id FROM automation_runs WHERE session_id = ?1 AND state = 'dispatched' ORDER BY created_at DESC, id DESC LIMIT 1",
                 [session_id],
                 |row| row.get(0),
             )

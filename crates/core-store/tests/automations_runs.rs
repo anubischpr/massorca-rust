@@ -299,3 +299,32 @@ fn a_run_left_dispatching_whose_agent_started_is_reattached_to_its_session() {
     assert_eq!(run.session_id.as_deref(), Some(session.as_str()));
     assert_eq!(run.started_at, Some(7));
 }
+
+#[test]
+fn a_session_held_by_two_dispatched_runs_ends_the_newest_one_deterministically() {
+    let (store, automation) = store_with_automation(None);
+    let mut older = run(&automation.id, run_state::DISPATCHING, 1);
+    store.insert_automation_run(&mut older, None).unwrap();
+    let mut newer = run(&automation.id, run_state::DISPATCHING, 2);
+    store.insert_automation_run(&mut newer, None).unwrap();
+    store
+        .mark_automation_run_dispatched(&older.id, "s1", "w1", 3)
+        .unwrap();
+    store
+        .mark_automation_run_dispatched(&newer.id, "s1", "w1", 4)
+        .unwrap();
+    let ended = store
+        .end_automation_run_by_session(
+            "s1",
+            run_state::COMPLETED,
+            Some("success"),
+            Some("done"),
+            None,
+            5,
+        )
+        .unwrap()
+        .expect("a run ends");
+    assert_eq!(ended.id, newer.id);
+    let other = store.get_automation_run(&older.id).unwrap().unwrap();
+    assert_eq!(other.state, run_state::DISPATCHED);
+}
