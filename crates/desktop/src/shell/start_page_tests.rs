@@ -1676,7 +1676,13 @@ fn picker_of(
     use massorca_ui::components::model_picker::{Choice, PickerState};
     let installed = session_kind_choices(kinds);
     PickerState::new(
-        picker_agents(kinds, &installed, &std::collections::BTreeMap::new(), false),
+        picker_agents(
+            kinds,
+            &installed,
+            &std::collections::BTreeMap::new(),
+            false,
+            &std::collections::BTreeMap::new(),
+        ),
         Choice {
             model: model.to_owned().into(),
             effort,
@@ -1954,7 +1960,13 @@ fn the_picker_gets_each_kinds_declared_levels_and_its_listed_brand_colours() {
     };
     let brands = std::collections::BTreeMap::from([("claude".to_owned(), brand)]);
 
-    let agents = picker_agents(&kinds, &installed, &brands, false);
+    let agents = picker_agents(
+        &kinds,
+        &installed,
+        &brands,
+        false,
+        &std::collections::BTreeMap::new(),
+    );
     let row = &agents[0].models[0];
     assert_eq!(
         row.efforts
@@ -1995,6 +2007,7 @@ fn a_kind_with_levels_but_no_model_sends_only_the_chosen_level() {
         &installed,
         &std::collections::BTreeMap::new(),
         false,
+        &std::collections::BTreeMap::new(),
     );
     let picker = PickerState::new(
         agents,
@@ -2120,5 +2133,25 @@ fn a_chat_the_service_cannot_run_starts_a_terminal_session_and_says_why(cx: &mut
         Some(
             "Started a terminal session instead of a chat: Claude 2.4.1 is outside the supported range"
         )
+    );
+}
+
+#[test]
+fn a_failed_listing_names_its_reason_on_its_agent() {
+    let kinds = [agent_kind(
+        "claude",
+        "Claude",
+        massorca_protocol::methods::agents::PackageState::Enabled,
+    )];
+    let installed = crate::model::agent_kinds::session_kind_choices(&kinds);
+    let reasons = BTreeMap::from([(
+        "claude".to_owned(),
+        "Could not list models: the account is not signed in".to_owned(),
+    )]);
+    let agents = picker_agents(&kinds, &installed, &BTreeMap::new(), false, &reasons);
+    assert_eq!(
+        agents[0].listing_reason.as_deref(),
+        Some("Could not list models: the account is not signed in"),
+        "the agent whose listing failed carries its reason"
     );
 }

@@ -36,7 +36,9 @@ use super::start_placement::{host_pill, off_pill, pill_focus, placement_card};
 use super::workspace_dialogs::{MenuTarget, project_menu};
 use crate::launch_options::DebugFocus;
 use crate::model::agent_kinds::{KindChoice, session_kind_choices};
-use crate::model::agent_models::{choice_kind, declared_model, declared_models, preselected_model};
+use crate::model::agent_models::{
+    choice_kind, declared_model, declared_models, listing_reasons, preselected_model,
+};
 use crate::model::agent_sessions::agent_of_kind;
 use crate::model::home_start::{ADD_A_PROJECT, HOME_START, home_choice};
 use crate::model::marketplace::ItemKind;
@@ -365,6 +367,7 @@ pub(super) fn picker_agents(
     installed: &[KindChoice],
     brands: &BTreeMap<String, AgentBrand>,
     fast_offered: bool,
+    reasons: &BTreeMap<String, String>,
 ) -> Vec<AgentOption> {
     installed
         .iter()
@@ -412,6 +415,9 @@ pub(super) fn picker_agents(
                 list: ModelList::Loaded,
                 models,
                 brand: brands.get(&choice.id).copied(),
+                listing_reason: reasons
+                    .get(&choice.id)
+                    .map(|reason| SharedString::from(reason.clone())),
             }
         })
         .collect()
@@ -754,6 +760,9 @@ impl Shell {
                                 shell.record_start_pick(&workspace, *index, composer.clone(), cx);
                                 shell.remember_start_mode(&composer, *index, cx);
                             }
+                            ComposerEvent::RefreshModels(agent) => {
+                                shell.refresh_agent_models(*agent, cx);
+                            }
                             ComposerEvent::ModelChanged(_) => {
                                 // Chat follows the picked agent: the page refreshes it, the composer redraws.
                                 composer.update(cx, |_, cx| cx.notify());
@@ -835,9 +844,10 @@ impl Shell {
             .cloned()
             .collect();
         let preselect = preselected_model(&installed_kinds).map(SharedString::from);
+        let reasons = listing_reasons(&self.store.read(cx).state().agent_model_listings);
         composer.update(cx, |composer, cx| {
             composer.set_picker_agents(
-                picker_agents(&kinds, &choices, &brands, agent_fast),
+                picker_agents(&kinds, &choices, &brands, agent_fast, &reasons),
                 preselect,
                 cx,
             );
