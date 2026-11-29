@@ -206,19 +206,22 @@ These rules recur across the features. They are the ones the owner's plan calls 
 ### REM-06 System OpenSSH transport
 
 - **User does:** nothing directly; it applies when a feature needs OpenSSH behaviour.
-- **What happens:** two transports exist. The default is the in-process SSH library. The
-  other is the system `ssh` binary (`/usr/bin/ssh`, `/usr/local/bin/ssh`,
-  `/opt/homebrew/bin/ssh` on POSIX; `System32\OpenSSH\ssh.exe` or PATH on Windows).
+- **What happens:** every SSH connection runs the system `ssh`: the route dial, the bootstrap
+  and probe of `host add-ssh`, and `host remove --uninstall`. There is no in-process SSH library
+  in this build, so the two-transport selection does not apply (decision 0135). The binary is
+  `MASSORCA_SSH` (absolute path), else the first fixed OpenSSH location (`/usr/bin/ssh`,
+  `/usr/local/bin/ssh`, `/opt/homebrew/bin/ssh`; `%SystemRoot%\System32\OpenSSH\ssh.exe` on
+  Windows), else `PATH`.
 - **Rules and edge cases:**
-  - The system transport is used for proxies, FIDO2 security keys, GSSAPI-enabled hosts,
-    and when the environment variable `ORCA_SSH_FORCE_SYSTEM_TRANSPORT=1` is set.
-  - A forced system transport with no binary present fails the connection. For a
-    security-key host, the system transport is selected only when the binary exists.
-  - The system transport has no interactive shell channel and no SFTP API. Folder downloads
-    therefore are not offered on it. File transfers use `ssh` commands.
-  - Connection reuse across setup commands is on by default and can be turned off per target.
-  - On macOS, an app-level network policy can block the direct TCP socket while the system
-    `ssh` is allowed. The system transport is the recovery path.
+  - Proxies, FIDO2 keys and GSSAPI are OpenSSH's own, read from the user's `~/.ssh/config`;
+    the app does not choose a transport for them.
+  - `ORCA_SSH_FORCE_SYSTEM_TRANSPORT` is not read.
+  - No binary: a route dial fails with `host.unreachable` (exit 4); bootstrap fails with
+    `ssh.not_found` (exit 1). The message names the fix: install OpenSSH or set `MASSORCA_SSH`.
+  - `massorca host ssh-info` shows the program that would run and where it came from.
+  - A relative `MASSORCA_SSH` is refused, not ignored.
+- **Not built:** ControlMaster connection reuse, interactive prompts (every connection is batch
+  mode), SOCKS proxying, and file transfer or SFTP (no folder downloads over SSH).
 - **Depends on:** REM-03, REM-05.
 
 ### REM-07 Connection lifecycle, reconnect and status
