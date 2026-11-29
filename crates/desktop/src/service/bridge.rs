@@ -61,7 +61,7 @@ use super::chat::{self, ChatCommand, ChatMirrors, ChatWatches};
 use super::connection::{Backoff, ConnectionState, after_failed_attempt, after_loss, backoff};
 use super::extensions::{self, ExtensionCommand};
 use super::git::{self, Freshness, Watches};
-use super::model_listings;
+use super::model_listings::{self, ModelListingCommand};
 use massorca_core_remote::bootstrap::RemoteMachine;
 
 use super::host_sessions;
@@ -204,6 +204,7 @@ pub(crate) enum Command {
     },
     /// An agent account write, answered on its oneshot.
     Account(AccountCommand),
+    AgentModels(ModelListingCommand),
     SetConfig {
         params: ConfigSet,
         reply: oneshot::Sender<Result<ConfigValue, Refusal>>,
@@ -1264,6 +1265,9 @@ impl Link {
                                     &self.accounts_order,
                                 );
                             }
+                            Some(Command::AgentModels(command)) => {
+                                model_listings::spawn_call(client, command, &self.updates);
+                            }
                             Some(Command::Chat(ChatCommand::Watch { session })) => {
                                 chat_watches.start(
                                     client,
@@ -1775,6 +1779,7 @@ fn spawn_call(
         | Command::Secret(_)
         | Command::HostedServices { .. }
         | Command::Account(_)
+        | Command::AgentModels(_)
         | Command::RetryNow => {}
         other => git::spawn(&client, other, updates, freshness),
     }
@@ -1899,6 +1904,7 @@ fn refuse_while_down(command: Command) {
             hosted_services::refuse_while_down(command, refusal);
         }
         Command::Account(command) => accounts::refuse_while_down(command, refusal),
+        Command::AgentModels(command) => model_listings::refuse_while_down(command, refusal),
         Command::AgentQueue(command) => agent_queue::refuse_while_down(command, refusal),
         Command::Chat(command) => chat::refuse_while_down(command, refusal),
         other => git::refuse(other, refusal),

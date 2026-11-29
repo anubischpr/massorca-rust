@@ -88,6 +88,8 @@ pub enum ModelPickerEvent {
 pub enum ModelPickerAction {
     /// The user pressed "Open Marketplace" while no agent is installed.
     OpenMarketplace,
+    /// The user asked for the open agent's models to be read again.
+    RefreshModels(AgentKind),
 }
 
 /// A level change in progress: the level the slider moves from and when the move started.
@@ -821,6 +823,19 @@ mod tests {
         assert!(
             !picker.read_with(cx, |picker, _| picker.is_open()),
             "the link closes the popover"
+        );
+    }
+
+    #[gpui::test]
+    fn refresh_asks_for_the_open_agents_listing_again(cx: &mut TestAppContext) {
+        let (picker, cx) = picker_in(cx);
+        let actions = record_actions(&picker, cx);
+        open_and_draw(&picker, cx);
+        click(cx, "model-picker-refresh");
+        assert_eq!(
+            *actions.borrow(),
+            vec![ModelPickerAction::RefreshModels(AgentKind::Claude)],
+            "the refresh names the agent whose list is open"
         );
     }
 

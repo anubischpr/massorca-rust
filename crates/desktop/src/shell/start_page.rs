@@ -756,6 +756,9 @@ impl Shell {
                                 shell.record_start_pick(&workspace, *index, composer.clone(), cx);
                                 shell.remember_start_mode(&composer, *index, cx);
                             }
+                            ComposerEvent::RefreshModels(agent) => {
+                                shell.refresh_agent_models(*agent, cx);
+                            }
                             ComposerEvent::ModelChanged(_) => {
                                 // Chat follows the picked agent: the page refreshes it, the composer redraws.
                                 composer.update(cx, |_, cx| cx.notify());

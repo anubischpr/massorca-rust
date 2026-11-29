@@ -10,7 +10,6 @@ use gpui::{
     Window, div, px, svg,
 };
 
-use super::ModelPicker;
 use super::reasoning_slider::effects::{
     clock_seconds, effects_fade_seconds, fade_progress, halo_fade_seconds, move_progress,
 };
@@ -18,6 +17,7 @@ use super::reasoning_slider::{
     ReasoningSlider, brand_colours, has_slider, is_top_level, name_colour,
 };
 use super::state::{AgentAvailability, PickerState, PickerView, RowRef};
+use super::{ModelPicker, ModelPickerAction};
 use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind, NameTooltip};
 use crate::components::button::ButtonSize;
 use crate::components::icon_button::IconButton;
@@ -280,6 +280,29 @@ impl ModelPicker {
                         cx.notify();
                     }))
                     .child(PickerState::fold_label(expanded)),
+            );
+        }
+        if let PickerView::Agent(agent) = self.state.view() {
+            let kind = self.state.agents()[agent].kind;
+            column = column.child(
+                div()
+                    .id("model-picker-refresh")
+                    .debug_selector(|| "model-picker-refresh".to_owned())
+                    .mx(px(SPACE_2))
+                    .mb(px(SPACE_1))
+                    .px(px(SPACE_2))
+                    .h(px(SIZE_CONTROL_COMFORTABLE))
+                    .flex()
+                    .items_center()
+                    .rounded(px(RADIUS_MD))
+                    .text_style(TYPE_BODY)
+                    .text_color(p.text.secondary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.fill.hover_overlay))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(ModelPickerAction::RefreshModels(kind));
+                    }))
+                    .child("Refresh models"),
             );
         }
         column

@@ -157,3 +157,34 @@ impl Shell {
         cx.notify();
     }
 }
+
+impl Shell {
+    /// Asks the service for an agent kind's models again. The store takes the listing the service answers with (decision 0166).
+    pub(super) fn refresh_agent_models(
+        &mut self,
+        agent: massorca_ui::components::agent_icon::AgentKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let kind = self
+            .store
+            .read(cx)
+            .state()
+            .agent_kinds
+            .iter()
+            .find(|kind| {
+                super::rail::agent_kind(crate::model::agent_sessions::agent_of_kind(&kind.id))
+                    == agent
+            })
+            .map(|kind| kind.id.clone());
+        let Some(kind) = kind else {
+            return;
+        };
+        cx.spawn(async move |_, _| {
+            let _ = service.refresh_agent_models(kind).await;
+        })
+        .detach();
+    }
+}
