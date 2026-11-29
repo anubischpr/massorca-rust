@@ -51,7 +51,7 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 
 /// Presses and releases one key. GPUI turns the release of a focused Enter or Space into a click,
 /// so the release has to be sent too.
-fn press_key(cx: &mut VisualTestContext, key: &str) {
+pub(super) fn press_key(cx: &mut VisualTestContext, key: &str) {
     let os = cx.update(|_, cx| cx.platform_info().os);
     let keystroke = Keystroke::parse_with_os(key, os).unwrap();
     cx.simulate_event(KeyDownEvent {
@@ -367,6 +367,50 @@ fn tab_moves_focus_from_the_rail_to_the_next_tab_stop(cx: &mut TestAppContext) {
     assert!(
         !rail_item_has_focus(&shell, cx),
         "Tab moves focus past the rail"
+    );
+}
+
+#[gpui::test]
+fn shift_tab_returns_focus_to_the_rail_tab_stop(cx: &mut TestAppContext) {
+    setup(cx);
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+    });
+    draw(cx);
+    cx.simulate_keystrokes("f6");
+    draw(cx);
+    cx.simulate_keystrokes("f6");
+    draw(cx);
+    press_key(cx, "tab");
+    draw(cx);
+    press_key(cx, "shift-tab");
+    draw(cx);
+    assert!(
+        rail_item_has_focus(&shell, cx),
+        "Shift-Tab returns to the rail's tab stop"
+    );
+}
+
+#[gpui::test]
+fn the_rail_tab_stop_follows_the_arrow_keys(cx: &mut TestAppContext) {
+    setup(cx);
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+    });
+    draw(cx);
+    cx.simulate_keystrokes("f6");
+    draw(cx);
+    cx.simulate_keystrokes("f6");
+    draw(cx);
+    press_key(cx, "down");
+    draw(cx);
+    press_key(cx, "tab");
+    draw(cx);
+    press_key(cx, "shift-tab");
+    draw(cx);
+    assert!(
+        rail_item_has_focus(&shell, cx),
+        "the arrow key moved the one rail tab stop, so Shift-Tab lands on the moved item"
     );
 }
 
