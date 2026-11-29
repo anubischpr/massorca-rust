@@ -34,8 +34,8 @@ that hands a credential out yet.
 - **Cadence and cache.** The service keeps one reading per account in memory. A refresher reads each account when it is
   due: every 60 seconds after a good read, and after failed reads waits that double up to 15 minutes. One fetch per
   account runs at a time; a fetch within 5 seconds of the last answers the cache. Reads never fetch: an account not read
-  yet answers `pending` and wakes the refresher. An error state carries no figures, so stale numbers never show as
-  current.
+  yet answers `pending` and wakes the refresher. An error state carries no figures of its own: the last good windows
+  show with it only within the ACC-15 limit (amended by A103 below).
 - **Wire.** Capability `usage/1`: `usage.list` (read, from the cache) and `usage.refresh` (read, one coalesced fetch then
   the list), both taking an optional `kind` and `account`, and the topic `usage.changed` with id `<kind>/<account>`,
   published when what a reader shows changes. All fields beyond the new types are optional, so the change is additive.
@@ -72,3 +72,26 @@ that hands a credential out yet.
   units. No money is carried as a float.
 - **Percent above 100.** `used_percent` is not clamped on the wire. A value above 100 is usage past the limit, and the
   client decides how to draw it.
+
+## Amendment 2026-11-29: a failed read keeps the last good windows (A103)
+
+Design ruling A103 (`docs/design/agreements.md`) settles what a failed read shows: the last good windows stay, with the
+time they were read, but only within the ACC-15 cache limit. The Decision's cache rule above is amended to match.
+
+- **Kept within the limit.** An `error` reading keeps the windows of the last `ok` reading for 30 minutes after that
+  read. Windows that show the limit reached (`limited`) are kept for 24 hours, as ACC-15 keeps rate-limited data. The
+  limit is "no older than": a read exactly at the limit is still kept. Past the limit the windows and the fields that
+  came with them (plan, reset credits, extra usage, observed time) are dropped and the answer is the error alone.
+- **Rate-limited means `limited`.** A kept reading is rate-limited when one of its windows is `limited`, the flag each
+  reader already sets: a limit notice in Claude's logs, or a Codex window at 100 percent or more. No failed read is
+  classed by its error text: a failed read is a file error, and its reason never carries file contents.
+- **When the time is known.** `windows_read_at_ms` is when the shown windows were read. It is set on an `ok` reading
+  and on an `error` that still shows kept windows; it is absent otherwise. A read with no records keeps nothing, so an
+  error after it shows nothing.
+- **Limit enforced at read and at refresh.** A served answer never carries windows past their limit. The refresher
+  drops them on its tick and announces the drop with `usage.changed`, so a reader is told within one tick.
+- **Memory only.** The kept reading lives in the service's memory, per account, and is never written to disk. It is
+  dropped when the account is removed: the account change wakes the refresher, which drops the readings of accounts
+  that are gone. Signing out removes the account through the same path.
+- **Wire.** `windows_read_at_ms` (optional, absent when unset) is the only new field. `windows` is empty unless `state`
+  is `ok`, or `error` with kept windows. `fetched_at_ms` stays the last attempt.
