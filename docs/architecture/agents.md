@@ -246,9 +246,9 @@ returns `fetched_at_ms` when a listing succeeded, and `error` (`cli_missing`, `n
 
 ## Account credential access (decision 0176)
 
-`Agents::with_account_credential(kind, account, url, |checked, secret| ...)` checks `url`, then lends one account's
-access token (from the kind's first required credential file) to a closure as a `Secret`, beside the `CheckedUrl`,
-and returns only the closure's value. No wire method exposes it; the usage feature calls it in process.
+`Agents::with_account_credential(kind, account, url, |checked, credential| ...)` checks `url`, then lends one
+account's access token (from the kind's first required credential file) to a closure in a `Credential`, beside the
+`CheckedUrl`, and returns only the closure's value. No wire method exposes it; the usage feature calls it in process.
 
 - Gate: only while the global setting `usage.enabled` is on (`AgentsConfig.usage_gate`, asked at every call; default
   off). Off, it returns `UsageDisabled` before touching the store or the disk.
@@ -263,8 +263,11 @@ and returns only the closure's value. No wire method exposes it; the usage featu
   The homes lock is held for the read only, never while the closure runs.
 - Token: only `claudeAiOauth.accessToken` (`claude`) or `tokens.access_token` (`codex`), parsed in place from the
   zeroed buffer; a missing or non-string token is `TokenMissing`. The refresh token never leaves core-agents.
-- Secret: zeroed on drop, `Debug` is `[redacted]`, no `Display`, `Serialize` or `Clone`; never logged, never in argv,
-  a child's environment or a protocol type.
+- Account id (0176 A1): `Credential::account_id()` is `tokens.account_id` for `codex`, read the same way, for the
+  `ChatGPT-Account-Id` header only; `None` for other kinds or when the key is missing or null. A present value that is
+  not a plain non-empty string is `AccountIdInvalid`.
+- Secret: `Credential::token()` and `account_id()` are `Secret`s: zeroed on drop, `Debug` is `[redacted]`, no
+  `Display`, `Serialize` or `Clone`; never logged, never in argv, a child's environment or a protocol type.
 
 ## Session record (`AgentSession`)
 
