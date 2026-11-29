@@ -204,6 +204,11 @@ pub fn no_project_branch_pill() -> BranchPill {
     }
 }
 
+/// The branch popover's line naming where new worktrees go: the project's workspaces root, when it has one.
+pub fn worktree_location_hint(workspaces_root: &str) -> Option<String> {
+    non_empty(workspaces_root).map(|root| format!("New worktrees go in {root}."))
+}
+
 /// What the service offers for a derived name (decision 0111): a free name when the derived one is taken
 /// (`workspace-unique-name/1`), and a rename of it later (`workspace-rename/1`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -569,6 +574,15 @@ mod tests {
         assert_eq!(branch_pill(&details, Some("main")).detail, "from main");
         details.base = " develop ".into();
         assert_eq!(branch_pill(&details, Some("main")).detail, "from develop");
+    }
+
+    #[test]
+    fn the_popover_names_the_projects_workspaces_root_and_no_other_folder() {
+        assert_eq!(worktree_location_hint("  "), None);
+        assert_eq!(
+            worktree_location_hint(" /repos/app/.worktrees ").as_deref(),
+            Some("New worktrees go in /repos/app/.worktrees.")
+        );
     }
 
     #[test]

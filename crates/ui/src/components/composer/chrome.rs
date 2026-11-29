@@ -168,9 +168,17 @@ impl Composer {
         }
     }
 
-    /// The reason a send failed; the draft stays in the composer.
+    /// The reason a send failed; the draft stays in the composer. A new reason drops the action of the one before.
     pub fn set_error(&mut self, reason: Option<SharedString>, cx: &mut Context<Self>) {
         self.error = reason;
+        self.error_action = None;
+        cx.notify();
+    }
+
+    /// The action beside the send error's Retry, such as opening the setting that caused it. Pressing it emits
+    /// `ComposerEvent::ErrorAction`; set it after `set_error`, which clears it.
+    pub fn set_error_action(&mut self, label: Option<SharedString>, cx: &mut Context<Self>) {
+        self.error_action = label;
         cx.notify();
     }
 
@@ -558,6 +566,7 @@ impl Composer {
         let p = cx.theme().palette;
         self.error.as_ref().map(|reason| {
             let composer = cx.entity();
+            let action_composer = composer.clone();
             div()
                 .debug_selector(|| "composer-error".into())
                 .flex()
@@ -579,12 +588,35 @@ impl Composer {
                         .child(format!("Message not sent: {reason}")),
                 )
                 .child(
-                    Button::new("composer-retry", "Retry")
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_, cx| {
-                            composer.update(cx, |_, cx| cx.emit(ComposerEvent::RetrySend));
-                        }),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_2))
+                        .when_some(self.error_action.clone(), |row, label| {
+                            let action = action_composer.clone();
+                            row.child(
+                                div()
+                                    .debug_selector(|| "composer-error-action".into())
+                                    .child(
+                                        Button::new("composer-error-action", label)
+                                            .variant(ButtonVariant::Secondary)
+                                            .size(ButtonSize::Compact)
+                                            .on_click(move |_, cx| {
+                                                action.update(cx, |_, cx| {
+                                                    cx.emit(ComposerEvent::ErrorAction)
+                                                });
+                                            }),
+                                    ),
+                            )
+                        })
+                        .child(
+                            Button::new("composer-retry", "Retry")
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Compact)
+                                .on_click(move |_, cx| {
+                                    composer.update(cx, |_, cx| cx.emit(ComposerEvent::RetrySend));
+                                }),
+                        ),
                 )
                 .into_any_element()
         })

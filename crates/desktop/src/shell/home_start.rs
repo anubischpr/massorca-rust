@@ -34,7 +34,7 @@ use crate::model::home_start::{
     NEW_WORKTREE_REASON, NO_PROJECT_NEEDS_SERVICE, NO_WORKTREE_REASON, NameOffers,
     WorkspaceDetails, branch_pill, create_params, folder_start_workspace, home_choice,
     home_start_params, in_place_branch_pill, name_is_derived, no_project_branch_pill,
-    no_project_start_params,
+    no_project_start_params, worktree_location_hint,
 };
 use crate::model::service_view::LOCAL_HOST;
 use crate::model::start_page::{StartMode, StartingSession, TERMINAL_NOTE};
@@ -52,6 +52,8 @@ pub(super) struct HomeFrame {
     pub no_project: bool,
     /// The project's base branch, which a new worktree starts from when the branch menu names none.
     pub project_base: Option<String>,
+    /// The project's workspaces root, where its new worktrees go; `None` with no project.
+    pub workspaces_root: Option<String>,
     /// The start in flight from this page, shown under the composer.
     pub starting: Option<String>,
     pub mode: StartMode,
@@ -237,15 +239,7 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
             })
             .into_any_element()
         };
-        let body = branch_popover(
-            &frame.details,
-            &frame.branches,
-            frame.project_base.as_deref(),
-            frame.shell.clone(),
-            &theme,
-            frame.in_place_offered,
-            cx,
-        );
+        let body = branch_popover(&frame, &theme, cx);
         let dismiss = frame.shell.clone();
         Popover::new("home-start-branch-menu", trigger)
             .open(frame.details.branch_menu && !off)
@@ -302,15 +296,14 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
 
 /// The branch popover (D-AG-01): the "New worktree" switch, which stays on, and the branch row, a search over the
 /// project's branches that picks the base the new worktree starts from. A blank base takes the project's.
-fn branch_popover(
-    details: &HomeDetails,
-    branches: &[String],
-    project_base: Option<&str>,
-    shell: WeakEntity<Shell>,
-    theme: &Theme,
-    in_place_offered: bool,
-    cx: &App,
-) -> impl IntoElement {
+fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> impl IntoElement {
+    let (details, branches) = (&frame.details, frame.branches.as_slice());
+    let project_base = frame.project_base.as_deref();
+    let (shell, in_place_offered) = (frame.shell.clone(), frame.in_place_offered);
+    let location = frame
+        .workspaces_root
+        .as_deref()
+        .and_then(worktree_location_hint);
     let p = &theme.palette;
     let query = details.search.read(cx).text().to_lowercase();
     let picked = details
@@ -401,6 +394,14 @@ fn branch_popover(
                         .text_color(p.text.secondary)
                         .child(format!("Branch: {current}")),
                 )
+                .when_some(location, |column, hint| {
+                    column.child(
+                        div()
+                            .text_style(TYPE_CAPTION)
+                            .text_color(p.text.secondary)
+                            .child(hint),
+                    )
+                })
                 .child(details.search.clone())
                 .child(
                     div()
@@ -530,22 +531,23 @@ impl Shell {
     pub(super) fn home_frame(&mut self, cx: &mut Context<Self>) -> Option<HomeFrame> {
         self.service.as_ref()?;
         let composer = self.start_composer(HOME_START, cx);
-        let (project, project_base, no_project, folder) = {
+        let (project, project_base, workspaces_root, no_project, folder) = {
             let projects = &self.store.read(cx).state().projects;
             match home_choice(projects, self.home_project.as_ref()) {
                 Some(ProjectChoice::NoProject) => {
-                    (Some(NO_PROJECT_LABEL.to_owned()), None, true, false)
+                    (Some(NO_PROJECT_LABEL.to_owned()), None, None, true, false)
                 }
                 Some(ProjectChoice::Project(id)) => match projects.iter().find(|p| p.id == id) {
                     Some(project) => (
                         Some(project.name.clone()),
                         project.base_ref.clone(),
+                        Some(project.workspaces_root.clone()),
                         false,
                         matches!(project.kind, ProjectKind::Folder),
                     ),
-                    None => (None, None, false, false),
+                    None => (None, None, None, false, false),
                 },
-                None => (None, None, false, false),
+                None => (None, None, None, false, false),
             }
         };
         let branches = self.home_branch_list(project_base.as_deref(), cx);
@@ -559,6 +561,7 @@ impl Shell {
             project,
             no_project,
             project_base,
+            workspaces_root,
             starting,
             mode: self.start_mode(HOME_START, cx),
             profile_unsafe: self.profile_unsafe,

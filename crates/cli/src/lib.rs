@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod agent_accounts;
+pub mod agent_accounts_electron;
 pub mod agent_context;
 pub mod agent_credentials;
 pub mod agent_hook;

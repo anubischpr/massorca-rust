@@ -200,7 +200,8 @@ impl RemoveFlow {
             | Refusal::IgnoredFiles
             | Refusal::Orphan
             | Refusal::Locked { .. }
-            | Refusal::MainWorktree { .. } => RemoveStage::Refused {
+            | Refusal::MainWorktree { .. }
+            | Refusal::PathTooLong { .. } => RemoveStage::Refused {
                 message: refusal.message(),
             },
             // The call itself failed; the dialog stays and shows why.
