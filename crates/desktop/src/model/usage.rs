@@ -155,7 +155,7 @@ fn window_rank(kind: WindowKind) -> u8 {
 }
 
 /// The percent a ring draws: the 5-hour window's when the vendor recorded it, else the weekly one's. A missing percent is
-/// unknown, never zero.
+/// unknown, never zero. Named windows are not skipped yet: the protocol has no name field until part 2b.
 fn percent_of(account: &AccountUsage) -> Option<u8> {
     let used = |kind: WindowKind| {
         account
@@ -370,6 +370,16 @@ mod tests {
         );
         assert!(limited.limited);
         assert_eq!(window_line(&session(None, None), NOW).value, "Not reported");
+    }
+
+    #[test]
+    fn a_reading_above_100_percent_keeps_its_figure_and_is_over_the_limit() {
+        let mut claude = account("claude", "a-1", UsageState::Ok);
+        claude.windows = vec![session(Some(104.0), None)];
+        assert_eq!(status_of(&claude), UsageStatus::Percent(104));
+        let line = window_line(&session(Some(104.0), None), NOW);
+        assert_eq!(line.percent, Some(104.0));
+        assert_eq!(line.value, "104 % used");
     }
 
     #[test]
