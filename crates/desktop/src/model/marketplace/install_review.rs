@@ -144,8 +144,9 @@ pub(super) mod tests {
                 state: CliPlanState::WillRun {
                     command: vec![
                         "winget".to_owned(),
-                        "install".to_owned(),
+                        "--id".to_owned(),
                         "Anthropic.ClaudeCode".to_owned(),
+                        "-e".to_owned(),
                     ],
                     runs_package_scripts: false,
                 },
@@ -242,7 +243,7 @@ pub(super) mod tests {
             ReviewOutcome::Install {
                 title: "Install Claude".to_owned(),
                 sentence: "MassOrca will install Claude on this computer.".to_owned(),
-                command: "winget install Anthropic.ClaudeCode".to_owned(),
+                command: "winget --id Anthropic.ClaudeCode -e".to_owned(),
             }
         );
         assert_eq!(outcome.button(), "Install");

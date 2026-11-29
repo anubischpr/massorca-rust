@@ -219,7 +219,7 @@ mod tests {
             "Files (read): Reads the project.",
             "Agent claude starts: claude --json",
             "Agent claude keeps its sign-in in: .claude/.credentials.json",
-            "claude: this vendor command runs: winget install Anthropic.ClaudeCode. It installs the vendor's current release; the version is not pinned.",
+            "claude: this vendor command runs: winget --id Anthropic.ClaudeCode -e. It installs the vendor's current release; the version is not pinned.",
             "Verify after the install: claude --version",
             "Uninstall command: winget uninstall Anthropic.ClaudeCode",
             "Package SHA-256: abc123",
