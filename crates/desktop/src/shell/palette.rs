@@ -6,8 +6,8 @@ use super::actions::{PaletteDown, PaletteUp};
 use super::rail::agent_kind;
 use super::sidebar_rows::glyph_state;
 use crate::model::palette::{
-    PaletteAction, PaletteGroup, PaletteItem, PaletteMatch, PaletteMode, PaletteModel,
-    highlight_ranges,
+    PaletteAction, PaletteGroup, PaletteItem, PaletteMatch, PaletteMode, PaletteModel, Trailing,
+    highlight_ranges, trailing_of,
 };
 use gpui::{
     AnyElement, Context, Div, Entity, HighlightStyle, IntoElement, MouseButton, MouseDownEvent,
@@ -253,31 +253,42 @@ fn title(item: &PaletteItem, found: &PaletteMatch, theme: &Theme) -> impl IntoEl
         .child(StyledText::new(item.title.clone()).with_highlights(runs))
 }
 
-/// A session's state word and glyph at the trailing edge, or a command's shortcut (A13, D-CP-01).
-/// "Waiting for you" is drawn in the waiting colour.
+/// A row's trailing edge (CommandPalette, A13): a session's state word, or how long ago it last reported activity; a
+/// command's shortcut.
 fn trailing(item: &PaletteItem, theme: &Theme) -> Option<AnyElement> {
-    if let Some(state) = item.state {
-        let glyph = glyph_state(state);
-        let word = match glyph {
-            GlyphState::Waiting => theme.palette.agent.waiting,
-            _ => theme.palette.text.secondary,
-        };
-        return Some(
+    match trailing_of(item, crate::model::usage::now_ms()) {
+        Trailing::State(state) => Some(state_word(state, theme)),
+        Trailing::Ago(text) => Some(
             div()
-                .flex()
-                .flex_row()
                 .flex_none()
-                .items_center()
-                .gap(px(SPACE_1))
                 .text_style(TYPE_CAPTION)
-                .text_color(word)
-                .child(AgentStatus::new(glyph).size(AgentStatusSize::XSmall))
-                .child(glyph.label())
+                .text_color(theme.palette.text.secondary)
+                .child(text)
                 .into_any_element(),
-        );
+        ),
+        Trailing::Shortcut(shortcut) => Some(Kbd::new(shortcut).into_any_element()),
+        Trailing::Nothing => None,
     }
-    item.shortcut
-        .map(|shortcut| Kbd::new(shortcut).into_any_element())
+}
+
+/// A session's state word and glyph; "Waiting for you" is drawn in the waiting colour.
+fn state_word(state: crate::model::shell::AgentState, theme: &Theme) -> AnyElement {
+    let glyph = glyph_state(state);
+    let word = match glyph {
+        GlyphState::Waiting => theme.palette.agent.waiting,
+        _ => theme.palette.text.secondary,
+    };
+    div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap(px(SPACE_1))
+        .text_style(TYPE_CAPTION)
+        .text_color(word)
+        .child(AgentStatus::new(glyph).size(AgentStatusSize::XSmall))
+        .child(glyph.label())
+        .into_any_element()
 }
 
 /// The 2 px accent bar on the active row's left edge.

@@ -36,6 +36,7 @@ fn session(ws: Ws, id: &str, title: &str, agent: Agent, state: AgentState) -> Se
         can_bring_back: false,
         unread: false,
         archived: false,
+        last_activity_ms: None,
         children: Vec::new(),
     }
 }

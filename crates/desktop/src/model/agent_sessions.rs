@@ -111,6 +111,7 @@ fn session_row(
         id: session.id.clone(),
         title: title_of(session, workspace),
         archived: session.archived,
+        last_activity_ms: session.activity.as_ref().map(|activity| activity.at_ms),
         agent: agent_of_kind(&session.kind),
         state: status,
         workspace_id: session.workspace_id.clone(),

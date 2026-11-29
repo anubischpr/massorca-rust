@@ -64,6 +64,9 @@ pub struct SessionRow {
     pub unread: bool,
     /// The session is archived (decision 0163): the Sidebar and the palette leave it out until Show archived is on.
     pub archived: bool,
+    /// When the agent last reported activity (`activity.at_ms`), in ms since the Unix epoch; None before its first
+    /// report. The palette shows how long ago (CommandPalette, A13).
+    pub last_activity_ms: Option<i64>,
     /// Child sessions, shown indented under the parent (A83 to A85).
     pub children: Vec<SessionRow>,
 }

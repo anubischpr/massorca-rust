@@ -349,6 +349,7 @@ mod tests {
             can_bring_back: false,
             unread: false,
             archived: false,
+            last_activity_ms: None,
             children: Vec::new(),
         }
     }
