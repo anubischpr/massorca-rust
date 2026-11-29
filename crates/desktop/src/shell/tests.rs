@@ -346,6 +346,30 @@ fn f6_moves_focus_through_the_frame_and_shift_f6_steps_back(cx: &mut TestAppCont
     assert!(zone_has_focus(&shell, cx, Zone::TitleBar));
 }
 
+fn rail_item_has_focus(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> bool {
+    cx.update(|window, cx| shell.read(cx).rail.focus_target().is_focused(window))
+}
+
+#[gpui::test]
+fn tab_moves_focus_from_the_rail_to_the_next_tab_stop(cx: &mut TestAppContext) {
+    setup(cx);
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+    });
+    draw(cx);
+    cx.simulate_keystrokes("f6");
+    draw(cx);
+    cx.simulate_keystrokes("f6");
+    draw(cx);
+    assert!(rail_item_has_focus(&shell, cx));
+    press_key(cx, "tab");
+    draw(cx);
+    assert!(
+        !rail_item_has_focus(&shell, cx),
+        "Tab moves focus past the rail"
+    );
+}
+
 #[gpui::test]
 fn escape_closes_a_region_overlay_opened_on_a_narrow_window(cx: &mut TestAppContext) {
     setup(cx);
