@@ -6,6 +6,7 @@ use massorca_protocol::methods::projects::{
     ProjectSetBaseParams, ProjectTrustScriptParams, ProjectUpdateParams,
 };
 use massorca_protocol::methods::workspaces::WorkspaceListParams;
+use massorca_protocol::{capabilities, codes};
 
 use crate::args::{ProjectAddArgs, ProjectCommand};
 use crate::connect::connect;
@@ -99,15 +100,26 @@ pub async fn execute(
             project,
             icon,
             clear_icon,
+            refresh_icon,
         } => {
             let project = paths.selector(&project)?;
+            if refresh_icon {
+                require_refresh_capability(&client.welcome().capabilities)?;
+            }
             let icon = match (icon, clear_icon) {
                 (Some(spec), _) => Some(Some(project_icon::parse(&spec, &paths)?)),
                 (None, true) => Some(None),
                 (None, false) => None,
             };
             let updated: Project = client
-                .call(projects::UPDATE, &ProjectUpdateParams { project, icon })
+                .call(
+                    projects::UPDATE,
+                    &ProjectUpdateParams {
+                        project,
+                        icon,
+                        refresh_icon,
+                    },
+                )
                 .await?;
             output.success(&updated, &[workspace_text::project_icon_line(&updated)]);
         }
@@ -159,6 +171,24 @@ pub async fn execute(
         }
     }
     Ok(())
+}
+
+/// Refuses a service that does not offer `project-icon-refresh/1`: an older one would ignore `--refresh-icon` and keep the icon.
+fn require_refresh_capability(offered: &[String]) -> Result<(), CliError> {
+    if offered
+        .iter()
+        .any(|name| name == capabilities::PROJECT_ICON_REFRESH)
+    {
+        return Ok(());
+    }
+    Err(CliError::new(
+        codes::SERVICE_CAPABILITY_MISSING,
+        format!(
+            "the service does not offer {}, so it predates --refresh-icon; restart it so it runs this version of MassOrca",
+            capabilities::PROJECT_ICON_REFRESH
+        ),
+        exit::ERROR,
+    ))
 }
 
 fn scripts_params(
