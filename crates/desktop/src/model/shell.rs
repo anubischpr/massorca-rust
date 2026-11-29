@@ -174,6 +174,10 @@ pub struct UsageModel {
     pub read_text: String,
     /// Why the last read failed; the ring then holds no numbers.
     pub error: Option<String>,
+    /// The plan name, shown in the popover header only when the provider reports one.
+    pub plan: Option<String>,
+    /// How long ago the host was last heard from, when the host is unreachable: its last values show as last known.
+    pub last_known: Option<String>,
 }
 
 /// The account a usage ring reads, by agent kind and account id.
@@ -184,14 +188,16 @@ pub struct UsageAccount {
 }
 
 /// One limit window of an account, as the usage popover lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UsageWindowLine {
-    /// The window's name, such as "5-hour" or "Weekly".
+    /// The window's name, such as "5-hour window" or "Weekly window".
     pub title: String,
     /// What the window holds: "62 % used", "1.2 M tokens", or "Not reported".
     pub value: String,
-    /// When the window resets, such as "resets in 2 h"; empty when unknown.
+    /// When the window resets, such as "Resets in 2 h 10 min"; empty when unknown.
     pub resets: String,
+    /// The percentage the vendor recorded, unclamped (above 100 is over the limit); `None` when unknown.
+    pub percent: Option<f32>,
     /// The vendor reports the limit as reached in this window.
     pub limited: bool,
 }
@@ -209,6 +215,8 @@ impl UsageModel {
             windows: Vec::new(),
             read_text: String::new(),
             error: None,
+            plan: None,
+            last_known: None,
         }
     }
 }

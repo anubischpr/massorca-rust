@@ -57,31 +57,46 @@ pub fn status_of(account: &AccountUsage) -> UsageStatus {
     }
 }
 
-/// One window's line in the popover: its name, what it holds, and when it resets.
+/// One window's line in the popover: its name, what it holds, its percentage and when it resets.
 pub fn window_line(window: &UsageWindow, now_ms: i64) -> UsageWindowLine {
     let title = match window.window {
-        WindowKind::Session if window.window_minutes == Some(300) => "5-hour".to_owned(),
-        WindowKind::Session => "Session".to_owned(),
-        WindowKind::Weekly => "Weekly".to_owned(),
-        WindowKind::Unknown => "Limit".to_owned(),
+        WindowKind::Session if window.window_minutes == Some(300) => "5-hour window".to_owned(),
+        WindowKind::Session => "Session window".to_owned(),
+        WindowKind::Weekly => "Weekly window".to_owned(),
+        WindowKind::Unknown => "Limit window".to_owned(),
     };
-    let value = match (window.used_percent, window.tokens) {
-        (Some(percent), _) if percent.is_finite() => {
-            format!("{} % used", percent.clamp(0.0, 100.0).round() as u64)
-        }
-        (_, Some(tokens)) => tokens_text(tokens),
-        _ => "Not reported".to_owned(),
+    let percent = window
+        .used_percent
+        .filter(|percent| percent.is_finite())
+        .map(|percent| percent.max(0.0) as f32);
+    let value = match (percent, window.tokens) {
+        (Some(percent), _) => format!("{} % used", percent.round() as u64),
+        (None, Some(tokens)) => tokens_text(tokens),
+        (None, None) => "Not reported".to_owned(),
     };
     let resets = match window.resets_at_ms {
-        Some(at) if at > now_ms => format!("resets in {}", span_text(at - now_ms)),
+        Some(at) if at > now_ms => resets_text(at, now_ms),
         _ => String::new(),
     };
     UsageWindowLine {
         title,
         value,
         resets,
+        percent,
         limited: window.limited,
     }
+}
+
+/// When a window resets: "Resets in 2 h 10 min", or "Resets Monday 09:00" when it is more than a day away.
+fn resets_text(at: i64, now_ms: i64) -> String {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    if at - now_ms > DAY_MS
+        && let Ok(when) = jiff::Timestamp::from_millisecond(at)
+    {
+        let local = when.to_zoned_datetime(jiff::tz::TimeZone::system());
+        return format!("Resets {}", local.strftime("%A %H:%M"));
+    }
+    format!("Resets in {}", span_text(at - now_ms))
 }
 
 /// How long a span of milliseconds reads, in its largest whole unit: "45 min", "2 h", "1 h 30 min", "3 days".
@@ -130,6 +145,15 @@ pub fn now_ms() -> i64 {
     i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// The order of a reading's windows in the popover and the ring: the 5-hour session, then the weekly, then the rest (A102).
+fn window_rank(kind: WindowKind) -> u8 {
+    match kind {
+        WindowKind::Session => 0,
+        WindowKind::Weekly => 1,
+        WindowKind::Unknown => 2,
+    }
+}
+
 /// The percent a ring draws: the 5-hour window's when the vendor recorded it, else the weekly one's. A missing percent is
 /// unknown, never zero.
 fn percent_of(account: &AccountUsage) -> Option<u8> {
@@ -141,9 +165,7 @@ fn percent_of(account: &AccountUsage) -> Option<u8> {
             .and_then(|window| window.used_percent)
     };
     let percent = used(WindowKind::Session).or_else(|| used(WindowKind::Weekly))?;
-    percent
-        .is_finite()
-        .then(|| percent.clamp(0.0, 100.0).round() as u8)
+    percent.is_finite().then(|| percent.max(0.0).round() as u8)
 }
 
 /// One account's ring, with its windows and times, in the order the service lists the accounts.
@@ -174,9 +196,10 @@ fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
         kind: account.kind.clone(),
         account: account.account.clone(),
     });
-    ring.windows = account
-        .windows
-        .iter()
+    let mut windows: Vec<&UsageWindow> = account.windows.iter().collect();
+    windows.sort_by_key(|window| window_rank(window.window));
+    ring.windows = windows
+        .into_iter()
         .map(|window| window_line(window, now_ms))
         .collect();
     ring.read_text = account
@@ -324,12 +347,12 @@ mod tests {
         );
         assert_eq!(lines[0].status, UsageStatus::NotReported);
         assert_eq!(lines[0].read_text, "3 min ago");
-        assert_eq!(lines[0].windows[0].title, "5-hour");
+        assert_eq!(lines[0].windows[0].title, "5-hour window");
         assert_eq!(lines[0].windows[0].value, "1.2 M tokens");
-        assert_eq!(lines[0].windows[0].resets, "resets in 2 h");
-        assert_eq!(lines[0].windows[1].title, "Weekly");
+        assert_eq!(lines[0].windows[0].resets, "Resets in 2 h");
+        assert_eq!(lines[0].windows[1].title, "Weekly window");
         assert_eq!(lines[0].windows[1].value, "9.0 M tokens");
-        assert_eq!(lines[0].windows[1].resets, "resets in 3 days");
+        assert!(lines[0].windows[1].resets.starts_with("Resets "));
         assert_eq!((lines[1].agent, lines[1].slot), (Agent::Codex, 2));
         assert_eq!(lines[1].status, UsageStatus::NotReported);
     }
