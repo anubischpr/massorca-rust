@@ -54,14 +54,29 @@ printf 'MASSORCA_E2E_TERMINAL=%s\n' "$terminal_id" >> "$GITHUB_ENV"
 agent_dir="$root/e2e-agent"
 mkdir -p "$agent_dir" "$home/profiles/$PROFILE/agents/kinds"
 cat > "$home/profiles/$PROFILE/agents/kinds/e2e-shell.json" <<'JSON'
-{"id":"e2e-shell","name":"E2E shell","icon":"bot","program":["sh"],"prompt":{"mode":"argv"},"status":{"mechanism":"env-command","events":{"stop":"done"}}}
+{"id":"e2e-shell","name":"E2E shell","icon":"bot","program":["sh","-c","while :; do echo e2e-session-alive; sleep 3; done"],"prompt":{"mode":"argv"},"status":{"mechanism":"env-command","events":{"stop":"done"}}}
 JSON
 agent_project_id="$("$bin" --json project add "$agent_dir" --folder --name e2e-agent | jq -r '.result.id')"
 test -n "$agent_project_id"
 agent_workspace_id="$("$bin" --json workspace create "$agent_project_id" e2e-agent | jq -r '.result.id')"
 test -n "$agent_workspace_id"
-session_id="$("$bin" --json agent start e2e-shell --workspace e2e-agent --title e2e-session | jq -r '.result.id')"
+session="$("$bin" --json agent start e2e-shell --workspace e2e-agent --title e2e-session)"
+session_id="$(jq -r '.result.id' <<<"$session")"
 test -n "$session_id"
+session_terminal="$(jq -r '.result.terminal_id // empty' <<<"$session")"
+test -n "$session_terminal"
+# The session prints a line every few seconds, so the phone's read-only view gets live output and does not hang on its
+# one snapshot. Its first line is on the host's screen before the flow starts.
+for _ in $(seq 1 30); do
+  if "$bin" --json terminal screen "$session_terminal" | jq -e '.result.lines | any(test("e2e-session-alive"))' >/dev/null; then
+    break
+  fi
+  sleep 1
+done
+"$bin" --json terminal screen "$session_terminal" | jq -e '.result.lines | any(test("e2e-session-alive"))' >/dev/null
+# A failed flow keeps the server's text of this session's terminal too.
+printf 'MASSORCA_E2E_SESSION_TERMINAL=%s
+' "$session_terminal" >> "$GITHUB_ENV"
 # The routine is due on the 28th at 23:59 UTC, so no run starts while the flow is on screen.
 team_id="$("$bin" --json team create e2e-team | jq -r '.result.id')"
 test -n "$team_id"
