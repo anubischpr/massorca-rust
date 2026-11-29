@@ -57,13 +57,19 @@ reinstall does not go through removal.
    Gentle Shell qualifies: Claude Code and Codex (`npm uninstall -g`), and Git, GitHub CLI and Node.js (`winget`, `brew`),
    keep the uninstall-then-install path, which keeps their user config. Remaining: an explicit manifest field would be
    clearer than comparing the update and install commands; it needs `crates/ext-package/**` in the surface.
-   Removing Gentle Shell as a package still runs `self-uninstall --yes`, which deletes its isolated home and config. That
-   is outside the reinstall decision and is not changed here.
+   Its removal does not run `self-uninstall` either (decision 6).
 4. **kept_version.** A `reinstall` run is skipped when the kept version is looked up
    (`crates/desktop/src/model/marketplace/run_log.rs`). Remaining, not changed here: `program_update` logs an `update` run
    with from equal to to, so `kept_version` can offer a rollback to the current version after a program update.
 5. **Build.** Checks run in one batched background script on the shared `target-usage` directory; a third build folder is
    not allowed. Only the changed crates are built and tested (`-p`), and clippy runs with `-p` only.
+6. **Gentle Shell removal keeps user data.** The row says "keeping user data", so removing the package runs
+   `npm uninstall -g gentle-pi`, which removes the program only. It never runs `self-uninstall`, which deletes the
+   isolated home and the launcher config by default, with no flag to keep them. This replaces the removal 0164 set.
+   The isolated home (`~/.gentle-shell/agent`) and the launcher config (`~/.gentle-shell/config.json`) stay in place.
+   The test `crates/cli/tests/extension_gentle_shell_removal.rs` checks the command and that the seeded files survive.
+7. **Marketplace reinstall button: out of scope.** The desktop session owns the Marketplace UI and makes that call. The CLI
+   is this row's entry point.
 
 ## Alternatives
 
@@ -75,8 +81,8 @@ reinstall does not go through removal.
 ## Consequences
 
 - A reinstall runs the manifest's uninstall and install commands, so a package whose uninstall deletes user data would
-  reinstall with that loss. The over-install path avoids that for Gentle Shell. Its removal still deletes its isolated home
-  and config (decision 3).
+  reinstall with that loss. The over-install path avoids that for Gentle Shell, and its removal keeps its home and config
+  (decision 6).
 - Gentle Shell's `update` makes program update available for it, as an install over the existing install.
 - Antigravity has no vendor uninstaller. Its uninstall removes the one binary its installer wrote, following the vendor's
   own manual hint.
@@ -85,4 +91,4 @@ reinstall does not go through removal.
   not count it as a kept version.
 - An older build cannot read a run log that holds a `reinstall` run. It reads the log as empty, and its next run rewrites
   the file, so downgrading loses the history.
-- The Marketplace does not offer reinstall yet. The CLI is the entry point in this change.
+- The Marketplace does not offer reinstall. That is out of scope for this row (decision 7); the CLI is the entry point.

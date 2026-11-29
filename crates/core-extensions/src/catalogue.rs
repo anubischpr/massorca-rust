@@ -172,10 +172,10 @@ mod tests {
         }
     }
 
-    /// The Gentle Shell package installs with npm and uninstalls through its own CLI (decision 0164): the vendor's
-    /// `self-uninstall` removes its data and the npm package, and MassOrca runs it only for a CLI it installed.
+    /// The Gentle Shell package installs and uninstalls with npm (decision 0155): its `self-uninstall` would delete its
+    /// isolated home and launcher config, so removal leaves them in place.
     #[test]
-    fn the_gentle_shell_package_uninstalls_through_its_own_cli() {
+    fn the_gentle_shell_package_uninstalls_with_npm_and_keeps_its_home() {
         use massorca_ext_package::manifest::agent::CliOs;
 
         let bytes = find("massorca.gentle-shell")
@@ -198,10 +198,7 @@ mod tests {
                 .iter()
                 .find(|step| step.os == os)
                 .expect("an uninstall step");
-            assert_eq!(
-                uninstall.command,
-                ["gentle-shell", "self-uninstall", "--yes"]
-            );
+            assert_eq!(uninstall.command, ["npm", "uninstall", "-g", "gentle-pi"]);
         }
     }
 
