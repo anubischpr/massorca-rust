@@ -121,6 +121,8 @@ const session: Rust.AgentSessionSummary = {
   title: 'Fix login',
   activityState: 'working',
   executionState: 'running',
+  terminalId: 'term-1',
+  createdAtMs: 5n,
   updatedAtMs: 7n,
 };
 
@@ -232,6 +234,8 @@ class FakeHost implements RustHost {
   readonly gitStatusArgs: string[] = [];
   readonly gitWatchArgs: string[] = [];
   readonly agentWatchArgs: (string | undefined)[] = [];
+  readonly agentSessionArgs: (string | undefined)[] = [];
+  readonly agentReads: string[] = [];
   /** The routine calls in order, as `verb team routine`. */
   readonly routineCalls: string[] = [];
   readonly gitWatches: ScriptedWatch<RustGitEvent>[] = [];
@@ -331,6 +335,18 @@ class FakeHost implements RustHost {
     return this.agentWatches.shift() ?? new ScriptedWatch<RustAgentEvent>([]);
   }
 
+  async agentSessions(workspace: string | undefined): Promise<Rust.AgentSessionSummary[]> {
+    this.failures.check('agentSessions');
+    this.agentSessionArgs.push(workspace);
+    return [session];
+  }
+
+  async agentSession(id: string): Promise<Rust.AgentSessionSummary> {
+    this.failures.check('agentSession');
+    this.agentReads.push(id);
+    return { ...session, id };
+  }
+
   async attachTerminal(terminal: string, cols: number, rows: number): Promise<RustTerminalView> {
     this.failures.check('attachTerminal');
     this.attachArgs.push([terminal, cols, rows]);
@@ -423,6 +439,53 @@ async function drain<E>(next: () => Promise<E | null>): Promise<E[]> {
 }
 
 describe('createNativeBinding', () => {
+  it('lists the agent sessions of a host, or of one workspace, in the app shape with their terminal', async () => {
+    const { binding, client } = harness();
+    const host = await binding.connect('home-pc');
+
+    const listed = await host.agentSessions('ws-1');
+
+    expect(client.host.agentSessionArgs).toEqual(['ws-1']);
+    expect(listed).toEqual([
+      {
+        id: 's-1',
+        kind: 'claude',
+        workspaceId: 'ws-1',
+        title: 'Fix login',
+        activityState: 'working',
+        executionState: 'running',
+        terminalId: 'term-1',
+        createdAtMs: 5n,
+        updatedAtMs: 7n,
+      },
+    ]);
+  });
+
+  it('reads one agent session by its id', async () => {
+    const { binding, client } = harness();
+    const host = await binding.connect('home-pc');
+
+    const read = await host.agentSession('s-9');
+
+    expect(client.host.agentReads).toEqual(['s-9']);
+    expect(read.id).toBe('s-9');
+  });
+
+  it('turns a host without the agents capability into its own error, naming the capability', async () => {
+    const { binding, failures } = harness();
+    const host = await binding.connect('home-pc');
+    const message = 'home-pc needs a newer MassOrca to show agent sessions.';
+    failures.fail('agentSessions', generated('CapabilityMissing', { message, capability: 'agents/1' }));
+
+    const error = await host.agentSessions(undefined).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+
+    expect(error).toBeInstanceOf(FfiException);
+    expect((error as FfiException).error).toEqual({ tag: 'CapabilityMissing', message, capability: 'agents/1' });
+  });
+
   it('creates the client with the device name and app version it is given', () => {
     const { client } = harness();
 

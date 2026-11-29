@@ -3,6 +3,7 @@
 
 uniffi::setup_scaffolding!();
 
+mod agent_sessions;
 mod agent_watch;
 mod error;
 mod git_status;

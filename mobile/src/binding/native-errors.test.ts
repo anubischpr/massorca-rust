@@ -24,6 +24,11 @@ const cases: [string, Record<string, unknown>, FfiError][] = [
   ['HostNotFound', { message: 'No such host.' }, { tag: 'HostNotFound', message: 'No such host.' }],
   ['InvalidHostName', { message: 'Bad name.' }, { tag: 'InvalidHostName', message: 'Bad name.' }],
   [
+    'CapabilityMissing',
+    { message: 'Needs a newer MassOrca.', capability: 'agents/1' },
+    { tag: 'CapabilityMissing', message: 'Needs a newer MassOrca.', capability: 'agents/1' },
+  ],
+  [
     'Remote',
     { code: 'workspace.not_found', message: 'No such workspace.' },
     { tag: 'Remote', code: 'workspace.not_found', message: 'No such workspace.' },
