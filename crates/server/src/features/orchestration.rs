@@ -7,13 +7,15 @@ use massorca_core_store::{
     OrchestrationRunRow, OrchestrationTaskRow, Store, new_id, now_ms,
 };
 use massorca_protocol::methods::orchestration::{
-    self, OrchestrationRun, RequestReceipt, RequestShowParams, RequestState, ResetCounts,
-    ResetParams, ResetResult, ResetScope, RunCreateParams, RunCurrentParams, RunDetails, RunList,
-    RunMutation, RunRef, RunSelector, RunTask, RunTaskCreateParams, RunTaskList, RunTaskListParams,
-    RunTaskMutation, RunTaskStatus, RunTaskUpdateParams, RunUseParams,
+    self, MAX_BODY_LEN, MAX_REQUEST_ID_LEN, MAX_TITLE_LEN, OrchestrationRun, RequestReceipt,
+    RequestShowParams, RequestState, ResetCounts, ResetParams, ResetResult, ResetScope,
+    RunCreateParams, RunCurrentParams, RunDetails, RunList, RunMutation, RunRef, RunSelector,
+    RunTask, RunTaskCreateParams, RunTaskList, RunTaskListParams, RunTaskMutation, RunTaskStatus,
+    RunTaskUpdateParams, RunUseParams,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
@@ -72,13 +74,20 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
     ])
 }
 
-/// The caller's request id, or a fresh one; a blank id is refused, as `workspace.create` refuses it.
+/// The caller's request id, or a fresh one; a blank or overlong id is refused.
 fn request_id_of(request_id: Option<String>) -> Result<String, ErrorBody> {
     match request_id {
         Some(id) if id.trim().is_empty() => Err(invalid("request id must not be empty")),
-        Some(id) => Ok(id),
+        Some(id) => capped(id, MAX_REQUEST_ID_LEN, "request id"),
         None => Ok(new_id()),
     }
+}
+
+fn capped(text: String, max: usize, what: &str) -> Result<String, ErrorBody> {
+    if text.chars().count() > max {
+        return Err(invalid(format!("{what} is longer than {max} characters")));
+    }
+    Ok(text)
 }
 
 /// A terminal the host knows, live or exited; a coordinator binds the terminal it runs in.
@@ -95,29 +104,115 @@ fn known_terminal(ctx: &RequestCtx, terminal: Option<String>) -> Result<Option<S
     Ok(Some(terminal))
 }
 
-/// Applies `change` once per request id. A repeated id of another method is refused, so one id names one mutation.
+/// The SHA-256 of a mutation's parameters in a fixed form, so a reused id with other parameters is told apart.
+fn params_hash(params: &Value) -> String {
+    let digest = Sha256::digest(params.to_string().as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// One request id names one mutation: its receipt must carry the same method and parameters.
+fn same_request(
+    receipt: OrchestrationRequestRow,
+    request: &str,
+    method: &str,
+    hash: &str,
+) -> Result<OrchestrationRequestRow, ErrorBody> {
+    if receipt.method == method && receipt.params_hash == hash {
+        return Ok(receipt);
+    }
+    let what = if receipt.method == method {
+        "with other parameters".to_owned()
+    } else {
+        format!("by {}", receipt.method)
+    };
+    Err(ErrorBody {
+        data: Some(json!({ "method": receipt.method })),
+        ..ErrorBody::new(
+            codes::ORCHESTRATION_REQUEST_REUSED,
+            format!("request id `{request}` was used {what}"),
+        )
+    })
+}
+
+/// The receipt of an earlier call with this id, checked to be the same request; `None` for a new request. It is read
+/// before anything else, so a retry answers even when what the first call checked has gone since.
+fn earlier(
+    store: &Store,
+    request: &str,
+    method: &str,
+    hash: &str,
+) -> Result<Option<OrchestrationRequestRow>, ErrorBody> {
+    store
+        .orchestration_request(request)
+        .map_err(store_error)?
+        .map(|receipt| same_request(receipt, request, method, hash))
+        .transpose()
+}
+
+/// Applies `change` once per request id; a call that raced this one with the same id gets its receipt.
 fn apply(
     store: &Store,
     request: &str,
     method: &str,
+    hash: &str,
     change: OrchestrationChange,
 ) -> Result<(OrchestrationRequestRow, bool), ErrorBody> {
     match store
-        .apply_orchestration_change(request, method, change, now_ms())
+        .apply_orchestration_change(request, method, hash, change, now_ms())
         .map_err(store_error)?
     {
         OrchestrationOutcome::Applied(receipt) => Ok((receipt, false)),
-        OrchestrationOutcome::Repeated(receipt) if receipt.method == method => Ok((receipt, true)),
-        OrchestrationOutcome::Repeated(receipt) => Err(ErrorBody {
-            data: Some(json!({ "method": receipt.method })),
-            ..ErrorBody::new(
-                codes::ORCHESTRATION_REQUEST_REUSED,
-                format!("request id `{request}` was used by {}", receipt.method),
-            )
-        }),
+        OrchestrationOutcome::Repeated(receipt) => {
+            Ok((same_request(receipt, request, method, hash)?, true))
+        }
         OrchestrationOutcome::RunNotFound(run) => Err(run_not_found(&run)),
         OrchestrationOutcome::TaskNotFound(task) => Err(task_not_found(&task)),
     }
+}
+
+/// A run mutation's answer: the Run as it is now, or none when a reset removed it.
+fn run_answer(
+    store: &Store,
+    request: String,
+    receipt: &OrchestrationRequestRow,
+    repeated: bool,
+    terminal: Option<String>,
+) -> Result<RunMutation, ErrorBody> {
+    let run = store
+        .orchestration_run(receipt.run_id.as_deref().unwrap_or_default())
+        .map_err(store_error)?
+        .map(run_view);
+    Ok(RunMutation {
+        request_id: request,
+        repeated,
+        record_gone: run.is_none(),
+        run,
+        terminal,
+    })
+}
+
+/// A task mutation's answer: the task as it is now, or none when a reset removed it.
+fn task_answer(
+    store: &Store,
+    request: String,
+    receipt: &OrchestrationRequestRow,
+    repeated: bool,
+) -> Result<RunTaskMutation, ErrorBody> {
+    let task = store
+        .orchestration_task(receipt.subject_id.as_deref().unwrap_or_default())
+        .map_err(store_error)?
+        .map(task_view);
+    Ok(RunTaskMutation {
+        request_id: request,
+        repeated,
+        record_gone: task.is_none(),
+        task,
+    })
+}
+
+/// The terminal a run create bound, kept in its receipt.
+fn bound_terminal(receipt: &OrchestrationRequestRow) -> Option<String> {
+    Some(receipt.detail.clone()).filter(|bound| !bound.is_empty())
 }
 
 fn run_not_found(run: &str) -> ErrorBody {
@@ -162,14 +257,6 @@ fn stored_run(store: &Store, run: &str) -> Result<OrchestrationRun, ErrorBody> {
         .ok_or_else(|| run_not_found(run))
 }
 
-fn stored_task(store: &Store, task: &str) -> Result<RunTask, ErrorBody> {
-    store
-        .orchestration_task(task)
-        .map_err(store_error)?
-        .map(task_view)
-        .ok_or_else(|| task_not_found(task))
-}
-
 /// The Run a selector names: `run` by id, else the Run `terminal` is bound to.
 fn selected_run(store: &Store, selector: &RunSelector) -> Result<OrchestrationRun, ErrorBody> {
     if let Some(run) = optional_text(selector.run.clone()) {
@@ -207,49 +294,67 @@ fn settable(status: RunTaskStatus) -> Result<RunTaskStatus, ErrorBody> {
 
 async fn run_create(ctx: RequestCtx, params: RunCreateParams) -> Result<RunMutation, ErrorBody> {
     let request = request_id_of(params.request_id)?;
-    let terminal = known_terminal(&ctx, params.terminal)?;
     let title = optional_text(params.title).unwrap_or_default();
-    blocking(&ctx, move |store, _agents| {
-        let id = new_id();
-        let now = now_ms();
-        let change = OrchestrationChange::CreateRun {
-            run: OrchestrationRunRow {
-                id,
-                title,
-                created_at: now,
-            },
-            terminal: terminal.clone(),
+    let title = capped(title, MAX_TITLE_LEN, "title")?;
+    // The binding is who calls, not what is asked: a retry from elsewhere is the same request.
+    let hash = params_hash(&json!({ "title": title }));
+    let method = orchestration::RUN_CREATE;
+    let (looked, looked_hash) = (request.clone(), hash.clone());
+    let first = blocking(&ctx, move |store, _agents| {
+        let Some(receipt) = earlier(store, &looked, method, &looked_hash)? else {
+            return Ok(None);
         };
-        let (receipt, repeated) = apply(store, &request, orchestration::RUN_CREATE, change)?;
-        let run = stored_run(store, receipt.subject_id.as_deref().unwrap_or_default())?;
-        Ok(RunMutation {
-            request_id: request,
-            repeated,
-            run,
-            terminal,
-        })
+        let terminal = bound_terminal(&receipt);
+        run_answer(store, looked, &receipt, true, terminal).map(Some)
+    })
+    .await?;
+    if let Some(repeated) = first {
+        return Ok(repeated);
+    }
+    let terminal = known_terminal(&ctx, params.terminal)?;
+    blocking(&ctx, move |store, _agents| {
+        let now = now_ms();
+        let run = OrchestrationRunRow {
+            id: new_id(),
+            title,
+            created_at: now,
+        };
+        let change = OrchestrationChange::CreateRun { run, terminal };
+        let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
+        let terminal = bound_terminal(&receipt);
+        run_answer(store, request, &receipt, repeated, terminal)
     })
     .await
 }
 
 async fn run_use(ctx: RequestCtx, params: RunUseParams) -> Result<RunMutation, ErrorBody> {
     let request = request_id_of(params.request_id)?;
-    let Some(terminal) = known_terminal(&ctx, Some(params.terminal))? else {
+    let Some(terminal) = optional_text(Some(params.terminal)) else {
         return Err(invalid("terminal must not be empty"));
     };
+    let hash = params_hash(&json!({ "run": params.run, "terminal": terminal }));
+    let method = orchestration::RUN_USE;
+    let (looked, looked_hash) = (request.clone(), hash.clone());
+    let first = blocking(&ctx, move |store, _agents| {
+        let Some(receipt) = earlier(store, &looked, method, &looked_hash)? else {
+            return Ok(None);
+        };
+        let terminal = receipt.subject_id.clone();
+        run_answer(store, looked, &receipt, true, terminal).map(Some)
+    })
+    .await?;
+    if let Some(repeated) = first {
+        return Ok(repeated);
+    }
+    let terminal = known_terminal(&ctx, Some(terminal))?.unwrap_or_default();
     blocking(&ctx, move |store, _agents| {
         let change = OrchestrationChange::UseRun {
             run_id: params.run,
             terminal,
         };
-        let (receipt, repeated) = apply(store, &request, orchestration::RUN_USE, change)?;
-        let run = stored_run(store, receipt.run_id.as_deref().unwrap_or_default())?;
-        Ok(RunMutation {
-            request_id: request,
-            repeated,
-            run,
-            terminal: receipt.subject_id,
-        })
+        let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
+        let terminal = receipt.subject_id.clone();
+        run_answer(store, request, &receipt, repeated, terminal)
     })
     .await
 }
@@ -304,25 +409,33 @@ async fn task_create(
     let Some(title) = optional_text(Some(params.title)) else {
         return Err(invalid("title must not be empty"));
     };
+    let title = capped(title, MAX_TITLE_LEN, "title")?;
+    let body = capped(params.body.unwrap_or_default(), MAX_BODY_LEN, "body")?;
+    let selector = params.selector;
+    let hash = params_hash(&json!({
+        "run": selector.run,
+        "terminal": selector.terminal,
+        "title": title,
+        "body": body,
+    }));
+    let method = orchestration::TASK_CREATE;
     blocking(&ctx, move |store, _agents| {
-        let run = selected_run(store, &params.selector)?;
+        if let Some(receipt) = earlier(store, &request, method, &hash)? {
+            return task_answer(store, request, &receipt, true);
+        }
+        let run = selected_run(store, &selector)?;
         let now = now_ms();
         let change = OrchestrationChange::CreateTask(OrchestrationTaskRow {
             id: new_id(),
             run_id: run.id,
             title,
-            body: params.body.unwrap_or_default(),
+            body,
             status: RunTaskStatus::Pending.as_str().to_owned(),
             created_at: now,
             updated_at: now,
         });
-        let (receipt, repeated) = apply(store, &request, orchestration::TASK_CREATE, change)?;
-        let task = stored_task(store, receipt.subject_id.as_deref().unwrap_or_default())?;
-        Ok(RunTaskMutation {
-            request_id: request,
-            repeated,
-            task,
-        })
+        let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
+        task_answer(store, request, &receipt, repeated)
     })
     .await
 }
@@ -348,18 +461,15 @@ async fn task_update(
 ) -> Result<RunTaskMutation, ErrorBody> {
     let request = request_id_of(params.request_id)?;
     let status = settable(params.status)?;
+    let hash = params_hash(&json!({ "task": params.task, "status": status.as_str() }));
+    let method = orchestration::TASK_UPDATE;
     blocking(&ctx, move |store, _agents| {
         let change = OrchestrationChange::UpdateTaskStatus {
             task_id: params.task,
             status: status.as_str().to_owned(),
         };
-        let (receipt, repeated) = apply(store, &request, orchestration::TASK_UPDATE, change)?;
-        let task = stored_task(store, receipt.subject_id.as_deref().unwrap_or_default())?;
-        Ok(RunTaskMutation {
-            request_id: request,
-            repeated,
-            task,
-        })
+        let (receipt, repeated) = apply(store, &request, method, &hash, change)?;
+        task_answer(store, request, &receipt, repeated)
     })
     .await
 }
@@ -402,9 +512,10 @@ async fn reset(ctx: RequestCtx, params: ResetParams) -> Result<ResetResult, Erro
         ResetScope::Messages => OrchestrationResetScope::Messages,
         ResetScope::Unknown => return Err(invalid("scope must be one of: all, tasks, messages")),
     };
+    let hash = params_hash(&json!({ "scope": params.scope }));
     blocking(&ctx, move |store, _agents| {
         let change = OrchestrationChange::Reset(scope);
-        let (receipt, repeated) = apply(store, &request, orchestration::RESET, change)?;
+        let (receipt, repeated) = apply(store, &request, orchestration::RESET, &hash, change)?;
         let detail: Value = serde_json::from_str(&receipt.detail).unwrap_or(Value::Null);
         let count = |name: &str| detail[name].as_u64().unwrap_or(0);
         let scope = serde_json::from_value(detail["scope"].clone()).unwrap_or(params.scope);

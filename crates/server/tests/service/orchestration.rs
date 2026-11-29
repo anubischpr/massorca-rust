@@ -49,6 +49,16 @@ async fn values_outside_the_contract_are_refused_and_leave_no_receipt() {
             json!({ "run": run, "title": " ", "request_id": "r3" }),
         ),
     ];
+    let long_id = "r".repeat(129);
+    let long_title = "t".repeat(513);
+    let refused = refused.into_iter().chain([
+        (orchestration::RUN_CREATE, json!({ "request_id": long_id })),
+        (orchestration::RUN_CREATE, json!({ "title": long_title })),
+        (
+            orchestration::TASK_CREATE,
+            json!({ "run": run, "title": long_title }),
+        ),
+    ]);
     for (method, params) in refused {
         let error = client
             .call::<_, Value>(method, &params)

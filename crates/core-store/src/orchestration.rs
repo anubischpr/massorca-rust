@@ -1,9 +1,10 @@
 //! Orchestration Runs and their tasks (CLI-12, decision 0190), apart from the Bot Teams Board (`tasks`, decision 0072).
 //!
 //! Every change goes through [`Store::apply_orchestration_change`]: one transaction that first looks the request id up,
-//! as `workspace.create` does, and records it with the change, so a repeated id takes effect once.
+//! as `workspace.create` does, and records it with the change, so a repeated id takes effect once. No reset removes a
+//! receipt, so a retried mutation never applies twice.
 
-use rusqlite::{OptionalExtension, Row, Transaction, params};
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::error::StoreError;
 use crate::store::Store;
@@ -27,13 +28,15 @@ pub struct OrchestrationTaskRow {
     pub updated_at: i64,
 }
 
-/// A mutation that took effect: its method, the Run and the record it touched, and `detail` (reset counts as JSON).
+/// A mutation that took effect: its method, the Run and the record it touched, the hash of its parameters, and `detail`:
+/// the terminal a run create bound, or a reset's counts as JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrchestrationRequestRow {
     pub request_id: String,
     pub method: String,
     pub run_id: Option<String>,
     pub subject_id: Option<String>,
+    pub params_hash: String,
     pub detail: String,
     pub created_at: i64,
 }
@@ -79,8 +82,7 @@ pub enum OrchestrationOutcome {
 const SELECT_RUN: &str = "SELECT id, title, created_at FROM orchestration_runs";
 const SELECT_TASK: &str =
     "SELECT id, run_id, title, body, status, created_at, updated_at FROM orchestration_tasks";
-const SELECT_REQUEST: &str =
-    "SELECT request_id, method, run_id, subject_id, detail, created_at FROM orchestration_requests";
+const SELECT_REQUEST: &str = "SELECT request_id, method, run_id, subject_id, params_hash, detail, created_at FROM orchestration_requests";
 
 fn run_from_row(row: &Row<'_>) -> rusqlite::Result<OrchestrationRunRow> {
     Ok(OrchestrationRunRow {
@@ -108,23 +110,27 @@ fn request_from_row(row: &Row<'_>) -> rusqlite::Result<OrchestrationRequestRow> 
         method: row.get("method")?,
         run_id: row.get("run_id")?,
         subject_id: row.get("subject_id")?,
+        params_hash: row.get("params_hash")?,
         detail: row.get("detail")?,
         created_at: row.get("created_at")?,
     })
 }
 
 impl Store {
-    /// Applies `change` once per `request_id` under `method`. A known id returns its first receipt and changes nothing;
-    /// a refusal rolls back and records nothing, so the same id may be retried.
+    /// Applies `change` once per `request_id` under `method`, recording `params_hash`. A known id returns its first
+    /// receipt and changes nothing, whatever its method or parameters, for the caller to compare; a refusal rolls back
+    /// and records nothing, so the same id may be retried.
     pub fn apply_orchestration_change(
         &self,
         request_id: &str,
         method: &str,
+        params_hash: &str,
         change: OrchestrationChange,
         now: i64,
     ) -> Result<OrchestrationOutcome, StoreError> {
         let mut connection = self.lock();
-        let transaction = connection.transaction()?;
+        // Immediate: the lookup and the write hold the write lock together, so a racing writer cannot slip between.
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let earlier = transaction
             .query_row(
                 &format!("{SELECT_REQUEST} WHERE request_id = ?1"),
@@ -144,16 +150,18 @@ impl Store {
             method: method.to_owned(),
             run_id,
             subject_id,
+            params_hash: params_hash.to_owned(),
             detail,
             created_at: now,
         };
         transaction.execute(
-            "INSERT INTO orchestration_requests (request_id, method, run_id, subject_id, detail, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO orchestration_requests (request_id, method, run_id, subject_id, params_hash, detail, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 receipt.request_id,
                 receipt.method,
                 receipt.run_id,
                 receipt.subject_id,
+                receipt.params_hash,
                 receipt.detail,
                 receipt.created_at
             ],
@@ -264,10 +272,14 @@ fn apply(
                 "INSERT INTO orchestration_runs (id, title, created_at) VALUES (?1, ?2, ?3)",
                 params![run.id, run.title, run.created_at],
             )?;
-            if let Some(terminal) = terminal {
-                bind(transaction, &terminal, &run.id, now)?;
+            if let Some(terminal) = &terminal {
+                bind(transaction, terminal, &run.id, now)?;
             }
-            (Some(run.id.clone()), Some(run.id), String::new())
+            (
+                Some(run.id.clone()),
+                Some(run.id),
+                terminal.unwrap_or_default(),
+            )
         }
         OrchestrationChange::UseRun { run_id, terminal } => {
             if !run_exists(transaction, &run_id)? {
@@ -308,8 +320,8 @@ fn apply(
     Ok(Ok(applied))
 }
 
-/// Clears `scope` and returns it with what it cleared as `{"scope":"tasks","runs":N,"tasks":N,"messages":N}`. The request ids of what it
-/// clears are forgotten with it, so a later retry of one applies again.
+/// Clears `scope` and returns it with what it cleared as `{"scope":"tasks","runs":N,"tasks":N,"messages":N}`. Receipts
+/// stay: a retry of a mutation whose record is gone still changes nothing.
 fn reset(
     transaction: &Transaction<'_>,
     scope: OrchestrationResetScope,
@@ -319,16 +331,13 @@ fn reset(
         OrchestrationResetScope::All => {
             let runs = count("SELECT COUNT(*) FROM orchestration_runs")?;
             let tasks = count("SELECT COUNT(*) FROM orchestration_tasks")?;
-            transaction.execute_batch(
-                "DELETE FROM orchestration_bindings; DELETE FROM orchestration_tasks; DELETE FROM orchestration_runs; DELETE FROM orchestration_requests;",
-            )?;
+            // Tasks and bindings go with their Run (ON DELETE CASCADE).
+            transaction.execute("DELETE FROM orchestration_runs", [])?;
             ("all", runs, tasks)
         }
         OrchestrationResetScope::Tasks => {
             let tasks = count("SELECT COUNT(*) FROM orchestration_tasks")?;
-            transaction.execute_batch(
-                "DELETE FROM orchestration_tasks; DELETE FROM orchestration_requests WHERE method IN ('orchestration.task_create', 'orchestration.task_update');",
-            )?;
+            transaction.execute("DELETE FROM orchestration_tasks", [])?;
             ("tasks", 0, tasks)
         }
         OrchestrationResetScope::Messages => ("messages", 0, 0),

@@ -13,6 +13,9 @@ fn title_of(run: &OrchestrationRun) -> &str {
     }
 }
 
+/// A repeated request whose record a reset has removed since.
+const GONE: &str = "the request had taken effect, but a reset has removed its record since";
+
 /// `<id>\t<title>`.
 pub fn run_line(run: &OrchestrationRun) -> String {
     format!("{}\t{}", run.id, title_of(run))
@@ -20,11 +23,11 @@ pub fn run_line(run: &OrchestrationRun) -> String {
 
 /// `created run <id> (<title>)`, then the binding, and a note when a repeated request id changed nothing.
 pub fn run_mutation(mutation: &RunMutation, verb: &str) -> Vec<String> {
-    let mut lines = vec![format!(
-        "{verb} run {} ({})",
-        mutation.run.id,
-        title_of(&mutation.run)
-    )];
+    let first = match &mutation.run {
+        Some(run) => format!("{verb} run {} ({})", run.id, title_of(run)),
+        None => GONE.to_owned(),
+    };
+    let mut lines = vec![first];
     match &mutation.terminal {
         Some(terminal) => lines.push(format!("bound terminal {terminal}")),
         None => lines.push("no terminal bound; pass --run to the task commands".to_owned()),
@@ -39,13 +42,16 @@ pub fn task_line(task: &RunTask) -> String {
 }
 
 pub fn task_mutation(mutation: &RunTaskMutation, verb: &str) -> String {
-    let line = format!(
-        "{verb} task {} ({}) in run {}: {}",
-        mutation.task.title,
-        mutation.task.id,
-        mutation.task.run_id,
-        mutation.task.status.as_str()
-    );
+    let line = match &mutation.task {
+        Some(task) => format!(
+            "{verb} task {} ({}) in run {}: {}",
+            task.title,
+            task.id,
+            task.run_id,
+            task.status.as_str()
+        ),
+        None => GONE.to_owned(),
+    };
     match repeated_note(mutation.repeated, &mutation.request_id) {
         Some(note) => format!("{line}; {note}"),
         None => line,

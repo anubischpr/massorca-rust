@@ -1,5 +1,6 @@
 -- Orchestration Runs (CLI-12, decision 0190): Runs, their tasks, the coordinator terminals bound to them, and the
--- request ids of the mutations that took effect, which `orchestration.request_show` reads.
+-- request ids of the mutations that took effect, which `orchestration.request_show` reads. A reset never removes a
+-- request id, so a retried mutation never applies twice.
 CREATE TABLE orchestration_runs (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -27,6 +28,7 @@ CREATE TABLE orchestration_requests (
     method TEXT NOT NULL,
     run_id TEXT,
     subject_id TEXT,
+    params_hash TEXT NOT NULL DEFAULT '',
     detail TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );

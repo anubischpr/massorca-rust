@@ -3,7 +3,8 @@
 //! Bot Teams Board (`task.*`, decision 0072).
 //!
 //! Every mutation takes an optional `request_id`. A repeated id takes effect once and answers with the record the first
-//! call touched, as `workspace.create` does; `orchestration.request_show` says whether an id took effect.
+//! call touched, as `workspace.create` does; `orchestration.request_show` says whether an id took effect. An id is never
+//! forgotten, and reusing one with other parameters is refused with `orchestration.request_reused`.
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +28,13 @@ pub const TASK_UPDATE: &str = "orchestration.task_update";
 pub const REQUEST_SHOW: &str = "orchestration.request_show";
 /// Params: [`ResetParams`]. Result: [`ResetResult`].
 pub const RESET: &str = "orchestration.reset";
+
+/// The longest `request_id` a mutation may carry, in characters.
+pub const MAX_REQUEST_ID_LEN: usize = 128;
+/// The longest Run or task title, in characters.
+pub const MAX_TITLE_LEN: usize = 512;
+/// The longest task body, in characters.
+pub const MAX_BODY_LEN: usize = 65_536;
 
 /// Where a task of a Run stands (AUTO-16). Dispatch, which moves a task to `dispatched`, is not built yet (CLI-14).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,9 +87,9 @@ impl RunTaskStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResetScope {
-    /// Every Run, task, binding and request id.
+    /// Every Run, with its tasks and bindings. Request ids stay.
     All,
-    /// Every task of every Run, and the request ids of task mutations; Runs and bindings stay.
+    /// Every task of every Run; Runs, bindings and request ids stay.
     Tasks,
     /// Orchestration messages. Clears nothing until messages exist (CLI-13).
     Messages,
@@ -142,14 +150,22 @@ pub struct RunDetails {
 }
 
 /// Result of `orchestration.run_create` and `orchestration.run_use`. `repeated` is true when the request id had taken
-/// effect before and this call changed nothing.
+/// effect before and this call changed nothing; `terminal` is then the one the first call bound. `run` is absent, and
+/// `record_gone` true, when a reset has removed the Run since.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunMutation {
     pub request_id: String,
     pub repeated: bool,
-    pub run: OrchestrationRun,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<OrchestrationRun>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub record_gone: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Selects a Run: `run` by id, or else the Run `terminal` is bound to.
@@ -206,12 +222,16 @@ pub struct RunTaskList {
     pub tasks: Vec<RunTask>,
 }
 
-/// Result of `orchestration.task_create` and `orchestration.task_update`; `task` is the task as it is now.
+/// Result of `orchestration.task_create` and `orchestration.task_update`; `task` is the task as it is now. It is absent,
+/// and `record_gone` true, when a reset has removed the task since.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunTaskMutation {
     pub request_id: String,
     pub repeated: bool,
-    pub task: RunTask,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<RunTask>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub record_gone: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,7 +245,7 @@ pub struct RequestShowParams {
 pub enum RequestState {
     /// The mutation took effect once; retrying the id changes nothing.
     Applied,
-    /// The host has no record of the id: it never took effect, or a reset cleared it. Retrying with the same id is safe.
+    /// The host has no record of the id: it never took effect. Retrying with the same id is safe.
     Unknown,
     /// A value from a newer peer that this build does not know; never sent by this build.
     #[serde(other)]
