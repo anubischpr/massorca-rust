@@ -42,6 +42,7 @@ use crate::event_bus::EventBus;
 use crate::extension_points::{ExtensionPoints, sync_extension_points};
 use crate::features;
 use crate::features::extension_process::HostPrograms;
+pub use crate::features::self_update::SelfUpdateOptions;
 use crate::instance_lock;
 use crate::kind_packages::{ExtensionKindPackages, prepare_builtin_agents};
 use crate::network::{self, NetworkConfig};
@@ -134,12 +135,14 @@ impl Service {
         vault_options: VaultOptions,
     ) -> Result<RunningService, ServiceError> {
         let discovery = DiscoveryOptions::from_env();
+        let self_update = SelfUpdateOptions::from_env();
         Self::start_inner(
             config,
             NetworkConfig::default(),
             vault_options,
             discovery,
             None,
+            self_update,
         )
         .await
     }
@@ -159,7 +162,32 @@ impl Service {
         discovery: DiscoveryOptions,
     ) -> Result<RunningService, ServiceError> {
         let vault = VaultOptions::from_env();
-        Self::start_inner(config, network, vault, discovery, None).await
+        Self::start_inner(
+            config,
+            network,
+            vault,
+            discovery,
+            None,
+            SelfUpdateOptions::from_env(),
+        )
+        .await
+    }
+
+    /// [`Service::start`] with explicit self-update options instead of the environment's (decision 0132).
+    pub async fn start_with_self_update(
+        config: ServiceConfig,
+        self_update: SelfUpdateOptions,
+    ) -> Result<RunningService, ServiceError> {
+        let (vault, discovery) = (VaultOptions::from_env(), DiscoveryOptions::from_env());
+        Self::start_inner(
+            config,
+            NetworkConfig::default(),
+            vault,
+            discovery,
+            None,
+            self_update,
+        )
+        .await
     }
 
     /// As `start_with_network`, with explicit vault options instead of the environment's.
@@ -168,7 +196,15 @@ impl Service {
         network: NetworkConfig,
         vault: VaultOptions,
     ) -> Result<RunningService, ServiceError> {
-        Self::start_inner(config, network, vault, DiscoveryOptions::default(), None).await
+        Self::start_inner(
+            config,
+            network,
+            vault,
+            DiscoveryOptions::default(),
+            None,
+            SelfUpdateOptions::from_env(),
+        )
+        .await
     }
 
     /// As `start`, and also listens on the network as `network` says (decision 0045).
@@ -177,7 +213,15 @@ impl Service {
         network: NetworkConfig,
     ) -> Result<RunningService, ServiceError> {
         let (vault, discovery) = (VaultOptions::from_env(), DiscoveryOptions::from_env());
-        Self::start_inner(config, network, vault, discovery, None).await
+        Self::start_inner(
+            config,
+            network,
+            vault,
+            discovery,
+            None,
+            SelfUpdateOptions::from_env(),
+        )
+        .await
     }
 
     /// As `start_with_network`, for a caller that has just checked the profile root itself with `secure_root` and got
@@ -189,7 +233,15 @@ impl Service {
         checked: RootAccess,
     ) -> Result<RunningService, ServiceError> {
         let (vault, discovery) = (VaultOptions::from_env(), DiscoveryOptions::from_env());
-        Self::start_inner(config, network, vault, discovery, Some(checked)).await
+        Self::start_inner(
+            config,
+            network,
+            vault,
+            discovery,
+            Some(checked),
+            SelfUpdateOptions::from_env(),
+        )
+        .await
     }
 
     async fn start_inner(
@@ -198,6 +250,7 @@ impl Service {
         vault_options: VaultOptions,
         discovery_options: DiscoveryOptions,
         checked: Option<RootAccess>,
+        self_update: SelfUpdateOptions,
     ) -> Result<RunningService, ServiceError> {
         let mut timings = StartTimings::new();
         let ServiceConfig {
@@ -359,6 +412,7 @@ impl Service {
             extensions,
             host_programs,
             skills: features::skills::SkillScans::new(discovery_options),
+            self_update: Arc::new(features::self_update::SelfUpdate::new(self_update)),
             _kind_guard: kind_guard,
             _kind_cleanup: kind_cleanup,
             extension_points,
@@ -371,10 +425,12 @@ impl Service {
             started_at_ms,
             activity: Activity::default(),
             first_prompt_titles: Default::default(),
+            usage: Arc::default(),
         });
         let _ = first_prompt_state.set(Arc::downgrade(&state));
         // Subscribed before the first request is served, so no agent change is missed (decision 0072).
         let outcome_changes = state.agent_changes.subscribe();
+        let automation_changes = state.agent_changes.subscribe();
         service_json::write(&profile, &server_version, started_at_ms)?;
 
         // Terminals and chat runs end as soon as shutdown is requested, alongside the connections' grace period.
@@ -393,10 +449,16 @@ impl Service {
             outcome_changes,
             signal.clone(),
         ));
+        let automations_stop = tokio::spawn(features::follow_automations(
+            Arc::clone(&state),
+            automation_changes,
+            signal.clone(),
+        ));
         let routines_stop = tokio::spawn(features::follow_routines(
             Arc::clone(&state),
             signal.clone(),
         ));
+        let usage_stop = tokio::spawn(features::follow_usage(Arc::clone(&state), signal.clone()));
         let listeners = network::spawn_listeners(&network, acceptor, &state, &signal);
         let accept_state = Arc::clone(&state);
         let task = tokio::spawn(async move {
@@ -412,6 +474,8 @@ impl Service {
             let _ = terminals_stop.await;
             let _ = outcomes_stop.await;
             let _ = routines_stop.await;
+            let _ = automations_stop.await;
+            let _ = usage_stop.await;
         });
         timings.mark("serving");
         timings.report();
@@ -452,6 +516,15 @@ fn agent_listener(
                 events.publish(ChangeEvent {
                     topic: TOPIC_ACCOUNTS_CHANGED.to_owned(),
                     id: account.kind.clone(),
+                });
+                return;
+            }
+            // A background model listing is announced as an account change of its kind, the event a client reads the
+            // kinds again on (decision 0166, amendment); no session changed, so no watcher gets it.
+            Change::Models(kind) => {
+                events.publish(ChangeEvent {
+                    topic: TOPIC_ACCOUNTS_CHANGED.to_owned(),
+                    id: kind.clone(),
                 });
                 return;
             }

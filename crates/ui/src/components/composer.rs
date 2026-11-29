@@ -16,6 +16,7 @@ use gpui::{
     SharedString, Subscription, Task, Window, actions,
 };
 
+use crate::components::agent_icon::AgentKind;
 use crate::components::menu::MenuView;
 use crate::components::model_picker::{
     AgentOption, Choice, ModelPicker, ModelPickerAction, ModelPickerEvent, PickerState, RowRef,
@@ -87,12 +88,16 @@ pub enum ComposerEvent {
     RemoveAttachment(u64),
     /// The user asked to send the failed message again.
     RetrySend,
+    /// The user pressed the action beside the send error, set with `set_error_action`.
+    ErrorAction,
     /// The user pressed "Sign in" on a signed-out composer.
     SignIn,
     /// The user pressed "Resume" on the composer of an ended session.
     Resume,
     /// The user pressed "Open Marketplace" in a picker with no agent installed.
     OpenMarketplace,
+    /// The user asked for an agent's models to be read again.
+    RefreshModels(AgentKind),
     /// Files dropped on the composer.
     DroppedFiles(Vec<PathBuf>),
 }
@@ -118,6 +123,8 @@ pub struct Composer {
     attach_offered: bool,
     /// Whether the model picker chip is offered.
     model_picker_offered: bool,
+    /// A caption before the model chip, such as options waiting for the next resume.
+    model_note: Option<SharedString>,
     /// Whether a message sent while the agent runs queues behind its turn.
     queueing_offered: bool,
     primary_focus: FocusHandle,
@@ -130,6 +137,8 @@ pub struct Composer {
     /// The disabled composer offers "Resume" beside its reason.
     resume: bool,
     error: Option<SharedString>,
+    /// The action beside the send error's Retry, such as opening the setting behind it; see `set_error_action`.
+    error_action: Option<SharedString>,
     enter_inserts_newline: bool,
     /// Send works with a blank draft (the start page creates a workspace with no prompt).
     sends_empty: bool,
@@ -193,6 +202,7 @@ impl Composer {
             voice: true,
             attach_offered: true,
             model_picker_offered: true,
+            model_note: None,
             queueing_offered: true,
             primary_focus: cx.focus_handle().tab_stop(true),
             access_focus: cx.focus_handle().tab_stop(true),
@@ -202,6 +212,7 @@ impl Composer {
             sign_in: false,
             resume: false,
             error: None,
+            error_action: None,
             enter_inserts_newline: false,
             sends_empty: false,
             joined_top: false,
@@ -232,6 +243,9 @@ impl Composer {
                 picker,
                 |_, _, action: &ModelPickerAction, cx| match action {
                     ModelPickerAction::OpenMarketplace => cx.emit(ComposerEvent::OpenMarketplace),
+                    ModelPickerAction::RefreshModels(agent) => {
+                        cx.emit(ComposerEvent::RefreshModels(*agent));
+                    }
                 },
             ),
         ]
@@ -406,6 +420,55 @@ impl Composer {
         cx.notify();
     }
 
+    /// Shows `choice` on the picker without telling the owner, as a session's options change on the service. The
+    /// choice stays while it already shows.
+    pub fn set_picker_choice(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        let (agents, favourites, none_installed, fast_reason) = {
+            let state = self.picker.read(cx).state();
+            if *state.choice() == choice {
+                return;
+            }
+            (
+                state.agents().to_vec(),
+                state.favourites().to_vec(),
+                state.no_agents_installed(),
+                state.fast_reason().cloned(),
+            )
+        };
+        let mut state = PickerState::new(agents, choice).with_favourites(favourites);
+        state.set_no_agents_installed(none_installed);
+        state.set_fast_reason(fast_reason);
+        self.picker = cx.new(|cx| ModelPicker::new(state, cx));
+        self._picker_events = Self::subscribe_picker(&self.picker, cx);
+        cx.notify();
+    }
+
+    /// Whether the model chip is offered, for an owner whose offer changes after the composer is built.
+    pub fn set_model_picker_offered(&mut self, offered: bool, cx: &mut Context<Self>) {
+        if self.model_picker_offered != offered {
+            self.model_picker_offered = offered;
+            cx.notify();
+        }
+    }
+
+    /// Whether the model chip is offered now.
+    pub fn model_picker_offered(&self) -> bool {
+        self.model_picker_offered
+    }
+
+    /// The caption before the model chip.
+    pub fn model_note(&self) -> Option<&SharedString> {
+        self.model_note.as_ref()
+    }
+
+    /// Sets the caption before the model chip.
+    pub fn set_model_note(&mut self, note: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.model_note != note {
+            self.model_note = note;
+            cx.notify();
+        }
+    }
+
     /// Why Fast is off on every model while the service does not offer it; see `ModelPicker::set_fast_reason`.
     pub fn set_picker_fast_reason(&mut self, reason: Option<SharedString>, cx: &mut Context<Self>) {
         self.picker
@@ -532,6 +595,7 @@ mod tests {
                 availability: AgentAvailability::Ready,
                 list: ModelList::Loaded,
                 brand: None,
+                listing_reason: None,
                 models: vec![ModelOption {
                     id: "opus".into(),
                     name: "Opus 5.5".into(),
@@ -594,6 +658,48 @@ mod tests {
 
     fn draft_of(composer: &Entity<Composer>, cx: &VisualTestContext) -> String {
         composer.read_with(cx, |composer, cx| composer.draft(cx))
+    }
+
+    #[gpui::test]
+    fn the_model_note_draws_beside_the_chip_only_while_the_chip_is_offered(
+        cx: &mut TestAppContext,
+    ) {
+        let (composer, cx) = composer_in(cx);
+        composer.update(cx, |composer, cx| {
+            composer.set_model_note(Some("Effort applies when the session resumes".into()), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("composer-model-note").is_some(), "drawn");
+
+        composer.update(cx, |composer, cx| {
+            composer.set_model_picker_offered(false, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("composer-model-note").is_none(),
+            "no chip, no note"
+        );
+    }
+
+    #[gpui::test]
+    fn an_owner_set_choice_shows_without_a_model_changed_event(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_in(cx);
+        let events = record(&composer, cx);
+        let shown = Choice {
+            model: "opus".into(),
+            effort: Some(0),
+            fast: false,
+        };
+        composer.update(cx, |composer, cx| {
+            composer.set_picker_choice(shown.clone(), cx)
+        });
+        cx.run_until_parked();
+
+        let choice = composer.read_with(cx, |composer, cx| {
+            composer.picker().read(cx).state().choice().clone()
+        });
+        assert_eq!(choice, shown);
+        assert!(events.borrow().is_empty(), "{:?}", events.borrow());
     }
 
     #[gpui::test]
@@ -686,6 +792,37 @@ mod tests {
             .expect("the line is drawn");
         // Above the text, the line starts within the text area's own minimum height.
         assert!(error.top() < gpui::px(SIZE_COMPOSER_MIN_HEIGHT));
+    }
+
+    #[gpui::test]
+    fn an_error_offers_its_action_beside_retry_and_pressing_it_emits_the_action(
+        cx: &mut TestAppContext,
+    ) {
+        let (composer, cx) = composer_in(cx);
+        let events = record(&composer, cx);
+        composer.update(cx, |composer, cx| {
+            composer.set_error(Some("This path is too long.".into()), cx);
+            composer.set_error_action(Some("Change workspaces folder".into()), cx);
+        });
+        cx.run_until_parked();
+        let button = cx
+            .debug_bounds("composer-error-action")
+            .expect("the action is drawn")
+            .center();
+        cx.simulate_click(button, gpui::Modifiers::none());
+        assert_eq!(*events.borrow(), vec![ComposerEvent::ErrorAction]);
+    }
+
+    #[gpui::test]
+    fn a_new_error_drops_the_action_of_the_one_before(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_in(cx);
+        composer.update(cx, |composer, cx| {
+            composer.set_error(Some("This path is too long.".into()), cx);
+            composer.set_error_action(Some("Change workspaces folder".into()), cx);
+            composer.set_error(Some("offline".into()), cx);
+        });
+        let action = composer.read_with(cx, |composer, _| composer.error_action.clone());
+        assert_eq!(action, None, "the action belonged to the error it followed");
     }
 
     #[gpui::test]
@@ -818,6 +955,7 @@ mod tests {
             availability: AgentAvailability::Ready,
             list: ModelList::Loaded,
             brand: None,
+            listing_reason: None,
             models: vec![ModelOption {
                 id: model.into(),
                 name: model.into(),

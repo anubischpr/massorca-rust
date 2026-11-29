@@ -27,14 +27,15 @@ use massorca_protocol::methods::projects::{
 };
 use massorca_protocol::methods::service::{self, ServiceInfo, ToolList, ToolsParams};
 use massorca_protocol::methods::terminals::{
-    self, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalInputParams,
-    TerminalKillParams, TerminalList, TerminalListParams, TerminalRef, TerminalResizeParams,
-    TerminalWait, TerminalWaitParams,
+    self, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalDetails,
+    TerminalInputParams, TerminalKillParams, TerminalList, TerminalListParams, TerminalRef,
+    TerminalResizeParams, TerminalWait, TerminalWaitParams,
 };
+use massorca_protocol::methods::usage::{self, UsageList, UsageParams};
 use massorca_protocol::methods::workspaces::{
     self, Workspace, WorkspaceCheck, WorkspaceCreateParams, WorkspaceCurrentParams, WorkspaceList,
     WorkspaceListParams, WorkspaceRef, WorkspaceRemoveParams, WorkspaceRemoved,
-    WorkspaceRenameParams, WorkspaceUpdateParams,
+    WorkspaceRenameParams, WorkspaceRunsStopped, WorkspaceUpdateParams,
 };
 
 use crate::client::Client;
@@ -99,6 +100,27 @@ impl Client {
     /// `host.ports`: the listening sockets of each live terminal's processes, read now on the service's host.
     pub async fn host_ports(&self) -> Result<HostPorts, ClientError> {
         self.call(host::PORTS, &()).await
+    }
+
+    /// `usage.list`: each agent account's cached usage on the service's host, or `collection: off`.
+    pub async fn usage_list(&self, params: &UsageParams) -> Result<UsageList, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::USAGE),
+            capabilities::USAGE,
+            usage::LIST,
+        )?;
+        self.call(usage::LIST, params).await
+    }
+
+    /// `usage.refresh`: reads the selected accounts' usage again (at most once every few seconds), then answers as
+    /// `usage.list`.
+    pub async fn usage_refresh(&self, params: &UsageParams) -> Result<UsageList, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::USAGE),
+            capabilities::USAGE,
+            usage::REFRESH,
+        )?;
+        self.call(usage::REFRESH, params).await
     }
 
     /// `events.subscribe`: the change events the service publishes.
@@ -207,6 +229,14 @@ impl Client {
         self.call(workspaces::CHECK, params).await
     }
 
+    /// `workspace.stop_runs`: stops every agent run and terminal of a workspace; the workspace itself stays.
+    pub async fn workspace_stop_runs(
+        &self,
+        params: &WorkspaceRef,
+    ) -> Result<WorkspaceRunsStopped, ClientError> {
+        self.call(workspaces::STOP_RUNS, params).await
+    }
+
     /// `terminal.create`: starts a terminal in a workspace.
     pub async fn terminal_create(
         &self,
@@ -228,6 +258,14 @@ impl Client {
 
     /// `terminal.show`: one terminal by id.
     pub async fn terminal_show(&self, terminal: &str) -> Result<Terminal, ClientError> {
+        self.call(terminals::SHOW, &terminal_ref(terminal)).await
+    }
+
+    /// `terminal.show` with where the terminal's PATH came from (TERM-17).
+    pub async fn terminal_show_details(
+        &self,
+        terminal: &str,
+    ) -> Result<TerminalDetails, ClientError> {
         self.call(terminals::SHOW, &terminal_ref(terminal)).await
     }
 
@@ -534,20 +572,35 @@ impl Client {
         self.call(agents::ARCHIVE, &session_ref(session)).await
     }
 
-    /// `agent.prompt`: types a prompt into a session's terminal once it is ready; `force` types it at once.
+    /// `agent.prompt`: types a prompt into a session's terminal once it is ready; `force` types it at once. Attachments
+    /// need capability `agent-prompt-attachments/1` (decision 0172); a service without it is refused before anything is sent.
     pub async fn agent_prompt(
         &self,
         params: &AgentPromptParams,
     ) -> Result<PromptReceipt, ClientError> {
+        if !params.attachments.is_empty() {
+            require_offered(
+                self.has_capability(capabilities::AGENT_PROMPT_ATTACHMENTS),
+                capabilities::AGENT_PROMPT_ATTACHMENTS,
+                "attachments on a prompt",
+            )?;
+        }
         self.call(agents::PROMPT, params).await
     }
 
     /// `agent.queue`: queues a prompt behind a busy agent; it is typed once the agent is idle or done (capability
-    /// `agent-queue/1`, decision 0084).
+    /// `agent-queue/1`, decision 0084). Attachments need capability `agent-prompt-attachments/1` (decision 0172).
     pub async fn agent_queue(
         &self,
         params: &AgentQueueParams,
     ) -> Result<QueuedPrompt, ClientError> {
+        if !params.attachments.is_empty() {
+            require_offered(
+                self.has_capability(capabilities::AGENT_PROMPT_ATTACHMENTS),
+                capabilities::AGENT_PROMPT_ATTACHMENTS,
+                "attachments on a queued prompt",
+            )?;
+        }
         self.call(agents::QUEUE, params).await
     }
 
@@ -884,6 +937,23 @@ mod require_offered_tests {
             ClientError::CapabilityMissing { what, capability } => {
                 assert_eq!(what, "the models of an agent kind");
                 assert_eq!(capability, "agent-models/1");
+            }
+            other => panic!("unexpected refusal: {other}"),
+        }
+    }
+
+    #[test]
+    fn attachments_on_a_prompt_need_agent_prompt_attachments() {
+        let refused = require_offered(
+            false,
+            capabilities::AGENT_PROMPT_ATTACHMENTS,
+            "attachments on a prompt",
+        )
+        .expect_err("refused without the capability");
+        match refused {
+            ClientError::CapabilityMissing { what, capability } => {
+                assert_eq!(what, "attachments on a prompt");
+                assert_eq!(capability, "agent-prompt-attachments/1");
             }
             other => panic!("unexpected refusal: {other}"),
         }

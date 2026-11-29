@@ -12,11 +12,24 @@ use massorca_ui::components::transcript::{
 
 use crate::model::chat_transcript::ChatTranscript;
 use crate::model::source_control_diff::parse_patch;
+use crate::model::transcript_secret_cards::SecretCard;
 
-/// The rows of a transcript in timeline order. The session's newest turn is added last when the page does not hold it
-/// and it still runs, so a long turn keeps its footer.
-pub(super) fn transcript_rows(transcript: &ChatTranscript) -> Vec<TranscriptRow> {
-    let mut rows: Vec<TranscriptRow> = transcript.items().iter().filter_map(item_row).collect();
+/// The rows of a transcript in timeline order, with the session's secret cards placed by their time: each comes before
+/// the first item made after it. The session's newest turn is added last when the page does not hold it and it still
+/// runs, so a long turn keeps its footer.
+pub(super) fn transcript_rows(
+    transcript: &ChatTranscript,
+    secrets: &[SecretCard],
+) -> Vec<TranscriptRow> {
+    let mut cards = secrets.iter().peekable();
+    let mut rows: Vec<TranscriptRow> = Vec::new();
+    for item in transcript.items() {
+        while let Some(card) = cards.next_if(|card| card.at_ms < item.at_ms) {
+            rows.push(card.row.clone());
+        }
+        rows.extend(item_row(item));
+    }
+    rows.extend(cards.map(|card| card.row.clone()));
     if let Some(turn) = transcript.latest_turn()
         && !transcript.items().iter().any(|item| item.id == turn.id)
     {
@@ -110,10 +123,12 @@ fn item_row(item: &wire::ChatItem) -> Option<TranscriptRow> {
             level: notice_level(*level),
             text: text.clone().into(),
         },
-        wire::ChatItemBody::Turn(turn) => TranscriptRow::Turn {
-            id,
-            state: turn_state(turn.state)?,
-        },
+        wire::ChatItemBody::Turn(turn) => {
+            let usage = turn.usage.as_ref().map(|usage| usage_line(usage).into());
+            let state =
+                turn_state(turn.state).or(usage.is_some().then_some(TurnState::Completed))?;
+            TranscriptRow::Turn { id, state, usage }
+        }
         wire::ChatItemBody::Unknown => return None,
     })
 }
@@ -166,6 +181,48 @@ fn notice_level(level: wire::NoticeLevel) -> NoticeLevel {
     }
 }
 
+/// The token counts a CLI reported (decision 0173). They are running totals for the conversation, so the line says
+/// "so far"; a part that is zero is left out.
+fn usage_line(usage: &wire::TokenUsage) -> String {
+    let total = if usage.total_tokens > 0 {
+        usage.total_tokens
+    } else {
+        usage.input_tokens.saturating_add(usage.output_tokens)
+    };
+    let part = |count: u64, of: u64, what: &str| {
+        let mut text = format!("{} {what}", compact(count));
+        if of > 0 {
+            text.push_str(&format!(
+                " ({} {})",
+                compact(of),
+                if what == "in" { "cached" } else { "reasoning" }
+            ));
+        }
+        text
+    };
+    format!(
+        "{} tokens so far · {} · {}",
+        compact(total),
+        part(usage.input_tokens, usage.cached_input_tokens, "in"),
+        part(usage.output_tokens, usage.reasoning_output_tokens, "out"),
+    )
+}
+
+/// 950, 12.4k, 1.2M: one decimal under ten units, none above.
+fn compact(count: u64) -> String {
+    let (value, unit) = match count {
+        0..1_000 => return count.to_string(),
+        1_000..1_000_000 => (count as f64 / 1_000.0, "k"),
+        _ => (count as f64 / 1_000_000.0, "M"),
+    };
+    let text = if value < 10.0 {
+        format!("{value:.1}")
+    } else {
+        format!("{value:.0}")
+    };
+    format!("{}{unit}", text.trim_end_matches(".0"))
+}
+
 /// A completed turn has no footer; the others say how they stand, and an unknown state is unverifiable.
 fn turn_state(state: wire::TurnState) -> Option<TurnState> {
     match state {
@@ -207,6 +264,8 @@ fn approval_title(tool: &str) -> String {
 mod tests {
     use super::*;
     use massorca_protocol::methods::chat::{ChatCursor, ChatEvent, ChatItem, ChatSnapshot};
+    use massorca_ui::components::secret_request_card::SecretState;
+    use massorca_ui::components::transcript::SecretRow;
 
     fn item(id: &str, position: u64, body: wire::ChatItemBody) -> ChatItem {
         ChatItem {
@@ -265,6 +324,86 @@ mod tests {
         rows.iter().map(|row| row.id().as_str()).collect()
     }
 
+    fn timed(mut item: ChatItem, at_ms: i64) -> ChatItem {
+        item.at_ms = at_ms;
+        item
+    }
+
+    fn secret_card(id: &str, at_ms: i64) -> SecretCard {
+        SecretCard {
+            at_ms,
+            row: TranscriptRow::Secret {
+                id: format!("secret-{id}").into(),
+                secret: SecretRow {
+                    request_id: id.into(),
+                    name: "OPENAI_API_KEY".into(),
+                    title: "Claude needs a secret".into(),
+                    reason: None,
+                    scope: "for project alpha".into(),
+                    state: SecretState::Pending,
+                    storable: true,
+                    host: "this PC".into(),
+                    focus: None,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn a_secret_card_sits_before_the_first_item_made_after_it() {
+        let transcript = transcript(
+            vec![
+                timed(
+                    item(
+                        "ask",
+                        1,
+                        wire::ChatItemBody::UserMessage {
+                            text: "set it up".to_owned(),
+                        },
+                    ),
+                    100,
+                ),
+                timed(
+                    item(
+                        "answer",
+                        2,
+                        wire::ChatItemBody::AssistantMessage {
+                            text: "Waiting.".to_owned(),
+                            state: wire::MessageState::Completed,
+                        },
+                    ),
+                    300,
+                ),
+            ],
+            None,
+        );
+
+        let rows = transcript_rows(&transcript, &[secret_card("r1", 200)]);
+
+        assert_eq!(ids(&rows), ["ask", "secret-r1", "answer"]);
+    }
+
+    #[test]
+    fn a_card_made_after_every_item_follows_them_and_precedes_a_running_footer() {
+        let transcript = transcript(
+            vec![timed(
+                item(
+                    "ask",
+                    1,
+                    wire::ChatItemBody::UserMessage {
+                        text: "later".to_owned(),
+                    },
+                ),
+                100,
+            )],
+            Some(turn("t1", 2, wire::TurnState::Running)),
+        );
+
+        let rows = transcript_rows(&transcript, &[secret_card("r1", 500)]);
+
+        assert_eq!(ids(&rows), ["ask", "secret-r1", "t1"]);
+    }
+
     #[test]
     fn items_map_to_rows_in_timeline_order() {
         let transcript = transcript(
@@ -289,7 +428,7 @@ mod tests {
             None,
         );
 
-        let rows = transcript_rows(&transcript);
+        let rows = transcript_rows(&transcript, &[]);
 
         assert_eq!(ids(&rows), ["ask", "answer"]);
         assert!(matches!(rows[0], TranscriptRow::UserMessage { .. }));
@@ -299,10 +438,10 @@ mod tests {
     #[test]
     fn a_completed_turn_has_no_footer_and_a_running_one_has_its_own_row() {
         let completed = transcript(vec![turn("t1", 1, wire::TurnState::Completed)], None);
-        assert!(transcript_rows(&completed).is_empty());
+        assert!(transcript_rows(&completed, &[]).is_empty());
 
         let running = transcript(vec![turn("t2", 1, wire::TurnState::Running)], None);
-        let rows = transcript_rows(&running);
+        let rows = transcript_rows(&running, &[]);
         assert!(matches!(
             rows.as_slice(),
             [TranscriptRow::Turn {
@@ -325,7 +464,7 @@ mod tests {
             Some(turn("t1", 2, wire::TurnState::Running)),
         );
 
-        let rows = transcript_rows(&transcript);
+        let rows = transcript_rows(&transcript, &[]);
 
         assert_eq!(ids(&rows), ["ask", "t1"]);
     }
@@ -347,7 +486,7 @@ mod tests {
             None,
         );
 
-        let rows = transcript_rows(&transcript);
+        let rows = transcript_rows(&transcript, &[]);
 
         assert!(matches!(
             &rows[0],
@@ -366,7 +505,7 @@ mod tests {
             None,
         );
 
-        let rows = transcript_rows(&transcript);
+        let rows = transcript_rows(&transcript, &[]);
 
         assert!(matches!(
             &rows[0],
@@ -401,7 +540,7 @@ mod tests {
             None,
         );
 
-        let rows = transcript_rows(&transcript);
+        let rows = transcript_rows(&transcript, &[]);
 
         let TranscriptRow::Plan { plan, .. } = &rows[0] else {
             panic!("expected a plan row, found {rows:?}");
@@ -426,7 +565,7 @@ mod tests {
             None,
         );
 
-        let rows = transcript_rows(&transcript);
+        let rows = transcript_rows(&transcript, &[]);
 
         assert!(matches!(
             &rows[0],
@@ -463,7 +602,7 @@ mod tests {
             None,
         );
 
-        let rows = transcript_rows(&transcript);
+        let rows = transcript_rows(&transcript, &[]);
 
         assert!(matches!(
             &rows[..],
@@ -491,7 +630,7 @@ mod tests {
             None,
         );
 
-        let rows = transcript_rows(&transcript);
+        let rows = transcript_rows(&transcript, &[]);
 
         let TranscriptRow::Plan { plan, .. } = &rows[0] else {
             panic!("expected a plan row, found {rows:?}");
@@ -513,7 +652,7 @@ mod tests {
             None,
         );
 
-        let rows = transcript_rows(&transcript);
+        let rows = transcript_rows(&transcript, &[]);
 
         assert!(matches!(
             &rows[0],
@@ -521,11 +660,75 @@ mod tests {
         ));
     }
 
+    fn with_usage(mut item: ChatItem, usage: wire::TokenUsage) -> ChatItem {
+        if let wire::ChatItemBody::Turn(turn) = &mut item.body {
+            turn.usage = Some(usage);
+        }
+        item
+    }
+
+    #[test]
+    fn a_turn_with_token_counts_shows_them_in_its_footer_even_when_completed() {
+        let usage = wire::TokenUsage {
+            input_tokens: 16_940,
+            cached_input_tokens: 12_000,
+            output_tokens: 1_260,
+            reasoning_output_tokens: 0,
+            total_tokens: 18_200,
+        };
+        let completed = transcript(
+            vec![with_usage(turn("t1", 1, wire::TurnState::Completed), usage)],
+            None,
+        );
+        let rows = transcript_rows(&completed, &[]);
+        let [
+            TranscriptRow::Turn {
+                state, usage: line, ..
+            },
+        ] = rows.as_slice()
+        else {
+            panic!("expected one turn row, found {rows:?}");
+        };
+        assert_eq!(*state, TurnState::Completed);
+        assert_eq!(
+            line.as_deref(),
+            Some("18k tokens so far · 17k in (12k cached) · 1.3k out")
+        );
+
+        let running = transcript(
+            vec![with_usage(
+                turn("t2", 1, wire::TurnState::Running),
+                wire::TokenUsage {
+                    input_tokens: 900,
+                    output_tokens: 40,
+                    reasoning_output_tokens: 12,
+                    ..wire::TokenUsage::default()
+                },
+            )],
+            None,
+        );
+        let rows = transcript_rows(&running, &[]);
+        let [
+            TranscriptRow::Turn {
+                state, usage: line, ..
+            },
+        ] = rows.as_slice()
+        else {
+            panic!("expected one turn row, found {rows:?}");
+        };
+        assert_eq!(*state, TurnState::Running);
+        assert_eq!(
+            line.as_deref(),
+            Some("940 tokens so far · 900 in · 40 out (12 reasoning)"),
+            "no total reported: in plus out"
+        );
+    }
+
     #[test]
     fn an_unknown_turn_state_keeps_a_footer_that_says_it_is_unverifiable() {
         let transcript = transcript(vec![turn("t3", 1, wire::TurnState::Unknown)], None);
 
-        let rows = transcript_rows(&transcript);
+        let rows = transcript_rows(&transcript, &[]);
 
         assert!(matches!(
             rows.as_slice(),
@@ -550,7 +753,7 @@ mod tests {
             None,
         );
 
-        let rows = transcript_rows(&transcript);
+        let rows = transcript_rows(&transcript, &[]);
 
         assert!(matches!(
             &rows[0],
@@ -580,7 +783,7 @@ mod tests {
             None,
         );
 
-        let rows = transcript_rows(&transcript);
+        let rows = transcript_rows(&transcript, &[]);
 
         let TranscriptRow::Approval { approval, .. } = &rows[0] else {
             panic!("an approval row");

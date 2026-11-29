@@ -13,18 +13,22 @@ pub mod devices;
 pub mod events;
 pub mod extension_points;
 pub mod extensions;
+pub mod forwards;
 pub mod git;
 pub mod host;
 pub mod hosted_services;
 pub mod projects;
 pub mod secrets;
+pub mod self_update;
 pub mod service;
+pub mod skill_bundled;
 pub mod skill_placement;
 pub mod skills;
 pub mod tasks;
 pub mod team_room;
 pub mod teams;
 pub mod terminals;
+pub mod usage;
 pub mod workspaces;
 
 /// Core never defines methods under this prefix; extensions use it for their own.

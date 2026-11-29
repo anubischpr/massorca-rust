@@ -24,6 +24,7 @@ use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 
 use super::Shell;
 use super::path_field::{PickKind, path_field};
+use super::setting_rows::{LiveFrame, live_row};
 use crate::model::app_theme::ThemeChoice;
 use crate::model::git_availability::GitRow;
 use crate::model::hosts::HostState;
@@ -37,10 +38,10 @@ use crate::model::settings::{
 };
 use crate::model::settings_sections::{
     CONVERSATIONS_FOLDER, Hit, NOT_AVAILABLE, RowBody, RowSpec, SettingsSection,
-    WORKSPACE_FOLDER_KEY, hit_line, rows, search,
+    WORKSPACE_FOLDER_KEY, hidden, hit_line, rows, search,
 };
 use crate::service::{ConnectionState, StoreState};
-use massorca_protocol::methods::config::ConfigSet;
+use massorca_protocol::methods::config::{ConfigSet, ConfigValue};
 
 #[path = "settings_planned.rs"]
 mod settings_planned;
@@ -49,6 +50,9 @@ use settings_planned::planned_row;
 #[path = "settings_vault.rs"]
 mod settings_vault;
 use settings_vault::vault_page;
+
+/// The setting that shows developer tools (D-ST-10).
+const ADVANCED_KEY: &str = "advanced.enabled";
 
 /// The navigation column's width (`layout.settings.nav`, 232 px, owner 2026-11-13).
 const NAV_WIDTH: f32 = 232.0;
@@ -78,6 +82,10 @@ pub(super) struct SettingsFrame<'a> {
     pub requests: Vec<RequestRow>,
     /// The last refused answer to a request, by request id, with the words to show.
     pub request_notice: Option<(String, String)>,
+    /// Every setting the store holds, for the rows backed by one (SET-01).
+    pub config: Vec<ConfigValue>,
+    /// The last refused write of such a row, as `(key, sentence)`.
+    pub setting_notice: Option<(String, String)>,
 }
 
 /// The Settings page: navigation, search and the rows of the chosen section.
@@ -250,7 +258,14 @@ fn group(
     if let Some(note) = section.note() {
         group = group.description(note);
     }
+    let advanced = frame
+        .config
+        .iter()
+        .any(|value| value.key == ADVANCED_KEY && value.value.as_bool() == Some(true));
     for (index, spec) in listed {
+        if hidden(spec, advanced) {
+            continue;
+        }
         if spec.body == RowBody::PairedHosts {
             let theme = *cx.theme();
             for (name, state) in &frame.hosts {
@@ -364,6 +379,15 @@ fn row(
     let row = SettingsRow::new(id.clone(), spec.label).helper(spec.helper);
     let (row, control) = match spec.body {
         RowBody::Planned(planned) => planned_row(row, planned, &id, spec.label, &theme),
+        RowBody::Setting(live) => {
+            let live_frame = LiveFrame {
+                config: &frame.config,
+                connected: frame.connection.is_connected(),
+                notice: frame.setting_notice.as_ref(),
+                shell: &frame.shell,
+            };
+            live_row(row, live, &id, spec.label, &live_frame, &theme)
+        }
         RowBody::ConversationsFolder => (
             row.status(RowStatus::Unavailable(NOT_AVAILABLE.into())),
             Some(value_box(CONVERSATIONS_FOLDER, &theme)),
@@ -391,11 +415,19 @@ fn row(
         RowBody::AddHost => (row, Some(add_host_button(id.clone(), frame))),
         RowBody::GitAvailability => {
             let key = frame.git.state.key();
-            let control = div()
+            let mut control = div()
                 .debug_selector(move || format!("settings-git-{key}"))
-                .child(value_box(frame.git.word.clone(), &theme))
-                .into_any_element();
-            (row.helper(frame.git.detail.clone()), Some(control))
+                .flex()
+                .items_center()
+                .gap(px(SPACE_2))
+                .child(value_box(frame.git.word.clone(), &theme));
+            if frame.git.install {
+                control = control.child(git_install_button(frame));
+            }
+            (
+                row.helper(frame.git.detail.clone()),
+                Some(control.into_any_element()),
+            )
         }
         RowBody::PairingLink => (
             row,
@@ -414,6 +446,20 @@ fn row(
 }
 
 /// The "Add host" button of its row: it opens the dialog on this page (D-HO-02).
+/// Install for this computer's Git, offered while the Git tool is missing or too old (GIT-31).
+fn git_install_button(frame: &SettingsFrame<'_>) -> AnyElement {
+    let shell = frame.shell.clone();
+    let button = Button::new(SharedString::from("settings-git-install-button"), "Install")
+        .variant(ButtonVariant::Secondary)
+        .on_click(move |_, cx| {
+            let _ = shell.update(cx, |shell, cx| shell.open_git_install(cx));
+        });
+    div()
+        .debug_selector(|| "settings-git-install".to_owned())
+        .child(button)
+        .into_any_element()
+}
+
 fn add_host_button(id: SharedString, frame: &SettingsFrame<'_>) -> AnyElement {
     let shell = frame.shell.clone();
     let button = Button::new(id, "Add host")

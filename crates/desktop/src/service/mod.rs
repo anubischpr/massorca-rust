@@ -20,6 +20,7 @@ mod hosted_services;
 mod hosts;
 mod launch;
 mod live_hosts;
+mod model_listings;
 mod quit;
 mod refusal;
 mod secrets;

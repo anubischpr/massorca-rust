@@ -12,10 +12,25 @@ use crate::skills::SkillCommand;
 use crate::task::TaskCommand;
 use crate::team::TeamCommand;
 use crate::terminal::TerminalCommand;
+use crate::usage::UsageArgs;
+
+/// `--version` after the program name: the version and the protocol range, which a self-update checks (decision 0132).
+pub fn version_text() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        massorca_protocol::methods::self_update::version_text(
+            env!("CARGO_PKG_VERSION"),
+            massorca_protocol::ProtocolRange {
+                min: massorca_protocol::MIN_PROTOCOL_VERSION,
+                max: massorca_protocol::PROTOCOL_VERSION,
+            },
+        )
+    })
+}
 
 /// Runs and controls the MassOrca service and reads and changes its settings.
 #[derive(Debug, Parser)]
-#[command(name = "massorca", version, arg_required_else_help = true)]
+#[command(name = "massorca", version = version_text(), arg_required_else_help = true)]
 pub struct Cli {
     /// Profile to use. Each profile has its own service and data.
     #[arg(long, global = true, value_name = "NAME", env = "MASSORCA_PROFILE")]
@@ -111,6 +126,9 @@ pub enum Commands {
         #[command(subcommand)]
         command: ServerCommand,
     },
+    /// Shows each agent account's usage and limits, read on the host that runs the agents. Works with --host. Off until
+    /// the setting usage.enabled is on.
+    Usage(UsageArgs),
     /// Lists, checks, removes and discovers the hosts this client paired with, and installs new ones over SSH.
     Host {
         #[command(subcommand)]
@@ -436,6 +454,18 @@ pub enum WorkspaceCommand {
         /// Workspace id, name or path.
         workspace: String,
     },
+    /// Lists a workspace's agent sessions and terminals, or with --stop ends every live run and terminal in it; the
+    /// workspace itself stays.
+    Sessions(WorkspaceSessionsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WorkspaceSessionsArgs {
+    /// Workspace id, name or path.
+    pub workspace: String,
+    /// Stop every live agent run and terminal in the workspace, and keep the workspace.
+    #[arg(long)]
+    pub stop: bool,
 }
 
 #[derive(Debug, Args)]
@@ -633,11 +663,42 @@ pub enum HostCommand {
     Discover,
     /// Installs or upgrades massorca on a Linux host over SSH, then pairs with it.
     AddSsh(HostAddSshArgs),
+    /// Updates a paired host's service over its connection: shows the current version and the one to install, asks
+    /// for confirmation, uploads the binary, and waits for the restarted service. Needs host-admin on the host.
+    Update(HostUpdateArgs),
+    /// Sets how a paired host is dialed: through ssh (`ssh -W`), for a host only a bastion reaches, or directly.
+    /// Makes no connection.
+    Route(HostRouteArgs),
     /// Shows the memory of the service and of its terminals, read on the host that runs them. Works with --host.
     Memory,
-    /// Shows the TCP ports that the processes of each live terminal listen on, read on the host that runs them. Works
-    /// with --host.
+    /// Shows the TCP ports that the processes of each live terminal listen on, read on the host that runs them, with the
+    /// URL each is opened at and whether a forward carries it. Works with --host.
     Ports,
+    /// Listens on a local port and carries each connection to a loopback port on host NAME, until Ctrl+C or until the
+    /// forward is stopped on the host. Needs host-admin on the host. With --list or --stop, reads or stops the host's
+    /// forwards instead.
+    Forward(HostForwardArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct HostForwardArgs {
+    /// Host name, as `host list` shows it; `local` is this computer's own service.
+    pub name: String,
+    /// Port on the host, reached on its loopback address (127.0.0.1, then ::1).
+    #[arg(required_unless_present_any = ["list", "stop"], conflicts_with_all = ["list", "stop"])]
+    pub port: Option<u16>,
+    /// Local port to listen on. Defaults to the host port; 0 picks a free one, which the first line prints.
+    #[arg(long, value_name = "PORT", conflicts_with_all = ["list", "stop"])]
+    pub local: Option<u16>,
+    /// Local address to listen on. Any address other than a loopback one lets other machines reach the host port.
+    #[arg(long, value_name = "ADDRESS", default_value = "127.0.0.1", conflicts_with_all = ["list", "stop"])]
+    pub bind: std::net::IpAddr,
+    /// Lists the forwards open on the host, from every device.
+    #[arg(long, conflicts_with = "stop")]
+    pub list: bool,
+    /// Stops a forward on the host, by the id `--list` shows, and every connection it carries.
+    #[arg(long, value_name = "FORWARD")]
+    pub stop: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -653,6 +714,57 @@ pub struct HostRemoveArgs {
     /// SSH destination of the host to uninstall, as ssh takes it: [user@]host.
     #[arg(long, value_name = "TARGET", requires = "uninstall")]
     pub ssh: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct HostUpdateArgs {
+    /// Host name.
+    pub name: String,
+    /// massorca binary to install. Defaults to this massorca itself; any other file needs --sha256.
+    #[arg(long, value_name = "PATH", conflicts_with = "rollback")]
+    pub binary: Option<PathBuf>,
+    /// The binary's SHA-256, as its release publishes it. Required with --binary.
+    #[arg(long, value_name = "HEX", requires = "binary")]
+    pub sha256: Option<String>,
+    /// The version the binary reports, when it cannot run on this computer (built for another system).
+    #[arg(long, value_name = "VERSION", conflicts_with = "rollback")]
+    pub expect_version: Option<String>,
+    /// Accepts a version older than the host's.
+    #[arg(long, conflicts_with = "rollback")]
+    pub allow_downgrade: bool,
+    /// Reinstalls the version the host already runs.
+    #[arg(long, conflicts_with = "rollback")]
+    pub force: bool,
+    /// Puts back the binary the last update replaced.
+    #[arg(long)]
+    pub rollback: bool,
+    /// Confirms without asking. Required when the command does not run at a terminal.
+    #[arg(long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("how").required(true).args(["ssh", "direct"])))]
+pub struct HostRouteArgs {
+    /// Host name.
+    pub name: String,
+    /// SSH destination to dial through, as ssh takes it: [user@]host or a ~/.ssh/config alias.
+    #[arg(long, value_name = "TARGET")]
+    pub ssh: Option<String>,
+    /// Extra option for ssh, repeatable: --ssh-arg -J --ssh-arg bastion.
+    #[arg(
+        long = "ssh-arg",
+        value_name = "ARG",
+        allow_hyphen_values = true,
+        requires = "ssh"
+    )]
+    pub ssh_arg: Vec<String>,
+    /// HOST:PORT the SSH target connects to. Defaults to the host's first address.
+    #[arg(long, value_name = "HOST:PORT", requires = "ssh")]
+    pub forward: Option<String>,
+    /// Dials the host directly again and forgets its SSH route.
+    #[arg(long)]
+    pub direct: bool,
 }
 
 #[derive(Debug, Args)]
@@ -674,4 +786,8 @@ pub struct HostAddSshArgs {
     /// Name this computer has on the server. Defaults to this computer's host name.
     #[arg(long, value_name = "NAME")]
     pub device_name: Option<String>,
+    /// Pairs, and dials the host from then on, through the same ssh target and --ssh-arg values, for a host only
+    /// ssh reaches (`host route`).
+    #[arg(long)]
+    pub tunnel: bool,
 }

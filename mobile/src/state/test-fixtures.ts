@@ -39,6 +39,8 @@ export function agentSession(overrides: Partial<AgentSessionSummary> & { readonl
     title: undefined,
     activityState: 'idle',
     executionState: 'live',
+    terminalId: undefined,
+    createdAtMs: 1n,
     updatedAtMs: 1n,
     ...overrides,
   };
@@ -203,6 +205,14 @@ class StalledHost implements Host {
     return this.inner.watchAgents(workspaceId);
   }
 
+  agentSessions(workspaceId?: string): Promise<AgentSessionSummary[]> {
+    return this.inner.agentSessions(workspaceId);
+  }
+
+  agentSession(session: string): Promise<AgentSessionSummary> {
+    return this.inner.agentSession(session);
+  }
+
   attachTerminal(terminal: string, cols: number, rows: number): Promise<TerminalView> {
     return this.inner.attachTerminal(terminal, cols, rows);
   }
@@ -278,6 +288,14 @@ class StalledStatusHost implements Host {
     return this.inner.watchAgents(workspaceId);
   }
 
+  agentSessions(workspaceId?: string): Promise<AgentSessionSummary[]> {
+    return this.inner.agentSessions(workspaceId);
+  }
+
+  agentSession(session: string): Promise<AgentSessionSummary> {
+    return this.inner.agentSession(session);
+  }
+
   attachTerminal(terminal: string, cols: number, rows: number): Promise<TerminalView> {
     return this.inner.attachTerminal(terminal, cols, rows);
   }
@@ -351,6 +369,14 @@ class StalledTerminalsHost implements Host {
 
   watchAgents(workspaceId?: string): Watch<AgentEvent> {
     return this.inner.watchAgents(workspaceId);
+  }
+
+  agentSessions(workspaceId?: string): Promise<AgentSessionSummary[]> {
+    return this.inner.agentSessions(workspaceId);
+  }
+
+  agentSession(session: string): Promise<AgentSessionSummary> {
+    return this.inner.agentSession(session);
   }
 
   attachTerminal(terminal: string, cols: number, rows: number): Promise<TerminalView> {

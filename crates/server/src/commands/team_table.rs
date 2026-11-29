@@ -199,7 +199,8 @@ pub fn team_commands() -> Vec<CommandDescriptor> {
                     "team": { "type": "string" },
                     "text": { "type": "string" },
                     "bot": { "type": "string" },
-                    "to": { "type": "string" }
+                    "to": { "type": "string" },
+                    "route": { "type": "boolean" }
                 }
             }),
         ),
@@ -214,6 +215,33 @@ pub fn team_commands() -> Vec<CommandDescriptor> {
                     "team": { "type": "string" },
                     "message": { "type": "string" },
                     "choice": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "team.room.mentions",
+            "List what an @ typed so far can name in a team's Conference room",
+            "team.room_mentions",
+            json!({
+                "type": "object",
+                "required": ["team"],
+                "properties": {
+                    "team": { "type": "string" },
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 0 }
+                }
+            }),
+        ),
+        command(
+            "team.room.resolve",
+            "Show what each mention of a Conference room line names",
+            "team.room_resolve",
+            json!({
+                "type": "object",
+                "required": ["team", "text"],
+                "properties": {
+                    "team": { "type": "string" },
+                    "text": { "type": "string" }
                 }
             }),
         ),
@@ -425,5 +453,71 @@ pub fn team_commands() -> Vec<CommandDescriptor> {
             }),
         ),
         command("task.rm", "Remove a task", "task.rm", selector("task")),
+        command(
+            "team.delegate",
+            "Hand a task to a teammate from inside a bot's run",
+            "team.delegate",
+            json!({
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                    "text": { "type": "string" },
+                    "bot": { "type": "string" },
+                    "team": { "type": "string" },
+                    "read_only": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
+            "team.message.send",
+            "Message the parent's or a child's bot from inside a bot's run",
+            "team.message_send",
+            json!({
+                "type": "object",
+                "required": ["to", "type", "subject", "body"],
+                "properties": {
+                    "to": { "type": "string" },
+                    "type": { "enum": ["status", "question", "worker_done", "handoff", "escalation"] },
+                    "priority": { "enum": ["normal", "high", "urgent"] },
+                    "subject": { "type": "string" },
+                    "body": { "type": "string" },
+                    "outcome": { "enum": ["succeeded", "failed"] },
+                    "reply_to": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "team.message.reply",
+            "Answer a message in this bot run's inbox",
+            "team.message_reply",
+            json!({
+                "type": "object",
+                "required": ["message", "body"],
+                "properties": {
+                    "message": { "type": "string" },
+                    "body": { "type": "string" },
+                    "type": { "enum": ["status", "question", "handoff", "escalation"] },
+                    "priority": { "enum": ["normal", "high", "urgent"] }
+                }
+            }),
+        ),
+        command(
+            "team.inbox",
+            "List this bot run's unread messages",
+            "team.inbox",
+            json!({ "type": "object", "properties": { "mark_read": { "type": "boolean" } } }),
+        ),
+        command(
+            "team.delegation.list",
+            "List a team's delegated tasks",
+            "team.delegation_list",
+            selector("team"),
+        ),
+        command(
+            "team.delegation.tree",
+            "Show a task's delegation tree",
+            "team.delegation_tree",
+            selector("task"),
+        ),
     ]
 }

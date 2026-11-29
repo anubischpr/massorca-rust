@@ -3,6 +3,10 @@
 mod routine;
 mod text;
 
+mod delegate;
+mod message;
+use delegate::DelegateArgs;
+use message::{InboxArgs, MessageCommand};
 use routine::RoutineCommand;
 
 use crate::agent_hook::{ENV_SESSION, ENV_TOKEN};
@@ -10,7 +14,8 @@ use crate::target::Target;
 use clap::{Args, Subcommand, ValueEnum};
 use massorca_client::Client;
 use massorca_protocol::methods::team_room::{
-    TeamRoomAnswerParams, TeamRoomListParams, TeamRoomPostParams,
+    TeamRoomAnswerParams, TeamRoomListParams, TeamRoomMentionsParams, TeamRoomPostParams,
+    TeamRoomResolveParams,
 };
 use massorca_protocol::methods::teams::{
     Board, BoardParams, BotAddParams, BotRemoveParams, CodeSource, TeamAccess, TeamCharacter,
@@ -68,6 +73,15 @@ pub enum TeamCommand {
         #[command(subcommand)]
         command: TeamRoomCommand,
     },
+    /// Hands a task to a teammate from inside a bot's agent run: the child starts in its own workspace (decision 0128).
+    Delegate(DelegateArgs),
+    /// Sends and answers messages between delegation bots from inside a bot's agent run (decision 0129).
+    Message {
+        #[command(subcommand)]
+        command: MessageCommand,
+    },
+    /// Lists the unread messages of this bot run's task, oldest first (decision 0129).
+    Inbox(InboxArgs),
     /// Lists, adds, changes, pauses, runs and removes a team's routines: schedules that start a bot on a task.
     Routine {
         #[command(subcommand)]
@@ -296,6 +310,11 @@ pub enum TeamRoomCommand {
         /// Make a reply to a bot's line a task instead of a conversation.
         #[arg(long, conflicts_with = "bot", requires = "reply_to")]
         task: bool,
+        /// Let one routing query, run with the default agent (agents.default_kind), place a line that names no bot or
+        /// team: a bot's task, another team's Todo, a conversation, or a choice card when it is unclear. The line
+        /// waits in the room until the query answers. Needs a host with team-room/4.
+        #[arg(long, conflicts_with_all = ["bot", "to", "ask", "reply_to"])]
+        route: bool,
     },
     /// Answers a choice card once: `bot:<id>` gives the request to that bot, `team:<id>` puts it in another team's
     /// Todo, and `todo` keeps it in this team's Todo with no bot. `team room list` prints each card's choices.
@@ -306,6 +325,29 @@ pub enum TeamRoomCommand {
         message: String,
         /// One of the card's choices.
         choice: String,
+    },
+    /// Lists what an @ typed so far can name in the room: the team's bots (@Name), the other teams (@team:Name), the
+    /// team's projects (@project:Name) and @file:. A QUERY starting with file: lists the files and folders of one folder
+    /// of the team's projects (file:src/ lists src). Needs a host with team-room/4.
+    Mentions {
+        /// Team id or name.
+        team: String,
+        /// The text after the @ typed so far.
+        #[arg(default_value = "")]
+        query: String,
+        /// At most this many (20 without it, 100 at most).
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
+    },
+    /// Shows what each mention of TEXT names, as a posted line reads it: @Name a bot of the team, @team:Name another
+    /// team, @project:Name a project of the team, @file:path a file inside a project's folder. A typed mention that
+    /// names nothing is refused (team.room_mention_unknown), and so is a file outside its project
+    /// (team.room_file_outside).
+    Resolve {
+        /// Team id or name.
+        team: String,
+        /// The line.
+        text: String,
     },
 }
 
@@ -425,6 +467,15 @@ pub async fn execute(
     command: TeamCommand,
     output: Output,
 ) -> Result<(), CliError> {
+    // Checked before connecting: outside an agent run there is no service call to make.
+    let command = match command {
+        TeamCommand::Delegate(args) => return delegate::run(target, autostart, args, output).await,
+        TeamCommand::Message { command } => {
+            return message::run(target, autostart, command, output).await;
+        }
+        TeamCommand::Inbox(args) => return message::inbox(target, autostart, args, output).await,
+        other => other,
+    };
     let client = connect(target, autostart).await?;
     match command {
         TeamCommand::Create(args) => {
@@ -472,6 +523,9 @@ pub async fn execute(
         TeamCommand::Memory { command } => run_memory(&client, command, output).await?,
         TeamCommand::Room { command } => run_room(&client, command, output).await?,
         TeamCommand::Routine { command } => routine::run(&client, command, output).await?,
+        TeamCommand::Delegate(_) | TeamCommand::Message { .. } | TeamCommand::Inbox(_) => {
+            unreachable!("run-only team commands are handled before connecting")
+        }
         TeamCommand::Board {
             team,
             project,
@@ -715,7 +769,18 @@ async fn run_room(
             reply_to,
             ask,
             task,
+            route,
         } => {
+            if route && !client.has_capability(capabilities::TEAM_ROOM_ROUTING) {
+                return Err(CliError::new(
+                    codes::CAPABILITY_NOT_NEGOTIATED,
+                    format!(
+                        "this service does not offer {}, so it cannot route a line; update MassOrca on the host",
+                        capabilities::TEAM_ROOM_ROUTING
+                    ),
+                    exit::ERROR,
+                ));
+            }
             // An older host ignores both and makes a task, so they need a host that answers in the room.
             if (ask || reply_to.is_some())
                 && !client.has_capability(capabilities::TEAM_ROOM_REPLIES)
@@ -746,6 +811,7 @@ async fn run_room(
                     } else {
                         task.then_some(false)
                     },
+                    route: route.then_some(true),
                 })
                 .await?;
             output.success(&posted, &text::room_lines(&posted.messages));
@@ -765,6 +831,18 @@ async fn run_room(
             let mut lines = text::room_lines(std::slice::from_ref(&answered.card));
             lines.extend(text::room_lines(&answered.messages));
             output.success(&answered, &lines);
+        }
+        TeamRoomCommand::Mentions { team, query, limit } => {
+            let mentions = client
+                .team_room_mentions(&TeamRoomMentionsParams { team, query, limit })
+                .await?;
+            output.success(&mentions, &text::mention_lines(&mentions.mentions));
+        }
+        TeamRoomCommand::Resolve { team, text } => {
+            let mentions = client
+                .team_room_resolve(&TeamRoomResolveParams { team, text })
+                .await?;
+            output.success(&mentions, &text::mention_lines(&mentions.mentions));
         }
     }
     Ok(())

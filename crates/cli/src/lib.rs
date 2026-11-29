@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod agent_accounts;
+pub mod agent_accounts_electron;
 pub mod agent_context;
 pub mod agent_credentials;
 pub mod agent_hook;
@@ -38,6 +39,7 @@ pub mod secret;
 pub mod secret_input;
 pub mod server_status;
 pub mod service;
+pub mod skill_guide;
 pub mod skills;
 pub mod stream_reconnect;
 pub mod target;
@@ -47,6 +49,7 @@ pub mod terminal;
 pub mod terminal_attach;
 pub mod terminal_wait;
 pub mod time_text;
+pub mod usage;
 pub mod workspace;
 pub mod workspace_text;
 

@@ -95,6 +95,12 @@ pub const ACCOUNTS_IMPORT_CANDIDATES: &str = "agent.accounts.import_candidates";
 pub const ACCOUNTS_ACTIVATE: &str = "agent.accounts.activate";
 pub const ACCOUNTS_REMOVE: &str = "agent.accounts.remove";
 pub const ACCOUNTS_CHECK: &str = "agent.accounts.check";
+/// Params: [`ElectronImportParams`]. Result: [`ElectronImportPreview`]. Reads the Electron app's profile, writes nothing
+/// (decision 0156).
+pub const ACCOUNTS_ELECTRON_PREVIEW: &str = "agent.accounts.electron_preview";
+/// Params: [`ElectronImportParams`]. Result: [`ElectronImportRun`]. Imports what the preview lists as importable into new
+/// accounts (decision 0156).
+pub const ACCOUNTS_ELECTRON_IMPORT: &str = "agent.accounts.electron_import";
 /// Names a chat from its first prompt and reply by a one-shot run of its kind (decision 0167, capability `agent-title/1`).
 pub const GENERATE_TITLE: &str = "agent.generate_title";
 
@@ -132,13 +138,16 @@ pub const QUEUE_REASON_BEHIND_FAILED: &str = "behind_failed";
 /// parent waits until that child finishes (decision 0170).
 pub const QUEUE_REASON_CHILD_WRITING: &str = "child_writing";
 
-/// Params of `agent.queue`. `request_id`, when given, makes a repeated call return the prompt it queued first.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Params of `agent.queue`. `request_id`, when given, makes a repeated call return the prompt it queued first. The
+/// attachments are checked when the prompt is queued and again when it is typed (decision 0172).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentQueueParams {
     pub session: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PromptAttachment>,
 }
 
 /// Params of `agent.queue.edit`. Only a waiting or failed prompt can be edited.
@@ -585,13 +594,25 @@ pub struct AgentStopParams {
     pub force: bool,
 }
 
-/// Params of `agent.prompt`. `force` types even while the agent is working or waiting.
+/// A file of the session's workspace sent with a prompt or a queued prompt (decision 0172). `path` is relative to the
+/// workspace root; an absolute path is accepted only when it names a file inside the root. The service refuses the prompt
+/// with `agent.attachment_invalid` for a path it cannot accept, and with `agent.attachment_unsupported` for a file the run
+/// cannot take.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptAttachment {
+    pub path: String,
+}
+
+/// Params of `agent.prompt`. `force` types even while the agent is working or waiting. `attachments` needs capability
+/// `agent-prompt-attachments/1` (decision 0172).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPromptParams {
     pub session: String,
     pub text: String,
     #[serde(default)]
     pub force: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PromptAttachment>,
 }
 
 /// What `agent.prompt` can honestly say about a delivery (0054).
@@ -1358,6 +1379,78 @@ pub struct AccountsImported {
     /// a new account, so an older peer reads the result as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated: Option<String>,
+}
+
+/// Params of `agent.accounts.electron_preview` and `agent.accounts.electron_import` (decision 0156).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectronImportParams {
+    /// The Electron app's user-data folder, an absolute path. It is only read.
+    pub from: String,
+    /// The Electron profile id; the app's active profile when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// One agent account of the Electron profile, as the preview judged it. Names and flags only, never file contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectronAccount {
+    /// The MassOrca agent kind it is imported into: `claude` or `codex`.
+    pub kind: String,
+    /// The account's id in the Electron app.
+    pub source_id: String,
+    /// The label the new account gets: the account's email.
+    pub label: String,
+    /// What the login is: the Claude subscription and its organization, or the Codex workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<String>,
+    /// The Electron app's active account of its kind.
+    pub active: bool,
+    pub importable: bool,
+    /// Why it is not importable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The declared login files the import would copy.
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+/// Result of `agent.accounts.electron_preview`: what an import would do. Nothing was written anywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectronImportPreview {
+    /// The Electron profile read.
+    pub profile: String,
+    /// The file the profile's settings came from: `profile-state.db` or `orca-data.json`.
+    pub source: String,
+    #[serde(default)]
+    pub accounts: Vec<ElectronAccount>,
+    /// What of the profile is never imported, and why.
+    #[serde(default)]
+    pub not_imported: Vec<String>,
+}
+
+/// One account's outcome in `agent.accounts.electron_import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectronAccountImported {
+    pub kind: String,
+    pub source_id: String,
+    pub label: String,
+    pub result: ImportResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The existing account the import updated instead of adding one, when the login was already that account
+    /// (decision 0098). Absent for a new account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated: Option<String>,
+}
+
+/// Result of `agent.accounts.electron_import`: the preview it acted on, and each importable account's outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectronImportRun {
+    pub preview: ElectronImportPreview,
+    #[serde(default)]
+    pub imported: Vec<ElectronAccountImported>,
 }
 
 /// Params of `agent.accounts.import_candidates` (decision 0097). Without `kind`, every kind that declares credential
