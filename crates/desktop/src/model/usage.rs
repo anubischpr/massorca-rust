@@ -63,6 +63,7 @@ pub fn window_line(window: &UsageWindow, now_ms: i64) -> UsageWindowLine {
         WindowKind::Session if window.window_minutes == Some(300) => "5-hour".to_owned(),
         WindowKind::Session => "Session".to_owned(),
         WindowKind::Weekly => "Weekly".to_owned(),
+        WindowKind::Monthly => "Monthly".to_owned(),
         WindowKind::Unknown => "Limit".to_owned(),
     };
     let value = match (window.used_percent, window.tokens) {
