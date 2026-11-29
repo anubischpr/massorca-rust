@@ -93,6 +93,7 @@ async fn resync(state: &Arc<AppState>) {
         let sessions = agents.list(None).map_err(ErrorBody::from)?;
         let (mut linked, mut replied) = (Vec::new(), Vec::new());
         let routed = room_route::ended_routes(store, &sessions)?;
+        let stale = room_route::stale_routes(store, &sessions, now_ms())?;
         for session in &sessions {
             if let Some(end) = reply_end(session) {
                 replied.extend(settle_reply(store, agents, &session.id, &end)?);
@@ -101,11 +102,11 @@ async fn resync(state: &Arc<AppState>) {
                 latch_linked(store, &session.id, observed_outcome(session)).map_err(store_error)?,
             );
         }
-        Ok((linked, replied, routed))
+        Ok((linked, replied, routed, stale))
     })
     .await;
     match linked {
-        Ok((linked, replied, routed)) => {
+        Ok((linked, replied, routed, stale)) => {
             linked
                 .iter()
                 .for_each(|linked| publish_linked(state, linked));
@@ -115,6 +116,8 @@ async fn resync(state: &Arc<AppState>) {
             for (session, end) in routed {
                 room_route::settle(state, session, end).await;
             }
+            // Routes a crash or a forgotten run left open get a choice card (AUTO-13).
+            room_route::sweep(state, stale).await;
         }
         Err(error) => report(&error),
     }
