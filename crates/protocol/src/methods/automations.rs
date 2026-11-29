@@ -221,7 +221,7 @@ pub struct AutomationUpdateParams {
     /// Extra agent arguments for each fresh run, from the allowed subset for the kind (capability `automation-launch/1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_args: Option<Vec<String>>,
-    /// Replaces the extra arguments when given (capability `automation-launch/1`).
+    /// Replaces session reuse when given; only for an existing-workspace destination (capability `automation-launch/1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuse_session: Option<bool>,
 }
