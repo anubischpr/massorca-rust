@@ -75,6 +75,12 @@ fn reason_of(reason: &str, target: &str) -> (&'static str, String) {
                 "its SSH target {target} was registered again since its owner was captured, so it never runs"
             ),
         ),
+        automation_owner_reason::SSH_RUNS_UNAVAILABLE => (
+            codes::AUTOMATION_SSH_RUNS_UNAVAILABLE,
+            format!(
+                "its owner is the SSH target {target}, where this service cannot run anything yet, so it never runs"
+            ),
+        ),
         automation_owner_reason::WORKSPACE_SPANS_HOSTS => (
             codes::AUTOMATION_WORKSPACE_SPANS_HOSTS,
             format!(
@@ -92,7 +98,9 @@ fn reason_of(reason: &str, target: &str) -> (&'static str, String) {
 fn not_owned(ownership: &AutomationOwnership) -> ErrorBody {
     let code = match ownership.reason_code.as_deref() {
         Some(codes::AUTOMATION_SSH_TARGET_REMOVED) => codes::AUTOMATION_SSH_TARGET_REMOVED,
-        Some(codes::AUTOMATION_WORKSPACE_SPANS_HOSTS) => codes::AUTOMATION_DESTINATION_INVALID,
+        Some(codes::AUTOMATION_WORKSPACE_SPANS_HOSTS | codes::AUTOMATION_SSH_RUNS_UNAVAILABLE) => {
+            codes::AUTOMATION_DESTINATION_INVALID
+        }
         _ => codes::AUTOMATION_FENCING_REQUIRED,
     };
     let reason = ownership
@@ -153,18 +161,35 @@ pub(super) fn fence(
     ))
 }
 
-/// The fence of a run: the echoed owner is the owner now, and the automation is owned.
+/// The fence of a run: the echoed owner is the owner now, and the automation is owned. Returns the owner's revision,
+/// which the run's write checks again, so an owner changed meanwhile records nothing.
 pub(super) fn fence_run(
     store: &Store,
     id: &str,
     expected: Option<&AutomationOwner>,
-) -> Result<(), ErrorBody> {
+) -> Result<i64, ErrorBody> {
     let ownership = fence(store, id, expected)?;
     if ownership.state == AutomationOwnerState::Owned {
-        Ok(())
+        Ok(ownership.owner.revision)
     } else {
         Err(not_owned(&ownership))
     }
+}
+
+/// The refusal of a write whose owner check failed: the fence again with the owner it was given, which now names the
+/// change, or a fencing conflict when the owner moved and back.
+pub(super) fn lost_fence(store: &Store, id: &str, seen: &AutomationOwner, run: bool) -> ErrorBody {
+    let checked = if run {
+        fence_run(store, id, Some(seen)).map(|_| ())
+    } else {
+        fence(store, id, Some(seen)).map(|_| ())
+    };
+    checked.err().unwrap_or_else(|| {
+        ErrorBody::new(
+            codes::AUTOMATION_FENCING_REQUIRED,
+            "the automation's owner changed while the request ran; read it again",
+        )
+    })
 }
 
 /// Whether an automation shown with `ownership` is counted as an orphan.

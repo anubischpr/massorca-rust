@@ -437,5 +437,7 @@ pub const AUTOMATION_FENCING_REQUIRED: &str = "automation.fencing_required";
 pub const AUTOMATION_SSH_GENERATION_CHANGED: &str = "automation.ssh_generation_changed";
 /// Orphan reason: the automation's project lives on another host than its owner (AUTO-08).
 pub const AUTOMATION_WORKSPACE_SPANS_HOSTS: &str = "automation.workspace_spans_hosts";
+/// Orphan reason: the automation's owner is an SSH target, where this service cannot run anything yet (AUTO-08, AUTO-09).
+pub const AUTOMATION_SSH_RUNS_UNAVAILABLE: &str = "automation.ssh_runs_unavailable";
 /// Orphan reason: the automation's owner fields contradict each other (AUTO-08).
 pub const AUTOMATION_OWNER_AMBIGUOUS: &str = "automation.owner_ambiguous";

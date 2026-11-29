@@ -122,3 +122,43 @@ fn the_owner_token_round_trips() {
         assert_eq!(AutomationOwner::parse_token(bad), None, "{bad}");
     }
 }
+
+#[test]
+fn every_owner_token_round_trips_including_unknown_hosts_and_slashes() {
+    let owners = [
+        AutomationOwner {
+            authority: "0123abcd".to_owned(),
+            host: AutomationOwnerHost::Unknown,
+            revision: 4,
+        },
+        AutomationOwner {
+            authority: "odd/authority%".to_owned(),
+            host: AutomationOwnerHost::Ssh {
+                target: "team/build-box%2F".to_owned(),
+                generation: Some(5),
+            },
+            revision: 6,
+        },
+        AutomationOwner {
+            authority: "a/b".to_owned(),
+            host: AutomationOwnerHost::ThisHost,
+            revision: 1,
+        },
+    ];
+    for owner in owners {
+        let token = owner.token();
+        assert_eq!(AutomationOwner::parse_token(&token), Some(owner), "{token}");
+    }
+    assert_eq!(
+        ssh_owner(Some(2)).token(),
+        "0123abcd/ssh/build-box/2/3",
+        "a plain id is written as it is"
+    );
+    for bad in [
+        "0123abcd/ssh/box%/1/1",
+        "0123abcd/ssh/box%41/1/1",
+        "%zz/this_host/1",
+    ] {
+        assert_eq!(AutomationOwner::parse_token(bad), None, "{bad}");
+    }
+}

@@ -15,7 +15,8 @@ pub enum AutomationOwnerHost {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         generation: Option<i64>,
     },
-    /// A value from a newer peer that this build does not know; never sent by this build.
+    /// A value from a newer peer that this build does not know. A service also sends it for an ambiguous owner whose
+    /// stored host it cannot read.
     #[serde(other)]
     Unknown,
 }
@@ -30,19 +31,20 @@ pub struct AutomationOwner {
 }
 
 impl AutomationOwner {
-    /// The text form: `<authority>/this_host/<revision>` or `<authority>/ssh/<target>/<generation or ->/<revision>`.
+    /// The text form: `<authority>/this_host/<revision>`, `<authority>/ssh/<target>/<generation or ->/<revision>` or
+    /// `<authority>/unknown/<revision>`. `%` and `/` inside the authority and the target are written `%25` and `%2F`, so
+    /// every owner reads back with [`Self::parse_token`].
     pub fn token(&self) -> String {
+        let authority = escape(&self.authority);
         match &self.host {
-            AutomationOwnerHost::ThisHost => {
-                format!("{}/this_host/{}", self.authority, self.revision)
-            }
+            AutomationOwnerHost::ThisHost => format!("{authority}/this_host/{}", self.revision),
             AutomationOwnerHost::Ssh { target, generation } => format!(
-                "{}/ssh/{target}/{}/{}",
-                self.authority,
+                "{authority}/ssh/{}/{}/{}",
+                escape(target),
                 generation.map_or_else(|| "-".to_owned(), |generation| generation.to_string()),
                 self.revision
             ),
-            AutomationOwnerHost::Unknown => format!("{}/unknown/{}", self.authority, self.revision),
+            AutomationOwnerHost::Unknown => format!("{authority}/unknown/{}", self.revision),
         }
     }
 
@@ -53,13 +55,16 @@ impl AutomationOwner {
             [authority, "this_host", revision] => {
                 (*authority, AutomationOwnerHost::ThisHost, *revision)
             }
+            [authority, "unknown", revision] => {
+                (*authority, AutomationOwnerHost::Unknown, *revision)
+            }
             [authority, "ssh", target, generation, revision] if !target.is_empty() => {
                 let generation = match *generation {
                     "-" => None,
                     number => Some(number.parse().ok()?),
                 };
                 let host = AutomationOwnerHost::Ssh {
-                    target: (*target).to_owned(),
+                    target: unescape(target)?,
                     generation,
                 };
                 (*authority, host, *revision)
@@ -70,11 +75,33 @@ impl AutomationOwner {
             return None;
         }
         Some(Self {
-            authority: authority.to_owned(),
+            authority: unescape(authority)?,
             host,
             revision: revision.parse().ok()?,
         })
     }
+}
+
+fn escape(text: &str) -> String {
+    text.replace('%', "%25").replace('/', "%2F")
+}
+
+/// Undoes [`escape`]; `None` for a `%` that starts neither `%25` nor `%2F`.
+fn unescape(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        let escaped = rest.get(at..at + 3)?;
+        out.push(match escaped {
+            "%25" => '%',
+            "%2F" | "%2f" => '/',
+            _ => return None,
+        });
+        rest = &rest[at + 3..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// Whether an automation may run. A value this build does not know decodes as `Unknown`.
@@ -87,7 +114,8 @@ pub enum AutomationOwnerState {
     Orphan,
     /// Its owner fields contradict each other; it never runs.
     Ambiguous,
-    /// A value from a newer peer that this build does not know; never sent by this build.
+    /// A value from a newer peer that this build does not know. A service sends it only for a stored state it does not
+    /// know.
     #[serde(other)]
     Unknown,
 }

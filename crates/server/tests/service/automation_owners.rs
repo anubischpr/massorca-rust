@@ -278,3 +278,38 @@ async fn a_re_registered_target_adopts_its_automation_again_with_a_new_revision(
     assert_eq!(remote_code(&refused), codes::AUTOMATION_OWNER_CHANGED);
     stop(running).await;
 }
+
+#[tokio::test]
+async fn an_orphan_can_still_be_edited_with_the_owner_it_shows() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let automation = created(&client, home.path()).await;
+    store_of(home.path())
+        .set_automation_owner(
+            &automation.id,
+            &OwnerHost::Ssh {
+                target: "build-box".to_owned(),
+                generation: None,
+            },
+        )
+        .unwrap();
+    let shown = client
+        .automation_show(&super::automations::reference(&automation.id))
+        .await
+        .expect("automation.show");
+
+    let edited = client
+        .automation_update(&AutomationUpdateParams {
+            name: Some("Renamed".to_owned()),
+            expected_owner: Some(owner_of(&shown)),
+            ..update_of(&automation.id)
+        })
+        .await
+        .expect("an orphan can be edited");
+    assert_eq!(edited.name, "Renamed");
+    let ownership = edited.owner.expect("an owner");
+    assert_eq!(ownership.state, AutomationOwnerState::Orphan);
+    assert_eq!(ownership.owner, owner_of(&shown));
+    stop(running).await;
+}

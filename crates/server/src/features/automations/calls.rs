@@ -16,7 +16,7 @@ use super::definition::{
 };
 use super::destination::{self, Stored};
 use super::launch_options::{check_effort_declared, check_extra_args, check_reuse, stored_args};
-use super::ownership::{fence, is_orphan};
+use super::ownership::{fence, is_orphan, lost_fence};
 use super::selectors::automation;
 use super::view::automation_view;
 use crate::context::RequestCtx;
@@ -104,7 +104,8 @@ pub(super) async fn update(
     let git = ctx.state.git.clone();
     blocking(&ctx, move |store, agents| {
         let old = automation(store, &params.automation)?;
-        fence(store, &old.id, params.expected_owner.as_ref())?;
+        // The owner seen is checked again by the write itself, so an owner changed meanwhile is never overwritten.
+        let seen = fence(store, &old.id, params.expected_owner.as_ref())?.owner;
         let now = now_ms();
         let mut row = old.clone();
         let schedule_moved = apply_edit(&mut row, &params, &domain, &git, agents, now)?;
@@ -116,7 +117,15 @@ pub(super) async fn update(
         } else {
             NextRun::Keep
         };
-        let written = write_edit(store, &row, next, &mut now_ms)?;
+        let written = match write_edit(store, &row, next, &mut now_ms, Some(seen.revision)) {
+            Err(error) if error.code == codes::AUTOMATION_NOT_FOUND => {
+                return Err(match store.get_automation(&row.id).map_err(store_error)? {
+                    Some(_) => lost_fence(store, &row.id, &seen, false),
+                    None => error,
+                });
+            }
+            written => written?,
+        };
         // A new project or destination can make an SSH owner span two hosts (AUTO-08).
         store.classify_automation_owners().map_err(store_error)?;
         automation_view(store, &written, &host)
@@ -186,10 +195,10 @@ fn switch(
     row.enabled = enabled;
     row.updated_at = clock();
     if !enabled {
-        return write_edit(store, &row, NextRun::Clear, clock);
+        return write_edit(store, &row, NextRun::Clear, clock, None);
     }
     let compiled = check(&row)?;
-    write_edit(store, &row, NextRun::From(&compiled), clock)
+    write_edit(store, &row, NextRun::From(&compiled), clock, None)
 }
 
 /// What an edit does with the stored next run.
@@ -212,11 +221,13 @@ fn write_edit(
     row: &AutomationRow,
     next: NextRun<'_>,
     clock: &mut dyn FnMut() -> i64,
+    revision: Option<i64>,
 ) -> Result<AutomationRow, ErrorBody> {
-    if !store
-        .update_automation_definition(row)
-        .map_err(store_error)?
-    {
+    let written = match revision {
+        Some(revision) => store.update_automation_definition_at_revision(row, revision),
+        None => store.update_automation_definition(row),
+    };
+    if !written.map_err(store_error)? {
         return Err(removed_meanwhile());
     }
     if matches!(next, NextRun::Keep) {
@@ -511,7 +522,7 @@ mod tests {
             ..read
         };
 
-        let written = write_edit(&store, &edited, NextRun::Keep, &mut || now).unwrap();
+        let written = write_edit(&store, &edited, NextRun::Keep, &mut || now, None).unwrap();
 
         assert_eq!(written.prompt, "Summarise the merged pull requests");
         assert_eq!(written.next_run_at, Some(DUE + DAY));
@@ -530,7 +541,8 @@ mod tests {
         };
         let compiled = compile(&edited).unwrap();
 
-        let written = write_edit(&store, &edited, NextRun::From(&compiled), &mut || now).unwrap();
+        let written =
+            write_edit(&store, &edited, NextRun::From(&compiled), &mut || now, None).unwrap();
 
         assert_eq!(written.next_run_at, Some(DUE + 30 * MINUTE));
         assert_eq!(claims(&store, now), 0);
@@ -556,8 +568,14 @@ mod tests {
         let compiled = compile(&edited).unwrap();
         assert_eq!(claims(&store, DUE + 400), 1);
 
-        let written =
-            write_edit(&store, &edited, NextRun::From(&compiled), &mut || DUE + 500).unwrap();
+        let written = write_edit(
+            &store,
+            &edited,
+            NextRun::From(&compiled),
+            &mut || DUE + 500,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(written.next_run_at, Some(DUE + DAY), "Thursday 09:00");
         assert_eq!(claims(&store, DUE + 600), 0);
