@@ -237,6 +237,14 @@ interface NativeModuleInterface {
   ubrn_uniffi_massorca_client_ffi_fn_method_gitwatch_next(
     uniffiSelf: bigint,
   ): bigint;
+  ubrn_uniffi_massorca_client_ffi_fn_method_host_agent_session(
+    uniffiSelf: bigint,
+    session: Uint8Array,
+  ): bigint;
+  ubrn_uniffi_massorca_client_ffi_fn_method_host_agent_sessions(
+    uniffiSelf: bigint,
+    workspace: Uint8Array,
+  ): bigint;
   ubrn_uniffi_massorca_client_ffi_fn_method_host_attach_terminal(
     uniffiSelf: bigint,
     terminal: Uint8Array,
@@ -384,6 +392,8 @@ interface NativeModuleInterface {
   ubrn_uniffi_massorca_client_ffi_checksum_method_agentwatch_next(): number;
   ubrn_uniffi_massorca_client_ffi_checksum_method_gitwatch_close(): number;
   ubrn_uniffi_massorca_client_ffi_checksum_method_gitwatch_next(): number;
+  ubrn_uniffi_massorca_client_ffi_checksum_method_host_agent_session(): number;
+  ubrn_uniffi_massorca_client_ffi_checksum_method_host_agent_sessions(): number;
   ubrn_uniffi_massorca_client_ffi_checksum_method_host_attach_terminal(): number;
   ubrn_uniffi_massorca_client_ffi_checksum_method_host_git_status(): number;
   ubrn_uniffi_massorca_client_ffi_checksum_method_host_name(): number;
