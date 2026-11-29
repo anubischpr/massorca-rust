@@ -78,6 +78,7 @@ fn create(
     agent: Option<WorkspaceStartupAgent>,
 ) -> WorkspaceCreateParams {
     WorkspaceCreateParams {
+        in_place: false,
         project: project.to_owned(),
         name: name.to_owned(),
         branch: None,

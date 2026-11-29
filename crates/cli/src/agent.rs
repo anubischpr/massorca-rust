@@ -134,6 +134,9 @@ pub enum AgentCommand {
         /// With --remove-workspace: delete the worktree's ignored files (build output), which refuse removal otherwise.
         #[arg(long, requires = "remove_workspace")]
         discard_ignored: bool,
+        /// With --remove-workspace: remove the worktree even when the project's archive script fails or times out.
+        #[arg(long, requires = "remove_workspace")]
+        allow_failed_archive: bool,
         /// Print what forgetting the session with its workspace would meet, and change nothing.
         #[arg(long)]
         preview: bool,
@@ -364,8 +367,8 @@ pub struct AgentStartArgs {
     pub chat: bool,
     /// A variable set in the run, repeatable. It replaces the kind's standing variable of the same name (`agent
     /// settings`, decision 0174).
-    #[arg(long = "env", value_name = "KEY=VALUE", value_parser = agent_settings::parse_env)]
-    pub env: Vec<(String, String)>,
+    #[arg(long = "env", value_name = "KEY=VALUE", value_parser = agent_settings::EnvParser)]
+    pub env: Vec<agent_settings::EnvVar>,
     /// Arguments passed to the agent after its own, given after `--`.
     #[arg(last = true, value_name = "ARGS")]
     pub args: Vec<String>,
@@ -734,6 +737,7 @@ pub async fn execute(
             remove_workspace,
             force,
             discard_ignored,
+            allow_failed_archive,
             preview: false,
         } => {
             let forgotten = client
@@ -743,6 +747,7 @@ pub async fn execute(
                     force,
                     discard_ignored,
                     expect_dirty: None,
+                    allow_failed_archive,
                 })
                 .await?;
             let mut lines = vec![format!("forgot agent session {}", forgotten.session.id)];

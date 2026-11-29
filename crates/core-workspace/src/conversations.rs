@@ -62,6 +62,7 @@ impl Workspaces {
         std::fs::create_dir_all(&folder).map_err(|error| made_no_folder(&folder, &error))?;
         let params = WorkspaceCreateParams {
             startup_agent: None,
+            in_place: false,
             project: project.id.clone(),
             name: name.to_owned(),
             branch: None,

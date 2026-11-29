@@ -581,6 +581,7 @@ impl Agents {
         let create = |name: String| {
             workspaces.create_workspace(WorkspaceCreateParams {
                 startup_agent: None,
+                in_place: false,
                 project: parent.project_id.clone(),
                 name,
                 branch: None,
@@ -1476,6 +1477,7 @@ then report"
         let lead = workspaces
             .create_workspace(WorkspaceCreateParams {
                 startup_agent: None,
+                in_place: false,
                 project: project.id.clone(),
                 name: "lead".to_owned(),
                 branch: None,

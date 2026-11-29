@@ -77,3 +77,77 @@ takes `--env KEY=VALUE` (repeatable) and sends it as `env`; it already sent `-- 
   commit-message generation (AG-27) once it exists, the environment for sign-in and account checks, and the pv96 rule
   that a chat's program must end in `.exe/.com/.cmd/.bat` on Windows, which the program search already enforces through
   `PATHEXT` for bare names but not for an absolute path.
+
+## Amendment 1, 2026-11-27: review findings
+
+A review of the first implementation found four gaps; each rule below replaces the part of D3 to D7 it names.
+
+A1 Standing variables follow the vault's boundary (amends D5 and D6). They reach a run only when its caller holds
+host-admin scope, the caller that receives vault secrets (`SecretGrant::Provide`, decision 0071). A run started, resumed,
+forked or delegated by any other caller gets its own `env` only, as if the kind had no standing variables; it still takes
+the standing program and arguments, which are not secret. A run that receives at least one standing variable is marked
+`holds_secrets`, as a run that receives a vault secret is, and the mark stays with its session: its scrollback and its
+children are then guarded as for any run holding secrets. The record is still read for such a caller, because it holds
+the program and arguments too, but its variables are dropped before the launch is planned.
+
+A2 Standing arguments leave a resumed mode unconfirmed (amends D6). A resume adds the standing arguments after the mode's
+own, so a resumed permission mode is recorded as not confirmed whenever the kind has standing arguments, exactly as a
+start's own arguments or standing arguments leave a started mode unconfirmed. Before this, a resume could record a mode
+as confirmed although a standing argument may override it.
+
+A3 The CLI never repeats a variable's value (amends D7). A malformed `--env` of `agent start` or `agent settings set`
+(no `=`, or no name before it) is refused with a usage message that does not repeat the text given, unlike clap's own
+error for a value parser. The parsed option, and `agent.start`'s params, print variable names only in `Debug`. Output on
+success names variables only, as before.
+
+A4 A dangerous name is refused when it is set (amends D4). `agent.settings.set` refuses a variable whose name loads code,
+redirects lookups, or swaps an endpoint or a trust store, using the same `is_dangerous_env_name` check the vault applies
+to a secret's name (decision 0071), with `request.invalid_params` naming the variable only. Since every run that receives
+standing variables now holds secrets (A1), such a name could never reach a run anyway: refusing it at set time reports
+the problem where it is made instead of at every start. A consequence is that a standing variable cannot point a kind at
+another endpoint through a `*_BASE_URL` or proxy variable; the standing program (a wrapper) remains the way to do that,
+and loosening this needs its own decision.
+
+## Amendment 2, 2026-11-28: endpoint overrides in standing settings
+
+Status: taken by the orchestrator on the owner's behalf, pending owner review (row AG-11 in
+`docs/design/pending-owner-review.md`). The orchestrator's message, verbatim:
+
+> Standing launch settings accept the "endpoint" class (`*_BASE_URL`, proxy names) and keep refusing the "injection" class (`LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS` and similar). Conditions: (1) split the vault list into the two classes in one place, and the vault itself keeps refusing both, only standing settings accept endpoints; (2) host-admin only, runs marked `holds_secrets` as you said; (3) an active endpoint or proxy override is visible wherever the settings are shown (`massorca` CLI output and the settings view data), never silent; (4) the usage query through `with_account_credential` ignores standing endpoint overrides and only ever talks to the vendor's official endpoint; (5) the independent security review covers the split and condition 4; (6) write it in decision 0174 and add a row to docs/design/pending-owner-review.md. Tests use fake endpoints only.
+
+A5 Two classes of refused names (amends A4 and D6). The vault's list of names a secret may not take is split, in
+`massorca_core_vault::env_name_class` only, into the endpoint class and the injection class:
+
+- Endpoint: an explicit list, the model-API base URLs of the built-in kinds (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`,
+  `OPENAI_API_BASE`) and the proxy names `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`. Such a name only
+  changes where the agent's traffic goes. The list is explicit, not every `*_BASE_URL`, because some tools read a
+  `*_BASE_URL` as a download mirror (`PUPPETEER_DOWNLOAD_BASE_URL` fetches a binary that is then run), which loads code
+  rather than routing traffic. Any other `*_BASE_URL` stays in the injection class, refused by the vault and by the
+  standing settings as before. No Antigravity base-URL variable is listed: the repository names none.
+- Injection: every other refused name: the loader, interpreter and shell names (`LD_*`, `DYLD_*`, `NODE_OPTIONS`,
+  `PYTHON*`, `BASH_FUNC_*` and the rest), the lookup names (`PATH`, `HOME` and the rest), the trust stores
+  (`NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_*` and the CA bundles) and the provider routing
+  switches (`CLAUDE_CODE_USE_*`). A trust store is not an endpoint: it decides what the agent trusts, so it stays
+  refused, and so is every `*_BASE_URL` outside the endpoint list.
+
+The rules that follow, each in one place:
+
+- The vault keeps refusing both classes for a secret: `is_dangerous_env_name` is true for either, and a test pins that
+  every name the old list refused is still refused.
+- `agent.settings.set` refuses a variable of the injection class only (`request.invalid_params`, naming the variable).
+  A variable of the endpoint class is accepted.
+- At launch, a run holding secrets refuses a standing variable of the injection class only
+  (`agent.secrets_unavailable`, for a record stored before this rule), and a start's own `env` of either class
+  (`request.invalid_params`, unchanged): the decision covers standing settings only. The launch plan is told which of its
+  variables came from the standing settings, which the start did not replace.
+- Standing variables still reach a host-admin caller's run only, which is then marked `holds_secrets` (A1); a run of
+  any other caller gets none, endpoint overrides included.
+- An active override is never silent: `agent.settings.get` and `set` list the endpoint-class names in
+  `endpoint_overrides` (names only, empty when none, absent from an older service), and `massorca agent settings show`
+  and `set` print one line `endpoint override: NAME` per name, never the value. That is all condition 3 asks: the
+  override is not shown on a run's start output or session view, and the owner may want it shown on the run too.
+- Condition 4: the usage query that runs through `with_account_credential` takes none of the standing settings and talks
+  only to the vendor's official endpoint. It is enforced on the credential branch; this amendment changes nothing there.
+- Condition 5: the independent security review covers this split and condition 4.
+
+The `Debug` of the launch input lists variable names only, never a value, the run's token or its prompt.

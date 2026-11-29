@@ -391,6 +391,7 @@ async fn terminal_in_folder(home: &Path) -> String {
             workspaces::CREATE,
             &WorkspaceCreateParams {
                 startup_agent: None,
+                in_place: false,
                 project: project.id,
                 name: "folder".to_owned(),
                 branch: None,

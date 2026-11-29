@@ -132,6 +132,36 @@ pub enum Change {
 /// Receives every [`Change`]. Called under the status lock, so it must not block or call back into [`Agents`].
 pub type Listener = Box<dyn Fn(Change) + Send + Sync>;
 
+/// A prompt of the person that reached a session's run (decision 0118). It holds the text, so it is never printed.
+pub struct PromptDelivered {
+    /// The session the prompt reached.
+    pub session: String,
+    /// Its workspace.
+    pub workspace: String,
+    /// Its kind.
+    pub kind: String,
+    /// Whether it is a delegated child, which never names a workspace.
+    pub child: bool,
+    /// The prompt's text.
+    pub text: String,
+}
+
+/// Prints every field but the text, which is replaced by its length, as a queued prompt is.
+impl std::fmt::Debug for PromptDelivered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptDelivered")
+            .field("session", &self.session)
+            .field("workspace", &self.workspace)
+            .field("kind", &self.kind)
+            .field("child", &self.child)
+            .field("text", &format_args!("{} bytes", self.text.len()))
+            .finish()
+    }
+}
+
+/// Receives every prompt of the person once it is written. Called outside the status lock, so it must not block.
+pub type PromptListener = Box<dyn Fn(PromptDelivered) + Send + Sync>;
+
 /// Shortest id prefix a session selector may be.
 pub const MIN_SELECTOR_PREFIX: usize = 8;
 
@@ -251,6 +281,7 @@ impl From<LaunchError> for AgentError {
             LaunchError::NotForkable => codes::AGENT_FORK_UNAVAILABLE,
             LaunchError::ReservedName(_) => codes::AGENT_SECRETS_UNAVAILABLE,
             LaunchError::DangerousCallerEnv(_) => codes::REQUEST_INVALID_PARAMS,
+            LaunchError::DangerousStandingEnv(_) => codes::AGENT_SECRETS_UNAVAILABLE,
         };
         Self::new(code, error.to_string())
     }
@@ -304,6 +335,7 @@ struct Inner {
     /// held in memory only.
     status: Mutex<LiveRuns>,
     listener: OnceLock<Listener>,
+    prompt_listener: OnceLock<PromptListener>,
     /// Serialises starts, so the one-writer check and the request id check see every earlier start.
     start_gate: Mutex<()>,
     /// The accounts a call is working on: sign-ins still open, and removals (decision 0059). See `accounts`.
@@ -430,6 +462,7 @@ impl Agents {
                 config,
                 status: Mutex::new(HashMap::new()),
                 listener: OnceLock::new(),
+                prompt_listener: OnceLock::new(),
                 start_gate: Mutex::new(()),
                 accounts: Mutex::new(crate::accounts::AccountBusy::default()),
                 bring_back_gate: Mutex::new(()),
@@ -462,6 +495,28 @@ impl Agents {
     /// Sets the receiver of every status change. Only the first call takes effect.
     pub fn set_listener(&self, listener: Listener) {
         let _ = self.inner.listener.set(listener);
+    }
+
+    /// Sets the receiver of every prompt of the person (decision 0118). Only the first call takes effect.
+    pub fn set_prompt_listener(&self, listener: PromptListener) {
+        let _ = self.inner.prompt_listener.set(listener);
+    }
+
+    /// Tells the prompt listener that the person's prompt reached `session`. A session that cannot be read is not told.
+    pub(crate) fn announce_prompt(&self, session: &str, text: &str) {
+        let Some(listener) = self.inner.prompt_listener.get() else {
+            return;
+        };
+        let Ok(row) = self.reload(session) else {
+            return;
+        };
+        listener(PromptDelivered {
+            session: row.id,
+            workspace: row.workspace_id,
+            kind: row.kind,
+            child: row.parent_id.is_some(),
+            text: text.to_owned(),
+        });
     }
 
     pub(crate) fn notify(&self, change: Change) {
@@ -646,9 +701,9 @@ impl Agents {
         };
         let (decl, program, standing) = self.installed_kind_with(&params.kind, true)?;
         // The kind's standing arguments come before the start's, and its standing variables under the start's (decision
-        // 0174): what a start names wins.
+        // 0174): what a start names wins. The variables reach a host-admin caller's run only, which then holds secrets.
         let caller_args = standing.args_with(&params.args);
-        let caller_env = standing.env_with(&params.env);
+        let run_env = standing.env_for(grant, &params.env);
         let mode = modes::plan_start(
             &decl,
             params.permission_mode.as_deref(),
@@ -719,7 +774,7 @@ impl Agents {
 
         // Before the homes gate and the status lock: the provider reads the vault, bounded by its timeout.
         let provided = self.provided_env(&workspace.project_id, grant)?;
-        let holds_secrets = !provided.is_empty() || parent_holds;
+        let holds_secrets = !provided.is_empty() || parent_holds || run_env.holds_secrets;
         let token = new_token();
         let new_ref = uuid::Uuid::new_v4().to_string();
         // The gate holds from the account's resolution until the run is registered, so a removal of the account sees it.
@@ -752,7 +807,8 @@ impl Agents {
             caller_args: &caller_args,
             provided_env: &provided,
             holds_secrets,
-            caller_env: &caller_env,
+            caller_env: &run_env.env,
+            standing_env_names: &run_env.standing,
             instructions,
             inherited_path: inherited_path.as_deref(),
             fast,
@@ -994,6 +1050,12 @@ impl Agents {
                 ),
             ));
         }
+        // Besides the mode and the kept options, a resumed run takes the kind's resume arguments and its standing
+        // settings only (decision 0174): the caller's arguments and environment of the first start are not kept with the
+        // session (docs/architecture/agents.md). Standing arguments come after the mode's own, so they leave it
+        // unconfirmed, as at a start; standing variables reach a host-admin caller's run only, which then holds secrets.
+        let standing_args = standing.args_with(&[]);
+        let standing_env = standing.env_for(grant, &BTreeMap::new());
         let (mode, still_pending) = modes::plan_resume(
             &decl,
             permission_mode,
@@ -1001,6 +1063,7 @@ impl Agents {
             row.pending_permission_mode.as_deref(),
             Some(program.as_path()),
         )?;
+        let mode = mode.with_caller_args(&standing_args);
         let workspace = self
             .inner
             .config
@@ -1060,7 +1123,8 @@ impl Agents {
             None => false,
         };
         // Sticky: once a run of the session got secrets, its scrollback may hold them, so the mark never clears.
-        let holds_secrets = !provided.is_empty() || parent_holds || row.holds_secrets;
+        let holds_secrets =
+            !provided.is_empty() || parent_holds || row.holds_secrets || standing_env.holds_secrets;
         let token = new_token();
         // The gate holds from the account's resolution until the run is registered (see `start`).
         let gate = credentials::lock_homes();
@@ -1078,11 +1142,6 @@ impl Agents {
             .unwrap_or(false);
         let mode_args = [mode.args.clone(), kept.args.clone()].concat();
         let fast = decl.fast_for(kept.model.as_deref(), chosen_fast)?;
-        // Besides those options, a resumed run takes the kind's resume arguments and its standing settings only (decision
-        // 0174): the caller's arguments and environment of the first start are not kept with the session
-        // (docs/architecture/agents.md).
-        let standing_args = standing.args_with(&[]);
-        let standing_env = standing.env_with(&BTreeMap::new());
         let plan = launch::plan(&LaunchInput {
             decl: &decl,
             program: &program,
@@ -1098,7 +1157,8 @@ impl Agents {
             caller_args: &standing_args,
             provided_env: &provided,
             holds_secrets,
-            caller_env: &standing_env,
+            caller_env: &standing_env.env,
+            standing_env_names: &standing_env.standing,
             instructions,
             inherited_path: inherited_path.as_deref(),
             // A resume takes the fast mode `agent.set_options` chose for the session, if any (decisions 0165, 0171).
@@ -1458,13 +1518,29 @@ impl Agents {
     ) -> Result<PromptReceipt, AgentError> {
         launch::check_prompt(text)?;
         let row = self.resolve(selector)?;
+        let receipt = self.type_prompt(&row, text, force, lift_queue_pauses)?;
+        // Only the person's prompts are announced: a system prompt, such as a delegated child's report, is not work.
+        if lift_queue_pauses {
+            self.announce_prompt(&row.id, text);
+        }
+        Ok(receipt)
+    }
+
+    /// Types `text` into the session `row` names, a terminal or a chat, as [`Agents::send_prompt`] does.
+    fn type_prompt(
+        &self,
+        row: &AgentSessionRow,
+        text: &str,
+        force: bool,
+        lift_queue_pauses: bool,
+    ) -> Result<PromptReceipt, AgentError> {
         // A chat session takes a stream-json message instead of typing (decision 0101, D7). A chat parent waits for its
         // writing child as a terminal one does (decision 0170).
         if self.run_type_of(&row.id)? == RunType::Chat {
-            if !force && let Some(child) = self.writing_child(&lock(&self.inner.status), &row) {
+            if !force && let Some(child) = self.writing_child(&lock(&self.inner.status), row) {
                 return Err(child_writing(&row.id, &child));
             }
-            return self.chat_prompt(&row, text, force, lift_queue_pauses);
+            return self.chat_prompt(row, text, force, lift_queue_pauses);
         }
         // The readiness check and the copy of the input rules happen under the status lock. The write does not: it can
         // wait for the agent to read, and the agent's own hook reports need the lock to return.
@@ -3129,6 +3205,7 @@ pub(crate) mod tests {
         };
         store.insert_project(&project).unwrap();
         let workspace = WorkspaceRow {
+            in_place: false,
             id: new_id(),
             project_id: project.id.clone(),
             kind: WorkspaceKind::Folder,

@@ -6,17 +6,18 @@
 //! The settings are kept sealed in the profile's vault, one row per kind, because an environment value may be a secret.
 //! No value is ever logged, printed by `Debug`, or returned over the wire: a reader gets the variable names only.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
+use massorca_core_vault::{EnvClass, env_name_class};
 use massorca_protocol::methods::agents::{KindSettings, KindSettingsSetParams};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::kind::KindDecl;
-use crate::provided_env::{ProviderError, has_reserved_prefix, same_name};
+use crate::provided_env::{ProviderError, SecretGrant, has_reserved_prefix, same_name};
 
 /// Most standing arguments of a kind.
 pub const MAX_ARGS: usize = 256;
@@ -54,6 +55,27 @@ impl fmt::Debug for StandingSettings {
     }
 }
 
+/// The variables a run gets ([`StandingSettings::env_for`]). `Debug` lists names, never values.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RunEnv {
+    /// The caller's variables with the standing ones under them.
+    pub env: BTreeMap<String, String>,
+    /// The names in `env` whose value is a standing one: the caller set no variable of that name.
+    pub standing: BTreeSet<String>,
+    /// The run got at least one standing variable, so it holds secrets.
+    pub holds_secrets: bool,
+}
+
+impl fmt::Debug for RunEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunEnv")
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("standing", &self.standing)
+            .field("holds_secrets", &self.holds_secrets)
+            .finish()
+    }
+}
+
 /// Why a change to a kind's settings was refused. Messages name fields and variable names, never a value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SettingsError {
@@ -69,6 +91,10 @@ pub enum SettingsError {
     InvalidName(String),
     #[error("{0} is set by MassOrca for every run; use another name")]
     ReservedName(String),
+    #[error(
+        "{0} can load code, redirect lookups or change what is trusted, so a run holding secrets may not receive it; use another name"
+    )]
+    DangerousName(String),
     #[error("the value of {0} must be at most 8 KiB and without NUL")]
     InvalidValue(String),
     #[error("a kind takes at most {MAX_ENV} variables")]
@@ -104,6 +130,34 @@ impl StandingSettings {
                 .map(|(name, value)| (name.clone(), value.clone())),
         );
         env
+    }
+
+    /// The variables a run gets, which of them are standing ones, and whether it holds secrets because of them (decision
+    /// 0174, amendment A1): the standing variables under the caller's, only for a caller the vault provides secrets to
+    /// (host-admin scope, decision 0071). A standing value may be a secret, so a run that gets one holds secrets; any
+    /// other caller's run gets its own variables only.
+    #[must_use]
+    pub fn env_for(&self, grant: SecretGrant, caller: &BTreeMap<String, String>) -> RunEnv {
+        match grant {
+            SecretGrant::Provide => {
+                let standing = self
+                    .env
+                    .keys()
+                    .filter(|name| !caller.keys().any(|set| same_name(set, name)))
+                    .cloned()
+                    .collect();
+                RunEnv {
+                    env: self.env_with(caller),
+                    standing,
+                    holds_secrets: !self.env.is_empty(),
+                }
+            }
+            SecretGrant::Withhold(_) => RunEnv {
+                env: caller.clone(),
+                standing: BTreeSet::new(),
+                holds_secrets: false,
+            },
+        }
     }
 
     /// Applies `change` to these settings, checking every value it sets against `decl`.
@@ -160,6 +214,12 @@ impl StandingSettings {
             program: self.program.clone(),
             args: self.args.clone(),
             env_names: self.env.keys().cloned().collect(),
+            endpoint_overrides: self
+                .env
+                .keys()
+                .filter(|name| env_name_class(name) == EnvClass::Endpoint)
+                .cloned()
+                .collect(),
         }
     }
 
@@ -187,7 +247,9 @@ fn check_program(program: &str) -> Result<(), SettingsError> {
     Ok(())
 }
 
-/// A name a process can take, and that no launch sets for itself: not `MASSORCA_*` and not the kind's credential home.
+/// A name a process can take, that no launch sets for itself (not `MASSORCA_*` and not the kind's credential home), and
+/// that is not of the injection class ([`env_name_class`], the vault's own classes). The endpoint class, a base URL or
+/// a proxy, is accepted (decision 0174, amendment A5): a secret still may not take such a name.
 fn check_name(name: &str, decl: &KindDecl) -> Result<(), SettingsError> {
     if name.is_empty()
         || name.len() > MAX_TEXT_BYTES
@@ -202,6 +264,9 @@ fn check_name(name: &str, decl: &KindDecl) -> Result<(), SettingsError> {
         .is_some_and(|credentials| same_name(name, &credentials.home_env));
     if has_reserved_prefix(name) || credential_home {
         return Err(SettingsError::ReservedName(name.to_owned()));
+    }
+    if env_name_class(name) == EnvClass::Injection {
+        return Err(SettingsError::DangerousName(name.to_owned()));
     }
     Ok(())
 }
@@ -367,6 +432,7 @@ mod tests {
 
     use super::{KindSettingsStore, SettingsError, StandingSettings};
     use crate::kind::KindDecl;
+    use crate::provided_env::SecretGrant;
 
     const SECRET: &str = "placeholder-standing-8b2d";
 
@@ -517,6 +583,125 @@ mod tests {
         );
         let merged = settings.env_with(&env(&[("SHARED", "caller")]));
         assert_eq!(merged, env(&[("SHARED", "caller"), ("ONLY_STANDING", "s")]));
+    }
+
+    #[test]
+    fn standing_variables_reach_only_a_host_admin_run_and_mark_it_as_holding_secrets() {
+        let settings = StandingSettings {
+            program: None,
+            args: Vec::new(),
+            env: env(&[("SHARED", "standing"), ("API_TOKEN", SECRET)]),
+        };
+        let caller = env(&[("SHARED", "caller")]);
+
+        let granted = settings.env_for(SecretGrant::Provide, &caller);
+        assert_eq!(
+            granted.env,
+            env(&[("SHARED", "caller"), ("API_TOKEN", SECRET)])
+        );
+        assert!(
+            granted.holds_secrets,
+            "a run that gets standing variables holds secrets"
+        );
+
+        let withheld = settings.env_for(SecretGrant::Withhold("not admin"), &caller);
+        assert_eq!(
+            withheld.env, caller,
+            "a non-admin run gets its own variables only"
+        );
+        assert!(!withheld.holds_secrets);
+
+        let plain = StandingSettings::default().env_for(SecretGrant::Provide, &caller);
+        assert_eq!(plain.env, caller);
+        assert!(
+            !plain.holds_secrets,
+            "no standing variable, nothing to hold"
+        );
+    }
+
+    #[test]
+    fn an_endpoint_name_is_accepted_and_the_view_marks_it_by_name() {
+        let mut settings = StandingSettings::default();
+        settings
+            .apply(
+                &KindSettingsSetParams {
+                    env: env(&[
+                        ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9/"),
+                        ("https_proxy", "http://proxy.example.invalid:8080"),
+                        ("API_TOKEN", SECRET),
+                    ]),
+                    ..change()
+                },
+                &decl(),
+            )
+            .expect("an endpoint name is a standing setting");
+        let view = settings.view("fake");
+        assert_eq!(
+            view.env_names,
+            ["ANTHROPIC_BASE_URL", "API_TOKEN", "https_proxy"]
+        );
+        assert_eq!(
+            view.endpoint_overrides,
+            ["ANTHROPIC_BASE_URL", "https_proxy"]
+        );
+        let wire = serde_json::to_string(&view).unwrap();
+        assert!(
+            !wire.contains("127.0.0.1")
+                && !wire.contains("example.invalid")
+                && !wire.contains(SECRET),
+            "{wire}"
+        );
+    }
+
+    #[test]
+    fn the_standing_names_a_run_gets_exclude_those_the_caller_replaces() {
+        let settings = StandingSettings {
+            program: None,
+            args: Vec::new(),
+            env: env(&[("FAKE_BASE_URL", "http://127.0.0.1:9/"), ("SHARED", "s")]),
+        };
+        let run = settings.env_for(SecretGrant::Provide, &env(&[("SHARED", "caller")]));
+        assert_eq!(
+            run.standing.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["FAKE_BASE_URL"]
+        );
+        let shown = format!("{run:?}");
+        assert!(
+            !shown.contains("127.0.0.1") && !shown.contains("caller"),
+            "{shown}"
+        );
+        let withheld = settings.env_for(SecretGrant::Withhold("not admin"), &BTreeMap::new());
+        assert!(withheld.env.is_empty() && withheld.standing.is_empty());
+    }
+
+    #[test]
+    fn an_injection_name_is_refused_when_it_is_set() {
+        let mut settings = StandingSettings::default();
+        for name in [
+            "LD_PRELOAD",
+            "NODE_OPTIONS",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_EXTRA_CA_CERTS",
+            // A download mirror: the tool fetches a binary from it and runs it, so it is not a traffic route.
+            "PUPPETEER_DOWNLOAD_BASE_URL",
+        ] {
+            let error = settings
+                .apply(
+                    &KindSettingsSetParams {
+                        env: env(&[(name, SECRET)]),
+                        ..change()
+                    },
+                    &decl(),
+                )
+                .unwrap_err();
+            assert_eq!(error, SettingsError::DangerousName(name.to_owned()));
+            let message = error.to_string();
+            assert!(
+                message.contains(name) && !message.contains(SECRET),
+                "{message}"
+            );
+        }
+        assert!(settings.is_empty(), "nothing was stored");
     }
 
     #[test]

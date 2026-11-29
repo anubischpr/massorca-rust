@@ -498,8 +498,8 @@ pub struct AgentKinds {
     pub kinds: Vec<AgentKind>,
 }
 
-/// Params of `agent.start`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Params of `agent.start`. `Debug` never shows an `env` value, which may be a secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStartParams {
     /// Workspace id, name or path. Absent starts a session with no project (capability `agent-no-project/1`, decision
     /// 0094): it runs in the conversations folder, in a folder of its own.
@@ -928,6 +928,27 @@ pub struct KindSettingsSetParams {
     pub remove_env: Vec<String>,
 }
 
+impl std::fmt::Debug for AgentStartParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentStartParams")
+            .field("workspace", &self.workspace)
+            .field("kind", &self.kind)
+            .field("prompt", &self.prompt)
+            .field("args", &self.args)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("read_only", &self.read_only)
+            .field("title", &self.title)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("request_id", &self.request_id)
+            .field("permission_mode", &self.permission_mode)
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("fast", &self.fast)
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for KindSettingsSetParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KindSettingsSetParams")
@@ -952,6 +973,10 @@ pub struct KindSettings {
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_names: Vec<String>,
+    /// The names in `env_names` that override a provider's endpoint or a proxy (`*_BASE_URL`, `HTTP_PROXY` and the like,
+    /// decision 0174 amendment A5), so a reader can show the override; never a value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoint_overrides: Vec<String>,
 }
 
 /// Result of `agent.settings.clear`: whether the kind had settings.
@@ -1602,6 +1627,9 @@ pub struct AgentForgetParams {
     /// `workspace.dirty` when the worktree has such changes now, even with `force`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_dirty: Option<bool>,
+    /// Remove the workspace even when its archive script fails or times out, as `workspace.remove`'s `allow_failed_archive`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_failed_archive: bool,
 }
 
 /// Result of `agent.forget`: the forgotten session, with what became of its workspace when one was to be removed.

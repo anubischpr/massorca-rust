@@ -2,12 +2,12 @@
 //! secrets: no `Debug`, error or log line carries one, only names. Only [`ProvidedEnv`] is zeroed on drop: the values
 //! are then copied into ordinary strings in `LaunchPlan::env` and the terminal's spawn spec.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use massorca_core_vault::is_dangerous_env_name;
+use massorca_core_vault::{EnvClass, env_name_class, is_dangerous_env_name};
 use zeroize::Zeroizing;
 
 use crate::kind::KindDecl;
@@ -131,13 +131,31 @@ pub fn reserved_name<'a>(provided: &'a ProvidedEnv, decl: &KindDecl) -> Option<&
     })
 }
 
-/// The first name the caller's env sets that a run holding secrets may not receive ([`is_dangerous_env_name`]).
+/// Where a variable of a run's env came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvOrigin {
+    /// The start's own `env`.
+    Caller,
+    /// The kind's standing settings (decision 0174).
+    Standing,
+}
+
+/// The first name of a run's env that a run holding secrets may not receive, and where it came from. A name in
+/// `standing` came from the kind's standing settings, which may set the endpoint class (decision 0174, amendment A5),
+/// so only the injection class is refused for it; any other name is the start's own and may be of neither class
+/// ([`is_dangerous_env_name`]).
 #[must_use]
-pub fn dangerous_caller_name(caller_env: &BTreeMap<String, String>) -> Option<&str> {
-    caller_env
-        .keys()
-        .map(String::as_str)
-        .find(|name| is_dangerous_env_name(name))
+pub fn refused_run_env_name<'a>(
+    env: &'a BTreeMap<String, String>,
+    standing: &BTreeSet<String>,
+) -> Option<(&'a str, EnvOrigin)> {
+    env.keys().map(String::as_str).find_map(|name| {
+        if standing.contains(name) {
+            (env_name_class(name) == EnvClass::Injection).then_some((name, EnvOrigin::Standing))
+        } else {
+            is_dangerous_env_name(name).then_some((name, EnvOrigin::Caller))
+        }
+    })
 }
 
 pub(crate) fn has_reserved_prefix(name: &str) -> bool {

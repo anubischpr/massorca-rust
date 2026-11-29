@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use massorca_protocol::capabilities;
 use massorca_protocol::methods::agents::{
-    self, KindSettings, KindSettingsCleared, KindSettingsRef, KindSettingsSetParams,
+    self, AgentStartParams, KindSettings, KindSettingsCleared, KindSettingsRef,
+    KindSettingsSetParams,
 };
 use serde_json::json;
 
@@ -74,6 +75,19 @@ fn set_params_never_print_an_env_value() {
     assert!(!shown.contains("placeholder-value-5d0e"), "{shown}");
 }
 
+/// `agent start --env` sends its variables as `env`; printing the params never shows a value (decision 0174).
+#[test]
+fn start_params_never_print_an_env_value() {
+    let params: AgentStartParams = serde_json::from_value(json!({
+        "kind": "claude",
+        "env": { "API_TOKEN": "placeholder-value-9a31" }
+    }))
+    .expect("decodes");
+    let shown = format!("{params:?}");
+    assert!(shown.contains("API_TOKEN"), "{shown}");
+    assert!(!shown.contains("placeholder-value-9a31"), "{shown}");
+}
+
 #[test]
 fn settings_carry_env_names_and_never_values() {
     let settings = KindSettings {
@@ -81,6 +95,7 @@ fn settings_carry_env_names_and_never_values() {
         program: None,
         args: vec!["-c".to_owned(), "x=1".to_owned()],
         env_names: vec!["PROXY_REGION".to_owned()],
+        ..Default::default()
     };
     let wire = json!({ "kind": "codex", "args": ["-c", "x=1"], "env_names": ["PROXY_REGION"] });
     assert_eq!(serde_json::to_value(&settings).expect("encodes"), wire);
@@ -89,6 +104,28 @@ fn settings_carry_env_names_and_never_values() {
 
     let empty: KindSettings = serde_json::from_value(json!({ "kind": "codex" })).expect("decodes");
     assert!(empty.args.is_empty() && empty.env_names.is_empty() && empty.program.is_none());
+    assert!(
+        empty.endpoint_overrides.is_empty(),
+        "an older service sends none"
+    );
+}
+
+#[test]
+fn settings_mark_an_endpoint_override_by_name() {
+    let settings = KindSettings {
+        kind: "claude".to_owned(),
+        env_names: vec!["ANTHROPIC_BASE_URL".to_owned(), "API_TOKEN".to_owned()],
+        endpoint_overrides: vec!["ANTHROPIC_BASE_URL".to_owned()],
+        ..Default::default()
+    };
+    let wire = json!({
+        "kind": "claude",
+        "env_names": ["ANTHROPIC_BASE_URL", "API_TOKEN"],
+        "endpoint_overrides": ["ANTHROPIC_BASE_URL"]
+    });
+    assert_eq!(serde_json::to_value(&settings).expect("encodes"), wire);
+    let decoded: KindSettings = serde_json::from_value(wire).expect("decodes");
+    assert_eq!(decoded, settings);
 }
 
 #[test]

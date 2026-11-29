@@ -62,6 +62,7 @@ fn folder_workspace(test: &Runtime, home: &Path, name: &str) -> Workspace {
                 workspaces::CREATE,
                 &WorkspaceCreateParams {
                     startup_agent: None,
+                    in_place: false,
                     project: project.id,
                     name: name.to_owned(),
                     branch: None,
@@ -107,6 +108,7 @@ fn git_workspace(test: &Runtime, home: &Path) -> Workspace {
                 workspaces::CREATE,
                 &WorkspaceCreateParams {
                     startup_agent: None,
+                    in_place: false,
                     project: project.id,
                     name: "feature".to_owned(),
                     branch: None,
