@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use massorca_core_store::{AgentAccountRow, new_id};
 use massorca_protocol::methods::agents::{ElectronAccount, ImportResult};
 use serde_json::{Value, json};
 
@@ -256,18 +257,12 @@ fn the_run_carries_the_accounts_and_their_active_choice_over_and_leaves_the_sour
         .collect();
     assert_eq!(after, before, "the login folders are untouched");
 
-    let again = agents
-        .electron_import_run(root.to_str().unwrap(), None)
-        .expect("a second run runs");
-    assert!(again.imported.is_empty(), "{:?}", again.imported);
-    assert!(
-        find(&again.preview.accounts, "c1")
-            .reason
-            .as_deref()
-            .unwrap()
-            .starts_with("already imported as account")
+    let copies = crate::paths::agents_dir(profile.path()).join("electron-copies");
+    assert_eq!(
+        fs::read_dir(&copies).unwrap().count(),
+        0,
+        "the database copy is deleted"
     );
-    assert_eq!(agents.accounts_list("claude").unwrap().len(), 2);
 }
 
 #[test]
@@ -346,5 +341,198 @@ fn a_relative_or_missing_source_is_refused() {
                 Some("../escape")
             )
             .is_err()
+    );
+}
+
+/// Records an account of `kind` with `label` and `identity`, as an earlier import or sign-in left it.
+fn existing_account(agents: &Agents, kind: &str, label: &str, identity: Option<&str>) {
+    agents
+        .store()
+        .insert_agent_account(&AgentAccountRow {
+            id: new_id(),
+            kind: kind.to_owned(),
+            label: label.to_owned(),
+            created_at: 1,
+            identity: identity.map(str::to_owned),
+            state: "signed_in".to_owned(),
+            origin: "import".to_owned(),
+        })
+        .unwrap();
+}
+
+/// A JSON-only Electron profile whose Claude accounts are `accounts`, each with a login folder named by its id.
+fn claude_profile(root: &Path, accounts: Value) {
+    for account in accounts.as_array().unwrap() {
+        let id = account["id"].as_str().unwrap();
+        write(
+            &root.join(format!("claude-profiles/{id}/home/.credentials.json")),
+            r#"{"fake":true}"#,
+        );
+    }
+    write(
+        &root.join("profiles/local-default/orca-data.json"),
+        &json!({ "settings": { "claudeManagedAccounts": accounts } }).to_string(),
+    );
+}
+
+#[test]
+fn only_a_recorded_identity_equal_to_the_email_marks_an_account_imported() {
+    let (agents, _profile) = service();
+    let electron = electron_folder();
+    let root = electron.path();
+    claude_profile(
+        root,
+        json!([
+            { "id": "a1", "email": "owner@example.com" },
+            { "id": "a2", "email": "bob@x.com" },
+            { "id": "a3", "email": "carol@x.com" }
+        ]),
+    );
+    existing_account(&agents, "claude", "work", Some(" Owner@Example.COM "));
+    existing_account(&agents, "claude", "other", Some("jimbob@x.com"));
+    existing_account(&agents, "claude", "carol@x.com", None);
+
+    let preview = agents
+        .electron_import_preview(root.to_str().unwrap(), None)
+        .unwrap();
+    let owner = find(&preview.accounts, "a1");
+    assert!(!owner.importable);
+    assert!(
+        owner
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("already imported as account"),
+        "{owner:?}"
+    );
+    assert!(
+        find(&preview.accounts, "a2").importable,
+        "jimbob@x.com is not bob@x.com"
+    );
+    assert!(
+        find(&preview.accounts, "a3").importable,
+        "a label equal to the email proves nothing"
+    );
+}
+
+#[test]
+fn accounts_without_an_email_do_not_block_each_other() {
+    let (agents, _profile) = service();
+    let electron = electron_folder();
+    let root = electron.path();
+    claude_profile(root, json!([{ "id": "n1" }, { "id": "n2", "email": "" }]));
+    existing_account(&agents, "claude", "electron claude", None);
+
+    let run = agents
+        .electron_import_run(root.to_str().unwrap(), None)
+        .unwrap();
+    assert!(find(&run.preview.accounts, "n1").importable);
+    assert!(find(&run.preview.accounts, "n2").importable);
+    assert_eq!(run.imported.len(), 2, "{:?}", run.imported);
+    assert!(
+        run.imported
+            .iter()
+            .all(|done| done.result == ImportResult::Imported)
+    );
+}
+
+#[test]
+fn a_stray_copy_is_swept_and_no_copy_is_left() {
+    let (agents, profile) = service();
+    let electron = electron_folder();
+    let root = electron.path();
+    let _running = profile_database(root, &settings(root));
+    let copies = crate::paths::agents_dir(profile.path()).join("electron-copies");
+    write(
+        &copies.join("stray").join("profile-state.db"),
+        "left by a crash",
+    );
+
+    agents
+        .electron_import_preview(root.to_str().unwrap(), None)
+        .unwrap();
+    assert_eq!(
+        fs::read_dir(&copies).unwrap().count(),
+        0,
+        "the stray copy is swept"
+    );
+}
+
+#[test]
+fn a_login_folder_that_is_the_user_data_folder_itself_is_refused() {
+    let (agents, _profile) = service();
+    let electron = electron_folder();
+    let root = electron.path();
+    fs::remove_dir_all(root.join("claude-profiles/c1")).unwrap();
+    write(&root.join(".credentials.json"), CLAUDE_TOKEN);
+    let mut settings = settings(root);
+    settings["claudeManagedAccounts"][0]["managedAuthPath"] = json!(root.display().to_string());
+    write(
+        &root.join("profiles/local-default/orca-data.json"),
+        &json!({ "settings": settings }).to_string(),
+    );
+
+    let preview = agents
+        .electron_import_preview(root.to_str().unwrap(), None)
+        .unwrap();
+    let owner = find(&preview.accounts, "c1");
+    assert!(!owner.importable, "{owner:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn network_and_device_paths_are_refused_by_both_imports() {
+    let (agents, _profile) = service();
+    for from in [
+        r"\\server\share\orca",
+        r"\\?\UNC\server\share\orca",
+        r"\\?\GLOBALROOT\Device\orca",
+        r"\\.\C:\orca",
+        "//server/share/orca",
+    ] {
+        let refused = agents.electron_import_preview(from, None).expect_err(from);
+        assert!(
+            refused.message.contains("network or device path"),
+            "{from}: {}",
+            refused.message
+        );
+        let imported = agents
+            .accounts_import("claude", Some(from), None)
+            .expect("an answer");
+        assert_eq!(imported.result, ImportResult::Failed, "{from}");
+        assert!(
+            imported
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("network or device path"),
+            "{from}: {imported:?}"
+        );
+    }
+    assert!(crate::credentials::refuse_network_path(Path::new(r"\\?\C:\Users\me")).is_ok());
+    assert!(crate::credentials::refuse_network_path(Path::new(r"C:\Users\me")).is_ok());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_profile_folder_that_leads_outside_the_user_data_folder_is_refused() {
+    let (agents, _profile) = service();
+    let electron = electron_folder();
+    let root = electron.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    write(
+        &elsewhere.path().join("orca-data.json"),
+        &json!({ "settings": settings(root) }).to_string(),
+    );
+    fs::create_dir_all(root.join("profiles")).unwrap();
+    junction::create(elsewhere.path(), root.join("profiles/local-default")).unwrap();
+
+    let refused = agents
+        .electron_import_preview(root.to_str().unwrap(), None)
+        .expect_err("a profile outside the folder is refused");
+    assert!(
+        refused.message.contains("resolves outside"),
+        "{}",
+        refused.message
     );
 }

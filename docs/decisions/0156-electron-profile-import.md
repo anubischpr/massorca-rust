@@ -55,23 +55,36 @@ The Electron app keeps its state in its user-data folder (for example
   changed.
 - **Read only, no locks.** Every file of the Electron folder is opened for
   reading only, without following a link, size-capped. The database is
-  never opened in place: it and its `-wal` file are copied into a private
-  temporary folder and opened there, so SQLite never creates a lock,
-  `-shm` or journal file next to the source, and settings still in the
-  write-ahead log of a running app are seen. The copy is deleted when the
-  read ends. Login files are judged from metadata in the preview; their
+  never opened in place: it and its `-wal` file are copied into an
+  owner-only folder `<profile>/agents/electron-copies/<id>` (a protected
+  owner-only DACL on Windows, checked before anything is written; `0700`
+  elsewhere), never the shared temporary folder, and opened there. SQLite
+  then never creates a lock, `-shm` or journal file next to the source,
+  and settings still in the write-ahead log of a running app are seen.
+  The copy is deleted when the read ends, one copy runs at a time, and
+  each import first sweeps the copies an interrupted one left. Login files are judged from metadata in the preview; their
   only read is the account store's copy.
 - **Paths stay inside the folder.** An account's login folder is the one
   its id names under the user-data folder, or the one its settings name
-  when that resolves (links followed) inside the user-data folder. A
-  folder outside it is refused, so a crafted profile cannot point the
-  import at another login.
+  when that resolves (links followed) inside the user-data folder and is
+  not the folder itself. A folder outside it is refused, so a crafted
+  profile cannot point the import at another login. The profile folder
+  `profiles/<id>` must resolve inside the user-data folder too.
+- **Local folders only.** On Windows a UNC path (`\\server\share`,
+  `\\?\UNC\...`) or a device path (`\\.\...`) is refused from its text,
+  before anything touches it, by the Electron import and by
+  `agent.accounts.import` alike; among paths starting with `\\`, only a
+  local verbatim path (`\\?\C:\...`) passes.
 - **What is importable.** Accounts of a host runtime whose folder holds
   the kind's required file. An account kept in WSL, one whose required
   file is missing (on macOS Claude keeps its login in the Keychain), one
-  whose kind is not installed, and one already imported (an account of
-  the kind with that label or identity) are listed with the reason and
-  skipped.
+  whose kind is not installed, and one already imported are listed with
+  the reason and skipped. An account counts as imported already only when
+  an account of its kind has a recorded identity equal to its email,
+  compared trimmed and case-insensitively; labels prove nothing, and an
+  account without an email never counts as imported. An import whose
+  login was already an account updates that account (0098), and the
+  result names it (`updated`).
 - **Encrypted secrets are not importable.** The Electron app encrypts
   other saved secrets (integration tokens and similar) with the operating
   system's key through Electron's safeStorage. They are not agent
@@ -101,6 +114,10 @@ The Electron app keeps its state in its user-data folder (for example
 - An independent security review should look at the containment check,
   the temporary copy and its deletion, and that no credential reaches a
   result, a log or argv.
+- Remaining work: the login folder is resolved in the preview and read by
+  the account store's import a moment later, so a link swapped into the
+  Electron folder in between is not re-resolved. The account store's copy
+  still refuses a final link and anything but a regular file.
 - Tests build fixture Electron folders in throwaway directories and use
   the built-in kinds with an empty program search, so no vendor program
   runs. The service test runs in-process on a throwaway profile.

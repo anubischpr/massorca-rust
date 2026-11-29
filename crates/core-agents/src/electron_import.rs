@@ -2,12 +2,15 @@
 //! [`Agents::accounts_import`], the account store's own import (decision 0059).
 //!
 //! The Electron profile is only read: its files are opened for reading and never written, renamed or locked. Its SQLite
-//! database is copied, with its write-ahead log, into a private temporary folder and opened there, so no `-shm`, `-wal` or
+//! database is copied, with its write-ahead log, into an owner-only folder of the MassOrca profile
+//! and opened there, so no `-shm`, `-wal` or
 //! journal file ever appears next to the source. Login files are never read here: the preview judges them from their
 //! metadata, and the run's copy is the account store's.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
@@ -16,9 +19,10 @@ use massorca_protocol::methods::agents::{
 };
 use serde_json::Value;
 
-use crate::account_check::MAX_TEXT_CHARS;
+use crate::account_check::{MAX_TEXT_CHARS, normalized_identity};
 use crate::catalog::Catalog;
 use crate::credentials::{self, MAX_FILE_BYTES};
+use crate::paths;
 use crate::sessions::{AgentError, Agents};
 
 const INDEX_FILE: &str = "orca-profile-index.json";
@@ -139,6 +143,7 @@ impl Agents {
                         result: done.result,
                         account: done.account,
                         reason: done.reason,
+                        updated: done.updated,
                     },
                     Err(error) => ElectronAccountImported {
                         kind: account.kind.clone(),
@@ -147,6 +152,7 @@ impl Agents {
                         result: ImportResult::Failed,
                         account: None,
                         reason: Some(error.message),
+                        updated: None,
                     },
                 };
                 if account.active && !had_active {
@@ -172,6 +178,7 @@ impl Agents {
         profile: Option<&str>,
     ) -> Result<(ElectronImportPreview, Vec<Planned>), AgentError> {
         let from = Path::new(from);
+        credentials::refuse_network_path(from).map_err(invalid)?;
         if !from.is_absolute() || !from.is_dir() {
             return Err(invalid(format!(
                 "{} is not an absolute path to the Electron app's user-data folder",
@@ -180,7 +187,8 @@ impl Agents {
         }
         let root = fs::canonicalize(from)
             .map_err(|error| invalid(format!("cannot read {}: {error}", from.display())))?;
-        let (profile, source, settings) = read_settings(&root, profile)?;
+        credentials::refuse_network_path(&root).map_err(invalid)?;
+        let (profile, source, settings) = read_settings(&root, profile, self.profile_dir())?;
         let mut planned = Vec::new();
         for provider in &PROVIDERS {
             let active = active_id(&settings, provider);
@@ -271,13 +279,14 @@ impl Agents {
                 provider.kind
             ));
         };
-        if let Ok(existing) = self.accounts_list(provider.kind)
+        // Only a recorded identity equal to the account's email marks it as imported already; labels prove nothing.
+        let email = text(entry, "email").map(|email| normalized_identity(&email));
+        if let Some(email) = email
+            && let Ok(existing) = self.accounts_list(provider.kind)
             && let Some(found) = existing.iter().find(|row| {
-                row.label == account.label
-                    || row
-                        .identity
-                        .as_deref()
-                        .is_some_and(|identity| identity.contains(account.label.as_str()))
+                row.identity
+                    .as_deref()
+                    .is_some_and(|identity| normalized_identity(identity) == email)
             })
         {
             return Err(format!("already imported as account {}", found.id));
@@ -352,7 +361,7 @@ fn login_folder(
         let Ok(resolved) = fs::canonicalize(&candidate) else {
             continue;
         };
-        if resolved.starts_with(root) && resolved.is_dir() {
+        if resolved.starts_with(root) && resolved != root && resolved.is_dir() {
             return Ok(resolved);
         }
     }
@@ -363,6 +372,7 @@ fn login_folder(
 fn read_settings(
     root: &Path,
     profile: Option<&str>,
+    profile_dir: &Path,
 ) -> Result<(String, &'static str, Value), AgentError> {
     let index = [
         root.join(INDEX_FILE),
@@ -406,10 +416,18 @@ fn read_settings(
             )));
         }
     }
-    let directory = root.join("profiles").join(&profile);
+    let mut directory = root.join("profiles").join(&profile);
+    if let Ok(resolved) = fs::canonicalize(&directory) {
+        if !resolved.starts_with(root) || resolved == root {
+            return Err(invalid(format!(
+                "Electron profile {profile} resolves outside the user-data folder; it is never read"
+            )));
+        }
+        directory = resolved;
+    }
     let database = directory.join(DATABASE_FILE);
     if fs::symlink_metadata(&database).is_ok() {
-        let settings = read_database_settings(&database)?;
+        let settings = read_database_settings(&database, profile_dir)?;
         return Ok((profile, DATABASE_FILE, settings));
     }
     let data = read_json(&directory.join(LEGACY_FILE), JSON_CAP).map_err(|reason| {
@@ -421,12 +439,11 @@ fn read_settings(
 }
 
 /// The settings document of a profile database, read from a private copy of the database and its write-ahead log.
-fn read_database_settings(database: &Path) -> Result<Value, AgentError> {
-    let copy = tempfile::Builder::new()
-        .prefix("massorca-electron-import-")
-        .tempdir()
-        .map_err(|error| internal("make a private folder for the copy", &error))?;
-    let copied = copy.path().join(DATABASE_FILE);
+fn read_database_settings(database: &Path, profile_dir: &Path) -> Result<Value, AgentError> {
+    // One copy at a time: each import sweeps the copies an interrupted one left.
+    let _gate = COPY_GATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let copy = CopyDir::create(profile_dir)?;
+    let copied = copy.0.join(DATABASE_FILE);
     for (source, target) in [
         (database.to_path_buf(), copied.clone()),
         (with_suffix(database, "-wal"), with_suffix(&copied, "-wal")),
@@ -472,6 +489,83 @@ fn read_database_settings(database: &Path) -> Result<Value, AgentError> {
     let settings: Value = serde_json::from_str(&payload)
         .map_err(|_| invalid("the Electron profile's settings are not JSON".to_owned()))?;
     Ok(settings_of(settings))
+}
+
+/// Serialises database copies in this process, so a sweep never deletes a copy still being read.
+static COPY_GATE: Mutex<()> = Mutex::new(());
+
+/// Where database copies are made: `<profile>/agents/electron-copies`, never the shared temporary folder.
+const COPIES_DIR: &str = "electron-copies";
+
+/// One owner-only folder holding a database copy, deleted when dropped.
+struct CopyDir(PathBuf);
+
+impl CopyDir {
+    /// Makes `<profile>/agents/electron-copies/<id>` owner-only (a protected owner-only DACL on Windows, `0700`
+    /// elsewhere), after deleting the copies an interrupted import left. A link anywhere on the way is refused.
+    fn create(profile_dir: &Path) -> Result<Self, AgentError> {
+        let agents = paths::agents_dir(profile_dir);
+        let copies = agents.join(COPIES_DIR);
+        for dir in [&agents, &copies] {
+            match credentials::create_private_dir(dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(internal("make the private copies folder", &error)),
+            }
+            plain_dir(dir)?;
+        }
+        sweep_copies(&copies);
+        let copy = Self(copies.join(uuid::Uuid::new_v4().simple().to_string()));
+        credentials::create_private_dir(&copy.0)
+            .map_err(|error| internal("make a private folder for the copy", &error))?;
+        plain_dir(&copy.0)?;
+        #[cfg(windows)]
+        if !massorca_profile::has_owner_only_dacl(&copy.0)
+            .map_err(|error| internal("read the copy folder's access", &error))?
+        {
+            return Err(invalid(format!(
+                "the copy folder {} is not owner-only; nothing was read",
+                copy.0.display()
+            )));
+        }
+        Ok(copy)
+    }
+}
+
+impl Drop for CopyDir {
+    fn drop(&mut self) {
+        let plain = fs::symlink_metadata(&self.0)
+            .is_ok_and(|meta| meta.is_dir() && !credentials::is_link(&meta));
+        if plain && fs::remove_dir_all(&self.0).is_err() {
+            tracing::warn!(copy = %self.0.display(), "a copy of the Electron profile database could not be deleted");
+        }
+    }
+}
+
+/// Deletes every copy folder left in `copies`; a link is left alone, never followed.
+fn sweep_copies(copies: &Path) {
+    let Ok(entries) = fs::read_dir(copies) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let plain = fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_dir() && !credentials::is_link(&meta));
+        if plain && fs::remove_dir_all(&path).is_err() {
+            tracing::warn!(copy = %path.display(), "a leftover Electron database copy could not be deleted");
+        }
+    }
+}
+
+/// Refuses `dir` unless it is a plain directory, not a link.
+fn plain_dir(dir: &Path) -> Result<(), AgentError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() && !credentials::is_link(&meta) => Ok(()),
+        _ => Err(invalid(format!(
+            "{} is not a plain directory; database copies are never made through a link",
+            dir.display()
+        ))),
+    }
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -540,7 +634,7 @@ fn invalid(message: String) -> AgentError {
     AgentError::new(codes::REQUEST_INVALID_PARAMS, message)
 }
 
-fn internal(doing: &str, error: &std::io::Error) -> AgentError {
+fn internal(doing: &str, error: &io::Error) -> AgentError {
     AgentError::new(codes::INTERNAL, format!("cannot {doing}: {error}"))
 }
 
