@@ -168,6 +168,7 @@ mod tests {
             ports,
             terminals,
             unverifiable,
+            truncated: false,
             sampled_at_ms: 1,
         }
     }

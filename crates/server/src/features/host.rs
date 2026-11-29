@@ -188,6 +188,7 @@ fn sample_ports(terminals: &TerminalManager, agents: &Agents) -> Result<HostPort
         ports,
         terminals: statuses,
         unverifiable,
+        truncated: false,
         sampled_at_ms: now_ms(),
     })
 }
