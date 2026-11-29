@@ -9,6 +9,7 @@ use gpui::{
 use massorca_protocol::methods::extensions::{
     ExtensionInstallParams, ExtensionInstalled, ExtensionReview,
 };
+use massorca_ui::components::checkbox::Checkbox;
 use massorca_ui::components::dialog::Dialog;
 use massorca_ui::tokens::{SPACE_1, TYPE_BODY, TYPE_MONO_SM};
 use massorca_ui::{ActiveTheme, TextStyled};
@@ -32,6 +33,8 @@ pub(super) struct GitInstall {
     pub(super) details_open: bool,
     /// The install is on its way; Install waits for it.
     pub(super) sending: bool,
+    /// The person's tick for the vendor installer the review lists; Install waits for it (owner ruling 2026-11-24).
+    pub(super) run_installer: bool,
     /// Why the review or the install failed, in words for the person.
     pub(super) error: Option<String>,
 }
@@ -46,6 +49,7 @@ impl Shell {
             review: None,
             details_open: false,
             sending: false,
+            run_installer: false,
             error: None,
         });
         cx.notify();
@@ -73,6 +77,14 @@ impl Shell {
         cx.notify();
     }
 
+    /// The person's tick for the vendor installer the review lists. Install stays off until it is ticked.
+    pub(super) fn set_git_install_run_installer(&mut self, run: bool, cx: &mut Context<Self>) {
+        if let Some(install) = self.git_install.as_mut() {
+            install.run_installer = run;
+        }
+        cx.notify();
+    }
+
     pub(super) fn set_git_install_details(&mut self, open: bool, cx: &mut Context<Self>) {
         if let Some(install) = self.git_install.as_mut() {
             install.details_open = open;
@@ -91,13 +103,14 @@ impl Shell {
         let Some(review) = install.review.as_ref() else {
             return;
         };
-        if install.sending {
+        if !may_install(install) {
             return;
         }
         let params = ExtensionInstallParams {
             source: GIT_SOURCE.to_owned(),
             consent: Some(review.consent.clone()),
-            run_installer: true,
+            // The vendor installer runs only when the person ticked it; a review that runs none sends no tick.
+            run_installer: review.runs_installer && install.run_installer,
             sha256: None,
             agent_token: None,
         };
@@ -139,6 +152,15 @@ impl Shell {
         self.git_install = None;
         cx.notify();
     }
+}
+
+/// Whether Install may be sent: a review was read, no install is on its way, and the vendor installer (when the review
+/// runs one) is ticked.
+pub(super) fn may_install(install: &GitInstall) -> bool {
+    install
+        .review
+        .as_ref()
+        .is_some_and(|review| !install.sending && (!review.runs_installer || install.run_installer))
 }
 
 /// The Git install dialog on screen, if any: one sentence on what Install does, the command and the technical
@@ -226,7 +248,7 @@ pub(super) fn dialog(shell: &Shell, weak: &WeakEntity<Shell>, cx: &App) -> Optio
         let ok = weak.clone();
         dialog
             .action("Install")
-            .action_disabled(install.sending)
+            .action_disabled(!may_install(install))
             .on_action(move |_, cx| {
                 let _ = ok.update(cx, |shell, cx| shell.confirm_git_install(cx));
             })
@@ -240,6 +262,25 @@ pub(super) fn dialog(shell: &Shell, weak: &WeakEntity<Shell>, cx: &App) -> Optio
     dialog = dialog.on_dismiss(move |_, cx| {
         let _ = dismiss.update(cx, |shell, cx| shell.cancel_git_install(cx));
     });
+    if install
+        .review
+        .as_ref()
+        .is_some_and(|review| review.runs_installer)
+    {
+        let tick = weak.clone();
+        let tick_box = Checkbox::new("git-install-run-installer", install.run_installer)
+            .label("Run the vendor installer listed above")
+            .on_change(move |checked, _, cx| {
+                let _ = tick.update(cx, |shell, cx| {
+                    shell.set_git_install_run_installer(checked, cx);
+                });
+            });
+        dialog = dialog.child(
+            div()
+                .debug_selector(|| "git-install-run-installer".to_owned())
+                .child(tick_box),
+        );
+    }
     if let Some(error) = &install.error {
         dialog = dialog.error(error.clone());
     }

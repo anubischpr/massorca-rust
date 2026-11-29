@@ -1,13 +1,14 @@
 //! Element tests of the Git install (GIT-31): the service reviews the package when the install opens, one sentence
-//! says what Install does, Install sends the review's consent and runs its installer, the Git tool is detected again
-//! after the install, and a refusal names the person who has to run it. A scripted handle stands in for the service,
-//! so no window opens.
+//! says what Install does, a vendor installer runs only after its tick, Install sends the review's consent, the Git
+//! tool is detected again after the install, and a refusal names the person who has to run it. A scripted handle
+//! stands in for the service, so no window opens.
 
-use gpui::TestAppContext;
+use gpui::{TestAppContext, VisualTestContext};
 use massorca_protocol::codes;
 use massorca_protocol::methods::extensions::{CliPlan, CliPlanState, ExtensionReview};
 
-use super::service_tests::{draw, rig};
+use super::git_install::{GitInstall, may_install};
+use super::service_tests::{Rig, click, draw, rig};
 use crate::service::fixtures::{base_extension_installed, base_extension_review};
 use crate::service::{Command, ExtensionCommand, Refusal};
 
@@ -35,11 +36,8 @@ fn review() -> ExtensionReview {
     review
 }
 
-#[gpui::test]
-fn the_install_reads_the_review_installs_with_its_consent_and_refreshes_the_tools(
-    cx: &mut TestAppContext,
-) {
-    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+/// Opens the Git install on the rig and answers its review; the dialog is drawn afterwards.
+fn open_review(rig: &mut Rig, cx: &mut VisualTestContext) {
     rig.shell.update(cx, |shell, cx| shell.open_git_install(cx));
     cx.run_until_parked();
     match rig.script.next() {
@@ -54,18 +52,25 @@ fn the_install_reads_the_review_installs_with_its_consent_and_refreshes_the_tool
     }
     cx.run_until_parked();
     draw(cx);
+}
+
+#[gpui::test]
+fn the_install_reads_the_review_installs_with_its_consent_and_refreshes_the_tools(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    open_review(&mut rig, cx);
     assert!(
         cx.debug_bounds("git-install-sentence").is_some(),
         "the one sentence is drawn"
     );
     assert!(
-        cx.debug_bounds("dialog-action").is_some(),
-        "Install is offered for a review that runs the installer"
+        cx.debug_bounds("git-install-run-installer").is_some(),
+        "the vendor installer's tick is drawn"
     );
 
-    rig.shell
-        .update(cx, |shell, cx| shell.confirm_git_install(cx));
-    cx.run_until_parked();
+    click(cx, "git-install-run-installer");
+    click(cx, "dialog-action");
     let params = match rig.script.next() {
         Some(Command::Extension(ExtensionCommand::Install { params, reply })) => {
             let _ = reply.send(Ok(base_extension_installed()));
@@ -79,10 +84,7 @@ fn the_install_reads_the_review_installs_with_its_consent_and_refreshes_the_tool
         Some("fp-1"),
         "the review's consent"
     );
-    assert!(
-        params.run_installer,
-        "Install runs the installer the review lists"
-    );
+    assert!(params.run_installer, "the ticked installer runs");
 
     cx.run_until_parked();
     match rig.script.next() {
@@ -101,21 +103,30 @@ fn the_install_reads_the_review_installs_with_its_consent_and_refreshes_the_tool
 }
 
 #[gpui::test]
+fn install_stays_off_until_the_vendor_installer_is_ticked(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    open_review(&mut rig, cx);
+    click(cx, "dialog-action");
+    assert!(
+        rig.script.next().is_none(),
+        "Install is off until the installer is ticked"
+    );
+    click(cx, "git-install-run-installer");
+    let ticked = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .git_install
+            .as_ref()
+            .is_some_and(|install| install.run_installer)
+    });
+    assert!(ticked, "the tick is held on the dialog");
+}
+
+#[gpui::test]
 fn a_refused_install_names_the_person_who_has_to_run_it(cx: &mut TestAppContext) {
     let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
-    rig.shell.update(cx, |shell, cx| shell.open_git_install(cx));
-    cx.run_until_parked();
-    match rig.script.next() {
-        Some(Command::Extension(ExtensionCommand::Inspect { reply, .. })) => {
-            let _ = reply.send(Ok(review()));
-        }
-        _ => panic!("the review of the Git package was not asked for"),
-    }
-    cx.run_until_parked();
-
-    rig.shell
-        .update(cx, |shell, cx| shell.confirm_git_install(cx));
-    cx.run_until_parked();
+    open_review(&mut rig, cx);
+    click(cx, "git-install-run-installer");
+    click(cx, "dialog-action");
     match rig.script.next() {
         Some(Command::Extension(ExtensionCommand::Install { reply, .. })) => {
             let _ = reply.send(Err(Refusal::Failed {
@@ -136,5 +147,41 @@ fn a_refused_install_names_the_person_who_has_to_run_it(cx: &mut TestAppContext)
     assert!(
         error.contains("A person has to do this"),
         "the refusal is mapped to words for the person: {error}"
+    );
+}
+
+#[test]
+fn install_waits_for_the_tick_only_when_the_review_runs_an_installer() {
+    let mut install = GitInstall {
+        review: Some(review()),
+        details_open: false,
+        sending: false,
+        run_installer: false,
+        error: None,
+    };
+    assert!(
+        !may_install(&install),
+        "a vendor installer needs its tick first"
+    );
+    install.run_installer = true;
+    assert!(may_install(&install), "ticked, Install may be sent");
+    install.sending = true;
+    assert!(
+        !may_install(&install),
+        "no second install while one is on its way"
+    );
+    install.sending = false;
+    if let Some(review) = install.review.as_mut() {
+        review.runs_installer = false;
+    }
+    install.run_installer = false;
+    assert!(
+        may_install(&install),
+        "a review that runs no installer needs no tick"
+    );
+    install.review = None;
+    assert!(
+        !may_install(&install),
+        "nothing is installed before the review is read"
     );
 }
