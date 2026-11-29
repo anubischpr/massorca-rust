@@ -182,7 +182,7 @@ impl ModelPicker {
             .child(mark)
     }
 
-    /// Search on top, then the model rows; "Show more" under the featured four.
+    /// Search on top, then the model rows; "More models" under the featured four.
     pub(super) fn model_column(&self, cx: &mut Context<Self>) -> Div {
         let theme = *cx.theme();
         let p = theme.palette;
@@ -220,7 +220,7 @@ impl ModelPicker {
             };
             list = list.child(self.model_row(item, cx));
         }
-        // A search reads every agent, so "Show more" waits until the search is cleared.
+        // A search reads every agent, so "More models" waits until the search is cleared.
         let more_available = self.state.query().is_empty()
             && matches!(self.state.view(), PickerView::Agent(agent)
                 if self.state.agents().get(agent).is_some_and(|option| option.models.len() > PickerState::FEATURED_ROWS));
@@ -259,7 +259,7 @@ impl ModelPicker {
                         }
                         cx.notify();
                     }))
-                    .child(if expanded { "Show fewer" } else { "Show more" }),
+                    .child(PickerState::fold_label(expanded)),
             );
         }
         column

@@ -123,7 +123,7 @@ pub fn preselected_model(kinds: &[AgentKind]) -> Option<String> {
 
 /// The kind with the models its vendor CLI lists (`agent.models`, decision 0166) appended to its choices, in listed order.
 /// The declared models come first, so the picker shows them as the featured set and folds the listed ones under
-/// "Show more". A listed model the declaration names is not repeated, and a listed model is never the default. A kind
+/// "More models". A listed model the declaration names is not repeated, and a listed model is never the default. A kind
 /// that declares no model option, or has no listing, is returned as it is.
 pub fn with_listed_models(kind: &AgentKind, listing: Option<&AgentModels>) -> AgentKind {
     let mut kind = kind.clone();
