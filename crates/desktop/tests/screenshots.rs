@@ -16,7 +16,9 @@ mod support;
 use drive::{click, press, right_click, type_text};
 use gpui::{AnyWindowHandle, AppContext, HeadlessAppContext, WindowHandle, px, size};
 use massorca_desktop::data::{DataSource, SampleDataSource};
-use massorca_desktop::model::shell::ShellSnapshot;
+use massorca_desktop::model::shell::{
+    Agent, ShellSnapshot, UsageAccount, UsageModel, UsageStatus, UsageWindowLine,
+};
 use massorca_desktop::model::teams::SampleTeamsSource;
 use massorca_desktop::service::{ConnectionState, ServiceHandle};
 use massorca_desktop::shell::{self, Shell};
@@ -95,6 +97,8 @@ enum Data {
     Empty,
     /// A client to a service that is not running, so the shell says it cannot reach it.
     Unreachable,
+    /// The sample projects with fixed usage readings on the rail, so the usage popover needs no service.
+    UsageFixture,
 }
 
 impl Data {
@@ -103,6 +107,7 @@ impl Data {
         let mut snapshot = SampleDataSource.snapshot();
         match self {
             Data::Sample | Data::Unreachable => {}
+            Data::UsageFixture => snapshot.usage = usage_fixture(),
             Data::NoSession => {
                 snapshot.session_title = None;
                 snapshot.active_session = None;
@@ -315,6 +320,87 @@ fn quick_open(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::R
 
 fn usage_popover(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
     click(cx, window, USAGE_RING)
+}
+
+/// The usage on the rail for the fixture shots: a Claude account at 88 percent with its windows, first so the popover opens
+/// on it, and a Codex account with no reading yet. Fixed values, so no service is needed.
+fn usage_fixture() -> Vec<UsageModel> {
+    let mut warning = UsageModel::new(
+        Agent::Claude,
+        1,
+        UsageStatus::Percent(88),
+        "2 days".to_owned(),
+    );
+    warning.label = "work".to_owned();
+    warning.account = Some(UsageAccount {
+        kind: "claude".to_owned(),
+        account: "a-1".to_owned(),
+    });
+    warning.windows = vec![
+        UsageWindowLine {
+            title: "5-hour".to_owned(),
+            value: "88 % used".to_owned(),
+            resets: "resets in 2 h".to_owned(),
+            limited: false,
+        },
+        UsageWindowLine {
+            title: "Weekly".to_owned(),
+            value: "41 % used".to_owned(),
+            resets: "resets in 2 days".to_owned(),
+            limited: false,
+        },
+    ];
+    warning.read_text = "3 min ago".to_owned();
+    let mut no_reading = UsageModel::new(Agent::Codex, 2, UsageStatus::NotReported, String::new());
+    no_reading.label = "home".to_owned();
+    no_reading.account = Some(UsageAccount {
+        kind: "codex".to_owned(),
+        account: "a-2".to_owned(),
+    });
+    vec![warning, no_reading]
+}
+
+/// The rail with the fixture usage, and then its usage popover open on the first ring.
+const USAGE_FIXTURE_SHOTS: &[Shot] = &[
+    Shot {
+        name: "usage-fixture-rail",
+        width: WIDTH,
+        data: Data::UsageFixture,
+        reach: nothing,
+    },
+    Shot {
+        name: "usage-fixture-popover",
+        width: WIDTH,
+        data: Data::UsageFixture,
+        reach: usage_popover,
+    },
+];
+
+/// The fixture usage shots in both themes, for the CI artifact. Run with `-- --ignored --exact usage_fixture_screenshots`.
+#[test]
+#[ignore = "writes PNG screenshots; run with -- --ignored"]
+fn usage_fixture_screenshots() -> anyhow::Result<()> {
+    let Some((mut cx, _platform)) = support::headless_context(Arc::new(Assets)) else {
+        return Ok(());
+    };
+    cx.update(|app| massorca_ui::init(Appearance::Dark, app))?;
+    cx.update(shell::bind_keys);
+    support::assert_geist_loaded(&cx)?;
+    let dir = support::output_dir()?;
+    // The profile of the fixture shots: an empty home, so no real service is ever reached.
+    let home = TempDir::new()?;
+
+    for (theme, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
+        cx.update(|app| Theme::set(appearance, app));
+        for shot in USAGE_FIXTURE_SHOTS {
+            let window = open(&mut cx, shot, home.path())?;
+            (shot.reach)(&mut cx, window)?;
+            let path = dir.join(format!("shell-{theme}-{}.png", shot.name));
+            support::write_png(&mut cx, window, &path)?;
+            cx.update_window(window, |_, window, _| window.remove_window())?;
+        }
+    }
+    Ok(())
 }
 
 fn status_menu(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
