@@ -53,8 +53,15 @@ impl Shell {
                         let (installed, catalogue) = state.extension_lists();
                         agent_brands(installed, catalogue)
                     };
-                    let agents =
-                        picker_agents(&state.agent_kinds, &choices, &brands, state.agent_fast);
+                    let reasons =
+                        crate::model::agent_models::listing_reasons(&state.agent_model_listings);
+                    let agents = picker_agents(
+                        &state.agent_kinds,
+                        &choices,
+                        &brands,
+                        state.agent_fast,
+                        &reasons,
+                    );
                     (!agents.is_empty()).then(|| (agents, session_choice(kind, record)))
                 }
                 _ => None,
@@ -148,5 +155,36 @@ impl Shell {
             }
         }
         cx.notify();
+    }
+}
+
+impl Shell {
+    /// Asks the service for an agent kind's models again. The store takes the listing the service answers with (decision 0166).
+    pub(super) fn refresh_agent_models(
+        &mut self,
+        agent: massorca_ui::components::agent_icon::AgentKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let kind = self
+            .store
+            .read(cx)
+            .state()
+            .agent_kinds
+            .iter()
+            .find(|kind| {
+                super::rail::agent_kind(crate::model::agent_sessions::agent_of_kind(&kind.id))
+                    == agent
+            })
+            .map(|kind| kind.id.clone());
+        let Some(kind) = kind else {
+            return;
+        };
+        cx.spawn(async move |_, _| {
+            let _ = service.refresh_agent_models(kind).await;
+        })
+        .detach();
     }
 }
