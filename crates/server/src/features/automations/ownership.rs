@@ -168,11 +168,15 @@ pub(super) fn fence_run(
     id: &str,
     expected: Option<&AutomationOwner>,
 ) -> Result<i64, ErrorBody> {
-    let ownership = fence(store, id, expected)?;
+    runnable(&fence(store, id, expected)?)
+}
+
+/// The owner's revision when the automation may run; otherwise the refusal its orphan reason maps to.
+pub(super) fn runnable(ownership: &AutomationOwnership) -> Result<i64, ErrorBody> {
     if ownership.state == AutomationOwnerState::Owned {
         Ok(ownership.owner.revision)
     } else {
-        Err(not_owned(&ownership))
+        Err(not_owned(ownership))
     }
 }
 

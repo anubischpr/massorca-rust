@@ -152,6 +152,14 @@ still runs it, and each automation now also names the one host it runs on.
   (`<host-id>/this_host/<revision>`, `<host-id>/ssh/<target>/<generation>/<revision>` or `<host-id>/unknown/<revision>`,
   with `%` and `/` inside the host id and target written `%25` and `%2F`). `automations list` ends with
   the orphan count and each orphan's reason when there are orphans. `run` and `edit` take `--expect-owner <TOKEN>`.
+- A9 Enable, disable and remove. `automation.enable`, `automation.disable` and `automation.rm` take the same optional
+  `expected_owner`, refused as in A6 with `automation.owner_changed` or `automation.ssh_target_removed`; their params
+  (`AutomationFencedRef`) decode an older client's plain selector, which is checked against the owner now. The check is
+  part of the write: a disable writes, and a remove deletes, only while the owner is at the revision its fence saw, and an
+  enable only while it is also owned. An orphan is never enabled, so it never shows enabled without being able to run: it
+  is refused with the code `run_now` gives it (A5). Disabling or removing an orphan stays allowed, so a person can clean
+  up. The CLI's `enable`, `disable` and `remove` take `--expect-owner <TOKEN>`. These are new optional fields under
+  `automation-owners/1`, which has not shipped without them, so no new capability.
 
 Not in this amendment:
 
@@ -160,5 +168,5 @@ Not in this amendment:
 - A pairing revision on the authority: pairing is recorded per device by the client, and the service cannot see it.
 - Persisted host filters: no client stores one yet. The owner keeps the stable target id apart from its generation,
   so a filter can name the id alone.
-- Fencing on enable, disable and remove, an adopt command for an ambiguous or changed-generation owner, the desktop
+- An adopt command for an ambiguous or changed-generation owner, the desktop
   orphan bucket, and hiding orphans from the calendar.
