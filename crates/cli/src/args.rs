@@ -729,6 +729,9 @@ pub struct HostUpdateArgs {
     /// Confirms without asking. Required when the command does not run at a terminal.
     #[arg(long)]
     pub yes: bool,
+}
+
+#[derive(Debug, Args)]
 #[command(group(clap::ArgGroup::new("how").required(true).args(["ssh", "direct"])))]
 pub struct HostRouteArgs {
     /// Host name.
