@@ -13,10 +13,10 @@ mod service;
 #[path = "../../ui/tests/support/mod.rs"]
 mod support;
 
-use drive::{click, press, right_click, type_text};
+use drive::{click, hover, press, right_click, type_text};
 use gpui::{AnyWindowHandle, AppContext, HeadlessAppContext, WindowHandle, px, size};
 use massorca_desktop::data::{DataSource, SampleDataSource};
-use massorca_desktop::model::shell::ShellSnapshot;
+use massorca_desktop::model::shell::{AgentState, SessionRow, ShellSnapshot};
 use massorca_desktop::model::teams::SampleTeamsSource;
 use massorca_desktop::service::{ConnectionState, ServiceHandle};
 use massorca_desktop::shell::{self, Shell};
@@ -95,6 +95,8 @@ enum Data {
     Empty,
     /// A client to a service that is not running, so the shell says it cannot reach it.
     Unreachable,
+    /// The sample tree with fixed session states, previews and activity, for the HIST-02 shots.
+    Hist02,
 }
 
 impl Data {
@@ -103,6 +105,7 @@ impl Data {
         let mut snapshot = SampleDataSource.snapshot();
         match self {
             Data::Sample | Data::Unreachable => {}
+            Data::Hist02 => hist02_fixture(&mut snapshot),
             Data::NoSession => {
                 snapshot.session_title = None;
                 snapshot.active_session = None;
@@ -248,6 +251,118 @@ fn shell_screenshots() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The Project sidebar's tab strip places: Files, then Sessions (ProjectSidebarTabs).
+const SESSIONS_TAB: usize = 1;
+const MINUTE_MS: i64 = 60_000;
+
+/// The HIST-02 shots of the real shell, in both themes: the sidebar row tooltip, the Sessions tab and the palette row.
+const HIST02_SHOTS: &[Shot] = &[
+    Shot {
+        name: "hist02-tooltip",
+        width: WIDTH,
+        data: Data::Hist02,
+        reach: hist02_tooltip,
+    },
+    Shot {
+        name: "hist02-sessions-tab",
+        width: WIDTH,
+        data: Data::Hist02,
+        reach: hist02_sessions_tab,
+    },
+    Shot {
+        name: "hist02-palette-row",
+        width: WIDTH,
+        data: Data::Hist02,
+        reach: palette_sessions,
+    },
+];
+
+#[test]
+#[ignore = "writes PNG screenshots; run with -- --ignored"]
+fn hist02_fixture_screenshots() -> anyhow::Result<()> {
+    let Some((mut cx, _platform)) = support::headless_context(Arc::new(Assets)) else {
+        return Ok(());
+    };
+    cx.update(|app| massorca_ui::init(Appearance::Dark, app))?;
+    cx.update(shell::bind_keys);
+    support::assert_geist_loaded(&cx)?;
+    let dir = support::output_dir()?;
+    // The profile of the shots: an empty home, so no real service is ever reached.
+    let home = TempDir::new()?;
+
+    for (theme, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
+        cx.update(|app| Theme::set(appearance, app));
+        for shot in HIST02_SHOTS {
+            let window = open(&mut cx, shot, home.path())?;
+            (shot.reach)(&mut cx, window)?;
+            let stem = format!("shell-{theme}-{}", shot.name);
+            support::write_png(&mut cx, window, &dir.join(format!("{stem}.png")))?;
+            cx.update_window(window, |_, window, _| window.remove_window())?;
+        }
+    }
+    Ok(())
+}
+
+/// Hovers the sample session row under the unreachable host, so its tooltip is up (A101).
+fn hist02_tooltip(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
+    hover(cx, window, UNREACHABLE_SESSION_ROW)
+}
+
+/// Opens the Project sidebar on its Sessions tab, then draws it (D-AG-22).
+fn hist02_sessions_tab(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
+    click(cx, window, PROJECT_SIDEBAR_TOGGLE)?;
+    let Some(shell_window) = window.downcast::<Shell>() else {
+        anyhow::bail!("the window is not the shell");
+    };
+    shell_window.update(cx, |shell, _, cx| {
+        shell.select_project_tab_index(SESSIONS_TAB, cx);
+    })?;
+    cx.run_until_parked();
+    support::draw(cx, window)
+}
+
+/// The fixture: the sample tree with each session's state, preview and activity set by its place, so the shots show a
+/// waiting row, a running row, an unreachable row and idle rows. The "feed" session is idle with an "ago" caption (A13).
+/// The tree keeps its shape, so the rows the other shots click stay where they are.
+fn hist02_fixture(snapshot: &mut ShellSnapshot) {
+    let now = massorca_desktop::model::usage::now_ms();
+    let mut rank = 0;
+    for project in &mut snapshot.projects {
+        for host in &mut project.hosts {
+            for session in &mut host.sessions {
+                hist02_session(session, &mut rank, now);
+            }
+        }
+    }
+}
+
+fn hist02_session(session: &mut SessionRow, rank: &mut usize, now: i64) {
+    let feed = session.title.to_lowercase().contains("feed");
+    let (state, minutes, preview) = match (feed, *rank) {
+        (true, _) => (
+            AgentState::Done,
+            12,
+            Some("Add pagination to the list route"),
+        ),
+        (false, 0) => (
+            AgentState::Waiting,
+            3,
+            Some("Which redirect URL should it use?"),
+        ),
+        (false, 1) => (AgentState::Running, 1, None),
+        (false, 2) => (AgentState::Unreachable, 5, None),
+        (false, _) => (AgentState::Done, 30, Some("All green")),
+    };
+    *rank += 1;
+    session.state = state;
+    session.last_activity_ms = Some(now - minutes * MINUTE_MS);
+    session.preview = preview.map(str::to_owned);
+    session.model_label = Some("Opus 5.5".to_owned());
+    for child in &mut session.children {
+        hist02_session(child, rank, now);
+    }
 }
 
 /// Opens a shell of `shot`'s width and data, drawn at 1x so each PNG is the artboard's pixel size.

@@ -47,6 +47,26 @@ pub fn click(
     press_button(cx, window, MouseButton::Left, at)
 }
 
+/// Moves the pointer to `at` and waits out the tooltip delay, so a hover card is up when the shot is taken.
+pub fn hover(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    at: (f32, f32),
+) -> anyhow::Result<()> {
+    let position = point(px(at.0), px(at.1));
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+    })?;
+    settle(cx, window)
+}
+
 /// A secondary click at `at`, which opens the row menus and the Status bar menu.
 pub fn right_click(
     cx: &mut HeadlessAppContext,
