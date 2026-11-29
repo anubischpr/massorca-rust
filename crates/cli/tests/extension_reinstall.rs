@@ -58,6 +58,18 @@ fn git_is_reinstalled_only_after_the_reinstall_review_is_accepted_and_keeps_its_
     );
 }
 
+/// With `--yes`, nothing is printed before the reinstall runs: the plan appears only in the result line, after the run.
+#[test]
+fn with_yes_nothing_is_printed_before_the_reinstall_runs() {
+    let host = Host::new();
+    host.json(&["extension", "install", GIT, "--yes", "--yes-run-installer"]);
+    let run = host
+        .run(&["extension", "reinstall", GIT_ID, "git", "--yes"])
+        .success();
+    let stderr = String::from_utf8_lossy(&run.get_output().stderr).into_owned();
+    assert!(!stderr.contains("reinstalls:"), "{stderr}");
+}
+
 #[test]
 fn a_git_massorca_did_not_install_is_never_reinstalled() {
     let host = Host::new();
