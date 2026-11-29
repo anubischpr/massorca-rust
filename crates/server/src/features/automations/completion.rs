@@ -136,6 +136,15 @@ pub(super) fn settle_session(
     }))
 }
 
+/// Whether the agent reported activity after `recorded_at`, when a reusing run recorded its prompt: that activity shows the
+/// prompt reached the agent (AUTO-06).
+pub(super) fn reported_since(session: &AgentSession, recorded_at: i64) -> bool {
+    session
+        .activity
+        .as_ref()
+        .is_some_and(|activity| activity.at_ms > recorded_at)
+}
+
 pub(super) fn settle_forgotten(
     store: &Store,
     session_id: &str,
@@ -165,7 +174,7 @@ mod tests {
     };
     use massorca_protocol::methods::terminals::TerminalState;
 
-    use super::settle_session;
+    use super::{reported_since, settle_session};
 
     /// A store with one automation and one run that reuses `session`, its prompt recorded at `prompted_at`; returns the
     /// store and the run.
@@ -198,7 +207,7 @@ mod tests {
         store.insert_automation_run(&mut run, None).unwrap();
         assert!(
             store
-                .claim_automation_run(&run.id, Some(session), "w1", Some(prompted_at))
+                .claim_automation_run(&run.id, Some(session), "w1", Some(prompted_at), None)
                 .unwrap()
         );
         assert!(
@@ -268,6 +277,13 @@ mod tests {
             stored.reason_code.as_deref(),
             Some(codes::AUTOMATION_RUN_EXITED)
         );
+    }
+
+    #[test]
+    fn activity_after_the_recorded_prompt_shows_that_the_prompt_reached_the_agent() {
+        assert!(reported_since(&session_done_at("s1", 1_500), 1_000));
+        assert!(!reported_since(&session_done_at("s1", 500), 1_000));
+        assert!(!reported_since(&AgentSession::default(), 1_000));
     }
 
     #[test]

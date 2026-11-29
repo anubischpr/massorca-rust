@@ -38,17 +38,14 @@ pub(super) fn dispatch(
     run: &AutomationRunRow,
 ) -> Option<String> {
     let (started, made) = match start(store, agents, workspaces, automation, run) {
-        Ok((session, workspace, made, fallback)) => (Ok((session, workspace, fallback)), made),
+        Ok((session, workspace, made)) => (Ok((session, workspace)), made),
         Err(error) => (Err(error), None),
     };
     match started {
-        Ok((session, workspace, fallback)) => {
+        Ok((session, workspace)) => {
             record(|| {
                 store.mark_automation_run_dispatched(&run.id, &session, &workspace, now_ms())
             });
-            if let Some(previous) = &fallback {
-                record(|| store.set_automation_run_fallback(&run.id, previous));
-            }
             // A Done that landed before the run named its session would never reach the listener otherwise.
             if let Ok(view) = agents.show(&session)
                 && let Err(error) = settle_session(store, &view)
@@ -86,7 +83,7 @@ fn start(
     workspaces: &Workspaces,
     automation: &AutomationRow,
     run: &AutomationRunRow,
-) -> Result<(String, String, Option<String>, Option<String>), ErrorBody> {
+) -> Result<(String, String, Option<String>), ErrorBody> {
     let project_id = automation.project_id.as_deref().ok_or_else(|| {
         ErrorBody::new(
             codes::AUTOMATION_NO_PROJECT,
@@ -96,31 +93,54 @@ fn start(
     let project = workspaces.show_project(project_id)?;
     let (workspace, made) = place(workspaces, automation, &project, run)?;
     // Reuse submits the prompt to a live previous session. One that has ended starts a fresh session here, recorded on
-    // the run (AUTO-06).
+    // the run before the start (AUTO-06).
     let fallback = match previous_session(store, agents, automation)? {
         Previous::Live(session) => {
             // The run is claimed before its prompt is typed, so a stop in between is settled at the next start (AUTO-06).
-            let claimed = store
-                .claim_automation_run(&run.id, Some(&session), &workspace.id, Some(now_ms()))
-                .map_err(store_error)?;
-            if !claimed {
-                return Err(ErrorBody::new(
-                    codes::INTERNAL,
-                    "the run was settled before its prompt was sent",
-                ));
-            }
+            claim(
+                store,
+                run,
+                Some(&session),
+                &workspace.id,
+                Some(now_ms()),
+                None,
+            )?;
             agents.prompt(&session, &automation.prompt, false)?;
-            return Ok((session, workspace.id, None, None));
+            return Ok((session, workspace.id, None));
         }
         previous => previous.fallback().map(str::to_owned),
     };
     let args = launch_args(automation, &workspace, &project)?;
+    claim(store, run, None, &workspace.id, None, fallback.as_deref())?;
     let session = agents.start(
         start_params(automation, &workspace.id, run, args),
         SecretGrant::Withhold(WITHHELD),
     )?;
     let made = made.then(|| workspace.id.clone());
-    Ok((session.id, workspace.id, made, fallback))
+    Ok((session.id, workspace.id, made))
+}
+
+/// Records what a run is about to do while it is still dispatching, through the store's claim (AUTO-06). A run the claim
+/// does not find dispatching was settled meanwhile, so nothing starts.
+fn claim(
+    store: &Store,
+    run: &AutomationRunRow,
+    session: Option<&str>,
+    workspace_id: &str,
+    reuse_baseline_ms: Option<i64>,
+    fallback: Option<&str>,
+) -> Result<(), ErrorBody> {
+    let claimed = store
+        .claim_automation_run(&run.id, session, workspace_id, reuse_baseline_ms, fallback)
+        .map_err(store_error)?;
+    if claimed {
+        Ok(())
+    } else {
+        Err(ErrorBody::new(
+            codes::INTERNAL,
+            "the run was settled before its agent started",
+        ))
+    }
 }
 
 /// The extra arguments a fresh run starts its agent with, checked again at start: a value stored before a rule changed is

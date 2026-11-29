@@ -336,7 +336,7 @@ fn a_reused_run_completes_only_on_a_done_after_its_prompt_was_recorded() {
     store.insert_automation_run(&mut row, Some(1)).unwrap();
     assert!(
         store
-            .claim_automation_run(&row.id, Some("s1"), "w1", Some(10))
+            .claim_automation_run(&row.id, Some("s1"), "w1", Some(10), None)
             .unwrap()
     );
     assert!(
@@ -366,7 +366,54 @@ fn a_claim_takes_only_a_run_still_dispatching() {
     store.insert_automation_run(&mut row, None).unwrap();
     assert!(
         !store
-            .claim_automation_run(&row.id, Some("s1"), "w1", Some(10))
+            .claim_automation_run(&row.id, Some("s1"), "w1", Some(10), None)
             .unwrap()
     );
+}
+
+#[test]
+fn a_reuse_recorded_before_its_prompt_is_listed_until_the_run_is_dispatched() {
+    let (store, automation) = store_with_automation(None);
+    let mut row = run(&automation.id, run_state::DISPATCHING, 1);
+    store.insert_automation_run(&mut row, None).unwrap();
+    assert!(
+        store
+            .claim_automation_run(&row.id, Some("s1"), "w1", Some(10), None)
+            .unwrap()
+    );
+    assert_eq!(
+        store.reuse_intents_dispatching(20).unwrap(),
+        [(row.id.clone(), "s1".to_owned(), 10)]
+    );
+    assert!(
+        store
+            .mark_automation_run_dispatched(&row.id, "s1", "w1", 11)
+            .unwrap()
+    );
+    assert!(store.reuse_intents_dispatching(20).unwrap().is_empty());
+}
+
+#[test]
+fn a_fallback_recorded_before_a_fresh_start_survives_a_stop_before_the_start_is_saved() {
+    let run_id = new_id();
+    let (store, automation, session) = store_with_session(Some(format!("automation.run:{run_id}")));
+    let mut dispatching = AutomationRunRow {
+        id: run_id,
+        ..run(&automation.id, run_state::DISPATCHING, 1)
+    };
+    store.insert_automation_run(&mut dispatching, None).unwrap();
+    assert!(
+        store
+            .claim_automation_run(&dispatching.id, None, "w", None, Some("old-session"))
+            .unwrap()
+    );
+
+    let attached = store
+        .reattach_dispatching_automation_runs(10, "automation.run:")
+        .unwrap();
+
+    assert_eq!(attached, std::slice::from_ref(&session));
+    let run = store.get_automation_run(&dispatching.id).unwrap().unwrap();
+    assert_eq!(run.state, run_state::DISPATCHED);
+    assert_eq!(run.fallback_from_session.as_deref(), Some("old-session"));
 }

@@ -249,19 +249,20 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Records that a dispatching run will use `session_id` (a reused session, or none for a fresh one) in
-    /// `workspace_id`, as of `reuse_baseline_ms`. It is written before the prompt is typed, so a stop in between is
-    /// settled at the next start (AUTO-06). Returns whether it moved.
+    /// Records what a dispatching run is about to do, before its agent is asked for anything (AUTO-06): the session it
+    /// reuses with the time its prompt is recorded, or the session a fresh run starts after. A stop in between is settled
+    /// at the next start. Returns whether the run was still dispatching.
     pub fn claim_automation_run(
         &self,
         id: &str,
         session_id: Option<&str>,
         workspace_id: &str,
         reuse_baseline_ms: Option<i64>,
+        fallback_from: Option<&str>,
     ) -> Result<bool, StoreError> {
         let changed = self.lock().execute(
-            "UPDATE automation_runs SET session_id = ?2, workspace_id = ?3, reuse_baseline_ms = ?4 WHERE id = ?1 AND state = 'dispatching'",
-            params![id, session_id, workspace_id, reuse_baseline_ms],
+            "UPDATE automation_runs SET session_id = ?2, workspace_id = ?3, reuse_baseline_ms = ?4, fallback_from_session = ?5 WHERE id = ?1 AND state = 'dispatching'",
+            params![id, session_id, workspace_id, reuse_baseline_ms, fallback_from],
         )?;
         Ok(changed > 0)
     }
@@ -396,17 +397,18 @@ impl Store {
         Ok(removed)
     }
 
-    /// Records that a dispatched run started a fresh session because the session it would reuse had ended (AUTO-06).
-    pub fn set_automation_run_fallback(
+    /// The dispatching runs created before `created_before` that recorded a reused session and when its prompt was
+    /// recorded, as `(run, session, recorded at)`: a stop came after the record. Each is attached when the agent reported
+    /// activity since, and otherwise settled as interrupted (AUTO-06).
+    pub fn reuse_intents_dispatching(
         &self,
-        id: &str,
-        previous_session: &str,
-    ) -> Result<bool, StoreError> {
-        let changed = self.lock().execute(
-            "UPDATE automation_runs SET fallback_from_session = ?2 WHERE id = ?1",
-            params![id, previous_session],
-        )?;
-        Ok(changed > 0)
+        created_before: i64,
+    ) -> Result<Vec<(String, String, i64)>, StoreError> {
+        self.query_all(
+            "SELECT id, session_id, reuse_baseline_ms FROM automation_runs WHERE state = 'dispatching' AND created_at < ?1 AND session_id IS NOT NULL AND reuse_baseline_ms IS NOT NULL ORDER BY created_at, id",
+            [created_before],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
     }
 
     /// Fails every run created before `created_before` that is still dispatching: the service stopped before its agent

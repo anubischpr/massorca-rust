@@ -116,11 +116,21 @@ fn a_run_records_the_previous_session_it_started_fresh_after() {
         None
     );
 
-    let mut fresh = dispatched(&row.id, 2, "session-2");
+    let mut fresh = AutomationRunRow {
+        state: run_state::DISPATCHING.to_owned(),
+        session_id: None,
+        workspace_id: None,
+        ..dispatched(&row.id, 2, "unused")
+    };
     store.insert_automation_run(&mut fresh, None).unwrap();
     assert!(
         store
-            .set_automation_run_fallback(&fresh.id, "session-1")
+            .claim_automation_run(&fresh.id, None, "ws-1", None, Some("session-1"))
+            .unwrap()
+    );
+    assert!(
+        store
+            .mark_automation_run_dispatched(&fresh.id, "session-2", "ws-1", 3)
             .unwrap()
     );
 
