@@ -216,6 +216,22 @@ jobs:
       - if: runner.os == 'Linux'
         run: cargo clippy -p massorca-ui -p massorca-desktop --all-targets --locked -- -D warnings
       - run: cargo test -p massorca-ui -p massorca-desktop --locked
+      # The usage ring in each state and the rail with its usage popover open, from fixed readings (no service). Only these
+      # fixture shots run, not the whole shell harness, so the job stays short.
+      - name: Usage screenshots
+        if: runner.os == 'Linux'
+        env:
+          MASSORCA_SCREENSHOT_DIR: ${{ runner.temp }}/usage-screenshots
+        run: |
+          cargo test -p massorca-ui --test usage_ring_screenshots --locked -- --ignored
+          cargo test -p massorca-desktop --test screenshots --locked -- --ignored --exact usage_fixture_screenshots
+      - name: Upload the usage screenshots
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: usage-screenshots-linux
+          path: ${{ runner.temp }}/usage-screenshots
+          if-no-files-found: error
 
   # A core-only change still reaches the desktop through the client and the
   # service, so the desktop's real-service tests run against it. Only the
