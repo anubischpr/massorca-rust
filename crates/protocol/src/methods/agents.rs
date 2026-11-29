@@ -77,6 +77,13 @@ pub const CREDENTIALS_IMPORT: &str = "agent.credentials.import";
 pub const CREDENTIALS_SHOW: &str = "agent.credentials.show";
 /// Params: [`CredentialsKindRef`]. Result: [`CredentialsRemoved`].
 pub const CREDENTIALS_REMOVE: &str = "agent.credentials.remove";
+/// Params: [`KindSettingsRef`]. Result: [`KindSettings`]. A kind's standing launch settings (decision 0174, capability
+/// `agent-settings/1`): the program, arguments and environment names every run of the kind starts with.
+pub const SETTINGS_GET: &str = "agent.settings.get";
+/// Params: [`KindSettingsSetParams`]. Result: [`KindSettings`]. Changes a kind's standing launch settings (decision 0174).
+pub const SETTINGS_SET: &str = "agent.settings.set";
+/// Params: [`KindSettingsRef`]. Result: [`KindSettingsCleared`]. Removes a kind's standing launch settings (decision 0174).
+pub const SETTINGS_CLEAR: &str = "agent.settings.clear";
 
 pub const ACCOUNTS_LIST: &str = "agent.accounts.list";
 pub const ACCOUNTS_ADD: &str = "agent.accounts.add";
@@ -88,6 +95,12 @@ pub const ACCOUNTS_IMPORT_CANDIDATES: &str = "agent.accounts.import_candidates";
 pub const ACCOUNTS_ACTIVATE: &str = "agent.accounts.activate";
 pub const ACCOUNTS_REMOVE: &str = "agent.accounts.remove";
 pub const ACCOUNTS_CHECK: &str = "agent.accounts.check";
+/// Params: [`ElectronImportParams`]. Result: [`ElectronImportPreview`]. Reads the Electron app's profile, writes nothing
+/// (decision 0156).
+pub const ACCOUNTS_ELECTRON_PREVIEW: &str = "agent.accounts.electron_preview";
+/// Params: [`ElectronImportParams`]. Result: [`ElectronImportRun`]. Imports what the preview lists as importable into new
+/// accounts (decision 0156).
+pub const ACCOUNTS_ELECTRON_IMPORT: &str = "agent.accounts.electron_import";
 /// Names a chat from its first prompt and reply by a one-shot run of its kind (decision 0167, capability `agent-title/1`).
 pub const GENERATE_TITLE: &str = "agent.generate_title";
 
@@ -494,8 +507,8 @@ pub struct AgentKinds {
     pub kinds: Vec<AgentKind>,
 }
 
-/// Params of `agent.start`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Params of `agent.start`. `Debug` never shows an `env` value, which may be a secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStartParams {
     /// Workspace id, name or path. Absent starts a session with no project (capability `agent-no-project/1`, decision
     /// 0094): it runs in the conversations folder, in a folder of its own.
@@ -909,6 +922,86 @@ pub struct CredentialsRemoved {
     pub removed: bool,
 }
 
+/// Params of `agent.settings.get` and `agent.settings.clear` (decision 0174).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KindSettingsRef {
+    pub kind: String,
+}
+
+/// Params of `agent.settings.set` (decision 0174). What is left out keeps its stored value. `program` replaces the stored
+/// program, and an empty one removes it; `args` replaces the stored arguments, and an empty list removes them; `env` sets
+/// or replaces those variables, and `remove_env` removes the names it lists. `Debug` never shows an `env` value.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KindSettingsSetParams {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_env: Vec<String>,
+}
+
+impl std::fmt::Debug for AgentStartParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentStartParams")
+            .field("workspace", &self.workspace)
+            .field("kind", &self.kind)
+            .field("prompt", &self.prompt)
+            .field("args", &self.args)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("read_only", &self.read_only)
+            .field("title", &self.title)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("request_id", &self.request_id)
+            .field("permission_mode", &self.permission_mode)
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("fast", &self.fast)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for KindSettingsSetParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KindSettingsSetParams")
+            .field("kind", &self.kind)
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("remove_env", &self.remove_env)
+            .finish()
+    }
+}
+
+/// A kind's standing launch settings (decision 0174): the program that replaces the declared ones, the arguments added
+/// after the kind's own and before a start's, and the names of the variables set in every run. Values never leave the
+/// service.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KindSettings {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_names: Vec<String>,
+    /// The names in `env_names` that override a provider's endpoint or a proxy (`*_BASE_URL`, `HTTP_PROXY` and the like,
+    /// decision 0174 amendment A5), so a reader can show the override; never a value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoint_overrides: Vec<String>,
+}
+
+/// Result of `agent.settings.clear`: whether the kind had settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KindSettingsCleared {
+    pub kind: String,
+    pub removed: bool,
+}
+
 /// Whether the session's current or last run is there; the terminal vocabulary (0052).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Execution {
@@ -1286,6 +1379,78 @@ pub struct AccountsImported {
     /// a new account, so an older peer reads the result as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated: Option<String>,
+}
+
+/// Params of `agent.accounts.electron_preview` and `agent.accounts.electron_import` (decision 0156).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectronImportParams {
+    /// The Electron app's user-data folder, an absolute path. It is only read.
+    pub from: String,
+    /// The Electron profile id; the app's active profile when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// One agent account of the Electron profile, as the preview judged it. Names and flags only, never file contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectronAccount {
+    /// The MassOrca agent kind it is imported into: `claude` or `codex`.
+    pub kind: String,
+    /// The account's id in the Electron app.
+    pub source_id: String,
+    /// The label the new account gets: the account's email.
+    pub label: String,
+    /// What the login is: the Claude subscription and its organization, or the Codex workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<String>,
+    /// The Electron app's active account of its kind.
+    pub active: bool,
+    pub importable: bool,
+    /// Why it is not importable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The declared login files the import would copy.
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+/// Result of `agent.accounts.electron_preview`: what an import would do. Nothing was written anywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectronImportPreview {
+    /// The Electron profile read.
+    pub profile: String,
+    /// The file the profile's settings came from: `profile-state.db` or `orca-data.json`.
+    pub source: String,
+    #[serde(default)]
+    pub accounts: Vec<ElectronAccount>,
+    /// What of the profile is never imported, and why.
+    #[serde(default)]
+    pub not_imported: Vec<String>,
+}
+
+/// One account's outcome in `agent.accounts.electron_import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectronAccountImported {
+    pub kind: String,
+    pub source_id: String,
+    pub label: String,
+    pub result: ImportResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The existing account the import updated instead of adding one, when the login was already that account
+    /// (decision 0098). Absent for a new account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated: Option<String>,
+}
+
+/// Result of `agent.accounts.electron_import`: the preview it acted on, and each importable account's outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectronImportRun {
+    pub preview: ElectronImportPreview,
+    #[serde(default)]
+    pub imported: Vec<ElectronAccountImported>,
 }
 
 /// Params of `agent.accounts.import_candidates` (decision 0097). Without `kind`, every kind that declares credential

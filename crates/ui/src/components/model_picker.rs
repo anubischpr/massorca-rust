@@ -88,6 +88,8 @@ pub enum ModelPickerEvent {
 pub enum ModelPickerAction {
     /// The user pressed "Open Marketplace" while no agent is installed.
     OpenMarketplace,
+    /// The user asked for the open agent's models to be read again.
+    RefreshModels(AgentKind),
 }
 
 /// A level change in progress: the level the slider moves from and when the move started.
@@ -453,7 +455,7 @@ impl ModelPicker {
 
 #[cfg(test)]
 mod tests {
-    use super::state::fixtures::sample;
+    use super::state::fixtures::{sample, sample_with_listing_reason};
     use super::*;
 
     use gpui::{TestAppContext, VisualTestContext};
@@ -821,6 +823,34 @@ mod tests {
         assert!(
             !picker.read_with(cx, |picker, _| picker.is_open()),
             "the link closes the popover"
+        );
+    }
+
+    #[gpui::test]
+    fn refresh_asks_for_the_open_agents_listing_again(cx: &mut TestAppContext) {
+        let (picker, cx) = picker_in(cx);
+        let actions = record_actions(&picker, cx);
+        open_and_draw(&picker, cx);
+        click(cx, "model-picker-refresh");
+        assert_eq!(
+            *actions.borrow(),
+            vec![ModelPickerAction::RefreshModels(AgentKind::Claude)],
+            "the refresh names the agent whose list is open"
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_listing_says_why_under_its_agent(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::components::text_field::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let (picker, cx) =
+            cx.add_window_view(|_, cx| ModelPicker::new(sample_with_listing_reason(), cx));
+        open_and_draw(&picker, cx);
+        assert!(
+            cx.debug_bounds("model-picker-listing-reason").is_some(),
+            "the reason is drawn under the agent whose listing failed"
         );
     }
 
