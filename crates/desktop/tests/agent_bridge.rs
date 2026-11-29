@@ -225,6 +225,7 @@ async fn the_claude_kind_declares_its_models_and_levels_to_the_store_and_the_pic
 async fn a_kinds_listed_models_reach_the_store_after_its_declared_ones() {
     let home = temp_home();
     declare_listed_model_kind(home.path());
+    let service = start_service(home.path()).await;
     let (bridge, mut updates, mut state) =
         bridge_with_detected_kind(home.path(), "listed-fake").await;
     fold_until(&mut updates, &mut state, "the listed model", |s| {
@@ -255,6 +256,7 @@ async fn a_kinds_listed_models_reach_the_store_after_its_declared_ones() {
     );
     assert!(!choices[1].default, "a listed model is never the default");
     drop(bridge);
+    stop_service(service).await;
 }
 
 #[tokio::test]
@@ -452,7 +454,7 @@ fn declare_listed_model_kind(home: &Path) {
         ("/bin/sh", r#"["-c","printf 'listed-x\tListed X\n'"]"#)
     };
     let kind = format!(
-        r#"{{"id":"listed-fake","name":"Listed fake agent","program":["{program}"],"model":{{"choices":[{{"id":"declared-a","label":"Declared A","default":true}}],"discover":{{"args":{args},"format":"lines"}}}}}}"#
+        r#"{{"id":"listed-fake","name":"Listed fake agent","program":["{program}"],"model":{{"flag":"--model","choices":[{{"id":"declared-a","label":"Declared A","default":true}}],"discover":{{"args":{args},"format":"lines"}}}}}}"#
     );
     std::fs::write(dir.join("listed-fake.json"), kind).expect("the kind file");
 }
