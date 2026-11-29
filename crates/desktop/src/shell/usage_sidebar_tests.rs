@@ -2,7 +2,10 @@
 //! ring for a host with usage off or without an account, the popover opened by hover after its delay, pinned by a click,
 //! and closed once the pointer leaves a hover-opened one. A scripted handle stands in for the service, so no window opens.
 
-use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px};
+use gpui::{
+    Bounds, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels, TestAppContext,
+    VisualTestContext, point, px,
+};
 use massorca_protocol::methods::usage::{
     AccountUsage, UsageList, UsageParams, UsageState, UsageWindow, WindowKind,
 };
@@ -355,5 +358,35 @@ fn the_refresh_button_is_enabled_again_once_the_service_answers(cx: &mut TestApp
     assert!(
         matches!(rig.script.next(), Some(Command::UsageRefresh { .. })),
         "the button asks again once the service has answered"
+    );
+}
+
+/// Presses and releases one key, so a focused Enter or Space reaches its element as a click.
+fn press_key(cx: &mut VisualTestContext, key: &str) {
+    let os = cx.update(|_, cx| cx.platform_info().os);
+    let keystroke = Keystroke::parse_with_os(key, os).expect("a keystroke");
+    cx.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(KeyUpEvent { keystroke });
+}
+
+#[gpui::test]
+fn enter_on_the_popover_refresh_button_refreshes_the_ring(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let usage = UsageList::on(vec![reading("claude", "a-1", "work", 62.0)]);
+    offer_usage(&rig, cx, true, Some(usage));
+    open_first_popover(cx);
+    let refresh = rig
+        .shell
+        .read_with(cx, |shell, _| shell.rail.usage_refresh_focus().clone());
+    cx.update(|window, cx| window.focus(&refresh, cx));
+    draw(cx);
+    press_key(cx, "enter");
+    assert!(
+        matches!(rig.script.next(), Some(Command::UsageRefresh { .. })),
+        "Enter on the rail's refresh handle asks the service to read the ring's account again"
     );
 }

@@ -29,6 +29,8 @@ pub(super) struct RailState {
     handles: Vec<FocusHandle>,
     /// The link at the foot of a usage popover, which Enter or Space on a ring moves focus to (A102).
     usage_link: FocusHandle,
+    /// The refresh button at the foot of a usage popover, which Tab reaches before the link (A104).
+    usage_refresh: FocusHandle,
     /// The item with the tab stop; the arrow keys move it.
     roving: usize,
     morph: Option<ModeMorph>,
@@ -53,6 +55,12 @@ impl RailState {
         &self.handles[self.roving]
     }
 
+    /// The refresh button of a usage popover, for tests that drive it from the keyboard.
+    #[cfg(test)]
+    pub(super) fn usage_refresh_focus(&self) -> &FocusHandle {
+        &self.usage_refresh
+    }
+
     pub(super) fn new(usage_rings: usize, cx: &mut App) -> Self {
         let handles = rail_items(usage_rings)
             .iter()
@@ -61,6 +69,7 @@ impl RailState {
         Self {
             handles,
             usage_link: cx.focus_handle(),
+            usage_refresh: cx.focus_handle(),
             roving: 0,
             morph: None,
             morph_count: 0,
@@ -241,6 +250,7 @@ fn rail_item(
             let refreshing = model.usage_refreshing(usage.refresh_params().as_ref());
             let focus = RingFocus {
                 ring: handle,
+                refresh: &state.usage_refresh,
                 link: &state.usage_link,
                 tab_stop,
             };

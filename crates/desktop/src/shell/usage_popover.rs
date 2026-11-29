@@ -61,9 +61,11 @@ pub(super) fn usage_popover_state(model: &ShellModel, position: usize) -> UsageP
     }
 }
 
-/// Where a ring's focus lives: the ring itself, the link at the foot of its popover, and whether the ring holds the tab stop.
+/// Where a ring's focus lives: the ring itself, the refresh button and the link at the foot of its popover, and whether the
+/// ring holds the tab stop.
 pub(super) struct RingFocus<'a> {
     pub(super) ring: &'a FocusHandle,
+    pub(super) refresh: &'a FocusHandle,
     pub(super) link: &'a FocusHandle,
     pub(super) tab_stop: bool,
 }
@@ -174,7 +176,13 @@ pub(super) fn usage_ring(
             }
         })
         .child(usage_popover_body(
-            usage, position, refreshing, shell, focus.link, theme,
+            usage,
+            position,
+            refreshing,
+            shell,
+            focus.refresh,
+            focus.link,
+            theme,
         ))
         .into_any_element()
 }
@@ -205,6 +213,7 @@ fn usage_popover_body(
     position: usize,
     refreshing: bool,
     shell: &WeakEntity<Shell>,
+    refresh_focus: &FocusHandle,
     link: &FocusHandle,
     theme: &Theme,
 ) -> impl IntoElement {
@@ -240,7 +249,7 @@ fn usage_popover_body(
         | UsageStatus::NeedsNewerService
         | UsageStatus::Failed => None,
     };
-    let refresh = refresh_button(usage, position, refreshing, shell);
+    let refresh = refresh_button(usage, position, refreshing, shell, refresh_focus);
     body.child(popover_footer(
         footer_reading(checked, refreshing),
         refresh,
@@ -458,6 +467,7 @@ fn refresh_button(
     position: usize,
     refreshing: bool,
     shell: &WeakEntity<Shell>,
+    focus: &FocusHandle,
 ) -> impl IntoElement {
     let params = usage.refresh_params();
     let state = refresh_button_state(params.as_ref(), usage.status, refreshing);
@@ -469,6 +479,7 @@ fn refresh_button(
         REFRESH_LABEL,
     )
     .size(ButtonSize::Compact)
+    .focus_handle(focus.clone())
     .loading(busy)
     .disabled(busy)
     .on_click(move |_, cx| {
