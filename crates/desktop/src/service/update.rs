@@ -101,6 +101,8 @@ pub enum StoreUpdate {
     UsageOffered(bool),
     /// The usage readings the service holds for this computer, read again after a change; replaces what was held.
     UsageResync(massorca_protocol::methods::usage::UsageList),
+    /// The developer tools the service reports for this computer, read on connect and after a refresh (`service.tools`).
+    ToolsResync(massorca_protocol::methods::service::ToolList),
     /// Whether the service offers git sync (`git/1`): the Source control panel's Fetch, Pull and Push.
     GitSyncOffered(bool),
     /// Whether the service offers `projects/1`: Remove project and the project's base branch.
@@ -370,6 +372,8 @@ pub struct StoreState {
     pub usage_offered: bool,
     /// The usage this computer's service last reported; `None` until the first read.
     pub usage: Option<massorca_protocol::methods::usage::UsageList>,
+    /// The developer tools this computer's service last reported; `None` until the first read.
+    pub tools: Option<massorca_protocol::methods::service::ToolList>,
     /// Whether the service offers git sync (`git/1`), so the panel draws Fetch, Pull and Push.
     pub git_sync: bool,
     /// Whether the service offers `projects/1`, so the Project sidebar offers project edits.
@@ -439,6 +443,7 @@ impl Default for StoreState {
             project_init_git: false,
             usage_offered: false,
             usage: None,
+            tools: None,
             git_sync: false,
             project_edits: false,
             agent_archive: false,
@@ -578,6 +583,7 @@ impl StoreState {
             StoreUpdate::ProjectInitGitOffered(offered) => self.project_init_git = offered,
             StoreUpdate::UsageOffered(offered) => self.usage_offered = offered,
             StoreUpdate::UsageResync(list) => self.usage = Some(list),
+            StoreUpdate::ToolsResync(list) => self.tools = Some(list),
             StoreUpdate::GitSyncOffered(offered) => self.git_sync = offered,
             StoreUpdate::ProjectEditsOffered(offered) => self.project_edits = offered,
             StoreUpdate::AgentArchiveOffered(offered) => self.agent_archive = offered,

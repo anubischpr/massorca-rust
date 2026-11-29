@@ -1,7 +1,9 @@
 //! Git on this computer as the Settings row says it (GIT-01): the service's answer, read on each
 //! connect, as a state word and the sentence under the row's name. Free of GPUI.
 
-use massorca_protocol::methods::service::GitStatus as ServiceGitStatus;
+use massorca_protocol::methods::service::{
+    GitStatus as ServiceGitStatus, ToolInfo, ToolList, ToolState,
+};
 
 use crate::service::Refusal;
 
@@ -41,6 +43,8 @@ pub struct GitRow {
     pub state: GitState,
     pub word: String,
     pub detail: String,
+    /// Whether the row offers Install: the service's Git tool is missing or too old (GIT-31).
+    pub install: bool,
 }
 
 /// The row for the answer the store holds; `None` until a connection's read has answered.
@@ -58,6 +62,50 @@ pub fn git_row(answer: Option<&Result<Option<ServiceGitStatus>, Refusal>>) -> Gi
         state,
         word: word.to_owned(),
         detail,
+        install: false,
+    }
+}
+
+/// The tool id the service reports Git under in `service.tools`.
+pub const GIT_TOOL: &str = "git";
+
+/// The Git row for the tools the service reported; a service that reports no tools gets the row of its Git report.
+pub fn git_row_for(
+    tools: Option<&ToolList>,
+    answer: Option<&Result<Option<ServiceGitStatus>, Refusal>>,
+) -> GitRow {
+    match tools.and_then(|list| list.tools.iter().find(|tool| tool.id == GIT_TOOL)) {
+        Some(tool) => tool_row(tool),
+        None => git_row(answer),
+    }
+}
+
+/// The row for the Git tool. Install is offered only when the tool is missing or too old (GIT-31).
+fn tool_row(tool: &ToolInfo) -> GitRow {
+    let state = match tool.state {
+        ToolState::Present => GitState::Present {
+            version: tool.version.clone().unwrap_or_default(),
+        },
+        ToolState::Missing => GitState::Missing,
+        // The tool list does not name the baseline, so the row names the version MassOrca needs instead.
+        ToolState::TooOld => GitState::TooOld {
+            version: tool.version.clone().unwrap_or_default(),
+            required: String::new(),
+        },
+        ToolState::Unknown => GitState::Unknown {
+            reason: "the service could not read Git's version".to_owned(),
+        },
+        ToolState::Other => GitState::Unknown {
+            reason: "the service reports a state this MassOrca does not know".to_owned(),
+        },
+    };
+    let install = matches!(tool.state, ToolState::Missing | ToolState::TooOld);
+    let (word, detail) = words_of(&state);
+    GitRow {
+        state,
+        word: word.to_owned(),
+        detail,
+        install,
     }
 }
 
@@ -77,6 +125,15 @@ fn state_of(status: &ServiceGitStatus) -> GitState {
     }
 }
 
+/// "Git" with its version, when the service printed one.
+fn git_name(version: &str) -> String {
+    if version.is_empty() {
+        "Git".to_owned()
+    } else {
+        format!("Git {version}")
+    }
+}
+
 /// The state word and the sentence under the row's name, for a state.
 fn words_of(state: &GitState) -> (&'static str, String) {
     match state {
@@ -86,18 +143,29 @@ fn words_of(state: &GitState) -> (&'static str, String) {
         ),
         GitState::Present { version } => (
             "Installed",
-            format!("Git {version} is installed. Worktrees, branches and Source control can use it."),
+            format!(
+                "{} is installed. Worktrees, branches and Source control can use it.",
+                git_name(version)
+            ),
         ),
         GitState::Missing => (
             "Not installed",
             "Worktrees, branches and Source control need Git. Install Git, then restart MassOrca to check again.".to_owned(),
         ),
-        GitState::TooOld { version, required } => (
-            "Too old",
-            format!(
-                "Git {version} is older than the {required} that MassOrca needs, so worktrees, branches and Source control stay off. Upgrade Git, then restart MassOrca to check again."
-            ),
-        ),
+        GitState::TooOld { version, required } => {
+            let need = if required.is_empty() {
+                "the version MassOrca needs".to_owned()
+            } else {
+                format!("the {required} that MassOrca needs")
+            };
+            (
+                "Too old",
+                format!(
+                    "{} is older than {need}, so worktrees, branches and Source control stay off. Upgrade Git, then restart MassOrca to check again.",
+                    git_name(version)
+                ),
+            )
+        }
         GitState::Unknown { reason } => (
             "Unknown",
             format!("MassOrca could not check Git: {reason}. Restart MassOrca to check again."),
@@ -216,6 +284,66 @@ mod tests {
         assert_eq!(
             row.detail,
             format!("MassOrca could not check Git: {reason}. Restart MassOrca to check again.")
+        );
+    }
+
+    fn tool(state: ToolState, version: Option<&str>) -> ToolList {
+        ToolList {
+            tools: vec![ToolInfo {
+                id: GIT_TOOL.to_owned(),
+                kind: massorca_protocol::methods::service::ToolKind::Vcs,
+                state,
+                version: version.map(str::to_owned),
+                path: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_missing_git_tool_offers_install_and_says_what_stops() {
+        let row = git_row_for(Some(&tool(ToolState::Missing, None)), None);
+        assert_eq!(row.state, GitState::Missing);
+        assert_eq!(row.word, "Not installed");
+        assert!(row.install, "a missing Git offers Install");
+    }
+
+    #[test]
+    fn a_too_old_git_tool_offers_install_and_names_the_version_it_found() {
+        let row = git_row_for(Some(&tool(ToolState::TooOld, Some("2.20.1"))), None);
+        assert_eq!(row.word, "Too old");
+        assert!(row.install, "a too old Git offers Install");
+        assert_eq!(
+            row.detail,
+            "Git 2.20.1 is older than the version MassOrca needs, so worktrees, branches and Source control stay off. Upgrade Git, then restart MassOrca to check again."
+        );
+    }
+
+    #[test]
+    fn a_present_git_tool_names_its_version_and_offers_no_install() {
+        let row = git_row_for(Some(&tool(ToolState::Present, Some("2.49.0"))), None);
+        assert_eq!(row.word, "Installed");
+        assert!(!row.install);
+        assert_eq!(
+            row.detail,
+            "Git 2.49.0 is installed. Worktrees, branches and Source control can use it."
+        );
+    }
+
+    #[test]
+    fn an_unknown_git_tool_offers_no_install() {
+        let row = git_row_for(Some(&tool(ToolState::Unknown, None)), None);
+        assert_eq!(row.word, "Unknown");
+        assert!(!row.install);
+    }
+
+    #[test]
+    fn without_a_git_tool_the_row_is_the_git_report_and_offers_no_install() {
+        let answer = Ok(Some(ServiceGitStatus::Missing));
+        let row = git_row_for(None, Some(&answer));
+        assert_eq!(row.state, GitState::Missing);
+        assert!(
+            !row.install,
+            "an older service has no tool to install through"
         );
     }
 

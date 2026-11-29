@@ -116,6 +116,11 @@ pub(crate) enum Command {
         params: massorca_protocol::methods::usage::UsageParams,
         reply: oneshot::Sender<Result<massorca_protocol::methods::usage::UsageList, Refusal>>,
     },
+    /// `service.tools`: the developer tools on this computer; `refresh` detects them again (PLAT-08, GIT-01).
+    Tools {
+        refresh: bool,
+        reply: oneshot::Sender<Result<massorca_protocol::methods::service::ToolList, Refusal>>,
+    },
     /// `project.init_git`: turns a folder project into a git project; the answer is the updated project.
     InitGitProject {
         project: String,
@@ -486,6 +491,14 @@ impl ServiceHandle {
     ) -> Result<massorca_protocol::methods::usage::UsageList, Refusal> {
         self.ask(|reply| Command::UsageRefresh { params, reply })
             .await
+    }
+
+    /// `service.tools`: the tools on this computer. A `refresh` detects them again; the store takes the answer too.
+    pub async fn service_tools(
+        &self,
+        refresh: bool,
+    ) -> Result<massorca_protocol::methods::service::ToolList, Refusal> {
+        self.ask(|reply| Command::Tools { refresh, reply }).await
     }
 
     /// `project.init_git`: turns a folder project into a git project. The project list changes through the
@@ -1108,6 +1121,16 @@ impl Link {
         {
             self.emit(StoreUpdate::UsageResync(list));
         }
+        // The tools are detected once per service run. Their read runs beside the connect, so a slow first probe never delays it.
+        if client.has_capability(massorca_protocol::capabilities::SERVICE_TOOLS) {
+            let tools_client = client.clone();
+            let updates = self.updates.clone();
+            tokio::spawn(async move {
+                if let Ok(list) = tools_client.service_tools(false).await {
+                    let _ = updates.send(StoreUpdate::ToolsResync(list));
+                }
+            });
+        }
         // The protocol has no event for a change in the kinds, so they are read again on each connect.
         let kinds = agents::list_kinds(client).await?;
         for kind in &kinds {
@@ -1509,6 +1532,19 @@ fn spawn_call(
                     .map_err(|error| Refusal::from(&error))
                     .inspect(|list| {
                         let _ = updates.send(StoreUpdate::UsageResync(list.clone()));
+                    });
+                let _ = reply.send(result);
+            });
+        }
+        Command::Tools { refresh, reply } => {
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                let result = client
+                    .service_tools(refresh)
+                    .await
+                    .map_err(|error| Refusal::from(&error))
+                    .inspect(|list| {
+                        let _ = updates.send(StoreUpdate::ToolsResync(list.clone()));
                     });
                 let _ = reply.send(result);
             });
