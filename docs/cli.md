@@ -502,9 +502,9 @@ agent in its project on its schedule, and keeps its run history.
 | `automations edit <AUTOMATION> [--name <NAME>] [--project <PROJECT>] [--prompt <TEXT>] [--agent <KIND>] [--cadence <CADENCE>] [--time <HH:MM>] [--weekday <DAY>] [--cron <EXPRESSION>] [--zone <ZONE>] [--grace <MINUTES>] [--workspace <WORKSPACE> \| --new-worktree [--base-branch <BRANCH>]] [--extra-arg <ARG>]... \| --no-extra-args] [--reuse-session \| --fresh-session] [--expect-owner <TOKEN>]` | Changes the options given and no others. `--expect-owner` takes the owner token `show` prints; the edit is refused with `automation.owner_changed` when the owner changed since. A schedule change recomputes the next run. `--zone ""` returns the automation to the host's zone. Changing `--project` needs the destination given again when the automation has one (decision 0127). `--extra-arg` replaces the arguments and `--no-extra-args` clears them; `--reuse-session` and `--fresh-session` switch reuse (decision 0127). |
 | `automations show <AUTOMATION>` | Shows one automation, by id or by exact name, with its owner (this host or an SSH target, and its revision), its state when it is an orphan, and its owner token. |
 | `automations list` | Lists the automations, in creation order. When some are orphans, it ends with their count and one line per orphan with its reason. |
-| `automations remove <AUTOMATION>` | Removes an automation. It cannot be restored. |
-| `automations enable <AUTOMATION>` | Enables an automation and schedules its next run from now. |
-| `automations disable <AUTOMATION>` | Disables an automation; it has no next run until it is enabled. |
+| `automations remove <AUTOMATION> [--expect-owner <TOKEN>]` | Removes an automation. It cannot be restored. `--expect-owner` takes the owner token `show` prints; a changed owner is refused with `automation.owner_changed`. An orphan can be removed (AUTO-08). |
+| `automations enable <AUTOMATION> [--expect-owner <TOKEN>]` | Enables an automation and schedules its next run from now. `--expect-owner` works as for `remove`. An orphan is never enabled: it is refused with the code `run` gives it, such as `automation.ssh_target_removed` (AUTO-08). |
+| `automations disable <AUTOMATION> [--expect-owner <TOKEN>]` | Disables an automation; it has no next run until it is enabled. `--expect-owner` works as for `remove`. An orphan can be disabled (AUTO-08). |
 | `automations run <AUTOMATION> --now [--expect-owner <TOKEN>]` | Runs the automation now and prints the run it recorded. The schedule does not move. `--now` is required. A run that cannot start, such as one whose automation has no project, is still recorded with the reason. `--expect-owner` takes the owner token `show` prints; a changed owner is refused with `automation.owner_changed`. An orphan is refused and nothing is recorded (AUTO-08). |
 | `automations runs <AUTOMATION> [--limit <N>] [--before <NUMBER>]` | Lists the automation's runs, newest first by run number: 20 when `--limit` is unset, 100 at most. Each run shows its number, its state (starting, running, completed, missed, not started or failed), the time it stands for in UTC and why it did not run. `--before` lists the runs numbered below it; the last line names the next page's `--before`. |
 
@@ -514,7 +514,8 @@ share is refused until the one meant is named by its id.
 Each automation belongs to one host (AUTO-08): this host, or an SSH target with the generation it was registered at.
 An orphan never runs: its SSH target is not registered (`automation.ssh_target_removed`), was registered again since
 (`automation.fencing_required`), its owner is unclear (`automation.fencing_required`), or its owner is an SSH target,
-where nothing runs yet (`automation.destination_invalid`). `--expect-owner` needs a host that offers `automation-owners/1`.
+where nothing runs yet (`automation.destination_invalid`). An orphan is never enabled, with the same codes; it can still
+be edited, disabled and removed. `--expect-owner` needs a host that offers `automation-owners/1`.
 
 A scheduled occurrence runs once when the service claims it within the automation's grace; a later one, and earlier
 occurrences the service missed, are recorded as missed and never replayed. A run ends completed when its agent reports

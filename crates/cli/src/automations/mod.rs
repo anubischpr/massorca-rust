@@ -11,9 +11,9 @@ use massorca_client::Client;
 use massorca_protocol::capabilities;
 use massorca_protocol::codes;
 use massorca_protocol::methods::automations::{
-    AutomationCadence, AutomationCreateParams, AutomationDestination, AutomationOwner,
-    AutomationRef, AutomationRunNowParams, AutomationRunsParams, AutomationUpdateParams,
-    AutomationWeekday,
+    Automation, AutomationCadence, AutomationCreateParams, AutomationDestination,
+    AutomationFencedRef, AutomationOwner, AutomationRef, AutomationRunNowParams,
+    AutomationRunsParams, AutomationUpdateParams, AutomationWeekday,
 };
 use massorca_protocol::methods::workspaces::WorkspaceRef;
 
@@ -42,16 +42,25 @@ pub enum AutomationsCommand {
     Remove {
         /// Automation id or exact name.
         automation: String,
+        /// The owner token `show` printed; refused when the owner changed since (AUTO-08).
+        #[arg(long, value_name = "TOKEN", value_parser = owner_token)]
+        expect_owner: Option<AutomationOwner>,
     },
     /// Enables an automation and schedules its next run from now.
     Enable {
         /// Automation id or exact name.
         automation: String,
+        /// The owner token `show` printed; refused when the owner changed since (AUTO-08).
+        #[arg(long, value_name = "TOKEN", value_parser = owner_token)]
+        expect_owner: Option<AutomationOwner>,
     },
     /// Disables an automation; it has no next run until it is enabled.
     Disable {
         /// Automation id or exact name.
         automation: String,
+        /// The owner token `show` printed; refused when the owner changed since (AUTO-08).
+        #[arg(long, value_name = "TOKEN", value_parser = owner_token)]
+        expect_owner: Option<AutomationOwner>,
     },
     /// Runs an automation now. The schedule does not move; `--now` is required.
     Run {
@@ -128,25 +137,25 @@ pub async fn execute(
             lines.extend(text::orphan_lines(&list));
             output.success(&list, &lines);
         }
-        AutomationsCommand::Remove { automation } => {
-            let removed = client
-                .automation_remove(&AutomationRef { automation })
-                .await
-                .map_err(|error| too_old(error.into()))?;
+        AutomationsCommand::Remove {
+            automation,
+            expect_owner,
+        } => {
+            let removed = switch(&client, Switch::Remove, automation, expect_owner).await?;
             output.success(&removed, &[text::automation_line(&removed, "removed")]);
         }
-        AutomationsCommand::Enable { automation } => {
-            let enabled = client
-                .automation_enable(&AutomationRef { automation })
-                .await
-                .map_err(|error| too_old(error.into()))?;
+        AutomationsCommand::Enable {
+            automation,
+            expect_owner,
+        } => {
+            let enabled = switch(&client, Switch::Enable, automation, expect_owner).await?;
             output.success(&enabled, &[text::automation_line(&enabled, "enabled")]);
         }
-        AutomationsCommand::Disable { automation } => {
-            let disabled = client
-                .automation_disable(&AutomationRef { automation })
-                .await
-                .map_err(|error| too_old(error.into()))?;
+        AutomationsCommand::Disable {
+            automation,
+            expect_owner,
+        } => {
+            let disabled = switch(&client, Switch::Disable, automation, expect_owner).await?;
             output.success(&disabled, &[text::automation_line(&disabled, "disabled")]);
         }
         AutomationsCommand::Run {
@@ -357,6 +366,47 @@ fn update_params(args: EditArgs) -> AutomationUpdateParams {
 }
 
 /// An expected owner needs a host that knows `automation-owners/1`; an older one would drop it and run blindly.
+/// A change of an automation that takes the owner seen: remove, enable or disable.
+#[derive(Clone, Copy)]
+enum Switch {
+    Remove,
+    Enable,
+    Disable,
+}
+
+/// Sends a remove, enable or disable, with the owner seen when one is given. Without a token the request stays the plain
+/// selector an older host knows.
+async fn switch(
+    client: &Client,
+    change: Switch,
+    automation: String,
+    expect_owner: Option<AutomationOwner>,
+) -> Result<Automation, CliError> {
+    require_owners(client, expect_owner.as_ref())?;
+    let done = match expect_owner {
+        Some(owner) => {
+            let params = AutomationFencedRef {
+                automation,
+                expected_owner: Some(owner),
+            };
+            match change {
+                Switch::Remove => client.automation_remove_expecting(&params).await,
+                Switch::Enable => client.automation_enable_expecting(&params).await,
+                Switch::Disable => client.automation_disable_expecting(&params).await,
+            }
+        }
+        None => {
+            let params = AutomationRef { automation };
+            match change {
+                Switch::Remove => client.automation_remove(&params).await,
+                Switch::Enable => client.automation_enable(&params).await,
+                Switch::Disable => client.automation_disable(&params).await,
+            }
+        }
+    };
+    done.map_err(|error| too_old(error.into()))
+}
+
 fn require_owners(client: &Client, owner: Option<&AutomationOwner>) -> Result<(), CliError> {
     if owner.is_some() && !client.has_capability(capabilities::AUTOMATION_OWNERS) {
         return Err(CliError::new(

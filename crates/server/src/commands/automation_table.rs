@@ -44,19 +44,19 @@ pub(super) fn automation_commands() -> Vec<CommandDescriptor> {
             "automations.remove",
             "Remove an automation",
             "automation.rm",
-            automation_selector(),
+            fenced_selector(),
         ),
         command(
             "automations.enable",
             "Enable an automation and schedule its next run",
             "automation.enable",
-            automation_selector(),
+            fenced_selector(),
         ),
         command(
             "automations.disable",
             "Disable an automation",
             "automation.disable",
-            automation_selector(),
+            fenced_selector(),
         ),
         command(
             "automations.run",
@@ -86,5 +86,14 @@ fn automation_selector() -> serde_json::Value {
         "type": "object",
         "required": ["automation"],
         "properties": { "automation": { "type": "string" } }
+    })
+}
+
+/// A selector with the owner the caller saw (AUTO-08).
+fn fenced_selector() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "required": ["automation"],
+        "properties": { "automation": { "type": "string" }, "expected_owner": { "type": "object" } }
     })
 }
