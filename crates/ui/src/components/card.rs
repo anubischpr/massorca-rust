@@ -222,12 +222,15 @@ impl RenderOnce for Card {
         let name = self.title.clone();
         let live = interactive && !self.disabled;
         let focus = interactive.then(|| {
-            self.focus.clone().unwrap_or_else(|| {
-                window
-                    .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
-                    .read(cx)
-                    .clone()
-            })
+            self.focus
+                .clone()
+                .unwrap_or_else(|| {
+                    window
+                        .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
+                        .read(cx)
+                        .clone()
+                })
+                .tab_stop(live)
         });
         let title_color = if self.disabled {
             p.text.disabled
@@ -258,7 +261,7 @@ impl RenderOnce for Card {
             .shadow(box_shadows(theme.shadows.e1))
             .text_color(title_color);
         if let Some(focus) = &focus {
-            root = root.track_focus(focus).tab_stop(live).focus_ring(&theme);
+            root = root.track_focus(focus).focus_ring(&theme);
         }
         if live {
             root = root
