@@ -230,3 +230,71 @@ fn a_project_added_without_an_icon_flag_takes_the_icon_its_files_hold() {
     assert_eq!(added["icon"]["source"], "file");
     assert_eq!(added["icon"]["label"], "public/favicon.png");
 }
+
+#[test]
+fn project_update_refresh_icon_detects_a_file_added_after_the_project_was_registered() {
+    let sandbox = Sandbox::new();
+    let repo = repo_in(&sandbox);
+    sandbox
+        .run("default", &["project", "add", repo.as_str()])
+        .success();
+    std::fs::write(sandbox.home().join("repo").join("favicon.png"), PNG)
+        .expect("write the favicon");
+
+    let refreshed = sandbox.json_ok("default", &["project", "update", "repo", "--refresh-icon"]);
+
+    assert_eq!(refreshed["icon"]["type"], "image");
+    assert_eq!(refreshed["icon"]["source"], "file");
+    assert_eq!(refreshed["icon"]["label"], "favicon.png");
+}
+
+#[test]
+fn refresh_icon_cannot_be_combined_with_an_icon_or_a_clear() {
+    let sandbox = Sandbox::new();
+    let repo = repo_in(&sandbox);
+    sandbox
+        .run("default", &["project", "add", repo.as_str()])
+        .success();
+
+    sandbox
+        .run(
+            "default",
+            &[
+                "project",
+                "update",
+                "repo",
+                "--refresh-icon",
+                "--icon",
+                "emoji:🚀",
+            ],
+        )
+        .failure()
+        .stderr(contains("cannot be used with"));
+    sandbox
+        .run(
+            "default",
+            &[
+                "project",
+                "update",
+                "repo",
+                "--refresh-icon",
+                "--clear-icon",
+            ],
+        )
+        .failure()
+        .stderr(contains("cannot be used with"));
+}
+
+#[test]
+fn project_update_without_a_flag_still_asks_for_an_icon_a_clear_or_a_refresh() {
+    let sandbox = Sandbox::new();
+    let repo = repo_in(&sandbox);
+    sandbox
+        .run("default", &["project", "add", repo.as_str()])
+        .success();
+
+    sandbox
+        .run("default", &["project", "update", "repo"])
+        .failure()
+        .stderr(contains("--icon"));
+}

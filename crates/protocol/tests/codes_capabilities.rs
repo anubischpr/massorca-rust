@@ -73,6 +73,10 @@ const ERROR_CODES: &[(&str, &str)] = &[
     (codes::WORKSPACE_MAIN_WORKTREE, "workspace.main_worktree"),
     (codes::WORKSPACE_HAS_CHILDREN, "workspace.has_children"),
     (
+        codes::WORKSPACE_REQUEST_ID_RESERVED,
+        "workspace.request_id_reserved",
+    ),
+    (
         codes::WORKSPACE_NAME_NOT_GENERATED,
         "workspace.name_not_generated",
     ),

@@ -29,7 +29,7 @@ use super::workspace_setup::{add_project, repo_with_setup};
 const DAY_MS: i64 = 86_400_000;
 const NINE_AM_MS: i64 = 9 * 3_600_000;
 
-fn create_params(project: &str, name: &str) -> AutomationCreateParams {
+pub(super) fn create_params(project: &str, name: &str) -> AutomationCreateParams {
     AutomationCreateParams {
         project: project.to_owned(),
         name: name.to_owned(),
@@ -43,11 +43,13 @@ fn create_params(project: &str, name: &str) -> AutomationCreateParams {
         grace_minutes: None,
         creation_key: None,
         destination: None,
+        extra_args: None,
+        reuse_session: None,
     }
 }
 
 /// Update params that change nothing until a field is set.
-fn update_of(automation: &str) -> AutomationUpdateParams {
+pub(super) fn update_of(automation: &str) -> AutomationUpdateParams {
     AutomationUpdateParams {
         automation: automation.to_owned(),
         project: None,
@@ -61,17 +63,20 @@ fn update_of(automation: &str) -> AutomationUpdateParams {
         zone: None,
         grace_minutes: None,
         destination: None,
+        extra_args: None,
+        reuse_session: None,
+        expected_owner: None,
     }
 }
 
-fn reference(automation: &str) -> AutomationRef {
+pub(super) fn reference(automation: &str) -> AutomationRef {
     AutomationRef {
         automation: automation.to_owned(),
     }
 }
 
 /// A folder project named `name`, at a folder of the same name inside `home`.
-async fn folder_project(client: &Client, home: &Path, name: &str) -> Project {
+pub(super) async fn folder_project(client: &Client, home: &Path, name: &str) -> Project {
     let folder = home.join(name);
     std::fs::create_dir_all(&folder).expect("create the folder");
     let params = ProjectAddParams {
@@ -631,6 +636,7 @@ async fn folder_workspace(client: &Client, project: &str, name: &str, dir: &Path
             unique_name: false,
             name_generated: false,
             in_place: false,
+            startup_agent: None,
         })
         .await
         .expect("workspace.create")
@@ -820,5 +826,86 @@ async fn a_worktree_per_run_names_a_base_branch_that_must_be_a_commit_of_the_rep
         created.destination.kind,
         AutomationDestinationKind::ProjectWorktreePerRun
     );
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn extra_arguments_are_kept_for_a_safe_subset_and_refused_outside_it() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let project = folder_project(&client, home.path(), "app").await;
+
+    let mut safe = create_params(&project.id, "Tuned");
+    safe.extra_args = Some(vec!["--model".to_owned(), "sonnet".to_owned()]);
+    let created = client
+        .automation_create(&safe)
+        .await
+        .expect("the safe subset is kept");
+    assert_eq!(created.extra_args, ["--model", "sonnet"]);
+    let shown = client
+        .automation_show(&reference(&created.id))
+        .await
+        .expect("show");
+    assert_eq!(shown.extra_args, ["--model", "sonnet"]);
+
+    let mut outside = create_params(&project.id, "Unsafe");
+    outside.extra_args = Some(vec!["--dangerously-skip-permissions".to_owned()]);
+    let error = client
+        .automation_create(&outside)
+        .await
+        .expect_err("refused");
+    assert_eq!(remote_code(&error), codes::AUTOMATION_EXTRA_ARGS_INVALID);
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn reuse_needs_an_existing_workspace_and_no_extra_arguments() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let project = folder_project(&client, home.path(), "app").await;
+    let feature = folder_workspace(
+        &client,
+        &project.id,
+        "feature",
+        &home.path().join("feature"),
+    )
+    .await;
+
+    let mut on_default = create_params(&project.id, "Default place");
+    on_default.reuse_session = Some(true);
+    let error = client
+        .automation_create(&on_default)
+        .await
+        .expect_err("refused");
+    assert_eq!(remote_code(&error), codes::AUTOMATION_REUSE_INVALID);
+
+    let mut combined = create_params(&project.id, "Combined");
+    combined.destination = Some(existing_workspace(&feature.id));
+    combined.reuse_session = Some(true);
+    combined.extra_args = Some(vec!["--effort".to_owned(), "high".to_owned()]);
+    let error = client
+        .automation_create(&combined)
+        .await
+        .expect_err("refused");
+    assert_eq!(remote_code(&error), codes::AUTOMATION_REUSE_INVALID);
+
+    let mut reusing = create_params(&project.id, "Reusing");
+    reusing.destination = Some(existing_workspace(&feature.id));
+    reusing.reuse_session = Some(true);
+    let created = client
+        .automation_create(&reusing)
+        .await
+        .expect("reuse in an existing workspace");
+    assert!(created.reuse_session);
+
+    let mut update = update_of(&created.id);
+    update.reuse_session = Some(false);
+    let switched = client
+        .automation_update(&update)
+        .await
+        .expect("reuse switched off");
+    assert!(!switched.reuse_session);
     stop(running).await;
 }

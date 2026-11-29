@@ -4,6 +4,8 @@
 //! agent's default permission mode.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use massorca_core_agents::{Agents, SecretGrant};
 use massorca_core_store::{AutomationRow, AutomationRunRow, Store, destination, now_ms};
@@ -14,7 +16,10 @@ use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams};
 use massorca_protocol::{ErrorBody, codes};
 
 use super::completion::settle_session;
-use crate::features::teams::worktree_name;
+use super::launch_options::{
+    Previous, check_add_dirs, check_extra_args, previous_session, split_effort, stored_args,
+};
+use crate::features::teams::{store_error, worktree_name};
 
 /// Why a run receives no vault secrets: an automation records no host-admin creator.
 const WITHHELD: &str =
@@ -23,6 +28,12 @@ const WITHHELD: &str =
 pub(super) const RUN_REQUEST_PREFIX: &str = "automation.run:";
 /// The name of a folder project's workspace when the project has none at its own path.
 const FOLDER_WORKSPACE: &str = "automations";
+/// The sentence of a run whose reused session another run holds in progress.
+const BUSY: &str =
+    "The session this automation reuses is still running another run, so the run did not start.";
+/// Serializes this process's dispatches: choosing the session a run reuses or falls back from and claiming it are one
+/// step, so two runs never both fall back or both start on one session (AUTO-06).
+static DISPATCH: Mutex<()> = Mutex::new(());
 
 /// Starts the agent of a stored dispatching run and records what happened on it: dispatched with its session, or failed
 /// with the reason. It never fails its caller. Returns the workspace it made, if any, so the caller can announce it.
@@ -33,7 +44,8 @@ pub(super) fn dispatch(
     automation: &AutomationRow,
     run: &AutomationRunRow,
 ) -> Option<String> {
-    let (started, made) = match start(agents, workspaces, automation, run) {
+    let _serial = DISPATCH.lock().unwrap_or_else(PoisonError::into_inner);
+    let (started, made) = match start(store, agents, workspaces, automation, run) {
         Ok((session, workspace, made)) => (Ok((session, workspace)), made),
         Err(error) => (Err(error), None),
     };
@@ -74,6 +86,7 @@ fn record(mut write: impl FnMut() -> Result<bool, massorca_core_store::StoreErro
 
 /// The session and workspace of the started agent, and the workspace made for it when one was made.
 fn start(
+    store: &Store,
     agents: &Agents,
     workspaces: &Workspaces,
     automation: &AutomationRow,
@@ -87,28 +100,97 @@ fn start(
     })?;
     let project = workspaces.show_project(project_id)?;
     let (workspace, made) = place(workspaces, automation, &project, run)?;
+    // Reuse submits the prompt to a live previous session. One that has ended starts a fresh session here, recorded on
+    // the run before the start (AUTO-06).
+    let fallback = match previous_session(store, agents, automation)? {
+        Previous::Live(session) => {
+            // The run is claimed before its prompt is typed, so a stop in between is settled at the next start (AUTO-06).
+            claim(
+                store,
+                run,
+                Some(&session),
+                &workspace.id,
+                Some(now_ms()),
+                None,
+            )?;
+            agents.prompt(&session, &automation.prompt, false)?;
+            return Ok((session, workspace.id, None));
+        }
+        previous => previous.fallback().map(str::to_owned),
+    };
+    let (args, effort) = launch_args(automation, &workspace, &project)?;
+    claim(store, run, None, &workspace.id, None, fallback.as_deref())?;
     let session = agents.start(
-        AgentStartParams {
-            workspace: Some(workspace.id.clone()),
-            kind: automation.agent_kind.clone(),
-            prompt: Some(automation.prompt.clone()),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            read_only: false,
-            title: Some(automation.name.clone()),
-            cols: None,
-            rows: None,
-            // A retry of this run finds its session instead of starting a second one.
-            request_id: Some(format!("{RUN_REQUEST_PREFIX}{}", run.id)),
-            permission_mode: None,
-            model: None,
-            fast: None,
-            effort: None,
-        },
+        start_params(automation, &workspace.id, run, args, effort),
         SecretGrant::Withhold(WITHHELD),
     )?;
     let made = made.then(|| workspace.id.clone());
     Ok((session.id, workspace.id, made))
+}
+
+/// Records what a run is about to do while it is still dispatching, through the store's claim (AUTO-06). A run the claim
+/// does not find dispatching was settled meanwhile. Either way nothing starts.
+fn claim(
+    store: &Store,
+    run: &AutomationRunRow,
+    session: Option<&str>,
+    workspace_id: &str,
+    reuse_baseline_ms: Option<i64>,
+    fallback: Option<&str>,
+) -> Result<(), ErrorBody> {
+    let claimed = store
+        .claim_automation_run(&run.id, session, workspace_id, reuse_baseline_ms, fallback)
+        .map_err(store_error)?;
+    match (claimed, session) {
+        (true, _) => Ok(()),
+        // Another run holds the reused session in progress, so this run must not start on it (AUTO-06).
+        (false, Some(_)) => Err(ErrorBody::new(codes::AGENT_BUSY, BUSY)),
+        (false, None) => Err(ErrorBody::new(
+            codes::INTERNAL,
+            "the run was settled before its agent started",
+        )),
+    }
+}
+
+/// The extra arguments a fresh run starts its agent with, checked again at start: a value stored before a rule changed is
+/// refused here, and `--add-dir` must name a folder inside the run's workspace or the project (AUTO-06).
+fn launch_args(
+    automation: &AutomationRow,
+    workspace: &Workspace,
+    project: &Project,
+) -> Result<(Vec<String>, Option<String>), ErrorBody> {
+    let args = stored_args(automation.extra_args.as_deref());
+    check_extra_args(&automation.agent_kind, &args)?;
+    check_add_dirs(&args, Path::new(&workspace.path), Path::new(&project.path))?;
+    Ok(split_effort(&args))
+}
+
+/// The request a run's agent start sends: the automation's prompt and agent, with its extra arguments after the agent's own.
+fn start_params(
+    automation: &AutomationRow,
+    workspace_id: &str,
+    run: &AutomationRunRow,
+    args: Vec<String>,
+    effort: Option<String>,
+) -> AgentStartParams {
+    AgentStartParams {
+        workspace: Some(workspace_id.to_owned()),
+        kind: automation.agent_kind.clone(),
+        prompt: Some(automation.prompt.clone()),
+        args,
+        env: BTreeMap::new(),
+        read_only: false,
+        title: Some(automation.name.clone()),
+        cols: None,
+        rows: None,
+        // A retry of this run finds its session instead of starting a second one.
+        request_id: Some(format!("{RUN_REQUEST_PREFIX}{}", run.id)),
+        permission_mode: None,
+        model: None,
+        fast: None,
+        effort,
+        account: None,
+    }
 }
 
 /// Where the automation's runs work, and whether this call made it: its destination's workspace, a worktree made for
@@ -141,6 +223,7 @@ fn run_worktree(
     run: &AutomationRunRow,
 ) -> Result<(Workspace, bool), ErrorBody> {
     let created = workspaces.create_workspace_once(WorkspaceCreateParams {
+        startup_agent: None,
         project: project.id.clone(),
         name: automation.name.clone(),
         branch: None,
@@ -166,6 +249,7 @@ fn project_place(
     match project.kind {
         ProjectKind::Git => {
             let created = workspaces.create_workspace_once(WorkspaceCreateParams {
+                startup_agent: None,
                 project: project.id.clone(),
                 name: worktree_name(&automation.name, &id_tail(&automation.id)),
                 branch: None,
@@ -212,6 +296,7 @@ fn folder(workspaces: &Workspaces, project: &Project) -> Result<(Workspace, bool
         Some(workspace) => (workspace, false),
         None => {
             let created = workspaces.create_workspace_once(WorkspaceCreateParams {
+                startup_agent: None,
                 project: project.id.clone(),
                 name: FOLDER_WORKSPACE.to_owned(),
                 branch: None,
@@ -234,7 +319,10 @@ fn folder(workspaces: &Workspaces, project: &Project) -> Result<(Workspace, bool
 
 #[cfg(test)]
 mod tests {
-    use super::id_tail;
+    use massorca_core_store::{AutomationRow, AutomationRunRow, Store, new_id, run_state};
+    use massorca_protocol::codes;
+
+    use super::{claim, id_tail, split_effort, start_params, stored_args};
     use crate::features::teams::worktree_name;
 
     #[test]
@@ -242,5 +330,64 @@ mod tests {
         let tail = id_tail("0192f3a4-7b1c-7e2d-9f00-1a2b3c4d5e6f");
         assert_eq!(tail, "4d5e6f");
         assert_eq!(worktree_name("Morning PRs", &tail), "morning-prs-4d5e6f");
+    }
+
+    #[test]
+    fn the_stored_extra_arguments_reach_the_agent_start() {
+        let automation = AutomationRow {
+            agent_kind: "claude".to_owned(),
+            extra_args: Some(r#"["--model","sonnet","--effort=high"]"#.to_owned()),
+            ..AutomationRow::default()
+        };
+        let run = AutomationRunRow {
+            id: "run-1".to_owned(),
+            ..AutomationRunRow::default()
+        };
+        let (args, effort) = split_effort(&stored_args(automation.extra_args.as_deref()));
+        let params = start_params(&automation, "ws-1", &run, args, effort);
+        // The level goes to the start, which applies the kind's declared effort (codex: `-c model_reasoning_effort=<level>`).
+        assert_eq!(params.args, ["--model", "sonnet"]);
+        assert_eq!(params.effort.as_deref(), Some("high"));
+        assert_eq!(params.workspace.as_deref(), Some("ws-1"));
+        assert_eq!(params.request_id.as_deref(), Some("automation.run:run-1"));
+    }
+
+    #[test]
+    fn a_reused_session_another_run_holds_refuses_the_claim_as_busy() {
+        let store = Store::open_in_memory().expect("in-memory store opens");
+        let automation = AutomationRow {
+            id: new_id(),
+            name: "Morning PRs".to_owned(),
+            prompt: "Summarise the open pull requests".to_owned(),
+            agent_kind: "claude".to_owned(),
+            cadence: "daily".to_owned(),
+            time: "09:00".to_owned(),
+            enabled: true,
+            destination: massorca_core_store::destination::PROJECT_DEFAULT.to_owned(),
+            created_at: 1,
+            updated_at: 1,
+            ..AutomationRow::default()
+        };
+        store.insert_automation(&automation).unwrap();
+        let dispatching = |scheduled_for: i64| AutomationRunRow {
+            id: new_id(),
+            automation_id: automation.id.clone(),
+            trigger: "manual".to_owned(),
+            scheduled_for,
+            occurrences: 1,
+            state: run_state::DISPATCHING.to_owned(),
+            created_at: scheduled_for,
+            ..AutomationRunRow::default()
+        };
+        let mut held = dispatching(1);
+        store.insert_automation_run(&mut held, None).unwrap();
+        let mut second = dispatching(2);
+        store.insert_automation_run(&mut second, None).unwrap();
+        claim(&store, &held, Some("s1"), "w1", Some(10), None).unwrap();
+
+        let error = claim(&store, &second, Some("s1"), "w1", Some(11), None).unwrap_err();
+        assert_eq!(error.code, codes::AGENT_BUSY);
+        // A fresh start claims no session, so the held one does not stop it.
+        claim(&store, &second, None, "w1", None, Some("s1")).unwrap();
     }
 }

@@ -297,6 +297,10 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
                     "icon": {
                         "type": ["object", "null"],
                         "description": "A Lucide icon, an emoji or an image; null clears the icon and an absent field keeps it"
+                    },
+                    "refresh_icon": {
+                        "type": "boolean",
+                        "description": "Detects the icon again from the repository's files, then its GitHub owner's avatar; an icon the owner set is kept"
                     }
                 }
             }),
@@ -344,7 +348,21 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
                     "existing_branch": { "type": "boolean" },
                     "refresh_base": { "type": "boolean" },
                     "path": { "type": "string" },
-                    "request_id": { "type": "string" }
+                    "request_id": { "type": "string" },
+                    "startup_agent": {
+                        "type": "object",
+                        "required": ["kind"],
+                        "properties": {
+                            "kind": { "type": "string" },
+                            "prompt": { "type": "string" },
+                            "chat": { "type": "boolean" },
+                            "account": { "type": "string" },
+                            "model": { "type": "string" },
+                            "permission_mode": { "type": "string" },
+                            "effort": { "type": "string" },
+                            "fast": { "type": "boolean" }
+                        }
+                    }
                 }
             }),
         ),
@@ -642,7 +660,8 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
                     "title": { "type": "string" },
                     "request_id": { "type": "string" },
                     "model": { "type": "string" },
-                    "effort": { "type": "string" }
+                    "effort": { "type": "string" },
+                    "account": { "type": "string" }
                 }
             }),
         ),

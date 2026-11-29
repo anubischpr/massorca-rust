@@ -258,6 +258,32 @@ returns `fetched_at_ms` when a listing succeeded, and `error` (`cli_missing`, `n
   again and gets the versioned label; a failure is not announced and the label stays declared. The usual home is never
   listed in the background.
 
+## Account credential access (decision 0176)
+
+`Agents::with_account_credential(kind, account, url, |checked, credential| ...)` checks `url`, then lends one
+account's access token (from the kind's first required credential file) to a closure in a `Credential`, beside the
+`CheckedUrl`, and returns only the closure's value. No wire method exposes it; the usage feature calls it in process.
+
+- Gate: none. Usage is always on for every active agent account (owner ruling of 2026-11-28, 0176 amendment); the
+  usage feature bounds the cost with its cache, a one-minute interval, a doubling backoff after errors and no query for
+  a signed-out account.
+- Endpoint: `vendor_endpoint::check_url(kind, url)` runs first and returns the `CheckedUrl`; a refused URL never
+  reaches the store or the home. `official_origin` is `https://api.anthropic.com` for `claude`, `https://chatgpt.com`
+  for `codex`, none otherwise, from code only: never standing kind settings, `*_BASE_URL` or proxy variables. The
+  request must not follow redirects or use a proxy. Tests may point a kind at a loopback origin through
+  `vendor_endpoint::test_hooks` (`cfg(test)` or the `test-hooks` feature only).
+- Checks: those of showing credentials and launch, through the same functions: a known kind, an account row of that
+  kind, `usable_account_home` (no link from `<profile>/agents` to the home). The chain is then held (pinned on
+  Windows) while the file, a regular file opened without following a link, at most 1 MiB, UTF-8, is read exactly.
+  The homes lock is held for the read only, never while the closure runs.
+- Token: only `claudeAiOauth.accessToken` (`claude`) or `tokens.access_token` (`codex`), parsed in place from the
+  zeroed buffer; a missing or non-string token is `TokenMissing`. The refresh token never leaves core-agents.
+- Account id (0176 A1): `Credential::account_id()` is `tokens.account_id` for `codex`, read the same way, for the
+  `ChatGPT-Account-Id` header only; `None` for other kinds or when the key is missing or null. A present value that is
+  not a plain non-empty string is `AccountIdInvalid`.
+- Secret: `Credential::token()` and `account_id()` are `Secret`s: zeroed on drop, `Debug` is `[redacted]`, no
+  `Display`, `Serialize` or `Clone`; never logged, never in argv, a child's environment or a protocol type.
+
 ## Session record (`AgentSession`)
 
 | Field | Meaning |
@@ -293,7 +319,7 @@ Capability `agents/1`, and `agent-modes/1` for permission modes (decision 0083).
 | Method | Permission | Params | Result |
 |---|---|---|---|
 | `agent.kinds` | read | — | `{ kinds: [{ id, name, icon, owner, installed (deprecated: = detected), detected, package: { state, id?, version? }, program_path?, resumable, status_mechanism, credentials: { supported, imported }, problems, permission_modes?: [{ id, label, description?, bypass, live_switch, may_fall_back, icon?, tone?, selectable? }], default_permission_mode?, model?: { choices?: [{ id, label, default?, efforts?, fast? }] }, effort?: { levels?: [{ id, label }], default? }, fast?: { supported, reason? } }] }` |
-| `agent.start` | workspace, or none for a session with no project | `workspace?`, `kind`, `prompt?`, `args?`, `env?`, `read_only?`, `title?`, `cols?`, `rows?`, `request_id?`, `permission_mode?`, `model?`, `effort?`, `fast?` | `AgentSession`. An absent `workspace` needs capability `agent-no-project/1`; `model` and `effort` need `agent-options/1`; `fast` needs `agent-fast/1` (decision 0165). The client refuses each before sending when the service does not offer it. |
+| `agent.start` | workspace, or none for a session with no project | `workspace?`, `kind`, `prompt?`, `args?`, `env?`, `read_only?`, `title?`, `cols?`, `rows?`, `request_id?`, `permission_mode?`, `model?`, `effort?`, `fast?`, `account?` | `AgentSession`. An absent `workspace` needs capability `agent-no-project/1`; `model` and `effort` need `agent-options/1`; `fast` needs `agent-fast/1` (decision 0165); `account` needs `workspace-startup-agent/1` (decision 0175). The client refuses each before sending when the service does not offer it. |
 | `agent.list` | read | `workspace?`, `include_archived?` | `{ sessions }`, newest first; archived sessions only with `include_archived` (capability `agent-archive/1`) |
 | `agent.show` | read | `session` | `AgentSession` |
 | `agent.stop` | workspace | `session`, `force?` | `AgentSession` (also ends the runs of the sessions delegated from it, 0055) |
@@ -446,6 +472,18 @@ of the endpoint class is accepted, listed in `endpoint_overrides` of `agent.sett
 `endpoint override: NAME`. At launch a run holding secrets refuses a standing variable of the injection class only, and a
 start's own `env` of either class, so the launch plan is told which names came from the standing settings. Standing
 arguments leave a started or resumed mode unconfirmed.
+
+## Startup agent of a workspace create (decision 0175)
+
+`workspace.create` takes `startup_agent` (capability `workspace-startup-agent/1`): the kind and the options of
+`agent.start` (`prompt`, `chat`, `account`, `model`, `permission_mode`, `effort`, `fast`). The workspace is created
+first and the agent starts in it within the same call. The reply is the workspace with `startup_agent`:
+`{ outcome: "started", session }` or `{ outcome: "not_started", code, message }`, where `code` is the protocol code the
+start was refused with. A start that fails never fails the create and never removes the workspace. A request the service
+refuses before it creates anything (a blank `kind`, or a prompt that `agent.start` would refuse) creates nothing. The
+start's request id is `workspace.create:<request_id>:startup-agent`, so a repeated create returns the session its first
+call started. `account` on `agent.start` names the account the run uses instead of the project's choice or the kind's
+active account; an account of another kind is refused with `agent.account_not_found`.
 
 ## Run environment
 

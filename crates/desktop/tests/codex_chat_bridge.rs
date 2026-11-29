@@ -255,6 +255,7 @@ fn base_agent_start_params() -> AgentStartParams {
         model: None,
         effort: None,
         fast: None,
+        account: None,
     }
 }
 
@@ -273,6 +274,7 @@ fn base_workspace_create_params() -> WorkspaceCreateParams {
         unique_name: false,
         name_generated: false,
         in_place: false,
+        startup_agent: None,
     }
 }
 
