@@ -148,3 +148,30 @@ fn a_reading_from_an_older_service_still_decodes() {
     assert_eq!(usage.windows[0].name, None);
     assert_eq!(usage.windows[0].used_percent, Some(12.5));
 }
+
+#[test]
+fn the_time_the_windows_were_read_is_absent_until_a_reading_has_windows() {
+    let kept = AccountUsage {
+        state: UsageState::Error,
+        windows: vec![UsageWindow {
+            used_percent: Some(40.0),
+            ..UsageWindow::new(WindowKind::Session)
+        }],
+        windows_read_at_ms: Some(1_000),
+        error: Some("the account's logs could not be read: permission denied".to_owned()),
+        ..AccountUsage::pending("claude", "a-1", "work")
+    };
+    assert_wire(
+        &kept,
+        &json!({
+            "kind": "claude", "account": "a-1", "label": "work", "state": "error",
+            "windows": [{ "window": "session", "used_percent": 40.0, "limited": false }],
+            "windows_read_at_ms": 1000,
+            "error": "the account's logs could not be read: permission denied",
+            "source": "local_logs"
+        }),
+    );
+    let unread = AccountUsage::pending("claude", "a-1", "work");
+    let value = serde_json::to_value(&unread).expect("serializes");
+    assert!(value.get("windows_read_at_ms").is_none());
+}
