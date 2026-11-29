@@ -195,10 +195,16 @@ path inside `.worktrees` longer than 260 characters is refused with `workspace.p
 - The main worktree of a repository is never removed, and a locked worktree is refused
   with `workspace.locked`.
 - A workspace whose delegated children write in workspaces of their own, a child's child
-  included, refuses with `workspace.has_children`; the message names them. The workspace's own
-  refusals above are checked first and come before it. `--with-children` removes them first, deepest first, each with the same checks and the other flags given. A
-  refused child stops the removal: the children already removed stay removed, the message names
-  them, and the workspace is kept (decision 0110).
+  included, refuses with `workspace.has_children`; the message names them. Children are the
+  workspaces of agents delegated from a session in it and, when it is the worktree made for one
+  attempt of a team task, the worktrees made for the tasks delegated during that attempt, in any
+  project; a read-only child or a shared folder is not one, and a folder a task last ran in has
+  no team children. The workspace's own refusals above are checked first and come before it.
+  `--with-children` removes them first, deepest first, each with the same checks and the other
+  flags given, and prints a `removed workspace <NAME>` line for each child before the
+  workspace's own. Every child is checked before the first is removed: a refused child, or any
+  with uncommitted or untracked changes (all of them named), removes nothing and keeps the
+  workspace (decision 0110).
 - Before anything is stopped or removed, the project's `orca.yaml` `scripts.archive` runs in the
   worktree, in a service terminal titled `Archive`, for up to 120 seconds, and the output prints
   `archive script ran in terminal <ID>`. A non-zero exit or a timeout refuses the removal with
