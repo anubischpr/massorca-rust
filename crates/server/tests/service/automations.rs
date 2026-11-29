@@ -636,6 +636,7 @@ async fn folder_workspace(client: &Client, project: &str, name: &str, dir: &Path
             unique_name: false,
             name_generated: false,
             in_place: false,
+            startup_agent: None,
         })
         .await
         .expect("workspace.create")

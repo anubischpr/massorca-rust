@@ -71,6 +71,11 @@ cleanup() {
       "$MASSORCA_BIN" --json terminal screen "$MASSORCA_E2E_TERMINAL" 2>/dev/null |
         jq -r '.result.lines[]' >"$SCREENLOG" 2>/dev/null || true
     fi
+    if [ -n "${MASSORCA_E2E_SESSION_TERMINAL:-}" ]; then
+      { echo "--- e2e-session terminal ---"
+        "$MASSORCA_BIN" --json terminal screen "$MASSORCA_E2E_SESSION_TERMINAL" 2>&1 | jq -r '.result.lines[]? // .' 2>&1
+      } >>"$SCREENLOG" || true
+    fi
     phone_text
     echo "Phone text at the failure (filtered; the pairing offer is left out):"
     head -n 120 "$SCREENTEXT" 2>/dev/null || true

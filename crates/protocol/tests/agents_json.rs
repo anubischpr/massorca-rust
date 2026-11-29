@@ -20,7 +20,8 @@ use massorca_protocol::methods::agents::{
     ModelListingError, ModelListingFailure, ModelSource, WorkspaceRemovalError,
 };
 use massorca_protocol::methods::agents::{
-    AgentOptionsSet, AgentSetOptionsParams, OptionApplied, OptionsApplied, SessionFast,
+    AgentOptionsSet, AgentPromptParams, AgentSetOptionsParams, OptionApplied, OptionsApplied,
+    PromptAttachment, SessionFast,
 };
 use massorca_protocol::methods::chat::RunType;
 use massorca_protocol::methods::terminals::{ExitReason, TerminalExit, TerminalState};
@@ -87,6 +88,14 @@ fn method_names_match_the_wire_table() {
         (agents::ACCOUNTS_ACTIVATE, "agent.accounts.activate"),
         (agents::ACCOUNTS_REMOVE, "agent.accounts.remove"),
         (agents::ACCOUNTS_CHECK, "agent.accounts.check"),
+        (
+            agents::ACCOUNTS_ELECTRON_PREVIEW,
+            "agent.accounts.electron_preview",
+        ),
+        (
+            agents::ACCOUNTS_ELECTRON_IMPORT,
+            "agent.accounts.electron_import",
+        ),
     ];
     for (constant, expected) in names {
         assert_eq!(constant, expected);
@@ -432,6 +441,7 @@ fn start_params_default_every_optional_field() {
     assert_eq!(
         decoded,
         AgentStartParams {
+            account: None,
             workspace: Some("main".to_owned()),
             kind: "fake".to_owned(),
             prompt: None,
@@ -455,6 +465,7 @@ fn start_params_default_every_optional_field() {
 #[test]
 fn a_start_without_a_workspace_omits_the_key() {
     let no_project = AgentStartParams {
+        account: None,
         workspace: None,
         kind: "fake".to_owned(),
         prompt: None,
@@ -480,6 +491,7 @@ fn a_start_without_a_workspace_omits_the_key() {
 #[test]
 fn a_start_with_a_model_and_an_effort_carries_both_keys() {
     let chosen = AgentStartParams {
+        account: None,
         workspace: Some("main".to_owned()),
         kind: "fake".to_owned(),
         prompt: None,
@@ -837,6 +849,7 @@ fn queue_params_and_the_list_have_their_wire_shapes() {
             session: "s-1".to_owned(),
             text: "later".to_owned(),
             request_id: None,
+            attachments: Vec::new(),
         },
         &json!({ "session": "s-1", "text": "later" }),
     );
@@ -845,8 +858,40 @@ fn queue_params_and_the_list_have_their_wire_shapes() {
             session: "s-1".to_owned(),
             text: "later".to_owned(),
             request_id: Some("req-1".to_owned()),
+            attachments: Vec::new(),
         },
         &json!({ "session": "s-1", "text": "later", "request_id": "req-1" }),
+    );
+    assert_wire(
+        &AgentQueueParams {
+            session: "s-1".to_owned(),
+            text: "later".to_owned(),
+            request_id: None,
+            attachments: vec![PromptAttachment {
+                path: "notes/a.txt".to_owned(),
+            }],
+        },
+        &json!({ "session": "s-1", "text": "later", "attachments": [{ "path": "notes/a.txt" }] }),
+    );
+    assert_wire(
+        &AgentPromptParams {
+            session: "s-1".to_owned(),
+            text: "look".to_owned(),
+            force: false,
+            attachments: Vec::new(),
+        },
+        &json!({ "session": "s-1", "text": "look", "force": false }),
+    );
+    assert_wire(
+        &AgentPromptParams {
+            session: "s-1".to_owned(),
+            text: "look".to_owned(),
+            force: true,
+            attachments: vec![PromptAttachment {
+                path: "shots/a.png".to_owned(),
+            }],
+        },
+        &json!({ "session": "s-1", "text": "look", "force": true, "attachments": [{ "path": "shots/a.png" }] }),
     );
     assert_wire(
         &AgentQueueEditParams {
@@ -1331,6 +1376,7 @@ fn rename_takes_a_session_and_a_title() {
 #[test]
 fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_session() {
     let asked = AgentStartParams {
+        account: None,
         workspace: Some("main".to_owned()),
         kind: "claude".to_owned(),
         prompt: None,

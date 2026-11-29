@@ -11,7 +11,7 @@ use crate::fixture::{agent_package, package_files, write_dir};
 fn claude_install() -> Vec<String> {
     let argv: &[&str] = match current_os() {
         Some(massorca_ext_package::manifest::agent::CliOs::Windows) => {
-            &["winget", "install", "Anthropic.ClaudeCode"]
+            &["winget", "install", "--id", "Anthropic.ClaudeCode", "-e"]
         }
         Some(massorca_ext_package::manifest::agent::CliOs::Macos) => {
             &["brew", "install", "--cask", "claude-code"]

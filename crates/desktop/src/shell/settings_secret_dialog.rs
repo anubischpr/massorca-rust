@@ -11,6 +11,7 @@ use massorca_protocol::methods::secrets::SecretEntry;
 use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::dialog::{Dialog, DialogWidth};
 use massorca_ui::components::popover::OverlayLayer;
+use massorca_ui::components::radio::{RadioGroup, RadioOption};
 use massorca_ui::components::segmented_control::{Segment, SegmentedControl};
 use massorca_ui::components::select::{SelectEvent, SelectView};
 use massorca_ui::components::text_field::TextField;
@@ -22,6 +23,7 @@ use super::settings::value_box;
 use crate::model::secret_form::{
     FormMode, FormStatus, SecretForm, refusal_sentence, scope_caption, scope_choices, scope_segment,
 };
+use crate::model::secret_link::{LinkChoice, link_choices, link_params};
 use crate::model::secret_requests::RequestRow;
 use crate::model::secret_vault::scope_title;
 use crate::service::Refusal;
@@ -45,8 +47,20 @@ pub(super) struct VaultDialog {
     pub(super) project_scopes: Vec<String>,
     /// Whether the scope is fixed: a rotation's is, and so is a request's, so no scope control can change it.
     pub(super) scope_locked: bool,
+    /// The request this add answers, by id, when it was opened for one: the transcript card shows it as entering.
+    pub(super) request: Option<String>,
+    /// Whether the service accepted a save for the request, so its card settles as the dialog closes.
+    pub(super) saved: bool,
+    /// The link mode of an add: the secrets its name can link to, and the one chosen. None while the dialog enters.
+    pub(super) link: Option<LinkMode>,
     /// Keeps the select's choices reaching the dialog.
     _project_events: Option<Subscription>,
+}
+
+/// The link mode of an add: the secrets its name can link to, and the one the person chose from them.
+pub(super) struct LinkMode {
+    pub(super) choices: Vec<LinkChoice>,
+    pub(super) selected: Option<usize>,
 }
 
 impl fmt::Debug for VaultDialog {
@@ -174,6 +188,9 @@ impl Shell {
             project_select,
             project_scopes,
             scope_locked: request.is_some(),
+            request: request.map(|request| request.id.clone()),
+            saved: false,
+            link: None,
             _project_events: project_events,
         });
         cx.notify();
@@ -198,6 +215,9 @@ impl Shell {
             project_select: None,
             project_scopes: Vec::new(),
             scope_locked: true,
+            request: None,
+            saved: false,
+            link: None,
             _project_events: None,
         });
         cx.notify();
@@ -321,7 +341,12 @@ impl Shell {
             return;
         }
         match result {
-            Ok(_) => self.close_secret_dialog(window, cx),
+            Ok(_) => {
+                if let Some(dialog) = self.vault_dialog.as_mut() {
+                    dialog.saved = true;
+                }
+                self.close_secret_dialog(window, cx)
+            }
             Err(refusal) => {
                 if let Some(dialog) = self.vault_dialog.as_mut() {
                     dialog.form.refused(refusal_sentence(&refusal, name));
@@ -338,7 +363,101 @@ impl Shell {
             dialog
                 .value_field
                 .update(cx, |field, cx| field.clear_text(window, cx));
+            if let Some(request) = dialog.request.as_deref() {
+                self.return_secret_focus(request, dialog.saved, window, cx);
+            }
         }
+        cx.notify();
+    }
+    /// Opens the link mode of an add: the secrets its name can link to, to choose from. A request's name stays fixed.
+    pub(super) fn enter_link_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.vault_dialog.as_ref() else {
+            return;
+        };
+        if dialog.form.mode != FormMode::Add {
+            return;
+        }
+        let fixed_name = dialog
+            .request
+            .as_ref()
+            .and(dialog.name_field.as_ref())
+            .map(|field| field.read(cx).text().to_owned());
+        let scope = dialog.form.scope.clone();
+        let (entries, projects) = {
+            let state = self.store.read(cx).state();
+            let entries = match &state.secrets.list {
+                Some(Ok(entries)) => entries.clone(),
+                _ => Vec::new(),
+            };
+            (entries, state.projects.clone())
+        };
+        let choices = link_choices(&entries, &scope, fixed_name.as_deref(), &projects);
+        if let Some(dialog) = self.vault_dialog.as_mut() {
+            dialog.link = Some(LinkMode {
+                choices,
+                selected: None,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Leaves the link mode for the entry fields, with nothing chosen.
+    pub(super) fn leave_link_mode(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.vault_dialog.as_mut() {
+            dialog.link = None;
+        }
+        cx.notify();
+    }
+
+    /// Chooses the secret of the link list at `index`.
+    pub(super) fn choose_link(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(link) = self
+            .vault_dialog
+            .as_mut()
+            .and_then(|dialog| dialog.link.as_mut())
+            && index < link.choices.len()
+        {
+            link.selected = Some(index);
+        }
+        cx.notify();
+    }
+
+    /// Sends the link of the chosen secret: the dialog's scope links the name to the owner's secret, and the service's
+    /// answer settles the dialog as a save's does.
+    pub(super) fn link_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let service = self.service.clone();
+        let Some(dialog) = self.vault_dialog.as_mut() else {
+            return;
+        };
+        let Some(choice) = dialog
+            .link
+            .as_ref()
+            .and_then(|link| link.selected.and_then(|index| link.choices.get(index)))
+            .cloned()
+        else {
+            return;
+        };
+        if dialog.form.status == FormStatus::Saving {
+            return;
+        }
+        let name = choice.name.clone();
+        let params = link_params(&dialog.form.scope, &choice);
+        let Some(service) = service else {
+            let refusal = Refusal::unavailable("The service is not connected.");
+            dialog.form.refused(refusal_sentence(&refusal, &name));
+            cx.notify();
+            return;
+        };
+        dialog.form.status = FormStatus::Saving;
+        dialog.lock_fields(true, cx);
+        let dialog_id = dialog.value_field.entity_id();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = service.secret_link(params).await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.secret_answered(dialog_id, &name, result, window, cx)
+            });
+        })
+        .detach();
         cx.notify();
     }
 }
@@ -352,9 +471,11 @@ pub(super) fn secret_dialog(
 ) -> AnyElement {
     let theme = *cx.theme();
     let form = &dialog.form;
-    let (title, action) = match form.mode {
-        FormMode::Add => ("Add secret", "Save secret"),
-        FormMode::Rotate => ("Rotate secret", "Rotate"),
+    let linking = dialog.link.is_some();
+    let (title, action) = match (form.mode, linking) {
+        (FormMode::Add, true) => ("Link a secret", "Link secret"),
+        (FormMode::Add, false) => ("Add secret", "Save secret"),
+        (FormMode::Rotate, _) => ("Rotate secret", "Rotate"),
     };
     let name = match &dialog.name_field {
         Some(field) => field.read(cx).text().to_owned(),
@@ -374,10 +495,13 @@ pub(super) fn secret_dialog(
                     "Agents get it as an environment variable when they run. It is stored on This PC and never goes into the chat.",
                 ),
         )
-        .child(name_field(dialog, &theme))
+        .child(name_field(dialog, &theme, cx))
         .child(scope_field(dialog, shell, &theme))
-        .children(add_link(dialog))
-        .child(value_field(dialog, shell, has_value, saving, &theme));
+        .children(add_link(dialog, shell))
+        .child(match &dialog.link {
+            Some(_) => link_section(dialog, shell, &theme),
+            None => value_field(dialog, shell, has_value, saving, &theme),
+        });
     let (save, dismiss) = (shell.clone(), shell.clone());
     let mut view = Dialog::new("settings-vault-dialog", title)
         .open(true)
@@ -385,10 +509,23 @@ pub(super) fn secret_dialog(
         .width(DialogWidth::Medium)
         .child(body)
         .action(action)
-        .action_disabled(!form.can_save(&name, has_value, connected))
+        .action_disabled(match &dialog.link {
+            Some(link) => link.selected.is_none() || saving || !connected,
+            None => !form.can_save(&name, has_value, connected),
+        })
         .busy(saving)
         .on_action(move |window, cx| {
-            let _ = save.update(cx, |shell, cx| shell.save_secret(window, cx));
+            let _ = save.update(cx, |shell, cx| {
+                if shell
+                    .vault_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.link.is_some())
+                {
+                    shell.link_secret(window, cx)
+                } else {
+                    shell.save_secret(window, cx)
+                }
+            });
         })
         .on_dismiss(move |window, cx| {
             let _ = dismiss.update(cx, |shell, cx| shell.close_secret_dialog(window, cx));
@@ -399,8 +536,19 @@ pub(super) fn secret_dialog(
     view.into_any_element()
 }
 
-/// The name an add types, or the name a rotation replaces.
-fn name_field(dialog: &VaultDialog, theme: &Theme) -> AnyElement {
+/// The name an add types, or the name a rotation replaces. In link mode it is the chosen secret's name, read-only.
+fn name_field(dialog: &VaultDialog, theme: &Theme, cx: &App) -> AnyElement {
+    if let Some(link) = &dialog.link {
+        let chosen = link
+            .selected
+            .and_then(|index| link.choices.get(index))
+            .map(|choice| choice.name.clone());
+        let shown = chosen.unwrap_or_else(|| match &dialog.name_field {
+            Some(field) => field.read(cx).text().to_owned(),
+            None => dialog.form.name.clone(),
+        });
+        return value_box(shown, theme);
+    }
     match &dialog.name_field {
         Some(field) => field.clone().into_any_element(),
         None => value_box(dialog.form.name.clone(), theme),
@@ -457,14 +605,53 @@ fn scope_field(dialog: &VaultDialog, shell: &WeakEntity<Shell>, theme: &Theme) -
     }
 }
 
-/// "Link an existing secret instead", under the scope of an add. Linking is not built yet, so the control is off.
-fn add_link(dialog: &VaultDialog) -> Option<AnyElement> {
+/// The link row under the scope of an add: "Link an existing secret instead" opens the link mode, and "Back" leaves it.
+fn add_link(dialog: &VaultDialog, shell: &WeakEntity<Shell>) -> Option<AnyElement> {
     (dialog.form.mode == FormMode::Add).then(|| {
-        Button::new("settings-vault-link", "Link an existing secret instead")
-            .variant(ButtonVariant::Ghost)
-            .disabled(true)
-            .into_any_element()
+        let shell = shell.clone();
+        if dialog.link.is_some() {
+            Button::new("settings-vault-link-back", "Back")
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, cx| {
+                    let _ = shell.update(cx, |shell, cx| shell.leave_link_mode(cx));
+                })
+                .into_any_element()
+        } else {
+            Button::new("settings-vault-link", "Link an existing secret instead")
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, cx| {
+                    let _ = shell.update(cx, |shell, cx| shell.enter_link_mode(cx));
+                })
+                .into_any_element()
+        }
     })
+}
+
+/// The body of link mode: the owner's secrets to choose from, as radio rows with their owner and rotation day, or the
+/// note that there are none to link to.
+fn link_section(dialog: &VaultDialog, shell: &WeakEntity<Shell>, theme: &Theme) -> AnyElement {
+    let Some(link) = dialog.link.as_ref() else {
+        return div().into_any_element();
+    };
+    if link.choices.is_empty() {
+        return div()
+            .text_style(TYPE_BODY_SM)
+            .text_color(theme.palette.text.secondary)
+            .child("No secrets in other scopes. Enter a new value instead.")
+            .into_any_element();
+    }
+    let options: Vec<RadioOption> = link
+        .choices
+        .iter()
+        .map(|choice| RadioOption::new(choice.name.clone()).helper(choice.caption()))
+        .collect();
+    let shell = shell.clone();
+    RadioGroup::new("settings-vault-link-choices", options)
+        .selected(link.selected)
+        .on_change(move |index, _, cx| {
+            let _ = shell.update(cx, |shell, cx| shell.choose_link(index, cx));
+        })
+        .into_any_element()
 }
 
 /// The value: the masked field the user types into, with Paste beside it. The field paints bullets, and its Show

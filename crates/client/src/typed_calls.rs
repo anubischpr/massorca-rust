@@ -14,7 +14,8 @@ use massorca_protocol::methods::agents::{
     AgentStopParams, AgentTree, AgentWatchParams, BringBackResult, CredentialsImportParams,
     CredentialsImported, CredentialsKindRef, CredentialsRemoved, CredentialsShown,
     GenerateTitleParams, GenerateTitleResult, ImportCandidates, ImportCandidatesParams,
-    PromptReceipt, QueuedPrompt,
+    KindSettings, KindSettingsCleared, KindSettingsRef, KindSettingsSetParams, PromptReceipt,
+    QueuedPrompt,
 };
 use massorca_protocol::methods::chat;
 use massorca_protocol::methods::commands::{self, CommandTable};
@@ -26,15 +27,15 @@ use massorca_protocol::methods::projects::{
 };
 use massorca_protocol::methods::service::{self, ServiceInfo, ToolList, ToolsParams};
 use massorca_protocol::methods::terminals::{
-    self, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalInputParams,
-    TerminalKillParams, TerminalList, TerminalListParams, TerminalRef, TerminalResizeParams,
-    TerminalWait, TerminalWaitParams,
+    self, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalDetails,
+    TerminalInputParams, TerminalKillParams, TerminalList, TerminalListParams, TerminalRef,
+    TerminalResizeParams, TerminalWait, TerminalWaitParams,
 };
 use massorca_protocol::methods::usage::{self, UsageList, UsageParams};
 use massorca_protocol::methods::workspaces::{
     self, Workspace, WorkspaceCheck, WorkspaceCreateParams, WorkspaceCurrentParams, WorkspaceList,
     WorkspaceListParams, WorkspaceRef, WorkspaceRemoveParams, WorkspaceRemoved,
-    WorkspaceRenameParams, WorkspaceUpdateParams,
+    WorkspaceRenameParams, WorkspaceRunsStopped, WorkspaceUpdateParams,
 };
 
 use crate::client::Client;
@@ -53,6 +54,15 @@ fn require_offered(offered: bool, capability: &str, what: &str) -> Result<(), Cl
             capability: capability.to_owned(),
         })
     }
+}
+
+/// Refuses a settings call to a service that does not offer `agent-settings/1` (decision 0174).
+fn require_settings(client: &Client) -> Result<(), ClientError> {
+    require_offered(
+        client.has_capability(capabilities::AGENT_SETTINGS),
+        capabilities::AGENT_SETTINGS,
+        "an agent kind's launch settings",
+    )
 }
 
 impl Client {
@@ -158,11 +168,19 @@ impl Client {
         self.call(projects::REMOVE, params).await
     }
 
-    /// `workspace.create`: creates a worktree, or registers a folder, for a project.
+    /// `workspace.create`: creates a worktree, or registers a folder, for a project. A `startup_agent` needs capability
+    /// `workspace-startup-agent/1` (decision 0175); a service that does not offer it is refused before anything is sent.
     pub async fn workspace_create(
         &self,
         params: &WorkspaceCreateParams,
     ) -> Result<Workspace, ClientError> {
+        if params.startup_agent.is_some() {
+            require_offered(
+                self.has_capability(capabilities::WORKSPACE_STARTUP_AGENT),
+                capabilities::WORKSPACE_STARTUP_AGENT,
+                "a startup agent",
+            )?;
+        }
         self.call(workspaces::CREATE, params).await
     }
 
@@ -219,6 +237,14 @@ impl Client {
         self.call(workspaces::CHECK, params).await
     }
 
+    /// `workspace.stop_runs`: stops every agent run and terminal of a workspace; the workspace itself stays.
+    pub async fn workspace_stop_runs(
+        &self,
+        params: &WorkspaceRef,
+    ) -> Result<WorkspaceRunsStopped, ClientError> {
+        self.call(workspaces::STOP_RUNS, params).await
+    }
+
     /// `terminal.create`: starts a terminal in a workspace.
     pub async fn terminal_create(
         &self,
@@ -240,6 +266,14 @@ impl Client {
 
     /// `terminal.show`: one terminal by id.
     pub async fn terminal_show(&self, terminal: &str) -> Result<Terminal, ClientError> {
+        self.call(terminals::SHOW, &terminal_ref(terminal)).await
+    }
+
+    /// `terminal.show` with where the terminal's PATH came from (TERM-17).
+    pub async fn terminal_show_details(
+        &self,
+        terminal: &str,
+    ) -> Result<TerminalDetails, ClientError> {
         self.call(terminals::SHOW, &terminal_ref(terminal)).await
     }
 
@@ -342,6 +376,13 @@ impl Client {
                 self.has_capability(capabilities::AGENT_FAST),
                 capabilities::AGENT_FAST,
                 "fast mode",
+            )?;
+        }
+        if params.account.is_some() {
+            require_offered(
+                self.has_capability(capabilities::WORKSPACE_STARTUP_AGENT),
+                capabilities::WORKSPACE_STARTUP_AGENT,
+                "an account for a start",
             )?;
         }
         self.call(agents::START, params).await
@@ -546,20 +587,35 @@ impl Client {
         self.call(agents::ARCHIVE, &session_ref(session)).await
     }
 
-    /// `agent.prompt`: types a prompt into a session's terminal once it is ready; `force` types it at once.
+    /// `agent.prompt`: types a prompt into a session's terminal once it is ready; `force` types it at once. Attachments
+    /// need capability `agent-prompt-attachments/1` (decision 0172); a service without it is refused before anything is sent.
     pub async fn agent_prompt(
         &self,
         params: &AgentPromptParams,
     ) -> Result<PromptReceipt, ClientError> {
+        if !params.attachments.is_empty() {
+            require_offered(
+                self.has_capability(capabilities::AGENT_PROMPT_ATTACHMENTS),
+                capabilities::AGENT_PROMPT_ATTACHMENTS,
+                "attachments on a prompt",
+            )?;
+        }
         self.call(agents::PROMPT, params).await
     }
 
     /// `agent.queue`: queues a prompt behind a busy agent; it is typed once the agent is idle or done (capability
-    /// `agent-queue/1`, decision 0084).
+    /// `agent-queue/1`, decision 0084). Attachments need capability `agent-prompt-attachments/1` (decision 0172).
     pub async fn agent_queue(
         &self,
         params: &AgentQueueParams,
     ) -> Result<QueuedPrompt, ClientError> {
+        if !params.attachments.is_empty() {
+            require_offered(
+                self.has_capability(capabilities::AGENT_PROMPT_ATTACHMENTS),
+                capabilities::AGENT_PROMPT_ATTACHMENTS,
+                "attachments on a queued prompt",
+            )?;
+        }
         self.call(agents::QUEUE, params).await
     }
 
@@ -702,6 +758,37 @@ impl Client {
         self.call(agents::CREDENTIALS_REMOVE, &kind_ref(kind)).await
     }
 
+    /// `agent.settings.get`: a kind's standing launch settings, with variable names only (capability
+    /// `agent-settings/1`, decision 0174). A service that does not offer it is refused before anything is sent.
+    pub async fn agent_settings_get(&self, kind: &str) -> Result<KindSettings, ClientError> {
+        require_settings(self)?;
+        let params = KindSettingsRef {
+            kind: kind.to_owned(),
+        };
+        self.call(agents::SETTINGS_GET, &params).await
+    }
+
+    /// `agent.settings.set`: changes a kind's standing launch settings (capability `agent-settings/1`, decision 0174).
+    pub async fn agent_settings_set(
+        &self,
+        params: &KindSettingsSetParams,
+    ) -> Result<KindSettings, ClientError> {
+        require_settings(self)?;
+        self.call(agents::SETTINGS_SET, params).await
+    }
+
+    /// `agent.settings.clear`: removes a kind's standing launch settings (capability `agent-settings/1`, decision 0174).
+    pub async fn agent_settings_clear(
+        &self,
+        kind: &str,
+    ) -> Result<KindSettingsCleared, ClientError> {
+        require_settings(self)?;
+        let params = KindSettingsRef {
+            kind: kind.to_owned(),
+        };
+        self.call(agents::SETTINGS_CLEAR, &params).await
+    }
+
     /// `agent.accounts.list`: the kind's accounts, oldest first.
     pub async fn agent_accounts_list(&self, kind: &str) -> Result<AccountsList, ClientError> {
         let params = AccountsListParams {
@@ -839,6 +926,24 @@ mod require_offered_tests {
     }
 
     #[test]
+    fn a_startup_agent_or_an_account_needs_workspace_startup_agent() {
+        for what in ["a startup agent", "an account for a start"] {
+            let refused = require_offered(false, capabilities::WORKSPACE_STARTUP_AGENT, what)
+                .expect_err("refused without the capability");
+            match refused {
+                ClientError::CapabilityMissing {
+                    what: named,
+                    capability,
+                } => {
+                    assert_eq!(named, what);
+                    assert_eq!(capability, "workspace-startup-agent/1");
+                }
+                other => panic!("unexpected refusal: {other}"),
+            }
+        }
+    }
+
+    #[test]
     fn a_change_to_a_sessions_options_needs_agent_options_live() {
         let what = "a change to a session's model, effort or fast mode";
         let refused = require_offered(false, capabilities::AGENT_OPTIONS_LIVE, what)
@@ -865,6 +970,23 @@ mod require_offered_tests {
             ClientError::CapabilityMissing { what, capability } => {
                 assert_eq!(what, "the models of an agent kind");
                 assert_eq!(capability, "agent-models/1");
+            }
+            other => panic!("unexpected refusal: {other}"),
+        }
+    }
+
+    #[test]
+    fn attachments_on_a_prompt_need_agent_prompt_attachments() {
+        let refused = require_offered(
+            false,
+            capabilities::AGENT_PROMPT_ATTACHMENTS,
+            "attachments on a prompt",
+        )
+        .expect_err("refused without the capability");
+        match refused {
+            ClientError::CapabilityMissing { what, capability } => {
+                assert_eq!(what, "attachments on a prompt");
+                assert_eq!(capability, "agent-prompt-attachments/1");
             }
             other => panic!("unexpected refusal: {other}"),
         }

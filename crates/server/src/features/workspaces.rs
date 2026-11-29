@@ -1,6 +1,6 @@
 //! `workspace.create`, `workspace.list`, `workspace.show` and `workspace.remove` (capability `workspaces/1`),
 //! `workspace.update` (`workspace-update/1`), `workspace.check` (`workspace-check/1`, decision 0089) and
-//! `workspace.current` (`workspace-current/1`), `workspace.rename` (`workspace-rename/1`, decision 0111). `workspace-unique-name/1` says `workspace.create` honours `unique_name`. Removal publishes `workspace.removing` between its two halves and `workspace.removed` after the row is gone.
+//! `workspace.current` (`workspace-current/1`), `workspace.rename` (`workspace-rename/1`, decision 0111), `workspace.stop_runs` (`workspace-stop-runs/1`). `workspace-unique-name/1` says `workspace.create` honours `unique_name`. `workspace-startup-agent/1` says it takes a `startup_agent`, an agent started in the new workspace in the same call (decision 0175). Removal publishes `workspace.removing` between its two halves and `workspace.removed` after the row is gone.
 //! A create runs the new worktree's setup script in a service terminal (decision 0086); a removal runs the project's
 //! archive script in the worktree first (decision 0095). With `with_children`, the workspaces of delegated children are
 //! removed first, each the same way (decision 0110).
@@ -15,7 +15,8 @@ use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::{
     self, Workspace, WorkspaceArchive, WorkspaceCheck, WorkspaceCreateParams,
     WorkspaceCurrentParams, WorkspaceList, WorkspaceListParams, WorkspaceRef,
-    WorkspaceRemoveParams, WorkspaceRemoved, WorkspaceRenameParams, WorkspaceUpdateParams,
+    WorkspaceRemoveParams, WorkspaceRemoved, WorkspaceRenameParams, WorkspaceRunsStopped,
+    WorkspaceUpdateParams,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 use serde_json::json;
@@ -25,7 +26,7 @@ use massorca_core_workspace::{RemovalWaivers, Workspaces};
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::features::workspace_domain::{blocking, for_mutation, publish, shared};
-use crate::features::{workspace_archive, workspace_setup};
+use crate::features::{workspace_archive, workspace_setup, workspace_startup_agent};
 use crate::owner::Owner;
 use crate::permission::Permission;
 use crate::registry::RegistrationHandle;
@@ -108,12 +109,31 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         )?,
         registries
             .capabilities
+            .register(capabilities::WORKSPACE_STARTUP_AGENT, Owner::Core)?,
+        registries
+            .capabilities
             .register(capabilities::WORKSPACE_IN_PLACE, Owner::Core)?,
+        registries
+            .capabilities
+            .register(capabilities::WORKSPACE_STOP_RUNS, Owner::Core)?,
+        registries.methods.register(
+            Owner::Core,
+            workspaces::STOP_RUNS,
+            capabilities::WORKSPACE_STOP_RUNS,
+            Permission::Workspace,
+            stop_runs_request,
+        )?,
     ])
 }
 
 async fn create(ctx: RequestCtx, params: WorkspaceCreateParams) -> Result<Workspace, ErrorBody> {
     let no_setup = params.no_setup;
+    // A request that the agent start would refuse creates nothing (decision 0175).
+    if let Some(agent) = &params.startup_agent {
+        workspace_startup_agent::check(agent)?;
+    }
+    let request_id = params.request_id.clone();
+    let startup_agent = params.startup_agent.clone();
     let domain = for_mutation(&ctx).await?;
     // Why: a blank name asks for a generated one; the domain refuses a blank typed name.
     let created = blocking(move || domain.create_workspace_once(params)).await?;
@@ -123,6 +143,12 @@ async fn create(ctx: RequestCtx, params: WorkspaceCreateParams) -> Result<Worksp
     // workspace has no new worktree to set up (decision 0112).
     if !created.repeated && !workspace.in_place {
         workspace.setup = workspace_setup::start(&ctx, &workspace, no_setup).await;
+    }
+    // The agent starts in the workspace the create made. Its outcome is reported and never fails the create (decision 0175).
+    if let Some(agent) = startup_agent {
+        workspace.startup_agent = Some(
+            workspace_startup_agent::start(&ctx, &workspace, agent, request_id.as_deref()).await,
+        );
     }
     Ok(workspace)
 }
@@ -145,13 +171,30 @@ async fn list(ctx: RequestCtx, params: WorkspaceListParams) -> Result<WorkspaceL
 /// appear after the first pass; none can start after it.
 const STOP_PASSES: usize = 3;
 
+/// `workspace.stop_runs`: stops the runs of the workspace `params` names, which stays. See [`stop_runs`].
+async fn stop_runs_request(
+    ctx: RequestCtx,
+    params: WorkspaceRef,
+) -> Result<WorkspaceRunsStopped, ErrorBody> {
+    let domain = shared(&ctx);
+    let id = blocking(move || {
+        domain
+            .show_workspace(&params.workspace)
+            .map(|shown| shown.id)
+    })
+    .await?;
+    stop_runs(&ctx, &id).await
+}
+
 /// Stops every agent run, then every terminal, of the workspace `id`, so its folder is removed with nothing running in
-/// it. A run that does not stop refuses the removal, which stays `removing`, so `rm` again retries it.
-async fn stop_runs(ctx: &RequestCtx, id: &str) -> Result<(), ErrorBody> {
+/// it. A run that does not stop refuses the removal, which stays `removing`, so `rm` again retries it. Returns the ids
+/// it asked to stop.
+async fn stop_runs(ctx: &RequestCtx, id: &str) -> Result<WorkspaceRunsStopped, ErrorBody> {
     let agents = ctx.state.agents.clone();
     let terminals = ctx.state.terminals.clone();
     let id = id.to_owned();
     tokio::task::spawn_blocking(move || {
+        let mut stopped = WorkspaceRunsStopped::default();
         for _ in 0..STOP_PASSES {
             let live: Vec<_> = agents
                 .list(Some(&id))
@@ -159,14 +202,18 @@ async fn stop_runs(ctx: &RequestCtx, id: &str) -> Result<(), ErrorBody> {
                 .into_iter()
                 .filter(|session| session.execution.state != TerminalState::Exited)
                 .collect();
-            for session in &live {
-                agents.stop(&session.id, false).map_err(ErrorBody::from)?;
-            }
+            // Listed before any run stops, so an agent's own terminal counts as running here, as it is.
             let running: Vec<_> = terminals
                 .list(Some(&id))
                 .into_iter()
                 .filter(|terminal| terminal.exit.is_none())
                 .collect();
+            for session in &live {
+                agents.stop(&session.id, false).map_err(ErrorBody::from)?;
+                if !stopped.agents.contains(&session.id) {
+                    stopped.agents.push(session.id.clone());
+                }
+            }
             for terminal in &running {
                 let info = match terminals.kill(&terminal.id, false) {
                     Ok(info) if info.exit.is_none() => terminals.kill(&terminal.id, true),
@@ -183,9 +230,12 @@ async fn stop_runs(ctx: &RequestCtx, id: &str) -> Result<(), ErrorBody> {
                         ),
                     ));
                 }
+                if !stopped.terminals.contains(&terminal.id) {
+                    stopped.terminals.push(terminal.id.clone());
+                }
             }
             if live.is_empty() && running.is_empty() {
-                return Ok(());
+                return Ok(stopped);
             }
         }
         Err(ErrorBody::new(

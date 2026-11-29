@@ -6,7 +6,7 @@ Decisions taken while the owner was away (night of 2026-11-12). Each follows the
 
 | # | Decision taken | Alternative | What changes with the alternative |
 |---|---|---|---|
-| 1 | **Prototypes is core**, with its entry in the Workspaces Sidebar, because pv96 builds it as core and the owner's Sidebar screenshot shows it. This reverses the earlier default (extension). | Prototypes as an extension that contributes the Sidebar entry. | Prototype screens move to the extension catalogue; the core gets smaller. |
+| 1 | **Prototypes is core**, with its entry in the Workspaces Sidebar, because pv96 builds it as core and the owner's Sidebar screenshot shows it. This reverses the earlier default (extension). | Prototypes as an extension that contributes the Sidebar entry. | Prototype screens move to the extension catalogue; the core gets smaller. **Owner-confirmed 2026-11-27:** prototypes is core; the first version carries only PROTO-01, PROTO-02, PROTO-04 and PROTO-05, at the lowest priority; PROTO-03 and PROTO-06 to PROTO-14 stay later. |
 | 2 | **The Title bar stays as a band of the frame**, as the owner required. It carries what pv96 moved into its session bar: Sidebar toggle, back and forward, session title, region toggles, window controls. pv96 removed the title bar; that is not followed. | Follow pv96: no title bar, the canvas reaches the top edge. | The frame becomes rail plus Sidebar only. |
 | 3 | **Extensions may show a fully custom UI as a sandboxed web view**, only as a Work panel tab or a full-canvas page, only on desktop. Everywhere else they use the shared components. This is not designed yet (see "Not finished" in the owner message). | Declarative components only in v1. | Smaller security surface and no dependency on the browser engine, but "build your own app" is limited to the shared components. |
 | 4 | **Bot Teams on Android**: team list, Conference room, Board, Routines and a Calendar agenda are drawn for the phone. | Conference room only on Android. | Four Android screens go. |
@@ -66,6 +66,14 @@ Owner direction, binding. Where an artboard or section 7.2 differs from the owne
 |---|---|---|---|
 | M1 | The item page follows the owner's nine-part order, with Information holding About and Permissions. Confirm that the artboard layout is replaced by this order. | owner, 2026-11-22; decision 0059 | bt-permission-review (item page behind the dialog) |
 | M2 | Settings lists installed agents only, each linking to its Marketplace page, and has no add entry. Confirm. | owner, 2026-11-22; decision 0059 | Settings > Agents and accounts (D-ST-02) |
+
+## Agent launch settings (2026-11-28)
+
+Taken by the orchestrator on the owner's behalf. The decision text is in decision 0174, amendment 2.
+
+| # | Decision taken | Alternative | What changes with the alternative |
+|---|---|---|---|
+| AG-11 | **Standing launch settings accept endpoint overrides** (an explicit list: `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, the proxy names; any other `*_BASE_URL`, such as a download mirror, stays refused) and keep refusing the injection class (`LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, trust stores and the like). Host-admin runs only, marked `holds_secrets`; the override is shown by name in the CLI and in `agent.settings.get`; the vault still refuses both classes for a secret; the usage query ignores standing overrides. The override shows only in the settings views (`agent.settings.get` and `set`, `massorca agent settings show`), not on a run's start output or session view; the owner may want it shown on the run too. | Refuse every endpoint name in standing settings (amendment A4 as it stood). | A kind can point at another provider or proxy only through a standing wrapper program. |
 
 ## Consistency pass (2026-11-13)
 
