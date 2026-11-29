@@ -38,7 +38,7 @@ fn spawn_service(sandbox: &Sandbox) -> ChildGuard {
     let child = massorca_in(sandbox.home())
         .args(["--profile", "default", "service", "run"])
         .env("MASSORCA_LOG", "trace")
-        .env("FAKE_AGENT_PROBE_ENV", "STANDING_SECRET")
+        .env("FAKE_AGENT_PROBE_ENV", "STANDING_SECRET,FAKE_BASE_URL")
         .env("FAKE_AGENT_SHOW_ENV", "SHARED,STANDING_ONLY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -365,8 +365,8 @@ fn an_env_value_is_never_echoed_and_a_dangerous_name_is_refused_when_set() {
         }
     }
 
-    // A name that loads code or swaps an endpoint is refused when it is set, naming the name only.
-    for name in ["NODE_OPTIONS", "ANTHROPIC_BASE_URL"] {
+    // A name that loads code is refused when it is set, naming the name only.
+    for name in ["NODE_OPTIONS", "LD_PRELOAD"] {
         let pair = format!("{name}={VALUE}");
         let outcome = sandbox
             .run(
@@ -384,4 +384,72 @@ fn an_env_value_is_never_echoed_and_a_dangerous_name_is_refused_when_set() {
     }
     let none = sandbox.json_ok("default", &["agent", "settings", "show", "fake"]);
     assert_eq!(none, json!({ "kind": "fake" }), "nothing was stored");
+}
+
+/// A standing endpoint override (decision 0174, amendment A5) is accepted, shown by name wherever the settings are
+/// shown, reaches a host-admin run that holds secrets because of it, and never appears by value. A start's own `--env`
+/// of the same class is still refused in a run holding secrets. The endpoint is a loopback port nothing listens on.
+#[test]
+fn a_standing_endpoint_override_is_accepted_shown_by_name_and_reaches_the_run() {
+    const ENDPOINT: &str = "http://127.0.0.1:9/placeholder-endpoint-5d1c";
+    let sandbox = Sandbox::new();
+    declare_fake(&sandbox, fake_agent());
+    let _service = spawn_service(&sandbox);
+    project(&sandbox);
+
+    let pair = format!("FAKE_BASE_URL={ENDPOINT}");
+    let set = sandbox.json_ok(
+        "default",
+        &[
+            "agent",
+            "settings",
+            "set",
+            "fake",
+            "--env",
+            &pair,
+            "--env",
+            "STANDING_ONLY=only",
+        ],
+    );
+    assert_eq!(set["env_names"], json!(["FAKE_BASE_URL", "STANDING_ONLY"]));
+    assert_eq!(set["endpoint_overrides"], json!(["FAKE_BASE_URL"]), "{set}");
+    assert!(!set.to_string().contains(ENDPOINT), "{set}");
+
+    let shown = sandbox
+        .run("default", &["agent", "settings", "show", "fake"])
+        .success();
+    let text = String::from_utf8_lossy(&shown.get_output().stdout).into_owned();
+    assert!(
+        text.lines()
+            .any(|line| line.trim() == "endpoint override: FAKE_BASE_URL"),
+        "{text}"
+    );
+    assert!(!text.contains("127.0.0.1"), "{text}");
+
+    let run = start_fake(&sandbox, &[]);
+    wait_for_line(&sandbox, &run, "fake-agent: value STANDING_ONLY [only]");
+    wait_for_line(&sandbox, &run, "fake-agent: env FAKE_BASE_URL set");
+
+    let refused = sandbox
+        .run(
+            "default",
+            &with_json(&[
+                "agent",
+                "start",
+                "fake",
+                "--workspace",
+                "main",
+                "--read-only",
+                "--env",
+                "OTHER_BASE_URL=http://127.0.0.1:9/",
+            ]),
+        )
+        .failure();
+    let error = single_document(&refused)["error"].clone();
+    assert_eq!(error["code"], "request.invalid_params", "{error}");
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("OTHER_BASE_URL") && !message.contains("127.0.0.1"),
+        "{error}"
+    );
 }

@@ -220,12 +220,20 @@ fn settings_lines(settings: &KindSettings) -> Vec<String> {
     } else {
         settings.env_names.join(", ")
     };
-    vec![
+    let mut lines = vec![
         format!("launch settings of {}", settings.kind),
         format!("program: {program}"),
         format!("arguments: {arguments}"),
         format!("environment: {environment}"),
-    ]
+    ];
+    // An endpoint or proxy override is never silent (decision 0174, amendment A5): one line per variable, by name only.
+    lines.extend(
+        settings
+            .endpoint_overrides
+            .iter()
+            .map(|name| format!("endpoint override: {name}")),
+    );
+    lines
 }
 
 fn cleared_line(cleared: &KindSettingsCleared) -> String {

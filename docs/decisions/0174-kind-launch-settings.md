@@ -107,3 +107,42 @@ standing variables now holds secrets (A1), such a name could never reach a run a
 the problem where it is made instead of at every start. A consequence is that a standing variable cannot point a kind at
 another endpoint through a `*_BASE_URL` or proxy variable; the standing program (a wrapper) remains the way to do that,
 and loosening this needs its own decision.
+
+## Amendment 2, 2026-11-28: endpoint overrides in standing settings
+
+Status: taken by the orchestrator on the owner's behalf, pending owner review (row AG-11 in
+`docs/design/pending-owner-review.md`). The orchestrator's message, verbatim:
+
+> Standing launch settings accept the "endpoint" class (`*_BASE_URL`, proxy names) and keep refusing the "injection" class (`LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS` and similar). Conditions: (1) split the vault list into the two classes in one place, and the vault itself keeps refusing both, only standing settings accept endpoints; (2) host-admin only, runs marked `holds_secrets` as you said; (3) an active endpoint or proxy override is visible wherever the settings are shown (`massorca` CLI output and the settings view data), never silent; (4) the usage query through `with_account_credential` ignores standing endpoint overrides and only ever talks to the vendor's official endpoint; (5) the independent security review covers the split and condition 4; (6) write it in decision 0174 and add a row to docs/design/pending-owner-review.md. Tests use fake endpoints only.
+
+A5 Two classes of refused names (amends A4 and D6). The vault's list of names a secret may not take is split, in
+`massorca_core_vault::env_name_class` only, into the endpoint class and the injection class:
+
+- Endpoint: every `*_BASE_URL`, `OPENAI_API_BASE`, and the proxy names `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and
+  `NO_PROXY`. Such a name only changes where the agent's traffic goes.
+- Injection: every other refused name: the loader, interpreter and shell names (`LD_*`, `DYLD_*`, `NODE_OPTIONS`,
+  `PYTHON*`, `BASH_FUNC_*` and the rest), the lookup names (`PATH`, `HOME` and the rest), the trust stores
+  (`NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_*` and the CA bundles) and the provider routing
+  switches (`CLAUDE_CODE_USE_*`). A trust store is not an endpoint: it decides what the agent trusts, so it stays
+  refused. The injection class wins when both match, so `GIT_BASE_URL` is a git setting.
+
+The rules that follow, each in one place:
+
+- The vault keeps refusing both classes for a secret: `is_dangerous_env_name` is true for either, and a test pins that
+  every name the old list refused is still refused.
+- `agent.settings.set` refuses a variable of the injection class only (`request.invalid_params`, naming the variable).
+  A variable of the endpoint class is accepted.
+- At launch, a run holding secrets refuses a standing variable of the injection class only
+  (`agent.secrets_unavailable`, for a record stored before this rule), and a start's own `env` of either class
+  (`request.invalid_params`, unchanged): the decision covers standing settings only. The launch plan is told which of its
+  variables came from the standing settings, which the start did not replace.
+- Standing variables still reach a host-admin caller's run only, which is then marked `holds_secrets` (A1); a run of
+  any other caller gets none, endpoint overrides included.
+- An active override is never silent: `agent.settings.get` and `set` list the endpoint-class names in
+  `endpoint_overrides` (names only, empty when none, absent from an older service), and `massorca agent settings show`
+  and `set` print one line `endpoint override: NAME` per name, never the value.
+- Condition 4: the usage query that runs through `with_account_credential` takes none of the standing settings and talks
+  only to the vendor's official endpoint. It is enforced on the credential branch; this amendment changes nothing there.
+- Condition 5: the independent security review covers this split and condition 4.
+
+The `Debug` of the launch input lists variable names only, never a value, the run's token or its prompt.
