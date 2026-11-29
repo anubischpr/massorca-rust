@@ -54,7 +54,7 @@ printf 'MASSORCA_E2E_TERMINAL=%s\n' "$terminal_id" >> "$GITHUB_ENV"
 agent_dir="$root/e2e-agent"
 mkdir -p "$agent_dir" "$home/profiles/$PROFILE/agents/kinds"
 cat > "$home/profiles/$PROFILE/agents/kinds/e2e-shell.json" <<'JSON'
-{"id":"e2e-shell","name":"E2E shell","icon":"bot","program":["sh","-c","while :; do echo e2e-session-alive; sleep 3; done"],"prompt":{"mode":"argv"},"status":{"mechanism":"env-command","events":{"stop":"done"}}}
+{"id":"e2e-shell","name":"E2E shell","icon":"bot","program":["sh"],"args":["-c","while :; do echo e2e-session-alive; sleep 3; done"],"prompt":{"mode":"argv"},"status":{"mechanism":"env-command","events":{"stop":"done"}}}
 JSON
 agent_project_id="$("$bin" --json project add "$agent_dir" --folder --name e2e-agent | jq -r '.result.id')"
 test -n "$agent_project_id"
