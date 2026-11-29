@@ -239,14 +239,6 @@ fn normalize_request(path: &str) -> Result<String, FileContentError> {
     })
 }
 
-/// Whether a failed lookup means the path does not exist, rather than that it could not be read.
-pub(crate) fn is_absent(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    )
-}
-
 pub(crate) fn refused(code: &'static str, message: String) -> FileContentError {
     FileContentError::Refused { code, message }
 }

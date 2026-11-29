@@ -10,7 +10,16 @@ publish.workspace = true
 [dependencies]
 dunce.workspace = true
 
+# The final path of an open file, to check where a read really lands (decision 0103).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
+# Opening a file without waiting for a writer, so a FIFO cannot block a read (decision 0103).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
+massorca-process.workspace = true
 tempfile.workspace = true
 
 [lints]

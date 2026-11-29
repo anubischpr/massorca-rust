@@ -3715,7 +3715,10 @@ name = "massorca-core-files"
 version = "0.1.0"
 dependencies = [
  "dunce",
+ "libc",
+ "massorca-process",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3723,7 +3726,6 @@ name = "massorca-core-git"
 version = "0.1.0"
 dependencies = [
  "dunce",
- "libc",
  "massorca-core-files",
  "massorca-core-remote",
  "massorca-process",
@@ -3732,7 +3734,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "win32job",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
