@@ -1,7 +1,7 @@
 //! What the service reported, and the reducer that folds it into one state (decision 0028).
 //! The store changes only through these updates, never optimistically.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use massorca_client::{ClientError, HostRecord};
@@ -32,9 +32,12 @@ use super::teams::{TeamIds, TeamRecord, TeamsRead};
 use crate::model::chat_transcript::ChatTranscript;
 
 /// One change the bridge sends to the UI thread.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// No `Eq`: the usage readings hold `f64` percentages, which the protocol types derive only `PartialEq` for.
+#[derive(Clone, Debug, PartialEq)]
 pub enum StoreUpdate {
     Connection(ConnectionState),
+    /// A run of the automation with this id was recorded, started or ended (`automation.changed`, decision 0125).
+    AutomationChanged(String),
     /// Every project and workspace, after a connect or an overflow. Replaces what was held.
     Resync {
         projects: Vec<Project>,
@@ -72,16 +75,29 @@ pub enum StoreUpdate {
     AgentNoProjectOffered(bool),
     /// Whether the service offers import source detection (`agent-import-detect/1`), read on each connect.
     AgentImportDetectOffered(bool),
+    AutomationDestinationsOffered(bool),
     /// Whether the service offers a model and an effort on `agent.start` (`agent-options/1`), read on each connect.
     AgentOptionsOffered(bool),
     /// Whether the service offers chat sessions (`agent-chat/1`), read on each connect.
     AgentChatOffered(bool),
     /// Whether the service offers a fast speed on `agent.start` (`agent-fast/1`), read on each connect.
     AgentFastOffered(bool),
+    /// Whether the service changes a session's model, effort and fast mode while it runs (`agent-options-live/1`).
+    AgentOptionsLiveOffered(bool),
     /// Whether the service makes a taken workspace name unique itself (`workspace-unique-name/1`), read on each connect.
     WorkspaceUniqueNameOffered(bool),
     /// Whether the service renames a name it chose (`workspace-rename/1`), read on each connect.
     WorkspaceRenameOffered(bool),
+    /// Whether the service registers a project's own checkout as a workspace (`workspace-in-place/1`), read on each connect.
+    WorkspaceInPlaceOffered(bool),
+    /// Whether the service lists a project's local branches without a workspace (`git-project-branches/1`), read on each connect.
+    GitProjectBranchesOffered(bool),
+    /// Whether the service turns a folder project into a git project (`project-init-git/1`), read on each connect.
+    ProjectInitGitOffered(bool),
+    /// Whether the service reports usage (`usage/1`), read on each connect.
+    UsageOffered(bool),
+    /// The usage readings the service holds for this computer, read again after a change; replaces what was held.
+    UsageResync(massorca_protocol::methods::usage::UsageList),
     /// Whether the service offers git sync (`git/1`): the Source control panel's Fetch, Pull and Push.
     GitSyncOffered(bool),
     /// Whether the service offers `projects/1`: Remove project and the project's base branch.
@@ -161,6 +177,12 @@ pub enum HostLink {
     },
     /// Not reachable; the sentence says why.
     Unreachable(String),
+    /// Out of contact and retried by itself: attempt `attempt` runs at `retry_at`. The host may still be running.
+    Reconnecting {
+        reason: String,
+        attempt: u32,
+        retry_at: Instant,
+    },
     /// The host no longer accepts this computer's device: pair again.
     SignInNeeded(String),
     /// The host speaks another protocol version than this app.
@@ -251,7 +273,8 @@ pub struct SecretsState {
 }
 
 /// The projects and workspaces the service reported, and how the link to it stands.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// No `Eq`: it holds the usage readings, whose `f64` percentages derive only `PartialEq`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct StoreState {
     pub connection: ConnectionState,
     pub projects: Vec<Project>,
@@ -296,6 +319,8 @@ pub struct StoreState {
     pub host_listings: BTreeMap<String, HostMarketplaceRead>,
     /// The agent sessions each paired host last reported, by host name (STAT-16).
     pub host_sessions: BTreeMap<String, HostSessions>,
+    /// Hosts this computer forgot: a late session report for one changes nothing until it is paired again.
+    pub forgotten_hosts: BTreeSet<String>,
     /// The newest skills answer of This computer (None) and of each paired host, by host name.
     pub skills: BTreeMap<Option<String>, SkillsRead>,
     /// The newest placement answer that is not a list: a preview, a placement, a removal, or a refusal.
@@ -313,17 +338,33 @@ pub struct StoreState {
     pub agent_no_project: bool,
     /// Whether the service offers import source detection (`agent-import-detect/1`); without it the Import folder is typed.
     pub agent_import_detect: bool,
+    /// Whether the service offers automation destinations (`automation-destinations/1`); without it none is sent.
+    pub automation_destinations: bool,
     /// Whether the service offers `model` and `effort` on `agent.start` (`agent-options/1`); without it neither is sent.
     pub agent_options: bool,
     /// Whether the service offers chat sessions (`agent-chat/1`); without it every start page opens on Terminal.
     pub agent_chat: bool,
     /// Whether the service offers a fast speed (`agent-fast/1`); without it Fast is off, with its reason.
     pub agent_fast: bool,
+    /// Whether the service offers `agent.set_options` (`agent-options-live/1`); without it a session has no picker.
+    pub agent_options_live: bool,
     /// Whether the service makes a taken workspace name unique itself (`workspace-unique-name/1`); without it a derived
     /// name is retried with a suffix on the client.
     pub workspace_unique_name: bool,
     /// Whether the service renames a name it chose (`workspace-rename/1`); without it a derived name is not marked as renamable.
     pub workspace_rename: bool,
+    /// Whether the service registers a project's own checkout as a workspace (`workspace-in-place/1`); without it the
+    /// "New worktree" switch stays on.
+    pub workspace_in_place: bool,
+    /// Whether the service lists a project's local branches without a workspace (`git-project-branches/1`).
+    pub git_project_branches: bool,
+    /// Whether the service turns a folder project into a git project (`project-init-git/1`), so the No Git warning
+    /// offers Initialize Git.
+    pub project_init_git: bool,
+    /// Whether the service reports usage (`usage/1`); without it the rail says that it needs a newer MassOrca.
+    pub usage_offered: bool,
+    /// The usage this computer's service last reported; `None` until the first read.
+    pub usage: Option<massorca_protocol::methods::usage::UsageList>,
     /// Whether the service offers git sync (`git/1`), so the panel draws Fetch, Pull and Push.
     pub git_sync: bool,
     /// Whether the service offers `projects/1`, so the Project sidebar offers project edits.
@@ -343,6 +384,8 @@ pub struct StoreState {
     /// Workspaces seen created with no session yet, by id, with the kind chosen for each (`None` when the service made
     /// it). In memory only; a session ends the entry, so no placeholder comes back once its session is archived (A97).
     pub awaiting_session: BTreeMap<String, Option<String>>,
+    /// How many `automation.changed` events arrived; the Automations page reads again when it grows (decision 0125).
+    pub automation_changes: u64,
 }
 
 impl Default for StoreState {
@@ -371,6 +414,7 @@ impl Default for StoreState {
             extensions: None,
             host_listings: BTreeMap::new(),
             host_sessions: BTreeMap::new(),
+            forgotten_hosts: BTreeSet::new(),
             skills: BTreeMap::new(),
             placement: None,
             managed: None,
@@ -379,11 +423,18 @@ impl Default for StoreState {
             agent_seen: false,
             agent_no_project: false,
             agent_import_detect: false,
+            automation_destinations: false,
             agent_options: false,
             agent_chat: false,
             agent_fast: false,
+            agent_options_live: false,
             workspace_unique_name: false,
             workspace_rename: false,
+            workspace_in_place: false,
+            git_project_branches: false,
+            project_init_git: false,
+            usage_offered: false,
+            usage: None,
             git_sync: false,
             project_edits: false,
             agent_archive: false,
@@ -393,6 +444,7 @@ impl Default for StoreState {
             chat_refused: BTreeMap::new(),
             config: Vec::new(),
             awaiting_session: BTreeMap::new(),
+            automation_changes: 0,
         }
     }
 }
@@ -495,13 +547,22 @@ impl StoreState {
             StoreUpdate::AgentSeenOffered(offered) => self.agent_seen = offered,
             StoreUpdate::AgentNoProjectOffered(offered) => self.agent_no_project = offered,
             StoreUpdate::AgentImportDetectOffered(offered) => self.agent_import_detect = offered,
+            StoreUpdate::AutomationDestinationsOffered(offered) => {
+                self.automation_destinations = offered;
+            }
             StoreUpdate::AgentOptionsOffered(offered) => self.agent_options = offered,
             StoreUpdate::AgentChatOffered(offered) => self.agent_chat = offered,
             StoreUpdate::AgentFastOffered(offered) => self.agent_fast = offered,
+            StoreUpdate::AgentOptionsLiveOffered(offered) => self.agent_options_live = offered,
             StoreUpdate::WorkspaceUniqueNameOffered(offered) => {
                 self.workspace_unique_name = offered;
             }
             StoreUpdate::WorkspaceRenameOffered(offered) => self.workspace_rename = offered,
+            StoreUpdate::WorkspaceInPlaceOffered(offered) => self.workspace_in_place = offered,
+            StoreUpdate::GitProjectBranchesOffered(offered) => self.git_project_branches = offered,
+            StoreUpdate::ProjectInitGitOffered(offered) => self.project_init_git = offered,
+            StoreUpdate::UsageOffered(offered) => self.usage_offered = offered,
+            StoreUpdate::UsageResync(list) => self.usage = Some(list),
             StoreUpdate::GitSyncOffered(offered) => self.git_sync = offered,
             StoreUpdate::ProjectEditsOffered(offered) => self.project_edits = offered,
             StoreUpdate::AgentArchiveOffered(offered) => self.agent_archive = offered,
@@ -534,6 +595,9 @@ impl StoreState {
             }
             StoreUpdate::Git(update) => self.apply_git(update),
             StoreUpdate::Teams(read) => self.apply_teams(read),
+            StoreUpdate::AutomationChanged(_) => {
+                self.automation_changes = self.automation_changes.wrapping_add(1);
+            }
             StoreUpdate::TeamRoom(read) => keep_newest(&mut self.team_rooms, read),
             StoreUpdate::Extensions(read) => self.apply_extensions(read),
             StoreUpdate::HostMarketplace(read) => self.apply_host_marketplace(read),
@@ -650,8 +714,11 @@ impl StoreState {
     }
 
     /// Keeps the newest check of each host's sessions. A check that did not reach the host keeps the sessions it
-    /// last saw, marked unreached, so they show as unverifiable rather than gone.
+    /// last saw, marked unreached, so they show as unverifiable rather than gone. A forgotten host keeps none.
     fn apply_host_sessions(&mut self, read: HostSessionsRead) {
+        if self.forgotten_hosts.contains(&read.host) {
+            return;
+        }
         let held = self.host_sessions.entry(read.host).or_default();
         if held.request > read.request {
             return;
@@ -696,6 +763,17 @@ impl StoreState {
             })
             .collect();
         hosts.sort_by(|a, b| a.record.name.cmp(&b.record.name));
+        for entry in &self.hosts {
+            if !hosts
+                .iter()
+                .any(|listed| listed.record.name == entry.record.name)
+            {
+                self.forgotten_hosts.insert(entry.record.name.clone());
+            }
+        }
+        for entry in &hosts {
+            self.forgotten_hosts.remove(&entry.record.name);
+        }
         self.host_sessions
             .retain(|name, _| hosts.iter().any(|entry| &entry.record.name == name));
         self.hosts = hosts;
@@ -1000,6 +1078,14 @@ pub(crate) mod fixtures {
     pub fn base_agent_mode_set() -> massorca_protocol::methods::agents::AgentModeSet {
         massorca_protocol::methods::agents::AgentModeSet {
             applied: massorca_protocol::methods::agents::ModeApplied::NextResume,
+            session: crate::service::fixtures::base_agent_session(),
+        }
+    }
+
+    /// An `agent.set_options` answer that changed nothing; tests set the options they apply.
+    pub fn base_agent_options_set() -> massorca_protocol::methods::agents::AgentOptionsSet {
+        massorca_protocol::methods::agents::AgentOptionsSet {
+            applied: massorca_protocol::methods::agents::OptionsApplied::default(),
             session: crate::service::fixtures::base_agent_session(),
         }
     }
@@ -1918,6 +2004,14 @@ mod tests {
     }
 
     #[test]
+    fn the_store_holds_whether_the_service_offers_live_agent_options() {
+        let mut state = StoreState::default();
+        assert!(!state.agent_options_live, "no read yet: no session picker");
+        state.apply(StoreUpdate::AgentOptionsLiveOffered(true), Instant::now());
+        assert!(state.agent_options_live);
+    }
+
+    #[test]
     fn the_store_holds_whether_the_service_offers_agent_chat() {
         let mut state = StoreState::default();
         assert!(
@@ -2327,6 +2421,32 @@ mod tests {
             Some(t0),
             "the last time it answered is kept"
         );
+    }
+
+    #[test]
+    fn a_session_report_for_a_host_this_computer_forgot_brings_no_group_back() {
+        let mut state = StoreState::default();
+        let t0 = Instant::now();
+        state.apply(
+            StoreUpdate::HostsResync(vec![host("vps"), host("gone")]),
+            t0,
+        );
+        state.apply(StoreUpdate::HostsResync(vec![host("vps")]), t0);
+        let report = |name: &str| {
+            StoreUpdate::HostSessions(HostSessionsRead {
+                host: name.to_owned(),
+                request: 1,
+                answer: None,
+            })
+        };
+
+        state.apply(report("gone"), t0);
+        assert!(
+            !state.host_sessions.contains_key("gone"),
+            "a removed host's sessions stay removed"
+        );
+        state.apply(report("vps"), t0);
+        assert!(state.host_sessions.contains_key("vps"));
     }
 
     #[test]

@@ -5,8 +5,10 @@
 
 pub mod account_check;
 pub mod accounts;
+mod attachments;
 pub mod catalog;
 pub mod chat;
+mod check_retry;
 pub mod credentials;
 pub mod event;
 pub mod fast_mode;
@@ -32,6 +34,7 @@ pub mod sources;
 mod state_file;
 pub mod status;
 pub mod title;
+pub mod usage;
 
 pub use catalog::{Catalog, CatalogEntry, OWNER_CORE, OWNER_USER, built_ins};
 pub use event::{DoneOutcome, EventTarget};

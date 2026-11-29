@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use massorca_protocol::methods::config::ConfigList;
 use massorca_protocol::methods::skill_placement as placement;
 use massorca_protocol::methods::{
-    config, events, extensions, hosted_services, projects, service, skills, workspaces,
+    config, events, extension_points, extensions, hosted_services, projects, service, skills,
+    workspaces,
 };
 use massorca_protocol::{ErrorBody, PROTOCOL_VERSION, capabilities, codes};
 use massorca_server::{
@@ -142,11 +143,21 @@ const OWN_CAPABILITY_METHODS: &[(&str, &str, Permission)] = &[
         capabilities::EXTENSIONS_PROGRAMS,
         Permission::HostAdmin,
     ),
+    (
+        extension_points::POINTS,
+        capabilities::EXTENSION_POINTS,
+        Permission::Read,
+    ),
 ];
 
 /// The skill methods this build registers: discovery (`skills/1`), and placement (`skills-place/1`, where the writes need
 /// host administration and the preview and the list only read).
-const SKILL_METHODS: [(&str, &str, Permission); 5] = [
+const SKILL_METHODS: [(&str, &str, Permission); 6] = [
+    (
+        placement::AGENTS,
+        capabilities::SKILLS_PLACE_SCOPES,
+        Permission::HostAdmin,
+    ),
     (skills::DISCOVER, capabilities::SKILLS, Permission::Read),
     (
         placement::PREVIEW,
@@ -218,6 +229,7 @@ const CLI_COMMAND_IDS: &[&str] = &[
     "secret.decline",
     "secret.reset-key",
     "agent-context",
+    "usage",
 ];
 
 #[tokio::test]

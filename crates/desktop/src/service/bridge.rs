@@ -14,9 +14,10 @@ use massorca_profile::Profile;
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
     AgentBringBackParams, AgentDelegateParams, AgentDelegated, AgentMarkSeenParams, AgentModeSet,
-    AgentPromptParams, AgentResumeParams, AgentSession, AgentSetModeParams, AgentStartParams,
-    BringBackResult, PromptReceipt,
+    AgentOptionsSet, AgentPromptParams, AgentResumeParams, AgentSession, AgentSetModeParams,
+    AgentSetOptionsParams, AgentStartParams, BringBackResult, PromptReceipt,
 };
+use massorca_protocol::methods::automations::TOPIC_AUTOMATION_CHANGED;
 use massorca_protocol::methods::config::{ConfigKey, ConfigList, ConfigSet, ConfigValue};
 use massorca_protocol::methods::devices::{
     DeviceInfo, DeviceList, DeviceRevokeParams, NetworkStatus, PairingCancelParams,
@@ -63,10 +64,11 @@ use super::extensions::{self, ExtensionCommand};
 use super::git::{self, Freshness, Watches};
 use massorca_core_remote::bootstrap::RemoteMachine;
 
-use super::host_sessions::{self, Followed};
+use super::host_sessions;
 use super::host_terminal::{self, HostAttach};
 use super::hosted_services::{self, ServicesCommand};
 use super::hosts::{self, HostLoss, HostRemoval, SshAdded, SshFailed, SshHost};
+use super::live_hosts::LiveHosts;
 use super::refusal::Refusal;
 use super::secrets::{self, SecretCommand, SecretsFreshness};
 use super::skills;
@@ -97,6 +99,27 @@ pub(crate) enum Command {
     GitBranches {
         workspace: String,
         reply: oneshot::Sender<Result<Vec<String>, Refusal>>,
+    },
+    /// `git.branches` for a project's own checkout, with no workspace (`git-project-branches/1`).
+    GitProjectBranches {
+        project: String,
+        reply: oneshot::Sender<Result<Vec<String>, Refusal>>,
+    },
+    /// `git.file_content`: one side of a file, as bytes when they fit the cap (GIT-06 image previews).
+    GitFileContent {
+        params: massorca_protocol::methods::git::diff::GitFileContentParams,
+        reply:
+            oneshot::Sender<Result<massorca_protocol::methods::git::diff::GitFileContent, Refusal>>,
+    },
+    /// `usage.refresh`: reads the selected accounts again and answers with their readings (ACC-15, on demand).
+    UsageRefresh {
+        params: massorca_protocol::methods::usage::UsageParams,
+        reply: oneshot::Sender<Result<massorca_protocol::methods::usage::UsageList, Refusal>>,
+    },
+    /// `project.init_git`: turns a folder project into a git project; the answer is the updated project.
+    InitGitProject {
+        project: String,
+        reply: oneshot::Sender<Result<Project, Refusal>>,
     },
     Remove {
         params: WorkspaceRemoveParams,
@@ -141,7 +164,7 @@ pub(crate) enum Command {
     Automation(AutomationCommand),
     /// A calendar call (decision 0124), answered on its oneshot.
     Calendar(CalendarCommand),
-    /// A paired host's Marketplace lists, read on the host's own connection; answered as a store update.
+    /// A paired host's Marketplace lists, read on the host's live connection; answered as a store update.
     HostRead {
         host: String,
         request: u64,
@@ -157,7 +180,7 @@ pub(crate) enum Command {
         request: u64,
         refresh: bool,
     },
-    /// Discovers a paired host's skills on its own connection; the answer is a store update tagged with `request`.
+    /// Discovers a paired host's skills on its live connection; the answer is a store update tagged with `request`.
     HostSkills {
         host: String,
         request: u64,
@@ -178,6 +201,10 @@ pub(crate) enum Command {
     Account(AccountCommand),
     SetConfig {
         params: ConfigSet,
+        reply: oneshot::Sender<Result<ConfigValue, Refusal>>,
+    },
+    ResetConfig {
+        params: ConfigKey,
         reply: oneshot::Sender<Result<ConfigValue, Refusal>>,
     },
     /// `agent.mark_seen`, answered on its oneshot; the store follows the service's `agent.changed` event.
@@ -209,13 +236,13 @@ pub(crate) enum Command {
         session: String,
         reply: oneshot::Sender<Result<AgentSession, Refusal>>,
     },
-    /// `agent.stop` on a paired host's own connection, answered on its oneshot; never sent to This PC's service.
+    /// `agent.stop` on a paired host's live connection, answered on its oneshot; never sent to This PC's service.
     HostAgentStop {
         host: String,
         session: String,
         reply: oneshot::Sender<Result<AgentSession, Refusal>>,
     },
-    /// A terminal of a paired host, attached over that host's own connection; its items and writes are the attach's.
+    /// A terminal of a paired host, attached over that host's live connection; its items and writes are the attach's.
     HostTerminalAttach(HostAttach),
     /// `agent.forget` with the `agent-archive/1` options, answered on its oneshot once the service has answered.
     AgentForget {
@@ -242,6 +269,11 @@ pub(crate) enum Command {
     AgentSetMode {
         params: AgentSetModeParams,
         reply: oneshot::Sender<Result<AgentModeSet, Refusal>>,
+    },
+    /// `agent.set_options` (decision 0171), answered with where each changed option took effect.
+    AgentSetOptions {
+        params: AgentSetOptionsParams,
+        reply: oneshot::Sender<Result<AgentOptionsSet, Refusal>>,
     },
     /// A prompt queue call (decision 0084), answered on its oneshot.
     AgentQueue(QueueCommand),
@@ -288,6 +320,10 @@ pub(crate) enum Command {
     },
     /// Re-reads the paired hosts and checks each one. Needs no connection to this computer's service.
     RefreshHosts,
+    /// Tries one paired host again at once, closing its connection first when it has one.
+    ReconnectHost {
+        name: String,
+    },
     /// Installs the service on an SSH host and pairs with it. Needs no connection to this computer's service.
     AddSshHost {
         host: SshHost,
@@ -428,6 +464,37 @@ impl ServiceHandle {
             .await
     }
 
+    /// `git.branches` for a project's own checkout, with no workspace (`git-project-branches/1`).
+    pub async fn git_project_branches(&self, project: String) -> Result<Vec<String>, Refusal> {
+        self.ask(|reply| Command::GitProjectBranches { project, reply })
+            .await
+    }
+
+    /// `git.file_content`: one side of a file, as bytes when they fit the cap (GIT-06 image previews).
+    pub async fn git_file_content(
+        &self,
+        params: massorca_protocol::methods::git::diff::GitFileContentParams,
+    ) -> Result<massorca_protocol::methods::git::diff::GitFileContent, Refusal> {
+        self.ask(|reply| Command::GitFileContent { params, reply })
+            .await
+    }
+
+    /// `usage.refresh`: reads the selected accounts again and answers with their readings. The store takes them too.
+    pub async fn usage_refresh(
+        &self,
+        params: massorca_protocol::methods::usage::UsageParams,
+    ) -> Result<massorca_protocol::methods::usage::UsageList, Refusal> {
+        self.ask(|reply| Command::UsageRefresh { params, reply })
+            .await
+    }
+
+    /// `project.init_git`: turns a folder project into a git project. The project list changes through the
+    /// `project.changed` event, and the answer carries the updated project.
+    pub async fn init_git_project(&self, project: String) -> Result<Project, Refusal> {
+        self.ask(|reply| Command::InitGitProject { project, reply })
+            .await
+    }
+
     /// `project.update`. The icon changes through the `project.changed` event, not from this answer.
     pub async fn update_project(
         &self,
@@ -551,6 +618,13 @@ impl ServiceHandle {
         self.ask(|reply| Command::SetConfig { params, reply }).await
     }
 
+    /// `config.reset`: the service drops the stored value. The answer is the default now in effect, which the store
+    /// takes as the change event will say too.
+    pub async fn config_reset(&self, params: ConfigKey) -> Result<ConfigValue, Refusal> {
+        self.ask(|reply| Command::ResetConfig { params, reply })
+            .await
+    }
+
     /// `device.list` on this computer's service. The store's device list follows the answer too.
     pub async fn list_devices(&self) -> Result<DeviceList, Refusal> {
         self.ask(|reply| Command::ListDevices { reply }).await
@@ -625,6 +699,7 @@ impl ServiceBridge {
         let (connection_tx, connection) = watch::channel(ConnectionState::Connecting);
         let (closing, _) = watch::channel(false);
         let (finished_tx, finished) = watch::channel(false);
+        let live_hosts = LiveHosts::new(&profile, updates_tx.clone());
         let link = Link {
             profile,
             options,
@@ -641,7 +716,7 @@ impl ServiceBridge {
             secrets_order: Arc::new(SecretsFreshness::default()),
             accounts_order: Arc::new(AccountsFreshness::default()),
             closing: closing.subscribe(),
-            followed: Followed::default(),
+            live_hosts,
         };
         thread::Builder::new()
             .name("massorca-service".to_owned())
@@ -753,17 +828,18 @@ struct Link {
     accounts_order: Arc<AccountsFreshness>,
     /// Turns to `true` when the bridge is closed or dropped; every loop then stops.
     closing: watch::Receiver<bool>,
-    /// The paired hosts a task follows, so the poll leaves them to it (STAT-16).
-    followed: Followed,
+    /// One live link per paired host, kept whatever this computer's service is doing (REM-07).
+    live_hosts: LiveHosts,
 }
 
 impl Link {
     /// Connects, serves while connected, and reconnects with backoff, until stopped.
     async fn supervise(mut self) {
-        hosts::check_hosts_again(
+        hosts::follow_paired(&self.profile, &self.live_hosts, &self.updates);
+        hosts::relist_hosts(
             self.profile.clone(),
+            self.live_hosts.clone(),
             self.updates.clone(),
-            self.followed.clone(),
         );
         let mut backoff = backoff();
         let mut link_was_up = false;
@@ -810,6 +886,7 @@ impl Link {
     fn host_call(&self, command: Command) -> Option<Command> {
         match command {
             Command::RefreshHosts
+            | Command::ReconnectHost { .. }
             | Command::AddSshHost { .. }
             | Command::ProbeSshHost { .. }
             | Command::RemoveHost { .. }
@@ -819,7 +896,7 @@ impl Link {
                     self.profile.clone(),
                     command,
                     self.updates.clone(),
-                    &self.followed,
+                    &self.live_hosts,
                 );
                 None
             }
@@ -828,23 +905,23 @@ impl Link {
                 session,
                 reply,
             } => {
-                host_sessions::spawn_stop(self.profile.clone(), host, session, reply);
+                host_sessions::spawn_stop(self.live_hosts.clone(), host, session, reply);
                 None
             }
             Command::HostTerminalAttach(attach) => {
-                host_terminal::spawn_attach(self.profile.clone(), attach);
+                host_terminal::spawn_attach(self.live_hosts.clone(), attach);
                 None
             }
             Command::HostedServices {
                 host: Some(host),
                 command,
             } => {
-                hosted_services::spawn_host(self.profile.clone(), host, command);
+                hosted_services::spawn_host(self.live_hosts.clone(), host, command);
                 None
             }
             Command::HostRead { host, request } => {
                 extensions::spawn_host_read(
-                    self.profile.clone(),
+                    self.live_hosts.clone(),
                     host,
                     request,
                     self.updates.clone(),
@@ -857,7 +934,7 @@ impl Link {
                 command,
             } => {
                 extensions::spawn_host_call(
-                    self.profile.clone(),
+                    self.live_hosts.clone(),
                     host,
                     request,
                     command,
@@ -871,7 +948,7 @@ impl Link {
                 refresh,
             } => {
                 skills::spawn_host_read(
-                    self.profile.clone(),
+                    self.live_hosts.clone(),
                     host,
                     request,
                     refresh,
@@ -980,6 +1057,9 @@ impl Link {
         self.emit(StoreUpdate::AgentImportDetectOffered(
             client.has_capability(massorca_protocol::capabilities::AGENT_IMPORT_DETECT),
         ));
+        self.emit(StoreUpdate::AutomationDestinationsOffered(
+            client.has_capability(massorca_protocol::capabilities::AUTOMATION_DESTINATIONS),
+        ));
         self.emit(StoreUpdate::AgentOptionsOffered(
             client.has_capability(massorca_protocol::capabilities::AGENT_OPTIONS),
         ));
@@ -989,12 +1069,27 @@ impl Link {
         self.emit(StoreUpdate::AgentFastOffered(
             client.has_capability(AGENT_FAST_CAPABILITY),
         ));
+        self.emit(StoreUpdate::AgentOptionsLiveOffered(client.has_capability(
+            massorca_protocol::capabilities::AGENT_OPTIONS_LIVE,
+        )));
         self.emit(StoreUpdate::WorkspaceUniqueNameOffered(
             client.has_capability(massorca_protocol::capabilities::WORKSPACE_UNIQUE_NAME),
         ));
         self.emit(StoreUpdate::WorkspaceRenameOffered(client.has_capability(
             massorca_protocol::capabilities::WORKSPACE_RENAME,
         )));
+        self.emit(StoreUpdate::WorkspaceInPlaceOffered(client.has_capability(
+            massorca_protocol::capabilities::WORKSPACE_IN_PLACE,
+        )));
+        self.emit(StoreUpdate::GitProjectBranchesOffered(
+            client.has_capability(massorca_protocol::capabilities::GIT_PROJECT_BRANCHES),
+        ));
+        self.emit(StoreUpdate::ProjectInitGitOffered(client.has_capability(
+            massorca_protocol::capabilities::PROJECT_INIT_GIT,
+        )));
+        self.emit(StoreUpdate::UsageOffered(
+            client.has_capability(massorca_protocol::capabilities::USAGE),
+        ));
         self.emit(StoreUpdate::GitSyncOffered(
             client.has_capability(massorca_protocol::capabilities::GIT),
         ));
@@ -1007,6 +1102,15 @@ impl Link {
         self.emit(StoreUpdate::ProgramUpdateOffered(client.has_capability(
             massorca_protocol::capabilities::EXTENSIONS_PROGRAMS,
         )));
+        // Usage is read from the service's cache, which never fetches (decision 0154). A failed read is left for the next
+        // change to answer, so it never fails the connect.
+        if client.has_capability(massorca_protocol::capabilities::USAGE)
+            && let Ok(list) = client
+                .usage_list(&massorca_protocol::methods::usage::UsageParams::default())
+                .await
+        {
+            self.emit(StoreUpdate::UsageResync(list));
+        }
         // The protocol has no event for a change in the kinds, so they are read again on each connect.
         let kinds = agents::list_kinds(client).await?;
         for kind in &kinds {
@@ -1192,10 +1296,15 @@ impl Link {
                 secrets::refresh_in_background(client, &self.updates, &self.secrets_order);
                 return Outcome::Continue;
             }
+            // The event names the kind; its whole account list is read again. The kinds are read again too: an account
+            // change moves a kind's `imported` mark, and a background model listing is announced under this topic so a
+            // model choice shows its versioned label (decision 0166, amendment).
             TOPIC_ACCOUNTS_CHANGED => {
-                // The event names the kind; its whole list is read again.
                 accounts::refresh_in_background(client, &id, &self.updates, &self.accounts_order);
-                return Outcome::Continue;
+                agents::list_kinds(client).await.map(|kinds| {
+                    self.emit(StoreUpdate::AgentKindChatResync(kind_chats(&kinds)));
+                    StoreUpdate::AgentKindsResync(kinds)
+                })
             }
             // A rename or comment change is read again too: the event names the workspace, not its name.
             TOPIC_WORKSPACE_CREATED | TOPIC_WORKSPACE_UPDATED | TOPIC_WORKSPACE_REMOVING => client
@@ -1225,6 +1334,8 @@ impl Link {
                 .await
                 .map(StoreUpdate::Teams),
             // The id is the team's: its room is read again.
+            // The id is the automation's; the page reads its list and run table again.
+            TOPIC_AUTOMATION_CHANGED => Ok(StoreUpdate::AutomationChanged(id)),
             TOPIC_TEAM_ROOM_CHANGED => team_room::read(client, &self.room_reads, id.clone())
                 .await
                 .map(StoreUpdate::TeamRoom),
@@ -1256,6 +1367,15 @@ impl Link {
                 let Some((owner, key)) = id.split_once('/') else {
                     return Outcome::Continue;
                 };
+                // The usage setting changes what the cache holds, which an event of its own may not say, so usage is read too.
+                if owner == "core"
+                    && key == massorca_protocol::methods::usage::SETTING_ENABLED
+                    && let Ok(list) = client
+                        .usage_list(&massorca_protocol::methods::usage::UsageParams::default())
+                        .await
+                {
+                    self.emit(StoreUpdate::UsageResync(list));
+                }
                 client
                     .config_get(&ConfigKey {
                         owner: Some(owner.to_owned()),
@@ -1264,6 +1384,11 @@ impl Link {
                     .await
                     .map(StoreUpdate::ConfigChanged)
             }
+            // The event names an account; its reading is read again with the rest, which the cache answers without a fetch.
+            massorca_protocol::methods::usage::TOPIC_USAGE_CHANGED => client
+                .usage_list(&massorca_protocol::methods::usage::UsageParams::default())
+                .await
+                .map(StoreUpdate::UsageResync),
             TOPIC_WORKSPACE_REMOVED => Ok(StoreUpdate::WorkspaceGone(id)),
             TOPIC_PROJECT_REMOVED => Ok(StoreUpdate::ProjectGone(id)),
             TOPIC_AGENT_CHANGED => client
@@ -1318,6 +1443,29 @@ fn gone_if_missing(
     }
 }
 
+/// Runs `git.branches` on its own task and answers with the local branch names.
+fn spawn_branches(
+    client: &Client,
+    params: massorca_protocol::methods::git::branch::GitBranchesParams,
+    reply: oneshot::Sender<Result<Vec<String>, Refusal>>,
+) {
+    let client = client.clone();
+    tokio::spawn(async move {
+        let result = client
+            .git_branches(&params)
+            .await
+            .map(|listed| {
+                listed
+                    .branches
+                    .into_iter()
+                    .map(|branch| branch.name)
+                    .collect()
+            })
+            .map_err(|error| Refusal::from(&error));
+        let _ = reply.send(result);
+    });
+}
+
 /// Runs a call on its own task so a slow one never holds up events.
 fn spawn_call(
     client: &Client,
@@ -1328,24 +1476,56 @@ fn spawn_call(
     let client = client.clone();
     match command {
         Command::GitBranches { workspace, reply } => {
+            spawn_branches(
+                &client,
+                massorca_protocol::methods::git::branch::GitBranchesParams {
+                    workspace: Some(workspace),
+                    project: None,
+                },
+                reply,
+            );
+        }
+        Command::GitProjectBranches { project, reply } => {
+            spawn_branches(
+                &client,
+                massorca_protocol::methods::git::branch::GitBranchesParams {
+                    workspace: None,
+                    project: Some(project),
+                },
+                reply,
+            );
+        }
+        Command::UsageRefresh { params, reply } => {
+            let updates = updates.clone();
             tokio::spawn(async move {
                 let result = client
-                    .git_branches(
-                        &massorca_protocol::methods::git::branch::GitBranchesParams {
-                            workspace: Some(workspace),
-                            project: None,
-                        },
-                    )
+                    .usage_refresh(&params)
                     .await
-                    .map(|listed| {
-                        listed
-                            .branches
-                            .into_iter()
-                            .map(|branch| branch.name)
-                            .collect()
-                    })
-                    .map_err(|error| Refusal::from(&error));
+                    .map_err(|error| Refusal::from(&error))
+                    .inspect(|list| {
+                        let _ = updates.send(StoreUpdate::UsageResync(list.clone()));
+                    });
                 let _ = reply.send(result);
+            });
+        }
+        Command::GitFileContent { params, reply } => {
+            tokio::spawn(async move {
+                let answer: Result<massorca_protocol::methods::git::diff::GitFileContent, _> =
+                    client
+                        .call(massorca_protocol::methods::git::diff::FILE_CONTENT, &params)
+                        .await;
+                let _ = reply.send(answer.map_err(|error| Refusal::from(&error)));
+            });
+        }
+        Command::InitGitProject { project, reply } => {
+            tokio::spawn(async move {
+                let answer: Result<Project, _> = client
+                    .call(
+                        massorca_protocol::methods::projects::INIT_GIT,
+                        &massorca_protocol::methods::projects::ProjectRef { project },
+                    )
+                    .await;
+                let _ = reply.send(answer.map_err(|error| Refusal::from(&error)));
             });
         }
         Command::Create { params, reply } => {
@@ -1428,6 +1608,19 @@ fn spawn_call(
                     .await
                     .map_err(|error| Refusal::from(&error));
                 // The store takes the value the service stored, as the change event will say too.
+                if let Ok(value) = &result {
+                    let _ = updates.send(StoreUpdate::ConfigChanged(value.clone()));
+                }
+                let _ = reply.send(result);
+            });
+        }
+        Command::ResetConfig { params, reply } => {
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                let result = client
+                    .config_reset(&params)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
                 if let Ok(value) = &result {
                     let _ = updates.send(StoreUpdate::ConfigChanged(value.clone()));
                 }
@@ -1521,6 +1714,9 @@ fn spawn_call(
         Command::AgentSetMode { params, reply } => {
             agents::spawn_set_mode(&client, params, reply, updates);
         }
+        Command::AgentSetOptions { params, reply } => {
+            agents::spawn_set_options(&client, params, reply, updates);
+        }
         Command::MarkSeen { params, reply } => agents::spawn_mark_seen(&client, params, reply),
         Command::BringBack { params, reply } => {
             agents::spawn_bring_back(&client, params, reply, updates);
@@ -1598,7 +1794,7 @@ fn refuse_while_down(command: Command) {
         Command::ListConfig { reply } => {
             let _ = reply.send(Err(refusal));
         }
-        Command::SetConfig { reply, .. } => {
+        Command::SetConfig { reply, .. } | Command::ResetConfig { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         Command::Team(command) => teams::refuse(command, refusal),
@@ -1648,6 +1844,9 @@ fn refuse_while_down(command: Command) {
             let _ = reply.send(Err(refusal));
         }
         Command::AgentSetMode { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        Command::AgentSetOptions { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         Command::Delegate { reply, .. } => {
