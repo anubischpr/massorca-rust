@@ -7,7 +7,7 @@ use std::time::Instant;
 use massorca_client::{ClientError, HostRecord};
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
-    AccountSummary, AgentKind, AgentQueueList, AgentSession, QueuedPrompt,
+    AccountSummary, AgentKind, AgentModels, AgentQueueList, AgentSession, QueuedPrompt,
 };
 use massorca_protocol::methods::chat::{ChatEvent, ChatHistoryPage};
 use massorca_protocol::methods::config::{ConfigValue, DEFAULT_OWNER};
@@ -29,6 +29,7 @@ use super::refusal::Refusal;
 use super::skills::{PlacementAnswer, PlacementOutcome, SkillsRead};
 use super::team_room::{TeamRoomRead, TeamRooms, keep_newest};
 use super::teams::{TeamIds, TeamRecord, TeamsRead};
+use crate::model::agent_models::with_listed_models;
 use crate::model::chat_transcript::ChatTranscript;
 
 /// One change the bridge sends to the UI thread.
@@ -63,6 +64,11 @@ pub enum StoreUpdate {
     },
     /// Every agent kind the service declares, after a connect. Replaces what was held.
     AgentKindsResync(Vec<AgentKind>),
+    /// One kind's model listing, as `agent.models` answered it for the kind's active account (decision 0166).
+    AgentModelsRead {
+        kind: String,
+        listing: AgentModels,
+    },
     /// Every session's prompt queue after a connect, or `None` when the service offers no queue. Replaces what was held.
     AgentQueuesResync(Option<Vec<AgentQueueList>>),
     /// One session's prompt queue as the service lists it now.
@@ -282,6 +288,10 @@ pub struct StoreState {
     pub agents: Vec<AgentSession>,
     /// Every agent kind the service declares, built-ins first, as it lists them (`agent.kinds`).
     pub agent_kinds: Vec<AgentKind>,
+    /// The kinds as `agent.kinds` declares them, before the listed models are added to their choices.
+    pub declared_agent_kinds: Vec<AgentKind>,
+    /// Each kind's model listing by kind id, as the last `agent.models` read answered it (decision 0166).
+    pub agent_model_listings: BTreeMap<String, AgentModels>,
     /// True once the first full list arrived, so an empty tree can tell "none" from "not yet".
     pub loaded: bool,
     /// True once the agent session list arrived, so a debug page for sessions waits for it.
@@ -390,6 +400,8 @@ impl Default for StoreState {
             terminals: Vec::new(),
             agents: Vec::new(),
             agent_kinds: Vec::new(),
+            declared_agent_kinds: Vec::new(),
+            agent_model_listings: BTreeMap::new(),
             loaded: false,
             agents_answered: false,
             down_since: None,
@@ -441,6 +453,14 @@ impl Default for StoreState {
 }
 
 impl StoreState {
+    /// The kinds the store holds, each with the models its last listing adds to its choices (decision 0166).
+    fn listed_kinds(&self) -> Vec<AgentKind> {
+        self.declared_agent_kinds
+            .iter()
+            .map(|kind| with_listed_models(kind, self.agent_model_listings.get(&kind.id)))
+            .collect()
+    }
+
     /// Folds one update in. `now` stamps the moment a connected link goes down.
     pub fn apply(&mut self, update: StoreUpdate, now: Instant) {
         match update {
@@ -525,7 +545,14 @@ impl StoreState {
                     queues.remove(&id);
                 }
             }
-            StoreUpdate::AgentKindsResync(kinds) => self.agent_kinds = kinds,
+            StoreUpdate::AgentKindsResync(kinds) => {
+                self.declared_agent_kinds = kinds;
+                self.agent_kinds = self.listed_kinds();
+            }
+            StoreUpdate::AgentModelsRead { kind, listing } => {
+                self.agent_model_listings.insert(kind, listing);
+                self.agent_kinds = self.listed_kinds();
+            }
             StoreUpdate::AgentQueuesResync(queues) => {
                 self.agent_queues = queues.map(|lists| {
                     lists
@@ -2215,6 +2242,64 @@ mod tests {
             state.agents.len(),
             1,
             "a resync drops what the service no longer lists"
+        );
+    }
+
+    #[test]
+    fn a_model_listing_adds_the_listed_models_after_the_declared_ones() {
+        use massorca_protocol::methods::agents::{
+            AgentModel, AgentModels, KindModel, KindModelChoice, ModelSource,
+        };
+        let now = Instant::now();
+        let mut kind = agent_kind("claude", "Claude", PackageState::Enabled);
+        kind.model = Some(KindModel {
+            choices: vec![KindModelChoice {
+                id: "opus".into(),
+                label: "Opus".into(),
+                ..crate::service::fixtures::base_kind_model_choice()
+            }],
+        });
+        let mut state = StoreState::default();
+        state.apply(StoreUpdate::AgentKindsResync(vec![kind]), now);
+        let listed = |id: &str, source: ModelSource| AgentModel {
+            id: id.into(),
+            label: id.into(),
+            default: false,
+            efforts: None,
+            source,
+        };
+        state.apply(
+            StoreUpdate::AgentModelsRead {
+                kind: "claude".to_owned(),
+                listing: AgentModels {
+                    models: vec![
+                        listed("opus", ModelSource::Declared),
+                        listed("haiku", ModelSource::Discovered),
+                    ],
+                    fetched_at_ms: Some(1),
+                    error: None,
+                },
+            },
+            now,
+        );
+        let model_ids = |kinds: &[AgentKind]| -> Vec<String> {
+            kinds[0].model.as_ref().map_or_else(Vec::new, |model| {
+                model
+                    .choices
+                    .iter()
+                    .map(|choice| choice.id.clone())
+                    .collect()
+            })
+        };
+        assert_eq!(
+            model_ids(&state.agent_kinds),
+            ["opus", "haiku"],
+            "the listed model follows the declared one"
+        );
+        assert_eq!(
+            model_ids(&state.declared_agent_kinds),
+            ["opus"],
+            "the declared kind keeps what the service declared"
         );
     }
 

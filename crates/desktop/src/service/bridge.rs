@@ -61,6 +61,7 @@ use super::chat::{self, ChatCommand, ChatMirrors, ChatWatches};
 use super::connection::{Backoff, ConnectionState, after_failed_attempt, after_loss, backoff};
 use super::extensions::{self, ExtensionCommand};
 use super::git::{self, Freshness, Watches};
+use super::model_listings;
 use massorca_core_remote::bootstrap::RemoteMachine;
 
 use super::host_sessions;
@@ -1112,8 +1113,17 @@ impl Link {
         for kind in &kinds {
             accounts::refresh_in_background(client, &kind.id, &self.updates, &self.accounts_order);
         }
+        // The listings are read once the kinds are in the store, so each answer lands on the kind it names (decision 0166).
+        let with_models: Vec<String> = kinds
+            .iter()
+            .filter(|kind| kind.model.is_some())
+            .map(|kind| kind.id.clone())
+            .collect();
         self.emit(StoreUpdate::AgentKindChatResync(kind_chats(&kinds)));
         self.emit(StoreUpdate::AgentKindsResync(kinds));
+        for kind in &with_models {
+            model_listings::refresh_in_background(client, kind, &self.updates);
+        }
         let read_extensions = extensions::read(client, &self.extension_reads).await?;
         self.emit(StoreUpdate::Extensions(read_extensions));
         // A service without `config.list` refuses it; the settings the store holds stay as they were.
@@ -1297,6 +1307,7 @@ impl Link {
             // model choice shows its versioned label (decision 0166, amendment).
             TOPIC_ACCOUNTS_CHANGED => {
                 accounts::refresh_in_background(client, &id, &self.updates, &self.accounts_order);
+                model_listings::refresh_in_background(client, &id, &self.updates);
                 agents::list_kinds(client).await.map(|kinds| {
                     self.emit(StoreUpdate::AgentKindChatResync(kind_chats(&kinds)));
                     StoreUpdate::AgentKindsResync(kinds)
