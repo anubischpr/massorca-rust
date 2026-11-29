@@ -3,7 +3,9 @@
 //! Kinds are data: JSON declarations, built in or in the profile, naming mechanisms from a closed set. No protocol IO;
 //! the service maps requests onto this crate.
 
+mod access_token;
 pub mod account_check;
+pub mod account_credential;
 pub mod accounts;
 mod attachments;
 pub mod catalog;
@@ -37,7 +39,9 @@ mod state_file;
 pub mod status;
 pub mod title;
 pub mod usage;
+pub mod vendor_endpoint;
 
+pub use account_credential::{CredentialAccessError, Secret, USAGE_ENABLED_SETTING, UsageGate};
 pub use catalog::{Catalog, CatalogEntry, OWNER_CORE, OWNER_USER, built_ins};
 pub use event::{DoneOutcome, EventTarget};
 pub use kind::KindDecl;
@@ -51,3 +55,4 @@ pub use sessions::{
     DELEGATION_DEPTH_MAX, DELEGATION_DEPTH_MIN, DELEGATION_DEPTH_SETTING, Listener, MergeResult,
     PromptDelivered, PromptListener, RepoOps,
 };
+pub use vendor_endpoint::{CheckedUrl, EndpointRefused};
