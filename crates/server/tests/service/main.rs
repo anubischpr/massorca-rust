@@ -19,6 +19,7 @@ mod core_methods;
 mod events;
 mod extension_points;
 mod extensions;
+mod files;
 mod forwards;
 mod frames;
 mod git_branches;
