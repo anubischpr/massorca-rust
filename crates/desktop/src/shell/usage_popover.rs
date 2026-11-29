@@ -387,7 +387,12 @@ fn error_row(theme: &Theme) -> impl IntoElement {
                 .size(IconSize::XSmall)
                 .color(theme.palette.status.danger_fg),
         )
-        .child("Could not read usage. Showing the last value.")
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child("Could not read usage. Showing the last value."),
+        )
 }
 
 /// The footer (A102): the age of the reading, or the last known state, at the start, and the link at the trailing edge.
