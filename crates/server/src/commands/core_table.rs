@@ -1015,6 +1015,32 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
             }),
         ),
         command(
+            "agent.accounts.import-electron",
+            "Preview importing the Electron app's agent accounts",
+            "agent.accounts.electron_preview",
+            json!({
+                "type": "object",
+                "required": ["from"],
+                "properties": {
+                    "from": { "type": "string" },
+                    "profile": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.import-electron-apply",
+            "Import the Electron app's agent accounts",
+            "agent.accounts.electron_import",
+            json!({
+                "type": "object",
+                "required": ["from"],
+                "properties": {
+                    "from": { "type": "string" },
+                    "profile": { "type": "string" }
+                }
+            }),
+        ),
+        command(
             "agent.accounts.candidates",
             "Show where an import without a folder would copy each agent kind's login files from",
             "agent.accounts.import_candidates",

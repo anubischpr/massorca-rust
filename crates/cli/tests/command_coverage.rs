@@ -72,6 +72,7 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "agent.accounts.candidates",
             "agent.accounts.check",
             "agent.accounts.import",
+            "agent.accounts.import-electron",
             "agent.accounts.list",
             "agent.accounts.remove",
             "agent.accounts.sign-in",

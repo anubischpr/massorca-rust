@@ -20,7 +20,8 @@ use massorca_protocol::methods::agents::{
     AgentSessionList, AgentSessionRef, AgentSetModeParams, AgentSetOptionsParams, AgentStartParams,
     AgentStopParams, AgentTree, AgentWatchEvent, AgentWatchParams, BringBackResult,
     CredentialsImportParams, CredentialsImported, CredentialsKindRef, CredentialsRemoved,
-    CredentialsShown, GenerateTitleParams, GenerateTitleResult, ImportCandidate, ImportCandidates,
+    CredentialsShown, ElectronImportParams, ElectronImportPreview, ElectronImportRun,
+    GenerateTitleParams, GenerateTitleResult, ImportCandidate, ImportCandidates,
     ImportCandidatesParams, PromptAttachment, PromptReceipt, QueuedPrompt, WorkspaceRemovalError,
 };
 use massorca_protocol::methods::git::status::GitOperation;
@@ -357,6 +358,20 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             agents_cap,
             Permission::Workspace,
             accounts_import,
+        )?,
+        methods.register(
+            Owner::Core,
+            agents::ACCOUNTS_ELECTRON_PREVIEW,
+            agents_cap,
+            Permission::Workspace,
+            accounts_electron_preview,
+        )?,
+        methods.register(
+            Owner::Core,
+            agents::ACCOUNTS_ELECTRON_IMPORT,
+            agents_cap,
+            Permission::Workspace,
+            accounts_electron_import,
         )?,
         methods.register(
             Owner::Core,
@@ -1053,6 +1068,35 @@ async fn accounts_import(
         .account
         .map(|account| account_for_caller(&ctx.principal, account));
     Ok(imported)
+}
+
+/// What an import of the Electron app's profile would do (decision 0156); nothing is written.
+async fn accounts_electron_preview(
+    ctx: RequestCtx,
+    params: ElectronImportParams,
+) -> Result<ElectronImportPreview, ErrorBody> {
+    on_agents(&ctx, move |agents| {
+        agents.electron_import_preview(&params.from, params.profile.as_deref())
+    })
+    .await
+}
+
+/// Imports the Electron app's importable accounts through the account store (decision 0156).
+async fn accounts_electron_import(
+    ctx: RequestCtx,
+    params: ElectronImportParams,
+) -> Result<ElectronImportRun, ErrorBody> {
+    let mut run = on_agents(&ctx, move |agents| {
+        agents.electron_import_run(&params.from, params.profile.as_deref())
+    })
+    .await?;
+    for done in &mut run.imported {
+        done.account = done
+            .account
+            .take()
+            .map(|account| account_for_caller(&ctx.principal, account));
+    }
+    Ok(run)
 }
 
 async fn accounts_activate(
