@@ -59,3 +59,16 @@ that hands a credential out yet.
   fake vendor endpoint.
 - A byte budget per refresh: the walks bound files and line length, not the total bytes one refresh reads across an
   account's logs.
+
+## Amendment 2026-11-29: usage popover fields
+
+- **Plan and reset credits.** A reading carries `plan` (the vendor's name for the subscription plan) and
+  `reset_credits_available` (the reset credits Codex lets the account spend). Both are absent when the vendor does not
+  report them; zero is an answer.
+- **Named and monthly windows.** A window carries `name` for the model or pool it belongs to, such as `Fable`; a window
+  without a name is the account's own window of its kind. The `monthly` kind is a 30-day window.
+- **Extra usage.** `extra_usage` gives the ISO 4217 `currency`, the `exponent` of its decimal places, the amount spent as
+  `spent_minor`, the spend limit as `limit_minor` and the remaining prepaid balance as `balance_minor`, all in minor
+  units. No money is carried as a float.
+- **Percent above 100.** `used_percent` is not clamped on the wire. A value above 100 is usage past the limit, and the
+  client decides how to draw it.

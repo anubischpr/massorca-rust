@@ -73,9 +73,20 @@ pub struct AccountUsage {
     pub account: String,
     pub label: String,
     pub state: UsageState,
+    /// The subscription plan the vendor reports, under the vendor's own name for it, such as `plus`. Absent when none is
+    /// reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
     /// The windows the reading found; empty unless `state` is `ok`.
     #[serde(default)]
     pub windows: Vec<UsageWindow>,
+    /// The reset credits the account can still spend, when the vendor reports them (Codex). Zero is an answer; absent
+    /// means the count is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits_available: Option<u32>,
+    /// Money the account can spend past its windows, when the vendor reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_usage: Option<ExtraUsage>,
     /// When the service last read the account, successful or not. Absent before the first read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at_ms: Option<i64>,
@@ -119,14 +130,37 @@ pub enum UsageSource {
     Unknown,
 }
 
+/// Money an account can spend past its windows, as the vendor reports it: amounts in minor units of one currency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraUsage {
+    /// The ISO 4217 code of the currency, such as `USD`.
+    pub currency: String,
+    /// The decimal places of `currency`: with 2, 1240 reads as 12.40. Both amounts use it.
+    pub exponent: u8,
+    /// The amount spent, in minor units of `currency`. Absent when the vendor does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_minor: Option<i64>,
+    /// The spend limit, in minor units of `currency`. Absent when the account has no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_minor: Option<i64>,
+    /// The remaining prepaid balance, in minor units of `currency`. Absent when the vendor does not report one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_minor: Option<i64>,
+}
+
 /// One limit window of an account.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageWindow {
     pub window: WindowKind,
+    /// The model or pool the window is for, such as `Fable` or a Cursor pool. Absent for the account's own window of its
+    /// kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The window's length, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_minutes: Option<u32>,
-    /// Percent of the window's limit used, 0 to 100, when the vendor recorded it. Absent means unknown, never 0.
+    /// Percent of the window's limit used, when the vendor recorded it. Absent means unknown, never 0. A value above 100
+    /// is usage past the limit: the wire does not clamp it, and the client decides how to draw it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +183,8 @@ pub enum WindowKind {
     Session,
     /// The 7-day window.
     Weekly,
+    /// The 30-day window: a plan's monthly allowance.
+    Monthly,
     #[serde(other)]
     Unknown,
 }
@@ -161,7 +197,10 @@ impl AccountUsage {
             account: account.to_owned(),
             label: label.to_owned(),
             state: UsageState::Pending,
+            plan: None,
             windows: Vec::new(),
+            reset_credits_available: None,
+            extra_usage: None,
             fetched_at_ms: None,
             observed_at_ms: None,
             next_fetch_at_ms: None,
@@ -181,6 +220,7 @@ impl UsageWindow {
     pub fn new(window: WindowKind) -> Self {
         Self {
             window,
+            name: None,
             window_minutes: None,
             used_percent: None,
             started_at_ms: None,
@@ -230,7 +270,7 @@ mod tests {
     fn unknown_names_from_a_newer_peer_still_decode() {
         let usage: AccountUsage = serde_json::from_value(json!({
             "kind": "claude", "account": "a-2", "label": "x", "state": "throttled",
-            "windows": [{ "window": "monthly" }], "source": "vendor_api"
+            "windows": [{ "window": "quarterly" }], "source": "vendor_api"
         }))
         .unwrap();
         assert_eq!(usage.state, UsageState::Unknown);
