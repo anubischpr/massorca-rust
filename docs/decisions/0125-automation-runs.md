@@ -160,7 +160,9 @@ still runs it, and each automation now also names the one host it runs on.
   is refused with the code `run_now` gives it (A5). Disabling or removing an orphan stays allowed, so a person can clean
   up. The CLI's `enable`, `disable` and `remove` take `--expect-owner <TOKEN>`. Capability `automation-owner-fence/1`:
   a host with only `automation-owners/1` ignores the field, so the CLI refuses `--expect-owner` on these three against
-  a host that does not offer it, and sends the plain selector without a token.
+  a host that does not offer it, and sends the plain selector without a token. An automation without an owner row can
+  still be disabled or removed by a request that echoes no owner, as before AUTO-08, since it never runs; one that echoes
+  an owner is refused with `automation.fencing_required`, and an enable is always refused.
 - A10 Fenced start. A recorded run starts its agent only while the automation is still owned at the revision it was
   recorded at: `run_now`'s fence revision, or the revision the timer's claim now also requires. The dispatch checks it
   under its serializing lock before a workspace is made, and again right before the agent is started or prompted. A run

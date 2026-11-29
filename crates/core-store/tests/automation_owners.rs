@@ -385,3 +385,74 @@ fn a_claim_at_a_revision_holds_only_while_the_revision_does() {
         1
     );
 }
+
+#[test]
+fn a_run_claim_at_a_revision_records_no_intent_once_the_owner_moved() {
+    let store = Store::open_in_memory().unwrap();
+    let row = automation(None, "Morning PRs");
+    store.insert_automation(&row).unwrap();
+    let mut run = massorca_core_store::AutomationRunRow {
+        id: new_id(),
+        automation_id: row.id.clone(),
+        trigger: "manual".to_owned(),
+        scheduled_for: 1_000,
+        occurrences: 1,
+        state: "dispatching".to_owned(),
+        created_at: 1_000,
+        ..Default::default()
+    };
+    store.insert_automation_run(&mut run, None).unwrap();
+    store
+        .set_automation_owner(&row.id, &ssh("build-box", None))
+        .unwrap();
+    store
+        .set_automation_owner(&row.id, &OwnerHost::ThisHost)
+        .unwrap();
+
+    assert!(
+        !store
+            .claim_automation_run_at_revision(&run.id, None, "w1", None, Some("s0"), 1)
+            .unwrap(),
+        "the owner moved from revision 1"
+    );
+    let stored = store.get_automation_run(&run.id).unwrap().unwrap();
+    assert_eq!(stored.workspace_id, None, "no intent was recorded");
+    assert_eq!(stored.fallback_from_session, None);
+    assert!(
+        store
+            .claim_automation_run_at_revision(&run.id, None, "w1", None, None, 3)
+            .unwrap()
+    );
+}
+
+#[test]
+fn a_failed_run_keeps_the_workspace_it_was_placed_in() {
+    let store = Store::open_in_memory().unwrap();
+    let row = automation(None, "Morning PRs");
+    store.insert_automation(&row).unwrap();
+    let mut run = massorca_core_store::AutomationRunRow {
+        id: new_id(),
+        automation_id: row.id.clone(),
+        trigger: "manual".to_owned(),
+        scheduled_for: 1_000,
+        occurrences: 1,
+        state: "dispatching".to_owned(),
+        created_at: 1_000,
+        ..Default::default()
+    };
+    store.insert_automation_run(&mut run, None).unwrap();
+    assert!(
+        store
+            .fail_automation_run_in(
+                &run.id,
+                "automation.owner_changed",
+                "moved",
+                Some("ws-9"),
+                2_000
+            )
+            .unwrap()
+    );
+    let stored = store.get_automation_run(&run.id).unwrap().unwrap();
+    assert_eq!(stored.state, "dispatch_failed");
+    assert_eq!(stored.workspace_id.as_deref(), Some("ws-9"));
+}

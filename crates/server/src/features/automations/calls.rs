@@ -17,7 +17,7 @@ use super::definition::{
 };
 use super::destination::{self, Stored};
 use super::launch_options::{check_effort_declared, check_extra_args, check_reuse, stored_args};
-use super::ownership::{fence, is_orphan, lost_fence, runnable};
+use super::ownership::{fence, fence_cleanup, is_orphan, lost_fence, runnable};
 use super::selectors::automation;
 use super::view::automation_view;
 use crate::context::RequestCtx;
@@ -139,9 +139,13 @@ pub(super) async fn remove(
     blocking(&ctx, move |store, _agents| {
         let row = automation(store, &params.automation)?;
         // An orphan can be removed, but only by a caller that saw its owner now (AUTO-08).
-        let seen = fence(store, &row.id, params.expected_owner.as_ref())?.owner;
+        let seen = fence_cleanup(store, &row.id, params.expected_owner.as_ref())?;
         let removed = automation_view(store, &row, &host)?;
-        remove_at(store, &row.id, &seen)?;
+        match seen {
+            Some(seen) => remove_at(store, &row.id, &seen.owner)?,
+            None if store.delete_automation(&row.id).map_err(store_error)? => {}
+            None => return Err(removed_meanwhile()),
+        }
         Ok(removed)
     })
     .await
@@ -181,12 +185,17 @@ async fn set_enabled(
     let host = HostZone::read();
     blocking(&ctx, move |store, agents| {
         let row = automation(store, &params.automation)?;
-        let ownership = fence(store, &row.id, params.expected_owner.as_ref())?;
+        let expected = params.expected_owner.as_ref();
         // An orphan is never enabled, so it never shows enabled without being able to run; it can still be disabled.
-        if enabled {
+        let seen = if enabled {
+            let ownership = fence(store, &row.id, expected)?;
             runnable(&ownership)?;
-        }
-        let written = switch(store, row, enabled, &mut now_ms, &ownership.owner, |row| {
+            Some(ownership)
+        } else {
+            fence_cleanup(store, &row.id, expected)?
+        };
+        let seen = seen.map(|ownership| ownership.owner);
+        let written = switch(store, row, enabled, &mut now_ms, seen.as_ref(), |row| {
             check(row, agents, &host)
         })?;
         automation_view(store, &written, &host)
@@ -196,13 +205,14 @@ async fn set_enabled(
 
 /// Enabling checks the definition still holds and schedules the next run from now; disabling checks nothing, so an
 /// automation whose agent kind or zone is no longer accepted can still be switched off, and clears the next run. The
-/// write holds only while the owner is still `seen`, and an enable only while it is also owned (AUTO-08).
+/// write holds only while the owner is still `seen`, and an enable only while it is also owned (AUTO-08). A disable
+/// without an owner row has no `seen` and writes unchecked.
 fn switch(
     store: &Store,
     mut row: AutomationRow,
     enabled: bool,
     clock: &mut dyn FnMut() -> i64,
-    seen: &AutomationOwner,
+    seen: Option<&AutomationOwner>,
     check: impl FnOnce(&AutomationRow) -> Result<CompiledSchedule, ErrorBody>,
 ) -> Result<AutomationRow, ErrorBody> {
     if row.enabled == enabled {
@@ -210,24 +220,30 @@ fn switch(
     }
     row.enabled = enabled;
     row.updated_at = clock();
-    let written = if enabled {
-        let compiled = check(&row)?;
-        let fenced = Fenced::OwnedAt(seen.revision);
-        write_edit(store, &row, NextRun::From(&compiled), clock, fenced)
-    } else {
-        write_edit(
+    let written = match (enabled, seen) {
+        (true, Some(seen)) => {
+            let compiled = check(&row)?;
+            let fenced = Fenced::OwnedAt(seen.revision);
+            write_edit(store, &row, NextRun::From(&compiled), clock, fenced)
+        }
+        (true, None) => Err(ErrorBody::new(
+            codes::AUTOMATION_FENCING_REQUIRED,
+            "the automation has no owner yet; read it again",
+        )),
+        (false, Some(seen)) => write_edit(
             store,
             &row,
             NextRun::Clear,
             clock,
             Fenced::At(seen.revision),
-        )
+        ),
+        (false, None) => write_edit(store, &row, NextRun::Clear, clock, Fenced::Unchecked),
     };
-    match written {
-        Err(error) if error.code == codes::AUTOMATION_NOT_FOUND => {
+    match (written, seen) {
+        (Err(error), Some(seen)) if error.code == codes::AUTOMATION_NOT_FOUND => {
             Err(refused_write(store, &row.id, seen, enabled))
         }
-        written => written,
+        (written, _) => written,
     }
 }
 
@@ -244,8 +260,7 @@ fn refused_write(store: &Store, id: &str, seen: &AutomationOwner, run: bool) -> 
 /// The owner check a definition write makes as part of the write (AUTO-08).
 #[derive(Clone, Copy)]
 enum Fenced {
-    /// No check, for the tests of the next-run swap.
-    #[cfg(test)]
+    /// No check: a disable of an automation without an owner row, and the tests of the next-run swap.
     Unchecked,
     /// The owner is still at this revision.
     At(i64),
@@ -276,7 +291,6 @@ fn write_edit(
     fenced: Fenced,
 ) -> Result<AutomationRow, ErrorBody> {
     let written = match fenced {
-        #[cfg(test)]
         Fenced::Unchecked => store.update_automation_definition(row),
         Fenced::At(revision) => store.update_automation_definition_at_revision(row, revision),
         Fenced::OwnedAt(revision) => store.update_automation_definition_owned_at(row, revision),
@@ -499,7 +513,7 @@ mod tests {
     use massorca_protocol::{ErrorBody, codes};
 
     use super::super::definition::compile;
-    use super::super::ownership::ownership;
+    use super::super::ownership::{fence_cleanup, ownership};
     use super::super::timer::tick;
     use super::{Fenced, NextRun, remove_at, switch, write_edit};
 
@@ -665,15 +679,41 @@ mod tests {
             ))
         };
 
-        let disabled = switch(&store, row, false, &mut || DUE, &seen, refused).unwrap();
+        let disabled = switch(&store, row, false, &mut || DUE, Some(&seen), refused).unwrap();
 
         assert!(!disabled.enabled);
         assert_eq!(disabled.next_run_at, None);
-        let error = switch(&store, disabled, true, &mut || DUE, &seen, refused).unwrap_err();
+        let error = switch(&store, disabled, true, &mut || DUE, Some(&seen), refused).unwrap_err();
         assert_eq!(error.code, codes::AGENT_KIND_NOT_FOUND);
         assert!(
             !store.list_automations().unwrap()[0].enabled,
             "the refused enable wrote nothing"
+        );
+    }
+
+    #[test]
+    fn a_disable_or_removal_by_an_older_client_goes_through_without_an_owner_row() {
+        let (store, row) = store_with_due_automation();
+        assert!(store.delete_automation_owner_row(&row.id).unwrap());
+        assert!(fence_cleanup(&store, &row.id, None).unwrap().is_none());
+        let seen = fence_cleanup(&store, &row.id, None).unwrap();
+        let fine = |row: &AutomationRow| compile(row);
+
+        let disabled = switch(&store, row.clone(), false, &mut || DUE, None, fine).unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(seen, None);
+        let error = switch(&store, disabled, true, &mut || DUE, None, fine).unwrap_err();
+        assert_eq!(error.code, codes::AUTOMATION_FENCING_REQUIRED);
+        let stale = AutomationOwner {
+            authority: "another-service".to_owned(),
+            host: massorca_protocol::methods::automations::AutomationOwnerHost::ThisHost,
+            revision: 1,
+        };
+        let error = fence_cleanup(&store, &row.id, Some(&stale)).unwrap_err();
+        assert_eq!(
+            error.code,
+            codes::AUTOMATION_FENCING_REQUIRED,
+            "an echoed owner is still checked"
         );
     }
 
@@ -692,14 +732,14 @@ mod tests {
             .unwrap();
         let fine = |row: &AutomationRow| compile(row);
 
-        let error = switch(&store, row.clone(), false, &mut || DUE, &seen, fine).unwrap_err();
+        let error = switch(&store, row.clone(), false, &mut || DUE, Some(&seen), fine).unwrap_err();
         assert_eq!(error.code, codes::AUTOMATION_OWNER_CHANGED);
         let disabled = AutomationRow {
             enabled: false,
             ..row.clone()
         };
         store.update_automation_definition(&disabled).unwrap();
-        let error = switch(&store, disabled, true, &mut || DUE, &seen, fine).unwrap_err();
+        let error = switch(&store, disabled, true, &mut || DUE, Some(&seen), fine).unwrap_err();
         assert_eq!(error.code, codes::AUTOMATION_OWNER_CHANGED);
         assert!(!store.get_automation(&row.id).unwrap().unwrap().enabled);
         let error = remove_at(&store, &row.id, &seen).unwrap_err();

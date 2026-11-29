@@ -161,6 +161,19 @@ pub(super) fn fence(
     ))
 }
 
+/// The fence of a disable or a removal: as [`fence`], except that an automation without an owner row passes when the
+/// caller echoed no owner, as before AUTO-08, since it never runs anyway. `None` then.
+pub(super) fn fence_cleanup(
+    store: &Store,
+    id: &str,
+    expected: Option<&AutomationOwner>,
+) -> Result<Option<AutomationOwnership>, ErrorBody> {
+    if expected.is_none() && ownership(store, id)?.is_none() {
+        return Ok(None);
+    }
+    fence(store, id, expected).map(Some)
+}
+
 /// The fence of a run: the echoed owner is the owner now, and the automation is owned. Returns the owner's revision,
 /// which the run's write checks again, so an owner changed meanwhile records nothing.
 pub(super) fn fence_run(
