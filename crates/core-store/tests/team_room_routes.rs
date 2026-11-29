@@ -101,10 +101,14 @@ fn the_open_routes_are_listed_oldest_first_and_a_settled_one_is_not() {
     let first = person_line(&store, &alpha.id);
     let second = person_line(&store, &alpha.id);
     store
-        .insert_team_room_route(&TeamRoomRouteRow::open(&second.id, &alpha.id, true, false, 9))
+        .insert_team_room_route(&TeamRoomRouteRow::open(
+            &second.id, &alpha.id, true, false, 9,
+        ))
         .unwrap();
     store
-        .insert_team_room_route(&TeamRoomRouteRow::open(&first.id, &alpha.id, true, false, 4))
+        .insert_team_room_route(&TeamRoomRouteRow::open(
+            &first.id, &alpha.id, true, false, 4,
+        ))
         .unwrap();
     let open: Vec<String> = store
         .open_team_room_routes()
