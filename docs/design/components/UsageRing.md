@@ -4,7 +4,7 @@
 
 A 32 px circular meter that shows one agent provider's usage, with the provider's mark inside it. On desktop it sits in the Activity rail and opens a usage popover. On Android it sits on the host card as a read-only meter.
 
-Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103 (2026-11-29).
+Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104 (2026-11-29).
 
 ## Anatomy
 
@@ -56,7 +56,7 @@ From top to bottom:
    - Line 2, `space.1` below: the bar, full width, height `size.progress.height` (4 px), `radius.full`. Track `progress.track` with `border.subtle` 1 px, as in Progress; fill the provider's slot colour `usage.ring.N`, `usage.ring.warn` from 80 percent, `usage.ring.limit` from 95 percent. Fill width equals the percentage, clamped at 100.
    - Line 3, `space.1` below: "Resets in 2 h 10 min" (or "Resets Monday 09:00" when more than a day away) in `caption` `text.tertiary`.
 3. **Extras**, only when reported, after a `border.subtle` 1 px line with `space.2` above: "Extra usage" in `body-sm` `text.secondary` with the amount at the trailing edge ("$12.40 of $50", or "1,200 credits", `caption` tabular `text.primary`), plus a 4 px bar in `text.secondary` when a spend limit is known; Codex reset credits as a line "2 reset credits available". Extras never take the slot or warning colours.
-4. **Footer**, `space.3` below the last block, with a `border.subtle` 1 px line above it and `space.2` padding above the text: "Checked 1 min ago" in `caption` `text.tertiary` at the start; the link "Open usage page" in `body-sm` `accent.fg` at the trailing edge, which opens D-AC-06.
+4. **Footer**, `space.3` below the last block, with a `border.subtle` 1 px line above it and `space.2` padding above the text: "Checked 1 min ago" in `caption` `text.tertiary` at the start, then `space.1` and a compact IconButton (24 px, rotate-cw 16 px) with the tooltip and name "Refresh usage" (A104); the link "Open usage page" in `body-sm` `accent.fg` at the trailing edge, which opens D-AC-06.
 
 Popover states:
 
@@ -70,6 +70,18 @@ Popover states:
 | Error | While the last good values are no older than the ACC-15 cache limit (30 min, 24 h for rate-limited data): those values with their bars, then a row with octagon-alert 12 px, `space.1` gap, and "Could not read usage. Showing the last value." in `body-sm` `status.danger.fg`; footer "Checked 12 min ago" shows the age of the last good read. Past the limit the values are dropped: no bars, the row reads "Could not read usage.", and the footer has no "Checked" (A103). The core keeps the last good windows and their read time for this. |
 | Disconnected host | The last values; bar fills in `text.tertiary`; footer "Last known state, 5 min ago". |
 | Over the limit | Bar full in `usage.ring.limit`; the percentage shows the real number ("104%"). |
+
+Refresh (A104). The footer's "Refresh usage" button calls `usage.refresh` for this provider and its active account. It is the only refresh control besides the usage page (D-AC-06); the row menu gets none. The core applies the ACC-15 debounce, so the button never disables itself to enforce it.
+
+| Popover state | Refresh button |
+|---|---|
+| Default, Warning, Over the limit, Empty, Unavailable, Error | Shown and enabled. |
+| Refreshing (a refresh is running and values are already shown) | Values stay; the button shows its loading state (spinner replaces the icon after 200 ms) and is disabled; "Checked" reads "Checking…". |
+| Loading (no value yet) | Shown in its loading state, disabled. |
+| Signed out | Hidden; the footer link is "Open accounts". |
+| Disconnected host | Shown and disabled; tooltip "Host disconnected". |
+
+Tab order in the popover: Refresh usage, then the footer link. Enter or Space on the ring still moves focus to the link.
 
 What each agent reports (pv96 usage readers, `src/shared/rate-limit-types.ts`), so the popover draws only these:
 
