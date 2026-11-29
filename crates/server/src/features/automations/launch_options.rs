@@ -31,23 +31,23 @@ pub(super) fn check_extra_args(kind: &str, args: &[String]) -> Result<Option<Str
         return Ok(None);
     }
     if !KINDS.contains(&kind) {
-        return Err(invalid(format!(
-            "the agent kind {kind} takes no extra arguments"
-        )));
+        return Err(invalid("this agent kind takes no extra arguments"));
     }
     if args.len() > MAX_ARGS {
         return Err(invalid(format!(
             "at most {MAX_ARGS} extra arguments are kept"
         )));
     }
+    // Flags and values alike: a value after a flag must not carry a control character either.
+    if args.iter().any(|arg| {
+        arg.is_empty() || arg.chars().count() > MAX_ARG_CHARS || arg.chars().any(char::is_control)
+    }) {
+        return Err(invalid(
+            "an extra argument is empty, too long or has a control character",
+        ));
+    }
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
-        if arg.is_empty() || arg.chars().count() > MAX_ARG_CHARS || arg.contains(['\0', '\n', '\r'])
-        {
-            return Err(invalid(
-                "an extra argument is empty, too long or has a control character",
-            ));
-        }
         if let Some((flag, value)) = arg.split_once('=') {
             check_flag(flag)?;
             check_value(value)?;
@@ -213,7 +213,22 @@ mod tests {
     fn a_kind_outside_the_list_takes_no_extra_arguments() {
         let error = check_extra_args("fake", &args(&["--model", "x"])).unwrap_err();
         assert_eq!(error.code, codes::AUTOMATION_EXTRA_ARGS_INVALID);
+        assert!(!error.message.contains("fake"), "{}", error.message);
         assert!(check_extra_args("grok", &args(&["--model", "x"])).is_ok());
+    }
+
+    #[test]
+    fn a_control_character_in_a_flag_or_in_its_value_is_refused() {
+        for list in [
+            vec!["--model", "son\tnet"],
+            vec!["--model", "son\u{7f}net"],
+            vec!["--model", "son\nnet"],
+            vec!["--model\u{1b}", "sonnet"],
+            vec!["--effort=hi\rgh"],
+        ] {
+            let error = check_extra_args("claude", &args(&list)).unwrap_err();
+            assert_eq!(error.code, codes::AUTOMATION_EXTRA_ARGS_INVALID, "{list:?}");
+        }
     }
 
     #[test]
