@@ -23,6 +23,9 @@ same placement, but its source is text the binary carries, not a folder the pers
 - **Reference at the host.** Only the CLI holds the clap definitions, so the command sets the host's reference when it
   starts the service (`massorca_core_extensions::skills::set_command_reference`). The placement functions render with that
   reference. A host without one refuses to place or refresh the skill, since a copy with no commands would mislead an agent.
+  Every real start is `massorca service run`, which sets the reference: the desktop starts the `massorca` beside it, the
+  systemd unit of a user-run or remote host runs the same command, and the CLI's own autostart does too. The desktop links
+  `massorca-server` only for its tests, which start in-process services that never place the bundled skill.
 - **Source.** The placement engine takes a folder. For a bundled skill the host writes the embedded files into
   `<profile>/skills/bundled/massorca/` and places that folder. The protocol takes a bundled name, never a path, so a
   client with host administration cannot place another folder through it.
