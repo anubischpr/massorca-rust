@@ -30,6 +30,8 @@ pub const LOCAL_COMMANDS: &[&str] = &[
     "host.show",
     "host.status",
     "open",
+    "orchestration.coordinator-start",
+    "orchestration.coordinator-stop",
     "pair.accept",
     "profile.secure",
     "service.log.path",

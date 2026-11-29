@@ -161,6 +161,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: TaskCommand,
     },
+    /// Creates and binds orchestration Runs and their tasks for coordinator agents (decision 0190); apart from `task`.
+    Orchestration {
+        #[command(subcommand)]
+        command: crate::orchestration::OrchestrationCommand,
+    },
     /// Creates, edits, lists, shows, removes, enables and disables scheduled automations (decision 0123).
     Automations {
         #[command(subcommand)]
