@@ -65,6 +65,7 @@ async fn welcome_offers_the_registered_capabilities() {
             capabilities::GIT,
             capabilities::HOST,
             capabilities::NETWORK,
+            capabilities::ORCHESTRATION,
             capabilities::PAIRING_ADDRESS,
             capabilities::PAIRING_CANCEL,
             capabilities::PORT_FORWARD,

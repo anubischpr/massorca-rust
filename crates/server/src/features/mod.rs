@@ -21,6 +21,7 @@ mod git;
 mod glab_login;
 mod host;
 mod hosted_services;
+mod orchestration;
 mod port_urls;
 mod projects;
 mod script_trust;
@@ -98,6 +99,7 @@ pub(crate) fn register_core(
     handles.extend(teams::register(registries)?);
     handles.extend(automations::register(registries)?);
     handles.extend(calendar::register(registries)?);
+    handles.extend(orchestration::register(registries)?);
     handles.extend(command_schema::register(registries)?);
     handles.extend(crate::commands::register_core(&registries.commands)?);
     Ok(handles)
