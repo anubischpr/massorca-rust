@@ -2,6 +2,7 @@
 //! their clients, resume from offsets, and end with the service.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use massorca_client::{AttachUpdate, Client, ClientError, ConnectOptions, Termina
 use massorca_profile::{Profile, local_socket_name};
 use massorca_protocol::methods::projects::ProjectAddParams;
 use massorca_protocol::methods::terminals::{
-    AttachMode, MAX_INPUT_BYTES, Terminal, TerminalAttachParams, TerminalCreateParams,
+    AttachMode, MAX_INPUT_BYTES, ShellSpec, Terminal, TerminalAttachParams, TerminalCreateParams,
     TerminalPathSource, TerminalResizeParams, TerminalState,
 };
 use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams};
@@ -717,6 +718,107 @@ async fn service_shutdown_kills_the_live_terminals() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// How many fresh attaches check that the snapshot still shows an idle shell's prompt.
+const ATTACHES: usize = 50;
+
+/// An idle shell with a known prompt: its program, the variable that sets the prompt and its value, and the screen text
+/// the prompt leaves. Windows runs `cmd.exe`, whose `PROMPT` is set the same way; `sh` is the Unix shell.
+fn idle_shell() -> (ShellSpec, (&'static str, &'static str), &'static str) {
+    let spec = |program: &str| ShellSpec {
+        program: program.to_owned(),
+        args: Vec::new(),
+    };
+    if cfg!(windows) {
+        (
+            spec("cmd.exe"),
+            ("PROMPT", "massorca-idle$G"),
+            "massorca-idle>",
+        )
+    } else {
+        (spec("sh"), ("PS1", "massorca-idle$ "), "massorca-idle$")
+    }
+}
+
+/// The screen a snapshot shows once replayed by a terminal emulator of its size: the text `terminal screen` prints.
+fn screen_text(snapshot: &[u8], cols: u16, rows: u16) -> String {
+    let rows = NonZeroU16::new(rows).expect("a snapshot has rows");
+    let cols = NonZeroU16::new(cols).expect("a snapshot has columns");
+    let mut parser = vt100::Parser::new(rows, cols, 0);
+    parser.process(snapshot);
+    parser.screen().contents()
+}
+
+/// The screen text of an attach's first snapshot.
+async fn first_snapshot_screen(attachment: &mut TerminalAttachment) -> String {
+    let (cols, rows, bytes) = timeout(Duration::from_secs(10), async {
+        loop {
+            match attachment.next().await {
+                Some(Ok(AttachUpdate::Snapshot {
+                    cols, rows, bytes, ..
+                })) => return (cols, rows, bytes),
+                Some(Ok(_)) => {}
+                other => panic!("the attach ended before its snapshot: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the snapshot is sent");
+    screen_text(&bytes, cols, rows)
+}
+
+#[tokio::test]
+async fn an_idle_shell_prompt_is_in_every_attach_snapshot() {
+    let home = temp_home();
+    let running = start(home.path()).await;
+    let client = connect(home.path()).await;
+    let workspace = workspace(&client, home.path()).await;
+    let (shell, (prompt_variable, prompt_value), prompt) = idle_shell();
+    let created = client
+        .terminal_create(&TerminalCreateParams {
+            shell: Some(shell),
+            env: BTreeMap::from([(prompt_variable.to_owned(), prompt_value.to_owned())]),
+            ..create_params(&workspace.id)
+        })
+        .await
+        .expect("the terminal is created");
+
+    // One attach stays open while the checked attaches come and go, as a second emulator would.
+    let mut holder = client
+        .terminal_attach(&attach_params(&created.id))
+        .await
+        .expect("the attach opens");
+    read_until(&client, &created.id, &mut holder, prompt).await;
+
+    for attempt in 0..ATTACHES {
+        // Each attach asks for a size the terminal does not have yet, as the phone's view does.
+        let cols = 80 + 5 * (attempt % 4) as u16;
+        let rows = 24 + (attempt % 3) as u16;
+        let mut attachment = client
+            .terminal_attach(&TerminalAttachParams {
+                terminal: created.id.clone(),
+                since: None,
+                cols: Some(cols),
+                rows: Some(rows),
+                answers_queries: Some(true),
+            })
+            .await
+            .expect("the attach opens");
+        let screen = first_snapshot_screen(&mut attachment).await;
+        assert!(
+            screen.contains(prompt),
+            "attach {attempt} at {cols}x{rows}: the snapshot lacks the prompt {prompt:?}; screen:\n{screen}"
+        );
+        drop(attachment);
+    }
+
+    drop(holder);
+    client
+        .terminal_close(&created.id)
+        .await
+        .expect("cleanup closes the terminal");
+    stop(running).await;
 }
 
 /// The terminal with its title cleared: the shell sets its window title asynchronously (pwsh does on Windows), so a

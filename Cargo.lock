@@ -3988,6 +3988,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "vt100",
  "win32job",
  "zeroize",
 ]

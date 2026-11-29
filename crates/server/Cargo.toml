@@ -56,6 +56,7 @@ massorca-ext-package.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
 tracing-subscriber.workspace = true
+vt100.workspace = true
 
 [lints]
 workspace = true
