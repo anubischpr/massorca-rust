@@ -24,12 +24,13 @@ is chosen for them. `ORCA_SSH_FORCE_SYSTEM_TRANSPORT` is not read.
 **Binary order.** `resolve_ssh` in `massorca-core-remote` picks the program
 and spawns nothing to find it:
 
-1. `MASSORCA_SSH`, when set: an absolute path, used without checking that it
-   exists. A relative path is refused, so a typo never falls back to another ssh.
+1. `MASSORCA_SSH`, when set and not empty: an absolute path, used without checking
+   that it exists. A relative path is refused, so a typo never falls back to another
+   ssh. An empty value counts as unset.
 2. The first existing fixed location: on POSIX `/usr/bin/ssh`,
    `/usr/local/bin/ssh`, `/opt/homebrew/bin/ssh`; on Windows
    `%SystemRoot%\System32\OpenSSH\ssh.exe`, with `C:\Windows` when `SystemRoot`
-   is unset or empty.
+   is unset, empty or not absolute.
 3. The first executable `ssh` (`ssh.exe` on Windows) on `PATH`.
 4. Otherwise not found.
 
@@ -41,10 +42,13 @@ connections) and the client's route dial through `find_system_ssh`.
 - Windows: the System32 OpenSSH is now preferred over `PATH`. Before, a `PATH`
   copy (for example one from Git) won. A `PATH` copy is used only when the
   Windows feature is absent.
-- POSIX: the fixed locations are tried before `PATH`, so a Homebrew or
-  `/usr/local` ssh wins over an earlier `PATH` entry.
+- POSIX: the fixed locations are tried before `PATH`. On macOS and most Linux
+  `/usr/bin/ssh` is found first, so the system ssh now wins over a Homebrew, nix or
+  `~/bin` ssh that comes earlier on `PATH`. Users who want another ssh set
+  `MASSORCA_SSH`.
 - `MASSORCA_SSH` now also applies to bootstrap, the probe and
-  `host remove --uninstall`. Before, only the route dial read it.
+  `host remove --uninstall`. Before, only the route dial read it. A relative one is
+  refused there too, with `usage.invalid_ssh_target` (exit 2).
 - A missing ssh now says how to fix it: install OpenSSH or set `MASSORCA_SSH`
   to its absolute path. The error code is unchanged (`ssh.not_found`).
 - `massorca host ssh-info [--json]` prints the program and its source (`env`,

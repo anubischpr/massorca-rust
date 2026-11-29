@@ -44,7 +44,7 @@ fn resolve_from(
     path: Option<OsString>,
     fixed: &[PathBuf],
 ) -> Result<ResolvedSsh, SshError> {
-    if let Some(named) = named {
+    if let Some(named) = named.filter(|named| !named.is_empty()) {
         let program = PathBuf::from(named);
         if !program.is_absolute() {
             return Err(SshError::Refused(format!(
@@ -84,12 +84,23 @@ pub fn fixed_locations(windows: bool, system_root: Option<OsString>) -> Vec<Path
         .map(PathBuf::from)
         .to_vec();
     }
-    let root = system_root.filter(|root| !root.is_empty()).map_or_else(
-        || r"C:\Windows".to_owned(),
-        |root| root.to_string_lossy().into_owned(),
-    );
+    let root = system_root
+        .map(|root| root.to_string_lossy().into_owned())
+        .filter(|root| is_absolute_windows(root))
+        .unwrap_or_else(|| r"C:\Windows".to_owned());
     let root = root.trim_end_matches(['\\', '/']);
     vec![PathBuf::from(format!(r"{root}\System32\OpenSSH\ssh.exe"))]
+}
+
+/// Whether a Windows root is absolute: a drive letter then a separator, or a UNC share. Checked as text, so the answer
+/// is the same on every platform.
+fn is_absolute_windows(root: &str) -> bool {
+    let bytes = root.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    drive || root.starts_with(r"\\")
 }
 
 #[cfg(test)]
@@ -243,6 +254,77 @@ mod tests {
                 [PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh.exe")]
             );
         }
+    }
+
+    #[test]
+    fn a_relative_system_root_falls_back_to_c_windows() {
+        assert_eq!(
+            fixed_locations(true, Some(OsString::from(r"System32"))),
+            [PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh.exe")]
+        );
+    }
+
+    #[test]
+    fn an_empty_massorca_ssh_is_unset() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        let on_path = fake_ssh(root.path(), "path");
+        let resolved = resolve_from(
+            Some(OsString::new()),
+            path_of(on_path.parent().expect("a folder")),
+            &[],
+        )
+        .expect("found");
+        assert_eq!(
+            resolved,
+            ResolvedSsh {
+                program: on_path,
+                source: SshSource::Path,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fixed_location_without_the_execute_bit_is_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("a temp dir");
+        let plain = root.path().join("plain").join(SSH_FILE);
+        std::fs::create_dir_all(plain.parent().expect("a folder")).expect("a folder");
+        std::fs::write(&plain, "not a program").expect("a file");
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644))
+            .expect("a non-executable mode");
+        let executable = fake_ssh(root.path(), "fixed");
+        let resolved = resolve_from(None, None, &[plain, executable.clone()]).expect("found");
+        assert_eq!(
+            resolved,
+            ResolvedSsh {
+                program: executable,
+                source: SshSource::FixedPath,
+            }
+        );
+    }
+
+    #[test]
+    fn a_path_entry_whose_ssh_is_a_directory_is_skipped() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        let directory_entry = root.path().join("dirs");
+        std::fs::create_dir_all(directory_entry.join(SSH_FILE)).expect("a directory named ssh");
+        let real = fake_ssh(root.path(), "real");
+        let real_dir = real.parent().expect("a folder");
+        let path = std::env::join_paths([directory_entry.as_path(), real_dir]).expect("joinable");
+        let resolved = resolve_from(None, Some(path), &[]).expect("found");
+        assert_eq!(
+            resolved,
+            ResolvedSsh {
+                program: real,
+                source: SshSource::Path,
+            }
+        );
+        let only_directory = std::env::join_paths([directory_entry.as_path()]).expect("joinable");
+        assert!(matches!(
+            resolve_from(None, Some(only_directory), &[]),
+            Err(SshError::NotFound)
+        ));
     }
 
     #[test]
