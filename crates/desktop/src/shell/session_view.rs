@@ -848,6 +848,7 @@ impl Shell {
                     shell.send_prompt(&id, text, composer.clone(), cx);
                 }
                 ComposerEvent::Stop => shell.stop_session(&id, cx),
+                ComposerEvent::RefreshModels(agent) => shell.refresh_agent_models(*agent, cx),
                 ComposerEvent::Resume => shell.resume_session(&id, cx),
                 ComposerEvent::AccessChanged(index) => shell.set_session_mode(&id, *index, cx),
                 ComposerEvent::ModelChanged(choice) => shell.set_session_options(&id, choice, cx),

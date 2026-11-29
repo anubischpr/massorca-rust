@@ -62,6 +62,7 @@ use super::chat::{self, ChatCommand, ChatMirrors, ChatWatches};
 use super::connection::{Backoff, ConnectionState, after_failed_attempt, after_loss, backoff};
 use super::extensions::{self, ExtensionCommand};
 use super::git::{self, Freshness, Watches};
+use super::model_listings::{self, ModelListingCommand};
 use massorca_core_remote::bootstrap::RemoteMachine;
 
 use super::host_sessions;
@@ -115,6 +116,11 @@ pub(crate) enum Command {
     UsageRefresh {
         params: massorca_protocol::methods::usage::UsageParams,
         reply: oneshot::Sender<Result<massorca_protocol::methods::usage::UsageList, Refusal>>,
+    },
+    /// `service.tools`: the developer tools on this computer; `refresh` detects them again (PLAT-08, GIT-01).
+    Tools {
+        refresh: bool,
+        reply: oneshot::Sender<Result<massorca_protocol::methods::service::ToolList, Refusal>>,
     },
     /// `project.init_git`: turns a folder project into a git project; the answer is the updated project.
     InitGitProject {
@@ -199,6 +205,7 @@ pub(crate) enum Command {
     },
     /// An agent account write, answered on its oneshot.
     Account(AccountCommand),
+    AgentModels(ModelListingCommand),
     SetConfig {
         params: ConfigSet,
         reply: oneshot::Sender<Result<ConfigValue, Refusal>>,
@@ -486,6 +493,14 @@ impl ServiceHandle {
     ) -> Result<massorca_protocol::methods::usage::UsageList, Refusal> {
         self.ask(|reply| Command::UsageRefresh { params, reply })
             .await
+    }
+
+    /// `service.tools`: the tools on this computer. A `refresh` detects them again; the store takes the answer too.
+    pub async fn service_tools(
+        &self,
+        refresh: bool,
+    ) -> Result<massorca_protocol::methods::service::ToolList, Refusal> {
+        self.ask(|reply| Command::Tools { refresh, reply }).await
     }
 
     /// `project.init_git`: turns a folder project into a git project. The project list changes through the
@@ -1111,13 +1126,32 @@ impl Link {
         {
             self.emit(StoreUpdate::UsageResync(list));
         }
+        // The tools are detected once per service run. Their read runs beside the connect, so a slow first probe never delays it.
+        if client.has_capability(massorca_protocol::capabilities::SERVICE_TOOLS) {
+            let tools_client = client.clone();
+            let updates = self.updates.clone();
+            tokio::spawn(async move {
+                if let Ok(list) = tools_client.service_tools(false).await {
+                    let _ = updates.send(StoreUpdate::ToolsResync(list));
+                }
+            });
+        }
         // The protocol has no event for a change in the kinds, so they are read again on each connect.
         let kinds = agents::list_kinds(client).await?;
         for kind in &kinds {
             accounts::refresh_in_background(client, &kind.id, &self.updates, &self.accounts_order);
         }
+        // The listings are read once the kinds are in the store, so each answer lands on the kind it names (decision 0166).
+        let with_models: Vec<String> = kinds
+            .iter()
+            .filter(|kind| kind.model.is_some())
+            .map(|kind| kind.id.clone())
+            .collect();
         self.emit(StoreUpdate::AgentKindChatResync(kind_chats(&kinds)));
         self.emit(StoreUpdate::AgentKindsResync(kinds));
+        for kind in &with_models {
+            model_listings::refresh_in_background(client, kind, &self.updates);
+        }
         let read_extensions = extensions::read(client, &self.extension_reads).await?;
         self.emit(StoreUpdate::Extensions(read_extensions));
         // A service without `config.list` refuses it; the settings the store holds stay as they were.
@@ -1235,6 +1269,9 @@ impl Link {
                                     &self.accounts_order,
                                 );
                             }
+                            Some(Command::AgentModels(command)) => {
+                                model_listings::spawn_call(client, command, &self.updates);
+                            }
                             Some(Command::Chat(ChatCommand::Watch { session })) => {
                                 chat_watches.start(
                                     client,
@@ -1301,6 +1338,7 @@ impl Link {
             // model choice shows its versioned label (decision 0166, amendment).
             TOPIC_ACCOUNTS_CHANGED => {
                 accounts::refresh_in_background(client, &id, &self.updates, &self.accounts_order);
+                model_listings::refresh_in_background(client, &id, &self.updates);
                 agents::list_kinds(client).await.map(|kinds| {
                     self.emit(StoreUpdate::AgentKindChatResync(kind_chats(&kinds)));
                     StoreUpdate::AgentKindsResync(kinds)
@@ -1504,6 +1542,19 @@ fn spawn_call(
                     .map_err(|error| Refusal::from(&error))
                     .inspect(|list| {
                         let _ = updates.send(StoreUpdate::UsageResync(list.clone()));
+                    });
+                let _ = reply.send(result);
+            });
+        }
+        Command::Tools { refresh, reply } => {
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                let result = client
+                    .service_tools(refresh)
+                    .await
+                    .map_err(|error| Refusal::from(&error))
+                    .inspect(|list| {
+                        let _ = updates.send(StoreUpdate::ToolsResync(list.clone()));
                     });
                 let _ = reply.send(result);
             });
@@ -1734,6 +1785,7 @@ fn spawn_call(
         | Command::Secret(_)
         | Command::HostedServices { .. }
         | Command::Account(_)
+        | Command::AgentModels(_)
         | Command::RetryNow => {}
         other => git::spawn(&client, other, updates, freshness),
     }
@@ -1858,6 +1910,7 @@ fn refuse_while_down(command: Command) {
             hosted_services::refuse_while_down(command, refusal);
         }
         Command::Account(command) => accounts::refuse_while_down(command, refusal),
+        Command::AgentModels(command) => model_listings::refuse_while_down(command, refusal),
         Command::AgentQueue(command) => agent_queue::refuse_while_down(command, refusal),
         Command::Chat(command) => chat::refuse_while_down(command, refusal),
         other => git::refuse(other, refusal),

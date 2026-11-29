@@ -16,6 +16,7 @@ use gpui::{
     SharedString, Subscription, Task, Window, actions,
 };
 
+use crate::components::agent_icon::AgentKind;
 use crate::components::menu::MenuView;
 use crate::components::model_picker::{
     AgentOption, Choice, ModelPicker, ModelPickerAction, ModelPickerEvent, PickerState, RowRef,
@@ -93,6 +94,8 @@ pub enum ComposerEvent {
     Resume,
     /// The user pressed "Open Marketplace" in a picker with no agent installed.
     OpenMarketplace,
+    /// The user asked for an agent's models to be read again.
+    RefreshModels(AgentKind),
     /// Files dropped on the composer.
     DroppedFiles(Vec<PathBuf>),
 }
@@ -235,6 +238,9 @@ impl Composer {
                 picker,
                 |_, _, action: &ModelPickerAction, cx| match action {
                     ModelPickerAction::OpenMarketplace => cx.emit(ComposerEvent::OpenMarketplace),
+                    ModelPickerAction::RefreshModels(agent) => {
+                        cx.emit(ComposerEvent::RefreshModels(*agent));
+                    }
                 },
             ),
         ]
@@ -584,6 +590,7 @@ mod tests {
                 availability: AgentAvailability::Ready,
                 list: ModelList::Loaded,
                 brand: None,
+                listing_reason: None,
                 models: vec![ModelOption {
                     id: "opus".into(),
                     name: "Opus 5.5".into(),
@@ -912,6 +919,7 @@ mod tests {
             availability: AgentAvailability::Ready,
             list: ModelList::Loaded,
             brand: None,
+            listing_reason: None,
             models: vec![ModelOption {
                 id: model.into(),
                 name: model.into(),

@@ -6,6 +6,7 @@ import type * as Rust from '../generated/massorca_client_ffi';
 import { toException } from './native-errors';
 import {
   agentEvent,
+  agentSessionSummary,
   botSummary,
   gitEvent,
   gitStatusSummary,
@@ -28,6 +29,7 @@ import {
 } from './native-shapes';
 import type {
   AgentEvent,
+  AgentSessionSummary,
   BotSummary,
   GitEvent,
   GitStatusSummary,
@@ -131,6 +133,14 @@ class NativeHost implements Host {
 
   watchAgents(workspace?: string): Watch<AgentEvent> {
     return guard(() => new NativeWatch<RustAgentEvent, AgentEvent>(this.host.watchAgents(workspace), agentEvent));
+  }
+
+  agentSessions(workspace?: string): Promise<AgentSessionSummary[]> {
+    return guardAsync(async () => (await this.host.agentSessions(workspace)).map(agentSessionSummary));
+  }
+
+  agentSession(session: string): Promise<AgentSessionSummary> {
+    return guardAsync(async () => agentSessionSummary(await this.host.agentSession(session)));
   }
 
   attachTerminal(terminal: string, cols: number, rows: number): Promise<TerminalView> {

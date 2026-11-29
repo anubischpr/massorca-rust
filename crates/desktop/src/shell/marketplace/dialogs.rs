@@ -224,7 +224,7 @@ fn manual_command(index: usize, command: String, cx: &App) -> AnyElement {
 }
 
 /// Show details: a ghost toggle, collapsed by default, and the technical lines under it when open.
-fn details(
+pub(in crate::shell) fn details(
     id: &'static str,
     open: bool,
     lines: Vec<String>,

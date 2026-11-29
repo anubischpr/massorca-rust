@@ -1,6 +1,7 @@
-# Screens 1, 2, 4, 5 and 6 of the Android app (decision 0080, task A11), run by the android-emulator job in ci.yml against a
-# massorca service on the runner, which the emulator reaches at 10.0.2.2. The job makes the pairing offer, starts one
-# shell in the e2e-folder workspace and makes the e2e-team routine (scripts/ci/start-massorca-service.sh).
+# Screens 1, 2, 4, 5, 6 and 7 of the Android app (decision 0080, task A11; M-SE-02 and M-SE-03), run by the android-emulator
+# job in ci.yml against a massorca service on the runner, which the emulator reaches at 10.0.2.2. The job makes the pairing
+# offer, starts one shell in the e2e-folder workspace, makes the e2e-team routine and starts one agent session in the
+# e2e-agent workspace (scripts/ci/start-massorca-service.sh).
 # MASSORCA_PAIRING_OFFER is passed with -e and is never printed.
 appId: dev.massorca.app
 ---
@@ -65,4 +66,26 @@ appId: dev.massorca.app
 - pressKey: Enter
 - extendedWaitUntil:
     visible: ".*marker6.*"
+    timeout: 60000
+# Screen 7: the e2e-agent workspace has a session, so its row opens that session (M-SE-02), read only: the pill counts one
+# session, and the shell's prompt shows on its terminal with no input. The pill opens the Sessions sheet (M-SE-03), which
+# lists the session and draws Resume an earlier session and New session disabled.
+- back
+- back
+- tapOn: "^e2e-agent$"
+- extendedWaitUntil:
+    visible: "Session 1 of 1.*"
+    timeout: 60000
+- extendedWaitUntil:
+    visible: '.*\$.*'
+    timeout: 120000
+- assertNotVisible:
+    id: "terminal-input"
+- tapOn:
+    id: "session-pill"
+- extendedWaitUntil:
+    visible: "Resume an earlier session"
+    timeout: 60000
+- extendedWaitUntil:
+    visible: "e2e-session.*"
     timeout: 60000
