@@ -102,8 +102,7 @@ fn start(
             agents.prompt(&session, &automation.prompt, false)?;
             return Ok((session, workspace.id, None, None));
         }
-        Previous::Ended(session) => Some(session),
-        Previous::None => None,
+        previous => previous.fallback().map(str::to_owned),
     };
     let args = launch_args(automation, &workspace, &project)?;
     let session = agents.start(

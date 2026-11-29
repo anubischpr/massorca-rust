@@ -6,6 +6,7 @@ use std::path::{Component, Path};
 
 use massorca_core_agents::Agents;
 use massorca_core_store::{AutomationRow, Store, destination};
+use massorca_protocol::methods::agents::AgentSession;
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::{ErrorBody, codes};
 
@@ -25,6 +26,12 @@ const MAX_ARG_CHARS: usize = 512;
 pub(super) const SESSION_GONE: Refusal = Refusal {
     code: codes::AUTOMATION_SESSION_GONE,
     sentence: "The session this automation reuses has ended, so the run did not start.",
+};
+
+/// A run whose reused session no longer matches its destination or agent, with no fresh session to start instead.
+pub(super) const SESSION_UNFIT: Refusal = Refusal {
+    code: codes::AUTOMATION_REUSE_INVALID,
+    sentence: "The session this automation reuses no longer matches its destination or agent, so the run did not start.",
 };
 
 /// Checks the extra arguments for `kind`, and returns them as the JSON text the store keeps; `None` when there are none.
@@ -169,8 +176,9 @@ pub(super) fn check_reuse(
     Ok(())
 }
 
-/// The session a reusing automation's newest run used, and what the host can say about it. Loss of contact is never
-/// read as an end: a session the host cannot prove either way is `Live`, and the prompt decides.
+/// The session a reusing automation's newest run used, judged against the automation as it is now. Loss of contact is
+/// never read as an end: a session the host cannot prove either way is `Live`, and the prompt decides. A session the host
+/// cannot read fails the run, since its kind and workspace cannot be checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Previous {
     /// No earlier run has a session, or the automation does not reuse one.
@@ -178,6 +186,18 @@ pub(super) enum Previous {
     Live(String),
     /// The session exited, or the agents domain no longer knows it.
     Ended(String),
+    /// The session still runs, but the automation's destination workspace or agent kind changed since it started.
+    Unfit(String),
+}
+
+impl Previous {
+    /// The session a fresh run starts after, when the session cannot take its prompt.
+    pub(super) fn fallback(&self) -> Option<&str> {
+        match self {
+            Self::Ended(session) | Self::Unfit(session) => Some(session.as_str()),
+            Self::None | Self::Live(_) => None,
+        }
+    }
 }
 
 pub(super) fn previous_session(
@@ -194,19 +214,38 @@ pub(super) fn previous_session(
     else {
         return Ok(Previous::None);
     };
-    Ok(match agents.show(&session) {
-        Ok(view) if view.execution.state == TerminalState::Exited => Previous::Ended(session),
-        Ok(_) => Previous::Live(session),
-        Err(error) if error.code == codes::AGENT_NOT_FOUND => Previous::Ended(session),
-        Err(_) => Previous::Live(session),
-    })
+    match agents.show(&session) {
+        Ok(view) => Ok(judge(row, session, &view)),
+        Err(error) if error.code == codes::AGENT_NOT_FOUND => Ok(Previous::Ended(session)),
+        Err(error) => Err(error.into()),
+    }
 }
 
-/// A run that would reuse an ended session starts a fresh one when it has an existing workspace to start in. Only when
-/// there is none is the run refused, with `automation.session_gone`.
+/// Judges a reused session from its view: ended when it exited, unfit when the automation's destination workspace or
+/// agent kind is no longer the session's, and otherwise live.
+fn judge(row: &AutomationRow, session: String, view: &AgentSession) -> Previous {
+    if view.execution.state == TerminalState::Exited {
+        Previous::Ended(session)
+    } else if fits(row, view) {
+        Previous::Live(session)
+    } else {
+        Previous::Unfit(session)
+    }
+}
+
+/// Whether a reused session runs where the automation now runs, as the agent kind it now names.
+fn fits(row: &AutomationRow, view: &AgentSession) -> bool {
+    row.destination == destination::EXISTING_WORKSPACE
+        && row.destination_workspace_id.as_deref() == Some(view.workspace_id.as_str())
+        && view.kind == row.agent_kind
+}
+
+/// A run whose reused session cannot take its prompt starts a fresh one when it has an existing workspace to start in.
+/// Only when there is none is the run refused, before its row is written.
 pub(super) fn gate(previous: &Previous, row: &AutomationRow) -> Option<Refusal> {
     match previous {
         Previous::Ended(_) if !fallback_possible(row) => Some(SESSION_GONE),
+        Previous::Unfit(_) if !fallback_possible(row) => Some(SESSION_UNFIT),
         _ => None,
     }
 }
@@ -236,13 +275,16 @@ fn reuse_invalid(message: impl Into<String>) -> ErrorBody {
 
 #[cfg(test)]
 mod tests {
-    use massorca_core_store::{AutomationRow, destination};
-    use massorca_protocol::codes;
-
     use std::path::Path;
 
+    use massorca_core_store::{AutomationRow, destination};
+    use massorca_protocol::codes;
+    use massorca_protocol::methods::agents::{AgentSession, Execution};
+    use massorca_protocol::methods::terminals::TerminalState;
+
     use super::{
-        Previous, SESSION_GONE, check_add_dirs, check_extra_args, check_reuse, gate, stored_args,
+        Previous, SESSION_GONE, SESSION_UNFIT, check_add_dirs, check_extra_args, check_reuse, gate,
+        judge, stored_args,
     };
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -393,5 +435,87 @@ mod tests {
             &workspace,
             &project
         ));
+    }
+
+    fn session(kind: &str, workspace: &str, state: TerminalState) -> AgentSession {
+        AgentSession {
+            id: "s".to_owned(),
+            kind: kind.to_owned(),
+            workspace_id: workspace.to_owned(),
+            created_at_ms: 1,
+            execution: Execution {
+                state,
+                ..Execution::default()
+            },
+            ..AgentSession::default()
+        }
+    }
+
+    /// A claude automation that reuses a session in `workspace`.
+    fn reusing_in(workspace: &str) -> AutomationRow {
+        AutomationRow {
+            agent_kind: "claude".to_owned(),
+            destination: destination::EXISTING_WORKSPACE.to_owned(),
+            destination_workspace_id: Some(workspace.to_owned()),
+            reuse_session: true,
+            ..AutomationRow::default()
+        }
+    }
+
+    #[test]
+    fn a_session_of_another_kind_or_workspace_is_unfit_and_a_matching_one_is_live() {
+        let row = reusing_in("ws-1");
+        let judged = |view: &AgentSession| judge(&row, "s".to_owned(), view);
+        assert_eq!(
+            judged(&session("claude", "ws-1", TerminalState::Live)),
+            Previous::Live("s".to_owned())
+        );
+        assert_eq!(
+            judged(&session("codex", "ws-1", TerminalState::Live)),
+            Previous::Unfit("s".to_owned())
+        );
+        assert_eq!(
+            judged(&session("claude", "ws-2", TerminalState::Live)),
+            Previous::Unfit("s".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_exited_session_is_ended_even_when_it_no_longer_fits() {
+        let row = reusing_in("ws-1");
+        let view = session("codex", "ws-2", TerminalState::Exited);
+        assert_eq!(
+            judge(&row, "s".to_owned(), &view),
+            Previous::Ended("s".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_unverifiable_session_that_fits_stays_live_and_the_prompt_decides() {
+        let row = reusing_in("ws-1");
+        let view = session("claude", "ws-1", TerminalState::Unverifiable);
+        assert_eq!(
+            judge(&row, "s".to_owned(), &view),
+            Previous::Live("s".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_unfit_session_refuses_the_run_only_when_there_is_no_workspace_to_fall_back_to() {
+        let mut row = reusing_in("ws-1");
+        assert_eq!(gate(&Previous::Unfit("s".to_owned()), &row), None);
+        row.destination_workspace_id = None;
+        assert_eq!(
+            gate(&Previous::Unfit("s".to_owned()), &row),
+            Some(SESSION_UNFIT)
+        );
+    }
+
+    #[test]
+    fn a_fallback_names_the_session_the_fresh_run_started_after() {
+        assert_eq!(Previous::Ended("a".to_owned()).fallback(), Some("a"));
+        assert_eq!(Previous::Unfit("b".to_owned()).fallback(), Some("b"));
+        assert_eq!(Previous::Live("c".to_owned()).fallback(), None);
+        assert_eq!(Previous::None.fallback(), None);
     }
 }
