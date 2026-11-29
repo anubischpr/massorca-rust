@@ -4,7 +4,7 @@
 
 use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px};
 use massorca_protocol::methods::usage::{
-    AccountUsage, UsageList, UsageState, UsageWindow, WindowKind,
+    AccountUsage, UsageList, UsageParams, UsageState, UsageWindow, WindowKind,
 };
 use massorca_ui::tokens::{
     DURATION_BASE, DURATION_TOOLTIP_DELAY, SIZE_RAIL_BUTTON, SIZE_USAGE_RING, SPACE_2, SPACE_3,
@@ -12,7 +12,7 @@ use massorca_ui::tokens::{
 
 use super::service_tests::{Rig, click, draw, rig};
 use crate::model::usage::now_ms;
-use crate::service::StoreUpdate;
+use crate::service::{Command, StoreUpdate};
 
 const HOUR: i64 = 3_600_000;
 
@@ -281,5 +281,79 @@ fn the_popover_top_lines_up_with_the_top_of_the_ring(cx: &mut TestAppContext) {
         f32::from(panel.origin.y),
         ring_top,
         "the panel's top edge lines up with the ring's top edge, 2 px below the item's"
+    );
+}
+
+#[gpui::test]
+fn the_refresh_button_asks_the_service_to_read_the_ring_account_again(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let usage = UsageList::on(vec![reading("claude", "a-1", "work", 62.0)]);
+    offer_usage(&rig, cx, true, Some(usage));
+    open_first_popover(cx);
+    click(cx, "icon-button:usage-refresh-0");
+    let Some(Command::UsageRefresh { params, .. }) = rig.script.next() else {
+        panic!("a usage.refresh call was expected");
+    };
+    assert_eq!(
+        params,
+        UsageParams {
+            kind: Some("claude".into()),
+            account: Some("a-1".into()),
+        }
+    );
+}
+
+#[gpui::test]
+fn a_refresh_that_runs_blocks_a_second_one(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let usage = UsageList::on(vec![reading("claude", "a-1", "work", 62.0)]);
+    offer_usage(&rig, cx, true, Some(usage));
+    open_first_popover(cx);
+    click(cx, "icon-button:usage-refresh-0");
+    // Kept, so the service has not answered the first refresh and the ring stays busy.
+    let first = rig.script.next();
+    assert!(
+        matches!(first, Some(Command::UsageRefresh { .. })),
+        "the first refresh is asked"
+    );
+    click(cx, "icon-button:usage-refresh-0");
+    assert!(
+        rig.script.next().is_none(),
+        "a busy refresh button asks for nothing"
+    );
+}
+
+#[gpui::test]
+fn the_refresh_button_is_busy_while_the_first_reading_loads(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    offer_usage(&rig, cx, true, None);
+    open_first_popover(cx);
+    click(cx, "icon-button:usage-refresh-0");
+    assert!(
+        rig.script.next().is_none(),
+        "a busy refresh button asks for nothing"
+    );
+}
+
+#[gpui::test]
+fn the_refresh_button_is_enabled_again_once_the_service_answers(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let usage = UsageList::on(vec![reading("claude", "a-1", "work", 62.0)]);
+    offer_usage(&rig, cx, true, Some(usage.clone()));
+    open_first_popover(cx);
+    click(cx, "icon-button:usage-refresh-0");
+    let Some(Command::UsageRefresh { reply, .. }) = rig.script.next() else {
+        panic!("a usage.refresh call was expected");
+    };
+    assert!(
+        reply.send(Ok(usage)).is_ok(),
+        "the refresh is still waiting"
+    );
+    cx.run_until_parked();
+    draw(cx);
+    click(cx, "icon-button:usage-refresh-0");
+    assert!(
+        matches!(rig.script.next(), Some(Command::UsageRefresh { .. })),
+        "the button asks again once the service has answered"
     );
 }

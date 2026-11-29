@@ -238,12 +238,13 @@ fn rail_item(
         RailItem::Usage(position) => {
             let usage = &model.snapshot().usage[position];
             let popover = usage_popover_state(model, position);
+            let refreshing = model.usage_refreshing(usage.account.as_ref());
             let focus = RingFocus {
                 ring: handle,
                 link: &state.usage_link,
                 tab_stop,
             };
-            usage_ring(usage, position, popover, focus, shell, theme)
+            usage_ring(usage, position, popover, refreshing, focus, shell, theme)
         }
     }
 }

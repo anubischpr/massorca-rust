@@ -4,12 +4,16 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Div, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Role,
+    AnyElement, App, Context, Div, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Role,
     SharedString, Styled, WeakEntity, div, prelude::*, px,
 };
+use massorca_protocol::methods::usage::UsageParams;
 use massorca_ui::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
+use massorca_ui::components::button::ButtonSize;
+use massorca_ui::components::icon_button::IconButton;
 use massorca_ui::components::popover::{Popover, PopoverPlacement, PopoverVariant, PopoverWidth};
 use massorca_ui::components::skeleton::{LineWidth, Skeleton};
+use massorca_ui::components::tooltip::TooltipTrigger;
 use massorca_ui::components::usage_ring::{
     UsageReading, UsageRing, UsageSlot, arc_color, usage_bar, usage_level, usage_name,
 };
@@ -22,7 +26,7 @@ use massorca_ui::tokens::{
 use massorca_ui::{IconName, TextStyled, Theme};
 
 use super::{Shell, change};
-use crate::model::shell::{UsageModel, UsageStatus, UsageWindowLine};
+use crate::model::shell::{UsageAccount, UsageModel, UsageStatus, UsageWindowLine};
 use crate::model::shell_state::ShellModel;
 
 /// The most bars a popover draws; the rest are counted on one line (A102).
@@ -32,6 +36,10 @@ const LOADING_LABEL_WIDTH: f32 = 96.0;
 const LOADING_RESET_WIDTH: f32 = 120.0;
 /// How far the ring's top edge sits below its item's: the 32 px ring is centred in the 36 px item (A102).
 const RING_TOP_INSET: f32 = (SIZE_RAIL_BUTTON - SIZE_USAGE_RING) / 2.0;
+/// The refresh button's name and tooltip (A104).
+const REFRESH_LABEL: &str = "Refresh usage";
+/// The footer's reading while a refresh runs over a shown reading (A104).
+const CHECKING_LABEL: &str = "Checking...";
 
 /// Whether a ring's popover is open, and how: opened by hover (it closes when the pointer leaves both the ring and the
 /// popover), or pinned by a click or a key (it stays until a second click, a click outside or Escape).
@@ -67,6 +75,7 @@ pub(super) fn usage_ring(
     usage: &UsageModel,
     position: usize,
     popover: UsagePopoverState,
+    refreshing: bool,
     focus: RingFocus<'_>,
     shell: &WeakEntity<Shell>,
     theme: &Theme,
@@ -165,7 +174,7 @@ pub(super) fn usage_ring(
             }
         })
         .child(usage_popover_body(
-            usage, position, shell, focus.link, theme,
+            usage, position, refreshing, shell, focus.link, theme,
         ))
         .into_any_element()
 }
@@ -194,6 +203,7 @@ fn after_delay(
 fn usage_popover_body(
     usage: &UsageModel,
     position: usize,
+    refreshing: bool,
     shell: &WeakEntity<Shell>,
     link: &FocusHandle,
     theme: &Theme,
@@ -230,8 +240,10 @@ fn usage_popover_body(
         | UsageStatus::NeedsNewerService
         | UsageStatus::Failed => None,
     };
+    let refresh = refresh_button(usage, position, refreshing, shell);
     body.child(popover_footer(
-        checked,
+        footer_reading(checked, refreshing),
+        refresh,
         "Open usage page",
         position,
         link,
@@ -384,10 +396,11 @@ fn error_row(theme: &Theme) -> impl IntoElement {
         .child(div().flex_1().min_w_0().child("Could not read usage."))
 }
 
-/// The footer (A102): the age of the reading, or the last known state, at the start, and the link at the trailing edge.
+/// The footer (A102, A104): the age of the reading and the refresh button at the start, and the link at the trailing edge.
 /// The link can take focus, and Tab out of it closes the popover.
 fn popover_footer(
-    checked: Option<String>,
+    reading: Option<String>,
+    refresh: impl IntoElement,
     link_label: &'static str,
     position: usize,
     link: &FocusHandle,
@@ -405,11 +418,19 @@ fn popover_footer(
         .border_color(theme.palette.border.subtle)
         .child(
             div()
+                .flex()
+                .items_center()
+                .gap(px(SPACE_1))
                 .min_w_0()
-                .truncate()
-                .text_style(TYPE_CAPTION)
-                .text_color(theme.palette.text.tertiary)
-                .child(checked.unwrap_or_default()),
+                .children(reading.map(|reading| {
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(theme.palette.text.tertiary)
+                        .child(reading)
+                }))
+                .child(refresh),
         )
         .child(
             div()
@@ -428,6 +449,81 @@ fn popover_footer(
                 })
                 .child(link_label),
         )
+}
+
+/// The refresh button after the reading (A104): a compact icon button, busy while the first reading loads or a refresh runs,
+/// with its name as the tooltip.
+fn refresh_button(
+    usage: &UsageModel,
+    position: usize,
+    refreshing: bool,
+    shell: &WeakEntity<Shell>,
+) -> impl IntoElement {
+    let busy = refresh_busy(usage.status, refreshing);
+    let account = usage.account.clone();
+    let shell = shell.clone();
+    let button = IconButton::new(
+        SharedString::from(format!("usage-refresh-{position}")),
+        IconName::RefreshCw,
+        REFRESH_LABEL,
+    )
+    .size(ButtonSize::Compact)
+    .loading(busy)
+    .disabled(busy)
+    .on_click(move |_, cx| {
+        let account = account.clone();
+        let _ = shell.update(cx, |shell, cx| shell.refresh_usage(account, cx));
+    });
+    TooltipTrigger::new(
+        SharedString::from(format!("usage-refresh-tip-{position}")),
+        REFRESH_LABEL,
+        button,
+    )
+}
+
+/// The account a refresh names: the ring's own, or every account for a ring that is not one (A104).
+fn refresh_params(account: Option<&UsageAccount>) -> UsageParams {
+    match account {
+        Some(account) => UsageParams {
+            kind: Some(account.kind.clone()),
+            account: Some(account.account.clone()),
+        },
+        None => UsageParams::default(),
+    }
+}
+
+/// Whether a ring's refresh button is busy: while its first reading loads, and while a refresh runs (A104).
+fn refresh_busy(status: UsageStatus, refreshing: bool) -> bool {
+    refreshing || status == UsageStatus::Loading
+}
+
+/// The footer's reading: the age, or "Checking..." in its place while a refresh runs over a shown age (A104).
+fn footer_reading(checked: Option<String>, refreshing: bool) -> Option<String> {
+    match checked {
+        Some(_) if refreshing => Some(CHECKING_LABEL.to_owned()),
+        checked => checked,
+    }
+}
+
+impl Shell {
+    /// Asks the service to read a ring's account again, or every account for a ring that is not one. The ring stays busy
+    /// until the service answers, and the store takes the readings the answer carries (A104).
+    pub(super) fn refresh_usage(&mut self, account: Option<UsageAccount>, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let params = refresh_params(account.as_ref());
+        self.model.start_usage_refresh(account.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let _ = service.usage_refresh(params).await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.model.finish_usage_refresh(account.as_ref());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 /// A line of body text in `body-sm` `text.secondary`.
@@ -456,5 +552,50 @@ fn usage_reading(status: UsageStatus) -> UsageReading {
         UsageStatus::NotReported => UsageReading::NotReported,
         UsageStatus::Unavailable | UsageStatus::NeedsNewerService => UsageReading::Unavailable,
         UsageStatus::Failed => UsageReading::Failed { last: None },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account() -> UsageAccount {
+        UsageAccount {
+            kind: "claude".into(),
+            account: "a-1".into(),
+        }
+    }
+
+    #[test]
+    fn a_refresh_names_the_ring_account_and_a_ring_that_is_not_one_names_no_account() {
+        assert_eq!(
+            refresh_params(Some(&account())),
+            UsageParams {
+                kind: Some("claude".into()),
+                account: Some("a-1".into()),
+            }
+        );
+        assert_eq!(refresh_params(None), UsageParams::default());
+    }
+
+    #[test]
+    fn a_refresh_button_is_busy_while_the_first_reading_loads_or_a_refresh_runs() {
+        assert!(refresh_busy(UsageStatus::Loading, false));
+        assert!(refresh_busy(UsageStatus::Percent(40), true));
+        assert!(!refresh_busy(UsageStatus::Percent(40), false));
+        assert!(!refresh_busy(UsageStatus::Failed, false));
+    }
+
+    #[test]
+    fn the_footer_reads_checking_in_place_of_the_age_while_a_shown_reading_refreshes() {
+        assert_eq!(
+            footer_reading(Some("Checked 3 min ago".into()), true),
+            Some("Checking...".into())
+        );
+        assert_eq!(
+            footer_reading(Some("Checked 3 min ago".into()), false),
+            Some("Checked 3 min ago".into())
+        );
+        assert_eq!(footer_reading(None, true), None);
     }
 }

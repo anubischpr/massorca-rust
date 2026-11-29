@@ -11,7 +11,7 @@ use super::preflight::PreflightNotice;
 use super::region_cycle::Zone;
 use super::regions::{Placement, Region, RegionState};
 use super::remote_sessions::{RemoteSessions, remote_row, session_tree_rows};
-use super::shell::{SessionRow, ShellSnapshot, find_session};
+use super::shell::{SessionRow, ShellSnapshot, UsageAccount, find_session};
 use super::sidebar::{SidebarContent, TreeRow, sidebar_content};
 use super::status_items::{StatusItem, StatusItemVisibility};
 use super::teams::{TeamPage, TeamsSidebar, TeamsState, teams_sidebar};
@@ -58,6 +58,8 @@ pub struct ShellModel {
     /// The usage ring under the pointer, and whether the pointer is over the open popover (A102).
     usage_hover: Option<usize>,
     usage_panel_hover: bool,
+    /// The usage refreshes the service has not answered yet, by the account each ring reads (`None` for a ring that is not one).
+    usage_refreshing: Vec<Option<UsageAccount>>,
     /// The Status bar items this window hides.
     status_items: StatusItemVisibility,
     /// The commands and workspaces the palette ran last, for its Recent rows.
@@ -94,6 +96,7 @@ impl ShellModel {
             usage_pinned: false,
             usage_hover: None,
             usage_panel_hover: false,
+            usage_refreshing: Vec::new(),
             status_items: StatusItemVisibility::default(),
             recent: RecentActions::default(),
             selected_workspace: None,
@@ -569,6 +572,26 @@ impl ShellModel {
     /// The pointer entering or leaving the open popover.
     pub fn hover_usage_panel(&mut self, hovered: bool) {
         self.usage_panel_hover = hovered;
+    }
+
+    /// Whether a refresh of this ring's account is waiting for the service (A104).
+    pub fn usage_refreshing(&self, account: Option<&UsageAccount>) -> bool {
+        self.usage_refreshing
+            .iter()
+            .any(|pending| pending.as_ref() == account)
+    }
+
+    /// A refresh of this ring's account was asked for: the ring shows busy until the service answers (A104).
+    pub fn start_usage_refresh(&mut self, account: Option<UsageAccount>) {
+        if !self.usage_refreshing(account.as_ref()) {
+            self.usage_refreshing.push(account);
+        }
+    }
+
+    /// The service answered the refresh of this ring's account (A104).
+    pub fn finish_usage_refresh(&mut self, account: Option<&UsageAccount>) {
+        self.usage_refreshing
+            .retain(|pending| pending.as_ref() != account);
     }
 
     /// After the tooltip delay: a ring still hovered opens its popover, replacing any other, unless it is already open
