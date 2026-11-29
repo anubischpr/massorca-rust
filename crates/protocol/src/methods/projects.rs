@@ -63,7 +63,8 @@ pub struct ProjectSetBaseParams {
     pub base: Option<String>,
 }
 
-/// Params of `project.update`. An absent `icon` keeps the icon, `null` clears it and an icon sets it.
+/// Params of `project.update`. An absent `icon` keeps the icon, `null` clears it and an icon sets it. `refresh_icon` re-runs
+/// icon detection instead (capability `project-icon-refresh/1`, decision 0182); a user-set icon is kept either way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectUpdateParams {
     /// Selected as `project.show` selects: id, then exact name, then path.
@@ -74,6 +75,8 @@ pub struct ProjectUpdateParams {
         deserialize_with = "present_icon"
     )]
     pub icon: Option<Option<ProjectIcon>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh_icon: bool,
 }
 
 /// Params of `project.remove`. Selects by id, then exact name, then path.
@@ -146,6 +149,9 @@ pub enum ProjectIcon {
     Image {
         src: String,
         source: ProjectIconSource,
+        /// `avatar` for the GitHub owner's avatar, which is a `file` icon too (decision 0182); absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<IconOrigin>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
@@ -209,6 +215,20 @@ impl IconColor {
 pub enum ProjectIconSource {
     Upload,
     File,
+    /// A source from a newer peer that this build does not know; never sent by this build, refused by validation.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a `file` image icon was taken from, beyond its source: the GitHub owner's avatar (decision 0182). Absent for an
+/// icon detected in the repository's files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IconOrigin {
+    Avatar,
+    /// An origin from a newer peer that this build does not know; never sent by this build, refused by validation.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Largest image an icon carries, before base64 encoding.
@@ -271,12 +291,19 @@ impl ProjectIcon {
                     Ok(Self::Emoji { emoji })
                 }
             }
-            Self::Image { src, source, label } => {
+            Self::Image {
+                src,
+                source,
+                origin,
+                label,
+            } => {
                 let src = src.trim().to_owned();
                 check_image_src(&src, source)?;
+                check_image_origin(source, origin)?;
                 Ok(Self::Image {
                     src,
                     source,
+                    origin,
                     label: clean_label(label),
                 })
             }
@@ -289,19 +316,36 @@ impl ProjectIcon {
         bytes: &[u8],
         label: Option<String>,
     ) -> Result<Self, String> {
-        let format = ImageFormat::sniff(bytes)
-            .ok_or_else(|| "the file is not a PNG or WebP image".to_owned())?;
-        if source == ProjectIconSource::Upload && format != ImageFormat::Png {
-            return Err("an uploaded icon must be a PNG".to_owned());
-        }
-        if bytes.len() > MAX_PROJECT_ICON_IMAGE_BYTES {
-            return Err("the image is larger than 256 KiB".to_owned());
-        }
+        let src = image_data_uri(source, bytes)?;
         Ok(Self::Image {
-            src: format!("{}{}", format.data_url_prefix(), STANDARD.encode(bytes)),
+            src,
             source,
+            origin: None,
             label: clean_label(label),
         })
+    }
+
+    /// The GitHub owner's avatar as a `file` icon with origin `avatar`, from the bytes of a PNG or WebP (decision 0182).
+    pub fn avatar_from_bytes(bytes: &[u8], label: Option<String>) -> Result<Self, String> {
+        let src = image_data_uri(ProjectIconSource::File, bytes)?;
+        Ok(Self::Image {
+            src,
+            source: ProjectIconSource::File,
+            origin: Some(IconOrigin::Avatar),
+            label: clean_label(label),
+        })
+    }
+
+    /// Whether the icon was detected rather than set by its owner: a `file` icon, which an avatar is too. Only these a
+    /// refresh replaces.
+    pub fn is_detected(&self) -> bool {
+        matches!(
+            self,
+            Self::Image {
+                source: ProjectIconSource::File,
+                ..
+            }
+        )
     }
 
     /// The JSON a project row keeps for this icon.
@@ -340,14 +384,47 @@ fn clean_label(label: Option<String>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+/// The base64 data URI of PNG or WebP `bytes` for an image icon of `source`, within the size limit.
+fn image_data_uri(source: ProjectIconSource, bytes: &[u8]) -> Result<String, String> {
+    let format = ImageFormat::sniff(bytes)
+        .ok_or_else(|| "the file is not a PNG or WebP image".to_owned())?;
+    if source == ProjectIconSource::Upload && format != ImageFormat::Png {
+        return Err("an uploaded icon must be a PNG".to_owned());
+    }
+    if bytes.len() > MAX_PROJECT_ICON_IMAGE_BYTES {
+        return Err("the image is larger than 256 KiB".to_owned());
+    }
+    Ok(format!(
+        "{}{}",
+        format.data_url_prefix(),
+        STANDARD.encode(bytes)
+    ))
+}
+
+/// An avatar origin is only ever a `file` icon, and an origin this build does not know is refused.
+fn check_image_origin(source: ProjectIconSource, origin: Option<IconOrigin>) -> Result<(), String> {
+    match origin {
+        None => Ok(()),
+        Some(IconOrigin::Avatar) if source == ProjectIconSource::File => Ok(()),
+        Some(IconOrigin::Avatar) => Err("an avatar icon is a file icon".to_owned()),
+        Some(IconOrigin::Unknown) => {
+            Err("the icon's origin is not one this build knows".to_owned())
+        }
+    }
+}
+
 /// Checks that `src` is a base64 data URI of an image format `source` accepts, within the size limits.
 fn check_image_src(src: &str, source: ProjectIconSource) -> Result<(), String> {
+    if source == ProjectIconSource::Unknown {
+        return Err("the image icon's source is not one this build knows".to_owned());
+    }
     if src.len() > MAX_PROJECT_ICON_DATA_URL_LENGTH {
         return Err("the image icon is larger than 400 KiB as a data URI".to_owned());
     }
     let accepted: &[ImageFormat] = match source {
         ProjectIconSource::Upload => &[ImageFormat::Png],
         ProjectIconSource::File => &[ImageFormat::Png, ImageFormat::Webp],
+        ProjectIconSource::Unknown => &[],
     };
     let (format, payload) = accepted
         .iter()
