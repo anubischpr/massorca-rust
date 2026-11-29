@@ -48,6 +48,24 @@ pub fn remote_row<'a>(
         .find_map(|(host, sessions)| find_in(&sessions.rows, id).map(|row| (host.as_str(), row)))
 }
 
+/// The name a card or an answer gives as the host that runs the work, when no paired host runs it.
+pub const THIS_PC: &str = "this PC";
+
+/// The paired host that lists session `id` among its sessions, by the host's name. `None` for a session this PC
+/// runs, which no paired host lists.
+pub fn session_host(state: &StoreState, id: &str) -> Option<String> {
+    state
+        .host_sessions
+        .iter()
+        .find(|(_, held)| held.sessions.iter().any(|listed| listed.id == id))
+        .map(|(host, _)| host.clone())
+}
+
+/// The name of the host that runs session `id`: the paired host that lists it, otherwise "this PC".
+pub fn host_label_of_session(state: &StoreState, id: &str) -> String {
+    session_host(state, id).unwrap_or_else(|| THIS_PC.to_owned())
+}
+
 fn find_in<'a>(rows: &'a [SessionRow], id: &str) -> Option<&'a SessionRow> {
     rows.iter().find_map(|row| {
         if row.id == id {
@@ -307,5 +325,22 @@ mod tests {
         let (host, row) = remote_row(&listed, "a2").expect("gpu lists it");
         assert_eq!((host, row.id.as_str()), ("gpu", "a2"));
         assert!(remote_row(&listed, "nope").is_none());
+    }
+
+    #[test]
+    fn a_session_names_the_paired_host_that_lists_it_and_this_pc_otherwise() {
+        let mut state = StoreState::default();
+        state.host_sessions.insert(
+            "gpu".to_owned(),
+            HostSessions {
+                sessions: vec![agent("a2", "w1", 1)],
+                ..HostSessions::default()
+            },
+        );
+
+        assert_eq!(session_host(&state, "a2").as_deref(), Some("gpu"));
+        assert_eq!(host_label_of_session(&state, "a2"), "gpu");
+        assert_eq!(session_host(&state, "s1"), None);
+        assert_eq!(host_label_of_session(&state, "s1"), "this PC");
     }
 }

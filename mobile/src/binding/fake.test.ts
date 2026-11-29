@@ -193,6 +193,7 @@ describe('ffi error codes', () => {
     { tag: 'HostExists', message: 'm' },
     { tag: 'HostNotFound', message: 'm' },
     { tag: 'InvalidHostName', message: 'm' },
+    { tag: 'CapabilityMissing', message: 'm', capability: '' },
     { tag: 'Storage', message: 'm' },
     { tag: 'Internal', message: 'm' },
     { tag: 'Remote', code: 'path.not_found', message: 'm' },

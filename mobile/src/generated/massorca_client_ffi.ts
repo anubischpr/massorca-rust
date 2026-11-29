@@ -162,10 +162,18 @@ export type AgentSessionSummary = {
    */
   executionState: string;
   /**
+   * The terminal the session runs in. Absent for a chat session, which has none.
+   */
+  terminalId?: string;
+  /**
    * The latest time the host recorded for the session: its newest activity or exit, else its creation. Milliseconds
    * on the host's clock.
    */
   updatedAtMs: bigint;
+  /**
+   * When the host created the session, in milliseconds on its clock.
+   */
+  createdAtMs: bigint;
 };
 
 /**
@@ -196,7 +204,9 @@ const FfiConverterTypeAgentSessionSummary = (() => {
         title: FfiConverterOptionalString.readFromCursor(c),
         activityState: FfiConverterOptionalString.readFromCursor(c),
         executionState: FfiConverterString.readFromCursor(c),
+        terminalId: FfiConverterOptionalString.readFromCursor(c),
         updatedAtMs: FfiConverterInt64.readFromCursor(c),
+        createdAtMs: FfiConverterInt64.readFromCursor(c),
       };
     }
     writeIntoCursor(value: TypeName, c: Cursor): void {
@@ -206,7 +216,9 @@ const FfiConverterTypeAgentSessionSummary = (() => {
       FfiConverterOptionalString.writeIntoCursor(value.title, c);
       FfiConverterOptionalString.writeIntoCursor(value.activityState, c);
       FfiConverterString.writeIntoCursor(value.executionState, c);
+      FfiConverterOptionalString.writeIntoCursor(value.terminalId, c);
       FfiConverterInt64.writeIntoCursor(value.updatedAtMs, c);
+      FfiConverterInt64.writeIntoCursor(value.createdAtMs, c);
     }
     allocationSize(value: TypeName): number {
       return (
@@ -216,7 +228,9 @@ const FfiConverterTypeAgentSessionSummary = (() => {
         FfiConverterOptionalString.allocationSize(value.title) +
         FfiConverterOptionalString.allocationSize(value.activityState) +
         FfiConverterString.allocationSize(value.executionState) +
-        FfiConverterInt64.allocationSize(value.updatedAtMs)
+        FfiConverterOptionalString.allocationSize(value.terminalId) +
+        FfiConverterInt64.allocationSize(value.updatedAtMs) +
+        FfiConverterInt64.allocationSize(value.createdAtMs)
       );
     }
   }
@@ -1621,6 +1635,7 @@ export enum FfiError_Tags {
   HostExists = 'HostExists',
   HostNotFound = 'HostNotFound',
   InvalidHostName = 'InvalidHostName',
+  CapabilityMissing = 'CapabilityMissing',
   Remote = 'Remote',
   Storage = 'Storage',
   Internal = 'Internal',
@@ -1947,6 +1962,50 @@ export const FfiError = (() => {
     }
   }
 
+  type CapabilityMissing__interface = {
+    tag: FfiError_Tags.CapabilityMissing;
+    inner: Readonly<{ message: string; capability: string }>;
+  };
+  /**
+   * The host does not offer what the call needs, so it needs a newer MassOrca; `capability` names what it lacks.
+   */
+  class CapabilityMissing_
+    extends UniffiError
+    implements CapabilityMissing__interface
+  {
+    /**
+     * @private
+     * This field is private and should not be used, use `tag` instead.
+     */
+    readonly [uniffiTypeNameSymbol] = 'FfiError';
+    readonly tag = FfiError_Tags.CapabilityMissing;
+    readonly inner: Readonly<{ message: string; capability: string }>;
+    constructor(inner: { message: string; capability: string }) {
+      super('FfiError', 'CapabilityMissing');
+
+      this.inner = Object.freeze(inner);
+    }
+    static new(inner: {
+      message: string;
+      capability: string;
+    }): CapabilityMissing_ {
+      return new CapabilityMissing_(inner);
+    }
+
+    static instanceOf(obj: any): obj is CapabilityMissing_ {
+      return obj.tag === FfiError_Tags.CapabilityMissing;
+    }
+    static hasInner(obj: any): obj is CapabilityMissing_ {
+      return CapabilityMissing_.instanceOf(obj);
+    }
+
+    static getInner(
+      obj: CapabilityMissing_,
+    ): Readonly<{ message: string; capability: string }> {
+      return obj.inner;
+    }
+  }
+
   type Remote__interface = {
     tag: FfiError_Tags.Remote;
     inner: Readonly<{ code: string; message: string }>;
@@ -2069,6 +2128,7 @@ export const FfiError = (() => {
     HostExists: HostExists_,
     HostNotFound: HostNotFound_,
     InvalidHostName: InvalidHostName_,
+    CapabilityMissing: CapabilityMissing_,
     Remote: Remote_,
     Storage: Storage_,
     Internal: Internal_,
@@ -2084,6 +2144,7 @@ export type FfiError = InstanceType<
     | 'HostExists'
     | 'HostNotFound'
     | 'InvalidHostName'
+    | 'CapabilityMissing'
     | 'Remote'
     | 'Storage'
     | 'Internal']
@@ -2132,15 +2193,20 @@ const FfiConverterTypeFfiError = (() => {
             message: FfiConverterString.readFromCursor(c),
           });
         case 9:
+          return new FfiError.CapabilityMissing({
+            message: FfiConverterString.readFromCursor(c),
+            capability: FfiConverterString.readFromCursor(c),
+          });
+        case 10:
           return new FfiError.Remote({
             code: FfiConverterString.readFromCursor(c),
             message: FfiConverterString.readFromCursor(c),
           });
-        case 10:
+        case 11:
           return new FfiError.Storage({
             message: FfiConverterString.readFromCursor(c),
           });
-        case 11:
+        case 12:
           return new FfiError.Internal({
             message: FfiConverterString.readFromCursor(c),
           });
@@ -2202,21 +2268,28 @@ const FfiConverterTypeFfiError = (() => {
           FfiConverterString.writeIntoCursor(inner.message, c);
           return;
         }
-        case FfiError_Tags.Remote: {
+        case FfiError_Tags.CapabilityMissing: {
           c.writeI32(9);
+          const inner = value.inner;
+          FfiConverterString.writeIntoCursor(inner.message, c);
+          FfiConverterString.writeIntoCursor(inner.capability, c);
+          return;
+        }
+        case FfiError_Tags.Remote: {
+          c.writeI32(10);
           const inner = value.inner;
           FfiConverterString.writeIntoCursor(inner.code, c);
           FfiConverterString.writeIntoCursor(inner.message, c);
           return;
         }
         case FfiError_Tags.Storage: {
-          c.writeI32(10);
+          c.writeI32(11);
           const inner = value.inner;
           FfiConverterString.writeIntoCursor(inner.message, c);
           return;
         }
         case FfiError_Tags.Internal: {
-          c.writeI32(11);
+          c.writeI32(12);
           const inner = value.inner;
           FfiConverterString.writeIntoCursor(inner.message, c);
           return;
@@ -2278,6 +2351,13 @@ const FfiConverterTypeFfiError = (() => {
           const inner = value.inner;
           let size = 4;
           size += FfiConverterString.allocationSize(inner.message);
+          return size;
+        }
+        case FfiError_Tags.CapabilityMissing: {
+          const inner = value.inner;
+          let size = 4;
+          size += FfiConverterString.allocationSize(inner.message);
+          size += FfiConverterString.allocationSize(inner.capability);
           return size;
         }
         case FfiError_Tags.Remote: {
@@ -3532,6 +3612,21 @@ const FfiConverterTypeTerminalView = new FfiConverterObject(
  */
 export interface HostLike {
   /**
+   * One agent session, by its id or by a unique id prefix of at least 8 characters.
+   */
+  agentSession(
+    session: string,
+    asyncOpts_?: { signal: AbortSignal },
+  ): /*throws*/ Promise<AgentSessionSummary>;
+  /**
+   * The agent sessions of the host, newest first, or only those of `workspace` (its id). A host without agents needs a
+   * newer MassOrca.
+   */
+  agentSessions(
+    workspace: string | undefined,
+    asyncOpts_?: { signal: AbortSignal },
+  ): /*throws*/ Promise<Array<AgentSessionSummary>>;
+  /**
    * Attaches to `terminal`, showing its output from now on and the screen first. The host's first answer is read
    * here, so a refusal fails this call. After that the view reconnects by itself and resumes after the output it read.
    */
@@ -3652,6 +3747,114 @@ export class Host extends UniffiAbstractObject implements HostLike {
     super();
     this[pointerLiteralSymbol] = pointer;
     this[destructorGuardSymbol] = uniffiTypeHostObjectFactory.bless(pointer);
+  }
+
+  /**
+   * One agent session, by its id or by a unique id prefix of at least 8 characters.
+   */
+  async agentSession(
+    session: string,
+    asyncOpts_?: { signal: AbortSignal },
+  ): Promise<AgentSessionSummary> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+      return await uniffiRustCallAsync(
+        /*rustCaller:*/ uniffiCaller,
+        /*rustFutureFunc:*/ () => {
+          return nativeModule().ubrn_uniffi_massorca_client_ffi_fn_method_host_agent_session(
+            uniffiTypeHostObjectFactory.clonePointer(this),
+            FfiConverterString.lower(session, nativeModule().rustbuffer_alloc),
+          );
+        },
+        /*pollFunc:*/ nativeModule()
+          .ubrn_ffi_massorca_client_ffi_rust_future_poll_rust_buffer,
+        /*cancelFunc:*/ nativeModule()
+          .ubrn_ffi_massorca_client_ffi_rust_future_cancel_rust_buffer,
+        /*completeFunc:*/ nativeModule()
+          .ubrn_ffi_massorca_client_ffi_rust_future_complete_rust_buffer,
+        /*freeFunc:*/ nativeModule()
+          .ubrn_ffi_massorca_client_ffi_rust_future_free_rust_buffer,
+        // Async returns always go through the JS-side converter: the
+        // completed future's value is deserialized here by the
+        // per-callable return-type converter.
+        // Borrowed view over foreign memory: the call site owns the free,
+        // as on the sync paths. Unconditional — a no-op where buffers are
+        // already JS-owned.
+        /*liftFunc:*/ __rb => {
+          try {
+            return FfiConverterTypeAgentSessionSummary.lift(__rb);
+          } finally {
+            nativeModule().rustbuffer_free(__rb);
+          }
+        },
+        /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+        /*asyncOpts:*/ asyncOpts_,
+        /*errorHandler:*/ FfiConverterTypeFfiError.lift.bind(
+          FfiConverterTypeFfiError,
+        ),
+      );
+    } catch (__error: any) {
+      if (uniffiIsDebug && __error instanceof Error) {
+        __error.stack = __stack;
+      }
+      throw __error;
+    }
+  }
+
+  /**
+   * The agent sessions of the host, newest first, or only those of `workspace` (its id). A host without agents needs a
+   * newer MassOrca.
+   */
+  async agentSessions(
+    workspace: string | undefined,
+    asyncOpts_?: { signal: AbortSignal },
+  ): Promise<Array<AgentSessionSummary>> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+      return await uniffiRustCallAsync(
+        /*rustCaller:*/ uniffiCaller,
+        /*rustFutureFunc:*/ () => {
+          return nativeModule().ubrn_uniffi_massorca_client_ffi_fn_method_host_agent_sessions(
+            uniffiTypeHostObjectFactory.clonePointer(this),
+            FfiConverterOptionalString.lower(
+              workspace,
+              nativeModule().rustbuffer_alloc,
+            ),
+          );
+        },
+        /*pollFunc:*/ nativeModule()
+          .ubrn_ffi_massorca_client_ffi_rust_future_poll_rust_buffer,
+        /*cancelFunc:*/ nativeModule()
+          .ubrn_ffi_massorca_client_ffi_rust_future_cancel_rust_buffer,
+        /*completeFunc:*/ nativeModule()
+          .ubrn_ffi_massorca_client_ffi_rust_future_complete_rust_buffer,
+        /*freeFunc:*/ nativeModule()
+          .ubrn_ffi_massorca_client_ffi_rust_future_free_rust_buffer,
+        // Async returns always go through the JS-side converter: the
+        // completed future's value is deserialized here by the
+        // per-callable return-type converter.
+        // Borrowed view over foreign memory: the call site owns the free,
+        // as on the sync paths. Unconditional — a no-op where buffers are
+        // already JS-owned.
+        /*liftFunc:*/ __rb => {
+          try {
+            return FfiConverterSequenceTypeAgentSessionSummary.lift(__rb);
+          } finally {
+            nativeModule().rustbuffer_free(__rb);
+          }
+        },
+        /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+        /*asyncOpts:*/ asyncOpts_,
+        /*errorHandler:*/ FfiConverterTypeFfiError.lift.bind(
+          FfiConverterTypeFfiError,
+        ),
+      );
+    } catch (__error: any) {
+      if (uniffiIsDebug && __error instanceof Error) {
+        __error.stack = __stack;
+      }
+      throw __error;
+    }
   }
 
   /**
@@ -5358,6 +5561,22 @@ function uniffiEnsureInitialized() {
   ) {
     throw new UniffiInternalError.ApiChecksumMismatch(
       'uniffi_massorca_client_ffi_checksum_method_gitwatch_next',
+    );
+  }
+  if (
+    nativeModule().ubrn_uniffi_massorca_client_ffi_checksum_method_host_agent_session() !==
+    4938
+  ) {
+    throw new UniffiInternalError.ApiChecksumMismatch(
+      'uniffi_massorca_client_ffi_checksum_method_host_agent_session',
+    );
+  }
+  if (
+    nativeModule().ubrn_uniffi_massorca_client_ffi_checksum_method_host_agent_sessions() !==
+    39459
+  ) {
+    throw new UniffiInternalError.ApiChecksumMismatch(
+      'uniffi_massorca_client_ffi_checksum_method_host_agent_sessions',
     );
   }
   if (

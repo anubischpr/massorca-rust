@@ -2,6 +2,7 @@
 //! that asks for a secret by its variable name. It holds no value: Add opens the Secret modal,
 //! and the value never enters the card, the chat or the logs.
 
+use crate::a11y;
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::theme::{ActiveTheme, TextStyled};
@@ -10,15 +11,20 @@ use crate::tokens::{
     SPACE_1, SPACE_2, SPACE_3, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_LABEL,
     TYPE_MONO_SM,
 };
+use gpui::accesskit::Live;
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, FocusHandle, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    px,
+    ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Window,
+    canvas, div, px,
 };
+use std::cell::Cell;
 use std::rc::Rc;
 
 /// The longest variable name the spec allows.
 pub const MAX_NAME_LEN: usize = 64;
+
+/// Narrower than this (pixels) a card stacks its actions, Add first, one above the other (X-CH-07).
+pub const NARROW_WIDTH: f32 = 480.0;
 
 /// Whether a name is a variable name: letters, digits and underscores, not starting with a
 /// digit, and at most 64 characters.
@@ -120,6 +126,14 @@ fn emit_click(
     }
 }
 
+/// The focus handles of one card: `control` is the button that opens the Add dialog (Add, or Retry after a refusal),
+/// and `card` is the card itself, which takes focus when that button is gone.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SecretFocus {
+    pub control: FocusHandle,
+    pub card: FocusHandle,
+}
+
 /// A card that asks for one secret by name, with the action for its state.
 #[derive(IntoElement)]
 pub struct SecretRequestCard {
@@ -131,7 +145,8 @@ pub struct SecretRequestCard {
     host: SharedString,
     state: SecretState,
     unreachable: bool,
-    add_focus: Option<FocusHandle>,
+    storable: bool,
+    focus: Option<SecretFocus>,
     on_action: Option<ActionHandler>,
 }
 
@@ -162,7 +177,8 @@ impl SecretRequestCard {
             host: "this PC".into(),
             state,
             unreachable: false,
-            add_focus: None,
+            storable: true,
+            focus: None,
             on_action: None,
         }
     }
@@ -193,9 +209,16 @@ impl SecretRequestCard {
         self
     }
 
-    /// The focus handle of Add; focus returns here when the modal closes.
-    pub fn add_focus(mut self, handle: FocusHandle) -> Self {
-        self.add_focus = Some(handle);
+    /// Whether this app can store a value for the request's scope; Add is off where it cannot, as for a team's.
+    pub fn storable(mut self, storable: bool) -> Self {
+        self.storable = storable;
+        self
+    }
+
+    /// The card's focus handles: its control (Add, or Retry) takes `control`, and the card takes `card` as its own
+    /// focus stop, so focus can return to it when the control is gone.
+    pub fn focus(mut self, focus: SecretFocus) -> Self {
+        self.focus = Some(focus);
         self
     }
 
@@ -225,16 +248,35 @@ fn name_chip(name: &SharedString, p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// A button wrapped so a test can find it by its selector.
-fn wrapped(selector: &'static str, button: Button) -> AnyElement {
-    div()
+/// The polite announcement of a request that has just arrived: an empty, absolutely placed status node that names it,
+/// so an assistive technology reads "Secret requested: NAME" once, when the request appears.
+pub fn announcement(id: impl Into<ElementId>, name: &str) -> impl IntoElement {
+    a11y::annotate(
+        div()
+            .id(id)
+            .role(Role::Status)
+            .aria_label(format!("Secret requested: {name}"))
+            .absolute()
+            .size(px(0.)),
+        |node| node.set_live(Live::Polite),
+    )
+}
+
+/// A button wrapped so a test can find it by its selector; a stacked button fills the card's width.
+fn wrapped(selector: &'static str, button: Button, full_width: bool) -> AnyElement {
+    let wrapper = if full_width {
+        div().flex().flex_col().w_full()
+    } else {
+        div()
+    };
+    wrapper
         .debug_selector(move || selector.into())
         .child(button)
         .into_any_element()
 }
 
 impl RenderOnce for SecretRequestCard {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
         let p = theme.palette;
         let id = self.id.clone();
@@ -305,9 +347,11 @@ impl RenderOnce for SecretRequestCard {
                 );
             }
             if matches!(self.state, SecretState::Stored | SecretState::Linked) {
+                let vault_link = format!("link:{id}-vault");
                 row = row.child(
                     div()
                         .id((id.clone(), "vault"))
+                        .debug_selector(move || vault_link)
                         .flex_none()
                         .cursor_pointer()
                         .text_style(TYPE_LABEL)
@@ -319,16 +363,29 @@ impl RenderOnce for SecretRequestCard {
             return row.into_any_element();
         }
 
+        // The card measures its own width on one frame and lays its actions out by it on the next.
+        let measured = window
+            .use_keyed_state((id.clone(), "width"), cx, |_, _| {
+                Rc::new(Cell::new(f32::MAX))
+            })
+            .read(cx)
+            .clone();
+        let stacked = measured.get() < NARROW_WIDTH;
+
         let entering = self.state == SecretState::Entering;
         let valid = is_valid_name(&self.name);
-        let add_enabled = valid && !self.unreachable && !entering;
+        let add_enabled = valid && self.storable && !self.unreachable && !entering;
         let pending_fill = matches!(self.state, SecretState::Pending | SecretState::Entering);
         let fill = if pending_fill {
             p.agent.waiting_bg
         } else {
             p.surface.raised
         };
-        let mut actions = div().flex().justify_end().gap(px(SPACE_2));
+        let mut actions = if stacked {
+            div().flex().flex_col().gap(px(SPACE_2))
+        } else {
+            div().flex().justify_end().gap(px(SPACE_2))
+        };
         match self.state {
             SecretState::Pending | SecretState::Entering => {
                 let mut add = Button::new((id.clone(), "add"), "Add secret")
@@ -336,16 +393,17 @@ impl RenderOnce for SecretRequestCard {
                     .size(ButtonSize::Default)
                     .disabled(!add_enabled)
                     .on_click(emit(&handler, SecretAction::Add));
-                if let Some(focus) = self.add_focus.clone() {
-                    add = add.focus_handle(focus);
+                if let Some(focus) = &self.focus {
+                    add = add.focus_handle(focus.control.clone());
                 }
-                actions = actions.child(wrapped("add", add)).child(wrapped(
+                actions = actions.child(wrapped("add", add, stacked)).child(wrapped(
                     "decline",
                     Button::new((id.clone(), "decline"), "Decline")
                         .variant(ButtonVariant::Secondary)
                         .size(ButtonSize::Default)
                         .disabled(entering)
                         .on_click(emit(&handler, SecretAction::Decline)),
+                    stacked,
                 ));
             }
             SecretState::Failed { .. } => {
@@ -355,8 +413,9 @@ impl RenderOnce for SecretRequestCard {
                         Button::new((id.clone(), "retry"), "Retry")
                             .variant(ButtonVariant::Primary)
                             .size(ButtonSize::Default)
-                            .disabled(self.unreachable || !valid)
+                            .disabled(self.unreachable || !valid || !self.storable)
                             .on_click(emit(&handler, SecretAction::Retry)),
+                        stacked,
                     ))
                     .child(wrapped(
                         "decline",
@@ -364,6 +423,7 @@ impl RenderOnce for SecretRequestCard {
                             .variant(ButtonVariant::Secondary)
                             .size(ButtonSize::Default)
                             .on_click(emit(&handler, SecretAction::Decline)),
+                        stacked,
                     ));
             }
             _ => {}
@@ -401,6 +461,7 @@ impl RenderOnce for SecretRequestCard {
             .id(id.clone())
             .role(Role::Group)
             .aria_label(format!("Secret request: {}", self.name))
+            .relative()
             .flex()
             .flex_col()
             .gap(px(SPACE_2))
@@ -410,6 +471,27 @@ impl RenderOnce for SecretRequestCard {
             .border_color(p.border.default)
             .bg(fill)
             .text_color(p.text.primary)
+            .child(
+                canvas(
+                    {
+                        let measured = measured.clone();
+                        move |bounds, window, _| {
+                            let width = f32::from(bounds.size.width);
+                            if measured.get() != width {
+                                measured.set(width);
+                                window.refresh();
+                            }
+                        }
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+        if self.state == SecretState::Pending {
+            card = card.child(announcement((id.clone(), "announce"), &self.name));
+        }
+        let mut card = card
             .child(header)
             // A row keeps the chip as wide as its text instead of the card.
             .child(div().flex().min_w_0().child(name_chip(&self.name, &p)));
@@ -566,6 +648,77 @@ mod tests {
         let add = cx.debug_bounds("add").expect("add is drawn").center();
         cx.simulate_click(add, gpui::Modifiers::none());
         assert!(seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_pending_request_announces_itself_as_a_polite_status() {
+        let node = crate::a11y::probe::reported(announcement("secret-r1", "OPENAI_API_KEY"))
+            .expect("the announcement is reported");
+        assert_eq!(node.role(), gpui::accesskit::Role::Status);
+        assert_eq!(node.label(), Some("Secret requested: OPENAI_API_KEY"));
+        assert_eq!(node.live(), Some(gpui::accesskit::Live::Polite));
+    }
+
+    /// Draws one pending card in a column of `width` pixels.
+    struct ColumnHarness {
+        width: f32,
+    }
+
+    impl gpui::Render for ColumnHarness {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div().w(px(self.width)).child(
+                SecretRequestCard::new(
+                    "secret-r1",
+                    "OPENAI_API_KEY",
+                    "Claude needs a secret",
+                    SecretState::Pending,
+                )
+                .reason("Calls the OpenAI API for the project."),
+            )
+        }
+    }
+
+    /// Lays the window out twice: a card measures its width on one frame and lays out by it on the next.
+    fn draw_twice(cx: &mut gpui::VisualTestContext) {
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_card_narrower_than_480_px_stacks_its_actions_with_add_first(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, cx) = cx.add_window_view(|_, _| ColumnHarness { width: 320.0 });
+        draw_twice(cx);
+
+        let add = cx
+            .debug_bounds("button:secret-r1-add")
+            .expect("add is drawn");
+        let decline = cx
+            .debug_bounds("button:secret-r1-decline")
+            .expect("decline is drawn");
+        assert!(
+            add.origin.y < decline.origin.y,
+            "decline is not below add: add {add:?}, decline {decline:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_card_480_px_or_wider_keeps_add_and_decline_in_one_row(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| ColumnHarness { width: 600.0 });
+        draw_twice(cx);
+
+        let add = cx
+            .debug_bounds("button:secret-r1-add")
+            .expect("add is drawn");
+        let decline = cx
+            .debug_bounds("button:secret-r1-decline")
+            .expect("decline is drawn");
+        assert_eq!(add.origin.y, decline.origin.y, "the actions left the row");
+        assert!(add.origin.x < decline.origin.x, "add is not first");
     }
 
     /// Hosts one pending request, reachable or not, and records what its buttons send.
