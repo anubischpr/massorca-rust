@@ -99,7 +99,7 @@ impl fmt::Debug for Secret {
 ///
 /// ```compile_fail
 /// fn copy(credential: &massorca_core_agents::account_credential::Credential) {
-///     let _ = credential.clone();
+///     let _: massorca_core_agents::account_credential::Credential = credential.clone();
 /// }
 /// ```
 #[derive(Debug)]
