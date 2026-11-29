@@ -226,3 +226,137 @@ pub fn is_absent(error: &io::Error) -> bool {
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::{Bounded, ContainedRoot, Containment, read_bounded};
+    use crate::location::Refusal;
+
+    #[test]
+    fn a_read_past_the_cap_reports_the_size_the_file_has_now() {
+        let fits = read_bounded(Cursor::new(vec![7_u8; 10]), 10, || panic!("not asked"));
+        assert_eq!(fits.expect("read"), Bounded::Bytes(vec![7; 10]));
+
+        let grown = read_bounded(Cursor::new(vec![7_u8; 100]), 10, || Ok(100));
+        assert_eq!(grown.expect("read"), Bounded::TooLarge { size: 100 });
+    }
+
+    #[test]
+    fn a_file_and_a_directory_open_only_as_what_they_are() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(dir.path().join("docs")).expect("create dir");
+        std::fs::write(dir.path().join("a.txt"), "a").expect("write");
+        let root = ContainedRoot::new(dir.path()).expect("root");
+
+        let file = root.locate("a.txt").expect("locate").expect("exists");
+        assert!(root.open_file(&[], &file).expect("open").is_some());
+        assert!(matches!(
+            root.list_dir(&[], &file),
+            Err(Containment::Refused(Refusal::NotDirectory))
+        ));
+        let docs = root.locate("docs").expect("locate").expect("exists");
+        assert!(matches!(
+            root.open_file(&[], &docs),
+            Err(Containment::Refused(Refusal::Directory))
+        ));
+        assert_eq!(root.list_dir(&[], &docs).expect("list").len(), 0);
+        assert!(root.locate("missing").expect("locate").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_is_followed_and_a_link_out_is_refused_at_the_resolved_location() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let outside = tempfile::tempdir().expect("outside dir");
+        std::fs::write(outside.path().join("secret.txt"), "s").expect("write");
+        std::fs::write(dir.path().join("a.txt"), "a").expect("write");
+        std::os::unix::fs::symlink(dir.path().join("a.txt"), dir.path().join("in")).expect("link");
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("out")).expect("link");
+        let root = ContainedRoot::new(dir.path()).expect("root");
+
+        let inside = root.locate("in").expect("locate").expect("exists");
+        assert!(root.open_file(&[], &inside).expect("open").is_some());
+        let out = root
+            .locate("out/secret.txt")
+            .expect("locate")
+            .expect("exists");
+        assert!(matches!(
+            root.open_file(&[], &out),
+            Err(Containment::Refused(Refusal::Outside))
+        ));
+        let out_dir = root.locate("out").expect("locate").expect("exists");
+        assert!(matches!(
+            root.list_dir(&[], &out_dir),
+            Err(Containment::Refused(Refusal::Outside))
+        ));
+    }
+
+    /// A path checked while it named a file inside, then swapped for a link out before the open: the opened handle is
+    /// checked again, so the read is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_for_a_link_out_after_the_lookup_is_refused_at_open_time() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let outside = tempfile::tempdir().expect("outside dir");
+        std::fs::write(outside.path().join("secret.txt"), "s").expect("write");
+        let target = dir.path().join("note.txt");
+        std::fs::write(&target, "n").expect("write");
+        let root = ContainedRoot::new(dir.path()).expect("root");
+        let located = root.locate("note.txt").expect("locate").expect("exists");
+
+        std::fs::remove_file(&target).expect("remove");
+        std::os::unix::fs::symlink(outside.path().join("secret.txt"), &target).expect("link");
+        // The lookup's location is still the old file's path, which now is the link: it opens the outside file.
+        assert!(matches!(
+            root.open_file(&[], &located),
+            Err(Containment::Refused(Refusal::Outside))
+        ));
+    }
+
+    /// Makes `link` a junction to the directory `target`, which needs no privilege.
+    #[cfg(windows)]
+    fn junction(target: &std::path::Path, link: &std::path::Path) {
+        let output = massorca_process::command("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("run mklink");
+        assert!(output.status.success(), "mklink /J failed");
+    }
+
+    /// The Windows form of the swap: a folder replaced by a junction out after the lookup. The handle's final path names
+    /// the outside file, so the read is refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_swapped_for_a_junction_out_after_the_lookup_is_refused_at_open_time() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let outside = tempfile::tempdir().expect("outside dir");
+        std::fs::write(outside.path().join("note.txt"), "s").expect("write");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).expect("create dir");
+        std::fs::write(sub.join("note.txt"), "n").expect("write");
+        let root = ContainedRoot::new(dir.path()).expect("root");
+        let located = root
+            .locate("sub/note.txt")
+            .expect("locate")
+            .expect("exists");
+        let listed = root.locate("sub").expect("locate").expect("exists");
+
+        std::fs::remove_dir_all(&sub).expect("remove");
+        junction(outside.path(), &sub);
+        let opened = root.open_file(&[], &located);
+        let listing = root.list_dir(&[], &listed);
+        std::fs::remove_dir(&sub).expect("remove the junction, not its target");
+        assert!(matches!(
+            opened,
+            Err(Containment::Refused(Refusal::Outside))
+        ));
+        assert!(matches!(
+            listing,
+            Err(Containment::Refused(Refusal::Outside))
+        ));
+    }
+}
