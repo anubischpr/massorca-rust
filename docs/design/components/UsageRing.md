@@ -4,7 +4,7 @@
 
 A 32 px circular meter that shows one agent provider's usage, with the provider's mark inside it. On desktop it sits in the Activity rail and opens a usage popover. On Android it sits on the host card as a read-only meter.
 
-Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102 (2026-11-29).
+Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104 (2026-11-29).
 
 ## Anatomy
 
@@ -38,7 +38,7 @@ The mark never changes colour. State is carried by the track, the arc, the dot a
 | Loading | 90 degree arc in `text.tertiary`, turning at `duration.spinner` with `ease.linear` | No value yet. |
 | Empty | track only | Name: "Usage not reported". |
 | Signed out | track only; mark unchanged | Name: "Claude signed out". |
-| Error | track and the last arc, plus a `size.indicator.dot` (6 px) dot in `status.danger.solid`; mark unchanged | Name keeps the last value: "Usage could not be read, last value 62 percent". |
+| Error | track and the last arc, plus a `size.indicator.dot` (6 px) dot in `status.danger.solid`; mark unchanged. Once the last value is older than the ACC-15 cache limit (30 min, 24 h for rate-limited data), track only plus the dot (A103) | Name keeps the last value while it is kept: "Usage could not be read, last value 62 percent"; after it is dropped: "Usage could not be read". |
 | Long content | N/A | Percentages above 100 clamp to a full arc in the limit colour. |
 | Disconnected host | arc in `text.tertiary`; mark unchanged | Name adds the age: "last known 5 min ago". Android host card. |
 
@@ -56,20 +56,32 @@ From top to bottom:
    - Line 2, `space.1` below: the bar, full width, height `size.progress.height` (4 px), `radius.full`. Track `progress.track` with `border.subtle` 1 px, as in Progress; fill the provider's slot colour `usage.ring.N`, `usage.ring.warn` from 80 percent, `usage.ring.limit` from 95 percent. Fill width equals the percentage, clamped at 100.
    - Line 3, `space.1` below: "Resets in 2 h 10 min" (or "Resets Monday 09:00" when more than a day away) in `caption` `text.tertiary`.
 3. **Extras**, only when reported, after a `border.subtle` 1 px line with `space.2` above: "Extra usage" in `body-sm` `text.secondary` with the amount at the trailing edge ("$12.40 of $50", or "1,200 credits", `caption` tabular `text.primary`), plus a 4 px bar in `text.secondary` when a spend limit is known; Codex reset credits as a line "2 reset credits available". Extras never take the slot or warning colours.
-4. **Footer**, `space.3` below the last block, with a `border.subtle` 1 px line above it and `space.2` padding above the text: "Checked 1 min ago" in `caption` `text.tertiary` at the start; the link "Open usage page" in `body-sm` `accent.fg` at the trailing edge, which opens D-AC-06.
+4. **Footer**, `space.3` below the last block, with a `border.subtle` 1 px line above it and `space.2` padding above the text: "Checked 1 min ago" in `caption` `text.tertiary` at the start, then `space.1` and a compact IconButton (24 px, rotate-cw 16 px) with the tooltip and name "Refresh usage" (A104); the link "Open usage page" in `body-sm` `accent.fg` at the trailing edge, which opens D-AC-06.
 
 Popover states:
 
 | State | What shows |
 |---|---|
-| Loading | Header, then one Skeleton block per expected window (label line and bar), no percentages. |
+| Loading | Header, then one Skeleton block per expected window with the same three lines as a real block (label line, bar, reset line), so the height does not change when values arrive (A103); no percentages. Footer without "Checked". |
 | Unavailable | Header, then "Usage unavailable" in `body-sm` `text.secondary` and the reason when the provider gives one. No bars. Footer without "Checked". |
-| Not reported (empty) | Signed in, but no window came back. The ring is track only and the popover says "Usage not reported. Claude did not return any usage window for this account." in `body-sm` `text.secondary`. |
+| Not reported (empty) | Signed in, but no window came back. The ring is track only and the popover says "Usage not reported. Claude did not return any usage window for this account." in `body-sm` `text.secondary`. This is a successful read, so the footer shows "Checked 1 min ago" (A103). |
 | Signed out | The account has no usable sign-in (pv96 failure kinds missing credentials, stale token). Ring: track only. Popover: "Signed out. Sign in to Claude on This PC to see usage." and the footer link becomes "Open accounts" (D-AC-01). Ring name: "Claude signed out". |
 | Warning | A window at 80 percent or more: its bar and the ring arc in `usage.ring.warn`, plus the warning dot on the ring. |
-| Error | The last values with their bars, then a row with octagon-alert 12 px and "Could not read usage. Showing the last value." in `body-sm` `status.danger.fg`. Footer "Checked 12 min ago" shows the age of the last good read. |
+| Error | While the last good values are no older than the ACC-15 cache limit (30 min, 24 h for rate-limited data): those values with their bars, then a row with octagon-alert 12 px, `space.1` gap, and "Could not read usage. Showing the last value." in `body-sm` `status.danger.fg`; footer "Checked 12 min ago" shows the age of the last good read. Past the limit the values are dropped: no bars, the row reads "Could not read usage.", and the footer has no "Checked" (A103). The core keeps the last good windows and their read time for this. |
 | Disconnected host | The last values; bar fills in `text.tertiary`; footer "Last known state, 5 min ago". |
 | Over the limit | Bar full in `usage.ring.limit`; the percentage shows the real number ("104%"). |
+
+Refresh (A104). The footer's "Refresh usage" button calls `usage.refresh` for this provider and its active account. It is the only refresh control besides the usage page (D-AC-06); the row menu gets none. The core applies the ACC-15 debounce, so the button never disables itself to enforce it.
+
+| Popover state | Refresh button |
+|---|---|
+| Default, Warning, Over the limit, Empty, Unavailable, Error | Shown and enabled. |
+| Refreshing (a refresh is running and values are already shown) | Values stay; the button shows its loading state (spinner replaces the icon after 200 ms) and is disabled; "Checked" reads "Checking…". |
+| Loading (no value yet) | Shown in its loading state, disabled. |
+| Signed out | Hidden; the footer link is "Open accounts". |
+| Disconnected host | Shown and disabled; tooltip "Host disconnected". |
+
+Tab order in the popover: Refresh usage, then the footer link. Enter or Space on the ring still moves focus to the link.
 
 What each agent reports (pv96 usage readers, `src/shared/rate-limit-types.ts`), so the popover draws only these:
 
@@ -124,7 +136,7 @@ Desktop: an interactive rail item with a popover, and the full view at D-AC-06. 
 
 ## Token gaps and open points
 
-Token gaps: none. The ring is `size.usage.ring` on both platforms, the dots are `size.indicator.dot`, the popover is `layout.popover.width.sm`, and the bars use `size.progress.height` and `progress.track`.
+Token gaps: none. Where the artboard CSS differs from a token, the token wins (A103): captions are `caption` (11 px on desktop), the popover radius is `radius.lg` (8 px), the error icon-to-text gap is `space.1` (4 px). The ring is `size.usage.ring` on both platforms, the dots are `size.indicator.dot`, the popover is `layout.popover.width.sm`, and the bars use `size.progress.height` and `progress.track`.
 
 Open points:
 - Double arc (5-hour inside, weekly outside) comes from the pv96 build only. The owner decides whether v1 shows one arc or two.
