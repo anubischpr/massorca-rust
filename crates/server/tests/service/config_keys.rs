@@ -44,8 +44,8 @@ async fn the_list_describes_each_kind() {
     let list = client.config_list().await.expect("config.list answers");
     assert_eq!(
         list.values.len(),
-        39,
-        "35 core keys (0070, terminal.theme, the first-prompt rename, usage.enabled and the owner avatar), the workspace root, the workspace layout and the two branch prefix keys"
+        38,
+        "34 core keys (0070, terminal.theme, the first-prompt rename and the owner avatar), the workspace root, the workspace layout and the two branch prefix keys"
     );
     let find = |name: &str| {
         list.values
