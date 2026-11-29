@@ -1399,15 +1399,6 @@ impl Link {
                 let Some((owner, key)) = id.split_once('/') else {
                     return Outcome::Continue;
                 };
-                // The usage setting changes what the cache holds, which an event of its own may not say, so usage is read too.
-                if owner == "core"
-                    && key == massorca_protocol::methods::usage::SETTING_ENABLED
-                    && let Ok(list) = client
-                        .usage_list(&massorca_protocol::methods::usage::UsageParams::default())
-                        .await
-                {
-                    self.emit(StoreUpdate::UsageResync(list));
-                }
                 client
                     .config_get(&ConfigKey {
                         owner: Some(owner.to_owned()),

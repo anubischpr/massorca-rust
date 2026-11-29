@@ -1,19 +1,20 @@
 //! This computer's agent accounts' usage, as the rail rings and the usage popover show it (ACC-09, ACC-10, ACC-15): a
-//! ring per account with a reading, the 5-hour and weekly windows, the usage switch, and the newer-MassOrca
-//! state for a service that cannot report usage. Free of GPUI.
+//! ring per account with a reading, the 5-hour and weekly windows, and the newer-MassOrca state for a service that
+//! cannot report usage. Free of GPUI.
 
 use massorca_protocol::methods::usage::{
     AccountUsage, Collection, UsageList, UsageState, UsageWindow, WindowKind,
 };
 
 use super::agent_sessions::agent_of_kind;
-use super::shell::{Agent, UsageAccount, UsageControl, UsageModel, UsageStatus, UsageWindowLine};
+use super::shell::{Agent, UsageAccount, UsageModel, UsageStatus, UsageWindowLine};
 
 /// The usage colour slots the rings cycle through, as the core assigns them (decision 0154).
 const USAGE_SLOTS: usize = 6;
 
-/// The rail's usage rings: one per account when usage is on, and one placeholder ring while it is off, while the service
-/// is not known yet, or when it cannot report usage. Nothing is shown before the store is loaded.
+/// The rail's usage rings: one per agent account, with no setting to turn on. Nothing shows before the store is loaded, or
+/// for a host whose usage is off or that has no account; a placeholder ring shows while the service's answer is not known
+/// or when it cannot report usage.
 pub fn rings(
     loaded: bool,
     offered: bool,
@@ -24,26 +25,15 @@ pub fn rings(
         return Vec::new();
     }
     if !offered {
-        return vec![placeholder(
-            UsageStatus::NeedsNewerService,
-            UsageControl::None,
-        )];
+        return vec![placeholder(UsageStatus::NeedsNewerService)];
     }
     let Some(list) = list else {
-        return vec![placeholder(UsageStatus::Loading, UsageControl::None)];
+        return vec![placeholder(UsageStatus::Loading)];
     };
     match list.collection {
-        Collection::Off => vec![placeholder(
-            UsageStatus::Off,
-            UsageControl::Switch { on: false },
-        )],
-        Collection::Unknown => vec![placeholder(UsageStatus::Unavailable, UsageControl::None)],
-        Collection::On if list.accounts.is_empty() => {
-            vec![placeholder(
-                UsageStatus::NotReported,
-                UsageControl::Switch { on: true },
-            )]
-        }
+        // An older host with usage off has nothing to show, and offers no switch.
+        Collection::Off => Vec::new(),
+        Collection::Unknown => vec![placeholder(UsageStatus::Unavailable)],
         Collection::On => list
             .accounts
             .iter()
@@ -197,16 +187,12 @@ fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
         .error
         .clone()
         .filter(|_| account.state == UsageState::Error);
-    ring.control = UsageControl::Switch { on: true };
     ring
 }
 
-/// A ring that is not an account: the state of usage on this computer, with the switch when it has one.
-fn placeholder(status: UsageStatus, control: UsageControl) -> UsageModel {
-    UsageModel {
-        control,
-        ..UsageModel::new(Agent::Unknown, 1, status, String::new())
-    }
+/// A ring that is not an account: the state of usage on this computer.
+fn placeholder(status: UsageStatus) -> UsageModel {
+    UsageModel::new(Agent::Unknown, 1, status, String::new())
 }
 
 /// The colour slot of the `index`th ring, cycling through the six the core assigns.
@@ -291,16 +277,12 @@ mod tests {
     }
 
     #[test]
-    fn off_shows_one_ring_with_the_switch_and_an_older_service_says_it_needs_a_newer_build() {
-        let off = rings(true, true, Some(&UsageList::off()), NOW);
-        assert_eq!(off.len(), 1);
-        assert_eq!(off[0].status, UsageStatus::Off);
-        assert_eq!(off[0].control, UsageControl::Switch { on: false });
-        assert_eq!(off[0].account, None);
+    fn off_and_an_empty_host_show_no_ring_and_an_older_service_says_it_needs_a_newer_build() {
+        assert!(rings(true, true, Some(&UsageList::off()), NOW).is_empty());
+        assert!(rings(true, true, Some(&UsageList::on(Vec::new())), NOW).is_empty());
         let older = rings(true, false, None, NOW);
         assert_eq!(older.len(), 1);
         assert_eq!(older[0].status, UsageStatus::NeedsNewerService);
-        assert_eq!(older[0].control, UsageControl::None);
     }
 
     #[test]
@@ -350,7 +332,6 @@ mod tests {
         assert_eq!(lines[0].windows[1].resets, "resets in 3 days");
         assert_eq!((lines[1].agent, lines[1].slot), (Agent::Codex, 2));
         assert_eq!(lines[1].status, UsageStatus::NotReported);
-        assert_eq!(lines[1].control, UsageControl::Switch { on: true });
     }
 
     #[test]
