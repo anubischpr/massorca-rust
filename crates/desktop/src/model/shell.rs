@@ -132,8 +132,6 @@ pub enum UsageStatus {
     Unavailable,
     /// The reading failed; the last value stays.
     Failed { last: Option<u8> },
-    /// Usage is off on this computer: its setting is off, so nothing is read.
-    Off,
     /// The service does not report usage (`usage/1`), so it needs a newer MassOrca.
     NeedsNewerService,
 }
@@ -152,7 +150,6 @@ impl UsageStatus {
                 "Usage could not be read. Last value {percent} percent"
             )),
             Self::Failed { last: None } => Some("Usage could not be read".into()),
-            Self::Off => Some("Usage is off on this computer".into()),
             Self::NeedsNewerService => Some("Needs a newer MassOrca".into()),
         }
     }
@@ -177,8 +174,6 @@ pub struct UsageModel {
     pub read_text: String,
     /// Why the last read failed; the ring then holds no numbers.
     pub error: Option<String>,
-    /// What the popover offers besides the readings: the usage switch while usage is off.
-    pub control: UsageControl,
 }
 
 /// The account a usage ring reads, by agent kind and account id.
@@ -201,16 +196,6 @@ pub struct UsageWindowLine {
     pub limited: bool,
 }
 
-/// What the usage popover offers besides the readings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UsageControl {
-    None,
-    /// The usage switch, which is the core setting `usage.enabled`, with its state.
-    Switch {
-        on: bool,
-    },
-}
-
 impl UsageModel {
     /// A ring with its status and no account details, which the sample data and the placeholders use.
     pub fn new(agent: Agent, slot: u8, status: UsageStatus, resets_in: String) -> Self {
@@ -224,7 +209,6 @@ impl UsageModel {
             windows: Vec::new(),
             read_text: String::new(),
             error: None,
-            control: UsageControl::None,
         }
     }
 }
