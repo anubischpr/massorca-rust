@@ -7,6 +7,9 @@ use crate::store::Store;
 /// The request id prefix of a team task's own worktree, `task.worktree:<task>:<attempt>` (decision 0128).
 pub const TASK_WORKTREE_REQUEST_PREFIX: &str = "task.worktree:";
 
+/// The request id prefix of the session a team task's start spawns, `task.start:<task>:<attempt>` (decision 0128).
+pub const TASK_START_REQUEST_PREFIX: &str = "task.start:";
+
 /// Whether a workspace is a git worktree or a plain folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceKind {
@@ -205,12 +208,15 @@ impl Store {
     /// The workspaces delegated writers run in below `workspace_id`, a child's child included, deepest first: those of
     /// agent delegation (0055) and the worktrees made for delegated team tasks (0128), mixed at any depth. A child in
     /// its parent's workspace (a read-only one) or in a shared folder adds none; `workspace_id` itself is never listed.
+    /// A workspace is a team task's parent only as the worktree made for one attempt of it, never as a place the task
+    /// last ran in, and lists only the children delegated during that attempt.
     pub fn list_delegated_child_workspaces(
         &self,
         workspace_id: &str,
     ) -> Result<Vec<WorkspaceRow>, StoreError> {
-        // A parent task is in the workspace its row names or in a worktree made for it; a child's are those made for it,
-        // every attempt's. The depth bound ends a cycle of workspaces, which delegation never makes but a store could hold.
+        // An attempt runs from its worktree's creation until a later start of the task: another worktree made for it, or
+        // a session spawned for another attempt (one in a shared folder has no worktree). A child's worktrees are those
+        // made for it, every attempt's. The depth bound ends a cycle of workspaces, which delegation never makes.
         self.query_all(
             &format!(
                 "WITH RECURSIVE tree(child_id, depth) AS (
@@ -222,10 +228,24 @@ impl Store {
                     WHERE child.workspace_id != parent.workspace_id AND tree.depth < 64
                     UNION
                     SELECT child_ws.id, tree.depth + 1 FROM tree
-                    JOIN workspaces parent_ws ON parent_ws.id = tree.child_id
-                    JOIN tasks parent ON parent.workspace_id = parent_ws.id
-                        OR substr(parent_ws.request_id, 1, length(?2 || parent.id || ':')) = ?2 || parent.id || ':'
+                    JOIN workspaces parent_ws ON parent_ws.id = tree.child_id AND parent_ws.kind = 'worktree'
+                    JOIN tasks parent
+                        ON substr(parent_ws.request_id, 1, length(?2 || parent.id || ':')) = ?2 || parent.id || ':'
                     JOIN task_delegations link ON link.parent_task_id = parent.id AND link.read_only = 0
+                        AND link.created_at >= parent_ws.created_at
+                        AND NOT EXISTS (
+                            SELECT 1 FROM workspaces later
+                            WHERE substr(later.request_id, 1, length(?2 || parent.id || ':')) = ?2 || parent.id || ':'
+                                AND later.id != parent_ws.id
+                                AND later.created_at > parent_ws.created_at AND later.created_at <= link.created_at
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM agent_sessions later
+                            WHERE substr(later.request_id, 1, length(?3 || parent.id || ':')) = ?3 || parent.id || ':'
+                                AND later.request_id
+                                    != ?3 || parent.id || substr(parent_ws.request_id, length(?2 || parent.id) + 1)
+                                AND later.created_at > parent_ws.created_at AND later.created_at <= link.created_at
+                        )
                     JOIN workspaces child_ws
                         ON substr(child_ws.request_id, 1, length(?2 || link.child_task_id || ':'))
                             = ?2 || link.child_task_id || ':'
@@ -236,7 +256,11 @@ impl Store {
                 {SELECT_WORKSPACES} JOIN deepest ON deepest.child_id = workspaces.id
                 ORDER BY deepest.depth DESC, created_at, id"
             ),
-            params![workspace_id, TASK_WORKTREE_REQUEST_PREFIX],
+            params![
+                workspace_id,
+                TASK_WORKTREE_REQUEST_PREFIX,
+                TASK_START_REQUEST_PREFIX
+            ],
             workspace_from_row,
         )
     }

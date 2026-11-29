@@ -199,7 +199,7 @@ async fn with_children_removes_the_children_deepest_first_and_then_the_workspace
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_child_keeps_the_workspace_and_reports_the_children_already_removed() {
+async fn a_refused_child_is_found_before_any_child_is_removed() {
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
@@ -212,19 +212,12 @@ async fn a_refused_child_keeps_the_workspace_and_reports_the_children_already_re
         .call::<_, WorkspaceRemoved>(workspaces::REMOVE, &with_children("lead", false))
         .await
         .expect_err("a dirty child");
-    // Only the grandchild's removal is announced; the dirty child and the lead never start one.
-    for topic in [TOPIC_WORKSPACE_REMOVING, TOPIC_WORKSPACE_REMOVED] {
-        let event = next_event(&mut events).await;
-        assert_eq!(
-            (event.topic.as_str(), event.id),
-            (topic, tree.grandchild.id.clone())
-        );
-    }
+    // The dirty child is found before the clean grandchild goes, so no workspace starts a removal.
     assert!(
         timeout(Duration::from_millis(500), events.next_as::<ChangeEvent>())
             .await
             .is_err(),
-        "no other workspace began a removal"
+        "no workspace began a removal"
     );
     let (code, message, data) = error_body(&refused);
     assert_eq!(
@@ -234,8 +227,13 @@ async fn a_refused_child_keeps_the_workspace_and_reports_the_children_already_re
     );
     assert!(message.contains("lead-1"), "{message}");
     assert_eq!(data["child"], "lead-1");
-    assert_eq!(data["removed_children"], json!(["lead-1-1"]));
-    assert!(!Path::new(&tree.grandchild.path).exists());
+    assert_eq!(data["dirty"], json!(["lead-1"]));
+    assert_eq!(data["removed_children"], json!([]));
+    assert!(Path::new(&tree.grandchild.path).is_dir());
+    assert_eq!(
+        state_of(&client, &tree.grandchild).await,
+        WorkspaceState::Ready
+    );
     assert_eq!(state_of(&client, &tree.child).await, WorkspaceState::Ready);
     assert_eq!(state_of(&client, &tree.lead).await, WorkspaceState::Ready);
     assert!(Path::new(&tree.lead.path).is_dir());
@@ -245,7 +243,7 @@ async fn a_refused_child_keeps_the_workspace_and_reports_the_children_already_re
         .call(workspaces::REMOVE, &with_children("lead", true))
         .await
         .expect("forced removal with children");
-    assert_eq!(names(&removed.removed_children), ["lead-1"]);
+    assert_eq!(names(&removed.removed_children), ["lead-1-1", "lead-1"]);
     assert!(!Path::new(&tree.lead.path).exists());
     stop(running).await;
 }

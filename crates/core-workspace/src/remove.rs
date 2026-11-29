@@ -72,24 +72,52 @@ pub struct RemovalPreview {
     pub ignored: bool,
 }
 
+/// A workspace and the workspaces of its delegated children, with the refusals each would meet, all read before
+/// anything is removed (decision 0110).
+#[derive(Debug, Clone)]
+pub struct DelegatedChildren {
+    pub workspace: Workspace,
+    /// The workspace's own `workspace.dirty` refusal; any other refusal of its own is returned as the error instead.
+    pub dirty: Option<DomainError>,
+    /// Deepest first.
+    pub children: Vec<Workspace>,
+    /// Each child's refusal under the waivers, deepest first; a child gone since the list was read has none.
+    pub child_refusals: Vec<(Workspace, DomainError)>,
+}
+
 impl Workspaces {
     /// The workspace `selector` names and the workspaces its delegated children run in, deepest first (decision
     /// 0110). Each child is removed through [`Workspaces::begin_remove`] before the workspace itself. When there are
-    /// children, the workspace's own refusals under `waivers` come first, read-only, so a refused workspace loses none.
+    /// children, every refusal under `waivers` is read first, read-only, so a refused removal loses none: the
+    /// workspace's own refusal other than a dirty tree is the error, and the rest are returned.
     pub fn delegated_child_workspaces(
         &self,
         selector: &str,
         waivers: RemovalWaivers,
-    ) -> Result<(Workspace, Vec<Workspace>), DomainError> {
+    ) -> Result<DelegatedChildren, DomainError> {
+        let _guard = self.lock_mutations();
         let row = self.resolve_workspace(selector)?;
         let children = self.store.list_delegated_child_workspaces(&row.id)?;
+        let mut dirty = None;
+        let mut child_refusals = Vec::new();
         if !children.is_empty() {
-            self.check_removable(&row, waivers)?;
+            match self.check_removable(&row, waivers) {
+                Err(error) if error.code() == codes::WORKSPACE_DIRTY => dirty = Some(error),
+                Err(error) => return Err(error),
+                Ok(_) => {}
+            }
+            for child in &children {
+                if let Err(error) = self.check_removable(child, waivers) {
+                    child_refusals.push((views::workspace(child), error));
+                }
+            }
         }
-        Ok((
-            views::workspace(&row),
-            children.iter().map(views::workspace).collect(),
-        ))
+        Ok(DelegatedChildren {
+            workspace: views::workspace(&row),
+            dirty,
+            children: children.iter().map(views::workspace).collect(),
+            child_refusals,
+        })
     }
 
     /// What removing `selector` with `waivers` would meet, without marking or changing anything: the same refusals

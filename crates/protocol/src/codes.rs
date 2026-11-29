@@ -57,6 +57,8 @@ pub const WORKSPACE_MAIN_WORKTREE: &str = "workspace.main_worktree";
 /// Delegated children run in workspaces of their own under this one; removal needs `with_children` (decision 0110).
 /// `data.children` names them.
 pub const WORKSPACE_HAS_CHILDREN: &str = "workspace.has_children";
+/// `workspace.create` names a request id under a prefix the service keeps for itself, such as `task.worktree:`.
+pub const WORKSPACE_REQUEST_ID_RESERVED: &str = "workspace.request_id_reserved";
 /// Skill placement (SKL-02): a folder for the skill already holds one MassOrca did not place.
 pub const SKILL_NAME_TAKEN: &str = "skill.name_taken";
 /// Skill placement (SKL-02): the skill changed since MassOrca placed it; remove the placed copies first.

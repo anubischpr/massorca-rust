@@ -1,7 +1,11 @@
 //! Bot delegation links (decision 0128): a child is stored with its link in one step, a repeated request returns the
 //! first child, a child cannot be linked back to an ancestor, and the depth counts the links above a task.
 
-use massorca_core_store::{Store, TaskOrigin, TaskRow, TeamRow, new_id, now_ms};
+use massorca_core_store::{
+    AgentSessionRow, ProjectKind, ProjectRow, RunMode, Store, TASK_START_REQUEST_PREFIX,
+    TASK_WORKTREE_REQUEST_PREFIX, TaskOrigin, TaskRow, TeamRow, WorkspaceKind, WorkspaceRow,
+    WorkspaceState, new_id, now_ms,
+};
 
 fn team(store: &Store) -> String {
     let row = TeamRow {
@@ -178,4 +182,164 @@ fn the_depth_counts_the_links_above_a_task() {
         store.task_delegation_depth(&grandchild_id).expect("depth"),
         2
     );
+}
+
+fn project(store: &Store) -> ProjectRow {
+    let row = ProjectRow {
+        id: new_id(),
+        kind: ProjectKind::Git,
+        path: "/repos/app".to_owned(),
+        path_key: "/repos/app".to_owned(),
+        name: "app".to_owned(),
+        workspaces_root: "/repos/app-workspaces".to_owned(),
+        added_at: now_ms(),
+        base_ref: None,
+        icon: None,
+    };
+    store.insert_project(&row).expect("project");
+    row
+}
+
+/// A workspace of `project` made at `created_at` with `request_id`; returns its id.
+fn workspace_at(
+    store: &Store,
+    project: &str,
+    name: &str,
+    kind: WorkspaceKind,
+    request_id: Option<String>,
+    created_at: i64,
+) -> String {
+    let row = WorkspaceRow {
+        id: new_id(),
+        project_id: project.to_owned(),
+        kind,
+        name: name.to_owned(),
+        path: format!("/repos/app-workspaces/{name}"),
+        path_key: format!("/repos/app-workspaces/{name}"),
+        branch: None,
+        base_ref: None,
+        created_branch: false,
+        state: WorkspaceState::Ready,
+        request_id,
+        created_at,
+        comment: None,
+        name_generated: false,
+        in_place: false,
+    };
+    store.insert_workspace(&row).expect("workspace");
+    row.id
+}
+
+/// The session `task.start` spawns for one attempt of `task`, in `workspace`.
+fn start_session(store: &Store, workspace: &str, task: &str, attempt: &str, created_at: i64) {
+    store
+        .insert_agent_session(&AgentSessionRow {
+            id: new_id(),
+            kind: "fake".to_owned(),
+            workspace_id: workspace.to_owned(),
+            parent_id: None,
+            title: None,
+            read_only: false,
+            agent_ref: None,
+            terminal_id: None,
+            request_id: Some(format!("{TASK_START_REQUEST_PREFIX}{task}:{attempt}")),
+            created_at,
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+        })
+        .expect("session");
+}
+
+/// A writing child of `parent` delegated at `at`, with a worktree of its own.
+fn writer_child(store: &Store, team: &str, project: &str, parent: &str, name: &str, at: i64) {
+    let child = task_row(team, name);
+    store
+        .insert_delegated_task(&child, parent, false, None, at)
+        .expect("link");
+    workspace_at(
+        store,
+        project,
+        name,
+        WorkspaceKind::Worktree,
+        Some(format!("{TASK_WORKTREE_REQUEST_PREFIX}{}:c1", child.id)),
+        at + 1,
+    );
+}
+
+fn child_names(store: &Store, workspace: &str) -> Vec<String> {
+    store
+        .list_delegated_child_workspaces(workspace)
+        .expect("children")
+        .into_iter()
+        .map(|row| row.name)
+        .collect()
+}
+
+#[test]
+fn a_place_a_task_last_ran_in_is_no_team_parent() {
+    let store = Store::open_in_memory().expect("store");
+    let project = project(&store);
+    let team = team(&store);
+    let lead = task(&store, &team, "Lead the parser");
+    let folder = workspace_at(
+        &store,
+        &project.id,
+        "notes",
+        WorkspaceKind::Folder,
+        None,
+        10,
+    );
+    let shared = workspace_at(
+        &store,
+        &project.id,
+        "teams",
+        WorkspaceKind::Folder,
+        Some(format!("team.linked_folder:{}", project.id)),
+        10,
+    );
+    let own = workspace_at(
+        &store,
+        &project.id,
+        "mine",
+        WorkspaceKind::Worktree,
+        None,
+        10,
+    );
+    writer_child(&store, &team, &project.id, &lead, "lexer", 30);
+
+    for place in [&folder, &shared, &own] {
+        store.set_task_place(&lead, place, None, 40).expect("place");
+        assert!(child_names(&store, place).is_empty());
+    }
+}
+
+#[test]
+fn a_task_worktree_lists_only_the_children_its_own_attempt_delegated() {
+    let store = Store::open_in_memory().expect("store");
+    let project = project(&store);
+    let team = team(&store);
+    let lead = task(&store, &team, "Lead the parser");
+    let keyed = |attempt: &str| Some(format!("{TASK_WORKTREE_REQUEST_PREFIX}{lead}:{attempt}"));
+    let worktree = WorkspaceKind::Worktree;
+    let first = workspace_at(&store, &project.id, "lead-a1", worktree, keyed("a1"), 100);
+    start_session(&store, &first, &lead, "a1", 110);
+    writer_child(&store, &team, &project.id, &lead, "first-child", 150);
+    let second = workspace_at(&store, &project.id, "lead-a2", worktree, keyed("a2"), 200);
+    start_session(&store, &second, &lead, "a2", 210);
+    writer_child(&store, &team, &project.id, &lead, "second-child", 250);
+    // A third attempt in a shared folder has no worktree; its session ends the second attempt.
+    let folder = workspace_at(&store, &project.id, "teams", WorkspaceKind::Folder, None, 5);
+    start_session(&store, &folder, &lead, "a3", 300);
+    writer_child(&store, &team, &project.id, &lead, "third-child", 350);
+
+    assert_eq!(child_names(&store, &first), ["first-child"]);
+    assert_eq!(child_names(&store, &second), ["second-child"]);
+    assert!(child_names(&store, &folder).is_empty());
 }

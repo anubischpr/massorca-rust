@@ -8,7 +8,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use massorca_core_agents::{Agents, SecretGrant};
 use massorca_core_store::{
-    BotRow, Store, TASK_WORKTREE_REQUEST_PREFIX, TaskRow, TeamProjectRow, TeamRow, new_id, now_ms,
+    BotRow, Store, TASK_START_REQUEST_PREFIX, TASK_WORKTREE_REQUEST_PREFIX, TaskRow,
+    TeamProjectRow, TeamRow, new_id, now_ms,
 };
 use massorca_core_workspace::{DomainError, Workspaces};
 use massorca_protocol::methods::agents::AgentStartParams;
@@ -214,7 +215,7 @@ pub(super) fn start_task(
 
 /// The agent request a start attempt is keyed by.
 fn request_id(task: &str, attempt: &str) -> String {
-    format!("task.start:{task}:{attempt}")
+    format!("{TASK_START_REQUEST_PREFIX}{task}:{attempt}")
 }
 
 /// A start that failed after its spawn point may have left a session; it is found by its request id and abandoned. When
