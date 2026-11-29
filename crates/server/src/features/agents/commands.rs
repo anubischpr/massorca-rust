@@ -81,7 +81,8 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 "properties": {
                     "session": { "type": "string" },
                     "text": { "type": "string" },
-                    "force": { "type": "boolean" }
+                    "force": { "type": "boolean" },
+                    "attachments": attachments_schema()
                 }
             }),
         ),
@@ -95,7 +96,8 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 "properties": {
                     "session": { "type": "string" },
                     "text": { "type": "string" },
-                    "request_id": { "type": "string" }
+                    "request_id": { "type": "string" },
+                    "attachments": attachments_schema()
                 }
             }),
         ),
@@ -480,4 +482,17 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             }),
         ),
     ]
+}
+
+/// The `attachments` of `agent.prompt` and `agent.queue.add`: files of the session's workspace (decision 0172).
+fn attachments_schema() -> serde_json::Value {
+    json!({
+        "type": "array",
+        "maxItems": 10,
+        "items": {
+            "type": "object",
+            "required": ["path"],
+            "properties": { "path": { "type": "string" } }
+        }
+    })
 }

@@ -1,1 +1,3 @@
 automations/1
+automation-runs/1
+automation-destinations/1

@@ -96,5 +96,17 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             "workspace.check",
             selector("workspace"),
         ),
+        command(
+            "workspace.sessions",
+            "List a workspace's agent sessions and terminals, or stop them with --stop",
+            "agent.list",
+            selector("workspace"),
+        ),
+        command(
+            "workspace.stop_runs",
+            "Stop every agent run and terminal of a workspace, keeping the workspace",
+            "workspace.stop_runs",
+            selector("workspace"),
+        ),
     ]
 }

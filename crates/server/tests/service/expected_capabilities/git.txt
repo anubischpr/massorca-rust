@@ -1,3 +1,4 @@
 git/1
 git-project-branches/1
 git-remote-identity/1
+git-rebase-base/1
