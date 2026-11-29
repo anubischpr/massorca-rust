@@ -9,6 +9,7 @@ mod attachments;
 pub mod catalog;
 pub mod chat;
 pub mod credentials;
+pub mod electron_import;
 pub mod event;
 pub mod fast_mode;
 pub mod instructions;

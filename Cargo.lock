@@ -3683,6 +3683,7 @@ dependencies = [
  "massorca-profile",
  "massorca-protocol",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
