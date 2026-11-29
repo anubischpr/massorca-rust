@@ -18,7 +18,7 @@ use super::completion::settle_session;
 use super::launch_options::{
     Previous, check_add_dirs, check_extra_args, previous_session, stored_args,
 };
-use crate::features::teams::worktree_name;
+use crate::features::teams::{store_error, worktree_name};
 
 /// Why a run receives no vault secrets: an automation records no host-admin creator.
 const WITHHELD: &str =
@@ -99,6 +99,16 @@ fn start(
     // the run (AUTO-06).
     let fallback = match previous_session(store, agents, automation)? {
         Previous::Live(session) => {
+            // The run is claimed before its prompt is typed, so a stop in between is settled at the next start (AUTO-06).
+            let claimed = store
+                .claim_automation_run(&run.id, Some(&session), &workspace.id, Some(now_ms()))
+                .map_err(store_error)?;
+            if !claimed {
+                return Err(ErrorBody::new(
+                    codes::INTERNAL,
+                    "the run was settled before its prompt was sent",
+                ));
+            }
             agents.prompt(&session, &automation.prompt, false)?;
             return Ok((session, workspace.id, None, None));
         }

@@ -49,9 +49,12 @@ pub struct AutomationRunRow {
     pub created_at: i64,
     /// The previous session a reusing automation found gone, so this run started a fresh one (AUTO-06).
     pub fallback_from_session: Option<String>,
+    /// For a run that reuses a session: when its prompt was recorded, before it was typed. Only a Done after this time
+    /// completes the run, so a Done from an earlier turn never does (AUTO-06).
+    pub reuse_baseline_ms: Option<i64>,
 }
 
-const SELECT_RUNS: &str = "SELECT id, automation_id, number, trigger, scheduled_for, occurrences, state, outcome, session_id, workspace_id, reason, reason_code, result, input_tokens, output_tokens, started_at, ended_at, created_at, fallback_from_session FROM automation_runs";
+const SELECT_RUNS: &str = "SELECT id, automation_id, number, trigger, scheduled_for, occurrences, state, outcome, session_id, workspace_id, reason, reason_code, result, input_tokens, output_tokens, started_at, ended_at, created_at, fallback_from_session, reuse_baseline_ms FROM automation_runs";
 
 /// The states a run is in progress in, as an SQL list.
 const IN_PROGRESS: &str = "('dispatching','dispatched')";
@@ -76,6 +79,7 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<AutomationRunRow> {
         started_at: row.get("started_at")?,
         ended_at: row.get("ended_at")?,
         fallback_from_session: row.get("fallback_from_session")?,
+        reuse_baseline_ms: row.get("reuse_baseline_ms")?,
         created_at: row.get("created_at")?,
     })
 }
@@ -87,8 +91,8 @@ fn insert_run(connection: &Connection, row: &mut AutomationRunRow) -> Result<(),
         return Ok(());
     }
     connection.execute(
-        "INSERT INTO automation_runs (id, automation_id, number, trigger, scheduled_for, occurrences, state, outcome, session_id, workspace_id, reason, reason_code, result, input_tokens, output_tokens, started_at, ended_at, created_at, fallback_from_session) \
-         VALUES (?1, ?2, (SELECT COALESCE(MAX(number), 0) + 1 FROM automation_runs WHERE automation_id = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        "INSERT INTO automation_runs (id, automation_id, number, trigger, scheduled_for, occurrences, state, outcome, session_id, workspace_id, reason, reason_code, result, input_tokens, output_tokens, started_at, ended_at, created_at, fallback_from_session, reuse_baseline_ms) \
+         VALUES (?1, ?2, (SELECT COALESCE(MAX(number), 0) + 1 FROM automation_runs WHERE automation_id = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             row.id,
             row.automation_id,
@@ -107,7 +111,8 @@ fn insert_run(connection: &Connection, row: &mut AutomationRunRow) -> Result<(),
             row.started_at,
             row.ended_at,
             row.created_at,
-            row.fallback_from_session
+            row.fallback_from_session,
+            row.reuse_baseline_ms
         ],
     )?;
     row.number = connection.query_row(
@@ -242,6 +247,56 @@ impl Store {
             params![id, session_id, workspace_id, started_at],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Records that a dispatching run will use `session_id` (a reused session, or none for a fresh one) in
+    /// `workspace_id`, as of `reuse_baseline_ms`. It is written before the prompt is typed, so a stop in between is
+    /// settled at the next start (AUTO-06). Returns whether it moved.
+    pub fn claim_automation_run(
+        &self,
+        id: &str,
+        session_id: Option<&str>,
+        workspace_id: &str,
+        reuse_baseline_ms: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let changed = self.lock().execute(
+            "UPDATE automation_runs SET session_id = ?2, workspace_id = ?3, reuse_baseline_ms = ?4 WHERE id = ?1 AND state = 'dispatching'",
+            params![id, session_id, workspace_id, reuse_baseline_ms],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Ends the dispatched run of `session_id` as completed, with its outcome and result, when its Done at `done_at` is later
+    /// than its baseline: a reused run completes only on a Done after its prompt was recorded (AUTO-06). Returns the ended
+    /// run, or `None`. When several runs qualify, the newest ends.
+    pub fn complete_automation_run_by_session(
+        &self,
+        session_id: &str,
+        outcome: &str,
+        result: Option<&str>,
+        done_at: i64,
+        ended_at: i64,
+    ) -> Result<Option<AutomationRunRow>, StoreError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let id: Option<String> = transaction
+            .query_row(
+                "SELECT id FROM automation_runs WHERE session_id = ?1 AND state = 'dispatched' AND (reuse_baseline_ms IS NULL OR reuse_baseline_ms < ?2) ORDER BY created_at DESC, id DESC LIMIT 1",
+                params![session_id, done_at],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        transaction.execute(
+            "UPDATE automation_runs SET state = ?2, outcome = ?3, result = ?4, reason_code = NULL, reason = NULL, ended_at = ?5 WHERE id = ?1",
+            params![id, run_state::COMPLETED, outcome, result, ended_at],
+        )?;
+        let ended =
+            transaction.query_row(&format!("{SELECT_RUNS} WHERE id = ?1"), [&id], run_from_row)?;
+        transaction.commit()?;
+        Ok(Some(ended))
     }
 
     /// A run in progress failed with `code` and `message`. A run already final keeps its state. Returns whether it

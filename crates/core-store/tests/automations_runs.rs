@@ -328,3 +328,45 @@ fn a_session_held_by_two_dispatched_runs_ends_the_newest_one_deterministically()
     let other = store.get_automation_run(&older.id).unwrap().unwrap();
     assert_eq!(other.state, run_state::DISPATCHED);
 }
+
+#[test]
+fn a_reused_run_completes_only_on_a_done_after_its_prompt_was_recorded() {
+    let (store, automation) = store_with_automation(None);
+    let mut row = run(&automation.id, run_state::DISPATCHING, 1);
+    store.insert_automation_run(&mut row, Some(1)).unwrap();
+    assert!(
+        store
+            .claim_automation_run(&row.id, Some("s1"), "w1", Some(10))
+            .unwrap()
+    );
+    assert!(
+        store
+            .mark_automation_run_dispatched(&row.id, "s1", "w1", 11)
+            .unwrap()
+    );
+    assert!(
+        store
+            .complete_automation_run_by_session("s1", "success", Some("stale"), 10, 12)
+            .unwrap()
+            .is_none()
+    );
+    let ended = store
+        .complete_automation_run_by_session("s1", "success", Some("done"), 11, 13)
+        .unwrap()
+        .expect("a Done after the prompt ends the run");
+    assert_eq!(ended.state, run_state::COMPLETED);
+    assert_eq!(ended.result.as_deref(), Some("done"));
+    assert_eq!(ended.reuse_baseline_ms, Some(10));
+}
+
+#[test]
+fn a_claim_takes_only_a_run_still_dispatching() {
+    let (store, automation) = store_with_automation(None);
+    let mut row = run(&automation.id, run_state::DISPATCHED, 1);
+    store.insert_automation_run(&mut row, None).unwrap();
+    assert!(
+        !store
+            .claim_automation_run(&row.id, Some("s1"), "w1", Some(10))
+            .unwrap()
+    );
+}
