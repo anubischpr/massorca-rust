@@ -40,6 +40,7 @@ mod session_options;
 mod session_rename;
 mod session_tooltip;
 mod session_view;
+mod sessions_tab;
 mod setting_rows;
 mod settings;
 mod settings_remove_dialog;
