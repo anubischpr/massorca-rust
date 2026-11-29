@@ -3,7 +3,7 @@
 
 use massorca_protocol::methods::automations::{
     self, Automation, AutomationCreateParams, AutomationList, AutomationRef, AutomationRun,
-    AutomationRunList, AutomationRunsParams, AutomationUpdateParams,
+    AutomationRunList, AutomationRunNowParams, AutomationRunsParams, AutomationUpdateParams,
 };
 
 use crate::client::Client;
@@ -64,6 +64,14 @@ impl Client {
     pub async fn automation_run_now(
         &self,
         params: &AutomationRef,
+    ) -> Result<AutomationRun, ClientError> {
+        self.call(automations::RUN_NOW, params).await
+    }
+
+    /// `automation.run_now` with the owner the caller saw (AUTO-08); a stale one is refused with a typed conflict.
+    pub async fn automation_run_now_expecting(
+        &self,
+        params: &AutomationRunNowParams,
     ) -> Result<AutomationRun, ClientError> {
         self.call(automations::RUN_NOW, params).await
     }

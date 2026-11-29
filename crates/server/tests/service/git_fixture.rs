@@ -51,6 +51,7 @@ impl GitService {
             .call(
                 workspaces::CREATE,
                 &WorkspaceCreateParams {
+                    startup_agent: None,
                     in_place: false,
                     project: project.id,
                     name: "feature".to_owned(),
@@ -101,6 +102,7 @@ impl GitService {
             .call(
                 workspaces::CREATE,
                 &WorkspaceCreateParams {
+                    startup_agent: None,
                     in_place: false,
                     project: project.id,
                     name: "notes".to_owned(),

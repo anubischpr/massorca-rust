@@ -40,6 +40,7 @@ mod usage;
 mod workspace_archive;
 mod workspace_domain;
 mod workspace_setup;
+mod workspace_startup_agent;
 mod workspaces;
 
 pub(crate) use automations::follow_automations;

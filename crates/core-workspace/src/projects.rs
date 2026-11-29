@@ -155,7 +155,7 @@ impl Workspaces {
     }
 
     /// A project's view with its remote's owner read from git now, so a changed remote shows on the next read.
-    fn project_view(&self, row: &ProjectRow) -> Project {
+    pub(crate) fn project_view(&self, row: &ProjectRow) -> Project {
         let remote_owner = match row.kind {
             StoreKind::Git => self.git.primary_remote_owner(Path::new(&row.path)),
             StoreKind::Folder => None,
@@ -383,7 +383,7 @@ impl Workspaces {
 }
 
 /// The stored JSON of an icon; `None` is the default icon.
-fn stored_icon(icon: Option<&ProjectIcon>) -> Result<Option<String>, DomainError> {
+pub(crate) fn stored_icon(icon: Option<&ProjectIcon>) -> Result<Option<String>, DomainError> {
     icon.map(ProjectIcon::to_stored)
         .transpose()
         .map_err(|error| DomainError::new(codes::INTERNAL, error.to_string()))
@@ -403,7 +403,7 @@ fn not_git(dir: &Path) -> DomainError {
     )
 }
 
-fn not_found(name: &str) -> DomainError {
+pub(crate) fn not_found(name: &str) -> DomainError {
     DomainError::new(
         codes::PROJECT_NOT_FOUND,
         format!("no project named {name:?}"),

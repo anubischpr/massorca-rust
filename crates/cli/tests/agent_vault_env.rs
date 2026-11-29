@@ -157,6 +157,7 @@ fn start_with_caller_env(sandbox: &Sandbox, env: BTreeMap<String, String>) -> St
         .expect("the client connects");
         let started = client
             .agent_start(&AgentStartParams {
+                account: None,
                 workspace: Some("main".to_owned()),
                 kind: "fake".to_owned(),
                 prompt: None,

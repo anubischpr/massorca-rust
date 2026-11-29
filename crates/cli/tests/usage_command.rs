@@ -1,5 +1,5 @@
-//! `massorca usage` (decision 0154): off until `usage.enabled` is on, then one row per account read from fake Codex logs
-//! in a throwaway profile.
+//! `massorca usage` (decision 0154, owner ruling of 2026-11-28): always on, with no setting, one row per account read
+//! from fake Codex logs in a throwaway profile.
 
 mod harness;
 
@@ -45,23 +45,23 @@ fn insert_codex_account(sandbox: &Sandbox) {
 }
 
 #[test]
-fn usage_is_off_until_the_setting_is_on() {
+fn usage_is_on_with_no_setting_and_the_old_switch_is_gone() {
     let sandbox = Sandbox::new();
-    let off = sandbox.json_ok("p", &["usage"]);
-    assert_eq!(off["collection"], "off", "{off}");
+    let on = sandbox.json_ok("p", &["usage"]);
+    assert_eq!(on["collection"], "on", "{on}");
     let text = stdout_text(&sandbox.run("p", &["usage"]).success());
-    assert!(
-        text.contains("massorca settings set usage.enabled true"),
-        "{text}"
-    );
+    assert!(text.contains("no agent accounts with usage"), "{text}");
+    assert!(!text.contains("usage.enabled"), "{text}");
+    sandbox
+        .run("p", &["settings", "set", "usage.enabled", "true"])
+        .failure();
 }
 
 #[test]
 fn refresh_reads_each_account_from_its_logs() {
     let sandbox = Sandbox::new();
-    sandbox
-        .run("p", &["settings", "set", "usage.enabled", "true"])
-        .success();
+    // The first command makes the profile and its store.
+    sandbox.json_ok("p", &["usage"]);
     insert_codex_account(&sandbox);
 
     let result = sandbox.json_ok("p", &["usage", "--refresh"]);
