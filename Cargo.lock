@@ -3711,11 +3711,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "massorca-core-files"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "tempfile",
+]
+
+[[package]]
 name = "massorca-core-git"
 version = "0.1.0"
 dependencies = [
  "dunce",
  "libc",
+ "massorca-core-files",
  "massorca-core-remote",
  "massorca-process",
  "massorca-protocol",

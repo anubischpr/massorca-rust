@@ -2,8 +2,9 @@
 //! The working tree is read from disk behind the checks in `worktree_file`; the other sides come from git's object store.
 
 use std::io;
-use std::path::{Component, Path};
+use std::path::Path;
 
+use massorca_core_files::{PathRefusal, Spelling, spell};
 use massorca_protocol::codes;
 use massorca_protocol::methods::git::diff::FileSide;
 
@@ -225,43 +226,17 @@ fn records(captured: &Captured) -> Vec<(String, String)> {
 /// The request's path spelled once: relative, with `/` separators and no `.` or empty part (decision 0103). A rooted
 /// path, a `..` part, or a `.git` part in any case is refused. On Windows a backslash separates parts too.
 fn normalize_request(path: &str) -> Result<String, FileContentError> {
-    if path.contains('\0') {
-        return Err(refused(
+    spell(path, Spelling::Host).map_err(|refusal| match refusal {
+        PathRefusal::Nul => refused(
             codes::REQUEST_INVALID_PARAMS,
             "the path contains a NUL byte".to_owned(),
-        ));
-    }
-    if is_rooted(path) {
-        return Err(outside(path));
-    }
-    let spelled = if cfg!(windows) {
-        path.replace('\\', "/")
-    } else {
-        path.to_owned()
-    };
-    let mut parts = Vec::new();
-    for part in spelled.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => return Err(outside(path)),
-            name if name.eq_ignore_ascii_case(".git") => {
-                return Err(refused(
-                    codes::REQUEST_INVALID_PARAMS,
-                    format!("`{path}` is inside git's own folder, not a workspace file"),
-                ));
-            }
-            name => parts.push(name),
-        }
-    }
-    Ok(parts.join("/"))
-}
-
-/// Whether the path starts at a root or a drive, which a workspace-relative path never does.
-fn is_rooted(path: &str) -> bool {
-    Path::new(path)
-        .components()
-        .next()
-        .is_some_and(|part| matches!(part, Component::RootDir | Component::Prefix(_)))
+        ),
+        PathRefusal::Outside => outside(path),
+        PathRefusal::GitPart => refused(
+            codes::REQUEST_INVALID_PARAMS,
+            format!("`{path}` is inside git's own folder, not a workspace file"),
+        ),
+    })
 }
 
 /// Whether a failed lookup means the path does not exist, rather than that it could not be read.

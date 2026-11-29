@@ -1,0 +1,17 @@
+[package]
+name = "massorca-core-files"
+description = "Holds file reads inside a workspace root: path spelling, link and junction escapes, and checks on the opened handle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dunce.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
