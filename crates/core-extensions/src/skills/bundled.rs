@@ -231,7 +231,7 @@ fn require_command_reference(staging: &Path) -> Result<(), PlacementError> {
     if command_reference().is_empty() {
         return Err(PlacementError::Unsupported {
             path: staging.to_path_buf(),
-            reason: "this host has no command reference to render the bundled skill with",
+            reason: "this build has not set its command reference, so the bundled skill would name no command",
         });
     }
     Ok(())
