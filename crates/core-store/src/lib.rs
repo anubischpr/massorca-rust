@@ -17,6 +17,7 @@ mod migration_files;
 #[cfg(test)]
 mod migration_folder;
 mod migrations;
+mod orchestration;
 mod projects;
 mod script_trust;
 mod secret_key_check;
@@ -50,6 +51,10 @@ pub use bots::BotRow;
 pub use devices::DeviceRow;
 pub use error::StoreError;
 pub use migrations::{MIGRATIONS, Migration};
+pub use orchestration::{
+    OrchestrationChange, OrchestrationOutcome, OrchestrationRequestRow, OrchestrationResetScope,
+    OrchestrationRunRow, OrchestrationTaskRow,
+};
 pub use projects::{ProjectKind, ProjectRow};
 pub use secret_key_check::SecretKeyCheck;
 pub use secrets::{SecretLinkRow, SecretMeta, SecretRequestRow, SecretRow};
