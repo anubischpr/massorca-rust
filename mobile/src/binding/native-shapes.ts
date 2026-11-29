@@ -87,6 +87,7 @@ export type RustFfiError =
   | { readonly tag: 'HostExists'; readonly inner: { readonly message: string } }
   | { readonly tag: 'HostNotFound'; readonly inner: { readonly message: string } }
   | { readonly tag: 'InvalidHostName'; readonly inner: { readonly message: string } }
+  | { readonly tag: 'CapabilityMissing'; readonly inner: { readonly message: string; readonly capability: string } }
   | { readonly tag: 'Remote'; readonly inner: { readonly code: string; readonly message: string } }
   | { readonly tag: 'Storage'; readonly inner: { readonly message: string } }
   | { readonly tag: 'Internal'; readonly inner: { readonly message: string } };
@@ -107,6 +108,8 @@ export interface RustHost {
   gitStatus(workspace: string): Promise<Rust.GitStatusSummary>;
   watchGit(workspace: string): RustWatch<RustGitEvent>;
   watchAgents(workspace: string | undefined): RustWatch<RustAgentEvent>;
+  agentSessions(workspace: string | undefined): Promise<Rust.AgentSessionSummary[]>;
+  agentSession(session: string): Promise<Rust.AgentSessionSummary>;
   attachTerminal(terminal: string, cols: number, rows: number): Promise<RustTerminalView>;
 }
 
@@ -243,7 +246,7 @@ function gitItem(raw: Rust.GitItem): GitItem {
   return { ready: raw.ready, kinds: raw.kinds, degraded: raw.degraded, reason: raw.reason };
 }
 
-function agentSession(raw: Rust.AgentSessionSummary): AgentSessionSummary {
+export function agentSessionSummary(raw: Rust.AgentSessionSummary): AgentSessionSummary {
   return {
     id: raw.id,
     kind: raw.kind,
@@ -251,6 +254,8 @@ function agentSession(raw: Rust.AgentSessionSummary): AgentSessionSummary {
     title: raw.title,
     activityState: raw.activityState,
     executionState: raw.executionState,
+    terminalId: raw.terminalId,
+    createdAtMs: raw.createdAtMs,
     updatedAtMs: raw.updatedAtMs,
   };
 }
@@ -272,9 +277,9 @@ function linkState(raw: RustLinkState): LinkState {
 function agentItem(raw: RustAgentItem): AgentItem {
   switch (raw.tag) {
     case 'Snapshot':
-      return { tag: 'Snapshot', sessions: raw.inner.sessions.map(agentSession) };
+      return { tag: 'Snapshot', sessions: raw.inner.sessions.map(agentSessionSummary) };
     case 'Changed':
-      return { tag: 'Changed', session: agentSession(raw.inner.session) };
+      return { tag: 'Changed', session: agentSessionSummary(raw.inner.session) };
   }
 }
 

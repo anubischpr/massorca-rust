@@ -63,7 +63,7 @@ use massorca_ui::tokens::{SPACE_4, SPACE_6};
 use accounts::AccountWrite;
 pub(super) use accounts::AccountsUi;
 pub(super) use add_folder::AddFolderDialog;
-pub(super) use dialogs::dialog;
+pub(super) use dialogs::{details, dialog};
 
 /// The uninstall confirm on screen: the item, and the refusal to show in it, if any.
 #[derive(Clone, Debug, PartialEq, Eq)]

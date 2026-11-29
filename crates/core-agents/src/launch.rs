@@ -1,7 +1,7 @@
 //! The launch plan (decisions 0051, 0053, 0054, 0056): what a run of a kind executes, its environment and the hook
 //! files it needs. Pure: no file is read or written here, so every mechanism is tested on its own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use massorca_core_terminal::EnvValue;
@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::kind::{FastDecl, KindDecl, PasteMode, PromptMode, REF_PLACEHOLDER, StatusMechanism};
 use crate::paths;
-use crate::provided_env::{ProvidedEnv, dangerous_caller_name, reserved_name, same_name};
+use crate::provided_env::{EnvOrigin, ProvidedEnv, refused_run_env_name, reserved_name, same_name};
 
 /// The session id, for `massorca agent hook` and other commands run by the agent.
 pub const ENV_SESSION: &str = "MASSORCA_AGENT_SESSION";
@@ -58,8 +58,8 @@ pub const ARGV_PROMPT_MAX_BYTES: usize = 4 * 1024;
 /// the instructions. Quoting can double a prompt too, so 2 KiB keeps the prompt under half of that line.
 pub const CMD_SHIM_ARGV_PROMPT_MAX_BYTES: usize = 2 * 1024;
 
-/// Everything a plan is built from.
-#[derive(Debug, Clone, Copy)]
+/// Everything a plan is built from. `Debug` shows variable names, never a value, the token or the prompt.
+#[derive(Clone, Copy)]
 pub struct LaunchInput<'a> {
     pub decl: &'a KindDecl,
     /// The resolved program.
@@ -80,7 +80,11 @@ pub struct LaunchInput<'a> {
     /// The run is marked as holding secrets: it got vault variables now, earlier (the mark is sticky), or through its
     /// parent. Its terminal carries the mark, and the caller's env may not add a dangerous name.
     pub holds_secrets: bool,
+    /// The start's own variables with the kind's standing ones under them (decision 0174). Values may be secrets.
     pub caller_env: &'a BTreeMap<String, String>,
+    /// The names in `caller_env` whose value came from the kind's standing settings, not from the start (decision 0174,
+    /// amendment A5): in a run holding secrets they may be of the endpoint class, while the start's own may not.
+    pub standing_env_names: &'a BTreeSet<String>,
     /// MassOrca's per-launch instructions (decision 0161), passed through the kind's `instructions` channel when it
     /// declares one. `None` when the session may not delegate further.
     pub instructions: Option<&'a str>,
@@ -89,6 +93,32 @@ pub struct LaunchInput<'a> {
     /// The kind's fast-mode settings, when the start asked for fast mode (decision 0165). They go on the kind's settings
     /// flag, or into the hook settings file when that file is passed on `--settings` already.
     pub fast: Option<&'a FastDecl>,
+}
+
+impl std::fmt::Debug for LaunchInput<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchInput")
+            .field("kind", &self.decl.id)
+            .field("program", &self.program)
+            .field("session_id", &self.session_id)
+            .field("profile_dir", &self.profile_dir)
+            .field("credential_home", &self.credential_home)
+            .field("mode_arg_count", &self.mode_args.len())
+            .field("caller_arg_count", &self.caller_args.len())
+            .field(
+                "provided_env_names",
+                &self.provided_env.names().collect::<Vec<_>>(),
+            )
+            .field("holds_secrets", &self.holds_secrets)
+            .field(
+                "caller_env_names",
+                &self.caller_env.keys().collect::<Vec<_>>(),
+            )
+            .field("standing_env_names", &self.standing_env_names)
+            .field("has_instructions", &self.instructions.is_some())
+            .field("fast", &self.fast.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// What to run. Values in `env` may be secrets: never log them.
@@ -151,6 +181,10 @@ pub enum LaunchError {
     ReservedName(String),
     #[error("the caller's env sets {0}, which a run holding vault secrets may not receive")]
     DangerousCallerEnv(String),
+    #[error(
+        "the kind's standing settings set {0}, which a run holding vault secrets may not receive; unset it with `massorca agent settings set --unset-env`"
+    )]
+    DangerousStandingEnv(String),
 }
 
 /// Refuses prompts over the size limit, with a NUL, or with a control character other than tab, line feed and carriage
@@ -179,10 +213,15 @@ pub fn plan(input: &LaunchInput<'_>) -> Result<LaunchPlan, LaunchError> {
     if let Some(name) = reserved_name(input.provided_env, decl) {
         return Err(LaunchError::ReservedName(name.to_owned()));
     }
+    // A standing variable may be of the endpoint class; the start's own keeps the full refusal (decision 0174, A5).
     if (input.holds_secrets || !input.provided_env.is_empty())
-        && let Some(name) = dangerous_caller_name(input.caller_env)
+        && let Some((name, origin)) =
+            refused_run_env_name(input.caller_env, input.standing_env_names)
     {
-        return Err(LaunchError::DangerousCallerEnv(name.to_owned()));
+        return Err(match origin {
+            EnvOrigin::Caller => LaunchError::DangerousCallerEnv(name.to_owned()),
+            EnvOrigin::Standing => LaunchError::DangerousStandingEnv(name.to_owned()),
+        });
     }
     let mut args = decl.args.clone();
     args.extend(input.mode_args.iter().cloned());
@@ -524,6 +563,7 @@ mod tests {
         provided: ProvidedEnv,
         holds_secrets: bool,
         caller_env: BTreeMap<String, String>,
+        standing_env_names: BTreeSet<String>,
         instructions: Option<String>,
         inherited_path: Option<String>,
         fast: Option<FastDecl>,
@@ -542,6 +582,7 @@ mod tests {
                 provided: ProvidedEnv::default(),
                 holds_secrets: false,
                 caller_env: BTreeMap::new(),
+                standing_env_names: BTreeSet::new(),
                 instructions: None,
                 inherited_path: None,
                 fast: None,
@@ -549,7 +590,11 @@ mod tests {
         }
 
         fn plan(&self, run: Run<'_>) -> Result<LaunchPlan, LaunchError> {
-            plan(&LaunchInput {
+            plan(&self.input(run))
+        }
+
+        fn input<'a>(&'a self, run: Run<'a>) -> LaunchInput<'a> {
+            LaunchInput {
                 decl: &self.decl,
                 program: &self.program,
                 session_id: "s-1",
@@ -563,10 +608,11 @@ mod tests {
                 provided_env: &self.provided,
                 holds_secrets: self.holds_secrets,
                 caller_env: &self.caller_env,
+                standing_env_names: &self.standing_env_names,
                 instructions: self.instructions.as_deref(),
                 inherited_path: self.inherited_path.as_deref(),
                 fast: self.fast.as_ref(),
-            })
+            }
         }
 
         fn first(&self, prompt: Option<&str>) -> LaunchPlan {
@@ -1188,6 +1234,104 @@ mod tests {
             refused,
             LaunchError::DangerousCallerEnv("https_proxy".to_owned())
         );
+    }
+
+    #[test]
+    fn a_standing_endpoint_reaches_a_run_holding_secrets() {
+        let mut fixture = Fixture::new(built_in("claude"));
+        fixture.holds_secrets = true;
+        fixture.caller_env = BTreeMap::from([
+            (
+                "ANTHROPIC_BASE_URL".to_owned(),
+                "http://127.0.0.1:9/".to_owned(),
+            ),
+            (
+                "https_proxy".to_owned(),
+                "http://proxy.example.invalid:8080".to_owned(),
+            ),
+        ]);
+        fixture.standing_env_names =
+            BTreeSet::from(["ANTHROPIC_BASE_URL".to_owned(), "https_proxy".to_owned()]);
+        let plan = fixture.first(None);
+        assert_eq!(
+            plan.env
+                .get("ANTHROPIC_BASE_URL")
+                .map(|value| value.as_str()),
+            Some("http://127.0.0.1:9/")
+        );
+        assert!(plan.env.contains_key("https_proxy"));
+    }
+
+    #[test]
+    fn a_standing_injection_name_is_still_refused_in_a_run_holding_secrets() {
+        let mut fixture = Fixture::new(built_in("claude"));
+        fixture.holds_secrets = true;
+        fixture.caller_env = BTreeMap::from([("LD_PRELOAD".to_owned(), "/x.so".to_owned())]);
+        fixture.standing_env_names = BTreeSet::from(["LD_PRELOAD".to_owned()]);
+        let refused = fixture
+            .plan(Run::First {
+                prompt: None,
+                new_ref: "r-1",
+            })
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            LaunchError::DangerousStandingEnv("LD_PRELOAD".to_owned())
+        );
+        assert!(!refused.to_string().contains("/x.so"), "{refused}");
+    }
+
+    #[test]
+    fn a_caller_endpoint_keeps_the_full_refusal_beside_a_standing_one() {
+        let mut fixture = Fixture::new(built_in("claude"));
+        fixture.holds_secrets = true;
+        fixture.caller_env = BTreeMap::from([
+            (
+                "ANTHROPIC_BASE_URL".to_owned(),
+                "http://127.0.0.1:9/".to_owned(),
+            ),
+            (
+                "OPENAI_BASE_URL".to_owned(),
+                "http://127.0.0.1:10/".to_owned(),
+            ),
+        ]);
+        // Only the first came from the standing settings; the second is the start's own `--env`.
+        fixture.standing_env_names = BTreeSet::from(["ANTHROPIC_BASE_URL".to_owned()]);
+        let refused = fixture
+            .plan(Run::First {
+                prompt: None,
+                new_ref: "r-1",
+            })
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            LaunchError::DangerousCallerEnv("OPENAI_BASE_URL".to_owned())
+        );
+    }
+
+    #[test]
+    fn debug_of_the_input_shows_names_and_never_values() {
+        let mut fixture = Fixture::new(fake(json!({ "mode": "argv" })));
+        fixture.provided = provided(&[("API_KEY", "provided-placeholder")]);
+        fixture.caller_env =
+            BTreeMap::from([("FAKE_BASE_URL".to_owned(), "http://127.0.0.1:9/".to_owned())]);
+        fixture.standing_env_names = BTreeSet::from(["FAKE_BASE_URL".to_owned()]);
+        let debug = format!(
+            "{:?}",
+            fixture.input(Run::First {
+                prompt: Some("secret prompt"),
+                new_ref: "r-1",
+            })
+        );
+        assert!(debug.contains("FAKE_BASE_URL"), "{debug}");
+        for value in [
+            "127.0.0.1",
+            "provided-placeholder",
+            "t0k3n",
+            "secret prompt",
+        ] {
+            assert!(!debug.contains(value), "{value} in {debug}");
+        }
     }
 
     #[test]

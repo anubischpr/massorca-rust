@@ -117,6 +117,7 @@ impl SessionDeleteFlow {
             | Refusal::Orphan
             | Refusal::Locked { .. }
             | Refusal::MainWorktree { .. }
+            | Refusal::PathTooLong { .. }
             | Refusal::Failed { .. } => SessionDeleteStage::Refused {
                 message: refusal.message(),
             },
