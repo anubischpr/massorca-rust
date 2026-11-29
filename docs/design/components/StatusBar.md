@@ -19,7 +19,7 @@ Inventory IDs: D-SH-05 (Desktop). Android: none; the system status bar stays, an
 ## Variants and sizes
 
 - One desktop variant at 24 px, at every density.
-- Items: agent status (AgentStatus glyph at 12 px, `size.icon.xs`, like every other item), memory ("1.22 GB"), terminals ("3 terminals"), ports ("2 ports"), hosts ("2 hosts" with the dot).
+- Items: agent status (AgentStatus glyph at 12 px, `size.icon.xs`, like every other item), memory ("1.22 GB"), terminals ("3 terminals"), ports ("2 ports"; a click opens the Ports popover, PortsPopover.md, A105; "Ports unknown" when the host cannot read them, "50+ ports" when truncated), hosts ("2 hosts" with the dot).
 - Narrow windows: the lowest priority item hides first. Hidden items stay in the visibility menu.
 - Right-click on the bar opens the visibility menu, which lists each item with a checkbox.
 
