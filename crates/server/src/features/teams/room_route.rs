@@ -191,14 +191,16 @@ pub(super) fn route(
     Ok(lines)
 }
 
-/// Starts the routing query and names its run on the route. `None` when the kind has no read-only mode. The first value
-/// is the query's answer when its turn already ended (`Some(None)`: ended with no answer).
+/// A started routing query: its answer when its turn already ended (`Some(None)`: ended with no answer), and its run.
+type Begun = (Option<Option<String>>, Option<String>);
+
+/// Starts the routing query and names its run on the route. `None` when the kind has no read-only mode.
 fn begin(
     room: &Room<'_>,
     start: &Start,
     line: &TeamRoomMessageRow,
     changes: &mut Changes,
-) -> Result<Option<(Option<Option<String>>, Option<String>)>, ErrorBody> {
+) -> Result<Option<Begun>, ErrorBody> {
     let Room {
         store,
         agents,
