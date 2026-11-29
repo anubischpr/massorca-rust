@@ -9,6 +9,8 @@ const session: AgentSessionSummary = {
   title: undefined,
   activityState: 'working',
   executionState: 'running',
+  terminalId: undefined,
+  createdAtMs: 1n,
   updatedAtMs: 1n,
 };
 

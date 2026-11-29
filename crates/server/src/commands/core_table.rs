@@ -123,6 +123,69 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
             "service.info",
             json!({ "type": "object", "properties": { "name": { "type": "string" } } }),
         ),
+        // A CLI composition: `host.update_begin` is its first request on the host, or `host.update_rollback` with
+        // `rollback`.
+        command(
+            "host.update",
+            "Update a paired host's service over its connection: confirm, upload, swap and restart",
+            "host.update_begin",
+            json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "binary": { "type": "string" },
+                    "sha256": { "type": "string" },
+                    "expect_version": { "type": "string" },
+                    "allow_downgrade": { "type": "boolean" },
+                    "force": { "type": "boolean" },
+                    "rollback": { "type": "boolean" },
+                    "yes": { "type": "boolean" }
+                }
+            }),
+        ),
+        // Palette-only: the later steps of `host update`, which a palette must not run on their own.
+        command(
+            "host.update-chunk",
+            "Send one chunk of a host update's binary",
+            "host.update_chunk",
+            json!({
+                "type": "object",
+                "required": ["upload_id", "offset", "data"],
+                "properties": {
+                    "upload_id": { "type": "string" },
+                    "offset": { "type": "integer" },
+                    "data": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "host.update-finish",
+            "Check, install and restart with a host update's uploaded binary",
+            "host.update_finish",
+            json!({
+                "type": "object",
+                "required": ["upload_id"],
+                "properties": {
+                    "upload_id": { "type": "string" },
+                    "expected_version": { "type": "string" },
+                    "allow_downgrade": { "type": "boolean" },
+                    "force": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
+            "host.update-rollback",
+            "Restore the binary the last host update replaced",
+            "host.update_rollback",
+            json!({
+                "type": "object",
+                "properties": {
+                    "expected_version": { "type": "string" },
+                    "dry_run": { "type": "boolean" }
+                }
+            }),
+        ),
         command(
             "events.subscribe",
             "Stream change events",
@@ -234,6 +297,10 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
                     "icon": {
                         "type": ["object", "null"],
                         "description": "A Lucide icon, an emoji or an image; null clears the icon and an absent field keeps it"
+                    },
+                    "refresh_icon": {
+                        "type": "boolean",
+                        "description": "Detects the icon again from the repository's files, then its GitHub owner's avatar; an icon the owner set is kept"
                     }
                 }
             }),
@@ -281,7 +348,21 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
                     "existing_branch": { "type": "boolean" },
                     "refresh_base": { "type": "boolean" },
                     "path": { "type": "string" },
-                    "request_id": { "type": "string" }
+                    "request_id": { "type": "string" },
+                    "startup_agent": {
+                        "type": "object",
+                        "required": ["kind"],
+                        "properties": {
+                            "kind": { "type": "string" },
+                            "prompt": { "type": "string" },
+                            "chat": { "type": "boolean" },
+                            "account": { "type": "string" },
+                            "model": { "type": "string" },
+                            "permission_mode": { "type": "string" },
+                            "effort": { "type": "string" },
+                            "fast": { "type": "boolean" }
+                        }
+                    }
                 }
             }),
         ),
@@ -574,11 +655,13 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
                     "kind": { "type": "string" },
                     "prompt": { "type": "string" },
                     "args": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "read_only": { "type": "boolean" },
                     "title": { "type": "string" },
                     "request_id": { "type": "string" },
                     "model": { "type": "string" },
-                    "effort": { "type": "string" }
+                    "effort": { "type": "string" },
+                    "account": { "type": "string" }
                 }
             }),
         ),
@@ -981,6 +1064,34 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
             selector("kind"),
         ),
         command(
+            "agent.settings.show",
+            "Show an agent kind's standing program, arguments and environment names",
+            "agent.settings.get",
+            selector("kind"),
+        ),
+        command(
+            "agent.settings.set",
+            "Set an agent kind's standing program, arguments or environment, used by every run of the kind",
+            "agent.settings.set",
+            json!({
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "program": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "remove_env": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        ),
+        command(
+            "agent.settings.clear",
+            "Remove an agent kind's standing launch settings",
+            "agent.settings.clear",
+            selector("kind"),
+        ),
+        command(
             "agent.accounts.list",
             "List an agent kind's accounts and their states",
             "agent.accounts.list",
@@ -1023,6 +1134,32 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
                     "kind": { "type": "string" },
                     "from": { "type": "string" },
                     "label": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.import-electron",
+            "Preview importing the Electron app's agent accounts",
+            "agent.accounts.electron_preview",
+            json!({
+                "type": "object",
+                "required": ["from"],
+                "properties": {
+                    "from": { "type": "string" },
+                    "profile": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.import-electron-apply",
+            "Import the Electron app's agent accounts",
+            "agent.accounts.electron_import",
+            json!({
+                "type": "object",
+                "required": ["from"],
+                "properties": {
+                    "from": { "type": "string" },
+                    "profile": { "type": "string" }
                 }
             }),
         ),

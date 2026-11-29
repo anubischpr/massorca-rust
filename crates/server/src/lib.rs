@@ -20,6 +20,8 @@ mod method;
 mod names;
 mod network;
 mod owner;
+mod owner_avatar;
+mod owner_avatar_http;
 mod permission;
 mod readiness;
 mod registry;
@@ -45,12 +47,13 @@ pub use method::{
 };
 pub use network::{ListenSpec, ListenSpecError, NetworkConfig, NetworkState, identity_paths};
 pub use owner::Owner;
+pub use owner_avatar::{AvatarReply, AvatarTransport};
 pub use permission::{Permission, Principal, Scopes, authorize};
 pub use readiness::{Health, NetworkReadiness, PendingOffer, Readiness};
 pub use registry::{Entry, RegistrationError, RegistrationHandle, Registry};
 pub use service::{
-    DiscoveryOptions, RunningService, SKILL_HOME_ENV, Service, ServiceConfig, VAULT_PROTECTION_ENV,
-    VaultOptions,
+    DiscoveryOptions, RunningService, SKILL_HOME_ENV, SelfUpdateOptions, Service, ServiceConfig,
+    VAULT_PROTECTION_ENV, VaultOptions,
 };
 pub use settings::{SettingDecl, SettingKind, SettingsRegistry};
 pub use shutdown::ShutdownHandle;

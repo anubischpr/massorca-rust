@@ -104,6 +104,7 @@ fn start(
             model: None,
             fast: None,
             effort: None,
+            account: None,
         },
         SecretGrant::Withhold(WITHHELD),
     )?;
@@ -141,6 +142,7 @@ fn run_worktree(
     run: &AutomationRunRow,
 ) -> Result<(Workspace, bool), ErrorBody> {
     let created = workspaces.create_workspace_once(WorkspaceCreateParams {
+        startup_agent: None,
         project: project.id.clone(),
         name: automation.name.clone(),
         branch: None,
@@ -166,6 +168,7 @@ fn project_place(
     match project.kind {
         ProjectKind::Git => {
             let created = workspaces.create_workspace_once(WorkspaceCreateParams {
+                startup_agent: None,
                 project: project.id.clone(),
                 name: worktree_name(&automation.name, &id_tail(&automation.id)),
                 branch: None,
@@ -212,6 +215,7 @@ fn folder(workspaces: &Workspaces, project: &Project) -> Result<(Workspace, bool
         Some(workspace) => (workspace, false),
         None => {
             let created = workspaces.create_workspace_once(WorkspaceCreateParams {
+                startup_agent: None,
                 project: project.id.clone(),
                 name: FOLDER_WORKSPACE.to_owned(),
                 branch: None,

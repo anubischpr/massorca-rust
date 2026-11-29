@@ -75,6 +75,14 @@ Owner direction, binding. Where an artboard or section 7.2 differs from the owne
 | M1 | The item page follows the owner's nine-part order, with Information holding About and Permissions. Confirm that the artboard layout is replaced by this order. | owner, 2026-11-22; decision 0059 | bt-permission-review (item page behind the dialog) |
 | M2 | Settings lists installed agents only, each linking to its Marketplace page, and has no add entry. Confirm. | owner, 2026-11-22; decision 0059 | Settings > Agents and accounts (D-ST-02) |
 
+## Agent launch settings (2026-11-28)
+
+Taken by the orchestrator on the owner's behalf. The decision text is in decision 0174, amendment 2.
+
+| # | Decision taken | Alternative | What changes with the alternative |
+|---|---|---|---|
+| AG-11 | **Standing launch settings accept endpoint overrides** (an explicit list: `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, the proxy names; any other `*_BASE_URL`, such as a download mirror, stays refused) and keep refusing the injection class (`LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, trust stores and the like). Host-admin runs only, marked `holds_secrets`; the override is shown by name in the CLI and in `agent.settings.get`; the vault still refuses both classes for a secret; the usage query ignores standing overrides. The override shows only in the settings views (`agent.settings.get` and `set`, `massorca agent settings show`), not on a run's start output or session view; the owner may want it shown on the run too. | Refuse every endpoint name in standing settings (amendment A4 as it stood). | A kind can point at another provider or proxy only through a standing wrapper program. |
+
 ## Consistency pass (2026-11-13)
 
 Every screen was checked against [agreements.md](agreements.md) (93 agreements). Where it was unclear whether an agreement reaches a screen, the most consistent reading was applied and is listed here. Where two agreements conflicted, the later one won.

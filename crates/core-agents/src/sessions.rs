@@ -43,6 +43,7 @@ use crate::attachments::{self, Attachment};
 use crate::catalog::Catalog;
 use crate::instructions::{self, DELEGATION_INSTRUCTIONS};
 use crate::kind::{KindDecl, PasteMode, PromptMode, StatusMechanism};
+use crate::kind_settings::StandingSettings;
 use crate::launch::{self, LaunchError, LaunchInput, LaunchPlan, Run};
 use crate::modes;
 use crate::packages::KindPackages;
@@ -51,7 +52,7 @@ use crate::prompt;
 use crate::provided_env::{
     EnvProvider, PROVIDER_TIMEOUT, ProvidedEnv, SecretGrant, provide_bounded,
 };
-use crate::resolve::{SearchEnv, VendorSearch, resolve_first};
+use crate::resolve::{SearchEnv, VendorSearch};
 use crate::resume_state::{self, ResumeInputs};
 use crate::run_notes;
 use crate::session_options::{self, ChosenOptions};
@@ -62,6 +63,7 @@ mod chat;
 mod delegation;
 mod fork;
 mod queue;
+mod settings;
 
 pub use chat::ChatOpened;
 use chat::{ChatRun, RunStart, Started};
@@ -284,6 +286,7 @@ impl From<LaunchError> for AgentError {
             LaunchError::NotForkable => codes::AGENT_FORK_UNAVAILABLE,
             LaunchError::ReservedName(_) => codes::AGENT_SECRETS_UNAVAILABLE,
             LaunchError::DangerousCallerEnv(_) => codes::REQUEST_INVALID_PARAMS,
+            LaunchError::DangerousStandingEnv(_) => codes::AGENT_SECRETS_UNAVAILABLE,
         };
         Self::new(code, error.to_string())
     }
@@ -312,6 +315,12 @@ pub struct AgentsConfig {
     /// The search path agent programs are found on when kinds are listed and started: the host's, as the extension
     /// install check searches it (decision 0164).
     pub vendor_search: VendorSearch,
+    /// The global `usage.enabled` switch, asked at every [`Agents::with_account_credential`] call (decision 0176);
+    /// [`crate::UsageGate::default`] is off.
+    pub usage_gate: crate::UsageGate,
+    /// Where each kind's standing launch settings are kept (decision 0174); `None` keeps none, and every kind starts as
+    /// declared.
+    pub kind_settings: Option<crate::KindSettingsStore>,
 }
 
 /// The agents service. Cheap to clone; every clone is the same service.
@@ -601,6 +610,10 @@ impl Agents {
         self.inner.config.kind_packages.as_ref()
     }
 
+    pub(crate) fn usage_gate(&self) -> &crate::UsageGate {
+        &self.inner.config.usage_gate
+    }
+
     /// The search path agent programs are found on: the host's, or the one the config names (decision 0164).
     pub(crate) fn program_search(&self) -> SearchEnv {
         self.inner.config.vendor_search.env()
@@ -755,13 +768,17 @@ impl Agents {
             Some(selector) => Some(self.started_workspace(selector)?),
             None => None,
         };
-        let (decl, program) = self.startable_kind(&params.kind)?;
+        let (decl, program, standing) = self.installed_kind_with(&params.kind, true)?;
+        // The kind's standing arguments come before the start's, and its standing variables under the start's (decision
+        // 0174): what a start names wins. The variables reach a host-admin caller's run only, which then holds secrets.
+        let caller_args = standing.args_with(&params.args);
+        let run_env = standing.env_for(grant, &params.env);
         let mode = modes::plan_start(
             &decl,
             params.permission_mode.as_deref(),
             Some(program.as_path()),
         )?
-        .with_caller_args(&params.args);
+        .with_caller_args(&caller_args);
         // The model and effort the kind's declared flags take (decision 0094), after the mode's own arguments.
         let mode_args = [
             mode.args.clone(),
@@ -826,12 +843,17 @@ impl Agents {
 
         // Before the homes gate and the status lock: the provider reads the vault, bounded by its timeout.
         let provided = self.provided_env(&workspace.project_id, grant)?;
-        let holds_secrets = !provided.is_empty() || parent_holds;
+        let holds_secrets = !provided.is_empty() || parent_holds || run_env.holds_secrets;
         let token = new_token();
         let new_ref = uuid::Uuid::new_v4().to_string();
         // The gate holds from the account's resolution until the run is registered, so a removal of the account sees it.
         let gate = credentials::lock_homes();
-        let access = self.resolve_home(&gate, &decl, &workspace.project_id)?;
+        let access = self.resolve_home(
+            &gate,
+            &decl,
+            &workspace.project_id,
+            params.account.as_deref(),
+        )?;
         // Only at a session's start, under the homes gate: its exact folder is trusted in the account home's vendor
         // store (decision 0099, amended 2026-11-28). A store that cannot take it only loses the trust, with a note.
         let trust_note = crate::folder_trust::trust_folder(
@@ -859,10 +881,11 @@ impl Agents {
             massorca_bin: &self.inner.config.massorca_bin,
             credential_home: access.home.as_deref(),
             mode_args: &mode_args,
-            caller_args: &params.args,
+            caller_args: &caller_args,
             provided_env: &provided,
             holds_secrets,
-            caller_env: &params.env,
+            caller_env: &run_env.env,
+            standing_env_names: &run_env.standing,
             instructions,
             inherited_path: inherited_path.as_deref(),
             fast,
@@ -1086,7 +1109,7 @@ impl Agents {
             .agent_ref
             .clone()
             .ok_or_else(|| resume_unavailable(&row.id, "its agent ref is not known"))?;
-        let (decl, program) = self.resumable_kind(&row)?;
+        let (decl, program, standing) = self.resumable_kind_with(&row)?;
         // The CLI saved no conversation for the ref, or a resume already found none (decision 0160): refused before a run
         // that would only fail.
         let state = resume_state::resume_state(&ResumeInputs {
@@ -1113,6 +1136,12 @@ impl Agents {
                 ),
             ));
         }
+        // Besides the mode and the kept options, a resumed run takes the kind's resume arguments and its standing
+        // settings only (decision 0174): the caller's arguments and environment of the first start are not kept with the
+        // session (docs/architecture/agents.md). Standing arguments come after the mode's own, so they leave it
+        // unconfirmed, as at a start; standing variables reach a host-admin caller's run only, which then holds secrets.
+        let standing_args = standing.args_with(&[]);
+        let standing_env = standing.env_for(grant, &BTreeMap::new());
         let (mode, still_pending) = modes::plan_resume(
             &decl,
             permission_mode,
@@ -1120,6 +1149,7 @@ impl Agents {
             row.pending_permission_mode.as_deref(),
             Some(program.as_path()),
         )?;
+        let mode = mode.with_caller_args(&standing_args);
         let workspace = self
             .inner
             .config
@@ -1179,11 +1209,12 @@ impl Agents {
             None => false,
         };
         // Sticky: once a run of the session got secrets, its scrollback may hold them, so the mark never clears.
-        let holds_secrets = !provided.is_empty() || parent_holds || row.holds_secrets;
+        let holds_secrets =
+            !provided.is_empty() || parent_holds || row.holds_secrets || standing_env.holds_secrets;
         let token = new_token();
         // The gate holds from the account's resolution until the run is registered (see `start`).
         let gate = credentials::lock_homes();
-        let access = self.resolve_home(&gate, &decl, &workspace.project_id)?;
+        let access = self.resolve_home(&gate, &decl, &workspace.project_id, None)?;
         // What the session records is kept (decision 0168): the model and the effort it names, where the kind still takes
         // them. The fast mode is the one `agent.set_options` chose for it (decision 0171).
         let origin = self
@@ -1197,9 +1228,6 @@ impl Agents {
             .unwrap_or(false);
         let mode_args = [mode.args.clone(), kept.args.clone()].concat();
         let fast = decl.fast_for(kept.model.as_deref(), chosen_fast)?;
-        // Besides those options, a resumed run takes the kind's resume arguments only: the caller's arguments and
-        // environment of the first start are not kept with the session (docs/architecture/agents.md).
-        let no_env = BTreeMap::new();
         let plan = launch::plan(&LaunchInput {
             decl: &decl,
             program: &program,
@@ -1212,10 +1240,11 @@ impl Agents {
             massorca_bin: &self.inner.config.massorca_bin,
             credential_home: access.home.as_deref(),
             mode_args: &mode_args,
-            caller_args: &[],
+            caller_args: &standing_args,
             provided_env: &provided,
             holds_secrets,
-            caller_env: &no_env,
+            caller_env: &standing_env.env,
+            standing_env_names: &standing_env.standing,
             instructions,
             inherited_path: inherited_path.as_deref(),
             // A resume takes the fast mode `agent.set_options` chose for the session, if any (decisions 0165, 0171).
@@ -1400,6 +1429,15 @@ impl Agents {
 
     /// The declaration and program a resume starts with: declared, valid, with a resume form, and installed (0054).
     fn resumable_kind(&self, row: &AgentSessionRow) -> Result<(KindDecl, PathBuf), AgentError> {
+        self.resumable_kind_with(row)
+            .map(|(decl, program, _)| (decl, program))
+    }
+
+    /// [`Agents::resumable_kind`], with the kind's standing launch settings (decision 0174), whose program it resolved.
+    fn resumable_kind_with(
+        &self,
+        row: &AgentSessionRow,
+    ) -> Result<(KindDecl, PathBuf, StandingSettings), AgentError> {
         let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
         let entry = catalog.find(&row.kind).ok_or_else(|| {
             resume_unavailable(&row.id, &format!("kind {} is no longer declared", row.kind))
@@ -1414,16 +1452,9 @@ impl Agents {
                 &format!("kind {} declares no resume form", row.kind),
             ));
         }
-        let program = resolve_first(&decl.program, &self.program_search()).ok_or_else(|| {
-            AgentError::new(
-                codes::AGENT_NOT_INSTALLED,
-                format!(
-                    "agent kind {} is not installed: none of its programs was found",
-                    row.kind
-                ),
-            )
-        })?;
-        Ok((decl.clone(), program))
+        let settings = self.standing_settings(&row.kind)?;
+        let program = self.program_for(decl, &settings)?;
+        Ok((decl.clone(), program, settings))
     }
 
     /// Whether `token` is the run token of a live run of `session`, compared in constant time.
@@ -2417,6 +2448,16 @@ impl Agents {
         id: &str,
         gated: bool,
     ) -> Result<(crate::KindDecl, PathBuf), AgentError> {
+        self.installed_kind_with(id, gated)
+            .map(|(decl, program, _)| (decl, program))
+    }
+
+    /// [`Agents::installed_kind`], with the kind's standing launch settings (decision 0174), whose program it resolved.
+    fn installed_kind_with(
+        &self,
+        id: &str,
+        gated: bool,
+    ) -> Result<(crate::KindDecl, PathBuf, StandingSettings), AgentError> {
         let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
         let entry = catalog.find(id).ok_or_else(|| {
             AgentError::new(codes::AGENT_KIND_NOT_FOUND, format!("no agent kind {id}"))
@@ -2430,13 +2471,9 @@ impl Agents {
                 format!("agent kind {id} is invalid: {}", entry.problems.join("; ")),
             )
         })?;
-        let program = resolve_first(&decl.program, &self.program_search()).ok_or_else(|| {
-            AgentError::new(
-                codes::AGENT_NOT_INSTALLED,
-                format!("agent kind {id} is not installed: none of its programs was found"),
-            )
-        })?;
-        Ok((decl.clone(), program))
+        let settings = self.standing_settings(id)?;
+        let program = self.program_for(decl, &settings)?;
+        Ok((decl.clone(), program, settings))
     }
 
     /// Refuses `kind` with `agent.kind_not_enabled` when it is declared by a package that is not enabled (decision
@@ -3296,6 +3333,25 @@ pub(crate) mod tests {
         packages: Arc<dyn KindPackages>,
         vendor_search: VendorSearch,
     ) -> (Agents, String, tempfile::TempDir) {
+        service_built(packages, vendor_search, crate::UsageGate::default())
+    }
+
+    /// [`service`], with the `usage.enabled` switch asked through `usage_gate` (decision 0176).
+    pub(crate) fn service_gated(
+        usage_gate: crate::UsageGate,
+    ) -> (Agents, String, tempfile::TempDir) {
+        service_built(
+            Arc::new(crate::BuiltInPackages),
+            VendorSearch::fixed(SearchEnv::current()),
+            usage_gate,
+        )
+    }
+
+    fn service_built(
+        packages: Arc<dyn KindPackages>,
+        vendor_search: VendorSearch,
+        usage_gate: crate::UsageGate,
+    ) -> (Agents, String, tempfile::TempDir) {
         let profile = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
         let project = ProjectRow {
@@ -3343,6 +3399,8 @@ pub(crate) mod tests {
             kind_packages: packages,
             vendor_env: None,
             vendor_search,
+            usage_gate,
+            kind_settings: Some(crate::KindSettingsStore::in_memory()),
         });
         (agents, workspace.id, profile)
     }

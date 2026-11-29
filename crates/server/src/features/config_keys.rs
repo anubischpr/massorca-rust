@@ -75,6 +75,12 @@ pub(crate) fn core_settings(conversations_root: String) -> Vec<SettingDecl> {
             "Record and show agent usage and limits for this computer and its hosts.",
         ),
         (
+            "projects.fetch_owner_avatar",
+            Bool,
+            json!(true),
+            "Use the GitHub avatar of a project's owner as its icon when the repository has no icon of its own.",
+        ),
+        (
             "sessions.search",
             Bool,
             json!(true),
@@ -262,7 +268,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let settings = core_settings(root);
-        assert_eq!(settings.len(), 34);
+        assert_eq!(settings.len(), 35);
         let mut keys = HashSet::new();
         for decl in &settings {
             assert!(

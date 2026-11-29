@@ -8,7 +8,7 @@ use crate::model::morph::{MorphFrame, ease, incoming, outgoing};
 use crate::model::navigation::Mode;
 use crate::model::rail::{RailEntry, RailItem, rail_items, theme_label};
 use crate::model::roving::{FocusStep, step};
-use crate::model::shell::{Agent, UsageControl, UsageModel, UsageStatus, UsageWindowLine};
+use crate::model::shell::{Agent, UsageModel, UsageStatus, UsageWindowLine};
 use crate::model::shell_state::ShellModel;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Context, Div, FocusHandle, IntoElement, KeyDownEvent,
@@ -19,7 +19,6 @@ use massorca_ui::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
 use massorca_ui::components::button::{Button, ButtonSize};
 use massorca_ui::components::popover::{Popover, PopoverPlacement, PopoverVariant, PopoverWidth};
 use massorca_ui::components::skeleton::{LineWidth, Skeleton};
-use massorca_ui::components::switch::Switch;
 use massorca_ui::components::usage_ring::{UsageReading, UsageRing, UsageSlot, usage_name};
 use massorca_ui::style::{FocusRing, Surface};
 use massorca_ui::tokens::{
@@ -451,7 +450,7 @@ fn usage_ring(
 }
 
 /// The popover's rows: the agent and its account, the reading or the state it is in, a failed read, each limit window,
-/// when it was read, a refresh of its account, and the usage switch (D-SH-15, ACC-09, ACC-10, ACC-15).
+/// when it was read, and a refresh of its account (D-SH-15, ACC-09, ACC-15).
 fn usage_popover_body(
     usage: &UsageModel,
     position: usize,
@@ -527,26 +526,6 @@ fn usage_popover_body(
             }),
         );
     }
-    if let UsageControl::Switch { on } = usage.control {
-        let shell = shell.clone();
-        body = body.child(
-            div()
-                .id(SharedString::from(format!("usage-switch-row-{position}")))
-                .debug_selector(|| "usage-switch".to_owned())
-                .flex()
-                .flex_col()
-                .w_full()
-                .child(
-                    Switch::new(SharedString::from(format!("usage-switch-{position}")), on)
-                        .label("Usage on this computer")
-                        .on_change(move |checked, _, cx| {
-                            let _ = shell.update(cx, |shell, cx| {
-                                shell.set_usage_enabled(checked, cx);
-                            });
-                        }),
-                ),
-        );
-    }
     body
 }
 
@@ -589,7 +568,6 @@ fn usage_reading(status: UsageStatus) -> UsageReading {
         UsageStatus::Loading => UsageReading::Loading,
         UsageStatus::NotReported => UsageReading::NotReported,
         UsageStatus::Unavailable => UsageReading::Unavailable,
-        UsageStatus::Off => UsageReading::NotReported,
         UsageStatus::NeedsNewerService => UsageReading::Unavailable,
         UsageStatus::Failed { last } => UsageReading::Failed {
             last: last.map(f32::from),

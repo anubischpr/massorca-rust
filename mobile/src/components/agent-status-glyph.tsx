@@ -6,7 +6,8 @@ import { GLYPH_SIZE, type GlyphSize } from './dimensions';
 
 export type GlyphState = 'running' | 'waiting' | 'idle' | 'done' | 'error' | 'unreachable';
 
-const GLYPH_COLOR: Record<GlyphState, ColorTokenName> = {
+/** The colour token of each state, shared with the status dot of the session pill. */
+export const GLYPH_COLOR: Record<GlyphState, ColorTokenName> = {
   running: 'agent.running',
   waiting: 'agent.waiting',
   idle: 'agent.idle',
