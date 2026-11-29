@@ -172,10 +172,10 @@ mod tests {
         }
     }
 
-    /// The Gentle Shell package installs with npm and uninstalls through its own CLI (decision 0164): the vendor's
-    /// `self-uninstall` removes its data and the npm package, and MassOrca runs it only for a CLI it installed.
+    /// The Gentle Shell package installs and uninstalls with npm (decision 0155): its `self-uninstall` would delete its
+    /// isolated home and launcher config, so removal leaves them in place.
     #[test]
-    fn the_gentle_shell_package_uninstalls_through_its_own_cli() {
+    fn the_gentle_shell_package_uninstalls_with_npm_and_keeps_its_home() {
         use massorca_ext_package::manifest::agent::CliOs;
 
         let bytes = find("massorca.gentle-shell")
@@ -198,10 +198,7 @@ mod tests {
                 .iter()
                 .find(|step| step.os == os)
                 .expect("an uninstall step");
-            assert_eq!(
-                uninstall.command,
-                ["gentle-shell", "self-uninstall", "--yes"]
-            );
+            assert_eq!(uninstall.command, ["npm", "uninstall", "-g", "gentle-pi"]);
         }
     }
 
@@ -219,6 +216,52 @@ mod tests {
                     {
                         assert!(
                             script.starts_with("set -o pipefail;"),
+                            "{}: {script}",
+                            entry.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A winget step names its package with `--id` and matches it exactly with `-e`, as the tools' steps do.
+    #[test]
+    fn every_winget_step_names_its_package_by_id_and_matches_exactly() {
+        for entry in entries() {
+            let bytes = entry.file("extension.json").expect("manifest");
+            let loaded = manifest::load(bytes).expect("valid");
+            for (_, cli) in loaded.program_clis() {
+                for step in cli.install.iter().chain(&cli.update).chain(&cli.uninstall) {
+                    if step
+                        .command
+                        .first()
+                        .is_some_and(|program| program == "winget")
+                    {
+                        let by_id = step.command.iter().any(|part| part == "--id");
+                        let exact = step.command.iter().any(|part| part == "-e");
+                        assert!(by_id && exact, "{}: {:?}", entry.id, step.command);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A Unix uninstall that uses the home folder writes `${HOME:?}`, so an unset or empty home stops it.
+    #[test]
+    fn a_unix_uninstall_that_uses_home_stops_when_home_is_unset() {
+        for entry in entries() {
+            let bytes = entry.file("extension.json").expect("manifest");
+            let loaded = manifest::load(bytes).expect("valid");
+            for (_, cli) in loaded.program_clis() {
+                for step in &cli.uninstall {
+                    if let [shell, flag, script] = step.command.as_slice()
+                        && matches!(shell.as_str(), "bash" | "sh")
+                        && flag == "-c"
+                        && script.contains("$HOME")
+                    {
+                        assert!(
+                            !script.replace("${HOME:?}", "").contains("$HOME"),
                             "{}: {script}",
                             entry.id
                         );
