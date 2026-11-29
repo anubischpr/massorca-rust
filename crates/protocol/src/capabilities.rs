@@ -107,6 +107,9 @@ pub const EXTENSIONS_ROLLBACK: &str = "extensions-rollback/1";
 /// Updating a host program a tool package installed (`extensions.program_update_review`, `extensions.program_update`,
 /// decision 0151).
 pub const EXTENSIONS_PROGRAMS: &str = "extensions-programs/1";
+/// Reinstalling a host program with its vendor's own commands (`extensions.program_reinstall_review`,
+/// `extensions.program_reinstall`, decision 0155).
+pub const EXTENSIONS_REINSTALL: &str = "extensions-reinstall/1";
 /// What each owner registered on the tool, skill, view, theme and status-rule points (`extensions.points`, decision 0153).
 pub const EXTENSION_POINTS: &str = "extension-points/1";
 /// Usage and limits of each agent account, read on the host that runs the agent (`usage.list`, `usage.refresh` and the

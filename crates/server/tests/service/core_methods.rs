@@ -144,6 +144,16 @@ const OWN_CAPABILITY_METHODS: &[(&str, &str, Permission)] = &[
         Permission::HostAdmin,
     ),
     (
+        extensions::PROGRAM_REINSTALL_REVIEW,
+        capabilities::EXTENSIONS_REINSTALL,
+        Permission::Read,
+    ),
+    (
+        extensions::PROGRAM_REINSTALL,
+        capabilities::EXTENSIONS_REINSTALL,
+        Permission::HostAdmin,
+    ),
+    (
         extension_points::POINTS,
         capabilities::EXTENSION_POINTS,
         Permission::Read,
