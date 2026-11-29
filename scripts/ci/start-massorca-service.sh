@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Starts the massorca service on the runner for the Android emulator flow (decision 0080, task A11). It listens on
 # localhost:7347, which the emulator reaches at 10.0.2.2, and holds the folder project, its workspace and one terminal
-# in that workspace, which the flow opens, and a team with one bot and one monthly routine, which the Routines screen lists.
+# in that workspace, which the flow opens, and a team with one bot and one monthly routine, which the Routines screen lists,
+# and a second folder workspace with one agent session, which the Sessions view lists.
 # Later steps read the paths and the CLI location from the job environment.
 set -euo pipefail
 
@@ -48,6 +49,19 @@ test -n "$workspace_id"
 terminal_id="$("$bin" --json terminal create "$workspace_id" --shell /bin/bash | jq -r '.result.id')"
 test -n "$terminal_id"
 printf 'MASSORCA_E2E_TERMINAL=%s\n' "$terminal_id" >> "$GITHUB_ENV"
+# A second folder with one agent session: a shell declared as a kind, so the Sessions view and the read-only session screen
+# have a session to show. Its own workspace keeps the e2e-folder terminal the only live terminal there.
+agent_dir="$root/e2e-agent"
+mkdir -p "$agent_dir" "$home/profiles/$PROFILE/agents/kinds"
+cat > "$home/profiles/$PROFILE/agents/kinds/e2e-shell.json" <<'JSON'
+{"id":"e2e-shell","name":"E2E shell","icon":"bot","program":["sh"],"prompt":{"mode":"argv"},"status":{"mechanism":"env-command","events":{"stop":"done"}}}
+JSON
+agent_project_id="$("$bin" --json project add "$agent_dir" --folder --name e2e-agent | jq -r '.result.id')"
+test -n "$agent_project_id"
+agent_workspace_id="$("$bin" --json workspace create "$agent_project_id" e2e-agent | jq -r '.result.id')"
+test -n "$agent_workspace_id"
+session_id="$("$bin" --json agent start e2e-shell --workspace e2e-agent --title e2e-session | jq -r '.result.id')"
+test -n "$session_id"
 # The routine is due on the 28th at 23:59 UTC, so no run starts while the flow is on screen.
 team_id="$("$bin" --json team create e2e-team | jq -r '.result.id')"
 test -n "$team_id"
