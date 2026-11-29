@@ -44,6 +44,7 @@ mod network;
 mod network_account_masking;
 mod orchestration;
 mod pairing_offers;
+mod project_avatar;
 mod projects;
 mod reconnect;
 mod registries;
