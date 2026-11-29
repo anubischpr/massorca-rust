@@ -30,6 +30,8 @@ fn start_server(server: &Sandbox) -> ChildGuard {
     let child = massorca_in(server.home())
         .args(["--profile", SERVER, "service", "run", "--listen", &listen])
         .env("FAKE_AGENT_PROBE_ENV", "STANDING_TOKEN,ANTHROPIC_BASE_URL")
+        // The test checks the standing value alone, so a value inherited from the caller's shell is cleared.
+        .env_remove("ANTHROPIC_BASE_URL")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
