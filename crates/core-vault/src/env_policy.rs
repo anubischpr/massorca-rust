@@ -2,33 +2,35 @@
 //! provider's endpoint. The vault refuses them when a secret is set, linked or requested, and the agents domain again at
 //! launch. Names compare without case, as Windows does.
 //!
-//! The refused names fall in two classes, kept here only (decision 0174, amendment A5): the endpoint class, a provider's
-//! base URL or a proxy, which only changes where traffic goes; and the injection class, everything else, which loads
-//! code, redirects lookups or changes what is trusted. The vault refuses both; a kind's standing launch settings accept
-//! the endpoint class.
+//! The refused names fall in two classes, kept here only (decision 0174, amendment A5): the endpoint class, an explicit
+//! list of the built-in kinds' model-API base URLs and the proxy names, which only changes where traffic goes; and the
+//! injection class, everything else, which loads code, redirects lookups or changes what is trusted. The vault refuses
+//! both; a kind's standing launch settings accept the endpoint class.
 
 /// The class of a variable name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvClass {
     /// Any name not listed here.
     Plain,
-    /// A provider's base URL or a proxy (`*_BASE_URL`, `OPENAI_API_BASE`, `HTTP_PROXY` and the like).
+    /// A built-in kind's model-API base URL or a proxy, from an explicit list (`ANTHROPIC_BASE_URL`, `HTTP_PROXY`).
     Endpoint,
     /// A name that loads code, redirects lookups, changes a trust store or a provider's routing.
     Injection,
 }
 
-/// Exact names of the endpoint class.
+/// The endpoint class, exact names only. The list is explicit rather than every `*_BASE_URL` because some tools read a
+/// `*_BASE_URL` as a download mirror (`PUPPETEER_DOWNLOAD_BASE_URL` fetches a binary that is then run), which loads code
+/// rather than routing traffic. Only the model-API base URLs of the built-in kinds that the repository names are here;
+/// none is named for Antigravity.
 const ENDPOINT_NAMES: &[&str] = &[
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
     "NO_PROXY",
-    "OPENAI_API_BASE",
 ];
-
-/// Suffixes of the endpoint class: any provider's base URL, such as `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL`.
-const ENDPOINT_SUFFIXES: &[&str] = &["_BASE_URL"];
 
 /// Exact names of the injection class.
 const INJECTION_NAMES: &[&str] = &[
@@ -73,6 +75,9 @@ const INJECTION_NAMES: &[&str] = &[
     "CLAUDE_CODE_USE_FOUNDRY",
 ];
 
+/// Suffixes of the injection class: every base URL outside [`ENDPOINT_NAMES`], refused as the vault always refused it.
+const INJECTION_SUFFIXES: &[&str] = &["_BASE_URL"];
+
 /// Prefixes of the injection class: the dynamic loader, Python, git, ssh, exported bash functions and npm settings.
 const INJECTION_PREFIXES: &[&str] = &[
     "LD_",
@@ -84,22 +89,21 @@ const INJECTION_PREFIXES: &[&str] = &[
     "NPM_CONFIG_",
 ];
 
-/// The class of `name`. The injection class wins: `GIT_BASE_URL` is a git setting first.
+/// The class of `name`: an exact endpoint name, else injection by name, prefix or suffix, else plain.
 #[must_use]
 pub fn env_name_class(name: &str) -> EnvClass {
     let upper = name.to_ascii_uppercase();
-    if INJECTION_NAMES.contains(&upper.as_str())
+    if ENDPOINT_NAMES.contains(&upper.as_str()) {
+        EnvClass::Endpoint
+    } else if INJECTION_NAMES.contains(&upper.as_str())
         || INJECTION_PREFIXES
             .iter()
             .any(|prefix| upper.starts_with(prefix))
-    {
-        EnvClass::Injection
-    } else if ENDPOINT_NAMES.contains(&upper.as_str())
-        || ENDPOINT_SUFFIXES
+        || INJECTION_SUFFIXES
             .iter()
             .any(|suffix| upper.ends_with(suffix))
     {
-        EnvClass::Endpoint
+        EnvClass::Injection
     } else {
         EnvClass::Plain
     }
@@ -206,10 +210,14 @@ mod tests {
             ("NODE_EXTRA_CA_CERTS", EnvClass::Injection),
             ("SSL_CERT_FILE", EnvClass::Injection),
             ("CLAUDE_CODE_USE_BEDROCK", EnvClass::Injection),
-            // A loader or tool prefix wins over the endpoint suffix.
+            // A loader or tool prefix with a base-URL suffix is not on the endpoint list.
             ("GIT_BASE_URL", EnvClass::Injection),
             ("PYTHON_BASE_URL", EnvClass::Injection),
             ("LD_BASE_URL", EnvClass::Injection),
+            // A base URL outside the explicit endpoint list stays refused everywhere: it may be a download mirror.
+            ("PUPPETEER_DOWNLOAD_BASE_URL", EnvClass::Injection),
+            ("FAKE_BASE_URL", EnvClass::Injection),
+            ("anthropic_bedrock_base_url", EnvClass::Injection),
             ("ANTHROPIC_API_KEY", EnvClass::Plain),
             ("PROXY_URL_FOR_TESTS", EnvClass::Plain),
             ("BASE_URL", EnvClass::Plain),
@@ -219,6 +227,22 @@ mod tests {
                 is_dangerous_env_name(name),
                 class != EnvClass::Plain,
                 "the vault refuses both classes: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_listed_endpoint_name_is_of_the_endpoint_class_in_any_case() {
+        for name in super::ENDPOINT_NAMES {
+            assert_eq!(env_name_class(name), EnvClass::Endpoint, "{name}");
+            assert_eq!(
+                env_name_class(&name.to_ascii_lowercase()),
+                EnvClass::Endpoint,
+                "{name}"
+            );
+            assert!(
+                is_dangerous_env_name(name),
+                "a secret still may not take {name}"
             );
         }
     }

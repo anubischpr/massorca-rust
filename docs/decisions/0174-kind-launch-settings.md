@@ -118,13 +118,17 @@ Status: taken by the orchestrator on the owner's behalf, pending owner review (r
 A5 Two classes of refused names (amends A4 and D6). The vault's list of names a secret may not take is split, in
 `massorca_core_vault::env_name_class` only, into the endpoint class and the injection class:
 
-- Endpoint: every `*_BASE_URL`, `OPENAI_API_BASE`, and the proxy names `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and
-  `NO_PROXY`. Such a name only changes where the agent's traffic goes.
+- Endpoint: an explicit list, the model-API base URLs of the built-in kinds (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`,
+  `OPENAI_API_BASE`) and the proxy names `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`. Such a name only
+  changes where the agent's traffic goes. The list is explicit, not every `*_BASE_URL`, because some tools read a
+  `*_BASE_URL` as a download mirror (`PUPPETEER_DOWNLOAD_BASE_URL` fetches a binary that is then run), which loads code
+  rather than routing traffic. Any other `*_BASE_URL` stays in the injection class, refused by the vault and by the
+  standing settings as before. No Antigravity base-URL variable is listed: the repository names none.
 - Injection: every other refused name: the loader, interpreter and shell names (`LD_*`, `DYLD_*`, `NODE_OPTIONS`,
   `PYTHON*`, `BASH_FUNC_*` and the rest), the lookup names (`PATH`, `HOME` and the rest), the trust stores
   (`NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_*` and the CA bundles) and the provider routing
   switches (`CLAUDE_CODE_USE_*`). A trust store is not an endpoint: it decides what the agent trusts, so it stays
-  refused. The injection class wins when both match, so `GIT_BASE_URL` is a git setting.
+  refused, and so is every `*_BASE_URL` outside the endpoint list.
 
 The rules that follow, each in one place:
 
@@ -140,7 +144,8 @@ The rules that follow, each in one place:
   any other caller gets none, endpoint overrides included.
 - An active override is never silent: `agent.settings.get` and `set` list the endpoint-class names in
   `endpoint_overrides` (names only, empty when none, absent from an older service), and `massorca agent settings show`
-  and `set` print one line `endpoint override: NAME` per name, never the value.
+  and `set` print one line `endpoint override: NAME` per name, never the value. That is all condition 3 asks: the
+  override is not shown on a run's start output or session view, and the owner may want it shown on the run too.
 - Condition 4: the usage query that runs through `with_account_credential` takes none of the standing settings and talks
   only to the vendor's official endpoint. It is enforced on the credential branch; this amendment changes nothing there.
 - Condition 5: the independent security review covers this split and condition 4.

@@ -424,8 +424,9 @@ a kind that has settings with `agent.secrets_unavailable`. The program applies w
 terminal and chat run, resumes included. A reader gets the variable names only. The variables follow the vault's
 boundary (amendment A1): only a run whose caller is host-admin gets them, and such a run is marked `holds_secrets`; any
 other caller's run gets its own `env` only. The vault sorts the names it refuses for a secret into two classes in one
-place (`env_name_class`, amendment A5): the endpoint class (`*_BASE_URL`, `OPENAI_API_BASE` and the proxy names) and the
-injection class (everything else it refuses). A standing variable of the injection class is refused when it is set; one
+place (`env_name_class`, amendment A5): the endpoint class (an explicit list: `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`,
+`OPENAI_API_BASE` and the proxy names) and the injection class (everything else it refuses, any other `*_BASE_URL`
+included, since a tool may read one as a download mirror). A standing variable of the injection class is refused when it is set; one
 of the endpoint class is accepted, listed in `endpoint_overrides` of `agent.settings.get`, and printed by the CLI as
 `endpoint override: NAME`. At launch a run holding secrets refuses a standing variable of the injection class only, and a
 start's own `env` of either class, so the launch plan is told which names came from the standing settings. Standing

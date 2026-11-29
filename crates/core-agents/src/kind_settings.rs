@@ -682,6 +682,8 @@ mod tests {
             "NODE_OPTIONS",
             "DYLD_INSERT_LIBRARIES",
             "NODE_EXTRA_CA_CERTS",
+            // A download mirror: the tool fetches a binary from it and runs it, so it is not a traffic route.
+            "PUPPETEER_DOWNLOAD_BASE_URL",
         ] {
             let error = settings
                 .apply(

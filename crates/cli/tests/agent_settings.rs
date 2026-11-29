@@ -38,7 +38,7 @@ fn spawn_service(sandbox: &Sandbox) -> ChildGuard {
     let child = massorca_in(sandbox.home())
         .args(["--profile", "default", "service", "run"])
         .env("MASSORCA_LOG", "trace")
-        .env("FAKE_AGENT_PROBE_ENV", "STANDING_SECRET,FAKE_BASE_URL")
+        .env("FAKE_AGENT_PROBE_ENV", "STANDING_SECRET,ANTHROPIC_BASE_URL")
         .env("FAKE_AGENT_SHOW_ENV", "SHARED,STANDING_ONLY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -397,7 +397,7 @@ fn a_standing_endpoint_override_is_accepted_shown_by_name_and_reaches_the_run() 
     let _service = spawn_service(&sandbox);
     project(&sandbox);
 
-    let pair = format!("FAKE_BASE_URL={ENDPOINT}");
+    let pair = format!("ANTHROPIC_BASE_URL={ENDPOINT}");
     let set = sandbox.json_ok(
         "default",
         &[
@@ -411,8 +411,15 @@ fn a_standing_endpoint_override_is_accepted_shown_by_name_and_reaches_the_run() 
             "STANDING_ONLY=only",
         ],
     );
-    assert_eq!(set["env_names"], json!(["FAKE_BASE_URL", "STANDING_ONLY"]));
-    assert_eq!(set["endpoint_overrides"], json!(["FAKE_BASE_URL"]), "{set}");
+    assert_eq!(
+        set["env_names"],
+        json!(["ANTHROPIC_BASE_URL", "STANDING_ONLY"])
+    );
+    assert_eq!(
+        set["endpoint_overrides"],
+        json!(["ANTHROPIC_BASE_URL"]),
+        "{set}"
+    );
     assert!(!set.to_string().contains(ENDPOINT), "{set}");
 
     let shown = sandbox
@@ -421,14 +428,14 @@ fn a_standing_endpoint_override_is_accepted_shown_by_name_and_reaches_the_run() 
     let text = String::from_utf8_lossy(&shown.get_output().stdout).into_owned();
     assert!(
         text.lines()
-            .any(|line| line.trim() == "endpoint override: FAKE_BASE_URL"),
+            .any(|line| line.trim() == "endpoint override: ANTHROPIC_BASE_URL"),
         "{text}"
     );
     assert!(!text.contains("127.0.0.1"), "{text}");
 
     let run = start_fake(&sandbox, &[]);
     wait_for_line(&sandbox, &run, "fake-agent: value STANDING_ONLY [only]");
-    wait_for_line(&sandbox, &run, "fake-agent: env FAKE_BASE_URL set");
+    wait_for_line(&sandbox, &run, "fake-agent: env ANTHROPIC_BASE_URL set");
 
     let refused = sandbox
         .run(
