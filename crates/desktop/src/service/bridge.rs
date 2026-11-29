@@ -17,6 +17,7 @@ use massorca_protocol::methods::agents::{
     AgentOptionsSet, AgentPromptParams, AgentResumeParams, AgentSession, AgentSetModeParams,
     AgentSetOptionsParams, AgentStartParams, BringBackResult, PromptReceipt,
 };
+use massorca_protocol::methods::automations::TOPIC_AUTOMATION_CHANGED;
 use massorca_protocol::methods::config::{ConfigKey, ConfigList, ConfigSet, ConfigValue};
 use massorca_protocol::methods::devices::{
     DeviceInfo, DeviceList, DeviceRevokeParams, NetworkStatus, PairingCancelParams,
@@ -98,6 +99,27 @@ pub(crate) enum Command {
     GitBranches {
         workspace: String,
         reply: oneshot::Sender<Result<Vec<String>, Refusal>>,
+    },
+    /// `git.branches` for a project's own checkout, with no workspace (`git-project-branches/1`).
+    GitProjectBranches {
+        project: String,
+        reply: oneshot::Sender<Result<Vec<String>, Refusal>>,
+    },
+    /// `git.file_content`: one side of a file, as bytes when they fit the cap (GIT-06 image previews).
+    GitFileContent {
+        params: massorca_protocol::methods::git::diff::GitFileContentParams,
+        reply:
+            oneshot::Sender<Result<massorca_protocol::methods::git::diff::GitFileContent, Refusal>>,
+    },
+    /// `usage.refresh`: reads the selected accounts again and answers with their readings (ACC-15, on demand).
+    UsageRefresh {
+        params: massorca_protocol::methods::usage::UsageParams,
+        reply: oneshot::Sender<Result<massorca_protocol::methods::usage::UsageList, Refusal>>,
+    },
+    /// `project.init_git`: turns a folder project into a git project; the answer is the updated project.
+    InitGitProject {
+        project: String,
+        reply: oneshot::Sender<Result<Project, Refusal>>,
     },
     Remove {
         params: WorkspaceRemoveParams,
@@ -439,6 +461,37 @@ impl ServiceHandle {
     /// repository, so any workspace of the project lists them all.
     pub async fn git_branches(&self, workspace: String) -> Result<Vec<String>, Refusal> {
         self.ask(|reply| Command::GitBranches { workspace, reply })
+            .await
+    }
+
+    /// `git.branches` for a project's own checkout, with no workspace (`git-project-branches/1`).
+    pub async fn git_project_branches(&self, project: String) -> Result<Vec<String>, Refusal> {
+        self.ask(|reply| Command::GitProjectBranches { project, reply })
+            .await
+    }
+
+    /// `git.file_content`: one side of a file, as bytes when they fit the cap (GIT-06 image previews).
+    pub async fn git_file_content(
+        &self,
+        params: massorca_protocol::methods::git::diff::GitFileContentParams,
+    ) -> Result<massorca_protocol::methods::git::diff::GitFileContent, Refusal> {
+        self.ask(|reply| Command::GitFileContent { params, reply })
+            .await
+    }
+
+    /// `usage.refresh`: reads the selected accounts again and answers with their readings. The store takes them too.
+    pub async fn usage_refresh(
+        &self,
+        params: massorca_protocol::methods::usage::UsageParams,
+    ) -> Result<massorca_protocol::methods::usage::UsageList, Refusal> {
+        self.ask(|reply| Command::UsageRefresh { params, reply })
+            .await
+    }
+
+    /// `project.init_git`: turns a folder project into a git project. The project list changes through the
+    /// `project.changed` event, and the answer carries the updated project.
+    pub async fn init_git_project(&self, project: String) -> Result<Project, Refusal> {
+        self.ask(|reply| Command::InitGitProject { project, reply })
             .await
     }
 
@@ -1004,6 +1057,9 @@ impl Link {
         self.emit(StoreUpdate::AgentImportDetectOffered(
             client.has_capability(massorca_protocol::capabilities::AGENT_IMPORT_DETECT),
         ));
+        self.emit(StoreUpdate::AutomationDestinationsOffered(
+            client.has_capability(massorca_protocol::capabilities::AUTOMATION_DESTINATIONS),
+        ));
         self.emit(StoreUpdate::AgentOptionsOffered(
             client.has_capability(massorca_protocol::capabilities::AGENT_OPTIONS),
         ));
@@ -1022,6 +1078,18 @@ impl Link {
         self.emit(StoreUpdate::WorkspaceRenameOffered(client.has_capability(
             massorca_protocol::capabilities::WORKSPACE_RENAME,
         )));
+        self.emit(StoreUpdate::WorkspaceInPlaceOffered(client.has_capability(
+            massorca_protocol::capabilities::WORKSPACE_IN_PLACE,
+        )));
+        self.emit(StoreUpdate::GitProjectBranchesOffered(
+            client.has_capability(massorca_protocol::capabilities::GIT_PROJECT_BRANCHES),
+        ));
+        self.emit(StoreUpdate::ProjectInitGitOffered(client.has_capability(
+            massorca_protocol::capabilities::PROJECT_INIT_GIT,
+        )));
+        self.emit(StoreUpdate::UsageOffered(
+            client.has_capability(massorca_protocol::capabilities::USAGE),
+        ));
         self.emit(StoreUpdate::GitSyncOffered(
             client.has_capability(massorca_protocol::capabilities::GIT),
         ));
@@ -1034,6 +1102,15 @@ impl Link {
         self.emit(StoreUpdate::ProgramUpdateOffered(client.has_capability(
             massorca_protocol::capabilities::EXTENSIONS_PROGRAMS,
         )));
+        // Usage is read from the service's cache, which never fetches (decision 0154). A failed read is left for the next
+        // change to answer, so it never fails the connect.
+        if client.has_capability(massorca_protocol::capabilities::USAGE)
+            && let Ok(list) = client
+                .usage_list(&massorca_protocol::methods::usage::UsageParams::default())
+                .await
+        {
+            self.emit(StoreUpdate::UsageResync(list));
+        }
         // The protocol has no event for a change in the kinds, so they are read again on each connect.
         let kinds = agents::list_kinds(client).await?;
         for kind in &kinds {
@@ -1257,6 +1334,8 @@ impl Link {
                 .await
                 .map(StoreUpdate::Teams),
             // The id is the team's: its room is read again.
+            // The id is the automation's; the page reads its list and run table again.
+            TOPIC_AUTOMATION_CHANGED => Ok(StoreUpdate::AutomationChanged(id)),
             TOPIC_TEAM_ROOM_CHANGED => team_room::read(client, &self.room_reads, id.clone())
                 .await
                 .map(StoreUpdate::TeamRoom),
@@ -1288,6 +1367,15 @@ impl Link {
                 let Some((owner, key)) = id.split_once('/') else {
                     return Outcome::Continue;
                 };
+                // The usage setting changes what the cache holds, which an event of its own may not say, so usage is read too.
+                if owner == "core"
+                    && key == massorca_protocol::methods::usage::SETTING_ENABLED
+                    && let Ok(list) = client
+                        .usage_list(&massorca_protocol::methods::usage::UsageParams::default())
+                        .await
+                {
+                    self.emit(StoreUpdate::UsageResync(list));
+                }
                 client
                     .config_get(&ConfigKey {
                         owner: Some(owner.to_owned()),
@@ -1296,6 +1384,11 @@ impl Link {
                     .await
                     .map(StoreUpdate::ConfigChanged)
             }
+            // The event names an account; its reading is read again with the rest, which the cache answers without a fetch.
+            massorca_protocol::methods::usage::TOPIC_USAGE_CHANGED => client
+                .usage_list(&massorca_protocol::methods::usage::UsageParams::default())
+                .await
+                .map(StoreUpdate::UsageResync),
             TOPIC_WORKSPACE_REMOVED => Ok(StoreUpdate::WorkspaceGone(id)),
             TOPIC_PROJECT_REMOVED => Ok(StoreUpdate::ProjectGone(id)),
             TOPIC_AGENT_CHANGED => client
@@ -1350,6 +1443,29 @@ fn gone_if_missing(
     }
 }
 
+/// Runs `git.branches` on its own task and answers with the local branch names.
+fn spawn_branches(
+    client: &Client,
+    params: massorca_protocol::methods::git::branch::GitBranchesParams,
+    reply: oneshot::Sender<Result<Vec<String>, Refusal>>,
+) {
+    let client = client.clone();
+    tokio::spawn(async move {
+        let result = client
+            .git_branches(&params)
+            .await
+            .map(|listed| {
+                listed
+                    .branches
+                    .into_iter()
+                    .map(|branch| branch.name)
+                    .collect()
+            })
+            .map_err(|error| Refusal::from(&error));
+        let _ = reply.send(result);
+    });
+}
+
 /// Runs a call on its own task so a slow one never holds up events.
 fn spawn_call(
     client: &Client,
@@ -1360,24 +1476,56 @@ fn spawn_call(
     let client = client.clone();
     match command {
         Command::GitBranches { workspace, reply } => {
+            spawn_branches(
+                &client,
+                massorca_protocol::methods::git::branch::GitBranchesParams {
+                    workspace: Some(workspace),
+                    project: None,
+                },
+                reply,
+            );
+        }
+        Command::GitProjectBranches { project, reply } => {
+            spawn_branches(
+                &client,
+                massorca_protocol::methods::git::branch::GitBranchesParams {
+                    workspace: None,
+                    project: Some(project),
+                },
+                reply,
+            );
+        }
+        Command::UsageRefresh { params, reply } => {
+            let updates = updates.clone();
             tokio::spawn(async move {
                 let result = client
-                    .git_branches(
-                        &massorca_protocol::methods::git::branch::GitBranchesParams {
-                            workspace: Some(workspace),
-                            project: None,
-                        },
-                    )
+                    .usage_refresh(&params)
                     .await
-                    .map(|listed| {
-                        listed
-                            .branches
-                            .into_iter()
-                            .map(|branch| branch.name)
-                            .collect()
-                    })
-                    .map_err(|error| Refusal::from(&error));
+                    .map_err(|error| Refusal::from(&error))
+                    .inspect(|list| {
+                        let _ = updates.send(StoreUpdate::UsageResync(list.clone()));
+                    });
                 let _ = reply.send(result);
+            });
+        }
+        Command::GitFileContent { params, reply } => {
+            tokio::spawn(async move {
+                let answer: Result<massorca_protocol::methods::git::diff::GitFileContent, _> =
+                    client
+                        .call(massorca_protocol::methods::git::diff::FILE_CONTENT, &params)
+                        .await;
+                let _ = reply.send(answer.map_err(|error| Refusal::from(&error)));
+            });
+        }
+        Command::InitGitProject { project, reply } => {
+            tokio::spawn(async move {
+                let answer: Result<Project, _> = client
+                    .call(
+                        massorca_protocol::methods::projects::INIT_GIT,
+                        &massorca_protocol::methods::projects::ProjectRef { project },
+                    )
+                    .await;
+                let _ = reply.send(answer.map_err(|error| Refusal::from(&error)));
             });
         }
         Command::Create { params, reply } => {

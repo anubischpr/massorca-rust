@@ -51,7 +51,7 @@ machine.
 | `config list` | Lists every setting. |
 | `project add <PATH> [--name NAME] [--folder \| --git] [--workspaces-root DIR] [--icon ICON]` | Registers a git repository (its toplevel) or a folder. Without `--folder` or `--git`, a directory inside a repository is a git project. When neither is given and the directory is not inside a repository, a warning on stderr says it was added as a plain folder (text mode only). `--icon ICON` sets the icon: `emoji:<emoji>`, `lucide:<name>` or `image:<PNG file>`, and the CLI sends the file as an upload. Without it, the icon is detected from the repository's files when there is one: the first PNG or WebP at a conventional location, else the icon an `index.html` or a JSX route root (`app/root.tsx`) declares, else the `icon` of `package.json` (a PNG or WebP path inside the repository, or a data URI). Every file read stays inside the repository (decisions 0091 and 0180). |
 | `project list` | Lists every project, ordered by name, with its icon in an `ICON` column and the owner of its remote in an `OWNER` column (`-` when there is none). |
-| `project show <PROJECT>` | Shows one project, with its icon when it has one and its remote owner as `owner:` when it has one. The owner is the first path segment group of the primary network remote (`origin` when it is a network remote, else the first network remote, as `git remotes` marks it), such as `acme` for `git@github.com:acme/widgets.git` or `group/sub` for a nested GitLab group; it is absent for a folder project or when no remote is a network remote. It is read from git on every call, so a changed remote shows at once. `PROJECT` is its id, name or path. |
+| `project show <PROJECT>` | Shows one project, with its workspaces root (`workspaces root:`; `workspaces_root` in JSON), its icon when it has one and its remote owner as `owner:` when it has one. The owner is the first path segment group of the primary network remote (`origin` when it is a network remote, else the first network remote, as `git remotes` marks it), such as `acme` for `git@github.com:acme/widgets.git` or `group/sub` for a nested GitLab group; it is absent for a folder project or when no remote is a network remote. It is read from git on every call, so a changed remote shows at once. `PROJECT` is its id, name or path. |
 | `project update <PROJECT> (--icon ICON \| --clear-icon)` | Sets the project's icon with `--icon`, which takes the forms of `project add --icon`, or removes it with `--clear-icon`, so the project shows the default icon. A Lucide icon takes a colour as `lucide:<name>:<colour>`, where `<colour>` is `usage-1` to `usage-6` or `neutral`; without one it is neutral. Prints the icon. |
 | `project scripts <PROJECT> [--workspace WORKSPACE]` | Shows the scripts as `project trust-scripts` without `--hash` does, and changes nothing. |
 | `project trust-scripts <PROJECT> [--workspace WORKSPACE] [--hash HASH]...` | Shows the `setup` and `archive` scripts of the project's `orca.yaml`, or of `WORKSPACE`'s copy (its `setup` only: removal reads `archive` from the project's), each with its SHA-256 and whether it is `trusted`, `not trusted` or `changed since it was trusted`, and the command that trusts it. `--hash` trusts the shown script with that hash; repeat it for both. A hash no shown script has exits 2 with `usage.unknown_script_hash`, and one that no longer matches the file is refused with `script.changed`. Trusting needs host-admin. A script runs only while its exact content is trusted (decision 0095). |
@@ -66,8 +66,10 @@ machine.
 | `workspace update <WORKSPACE> [--name NAME] [--comment TEXT]` | Renames a workspace or sets its comment; `--comment ""` clears it. At least one of the two is required. A rename changes only the name: the directory and the branch keep theirs. Prints the workspace. |
 | `workspace rename <WORKSPACE> <NEW_NAME> --from-generated [--expected-branch B]` | Renames a workspace whose name the service chose (a blank-name create, or one created with `--name-generated`, and never one on a named or existing branch; `workspace show` prints `name generated: yes`) and, for a worktree, its branch, under the branch prefix. A taken name, local or remote-tracking branch (any case, the workspace's own excluded) moves on to `NEW_NAME-2` .. `NEW_NAME-100`. The folder is never moved. Refused with `workspace.name_not_generated` for a typed name, `workspace.branch_changed` when the worktree is not on the recorded branch or on `--expected-branch`, `git.detached_head` on a detached HEAD, and `workspace.branch_published` when the branch has an upstream or a remote copy; these checks run even when the name does not change. `--from-generated` is required (capability `workspace-rename/1`, decision 0111). |
 | `workspace check <WORKSPACE>` | Reports whether the workspace's folder exists and is readable and, for a worktree, whether git still lists it. Prints `NAME: ok` or the first failure, with the path. A failed check still exits 0; `--json` carries `ok` and `reason`. Changes nothing. |
+| `workspace sessions <WORKSPACE> [--stop]` | Lists the workspace's agent sessions (as `agent list --workspace` does) and its terminals (as `terminal list --workspace`), each with its state; `--json` carries `sessions` and `terminals`. With `--stop`, ends every live agent run and every running terminal in the workspace and prints each id it stopped, or `nothing was running`; the workspace and its folder stay (capability `workspace-stop-runs/1`, `workspace.stop_runs`). |
 | `git branches [-w WORKSPACE \| --project PROJECT]` | Lists the local branches, the current one first. Without either flag it reads the workspace of the current directory. `--project` lists the branches of the project's own checkout, with no workspace (capability `git-project-branches/1`); a folder project is refused with `git.not_a_repository`. |
 | `git remotes [-w WORKSPACE \| --project PROJECT]` | Lists each network remote of a workspace's repository, or of a project's checkout: its name, owner and repository, host and provider (`github`, `gitlab`, `bitbucket`, `azure_devops`, `gitea` or `unknown`), with `primary` on `origin` or else the first one, and `fork of OWNER/REPO` when `origin` and `upstream` name the same repository under other owners. Local-path remotes are left out. `--json` also gives `web_url` when the host's layout is known. Provider actions such as pull requests and CI are not in this command yet (decisions 0010 and 0114). |
+| `git rebase-base -w WORKSPACE [--refresh]` | Rebases the workspace's branch onto its base: the branch's recorded base, else the project's, else the repository default, as `workspace create` resolves them. `--refresh` fetches that base's remote-tracking branch first, and a failed fetch refuses the rebase. Prints `rebased; HEAD is ...`, `already up to date`, or the paths of a conflict. A conflict aborts the rebase, leaves the worktree as it was, and exits 1 with `git.conflicts`. Refused with `workspace.dirty` (local changes), `git.detached_head`, `workspace.busy` (a merge or rebase in progress, or a removal), `git.not_a_repository` (a folder), and `workspace.main_worktree` (the main checkout or an in-place workspace). Capability `git-rebase-base/1`, decision 0181. |
 | `git patch <PATH> -w WORKSPACE [--staged \| --head \| --from REV [--to REV]] [--original-path PATH] [--max-bytes N]` | Shows one file's patch for the chosen comparison; by default the unstaged changes. For a submodule it shows the pointer instead of a text patch: the commits the parent records on each side as `Subproject commit OLD..NEW`, and whether the submodule's working tree is dirty when that is known (not for `--staged` or a range). |
 | `git show-file <PATH> -w WORKSPACE [--index \| --rev REV] [--out FILE]` | Shows one file's bytes: the working tree file, or with `--index` its index entry, or with `--rev REV` the file at that revision. Prints its size and, for a previewable image, its type, such as `image/png`; a file over 4 MiB, or a side with no file, is said so. `--out FILE` writes the decoded bytes, and refuses with `git.no_bytes` when there are none (decision 0103). |
 | `terminal create <WORKSPACE> [--shell PROGRAM [--arg ARG]...] [--cwd DIR] [--cols N --rows N] [--env KEY=VALUE]... [--title TITLE]` | Starts the default shell, or `--shell` program, in a workspace. Prints the terminal. |
@@ -164,8 +166,12 @@ A relative path given to `project add`, `workspace create --path`, or `--workspa
 is taken from the directory the command runs in. A selector that is a path (it contains a
 separator, or starts with a dot, such as `.` or `../wt`) is made absolute the same way; ids and
 names are sent as typed. Workspaces of a project go under its
-workspaces root, which defaults to `workspaces.default_root` (a folder named after the
-project) at the time the project is added.
+workspaces root, which `workspaces.layout` decides at the time the project is added:
+`in_project` (the default) gives a git project `<project>/.worktrees`, kept out of git by a
+line in `.git/info/exclude`; `nested` gives a folder named after the project under
+`workspaces.default_root`; `flat` gives `workspaces.default_root` itself. On Windows a worktree
+path inside `.worktrees` longer than 260 characters is refused with `workspace.path_too_long`
+(decision 0183).
 
 `workspace rm` behaves as follows:
 
@@ -203,6 +209,7 @@ project) at the time the project is added.
   so `archive script ran in terminal <ID>` can still be read. Files on disk are not touched.
 
 Settings that affect workspace names are changed with `config set` (`config list` shows every setting).
+`terminal.theme` (`system`, `dark` or `light`; `system` by default) chooses the terminal colour palette: `system` follows `appearance.theme`, and `dark` or `light` sets the palette whatever the app's theme is. Each terminal reads the palette as its output arrives, so a change also reaches running terminals.
 `workspaces.rename_from_first_prompt` (`true` by default) renames a generated workspace after the first prompt the person
 sends to its first session, from a title the kind's one-shot form writes, and its branch with it. Prompts typed by the
 prompt queue count too. A rename by this setting makes the name the person's, so the workspace is renamed once, and
@@ -461,21 +468,28 @@ The service log goes to the profile's log files only unless `--log-stderr` is gi
 
 ### Automations
 
-Scheduled automation definitions (decision 0123). An automation is stored, listed and changed here; this version
-does not start its runs.
+Scheduled automations (decision 0123) and their runs (decision 0125). The service runs each enabled automation's
+agent in its project on its schedule, and keeps its run history.
 
 | Command | What it does |
 |---|---|
-| `automations create <NAME> --project <PROJECT> --prompt <TEXT> [--agent <KIND>] [--cadence hourly\|daily\|weekdays\|weekly\|cron] [--time <HH:MM>] [--weekday <DAY>] [--cron <EXPRESSION>] [--zone <ZONE>] [--grace <MINUTES>] [--creation-key <KEY>]` | Creates an automation in a project, enabled, with its next run from its schedule. `--project` takes an id, a name or a path. Defaults: agent `claude`, daily at `09:00`. `--cadence hourly` runs every hour at the minute of `--time`; `weekly` needs `--weekday` (`mon` to `sun`); `cron` needs `--cron` with five fields, such as `0 9 * * 1-5`, and ignores `--time`. Without `--zone` the host's zone is used; the create is refused when the host's zone cannot be read. `--grace` is 0 to 10080 minutes, 720 when unset. A retry with the same `--creation-key` returns the automation the first create made. |
-| `automations edit <AUTOMATION> [--name <NAME>] [--project <PROJECT>] [--prompt <TEXT>] [--agent <KIND>] [--cadence <CADENCE>] [--time <HH:MM>] [--weekday <DAY>] [--cron <EXPRESSION>] [--zone <ZONE>] [--grace <MINUTES>]` | Changes the options given and no others. A schedule change recomputes the next run. `--zone ""` returns the automation to the host's zone. |
+| `automations create <NAME> [--project <PROJECT>] --prompt <TEXT> [--agent <KIND>] [--cadence hourly\|daily\|weekdays\|weekly\|cron] [--time <HH:MM>] [--weekday <DAY>] [--cron <EXPRESSION>] [--zone <ZONE>] [--grace <MINUTES>] [--creation-key <KEY>] [--workspace <WORKSPACE> \| --new-worktree [--base-branch <BRANCH>]]` | Creates an automation in a project, enabled, with its next run from its schedule. `--project` takes an id, a name or a path. Its runs go to the destination: `--workspace` every run goes to that workspace (its id, name or path); `--new-worktree` each run gets a new worktree titled with the automation's name, from `--base-branch` when given. Without a destination flag the MassOrca workspace the current directory is in is used, and its project when `--project` is not given (decision 0127). A host without destinations refuses the flags. Defaults: agent `claude`, daily at `09:00`. `--cadence hourly` runs every hour at the minute of `--time`; `weekly` needs `--weekday` (`mon` to `sun`); `cron` needs `--cron` with five fields, such as `0 9 * * 1-5`, and ignores `--time`. Without `--zone` the host's zone is used; the create is refused when the host's zone cannot be read. `--grace` is 0 to 10080 minutes, 720 when unset. A retry with the same `--creation-key` returns the automation the first create made. |
+| `automations edit <AUTOMATION> [--name <NAME>] [--project <PROJECT>] [--prompt <TEXT>] [--agent <KIND>] [--cadence <CADENCE>] [--time <HH:MM>] [--weekday <DAY>] [--cron <EXPRESSION>] [--zone <ZONE>] [--grace <MINUTES>] [--workspace <WORKSPACE> \| --new-worktree [--base-branch <BRANCH>]]` | Changes the options given and no others. A schedule change recomputes the next run. `--zone ""` returns the automation to the host's zone. Changing `--project` needs the destination given again when the automation has one (decision 0127). |
 | `automations show <AUTOMATION>` | Shows one automation, by id or by exact name. |
 | `automations list` | Lists the automations, in creation order. |
 | `automations remove <AUTOMATION>` | Removes an automation. It cannot be restored. |
 | `automations enable <AUTOMATION>` | Enables an automation and schedules its next run from now. |
 | `automations disable <AUTOMATION>` | Disables an automation; it has no next run until it is enabled. |
+| `automations run <AUTOMATION> --now` | Runs the automation now and prints the run it recorded. The schedule does not move. `--now` is required. A run that cannot start, such as one whose automation has no project, is still recorded with the reason. |
+| `automations runs <AUTOMATION> [--limit <N>] [--before <NUMBER>]` | Lists the automation's runs, newest first by run number: 20 when `--limit` is unset, 100 at most. Each run shows its number, its state (starting, running, completed, missed, not started or failed), the time it stands for in UTC and why it did not run. `--before` lists the runs numbered below it; the last line names the next page's `--before`. |
 
 An automation whose project was removed stays listed with no project and does not start. A name two automations
 share is refused until the one meant is named by its id.
+
+A scheduled occurrence runs once when the service claims it within the automation's grace; a later one, and earlier
+occurrences the service missed, are recorded as missed and never replayed. A run ends completed when its agent reports
+done, with the agent's result, or failed when the agent exits without reporting done. The newest 100 finished runs of
+each automation are kept. A host that does not offer `automation-runs/1` says it is too old.
 
 ### Calendar
 
@@ -483,10 +497,10 @@ The runs of routines and automations in a window of days, on the shared schedule
 
 | Command | What it does |
 |---|---|
-| `calendar [--from <DATE>] [--days <N>] [--kind routines\|automations] [--done]` | Lists the runs in a window that starts at `--from`, a UTC date (`YYYY-MM-DD`, today in UTC when unset), and lasts `--days` days (1 to 62, 7 when unset). `--kind routines` lists only Bot Teams routines and `automations` only Workspaces automations; both when unset. Each run shows its date and time on its routine's or automation's zone, or on the host's zone when it has none. Done routine runs show only with `--done`. |
+| `calendar [--from <DATE>] [--days <N>] [--kind routines\|automations] [--done]` | Lists the runs in a window that starts at `--from`, a UTC date (`YYYY-MM-DD`, today in UTC when unset), and lasts `--days` days (1 to 62, 7 when unset). `--kind routines` lists only Bot Teams routines and `automations` only Workspaces automations; both when unset. Each run shows its date and time on its routine's or automation's zone, or on the host's zone when it has none. Done routine runs and completed automation runs show only with `--done`. |
 
 Upcoming runs start at the time of the call. A paused routine and a disabled automation have no upcoming runs.
-Automations keep no run history yet, so they have no done runs. A host that does not offer `calendar/1` says it is too
+A host that does not offer `calendar/1` says it is too
 old for the calendar.
 
 ### Hosts and pairing

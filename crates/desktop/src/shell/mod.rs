@@ -11,6 +11,7 @@ mod close_confirm;
 mod debug_focus;
 mod debug_page;
 mod delegate;
+mod diff_image_preview;
 mod diff_page;
 mod display_settings;
 mod home_start;
@@ -54,6 +55,7 @@ mod teams;
 mod title_bar;
 mod tooltip;
 mod transcript_rows;
+mod usage_sidebar;
 mod work_panel;
 mod workspace_dialog_views;
 mod workspace_dialogs;
@@ -121,6 +123,8 @@ mod debug_page_tests;
 #[cfg(test)]
 mod delegate_tests;
 #[cfg(test)]
+mod diff_image_preview_tests;
+#[cfg(test)]
 mod display_settings_tests;
 #[cfg(test)]
 mod home_start_tests;
@@ -153,11 +157,15 @@ mod session_menu_tests;
 #[cfg(test)]
 mod session_options_tests;
 #[cfg(test)]
+mod session_secret_card_tests;
+#[cfg(test)]
 mod session_view_tests;
 #[cfg(test)]
 mod setting_rows_tests;
 #[cfg(test)]
 mod settings_git_tests;
+#[cfg(test)]
+mod settings_secret_link_tests;
 #[cfg(test)]
 mod settings_tests;
 #[cfg(test)]
@@ -178,6 +186,8 @@ mod tests;
 mod title_bar_tests;
 #[cfg(test)]
 mod ui_state_tests;
+#[cfg(test)]
+mod usage_sidebar_tests;
 #[cfg(test)]
 mod work_panel_tests;
 
@@ -318,6 +328,8 @@ pub struct Shell {
     vault_remove: Option<settings_remove_dialog::RemoveDialog>,
     /// The last refused answer to a secret request, with the request it concerns (decision 0071).
     request_notice: Option<(String, String)>,
+    /// Each request's card focus handles, by request id: focus returns to a card when its Add dialog closes.
+    secret_focus: HashMap<String, massorca_ui::components::secret_request_card::SecretFocus>,
     /// The Marketplace data source: the sample, or none while no service answers (decision 0059).
     marketplace: Box<dyn MarketplaceSource>,
     /// The catalogue's search field; its settled text becomes the Marketplace query.
@@ -746,6 +758,7 @@ impl Shell {
             vault_dialog: None,
             vault_remove: None,
             request_notice: None,
+            secret_focus: HashMap::new(),
             marketplace,
             marketplace_search,
             _marketplace_search_changes: marketplace_search_changes,
@@ -979,6 +992,7 @@ impl Render for Shell {
             &theme,
         )
         .track_focus(self.zones.get(Zone::TitleBar));
+        self.rail.sync_rings(self.model.snapshot().usage.len(), cx);
         let rail = rail::rail(&self.model, &self.rail, cx).track_focus(self.zones.get(Zone::Rail));
         let resize_grabs = resize_edges::resize_grabs(window);
         self.refresh_folder(cx);
@@ -1233,11 +1247,11 @@ impl Render for Shell {
             (Some(palette), Some(input)) => Some(palette::palette(palette, &input, cx)),
             _ => None,
         };
-        let add_project = self
-            .dialogs
-            .add_project
-            .as_ref()
-            .map(|dialog| workspace_dialog_views::add_project_dialog(dialog, &shell, cx));
+        let init_git = self.store.read(cx).state().project_init_git;
+        let add_project =
+            self.dialogs.add_project.as_ref().map(|dialog| {
+                workspace_dialog_views::add_project_dialog(dialog, &shell, init_git, cx)
+            });
         let remove = self
             .dialogs
             .remove
