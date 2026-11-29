@@ -222,6 +222,42 @@ async fn the_claude_kind_declares_its_models_and_levels_to_the_store_and_the_pic
 }
 
 #[tokio::test]
+async fn a_kinds_listed_models_reach_the_store_after_its_declared_ones() {
+    let home = temp_home();
+    declare_listed_model_kind(home.path());
+    let (bridge, mut updates, mut state) =
+        bridge_with_detected_kind(home.path(), "listed-fake").await;
+    fold_until(&mut updates, &mut state, "the listed model", |s| {
+        s.agent_kinds.iter().any(|kind| {
+            kind.id == "listed-fake"
+                && kind
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model.choices.iter().any(|choice| choice.id == "listed-x"))
+        })
+    })
+    .await;
+    let kind = state
+        .agent_kinds
+        .iter()
+        .find(|kind| kind.id == "listed-fake")
+        .expect("listed-fake is declared");
+    let choices = &kind
+        .model
+        .as_ref()
+        .expect("listed-fake declares models")
+        .choices;
+    let ids: Vec<&str> = choices.iter().map(|choice| choice.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["declared-a", "listed-x"],
+        "the listed model follows the declared one"
+    );
+    assert!(!choices[1].default, "a listed model is never the default");
+    drop(bridge);
+}
+
+#[tokio::test]
 async fn the_service_offers_agent_chat_and_the_bridge_reports_it() {
     let home = temp_home();
     let service = start_service(home.path()).await;
@@ -403,6 +439,22 @@ fn declare_resumable_model_kind(home: &Path) {
         r#"{{"id":"model-fake","name":"Model fake agent","program":["{program}"],"session_ref":{{"assign":["--session-id","{{ref}}"]}},"resume":["--resume","{{ref}}"],"model":{{"flag":"--model","choices":[{{"id":"fast-model","label":"Fast model","default":true}},{{"id":"plain-model","label":"Plain model"}}]}}}}"#
     );
     std::fs::write(dir.join("model-fake.json"), kind).expect("the kind file");
+}
+
+/// Declares kind `listed-fake`: the shell again, with one declared model and a `model.discover` listing whose output is one
+/// `id<TAB>label` line, as a vendor CLI lists the models its account can use (decision 0166).
+fn declare_listed_model_kind(home: &Path) {
+    let dir = profile(home).dir().join("agents").join("kinds");
+    std::fs::create_dir_all(&dir).expect("the kinds folder");
+    let (program, args) = if cfg!(windows) {
+        ("cmd.exe", r#"["/c","echo listed-x\tListed X"]"#)
+    } else {
+        ("/bin/sh", r#"["-c","printf 'listed-x\tListed X\n'"]"#)
+    };
+    let kind = format!(
+        r#"{{"id":"listed-fake","name":"Listed fake agent","program":["{program}"],"model":{{"choices":[{{"id":"declared-a","label":"Declared A","default":true}}],"discover":{{"args":{args},"format":"lines"}}}}}}"#
+    );
+    std::fs::write(dir.join("listed-fake.json"), kind).expect("the kind file");
 }
 
 /// Folds the bridge's updates into `state`, as the store does, until `done` holds.
