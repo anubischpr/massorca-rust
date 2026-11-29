@@ -148,3 +148,34 @@ fn a_reading_from_an_older_service_still_decodes() {
     assert_eq!(usage.windows[0].name, None);
     assert_eq!(usage.windows[0].used_percent, Some(12.5));
 }
+
+#[test]
+fn signed_out_keeps_its_wire_name_and_an_unknown_state_still_decodes() {
+    assert_wire(&UsageState::SignedOut, &json!("signed_out"));
+    let usage = AccountUsage {
+        state: UsageState::SignedOut,
+        ..AccountUsage::pending("claude", "a-3", "home")
+    };
+    assert_wire(
+        &usage,
+        &json!({
+            "kind": "claude", "account": "a-3", "label": "home", "state": "signed_out",
+            "windows": [], "source": "local_logs"
+        }),
+    );
+    // An older client that does not know `signed_out` reads it, like any new state, as unknown.
+    let decoded: UsageState = serde_json::from_value(json!("signed_out_later")).unwrap();
+    assert_eq!(decoded, UsageState::Unknown);
+}
+
+#[test]
+fn a_current_host_answers_on_and_an_old_host_off_still_decodes() {
+    use massorca_protocol::methods::usage::{Collection, UsageList};
+    assert_wire(
+        &UsageList::on(Vec::new()),
+        &json!({ "collection": "on", "accounts": [] }),
+    );
+    let old: UsageList = serde_json::from_value(json!({ "collection": "off" })).unwrap();
+    assert_eq!(old.collection, Collection::Off);
+    assert!(old.accounts.is_empty());
+}

@@ -695,7 +695,7 @@ impl FileTreeView {
             density: RowDensity::default(),
             surface: Surface::default(),
             search,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             scroll: UniformListScrollHandle::new(),
             _search_events: search_events,
         }
@@ -1212,7 +1212,6 @@ impl Render for FileTreeView {
                 div()
                     .id((self.id.clone(), "tree"))
                     .track_focus(&self.focus)
-                    .tab_stop(true)
                     .role(Role::Tree)
                     .aria_label(self.label.clone())
                     .flex()

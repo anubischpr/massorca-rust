@@ -99,3 +99,51 @@ unavailable rows for this version.
 - A select limited to the automation's own project. The project field is free text, so the select cannot follow it
   without a rebuild on every keystroke; the service enforces the project instead (D13).
 - The check and the launch are not atomic: a race between them is recorded `dispatch_failed`, not as a refusal (D8).
+
+## Launch (AUTO-06): extra arguments and session reuse
+
+- D15 Store. One migration step appended to the list adds `extra_args` (a JSON array of strings, NULL when none) and
+  `reuse_session` (0 or 1, default 0) to `automations`. Rows stored before it run as before. The definition write
+  carries both and still never writes `next_run_at` or `last_run_at`.
+- D16 Extra arguments. A run's agent starts with them after its own arguments, through the same `agent.start` path the
+  CLI's `agent start -- ARGS` uses. Only the kinds `claude`, `codex`, `codebuddy`, `cursor`, `grok` and `omp` take them,
+  and only `--model`, `--effort` and `--add-dir`, each with a value (`--flag value` or `--flag=value`). At most 16
+  arguments of 512 characters. Anything else is refused with `automation.extra_args_invalid` and a message that names
+  the rule, never the value. A control character anywhere in an argument, flag or value, is refused. `--add-dir` names a
+  folder inside the run's workspace or the automation's project once links are resolved; `..` and a folder outside are
+  refused, and the check runs again at each start. `--effort` is not passed as an argument: its level reaches the start
+  as `AgentStartParams.effort`, and the kind's declared effort builds the launch line (codex: `-c model_reasoning_effort=
+  <level>`). A kind that declares no effort refuses `--effort` with `agent.option_unsupported`, at creation and edit when
+  the agents domain lists the kind and again at the start; a level the kind does not list is refused without its value,
+  and `--effort` given twice is refused. Other arguments reach the start as `agent.start` passes them, and the stricter
+  rule is the automation's. Arguments are never logged.
+- D17 Reuse rules. Reuse needs an existing-workspace destination and cannot be combined with extra arguments. Each
+  breach is refused with `automation.reuse_invalid`: "Session reuse requires an existing workspace target." and
+  "Extra arguments cannot be combined with session reuse." A reused session that no longer matches the automation's
+  destination workspace or agent kind is not reused: the run starts fresh and records that session in
+  `fallback_from_session`. A session another run holds in progress refuses the run as `agent.busy`.
+- D18 Reuse runs. The first run starts a session as a fresh run does. A later run submits the automation's prompt to the
+  session of its newest run that has one, with `agent.prompt` through the core API, not `agent.resume`: `agent.prompt`
+  continues a live session, while `agent.resume` restarts an exited one. A session the host cannot prove either way is
+  not evidence it ended: it is treated as live, and the prompt decides. A session the host cannot read at all fails the
+  run, since its kind and workspace cannot be checked. Before the prompt is typed the run is claimed with its session and
+  the time its prompt is recorded; only a Done later than that time completes it, so an older Done never does, and an
+  exit fails it. A failed prompt is `dispatch_failed` with the agent's error.
+- D18a Fallback. A session that has exited, or that the agents domain no longer knows, does not end the run. The run
+  starts a fresh session in the automation's existing workspace, as the first run does, and records the ended session in
+  `fallback_from_session` on its row (the protocol shows it on the run). A fallback is possible whenever the destination
+  is an existing workspace that is set, which reuse already requires; only when that is not so is the run refused, before
+  its row is written, with `automation.session_gone` and the sentence "The session this automation reuses has ended, so
+  the run did not start." That refusal is recorded as a skipped row and folds like other refusals. The fallback is
+  recorded by the claim before the fresh session starts, so a restart that finds that session by its request id keeps
+  it. A reusing run that stopped after its prompt was recorded is attached at the next start when the agent reported
+  activity since, and otherwise settled as interrupted once.
+- D19 Capability. `automation-launch/1`, registered by the server. The CLI refuses the launch flags on a host without it,
+  and the desktop replaces the fields with a note and sends none of them.
+- D20 Interpretation. The inventory says later runs go to the previous live session "when it is still available": a
+  live session takes the prompt, and an ended one gets a fresh session for that run (D18a). `--fresh-session` turns reuse
+  off, as the inventory names it.
+- Gaps. A run that falls back is not announced in the CLI's run table, only in the run's JSON. A session serves one run in progress at a time: a run that finds it held by another is refused as `agent.busy`, and
+  a session's Done completes only the run it belongs to. Whether `--effort` suits `codex` is not checked against the
+  codex CLI: the codex kind declares its effort as `-c model_reasoning_effort=<level>`, so `codex` may refuse `--effort`. The desktop splits extra arguments on spaces; quoted values are not supported. Session reuse is covered
+  by the fake agent only, not by a real agent.

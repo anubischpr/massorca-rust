@@ -21,6 +21,7 @@ mod git;
 mod glab_login;
 mod host;
 mod hosted_services;
+mod orchestration;
 mod port_urls;
 mod projects;
 mod script_trust;
@@ -44,7 +45,7 @@ mod workspace_startup_agent;
 mod workspaces;
 
 pub(crate) use automations::follow_automations;
-pub(crate) use config::{default_workspace_root, stored_terminal_theme, stored_usage_enabled};
+pub(crate) use config::{default_workspace_root, stored_terminal_theme};
 pub(crate) use service::info_of;
 pub(crate) use teams::{follow_routines, follow_task_outcomes};
 pub(crate) use usage::{UsageBook, follow_usage};
@@ -98,6 +99,7 @@ pub(crate) fn register_core(
     handles.extend(teams::register(registries)?);
     handles.extend(automations::register(registries)?);
     handles.extend(calendar::register(registries)?);
+    handles.extend(orchestration::register(registries)?);
     handles.extend(command_schema::register(registries)?);
     handles.extend(crate::commands::register_core(&registries.commands)?);
     Ok(handles)

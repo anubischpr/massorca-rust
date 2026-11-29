@@ -20,6 +20,14 @@ Decisions taken while the owner was away (night of 2026-11-12). Each follows the
 | 12 | **Terminal keys on Windows and Linux**: while a terminal has focus, the shell keeps Ctrl+F, Ctrl+E, Ctrl+K, Ctrl+P, Ctrl+T and Ctrl+W; app shortcuts work again when focus leaves it. `Mod+W` elsewhere closes the active Work panel tab, never the window. | App shortcuts win inside the terminal. | Shell users lose those keys inside MassOrca. |
 | 13 | **Keep running keeps the tab in the strip**: it hides the terminal's pane, and the process goes on in the service. The spec says the pane closes (D-TM-04, A9, app-flow J5 step 4). No screen lists terminals that run in no pane (app-flow G6), and this design does not invent one, so the tab is the only way back to a kept process. | The pane closes and the tab leaves the strip. | A kept process has no way back in the UI until the owner names a screen that lists kept terminals. |
 
+## Folder trust outside MassOrca account homes (2026-11-29)
+
+MassOrca now records a session's folder as trusted at session start, but only in the vendor files of a MassOrca account home (decision 0099, amendment 2026-11-28). A session with no MassOrca account, and every Antigravity session, runs on the person's own vendor home, so nothing is written and the session shows "Folder not trusted for <agent>: no MassOrca account home". Nothing is built for option B until the owner answers.
+
+| # | Decision taken | Alternative | What changes with the alternative |
+|---|---|---|---|
+| T1 | **A: write trust only into MassOrca account homes.** The owner's own `~/.claude.json`, `~/.codex/config.toml` and Antigravity's `~/.gemini/antigravity-cli/settings.json` are never edited. | **B: also edit the owner's real vendor home**, with the same limits: only the exact folder, only at session start, additive and idempotent, a store that does not parse left untouched, atomic write. | Sessions without an account, and Antigravity sessions, stop asking to trust the folder. MassOrca then edits the owner's own data outside the project, including a file the vendor CLI may be writing at the same moment. Antigravity also needs its folder spelling confirmed, since its documentation names only the `trustedWorkspaces` key. |
+
 ## Smaller decisions (confirm in one pass)
 
 Navigation and pages
@@ -74,6 +82,14 @@ Taken by the orchestrator on the owner's behalf. The decision text is in decisio
 | # | Decision taken | Alternative | What changes with the alternative |
 |---|---|---|---|
 | AG-11 | **Standing launch settings accept endpoint overrides** (an explicit list: `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, the proxy names; any other `*_BASE_URL`, such as a download mirror, stays refused) and keep refusing the injection class (`LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, trust stores and the like). Host-admin runs only, marked `holds_secrets`; the override is shown by name in the CLI and in `agent.settings.get`; the vault still refuses both classes for a secret; the usage query ignores standing overrides. The override shows only in the settings views (`agent.settings.get` and `set`, `massorca agent settings show`), not on a run's start output or session view; the owner may want it shown on the run too. | Refuse every endpoint name in standing settings (amendment A4 as it stood). | A kind can point at another provider or proxy only through a standing wrapper program. |
+
+## Agent usage (2026-11-28)
+
+Decided by the owner. The decision text is in decision 0154 and decision 0176, each in its amendment of 2026-11-28.
+
+| # | Decision taken | Alternative | What changes with the alternative |
+|---|---|---|---|
+| US-1 | **Usage is always on for every active agent account**; the global usage switch (off by default) is removed, with its setting and its CLI hint. The account credential is still lent only through `with_account_credential`, only to the vendor's official endpoint, ignoring any endpoint override, never logged or stored. The cost is bounded by the cache, a one-minute refresh, a doubling backoff after errors and no query for a signed-out account. **Owner-decided 2026-11-28.** | Keep the global switch, off by default. | Usage stays empty until someone turns the setting on, and every vendor query waits on it. |
 
 ## Consistency pass (2026-11-13)
 

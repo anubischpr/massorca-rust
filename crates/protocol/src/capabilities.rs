@@ -163,5 +163,13 @@ pub const CALENDAR: &str = "calendar/1";
 pub const AUTOMATION_RUNS: &str = "automation-runs/1";
 /// Automation destinations (decision 0127): `destination` on create, update and show, and the refusals of a run.
 pub const AUTOMATION_DESTINATIONS: &str = "automation-destinations/1";
+/// Extra arguments and session reuse for automation runs (AUTO-06).
+pub const AUTOMATION_LAUNCH: &str = "automation-launch/1";
+/// Automation owners (AUTO-08): `owner` on each automation, `orphan_count` on the list, and `expected_owner` on
+/// `automation.update` and `automation.run_now`, refused with a typed conflict when it is not the owner now.
+pub const AUTOMATION_OWNERS: &str = "automation-owners/1";
 /// Messages between the bots of a delegation (`team.message_send`, `team.message_reply`, `team.inbox`, decision 0129).
 pub const TEAM_MESSAGES: &str = "team-messages/1";
+/// Orchestration Runs and their tasks (`orchestration.*`, CLI-12, decision 0190), apart from the Bot Teams Board. A CLI
+/// refuses an orchestration mutation with `orchestration.migration_required` when the host does not offer it.
+pub const ORCHESTRATION: &str = "orchestration/1";

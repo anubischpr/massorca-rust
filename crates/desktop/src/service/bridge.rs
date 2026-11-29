@@ -1075,6 +1075,9 @@ impl Link {
         self.emit(StoreUpdate::AutomationDestinationsOffered(
             client.has_capability(massorca_protocol::capabilities::AUTOMATION_DESTINATIONS),
         ));
+        self.emit(StoreUpdate::AutomationLaunchOffered(client.has_capability(
+            massorca_protocol::capabilities::AUTOMATION_LAUNCH,
+        )));
         self.emit(StoreUpdate::AgentOptionsOffered(
             client.has_capability(massorca_protocol::capabilities::AGENT_OPTIONS),
         ));

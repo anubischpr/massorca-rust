@@ -993,7 +993,6 @@ fn ready_body(
         .w_full()
         .bg(p.surface.sunken)
         .track_focus(focus)
-        .tab_stop(true)
         .focus_ring(&theme)
         .role(Role::Document)
         .aria_label(model.file().path.clone())
@@ -1205,7 +1204,7 @@ impl RenderOnce for DiffView {
         let p = theme.palette;
         let id = self.id.clone();
         let state = window.use_keyed_state(id.clone(), cx, |_, cx| ViewState {
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             scroll: UniformListScrollHandle::new(),
             cursor: 0,
             change: None,

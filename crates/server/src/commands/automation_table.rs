@@ -25,7 +25,7 @@ pub(super) fn automation_commands() -> Vec<CommandDescriptor> {
             json!({
                 "type": "object",
                 "required": ["automation"],
-                "properties": { "automation": { "type": "string" }, "project": { "type": "string" }, "name": { "type": "string" }, "prompt": { "type": "string" }, "agent": { "type": "string" }, "cadence": { "type": "string" }, "time": { "type": "string" }, "weekday": { "type": "string" }, "cron": { "type": "string" }, "zone": { "type": "string" }, "grace_minutes": { "type": "integer" } }
+                "properties": { "automation": { "type": "string" }, "project": { "type": "string" }, "name": { "type": "string" }, "prompt": { "type": "string" }, "agent": { "type": "string" }, "cadence": { "type": "string" }, "time": { "type": "string" }, "weekday": { "type": "string" }, "cron": { "type": "string" }, "zone": { "type": "string" }, "grace_minutes": { "type": "integer" }, "expected_owner": { "type": "object" } }
             }),
         ),
         command(
@@ -62,7 +62,11 @@ pub(super) fn automation_commands() -> Vec<CommandDescriptor> {
             "automations.run",
             "Run an automation now",
             "automation.run_now",
-            automation_selector(),
+            json!({
+                "type": "object",
+                "required": ["automation"],
+                "properties": { "automation": { "type": "string" }, "expected_owner": { "type": "object" } }
+            }),
         ),
         command(
             "automations.runs",
