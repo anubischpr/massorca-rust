@@ -45,5 +45,6 @@ pub(super) fn automation_view(
         last_run_at_ms: row.last_run_at,
         created_at_ms: row.created_at,
         updated_at_ms: row.updated_at,
+        owner: None,
     })
 }

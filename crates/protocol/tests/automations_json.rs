@@ -47,6 +47,7 @@ fn update_params(automation: &str) -> AutomationUpdateParams {
         destination: None,
         extra_args: None,
         reuse_session: None,
+        expected_owner: None,
     }
 }
 
@@ -80,6 +81,7 @@ fn sample_automation() -> Automation {
         last_run_at_ms: None,
         created_at_ms: 10,
         updated_at_ms: 20,
+        owner: None,
     }
 }
 

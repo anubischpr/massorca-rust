@@ -327,6 +327,7 @@ fn update_params(args: EditArgs) -> AutomationUpdateParams {
             extra_args_of(args.extra_arg)
         },
         reuse_session: reuse_of(args.reuse_session, args.fresh_session),
+        expected_owner: None,
     }
 }
 

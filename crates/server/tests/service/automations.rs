@@ -65,6 +65,7 @@ fn update_of(automation: &str) -> AutomationUpdateParams {
         destination: None,
         extra_args: None,
         reuse_session: None,
+        expected_owner: None,
     }
 }
 

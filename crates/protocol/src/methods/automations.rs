@@ -1,8 +1,16 @@
 //! `automation.*`: scheduled agent runs, defined, listed, shown, edited, enabled and removed (decision 0123, capability
 //! `automations/1`), and their runs: run now and run history (decision 0125, capability `automation-runs/1`). Where a run
-//! works is a destination (decision 0127, capability `automation-destinations/1`).
+//! works is a destination (decision 0127, capability `automation-destinations/1`). Each automation has one owner host
+//! (AUTO-08, capability `automation-owners/1`).
+
+mod owners;
 
 use serde::{Deserialize, Serialize};
+
+pub use owners::{
+    AutomationOwner, AutomationOwnerHost, AutomationOwnerState, AutomationOwnership,
+    AutomationRunNowParams,
+};
 
 /// Params: [`AutomationCreateParams`]. Result: [`Automation`].
 pub const CREATE: &str = "automation.create";
@@ -19,7 +27,8 @@ pub const ENABLE: &str = "automation.enable";
 /// Params: [`AutomationRef`]. Result: [`Automation`]; it has no next run until enabled.
 pub const DISABLE: &str = "automation.disable";
 
-/// Params: [`AutomationRef`]. Result: [`AutomationRun`], the run it recorded (capability `automation-runs/1`).
+/// Params: [`AutomationRunNowParams`], whose JSON an [`AutomationRef`] also is. Result: [`AutomationRun`], the run it
+/// recorded (capability `automation-runs/1`).
 pub const RUN_NOW: &str = "automation.run_now";
 /// Params: [`AutomationRunsParams`]. Result: [`AutomationRunList`], newest first (capability `automation-runs/1`).
 pub const RUNS: &str = "automation.runs";
@@ -153,6 +162,9 @@ pub struct Automation {
     pub last_run_at_ms: Option<i64>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// Its owner and whether it may run (AUTO-08); absent from a service without `automation-owners/1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<AutomationOwnership>,
 }
 
 /// Params of `automation.create`. `project` selects a project by id, exact name or path. Blank or unset `zone` means the
@@ -224,6 +236,9 @@ pub struct AutomationUpdateParams {
     /// Replaces session reuse when given; only for an existing-workspace destination (capability `automation-launch/1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reuse_session: Option<bool>,
+    /// The owner the client saw (capability `automation-owners/1`); absent checks against the owner now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_owner: Option<AutomationOwner>,
 }
 
 /// Selects one automation by id or exact name: `automation.show`, `automation.rm`, `automation.enable` and
@@ -233,10 +248,13 @@ pub struct AutomationRef {
     pub automation: String,
 }
 
-/// Result of `automation.list`: every automation, in creation order.
+/// Result of `automation.list`: every automation, in creation order, and how many of them are orphans or ambiguous.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationList {
     pub automations: Vec<Automation>,
+    /// The automations that never run because their host is gone, changed or unclear (AUTO-08); 0 from an older service.
+    #[serde(default)]
+    pub orphan_count: u32,
 }
 
 /// Params of `automation.runs`: one automation's runs, newest first, `limit` at a time ([`DEFAULT_RUNS_LIMIT`] when

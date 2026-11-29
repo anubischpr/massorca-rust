@@ -31,7 +31,10 @@ pub(super) async fn list(ctx: RequestCtx, _params: NoParams) -> Result<Automatio
             .iter()
             .map(|row| automation_view(store, row, &host))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(AutomationList { automations })
+        Ok(AutomationList {
+            automations,
+            orphan_count: 0,
+        })
     })
     .await
 }
