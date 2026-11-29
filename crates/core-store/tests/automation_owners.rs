@@ -295,3 +295,57 @@ fn an_edit_with_a_revision_is_written_only_while_the_revision_holds() {
         "Renamed"
     );
 }
+
+#[test]
+fn an_owned_write_is_refused_on_an_orphan_even_at_its_revision() {
+    let store = Store::open_in_memory().unwrap();
+    let row = automation(None, "Morning PRs");
+    store.insert_automation(&row).unwrap();
+    store
+        .set_automation_owner(&row.id, &ssh("build-box", None))
+        .unwrap();
+    let revision = store.automation_owner(&row.id).unwrap().unwrap().revision;
+    let disabled = AutomationRow {
+        enabled: false,
+        ..row.clone()
+    };
+    assert!(
+        !store
+            .update_automation_definition_owned_at(&row, revision)
+            .unwrap(),
+        "an orphan is never written as owned"
+    );
+    assert!(
+        store
+            .update_automation_definition_at_revision(&disabled, revision)
+            .unwrap(),
+        "a write that needs only the revision still goes through"
+    );
+    store
+        .set_automation_owner(&row.id, &OwnerHost::ThisHost)
+        .unwrap();
+    let owned = store.automation_owner(&row.id).unwrap().unwrap().revision;
+    assert!(
+        !store
+            .update_automation_definition_owned_at(&row, revision)
+            .unwrap()
+    );
+    assert!(
+        store
+            .update_automation_definition_owned_at(&row, owned)
+            .unwrap()
+    );
+    assert!(store.get_automation(&row.id).unwrap().unwrap().enabled);
+}
+
+#[test]
+fn a_delete_with_a_revision_removes_only_while_the_revision_holds() {
+    let store = Store::open_in_memory().unwrap();
+    let row = automation(None, "Morning PRs");
+    store.insert_automation(&row).unwrap();
+    assert!(!store.delete_automation_at_revision(&row.id, 2).unwrap());
+    assert!(store.get_automation(&row.id).unwrap().is_some());
+    assert!(store.delete_automation_at_revision(&row.id, 1).unwrap());
+    assert!(store.get_automation(&row.id).unwrap().is_none());
+    assert!(store.automation_owner(&row.id).unwrap().is_none());
+}

@@ -141,3 +141,15 @@ pub struct AutomationRunNowParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_owner: Option<AutomationOwner>,
 }
+
+/// Params of `automation.enable`, `automation.disable` and `automation.rm`: an [`AutomationRef`](super::AutomationRef)
+/// with the owner the client saw. An older client sends only `automation`; the service then checks against the owner it
+/// has now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationFencedRef {
+    /// The automation, by id or exact name.
+    pub automation: String,
+    /// The owner the client saw (capability `automation-owners/1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_owner: Option<AutomationOwner>,
+}
