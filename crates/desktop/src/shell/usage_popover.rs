@@ -446,7 +446,6 @@ fn popover_footer(
                 .id(SharedString::from(format!("usage-link-{position}")))
                 .debug_selector(|| "usage-link".to_owned())
                 .track_focus(link)
-                .tab_stop(true)
                 .flex_none()
                 .text_style(TYPE_BODY_SM)
                 .text_color(theme.palette.accent.fg)

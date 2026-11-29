@@ -61,6 +61,14 @@ impl RailState {
         &self.usage_refresh
     }
 
+    /// The popover's two tab stops, in the order Tab visits them: Refresh, then the footer link (A104).
+    #[cfg(test)]
+    pub(super) fn popover_focus_order(&self) -> Vec<FocusHandle> {
+        let mut order = vec![self.usage_refresh.clone(), self.usage_link.clone()];
+        order.sort_by_key(|handle| handle.tab_index);
+        order
+    }
+
     pub(super) fn new(usage_rings: usize, cx: &mut App) -> Self {
         let handles = rail_items(usage_rings)
             .iter()
@@ -68,8 +76,9 @@ impl RailState {
             .collect();
         Self {
             handles,
-            usage_link: cx.focus_handle(),
-            usage_refresh: cx.focus_handle(),
+            // Popover tab order (A104): Refresh (0), then the link (1). gpui sorts by tab_index before paint order.
+            usage_link: cx.focus_handle().tab_index(1).tab_stop(true),
+            usage_refresh: cx.focus_handle().tab_index(0).tab_stop(true),
             roving: 0,
             morph: None,
             morph_count: 0,

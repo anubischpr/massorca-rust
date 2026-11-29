@@ -3,7 +3,7 @@
 //! and closed once the pointer leaves a hover-opened one. A scripted handle stands in for the service, so no window opens.
 
 use gpui::{
-    Bounds, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels, TestAppContext,
+    Bounds, FocusHandle, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels, TestAppContext,
     VisualTestContext, point, px,
 };
 use massorca_protocol::methods::usage::{
@@ -388,5 +388,89 @@ fn enter_on_the_popover_refresh_button_refreshes_the_ring(cx: &mut TestAppContex
     assert!(
         matches!(rig.script.next(), Some(Command::UsageRefresh { .. })),
         "Enter on the rail's refresh handle asks the service to read the ring's account again"
+    );
+}
+
+/// Focuses `handle` and draws, so the rail and the popover register their tab stops.
+fn focus(cx: &mut VisualTestContext, handle: &FocusHandle) {
+    cx.update(|window, cx| window.focus(handle, cx));
+    draw(cx);
+}
+
+/// Moves focus one tab stop forward, or back with `backwards`, as Tab and Shift+Tab do, then draws.
+fn tab_to(cx: &mut VisualTestContext, backwards: bool) {
+    cx.update(|window, cx| {
+        if backwards {
+            window.focus_prev(cx);
+        } else {
+            window.focus_next(cx);
+        }
+    });
+    draw(cx);
+}
+
+/// The handle the window holds focus on, if any.
+fn focused(cx: &mut VisualTestContext) -> Option<FocusHandle> {
+    cx.update(|window, cx| window.focused(cx))
+}
+
+#[gpui::test]
+fn the_refresh_button_comes_before_the_footer_link_in_the_tab_order(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    offer_usage(
+        &rig,
+        cx,
+        true,
+        Some(UsageList::on(vec![reading("claude", "a-1", "work", 62.0)])),
+    );
+    open_first_popover(cx);
+    let order = rig
+        .shell
+        .read_with(cx, |shell, _| shell.rail.popover_focus_order());
+    let [refresh, link] = order.as_slice() else {
+        panic!("a popover has two tab stops, found {}", order.len());
+    };
+    assert!(
+        refresh.tab_stop && link.tab_stop,
+        "refresh is a tab stop ({}), and so is the link ({})",
+        refresh.tab_stop,
+        link.tab_stop
+    );
+    assert!(
+        refresh.tab_index < link.tab_index,
+        "Refresh sorts before the link: {} then {}",
+        refresh.tab_index,
+        link.tab_index
+    );
+}
+
+#[gpui::test]
+fn tab_and_shift_tab_move_between_refresh_and_the_footer_link(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    offer_usage(
+        &rig,
+        cx,
+        true,
+        Some(UsageList::on(vec![reading("claude", "a-1", "work", 62.0)])),
+    );
+    open_first_popover(cx);
+    let order = rig
+        .shell
+        .read_with(cx, |shell, _| shell.rail.popover_focus_order());
+    let [refresh, link] = order.as_slice() else {
+        panic!("a popover has two tab stops, found {}", order.len());
+    };
+    focus(cx, link);
+    tab_to(cx, true);
+    assert_eq!(
+        focused(cx).as_ref(),
+        Some(refresh),
+        "Shift+Tab from the footer link reaches Refresh"
+    );
+    tab_to(cx, false);
+    assert_eq!(
+        focused(cx).as_ref(),
+        Some(link),
+        "Tab from Refresh reaches the footer link"
     );
 }
