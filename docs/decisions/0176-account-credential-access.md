@@ -1,6 +1,6 @@
 # 0176: Account credential access
 
-Status: accepted, 2026-11-27.
+Status: accepted, 2026-11-27. Amended by A1, 2026-11-28 (the Codex account id is lent with the token).
 
 ## Context
 
@@ -85,8 +85,35 @@ contents, and the rules around it.
   calls a vendor.
 - The usage feature owns the request itself: it sends to the `CheckedUrl` over TLS with redirects and proxies off,
   and maps `CredentialAccessError` onto its own wire codes. A new vendor is one line in each of the origin and token
-  tables, with their tests. Codex's usage endpoint may also want the account id from `auth.json`; it is not lent, and
-  adding it would be a further, explicit change to this decision.
+  tables, with their tests. Codex's usage endpoint also needs the account id from `auth.json`; amendment A1 lends it.
 - Not covered: on Unix a directory swapped between the second check and the open is not pinned; the no-follow open
   only guards the file itself. A file symlink test on Windows skips when symbolic links cannot be made, as the import
   test does.
+
+## Amendment A1: the Codex account id (2026-11-28)
+
+**Why.** Codex's usage call needs the account id beside the token. In openai/codex at commit
+`065e18b04021008e2e7d504db8dc50275f589f73`, `GET {base}/wham/usage`
+(`codex-rs/backend-client/src/client/rate_limit_resets.rs:73-76`, built at `:128-132`) sends a `ChatGPT-Account-Id`
+header taken from `chatgpt_account_id` (`codex-rs/backend-client/src/client.rs:391-394`). That id is
+`tokens.account_id` in the same `auth.json`.
+
+**What changes.**
+
+- **API.** The closure receives `&Credential` instead of `&Secret`:
+  `Agents::with_account_credential(kind, account, url, |checked: &CheckedUrl, credential: &Credential| -> T)`.
+  `Credential::token() -> &Secret` is the access token as before; `Credential::account_id() -> Option<&Secret>` is the
+  account id. `Credential` has no `Display`, `Serialize` or `Clone`; its `Debug` shows each value as `[redacted]`.
+- **Which field.** For `codex` only, `tokens.account_id` (`access_token::account_id_path`). Every other kind,
+  `claude` included, gets `None`, and its file is not searched for one.
+- **Read like the token.** It is parsed in place from the same zeroed buffer, after the token, and copied once into a
+  zeroed `Secret`; the buffer is still dropped before the closure runs.
+- **Optional.** A missing key or a JSON `null` gives `None` and the call is not refused, because the header is
+  optional upstream. Any other value that is not a plain non-empty string (a string with escapes, an empty string,
+  another type, a repeated key) is refused with `CredentialAccessError::AccountIdInvalid { kind, account }`, which
+  names the kind and account, never a value; parse errors are dropped, as for the token.
+- **Its only use.** The `ChatGPT-Account-Id` header of the request to the `CheckedUrl` it was lent with. Like the
+  token, it is never logged, never put in an argument list or a child's environment, and never returned over the wire.
+
+**Consequences.** The closure's second parameter changes type, and `CredentialAccessError` gains a variant. Nothing
+outside core-agents calls the API yet, so no caller changes. `Credential` is re-exported from the crate root.

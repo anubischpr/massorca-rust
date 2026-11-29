@@ -1,11 +1,11 @@
 //! An account's access token, lent to a closure for one vendor request (decision 0176).
 //!
 //! [`Agents::with_account_credential`] checks the target URL against the kind's official vendor origin, reads the
-//! credential file of one account, and lends only its access token to a closure as a [`Secret`], beside the
-//! [`CheckedUrl`]; it returns only what the closure returns. It runs only while the one global switch `usage.enabled`
-//! is on ([`UsageGate`], read at each call): off, or with a URL the check refuses, it refuses before touching the store
-//! or the disk. The file is reached through the same checks as showing credentials and launching
-//! ([`crate::credentials`]), with its directories pinned on Windows while it is read.
+//! credential file of one account, and lends only its access token (and, for `codex`, its account id) to a closure as
+//! a [`Credential`], beside the [`CheckedUrl`]; it returns only what the closure returns. It runs only while the one
+//! global switch `usage.enabled` is on ([`UsageGate`], read at each call): off, or with a URL the check refuses, it
+//! refuses before touching the store or the disk. The file is reached through the same checks as showing credentials
+//! and launching ([`crate::credentials`]), with its directories pinned on Windows while it is read.
 //!
 //! The refresh token and the rest of the file never leave this crate. The token is never logged, never put in an
 //! argument list or a child's environment, and never put in a protocol type: [`Secret`] has no `Display`, `Serialize`
@@ -94,6 +94,33 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// What is lent to the closure: the access token and, for `codex`, the account id from the same file (decision 0176,
+/// amendment A1). `Debug` shows neither value; there is no `Display`, `Serialize` or `Clone`.
+///
+/// ```compile_fail
+/// fn copy(credential: &massorca_core_agents::account_credential::Credential) {
+///     let _: massorca_core_agents::account_credential::Credential = credential.clone();
+/// }
+/// ```
+#[derive(Debug)]
+pub struct Credential {
+    token: Secret,
+    account_id: Option<Secret>,
+}
+
+impl Credential {
+    /// The access token. Use it only in the request to the [`CheckedUrl`] it was lent with.
+    pub fn token(&self) -> &Secret {
+        &self.token
+    }
+
+    /// The account id (`tokens.account_id` in Codex's `auth.json`), for the `ChatGPT-Account-Id` header of that same
+    /// request only. `None` for every kind but `codex`, and for a `codex` file without it (the header is optional).
+    pub fn account_id(&self) -> Option<&Secret> {
+        self.account_id.as_ref()
+    }
+}
+
 /// Why an account's access token was not lent. No variant ever holds anything read from a file.
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialAccessError {
@@ -111,6 +138,11 @@ pub enum CredentialAccessError {
         "the credential file of account {account} of agent kind {kind} holds no usable access token"
     )]
     TokenMissing { kind: String, account: String },
+    /// The credential file has an account id that is not a plain non-empty string (an escaped one included).
+    #[error(
+        "the credential file of account {account} of agent kind {kind} holds an unusable account id"
+    )]
+    AccountIdInvalid { kind: String, account: String },
     /// The kind, the account or its files were refused, with the code showing credentials would give
     /// (`agent.kind_not_found`, `agent.account_not_found`, `agent.credentials_unsupported`,
     /// `agent.credentials_invalid`...).
@@ -125,15 +157,16 @@ impl From<AgentError> for CredentialAccessError {
 }
 
 impl Agents {
-    /// Lends the access token of `account` of `kind` to `use_secret`, with `url` once it is checked, and returns what
-    /// `use_secret` returns (decision 0176).
+    /// Lends the access token of `account` of `kind` (and, for `codex`, its account id) to `use_credential` as a
+    /// [`Credential`], with `url` once it is checked, and returns what `use_credential` returns (decision 0176).
     ///
     /// Refused, in this order: while `usage.enabled` is off; for a `url` that [`vendor_endpoint::check_url`] refuses
     /// (not https, not the kind's official origin, or a kind with none); for an unknown or invalid kind; for a kind
     /// whose token this crate does not know; for an account that is not one of `kind`'s; for a link anywhere from
     /// `<profile>/agents` to the credential file, or a file that is missing, not a regular file, over 1 MiB, changed
-    /// while read or not UTF-8; for a file with no access token. The first two touch neither the store nor the disk.
-    /// The homes lock is held only while the file is read, never while `use_secret` runs.
+    /// while read or not UTF-8; for a file with no access token; for a `codex` file whose account id is present but not
+    /// a plain non-empty string. The first two touch neither the store nor the disk. The homes lock is held only while
+    /// the file is read, never while `use_credential` runs.
     ///
     /// The request to `url` must not follow redirects (see [`CheckedUrl`]). Blocking: it reads the store and the disk.
     pub fn with_account_credential<T>(
@@ -141,7 +174,7 @@ impl Agents {
         kind: &str,
         account: &str,
         url: &str,
-        use_secret: impl FnOnce(&CheckedUrl, &Secret) -> T,
+        use_credential: impl FnOnce(&CheckedUrl, &Credential) -> T,
     ) -> Result<T, CredentialAccessError> {
         if !self.usage_gate().is_on() {
             return Err(CredentialAccessError::UsageDisabled);
@@ -163,7 +196,7 @@ impl Agents {
                 account,
             )?
         };
-        // Borrowed from the zeroed buffer: neither the text nor the token is copied until the token alone is.
+        // Borrowed from the zeroed buffer: neither the text nor a value is copied until each value alone is.
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| CredentialAccessError::Refused(credentials::not_text(kind, account)))?;
         let token = access_token::find_token(text, &path).ok_or_else(|| {
@@ -172,9 +205,21 @@ impl Agents {
                 account: account.to_owned(),
             }
         })?;
-        let secret = Secret(Zeroizing::new(token.to_owned()));
+        let account_id = match access_token::account_id_path(kind) {
+            None => None,
+            Some(path) => access_token::find_optional(text, &path).map_err(|_| {
+                CredentialAccessError::AccountIdInvalid {
+                    kind: kind.to_owned(),
+                    account: account.to_owned(),
+                }
+            })?,
+        };
+        let credential = Credential {
+            token: Secret(Zeroizing::new(token.to_owned())),
+            account_id: account_id.map(|id| Secret(Zeroizing::new(id.to_owned()))),
+        };
         drop(bytes);
-        Ok(use_secret(&checked, &secret))
+        Ok(use_credential(&checked, &credential))
     }
 }
 
@@ -221,6 +266,20 @@ mod tests {
 
     fn claude_file(profile: &tempfile::TempDir) -> std::path::PathBuf {
         paths::account_home(profile.path(), "claude", ACCOUNT).join(".credentials.json")
+    }
+
+    fn codex_file(profile: &tempfile::TempDir) -> std::path::PathBuf {
+        paths::account_home(profile.path(), "codex", CODEX_ACCOUNT).join("auth.json")
+    }
+
+    /// The token and account id lent for the codex account, as plain strings for the assertions.
+    fn codex_lent(agents: &Agents) -> Result<(String, Option<String>), CredentialAccessError> {
+        agents.with_account_credential("codex", CODEX_ACCOUNT, CODEX_URL, |_, credential| {
+            (
+                credential.token().expose().to_owned(),
+                credential.account_id().map(|id| id.expose().to_owned()),
+            )
+        })
     }
 
     fn add_account(agents: &Agents, kind: &str, account: &str) {
@@ -294,17 +353,17 @@ mod tests {
         let (agents, switch, _profile) = fixture();
         switch.store(true, Ordering::SeqCst);
         let length = agents
-            .with_account_credential("claude", ACCOUNT, URL, |checked, secret| {
+            .with_account_credential("claude", ACCOUNT, URL, |checked, credential| {
                 assert_eq!(checked.as_str(), URL);
                 assert_eq!(checked.kind(), "claude");
-                assert_eq!(secret.expose(), "fake-access-token");
-                secret.expose().len()
+                assert_eq!(credential.token().expose(), "fake-access-token");
+                credential.token().expose().len()
             })
             .unwrap();
         assert_eq!(length, "fake-access-token".len());
         let codex = agents
-            .with_account_credential("codex", CODEX_ACCOUNT, CODEX_URL, |_, secret| {
-                secret.expose().to_owned()
+            .with_account_credential("codex", CODEX_ACCOUNT, CODEX_URL, |_, credential| {
+                credential.token().expose().to_owned()
             })
             .unwrap();
         assert_eq!(codex, "fake-codex-access");
@@ -366,12 +425,104 @@ mod tests {
         let (agents, switch, _profile) = fixture();
         switch.store(true, Ordering::SeqCst);
         let printed = agents
-            .with_account_credential("claude", ACCOUNT, URL, |_, secret| format!("{secret:?}"))
+            .with_account_credential("claude", ACCOUNT, URL, |_, credential| {
+                format!("{:?}", credential.token())
+            })
             .unwrap();
         assert_eq!(printed, "[redacted]");
         let direct = Secret(Zeroizing::new("fake-access-token".to_owned()));
         assert_eq!(format!("{direct:?}"), "[redacted]");
         assert_eq!(format!("{direct:#?}"), "[redacted]");
+    }
+
+    #[test]
+    fn codex_lends_the_token_and_the_account_id() {
+        let (agents, switch, _profile) = fixture();
+        switch.store(true, Ordering::SeqCst);
+        let (token, account_id) = codex_lent(&agents).unwrap();
+        assert_eq!(token, "fake-codex-access");
+        assert_eq!(account_id.as_deref(), Some("fake-account"));
+    }
+
+    #[test]
+    fn codex_without_an_account_id_lends_the_token_and_none() {
+        let (agents, switch, profile) = fixture();
+        switch.store(true, Ordering::SeqCst);
+        for text in [
+            r#"{"tokens":{"id_token":"fake-id-token","access_token":"fake-codex-access","refresh_token":"fake-codex-refresh"}}"#,
+            r#"{"tokens":{"access_token":"fake-codex-access","account_id":null}}"#,
+        ] {
+            fs::write(codex_file(&profile), text).unwrap();
+            let (token, account_id) = codex_lent(&agents).unwrap();
+            assert_eq!(token, "fake-codex-access", "{text}");
+            assert_eq!(account_id, None, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unusable_codex_account_id_is_refused_naming_no_value() {
+        let (agents, switch, profile) = fixture();
+        switch.store(true, Ordering::SeqCst);
+        for text in [
+            r#"{"tokens":{"access_token":"fake-codex-access","account_id":"fake\/account"}}"#,
+            r#"{"tokens":{"access_token":"fake-codex-access","account_id":"fake\"account"}}"#,
+            r#"{"tokens":{"access_token":"fake-codex-access","account_id":""}}"#,
+            r#"{"tokens":{"access_token":"fake-codex-access","account_id":98765}}"#,
+            r#"{"tokens":{"access_token":"fake-codex-access","account_id":"fake-a","account_id":"fake-b"}}"#,
+        ] {
+            fs::write(codex_file(&profile), text).unwrap();
+            let mut called = false;
+            let result =
+                agents.with_account_credential("codex", CODEX_ACCOUNT, CODEX_URL, |_, _| {
+                    called = true
+                });
+            let Err(error @ CredentialAccessError::AccountIdInvalid { .. }) = result else {
+                panic!("{text}: expected an unusable account id, got {result:?}");
+            };
+            assert!(!called, "{text}");
+            for shown in [error.to_string(), format!("{error:?}")] {
+                assert!(!shown.contains("fake"), "{shown}");
+                assert!(!shown.contains("98765"), "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn claude_lends_no_account_id() {
+        let (agents, switch, profile) = fixture();
+        switch.store(true, Ordering::SeqCst);
+        // Even a Codex-shaped account id in Claude's file is not looked for.
+        fs::write(
+            claude_file(&profile),
+            r#"{"claudeAiOauth":{"accessToken":"fake-access-token"},"tokens":{"account_id":"fake-account"}}"#,
+        )
+        .unwrap();
+        let none = agents
+            .with_account_credential("claude", ACCOUNT, URL, |_, credential| {
+                credential.account_id().is_none()
+            })
+            .unwrap();
+        assert!(none, "claude lends no account id");
+    }
+
+    #[test]
+    fn the_credential_debug_shows_no_value() {
+        let (agents, switch, _profile) = fixture();
+        switch.store(true, Ordering::SeqCst);
+        let printed = agents
+            .with_account_credential("codex", CODEX_ACCOUNT, CODEX_URL, |_, credential| {
+                assert!(credential.account_id().is_some());
+                [
+                    format!("{credential:?}"),
+                    format!("{credential:#?}"),
+                    format!("{:?}", credential.account_id()),
+                ]
+            })
+            .unwrap();
+        for shown in printed {
+            assert!(!shown.contains("fake"), "{shown}");
+            assert!(shown.contains("[redacted]"), "{shown}");
+        }
     }
 
     #[test]
