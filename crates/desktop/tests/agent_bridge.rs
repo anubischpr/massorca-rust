@@ -623,6 +623,7 @@ async fn add_workspace(handle: &ServiceHandle, repo_dir: &Path) -> Workspace {
         .expect("the project is added");
     handle
         .create_workspace(WorkspaceCreateParams {
+            startup_agent: None,
             in_place: false,
             project: project.id,
             ..base_workspace_create_params()
@@ -634,6 +635,7 @@ async fn add_workspace(handle: &ServiceHandle, repo_dir: &Path) -> Workspace {
 /// The `agent.start` params of a fake session in `workspace`, sized for the feed the test reads it into.
 fn fake_start_params(workspace: &str) -> AgentStartParams {
     AgentStartParams {
+        account: None,
         workspace: Some(workspace.to_owned()),
         env: BTreeMap::new(),
         cols: Some(100),
@@ -1217,6 +1219,7 @@ async fn a_folder_projects_second_start_runs_in_its_folder_beside_the_first() {
         .await
         .expect("the folder project is added");
     let params = WorkspaceCreateParams {
+        startup_agent: None,
         in_place: false,
         project: project.id.clone(),
         name: "notes".to_owned(),
@@ -1333,6 +1336,7 @@ fn base_agent_prompt_params() -> massorca_protocol::methods::agents::AgentPrompt
 /// Every `AgentStartParams` field at its usual value; tests override the fields they vary.
 fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartParams {
     massorca_protocol::methods::agents::AgentStartParams {
+        account: None,
         workspace: None,
         kind: "fake".to_owned(),
         prompt: None,
@@ -1353,6 +1357,7 @@ fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartPa
 /// Every `WorkspaceCreateParams` field at its usual value; tests override the fields they vary.
 fn base_workspace_create_params() -> massorca_protocol::methods::workspaces::WorkspaceCreateParams {
     massorca_protocol::methods::workspaces::WorkspaceCreateParams {
+        startup_agent: None,
         project: String::new(),
         name: "main".to_owned(),
         branch: None,

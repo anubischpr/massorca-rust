@@ -418,11 +418,14 @@ These rules recur across the features. They are the ones the owner's plan calls 
   local forward so the user opens `localhost:<port>`.
 - **Rules and edge cases:**
   - Linux hosts are scanned through the kernel's TCP tables and process file descriptors.
-    Windows hosts use the netstat listing. macOS hosts report no ports (the relay returns an
-    empty list).
-  - Port 22 is excluded. At most 50 ports are reported.
+    Windows hosts read the IP Helper TCP table, not netstat (decision 0134). macOS hosts report
+    `unverifiable`, not an empty list, until their socket table is read (decision 0081): a
+    client shows the ports as unknown, never as none.
+  - Port 22 is excluded. At most 50 ports are reported; `truncated` is set when more were
+    listening (decision 0134).
   - The poll runs every 12 seconds, backs off to 30 seconds while the port set is unchanged,
-    and is parked while the window is hidden.
+    and is parked while the window is hidden. The client runs the poll; the host answers each
+    call from a sample shared for one second (decision 0134).
 - **Depends on:** REM-16, REM-11, REM-23 (per-OS behaviour).
 
 ### REM-18 Managed Orca server on SSH hosts (later, XL)

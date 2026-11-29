@@ -157,6 +157,7 @@ pub(super) fn run_view(row: &AutomationRunRow) -> AutomationRun {
         started_at_ms: row.started_at,
         ended_at_ms: row.ended_at,
         created_at_ms: row.created_at,
+        fallback_from_session: row.fallback_from_session.clone(),
     }
 }
 

@@ -4,14 +4,16 @@
 
 use massorca_core_store::{now_ms, run_state};
 use massorca_protocol::methods::automations::{
-    AutomationRef, AutomationRun, AutomationRunList, AutomationRunsParams, DEFAULT_RUNS_LIMIT,
-    MAX_RUNS_LIMIT,
+    AutomationRun, AutomationRunList, AutomationRunNowParams, AutomationRunsParams,
+    DEFAULT_RUNS_LIMIT, MAX_RUNS_LIMIT,
 };
 use massorca_protocol::methods::events::{ChangeEvent, TOPIC_WORKSPACE_CREATED};
 use massorca_protocol::{ErrorBody, codes};
 
 use super::destination::refusal;
 use super::launch::dispatch;
+use super::launch_options::session_refusal;
+use super::ownership::{fence_run, lost_fence};
 use super::runs::{TRIGGER_MANUAL, placed_run, prune, publish, run_view};
 use super::selectors::automation;
 use crate::context::RequestCtx;
@@ -20,17 +22,27 @@ use crate::features::workspace_domain::for_mutation;
 
 pub(super) async fn run_now(
     ctx: RequestCtx,
-    params: AutomationRef,
+    params: AutomationRunNowParams,
 ) -> Result<AutomationRun, ErrorBody> {
     let workspaces = for_mutation(&ctx).await?;
     let (run, made) = blocking(&ctx, move |store, agents| {
         let row = automation(store, &params.automation)?;
+        // An orphan or a stale owner is refused before anything is recorded (AUTO-08).
+        let revision = fence_run(store, &row.id, params.expected_owner.as_ref())?;
+        let seen = super::ownership::ownership(store, &row.id)?.map(|ownership| ownership.owner);
         let now = now_ms();
-        let mut run = placed_run(&row, TRIGGER_MANUAL, now, refusal(&workspaces, &row), now);
+        let refused = refusal(&workspaces, &row).or_else(|| session_refusal(store, agents, &row));
+        let mut run = placed_run(&row, TRIGGER_MANUAL, now, refused, now);
         let starts = run.state == run_state::DISPATCHING;
-        store
-            .insert_automation_run(&mut run, starts.then_some(now))
-            .map_err(store_error)?;
+        if !store
+            .insert_automation_run_if_owned(&mut run, starts.then_some(now), Some(revision))
+            .map_err(store_error)?
+        {
+            return Err(match seen {
+                Some(seen) => lost_fence(store, &row.id, &seen, true),
+                None => lost_fence_unknown(),
+            });
+        }
         let made = if starts {
             dispatch(store, agents, &workspaces, &row, &run)
         } else {
@@ -81,4 +93,11 @@ pub(super) async fn runs(
         })
     })
     .await
+}
+
+fn lost_fence_unknown() -> ErrorBody {
+    ErrorBody::new(
+        codes::AUTOMATION_FENCING_REQUIRED,
+        "the automation's owner changed while the run was recorded; read it again",
+    )
 }

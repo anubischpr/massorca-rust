@@ -82,6 +82,7 @@ pub enum StoreUpdate {
     /// Whether the service offers import source detection (`agent-import-detect/1`), read on each connect.
     AgentImportDetectOffered(bool),
     AutomationDestinationsOffered(bool),
+    AutomationLaunchOffered(bool),
     /// Whether the service offers a model and an effort on `agent.start` (`agent-options/1`), read on each connect.
     AgentOptionsOffered(bool),
     /// Whether the service offers chat sessions (`agent-chat/1`), read on each connect.
@@ -354,6 +355,8 @@ pub struct StoreState {
     pub agent_import_detect: bool,
     /// Whether the service offers automation destinations (`automation-destinations/1`); without it none is sent.
     pub automation_destinations: bool,
+    /// Whether the service offers launch options (`automation-launch/1`): extra arguments and session reuse.
+    pub automation_launch: bool,
     /// Whether the service offers `model` and `effort` on `agent.start` (`agent-options/1`); without it neither is sent.
     pub agent_options: bool,
     /// Whether the service offers chat sessions (`agent-chat/1`); without it every start page opens on Terminal.
@@ -443,6 +446,7 @@ impl Default for StoreState {
             agent_no_project: false,
             agent_import_detect: false,
             automation_destinations: false,
+            automation_launch: false,
             agent_options: false,
             agent_chat: false,
             agent_fast: false,
@@ -585,6 +589,7 @@ impl StoreState {
             StoreUpdate::AutomationDestinationsOffered(offered) => {
                 self.automation_destinations = offered;
             }
+            StoreUpdate::AutomationLaunchOffered(offered) => self.automation_launch = offered,
             StoreUpdate::AgentOptionsOffered(offered) => self.agent_options = offered,
             StoreUpdate::AgentChatOffered(offered) => self.agent_chat = offered,
             StoreUpdate::AgentFastOffered(offered) => self.agent_fast = offered,
@@ -952,6 +957,7 @@ pub(crate) mod fixtures {
 
     pub fn workspace(id: &str, project_id: &str, name: &str, created: i64) -> Workspace {
         Workspace {
+            startup_agent: None,
             in_place: false,
             id: id.into(),
             project_id: project_id.into(),
@@ -1262,6 +1268,7 @@ pub(crate) mod fixtures {
     /// Every `AgentStartParams` field at its usual value; tests override the fields they vary.
     pub fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartParams {
         massorca_protocol::methods::agents::AgentStartParams {
+            account: None,
             workspace: None,
             kind: "claude".to_owned(),
             prompt: None,
@@ -1341,6 +1348,7 @@ pub(crate) mod fixtures {
     pub fn base_workspace_create_params()
     -> massorca_protocol::methods::workspaces::WorkspaceCreateParams {
         massorca_protocol::methods::workspaces::WorkspaceCreateParams {
+            startup_agent: None,
             project: "p1".to_owned(),
             name: String::new(),
             branch: None,

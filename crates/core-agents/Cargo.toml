@@ -14,12 +14,15 @@ massorca-core-terminal.workspace = true
 massorca-core-vault.workspace = true
 massorca-core-workspace.workspace = true
 massorca-protocol.workspace = true
+dunce.workspace = true
 jiff.workspace = true
 serde.workspace = true
 regex = "1"
 rusqlite.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Codex's own config editor (decision 0099, amended 2026-11-28): an edit keeps the person's comments and layout.
+toml_edit = { version = "0.25.20", default-features = false, features = ["parse", "display"] }
 tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true

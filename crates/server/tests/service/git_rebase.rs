@@ -158,6 +158,7 @@ async fn refresh_fetches_the_base_from_its_bare_remote_before_the_rebase() {
                 unique_name: false,
                 name_generated: false,
                 in_place: false,
+                startup_agent: None,
             },
         )
         .await
@@ -257,6 +258,7 @@ async fn an_in_place_checkout_is_refused_as_the_main_worktree() {
                 unique_name: false,
                 name_generated: false,
                 in_place: true,
+                startup_agent: None,
             },
         )
         .await

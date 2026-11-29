@@ -92,3 +92,57 @@ fn rm_names_the_child_workspaces_and_the_flag_and_with_children_removes_them_fir
     assert!(!Path::new(lead["path"].as_str().expect("path")).exists());
     assert!(!Path::new(child["path"].as_str().expect("path")).exists());
 }
+
+#[test]
+fn rm_with_children_prints_each_removed_child_before_the_workspace() {
+    let sandbox = Sandbox::new();
+    let repo = sandbox.home().join("repo");
+    git_repo(&repo);
+    let root = sandbox.home().join("ws");
+    sandbox.json_ok(
+        "default",
+        &[
+            "project",
+            "add",
+            repo.to_string_lossy().as_ref(),
+            "--workspaces-root",
+            root.to_string_lossy().as_ref(),
+        ],
+    );
+    let lead = sandbox.json_ok("default", &["workspace", "create", "repo", "lead"]);
+    let child = sandbox.json_ok("default", &["workspace", "create", "repo", "lead-1"]);
+    let grandchild = sandbox.json_ok("default", &["workspace", "create", "repo", "lead-1-1"]);
+    sandbox.run("default", &["service", "stop"]).success();
+    {
+        let store = Store::open(sandbox.profile_dir("default").join("store.sqlite3"))
+            .expect("the store opens");
+        let parent = session(&store, lead["id"].as_str().expect("id"), None);
+        let writer = session(&store, child["id"].as_str().expect("id"), Some(&parent));
+        session(
+            &store,
+            grandchild["id"].as_str().expect("id"),
+            Some(&writer),
+        );
+    }
+
+    let output = sandbox
+        .run("default", &["workspace", "rm", "lead", "--with-children"])
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(output).expect("utf-8");
+    let removed: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("removed workspace "))
+        .collect();
+    assert_eq!(
+        removed,
+        [
+            "removed workspace lead-1-1",
+            "removed workspace lead-1",
+            "removed workspace lead"
+        ],
+        "{stdout}"
+    );
+}

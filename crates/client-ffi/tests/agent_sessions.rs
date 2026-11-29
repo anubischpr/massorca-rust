@@ -78,6 +78,7 @@ async fn folder_workspace(home: &Path) -> String {
                 path: None,
                 request_id: None,
                 name_generated: false,
+                startup_agent: None,
             },
         )
         .await

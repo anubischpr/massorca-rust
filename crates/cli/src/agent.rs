@@ -570,6 +570,7 @@ pub async fn execute(
         }
         AgentCommand::Start(args) => {
             let params = AgentStartParams {
+                account: None,
                 workspace: args.workspace,
                 kind: args.kind,
                 prompt: args.prompt,

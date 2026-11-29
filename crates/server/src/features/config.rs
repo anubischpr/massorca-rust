@@ -27,6 +27,8 @@ pub(crate) const WORKSPACES_BRANCH_PREFIX: &str = "workspaces.branch_prefix";
 pub(crate) const WORKSPACES_BRANCH_PREFIX_CUSTOM: &str = "workspaces.branch_prefix_custom";
 /// Where a new project's workspaces go under the default root: `nested` or `flat` (ADR 0008).
 pub(crate) const WORKSPACES_LAYOUT: &str = "workspaces.layout";
+/// Whether a project without an icon of its own takes its GitHub owner's avatar as its icon (decision 0182).
+pub(crate) const PROJECTS_FETCH_OWNER_AVATAR: &str = "projects.fetch_owner_avatar";
 const LAYOUT_NESTED: &str = "nested";
 const LAYOUT_FLAT: &str = "flat";
 const LAYOUT_IN_PROJECT: &str = "in_project";
