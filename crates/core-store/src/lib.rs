@@ -22,6 +22,7 @@ mod script_trust;
 mod secret_key_check;
 mod secrets;
 mod settings;
+mod ssh_targets;
 mod store;
 mod tasks;
 mod team_memory;
