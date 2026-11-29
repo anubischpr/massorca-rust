@@ -669,6 +669,9 @@ pub enum HostCommand {
     /// Sets how a paired host is dialed: through ssh (`ssh -W`), for a host only a bastion reaches, or directly.
     /// Makes no connection.
     Route(HostRouteArgs),
+    /// Shows the `ssh` program that SSH routes and installs run, and where it came from: `MASSORCA_SSH`, a fixed
+    /// OpenSSH location or `PATH`. Spawns nothing and reads no ssh configuration.
+    SshInfo,
     /// Shows the memory of the service and of its terminals, read on the host that runs them. Works with --host.
     Memory,
     /// Shows the TCP ports that the processes of each live terminal listen on, read on the host that runs them, with the
