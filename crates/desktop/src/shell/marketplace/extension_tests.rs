@@ -232,6 +232,19 @@ fn installed_tool_with_program() -> ExtensionItem {
     item
 }
 
+/// [`installed_tool_with_program`] whose Git program also has an update command for this OS.
+fn installed_tool_with_updatable_program() -> ExtensionItem {
+    let os = std::env::consts::OS;
+    let mut item = installed_tool_with_program();
+    if let Some(cli) = item.programs.first_mut().and_then(|program| program.cli.as_mut()) {
+        cli.update = vec![CliStep {
+            os: os.to_owned(),
+            command: git_winget("upgrade"),
+        }];
+    }
+    item
+}
+
 /// What `extensions.program_reinstall_review` answers for Git: the uninstall, the install, and the check.
 fn reinstall_review() -> ProgramReinstallReview {
     ProgramReinstallReview {
@@ -293,29 +306,77 @@ fn next_reinstall_review(
     }
 }
 
+/// Opens the More menu of the installed tool's row on the Installed page, once the service has listed the tool.
+fn open_installed_tool_menu(rig: &mut Rig, cx: &mut VisualTestContext) {
+    open_installed_menu_of(rig, cx, installed_tool_with_program(), ExtensionHistory::default());
+}
+
 #[gpui::test]
-fn reinstall_shows_on_an_installed_program_only_when_the_service_offers_it(
+fn reinstall_is_not_in_the_row_menu_without_the_service_offer(cx: &mut TestAppContext) {
+    let (mut rig, cx, _) = open_installed_tool(cx);
+    open_installed_tool_menu(&mut rig, cx);
+    assert!(
+        !shown(cx, "menu-item-1"),
+        "Remove is the only entry without extensions-reinstall/1"
+    );
+}
+
+#[gpui::test]
+fn reinstall_is_listed_in_the_row_menu_once_the_service_offers_it(cx: &mut TestAppContext) {
+    let (mut rig, cx, _) = open_installed_tool(cx);
+    offer_reinstall(&rig, cx);
+    open_installed_tool_menu(&mut rig, cx);
+    assert!(
+        shown(cx, "menu-item-2"),
+        "the row menu lists Reinstall, then a separator, then Remove"
+    );
+}
+
+#[gpui::test]
+fn reinstall_is_not_in_the_row_menu_for_a_package_without_its_own_program(
     cx: &mut TestAppContext,
 ) {
-    let (rig, cx, _) = open_installed_tool(cx);
-    assert!(
-        cx.debug_bounds("button:marketplace-program-reinstall")
-            .is_none(),
-        "no Reinstall without extensions-reinstall/1"
+    let (mut rig, cx, _) = open_listed(
+        cx,
+        vec![installed_package(true)],
+        vec![installed_package(true)],
     );
     offer_reinstall(&rig, cx);
+    open_installed_menu(&mut rig, cx, ExtensionHistory::default());
     assert!(
-        cx.debug_bounds("button:marketplace-program-reinstall")
-            .is_some(),
-        "Reinstall shows with extensions-reinstall/1"
+        !shown(cx, "menu-item-1"),
+        "a package whose host program MassOrca did not install gets no Reinstall"
     );
+}
+
+#[gpui::test]
+fn reinstall_is_listed_right_after_update_in_the_row_menu(cx: &mut TestAppContext) {
+    let (mut rig, cx, _) = open_listed(
+        cx,
+        vec![installed_tool_with_updatable_program()],
+        vec![installed_tool_with_updatable_program()],
+    );
+    rig.updates
+        .send(StoreUpdate::ProgramUpdateOffered(true))
+        .expect("the store listens");
+    offer_reinstall(&rig, cx);
+    open_installed_menu_of(
+        &mut rig,
+        cx,
+        installed_tool_with_updatable_program(),
+        ExtensionHistory::default(),
+    );
+    // Update is the first row, so Reinstall is the second; the separator and Remove follow it.
+    click(cx, "menu-item-1");
+    let _ = next_reinstall_review(&mut rig);
 }
 
 #[gpui::test]
 fn reinstall_reviews_first_and_sends_the_reinstall_only_after_the_press(cx: &mut TestAppContext) {
     let (mut rig, cx, _) = open_installed_tool(cx);
     offer_reinstall(&rig, cx);
-    click(cx, "button:marketplace-program-reinstall");
+    open_installed_tool_menu(&mut rig, cx);
+    click(cx, "menu-item-0");
     let reply = next_reinstall_review(&mut rig);
     assert!(
         rig.script.next().is_none(),
@@ -353,7 +414,8 @@ fn reinstall_reviews_first_and_sends_the_reinstall_only_after_the_press(cx: &mut
 fn cancel_closes_the_reinstall_review_and_sends_no_reinstall(cx: &mut TestAppContext) {
     let (mut rig, cx, _) = open_installed_tool(cx);
     offer_reinstall(&rig, cx);
-    click(cx, "button:marketplace-program-reinstall");
+    open_installed_tool_menu(&mut rig, cx);
+    click(cx, "menu-item-0");
     let reply = next_reinstall_review(&mut rig);
     let _ = reply.send(Ok(reinstall_review()));
     cx.run_until_parked();
@@ -371,7 +433,8 @@ fn cancel_closes_the_reinstall_review_and_sends_no_reinstall(cx: &mut TestAppCon
 fn a_host_refusal_of_the_reinstall_is_shown_and_the_review_stays_open(cx: &mut TestAppContext) {
     let (mut rig, cx, _) = open_installed_tool(cx);
     offer_reinstall(&rig, cx);
-    click(cx, "button:marketplace-program-reinstall");
+    open_installed_tool_menu(&mut rig, cx);
+    click(cx, "menu-item-0");
     let reply = next_reinstall_review(&mut rig);
     let _ = reply.send(Ok(reinstall_review()));
     cx.run_until_parked();
@@ -1482,11 +1545,21 @@ fn take_installed_reads(rig: &mut Rig) {
 
 /// Opens the More menu of the installed package's row, after the service's next read sends `history`.
 fn open_installed_menu(rig: &mut Rig, cx: &mut VisualTestContext, history: ExtensionHistory) {
+    open_installed_menu_of(rig, cx, installed_package(true), history);
+}
+
+/// Opens the More menu of `package`'s row, after the service's next read lists it with `history`.
+fn open_installed_menu_of(
+    rig: &mut Rig,
+    cx: &mut VisualTestContext,
+    package: ExtensionItem,
+    history: ExtensionHistory,
+) {
     rig.updates
         .send(StoreUpdate::Extensions(ExtensionsRead {
             number: 2,
-            installed: Ok(vec![installed_package(true)]),
-            catalogue: Ok(vec![installed_package(true)]),
+            installed: Ok(vec![package.clone()]),
+            catalogue: Ok(vec![package]),
             history,
         }))
         .expect("the store listens");
