@@ -191,8 +191,26 @@ impl Store {
     /// Writes the definition fields of the row with `row.id`: never `next_run_at` or `last_run_at`, which a claim moves.
     /// Returns `false`, and writes nothing, when no such row exists.
     pub fn update_automation_definition(&self, row: &AutomationRow) -> Result<bool, StoreError> {
+        self.write_definition(row, None)
+    }
+
+    /// Like `update_automation_definition`, only while the automation's owner is still at `revision` (AUTO-08): the
+    /// check is part of the write, so an owner changed meanwhile is never overwritten. Returns `false` otherwise.
+    pub fn update_automation_definition_at_revision(
+        &self,
+        row: &AutomationRow,
+        revision: i64,
+    ) -> Result<bool, StoreError> {
+        self.write_definition(row, Some(revision))
+    }
+
+    fn write_definition(
+        &self,
+        row: &AutomationRow,
+        revision: Option<i64>,
+    ) -> Result<bool, StoreError> {
         let changed = self.lock().execute(
-            "UPDATE automations SET project_id = ?2, name = ?3, prompt = ?4, agent_kind = ?5, cadence = ?6, time = ?7, weekday = ?8, cron = ?9, zone = ?10, grace_minutes = ?11, enabled = ?12, destination = ?13, destination_workspace_id = ?14, destination_path = ?15, base_branch = ?16, extra_args = ?17, reuse_session = ?18, updated_at = ?19 WHERE id = ?1",
+            "UPDATE automations SET project_id = ?2, name = ?3, prompt = ?4, agent_kind = ?5, cadence = ?6, time = ?7, weekday = ?8, cron = ?9, zone = ?10, grace_minutes = ?11, enabled = ?12, destination = ?13, destination_workspace_id = ?14, destination_path = ?15, base_branch = ?16, extra_args = ?17, reuse_session = ?18, updated_at = ?19 WHERE id = ?1 AND (?20 IS NULL OR EXISTS (SELECT 1 FROM automation_owners WHERE automation_id = ?1 AND revision = ?20))",
             params![
                 row.id,
                 row.project_id,
@@ -212,7 +230,8 @@ impl Store {
                 row.base_branch,
                 row.extra_args,
                 i64::from(row.reuse_session),
-                row.updated_at
+                row.updated_at,
+                revision
             ],
         )?;
         Ok(changed > 0)

@@ -143,3 +143,155 @@ fn removing_an_automation_removes_its_owner() {
     assert_eq!(store.automation_owner(&row.id).unwrap(), None);
     assert!(store.automation_owners().unwrap().is_empty());
 }
+
+#[test]
+fn a_store_from_before_owners_is_upgraded_and_a_second_open_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite3");
+    drop(Store::open(&path).unwrap());
+    let id = new_id();
+    // The schema as it was before step 0120-202611291200: no owner tables, the step not recorded, one automation.
+    raw(
+        &path,
+        &format!(
+            "DROP TABLE automation_owners; DROP TABLE ssh_targets; DROP TABLE service_host; \
+             DELETE FROM store_migrations WHERE id = '0120-202611291200'; \
+             INSERT INTO automations (id, name, prompt, agent_kind, cadence, time, enabled, next_run_at, created_at, updated_at) \
+             VALUES ('{id}', 'Morning PRs', 'Summarise', 'claude', 'daily', '09:00', 1, 1000, 10, 10);"
+        ),
+    );
+
+    let store = Store::open(&path).unwrap();
+    let owner = store
+        .automation_owner(&id)
+        .unwrap()
+        .expect("adopted on upgrade");
+    assert_eq!(owner.host, OwnerHost::ThisHost);
+    assert_eq!(owner.revision, 1);
+    assert_eq!(owner.state, automation_owner_state::OWNED);
+    let host_id = store.service_host_id().unwrap();
+    assert_eq!(host_id.len(), 32);
+    assert_eq!(store.due_automations(2_000).unwrap().len(), 1);
+    drop(store);
+
+    let watcher = rusqlite::Connection::open(&path).unwrap();
+    let version = |connection: &rusqlite::Connection| -> i64 {
+        connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap()
+    };
+    let before = version(&watcher);
+    let again = Store::open(&path).unwrap();
+    assert_eq!(again.service_host_id().unwrap(), host_id);
+    drop(again);
+    assert_eq!(version(&watcher), before, "a second open writes nothing");
+}
+
+#[test]
+fn the_load_pass_waits_for_another_writer_instead_of_failing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite3");
+    let row = automation(None, "Morning PRs");
+    Store::open(&path).unwrap().insert_automation(&row).unwrap();
+    raw(&path, "DELETE FROM automation_owners");
+
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer
+        .execute_batch("BEGIN IMMEDIATE; UPDATE service_host SET host_id = host_id;")
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        writer.execute_batch("COMMIT;").unwrap();
+    });
+    let store = Store::open(&path).unwrap();
+    release.join().unwrap();
+    let owner = store.automation_owner(&row.id).unwrap();
+    assert_eq!(
+        owner.map(|owner| owner.state),
+        Some(automation_owner_state::OWNED.to_owned()),
+        "the load pass ran once the other writer committed"
+    );
+}
+
+#[test]
+fn a_run_record_and_a_claim_are_refused_once_the_automation_is_an_orphan() {
+    let store = Store::open_in_memory().unwrap();
+    let row = automation(None, "Morning PRs");
+    store.insert_automation(&row).unwrap();
+    let run = |number: i64| massorca_core_store::AutomationRunRow {
+        id: new_id(),
+        automation_id: row.id.clone(),
+        trigger: "manual".to_owned(),
+        scheduled_for: number,
+        occurrences: 1,
+        state: "skipped_unavailable".to_owned(),
+        created_at: number,
+        ..Default::default()
+    };
+    assert!(
+        !store
+            .insert_automation_run_if_owned(&mut run(1), None, Some(2))
+            .unwrap(),
+        "stale revision"
+    );
+    assert!(
+        store
+            .insert_automation_run_if_owned(&mut run(2), None, Some(1))
+            .unwrap()
+    );
+    assert!(
+        store
+            .insert_automation_run_if_owned(&mut run(3), None, None)
+            .unwrap()
+    );
+
+    store
+        .set_automation_owner(&row.id, &ssh("build-box", None))
+        .unwrap();
+    assert!(
+        !store
+            .insert_automation_run_if_owned(&mut run(4), None, None)
+            .unwrap()
+    );
+    let claimed = store
+        .claim_automation_runs(&row.id, 1_000, Some(2_000), Some(1_500), &mut [run(5)])
+        .unwrap();
+    assert!(!claimed, "an orphan is never claimed");
+    assert_eq!(
+        store.get_automation(&row.id).unwrap().unwrap().next_run_at,
+        Some(1_000)
+    );
+    assert_eq!(
+        store.list_automation_runs(&row.id, 10, None).unwrap().len(),
+        2
+    );
+}
+
+#[test]
+fn an_edit_with_a_revision_is_written_only_while_the_revision_holds() {
+    let store = Store::open_in_memory().unwrap();
+    let row = automation(None, "Morning PRs");
+    store.insert_automation(&row).unwrap();
+    let renamed = AutomationRow {
+        name: "Renamed".to_owned(),
+        ..row.clone()
+    };
+    assert!(
+        !store
+            .update_automation_definition_at_revision(&renamed, 2)
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_automation(&row.id).unwrap().unwrap().name,
+        "Morning PRs"
+    );
+    assert!(
+        store
+            .update_automation_definition_at_revision(&renamed, 1)
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_automation(&row.id).unwrap().unwrap().name,
+        "Renamed"
+    );
+}

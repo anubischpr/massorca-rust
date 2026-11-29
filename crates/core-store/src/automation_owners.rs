@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::error::StoreError;
 use crate::store::Store;
@@ -28,6 +28,8 @@ pub mod automation_owner_reason {
     pub const WORKSPACE_SPANS_HOSTS: &str = "workspace_spans_hosts";
     /// Its owner fields contradict each other.
     pub const OWNER_AMBIGUOUS: &str = "owner_ambiguous";
+    /// Its owner is an SSH target, and this service cannot run anything there yet (AUTO-09).
+    pub const SSH_RUNS_UNAVAILABLE: &str = "ssh_runs_unavailable";
 }
 
 const THIS_HOST: &str = "this_host";
@@ -184,15 +186,14 @@ fn classify(
                 }
                 Some(_) => {}
             }
-            if has_place {
-                // Projects live on this host, so an SSH owner with one would run across two hosts.
-                return orphan(
-                    next,
-                    automation_owner_state::ORPHAN,
-                    automation_owner_reason::WORKSPACE_SPANS_HOSTS,
-                );
-            }
-            next
+            // Until AUTO-09 nothing runs on an SSH target, so no SSH owner is runnable here. Projects live on this host,
+            // so one with a project or a destination would also run across two hosts.
+            let reason = if has_place {
+                automation_owner_reason::WORKSPACE_SPANS_HOSTS
+            } else {
+                automation_owner_reason::SSH_RUNS_UNAVAILABLE
+            };
+            orphan(next, automation_owner_state::ORPHAN, reason)
         }
     }
 }
@@ -300,7 +301,8 @@ impl Store {
     /// second pass writes none.
     pub fn classify_automation_owners(&self) -> Result<usize, StoreError> {
         let mut connection = self.lock();
-        let transaction = connection.transaction()?;
+        // Immediate: a read upgraded to a write skips the busy handler and fails at once when another writer holds it.
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let written = classify_all(&transaction)?;
         transaction.commit()?;
         Ok(written)
@@ -321,7 +323,8 @@ impl Store {
             OwnerHost::Unrecognised { kind } => (kind.clone(), None, None),
         };
         let mut connection = self.lock();
-        let transaction = connection.transaction()?;
+        // Immediate: a read upgraded to a write skips the busy handler and fails at once when another writer holds it.
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
             "UPDATE automation_owners SET host_kind = ?2, ssh_target = ?3, ssh_generation = ?4, revision = revision + 1 \
              WHERE automation_id = ?1 AND (host_kind IS NOT ?2 OR ssh_target IS NOT ?3 OR ssh_generation IS NOT ?4)",
