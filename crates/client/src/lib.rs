@@ -10,6 +10,7 @@ mod device_calls;
 mod device_name;
 mod error;
 mod extension_calls;
+mod file_calls;
 mod forward_calls;
 mod git_calls;
 mod handshake;
