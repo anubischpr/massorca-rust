@@ -238,7 +238,7 @@ fn rail_item(
         RailItem::Usage(position) => {
             let usage = &model.snapshot().usage[position];
             let popover = usage_popover_state(model, position);
-            let refreshing = model.usage_refreshing(usage.account.as_ref());
+            let refreshing = model.usage_refreshing(usage.refresh_params().as_ref());
             let focus = RingFocus {
                 ring: handle,
                 link: &state.usage_link,

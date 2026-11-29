@@ -3,7 +3,7 @@
 //! cannot report usage. Free of GPUI.
 
 use massorca_protocol::methods::usage::{
-    AccountUsage, Collection, UsageList, UsageState, UsageWindow, WindowKind,
+    AccountUsage, Collection, UsageList, UsageParams, UsageState, UsageWindow, WindowKind,
 };
 
 use super::agent_sessions::agent_of_kind;
@@ -218,6 +218,38 @@ fn placeholder(status: UsageStatus) -> UsageModel {
     UsageModel::new(Agent::Unknown, 1, status, String::new())
 }
 
+impl UsageModel {
+    /// What a refresh of this ring names: its account, or only its kind for a ring that is not one. `None` for a
+    /// placeholder, which names neither, so a refresh never reads every account (A104).
+    pub fn refresh_params(&self) -> Option<UsageParams> {
+        match (&self.account, kind_of_agent(self.agent)) {
+            (Some(account), _) => Some(UsageParams {
+                kind: Some(account.kind.clone()),
+                account: Some(account.account.clone()),
+            }),
+            (None, Some(kind)) => Some(UsageParams {
+                kind: Some(kind.to_owned()),
+                account: None,
+            }),
+            (None, None) => None,
+        }
+    }
+}
+
+/// The kind id the service names for an agent, or `None` for an agent the desktop has no kind for.
+fn kind_of_agent(agent: Agent) -> Option<&'static str> {
+    match agent {
+        Agent::Claude => Some("claude"),
+        Agent::Codex => Some("codex"),
+        Agent::Antigravity => Some("antigravity"),
+        Agent::GentleShell => Some("gentle-shell"),
+        Agent::Gemini => Some("gemini"),
+        Agent::OpenCode => Some("opencode"),
+        Agent::Cursor => Some("cursor"),
+        Agent::Unknown => None,
+    }
+}
+
 /// The colour slot of the `index`th ring, cycling through the six the core assigns.
 fn slot_for(index: usize) -> u8 {
     u8::try_from(index % USAGE_SLOTS + 1).unwrap_or(1)
@@ -392,5 +424,26 @@ mod tests {
         assert_eq!(ago_text(20_000), "just now");
         assert_eq!(ago_text(3 * 60_000), "3 min ago");
         assert_eq!(ago_text(5 * HOUR), "5 h ago");
+    }
+
+    #[test]
+    fn a_refresh_names_the_account_or_the_kind_and_a_placeholder_names_nothing() {
+        let claude = ring(&account("claude", "a-1", UsageState::Ok), 0, NOW);
+        assert_eq!(
+            claude.refresh_params(),
+            Some(UsageParams {
+                kind: Some("claude".into()),
+                account: Some("a-1".into()),
+            })
+        );
+        let kind_only = UsageModel::new(Agent::Codex, 1, UsageStatus::Unavailable, String::new());
+        assert_eq!(
+            kind_only.refresh_params(),
+            Some(UsageParams {
+                kind: Some("codex".into()),
+                account: None,
+            })
+        );
+        assert_eq!(placeholder(UsageStatus::Unavailable).refresh_params(), None);
     }
 }

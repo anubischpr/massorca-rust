@@ -26,7 +26,7 @@ use massorca_ui::tokens::{
 use massorca_ui::{IconName, TextStyled, Theme};
 
 use super::{Shell, change};
-use crate::model::shell::{UsageAccount, UsageModel, UsageStatus, UsageWindowLine};
+use crate::model::shell::{UsageModel, UsageStatus, UsageWindowLine};
 use crate::model::shell_state::ShellModel;
 
 /// The most bars a popover draws; the rest are counted on one line (A102).
@@ -460,7 +460,7 @@ fn refresh_button(
     shell: &WeakEntity<Shell>,
 ) -> impl IntoElement {
     let busy = refresh_busy(usage.status, refreshing);
-    let account = usage.account.clone();
+    let params = usage.refresh_params();
     let shell = shell.clone();
     let button = IconButton::new(
         SharedString::from(format!("usage-refresh-{position}")),
@@ -471,25 +471,14 @@ fn refresh_button(
     .loading(busy)
     .disabled(busy)
     .on_click(move |_, cx| {
-        let account = account.clone();
-        let _ = shell.update(cx, |shell, cx| shell.refresh_usage(account, cx));
+        let params = params.clone();
+        let _ = shell.update(cx, |shell, cx| shell.refresh_usage(params, cx));
     });
     TooltipTrigger::new(
         SharedString::from(format!("usage-refresh-tip-{position}")),
         REFRESH_LABEL,
         button,
     )
-}
-
-/// The account a refresh names: the ring's own, or every account for a ring that is not one (A104).
-fn refresh_params(account: Option<&UsageAccount>) -> UsageParams {
-    match account {
-        Some(account) => UsageParams {
-            kind: Some(account.kind.clone()),
-            account: Some(account.account.clone()),
-        },
-        None => UsageParams::default(),
-    }
 }
 
 /// Whether a ring's refresh button is busy: while its first reading loads, and while a refresh runs (A104).
@@ -506,19 +495,22 @@ fn footer_reading(checked: Option<String>, refreshing: bool) -> Option<String> {
 }
 
 impl Shell {
-    /// Asks the service to read a ring's account again, or every account for a ring that is not one. The ring stays busy
-    /// until the service answers, and the store takes the readings the answer carries (A104).
-    pub(super) fn refresh_usage(&mut self, account: Option<UsageAccount>, cx: &mut Context<Self>) {
+    /// Asks the service to read the params' accounts again. A ring that names nothing asks for nothing, so a refresh never
+    /// reads every account. The ring stays busy until the service answers, and the store takes the readings the answer
+    /// carries (A104).
+    pub(super) fn refresh_usage(&mut self, params: Option<UsageParams>, cx: &mut Context<Self>) {
+        let Some(params) = params else {
+            return;
+        };
         let Some(service) = self.service.clone() else {
             return;
         };
-        let params = refresh_params(account.as_ref());
-        self.model.start_usage_refresh(account.clone());
+        self.model.start_usage_refresh(params.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let _ = service.usage_refresh(params).await;
+            let _ = service.usage_refresh(params.clone()).await;
             let _ = this.update(cx, |shell, cx| {
-                shell.model.finish_usage_refresh(account.as_ref());
+                shell.model.finish_usage_refresh(&params);
                 cx.notify();
             });
         })
@@ -558,25 +550,6 @@ fn usage_reading(status: UsageStatus) -> UsageReading {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn account() -> UsageAccount {
-        UsageAccount {
-            kind: "claude".into(),
-            account: "a-1".into(),
-        }
-    }
-
-    #[test]
-    fn a_refresh_names_the_ring_account_and_a_ring_that_is_not_one_names_no_account() {
-        assert_eq!(
-            refresh_params(Some(&account())),
-            UsageParams {
-                kind: Some("claude".into()),
-                account: Some("a-1".into()),
-            }
-        );
-        assert_eq!(refresh_params(None), UsageParams::default());
-    }
 
     #[test]
     fn a_refresh_button_is_busy_while_the_first_reading_loads_or_a_refresh_runs() {

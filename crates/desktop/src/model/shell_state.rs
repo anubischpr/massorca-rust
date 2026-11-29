@@ -11,7 +11,9 @@ use super::preflight::PreflightNotice;
 use super::region_cycle::Zone;
 use super::regions::{Placement, Region, RegionState};
 use super::remote_sessions::{RemoteSessions, remote_row, session_tree_rows};
-use super::shell::{SessionRow, ShellSnapshot, UsageAccount, find_session};
+use massorca_protocol::methods::usage::UsageParams;
+
+use super::shell::{SessionRow, ShellSnapshot, find_session};
 use super::sidebar::{SidebarContent, TreeRow, sidebar_content};
 use super::status_items::{StatusItem, StatusItemVisibility};
 use super::teams::{TeamPage, TeamsSidebar, TeamsState, teams_sidebar};
@@ -59,7 +61,7 @@ pub struct ShellModel {
     usage_hover: Option<usize>,
     usage_panel_hover: bool,
     /// The usage refreshes the service has not answered yet, by the account each ring reads (`None` for a ring that is not one).
-    usage_refreshing: Vec<Option<UsageAccount>>,
+    usage_refreshing: Vec<UsageParams>,
     /// The Status bar items this window hides.
     status_items: StatusItemVisibility,
     /// The commands and workspaces the palette ran last, for its Recent rows.
@@ -574,24 +576,21 @@ impl ShellModel {
         self.usage_panel_hover = hovered;
     }
 
-    /// Whether a refresh of this ring's account is waiting for the service (A104).
-    pub fn usage_refreshing(&self, account: Option<&UsageAccount>) -> bool {
-        self.usage_refreshing
-            .iter()
-            .any(|pending| pending.as_ref() == account)
+    /// Whether a refresh the ring's params name is waiting for the service (A104). `None` is a ring that names nothing.
+    pub fn usage_refreshing(&self, params: Option<&UsageParams>) -> bool {
+        params.is_some_and(|params| self.usage_refreshing.contains(params))
     }
 
-    /// A refresh of this ring's account was asked for: the ring shows busy until the service answers (A104).
-    pub fn start_usage_refresh(&mut self, account: Option<UsageAccount>) {
-        if !self.usage_refreshing(account.as_ref()) {
-            self.usage_refreshing.push(account);
+    /// A refresh with these params was asked for: the ring shows busy until the service answers (A104).
+    pub fn start_usage_refresh(&mut self, params: UsageParams) {
+        if !self.usage_refreshing.contains(&params) {
+            self.usage_refreshing.push(params);
         }
     }
 
-    /// The service answered the refresh of this ring's account (A104).
-    pub fn finish_usage_refresh(&mut self, account: Option<&UsageAccount>) {
-        self.usage_refreshing
-            .retain(|pending| pending.as_ref() != account);
+    /// The service answered the refresh with these params (A104).
+    pub fn finish_usage_refresh(&mut self, params: &UsageParams) {
+        self.usage_refreshing.retain(|pending| pending != params);
     }
 
     /// After the tooltip delay: a ring still hovered opens its popover, replacing any other, unless it is already open
@@ -1031,5 +1030,24 @@ mod tests {
         assert_eq!(model.open_remote_session(), Some(("vps", "a1")));
         assert_eq!(model.snapshot().active_session.as_deref(), Some("a1"));
         assert!(matches!(model.canvas(), Canvas::Session(_)));
+    }
+
+    #[test]
+    fn a_kind_only_refresh_stays_busy_until_the_service_answers_for_that_kind() {
+        let mut model = shell(1440.0);
+        let kind = UsageParams {
+            kind: Some("codex".into()),
+            account: None,
+        };
+        let account = UsageParams {
+            kind: Some("codex".into()),
+            account: Some("a-2".into()),
+        };
+        model.start_usage_refresh(kind.clone());
+        assert!(model.usage_refreshing(Some(&kind)));
+        assert!(!model.usage_refreshing(Some(&account)));
+        assert!(!model.usage_refreshing(None));
+        model.finish_usage_refresh(&kind);
+        assert!(!model.usage_refreshing(Some(&kind)));
     }
 }
