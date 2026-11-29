@@ -1,11 +1,10 @@
-//! Element tests of the usage sidebar on the rail: a ring per account with a reading, the windows and the switch in its
-//! popover, the switch that turns usage on, the refresh that reads an account again, and the sentence for a service that
-//! cannot report usage. A scripted handle stands in for the service, so no window opens.
+//! Element tests of the usage sidebar on the rail: a ring per account with a reading and nothing to turn on, the windows in
+//! its popover, the refresh that reads an account again, and no ring for a host with usage off or without an account. A
+//! scripted handle stands in for the service, so no window opens.
 
-use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
-use massorca_protocol::methods::config::ConfigSet;
+use gpui::{TestAppContext, VisualTestContext};
 use massorca_protocol::methods::usage::{
-    AccountUsage, SETTING_ENABLED, UsageList, UsageParams, UsageState, UsageWindow, WindowKind,
+    AccountUsage, UsageList, UsageParams, UsageState, UsageWindow, WindowKind,
 };
 
 use super::service_tests::{Rig, click, draw, rig};
@@ -48,31 +47,6 @@ fn open_first_popover(cx: &mut VisualTestContext) {
     draw(cx);
 }
 
-/// Clicks the usage switch at the right end of its row, where the track is.
-fn click_usage_switch(cx: &mut VisualTestContext) {
-    draw(cx);
-    let bounds = cx
-        .debug_bounds("usage-switch")
-        .expect("the usage switch is drawn");
-    let track = point(
-        bounds.origin.x + bounds.size.width - px(8.),
-        bounds.center().y,
-    );
-    cx.simulate_click(track, Modifiers::default());
-    cx.run_until_parked();
-}
-
-/// Takes the `config.set` call the switch sends.
-fn expect_set_config(script: &mut Script) -> ConfigSet {
-    loop {
-        match script.next() {
-            Some(Command::SetConfig { params, .. }) => return params,
-            Some(_) => {}
-            None => panic!("a config.set call was expected"),
-        }
-    }
-}
-
 /// Takes the `usage.refresh` call the popover sends.
 fn expect_usage_refresh(script: &mut Script) -> UsageParams {
     loop {
@@ -85,7 +59,7 @@ fn expect_usage_refresh(script: &mut Script) -> UsageParams {
 }
 
 #[gpui::test]
-fn the_rail_draws_one_ring_per_account_with_a_reading(cx: &mut TestAppContext) {
+fn the_rail_shows_every_account_without_any_setting_to_turn_on(cx: &mut TestAppContext) {
     let (rig, cx) = rig(cx, &[("p1", "alpha")]);
     let usage = UsageList::on(vec![
         reading("claude", "a-1", "work", 62.0),
@@ -107,7 +81,7 @@ fn the_rail_draws_one_ring_per_account_with_a_reading(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_popover_lists_each_window_of_an_account_and_offers_the_switch(cx: &mut TestAppContext) {
+fn the_popover_lists_each_window_of_an_account_and_has_no_switch(cx: &mut TestAppContext) {
     let (rig, cx) = rig(cx, &[("p1", "alpha")]);
     offer_usage(
         &rig,
@@ -121,28 +95,23 @@ fn the_popover_lists_each_window_of_an_account_and_offers_the_switch(cx: &mut Te
         "the 5-hour window is listed"
     );
     assert!(
-        cx.debug_bounds("usage-switch").is_some(),
-        "the switch shows while usage is on"
+        cx.debug_bounds("usage-switch").is_none(),
+        "usage has no switch to turn it off"
     );
 }
 
 #[gpui::test]
-fn off_offers_a_switch_that_turns_usage_on(cx: &mut TestAppContext) {
-    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+fn a_host_with_usage_off_or_no_account_shows_no_ring(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
     offer_usage(&rig, cx, true, Some(UsageList::off()));
-    assert!(cx.debug_bounds("rail-usage-1").is_none(), "off is one ring");
-    open_first_popover(cx);
     assert!(
-        cx.debug_bounds("usage-headline").is_some(),
-        "the popover says why it is off"
+        cx.debug_bounds("rail-usage-0").is_none(),
+        "an older host with usage off shows no ring"
     );
-    click_usage_switch(cx);
-    let setting = expect_set_config(&mut rig.script);
-    assert_eq!(setting.key, SETTING_ENABLED);
-    assert_eq!(
-        setting.value.as_bool(),
-        Some(true),
-        "the switch turns usage on"
+    offer_usage(&rig, cx, true, Some(UsageList::on(Vec::new())));
+    assert!(
+        cx.debug_bounds("rail-usage-0").is_none(),
+        "a host with no agent account shows no ring"
     );
 }
 
@@ -178,9 +147,5 @@ fn a_service_without_usage_says_it_needs_a_newer_build(cx: &mut TestAppContext) 
     assert!(
         cx.debug_bounds("usage-headline").is_some(),
         "the sentence shows in the popover"
-    );
-    assert!(
-        cx.debug_bounds("usage-switch").is_none(),
-        "an older service offers no switch"
     );
 }

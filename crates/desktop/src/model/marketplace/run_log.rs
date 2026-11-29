@@ -6,17 +6,23 @@ use massorca_protocol::methods::extensions::{
 };
 
 /// The version a rollback restores: the version the newest run that worked replaced, when that run was an update or a
-/// rollback. An install or a removal since then leaves nothing kept, and a run that failed changed nothing.
+/// rollback. An install or a removal since then leaves nothing kept, and a run that failed changed nothing. A reinstall
+/// changes no package file, so it is skipped (decision 0155).
 #[must_use]
 pub fn kept_version(runs: &[ExtensionRun]) -> Option<String> {
     let newest = runs.iter().rev().find(|run| {
-        run.outcome == ExtensionRunOutcome::Ok && run.action != ExtensionRunAction::Unknown
+        run.outcome == ExtensionRunOutcome::Ok
+            && !matches!(
+                run.action,
+                ExtensionRunAction::Unknown | ExtensionRunAction::Reinstall
+            )
     })?;
     match newest.action {
         ExtensionRunAction::Update | ExtensionRunAction::Rollback => newest.from_version.clone(),
-        ExtensionRunAction::Install | ExtensionRunAction::Remove | ExtensionRunAction::Unknown => {
-            None
-        }
+        ExtensionRunAction::Install
+        | ExtensionRunAction::Remove
+        | ExtensionRunAction::Reinstall
+        | ExtensionRunAction::Unknown => None,
     }
 }
 
@@ -60,6 +66,7 @@ pub fn run_row(run: &ExtensionRun) -> RunRow {
             ExtensionRunAction::Update => "Updated",
             ExtensionRunAction::Rollback => "Rolled back",
             ExtensionRunAction::Remove => "Removed",
+            ExtensionRunAction::Reinstall => "Reinstalled",
             ExtensionRunAction::Unknown => "Other change",
         },
         versions: versions(run.from_version.as_deref(), run.to_version.as_deref()),
@@ -167,6 +174,28 @@ mod tests {
             Some("1.0.0"),
             Some("2.0.0"),
         )
+    }
+
+    fn reinstalled() -> ExtensionRun {
+        run(
+            ExtensionRunAction::Reinstall,
+            ExtensionRunOutcome::Ok,
+            Some("2.0.0"),
+            Some("2.0.0"),
+        )
+    }
+
+    #[test]
+    fn a_reinstall_after_an_update_keeps_the_version_that_update_replaced() {
+        assert_eq!(
+            kept_version(&[installed(), updated(), reinstalled()]),
+            Some("1.0.0".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_reinstall_is_shown_as_reinstalled() {
+        assert_eq!(run_row(&reinstalled()).action, "Reinstalled");
     }
 
     #[test]

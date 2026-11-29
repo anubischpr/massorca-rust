@@ -113,12 +113,12 @@ fn inspect_of_a_built_in_shows_its_install_verify_and_uninstall_commands() {
 #[test]
 fn inspect_of_codex_and_gentle_shell_shows_their_uninstall() {
     let host = Host::new();
-    // Codex uninstalls its npm package; Gentle Shell removes itself through its own CLI (decision 0164).
+    // Both uninstall their npm package; Gentle Shell's self-uninstall would delete its home (decision 0155).
     for (source, uninstall) in [
         ("catalogue:massorca.codex", "npm uninstall -g @openai/codex"),
         (
             "catalogue:massorca.gentle-shell",
-            "gentle-shell self-uninstall --yes",
+            "npm uninstall -g gentle-pi",
         ),
     ] {
         let text = stdout_text(&host.run(&["extension", "inspect", source]).success());

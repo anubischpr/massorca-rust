@@ -172,6 +172,19 @@ const GENERAL: &[RowSpec] = &[
         body: RowBody::WorkspaceFolder,
     },
     RowSpec {
+        label: "Workspace layout",
+        helper: "Where a project's workspaces go. Projects added later use it; existing projects keep their folder.",
+        body: RowBody::Setting(Live::Choice {
+            key: "workspaces.layout",
+            options: &[
+                ("in_project", "Inside the project, in .worktrees"),
+                ("nested", "In a folder named after the project"),
+                ("flat", "Directly in the workspace folder"),
+            ],
+            action: None,
+        }),
+    },
+    RowSpec {
         label: "Editor defaults",
         helper: "The editor that opens a workspace, and its defaults.",
         body: RowBody::Planned(Planned::Action("Choose")),
@@ -787,9 +800,33 @@ mod tests {
             "voice.dictation",
             "privacy.telemetry",
             "advanced.enabled",
+            "workspaces.layout",
         ] {
             assert_eq!(keys.iter().filter(|held| **held == key).count(), 1, "{key}");
         }
+    }
+
+    #[test]
+    fn the_layout_row_offers_inside_the_project_then_nested_then_flat() {
+        let options = rows(SettingsSection::General)
+            .iter()
+            .find_map(|row| match row.body {
+                RowBody::Setting(Live::Choice {
+                    key: "workspaces.layout",
+                    options,
+                    ..
+                }) => Some(options),
+                _ => None,
+            })
+            .expect("the layout row");
+        assert_eq!(
+            options,
+            &[
+                ("in_project", "Inside the project, in .worktrees"),
+                ("nested", "In a folder named after the project"),
+                ("flat", "Directly in the workspace folder"),
+            ]
+        );
     }
 
     #[test]

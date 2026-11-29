@@ -43,6 +43,7 @@ fn sample_project_json() -> Value {
 
 fn sample_workspace() -> workspaces::Workspace {
     workspaces::Workspace {
+        startup_agent: None,
         in_place: false,
         id: "w-1".to_owned(),
         project_id: "p-1".to_owned(),
@@ -353,6 +354,7 @@ fn project_ref_uses_the_project_key() {
 fn workspace_create_params_omit_unset_options_but_always_write_existing_branch() {
     assert_wire(
         &workspaces::WorkspaceCreateParams {
+            startup_agent: None,
             in_place: false,
             project: "app".to_owned(),
             name: "feat-x".to_owned(),
@@ -381,6 +383,7 @@ fn workspace_create_params_without_a_name_decode_as_a_blank_name() {
 fn workspace_create_params_write_refresh_base_only_when_it_is_set() {
     assert_wire(
         &workspaces::WorkspaceCreateParams {
+            startup_agent: None,
             in_place: false,
             project: "app".to_owned(),
             name: "feat-x".to_owned(),
@@ -417,6 +420,7 @@ fn workspace_create_params_default_existing_branch_to_false() {
 fn workspace_create_params_write_in_place_only_when_it_is_set() {
     assert_wire(
         &workspaces::WorkspaceCreateParams {
+            startup_agent: None,
             project: "app".to_owned(),
             name: String::new(),
             branch: None,

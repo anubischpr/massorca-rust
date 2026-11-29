@@ -85,6 +85,7 @@ fn chat_error_codes_match_the_wire_contract() {
 fn the_chat_start_carries_the_agent_start_fields_at_the_top_level() {
     let params = AgentChatStartParams {
         start: AgentStartParams {
+            account: None,
             workspace: Some("w-1".to_owned()),
             kind: "claude".to_owned(),
             prompt: Some("fix the build".to_owned()),

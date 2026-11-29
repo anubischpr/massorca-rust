@@ -21,6 +21,7 @@ use massorca_protocol::methods::agents::{
     CredentialFile, CredentialsImported, CredentialsRemoved, CredentialsShown, ImportedFile,
 };
 use serde_json::{Value, json};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::catalog::Catalog;
 use crate::kind::{KindDecl, valid_id};
@@ -121,6 +122,7 @@ fn source_files(decl: &KindDecl, from: ImportFrom<'_>) -> Result<Vec<SourceFile>
         })?;
     match from {
         ImportFrom::Folder(from) => {
+            refuse_network_path(from).map_err(invalid)?;
             if !from.is_absolute() {
                 return Err(invalid(format!(
                     "the source {} is not an absolute path",
@@ -651,6 +653,113 @@ pub fn usable_account_home(
     Ok((home_state(&home)? == HomeState::Directory).then_some(home))
 }
 
+/// The contents of the account's credential file (decision 0176): the first required file the kind declares. The
+/// checks are those of [`show_account`] and launch: a valid kind and account id, `<profile>/agents` and
+/// `accounts/<kind>` plain directories and the home a plain directory ([`usable_account_home`]). Then those directories
+/// are held ([`hold_account_chain`]: checked again and, on Windows, pinned) while the file, a regular file opened
+/// without following a link, at most [`MAX_FILE_BYTES`], is read exactly ([`read_exact_capped`]). The caller holds
+/// [`lock_homes`]. The returned bytes are zeroed when dropped; an error names the file and why, never anything read.
+pub(crate) fn read_account_credential(
+    profile_dir: &Path,
+    packages: &dyn KindPackages,
+    kind: &str,
+    account: &str,
+) -> Result<Zeroizing<Vec<u8>>, AgentError> {
+    let decl = declared(profile_dir, packages, kind)?;
+    let name = decl
+        .credentials
+        .as_ref()
+        .and_then(|credentials| {
+            credentials
+                .files
+                .iter()
+                .find(|name| credentials.required(name))
+        })
+        .ok_or_else(|| {
+            AgentError::new(
+                codes::AGENT_CREDENTIALS_UNSUPPORTED,
+                format!("agent kind {kind} declares no credential file"),
+            )
+        })?;
+    let home = usable_account_home(profile_dir, &decl.id, account)?.ok_or_else(|| {
+        invalid(format!(
+            "account {account} of agent kind {kind} has no credential home"
+        ))
+    })?;
+    #[cfg(test)]
+    tests::run_credential_seam(tests::Seam::Checked, &home);
+    let _held = hold_account_chain(profile_dir, &decl.id, &home)?;
+    #[cfg(test)]
+    tests::run_credential_seam(tests::Seam::Held, &home);
+    read_exact_capped(&home.join(name), MAX_FILE_BYTES).map_err(|reason| {
+        invalid(format!(
+            "the credential file {name} of account {account} of agent kind {kind} cannot be used: {reason}"
+        ))
+    })
+}
+
+/// Holds `<profile>/agents`, `accounts/<kind>` and the account `home` while a credential file is read (decision 0176):
+/// each is checked again to be a plain directory and, on Windows, pinned as [`root_dir`] pins the directories it
+/// writes in, so none can be renamed or swapped for a junction until the returned guards drop. Elsewhere the checks
+/// stand alone, and the read's no-follow open guards the file itself.
+fn hold_account_chain(profile_dir: &Path, kind: &str, home: &Path) -> Result<Pins, AgentError> {
+    let mut dirs = dir_chain(profile_dir, &["accounts", kind]);
+    dirs.push(home.to_path_buf());
+    #[cfg(windows)]
+    let mut held = Pins::new();
+    #[cfg(not(windows))]
+    let held = Pins::new();
+    for dir in &dirs {
+        #[cfg(windows)]
+        held.push(hold_plain_dir(dir, "read")?);
+        #[cfg(not(windows))]
+        hold_plain_dir(dir, "read")?;
+    }
+    Ok(held)
+}
+
+/// Refuses `dir` with `agent.credentials_invalid` unless it is a plain directory, never a link (`through` names what
+/// is never done through one); on Windows, pins it and returns the pin.
+#[cfg(windows)]
+fn hold_plain_dir(dir: &Path, through: &str) -> Result<massorca_profile::PinnedDir, AgentError> {
+    check_plain_dir(dir, through)?;
+    pin(dir)
+}
+
+/// Refuses `dir` with `agent.credentials_invalid` unless it is a plain directory, never a link.
+#[cfg(not(windows))]
+fn hold_plain_dir(dir: &Path, through: &str) -> Result<(), AgentError> {
+    check_plain_dir(dir, through)
+}
+
+fn check_plain_dir(dir: &Path, through: &str) -> Result<(), AgentError> {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|error| internal("read the credential homes directory", &error))?;
+    if is_link(&meta) || !meta.is_dir() {
+        return Err(invalid(format!(
+            "{} is not a plain directory; credential homes are never {through} through a link",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// The refusal of a credential file that is not UTF-8 text; it names nothing of the contents.
+pub(crate) fn not_text(kind: &str, account: &str) -> AgentError {
+    invalid(format!(
+        "the credential file of account {account} of agent kind {kind} cannot be used: not text"
+    ))
+}
+
+/// The declaration of a known, valid kind: `agent.kind_not_found` or `agent.credentials_unsupported` otherwise.
+pub(crate) fn declared_kind(
+    profile_dir: &Path,
+    packages: &dyn KindPackages,
+    kind: &str,
+) -> Result<KindDecl, AgentError> {
+    declared(profile_dir, packages, kind)
+}
+
 /// Creates an empty, owner-only home for a new account, so a sign-in can write into it (decision 0059). The caller holds
 /// [`lock_homes`].
 pub(crate) fn create_account_home(
@@ -822,16 +931,10 @@ fn root_dir(profile_dir: &Path, chain: &[&str]) -> Result<(PathBuf, Pins), Agent
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(internal("create the credential homes directory", &error)),
         }
-        let meta = fs::symlink_metadata(dir)
-            .map_err(|error| internal("read the credential homes directory", &error))?;
-        if is_link(&meta) || !meta.is_dir() {
-            return Err(invalid(format!(
-                "{} is not a plain directory; credential homes are never written through a link",
-                dir.display()
-            )));
-        }
         #[cfg(windows)]
-        let pinned = pin(dir)?;
+        let pinned = hold_plain_dir(dir, "written")?;
+        #[cfg(not(windows))]
+        hold_plain_dir(dir, "written")?;
         // A directory made before this service restricted it keeps its inherited access, and one an elevated run
         // made is owned by Administrators; restrict it now, which also makes the user its owner, so no other user can
         // replace an entry in it and a non-elevated run accepts it later.
@@ -1005,6 +1108,44 @@ fn read_source(path: &Path) -> Result<Vec<u8>, String> {
 
 /// [`read_source`] with its own cap: the state file's source may be larger (decision 0099).
 pub(crate) fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let (file, _len) = open_capped(path, cap)?;
+    let mut bytes = Vec::new();
+    file.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| UNREADABLE.to_owned())?;
+    if bytes.len() as u64 > cap {
+        return Err(too_large(cap));
+    }
+    Ok(bytes)
+}
+
+/// A credential file read exactly (decision 0176): [`open_capped`]'s checks, then exactly the size the opened handle
+/// reports, read into one zeroed buffer of that size, then a check that nothing follows. Nothing passes through a
+/// buffer of std's own, so no copy of the contents is left anywhere when the result drops. A file that changes size
+/// while it is read is refused.
+pub(crate) fn read_exact_capped(path: &Path, cap: u64) -> Result<Zeroizing<Vec<u8>>, String> {
+    let (mut file, len) = open_capped(path, cap)?;
+    let len = usize::try_from(len).map_err(|_| too_large(cap))?;
+    let mut bytes = Zeroizing::new(vec![0; len]);
+    file.read_exact(&mut bytes)
+        .map_err(|_| CHANGED_WHILE_READ.to_owned())?;
+    let mut probe = [0_u8; 1];
+    let after = file.read(&mut probe);
+    probe.zeroize();
+    match after {
+        Ok(0) => Ok(bytes),
+        Ok(_) => Err(CHANGED_WHILE_READ.to_owned()),
+        Err(_) => Err(UNREADABLE.to_owned()),
+    }
+}
+
+/// The reason of a file whose size changed while it was read.
+const CHANGED_WHILE_READ: &str = "changed while it was read";
+
+/// Opens `path` for reading when it is a regular file, at most `cap` bytes, with no link followed: checked before the
+/// open, opened without following a final link, and checked again through the handle, which must be the same file.
+/// Returns the handle and the size it reports.
+fn open_capped(path: &Path, cap: u64) -> Result<(File, u64), String> {
     let before = match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(MISSING.to_owned()),
         Err(_) => return Err(UNREADABLE.to_owned()),
@@ -1020,14 +1161,7 @@ pub(crate) fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
     if after.len() > cap {
         return Err(too_large(cap));
     }
-    let mut bytes = Vec::new();
-    file.take(cap + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| UNREADABLE.to_owned())?;
-    if bytes.len() as u64 > cap {
-        return Err(too_large(cap));
-    }
-    Ok(bytes)
+    Ok((file, after.len()))
 }
 
 /// The reason of a file over `cap`: `larger than 1 MiB`, `larger than 16 MiB`, or a byte count.
@@ -1064,6 +1198,33 @@ fn missing_entry(file: &SourceFile) -> Value {
         }
         None => json!({ "name": file.name, "reason": MISSING }),
     }
+}
+
+/// Refuses, on Windows, a source on another machine or a device: a UNC path (`\\server\share`, `\\?\UNC\...`) or a
+/// device path (`\\.\...`), judged from the text alone, before anything touches the path. Only a local verbatim path
+/// (`\\?\C:\...`) among those starting with `\\` passes.
+pub(crate) fn refuse_network_path(path: &Path) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let text = path
+        .as_os_str()
+        .to_string_lossy()
+        .replace('/', r"\")
+        .to_ascii_uppercase();
+    // A verbatim path passes only as `\\?\X:\...`; `\\?\UNC\`, `\\?\GLOBALROOT\` and the like do not.
+    let local_verbatim = text.strip_prefix(r"\\?\").is_some_and(|rest| {
+        let bytes = rest.as_bytes();
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+    });
+    let network = text.starts_with(r"\\") && !local_verbatim;
+    if network {
+        return Err(format!(
+            "{} is a network or device path; import only from a folder on this computer",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Whether an import would accept the file at `path`, at most `cap` bytes, judged from its metadata alone, without
@@ -1176,7 +1337,7 @@ fn check_staging(dir: &Path) -> Result<(), AgentError> {
 /// A new directory that only its owner can reach: `0700` on Unix; on Windows created with a protected owner-only DACL
 /// (the owner and SYSTEM), since the profile directory keeps its inherited access (0004). Its files inherit it.
 /// Creating fails when anything is at the path, so no link is followed.
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -1367,6 +1528,45 @@ mod tests {
         /// home is written and swapped in. Never compiled outside tests.
         static AFTER_ACCESS_CHANGE: std::cell::RefCell<Option<Hook>> =
             std::cell::RefCell::new(None);
+    }
+
+    /// Where a credential read stops for [`CREDENTIAL_SEAM`] (decision 0176).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Seam {
+        /// The chain and the home passed their first checks; nothing is held yet.
+        Checked,
+        /// The chain and the home are held; the file is not opened yet.
+        Held,
+    }
+
+    /// A hook the credential read seam runs with the stop and the account home.
+    type SeamHook = Box<dyn FnMut(Seam, &Path)>;
+
+    thread_local! {
+        /// Test-only seam inside a credential read, so a test can swap a directory between its steps. Never compiled
+        /// outside tests.
+        static CREDENTIAL_SEAM: std::cell::RefCell<Option<SeamHook>> =
+            std::cell::RefCell::new(None);
+    }
+
+    pub(super) fn run_credential_seam(seam: Seam, home: &Path) {
+        CREDENTIAL_SEAM.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook(seam, home);
+            }
+        });
+    }
+
+    /// Runs `hook` at every credential read seam of this thread until the returned guard drops.
+    fn on_credential_seam(hook: impl FnMut(Seam, &Path) + 'static) -> impl Drop {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                CREDENTIAL_SEAM.with(|seam| *seam.borrow_mut() = None);
+            }
+        }
+        CREDENTIAL_SEAM.with(|seam| *seam.borrow_mut() = Some(Box::new(hook)));
+        Clear
     }
 
     pub(super) fn run_after_access_change(agents: &Path) {
@@ -2434,5 +2634,266 @@ mod tests {
             assert_eq!(error.code, codes::AGENT_CREDENTIALS_INVALID, "{bad}");
         }
         assert!(!paths::agents_dir(profile).join("accounts").exists());
+    }
+
+    // The read behind `Agents::with_account_credential` (decision 0176): the same refusals as showing an account.
+
+    fn read_credential(fixture: &Fixture, account: &str) -> Result<Vec<u8>, AgentError> {
+        read_account_credential(fixture.profile.path(), &BuiltInPackages, "fake", account)
+            .map(|bytes| bytes.to_vec())
+    }
+
+    /// A fixture with kind `fake` declaring `token.json` (required) and `extra.json` (optional), and `ACCOUNT` imported.
+    fn credential_fixture() -> Fixture {
+        let fixture = Fixture::new(&["token.json"]);
+        fixture.declare(json!({
+            "home_env": "FAKE_AGENT_HOME",
+            "files": ["extra.json", "token.json"],
+            "optional": ["extra.json"]
+        }));
+        fixture.source_file("token.json", FAKE_TOKEN.as_bytes());
+        fixture.source_file("extra.json", b"{}");
+        import_account(
+            fixture.profile.path(),
+            "fake",
+            ACCOUNT,
+            fixture.source.path(),
+        )
+        .unwrap();
+        fixture
+    }
+
+    #[test]
+    fn the_credential_read_returns_the_first_required_file() {
+        let fixture = credential_fixture();
+        assert_eq!(
+            read_credential(&fixture, ACCOUNT).unwrap(),
+            FAKE_TOKEN.as_bytes()
+        );
+    }
+
+    #[test]
+    fn the_credential_read_refuses_a_missing_home_file_or_directory_in_its_place() {
+        let fixture = credential_fixture();
+        let error = read_credential(&fixture, OTHER_ACCOUNT).unwrap_err();
+        assert_eq!(error.code, codes::AGENT_CREDENTIALS_INVALID);
+        let token = account_home(&fixture, ACCOUNT).join("token.json");
+        fs::remove_file(&token).unwrap();
+        let error = read_credential(&fixture, ACCOUNT).unwrap_err();
+        assert_eq!(error.code, codes::AGENT_CREDENTIALS_INVALID);
+        assert!(error.message.contains("missing"), "{}", error.message);
+        fs::create_dir(&token).unwrap();
+        let error = read_credential(&fixture, ACCOUNT).unwrap_err();
+        assert!(error.message.contains("a directory"), "{}", error.message);
+    }
+
+    #[test]
+    fn the_credential_read_refuses_a_file_over_the_cap() {
+        let fixture = credential_fixture();
+        let token = account_home(&fixture, ACCOUNT).join("token.json");
+        fs::write(
+            &token,
+            vec![b'x'; usize::try_from(MAX_FILE_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        let error = read_credential(&fixture, ACCOUNT).unwrap_err();
+        assert_eq!(error.code, codes::AGENT_CREDENTIALS_INVALID);
+        assert!(!error.message.contains("xxx"), "{}", error.message);
+    }
+
+    #[test]
+    fn the_credential_read_refuses_a_linked_agents_accounts_or_kind_directory() {
+        for linked in ["agents", "accounts", "kind"] {
+            let fixture = credential_fixture();
+            let agents = paths::agents_dir(fixture.profile.path());
+            let real = match linked {
+                "agents" => agents.clone(),
+                "accounts" => agents.join("accounts"),
+                _ => agents.join("accounts").join("fake"),
+            };
+            // Move the real tree into the link target, so a followed link would find the token.
+            let elsewhere = tempfile::tempdir().unwrap();
+            let target = elsewhere.path().join("moved");
+            fs::rename(&real, &target).unwrap();
+            link_dir(&target, &real);
+            let error = read_credential(&fixture, ACCOUNT).unwrap_err();
+            // A linked `agents` also hides the profile's kinds, which may refuse the kind before its home is reached.
+            let refused = error.code == codes::AGENT_CREDENTIALS_INVALID
+                || (linked == "agents" && error.code == codes::AGENT_KIND_NOT_FOUND);
+            assert!(refused, "{linked}: {} {}", error.code, error.message);
+            assert!(!error.message.contains("\"fake\""), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn the_credential_read_refuses_a_linked_account_home() {
+        let fixture = credential_fixture();
+        let home = account_home(&fixture, ACCOUNT);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join("home");
+        fs::rename(&home, &target).unwrap();
+        link_dir(&target, &home);
+        let error = read_credential(&fixture, ACCOUNT).unwrap_err();
+        assert_eq!(
+            error.code,
+            codes::AGENT_CREDENTIALS_INVALID,
+            "{}",
+            error.message
+        );
+        assert!(
+            target.join("token.json").exists(),
+            "the link target is untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_credential_read_never_follows_a_linked_credential_file() {
+        use std::os::unix::fs::symlink;
+        let fixture = credential_fixture();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("real.json"), FAKE_TOKEN).unwrap();
+        let token = account_home(&fixture, ACCOUNT).join("token.json");
+        fs::remove_file(&token).unwrap();
+        symlink(elsewhere.path().join("real.json"), &token).unwrap();
+        let error = read_credential(&fixture, ACCOUNT).unwrap_err();
+        assert_eq!(error.code, codes::AGENT_CREDENTIALS_INVALID);
+        assert!(error.message.contains("a link"), "{}", error.message);
+    }
+
+    /// A file symlink needs Developer Mode or a privilege on Windows; without it the test says so and passes.
+    #[cfg(windows)]
+    #[test]
+    #[expect(
+        clippy::print_stderr,
+        reason = "a skipped test must name why it skipped"
+    )]
+    fn the_credential_read_never_follows_a_linked_credential_file_when_one_can_be_made() {
+        let fixture = credential_fixture();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("real.json"), FAKE_TOKEN).unwrap();
+        let token = account_home(&fixture, ACCOUNT).join("token.json");
+        fs::remove_file(&token).unwrap();
+        if let Err(error) =
+            std::os::windows::fs::symlink_file(elsewhere.path().join("real.json"), &token)
+        {
+            eprintln!("skipped: symbolic links cannot be made here ({error})");
+            return;
+        }
+        let error = read_credential(&fixture, ACCOUNT).unwrap_err();
+        assert_eq!(error.code, codes::AGENT_CREDENTIALS_INVALID);
+        assert!(error.message.contains("a link"), "{}", error.message);
+    }
+
+    #[test]
+    fn the_credential_read_refuses_an_escaping_account_or_file_name() {
+        let fixture = credential_fixture();
+        for bad in ["../escape", "..", ".hidden", "not-a-uuid"] {
+            let error = read_credential(&fixture, bad).unwrap_err();
+            assert_eq!(error.code, codes::AGENT_CREDENTIALS_INVALID, "{bad}");
+        }
+        // A declaration naming a path instead of a file name makes the kind invalid, so nothing is read.
+        fs::write(
+            paths::agents_dir(fixture.profile.path())
+                .join("accounts")
+                .join("token.json"),
+            FAKE_TOKEN,
+        )
+        .unwrap();
+        fixture.declare(json!({ "home_env": "FAKE_AGENT_HOME", "files": ["../token.json"] }));
+        let error = read_credential(&fixture, ACCOUNT).unwrap_err();
+        assert_eq!(
+            error.code,
+            codes::AGENT_CREDENTIALS_UNSUPPORTED,
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn the_credential_read_refuses_a_kind_without_credentials_or_unknown() {
+        let fixture = credential_fixture();
+        fixture.declare(json!(null));
+        let error = read_credential(&fixture, ACCOUNT).unwrap_err();
+        assert_eq!(
+            error.code,
+            codes::AGENT_CREDENTIALS_UNSUPPORTED,
+            "{}",
+            error.message
+        );
+        let error =
+            read_account_credential(fixture.profile.path(), &BuiltInPackages, "nope", ACCOUNT)
+                .unwrap_err();
+        assert_eq!(error.code, codes::AGENT_KIND_NOT_FOUND);
+    }
+
+    #[test]
+    fn a_directory_swapped_for_a_link_after_the_checks_is_refused() {
+        for swapped in ["home", "kind"] {
+            let fixture = credential_fixture();
+            let home = account_home(&fixture, ACCOUNT);
+            let dir = if swapped == "home" {
+                home.clone()
+            } else {
+                home.parent().unwrap().to_path_buf()
+            };
+            let elsewhere = tempfile::tempdir().unwrap();
+            let target = elsewhere.path().join("moved");
+            let (moved_dir, moved_to) = (dir.clone(), target.clone());
+            // The swap lands after every first check passed, the moment a check-then-read race would use.
+            let _seam = on_credential_seam(move |seam, _home| {
+                if seam == Seam::Checked {
+                    fs::rename(&moved_dir, &moved_to).unwrap();
+                    link_dir(&moved_to, &moved_dir);
+                }
+            });
+            let error = read_credential(&fixture, ACCOUNT).unwrap_err();
+            assert_eq!(
+                error.code,
+                codes::AGENT_CREDENTIALS_INVALID,
+                "{swapped}: {}",
+                error.message
+            );
+            assert!(!error.message.contains("\"fake\""), "{}", error.message);
+        }
+    }
+
+    /// On Windows the held directories are pinned: nobody can move one away while the file is read.
+    #[cfg(windows)]
+    #[test]
+    fn the_held_directories_cannot_be_moved_while_the_file_is_read() {
+        let fixture = credential_fixture();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let away = elsewhere.path().join("away");
+        let moved: std::rc::Rc<std::cell::RefCell<Vec<bool>>> = std::rc::Rc::default();
+        let record = std::rc::Rc::clone(&moved);
+        let _seam = on_credential_seam(move |seam, home| {
+            if seam == Seam::Held {
+                let kind_dir = home.parent().unwrap();
+                let agents = kind_dir.parent().unwrap().parent().unwrap();
+                for dir in [home, kind_dir, agents] {
+                    record.borrow_mut().push(fs::rename(dir, &away).is_ok());
+                }
+            }
+        });
+        assert_eq!(
+            read_credential(&fixture, ACCOUNT).unwrap(),
+            FAKE_TOKEN.as_bytes()
+        );
+        assert_eq!(
+            *moved.borrow(),
+            [false, false, false],
+            "every move was refused"
+        );
+    }
+
+    #[test]
+    fn an_exact_read_returns_the_whole_file_and_nothing_more() {
+        let fixture = credential_fixture();
+        let token = account_home(&fixture, ACCOUNT).join("token.json");
+        for content in [&b""[..], b"x", &[b'y'; 4097][..]] {
+            fs::write(&token, content).unwrap();
+            assert_eq!(read_credential(&fixture, ACCOUNT).unwrap(), content);
+        }
     }
 }

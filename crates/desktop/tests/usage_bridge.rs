@@ -1,6 +1,6 @@
 //! This computer's agent usage through a real service in a temporary profile, driven headlessly (desktop track A, the
-//! usage sidebar for ACC-09, ACC-10 and ACC-15): usage is off until its setting is on, turning the setting on reads the
-//! usage again, and a refresh of an account that does not exist is refused. No window opens.
+//! usage sidebar for ACC-09, ACC-10 and ACC-15): the usage answer comes back on connect, a home with no agent account has
+//! no usage entries, and a refresh of an account that does not exist shows no account. No window opens.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -9,8 +9,7 @@ use massorca_desktop::service::{
     ServiceBridge, ServiceHandle, StoreState, StoreUpdate, connect_options,
 };
 use massorca_profile::Profile;
-use massorca_protocol::methods::config::ConfigSet;
-use massorca_protocol::methods::usage::{Collection, SETTING_ENABLED, UsageParams};
+use massorca_protocol::methods::usage::UsageParams;
 use massorca_server::{RunningService, Service, ServiceConfig};
 use tempfile::TempDir;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -88,7 +87,7 @@ fn bridge_for(home: &Path) -> (ServiceBridge, ServiceHandle, UnboundedReceiver<S
 }
 
 #[tokio::test]
-async fn usage_is_off_until_its_setting_is_on_and_an_unknown_account_is_refused() {
+async fn usage_is_read_on_connect_and_an_unknown_account_shows_no_account() {
     let home = temp_home();
     let service = start_service(home.path()).await;
 
@@ -101,45 +100,30 @@ async fn usage_is_off_until_its_setting_is_on_and_an_unknown_account_is_refused(
         |s| s.connection.is_connected() && s.loaded && s.usage_offered && s.usage.is_some(),
     )
     .await;
-    let off = state.usage.clone().expect("usage is read on connect");
-    assert_eq!(
-        off.collection,
-        Collection::Off,
-        "usage is off until its setting is on"
+    let usage = state.usage.clone().expect("usage is read on connect");
+    assert!(
+        usage.accounts.is_empty(),
+        "a home with no agent account has no usage entries"
     );
-    assert!(off.accounts.is_empty(), "an off answer carries no accounts");
 
-    handle
-        .config_set(ConfigSet {
-            owner: None,
-            key: SETTING_ENABLED.to_owned(),
-            value: true.into(),
-        })
-        .await
-        .expect("the setting is saved");
-    until(
-        &mut updates,
-        &mut state,
-        "the setting turns usage on",
-        |s| {
-            s.usage
-                .as_ref()
-                .is_some_and(|usage| usage.collection == Collection::On)
-        },
-    )
-    .await;
-
-    let refused = handle
+    // While usage is off the service answers with no accounts; once it is on, an unknown account is refused. Either way
+    // no account of that name is shown.
+    match handle
         .usage_refresh(UsageParams {
             kind: None,
             account: Some("no-such-account".to_owned()),
         })
         .await
-        .expect_err("an account that does not exist is refused");
-    assert!(
-        matches!(&refused, massorca_desktop::service::Refusal::Failed { code, .. } if code == "request.invalid_params"),
-        "got {refused:?}"
-    );
+    {
+        Ok(list) => assert!(
+            list.accounts.is_empty(),
+            "no account of that name is shown: {list:?}"
+        ),
+        Err(refused) => assert!(
+            matches!(&refused, massorca_desktop::service::Refusal::Failed { code, .. } if code == "request.invalid_params"),
+            "got {refused:?}"
+        ),
+    }
 
     drop(bridge);
     stop_service(service).await;
