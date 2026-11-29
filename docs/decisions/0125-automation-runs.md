@@ -102,3 +102,52 @@ the timer, the claim and the sweep at start.
   retention (AUTO-10). Destinations, per-run worktrees and folding repeated `skipped_unavailable` rows (AUTO-02) are
   decision 0127.
 - Token usage (no session reports it) and the plain-text output snapshot beyond the result text.
+
+## Amendment: host ownership, fencing and orphans (AUTO-08, 2026-11-29)
+
+The Teams decision block is full, so AUTO-08 is recorded here. It refines D1: the service that keeps an automation
+still runs it, and each automation now also names the one host it runs on.
+
+- A1 Owner. An owner is the authority, the keeping service's host id (a random id the store creates once and keeps
+  across opens), plus a host selector: this host, or an SSH target by its stable id with the registration generation
+  the owner was captured at. A revision rises each time the owner changes or is adopted again. The desktop has no
+  authority of its own, since the core always runs as a service (D1); a paired client sees the service's host id.
+- A2 Store. One file step, `0120-202611291200_automation_owners`: `service_host` (the host id), `ssh_targets` (id,
+  generation, registered) and `automation_owners` (one row per automation, removed with it, with the host selector,
+  the revision, the state `owned`, `orphan` or `ambiguous`, and the reason). `host_kind` has no CHECK, so a kind another
+  build wrote reads as ambiguous instead of failing the open. A new automation is owned by this host at revision 1.
+- A3 Load pass. Each store open classifies every owner in one transaction and writes only what changed, so a second
+  pass writes nothing. A row without an owner (stored before AUTO-08) is adopted as this host's. An SSH owner captured
+  before generations gets the live target's generation stamped and its revision raised. Then: target not registered is
+  an orphan `ssh_target_removed`; another generation is an orphan `ssh_generation_changed`; an SSH owner whose project or
+  destination workspace lives on this host is an orphan `workspace_spans_hosts`; fields that contradict each other
+  (an SSH kind without a target, this host with a target, an unknown kind) are `ambiguous`. A registry change and an
+  edit run the same pass.
+- A4 Re-adoption. Registering a removed SSH target again under the same id moves it to the next generation and rewrites
+  the generation of the owners captured at an older one, raising their revision. Runs belong to their automation, so
+  they move with it. A target registered again while live keeps its generation.
+- A5 Never run blindly. The timer only reads owned automations. `automation.run_now` refuses an orphan before anything is
+  recorded: `automation.ssh_target_removed`, `automation.fencing_required` (generation changed or ambiguous) or
+  `automation.destination_invalid` (spans two hosts). An orphan may still be edited, enabled, disabled or removed.
+- A6 Fencing. `automation.update` and `automation.run_now` take an optional `expected_owner`. One that is not the owner
+  now is refused with `automation.owner_changed`, or `automation.ssh_target_removed` when it names a target that is not
+  registered; the refusal's data is the owner now. A request without it, from an older client, is checked against the
+  owner now: the owner is captured at the protocol boundary. `run_now`'s params stay a selector for older clients.
+- A7 Protocol. Capability `automation-owners/1`. `Automation.owner` (owner, state, reason code and sentence) and
+  `AutomationList.orphan_count` are optional with serde defaults. A host kind or state this build does not know decodes
+  as `Unknown`. The orphan reason codes are `automation.ssh_target_removed`, `automation.ssh_generation_changed`,
+  `automation.workspace_spans_hosts` and `automation.owner_ambiguous`.
+- A8 CLI. `automations show` prints the owner, its state when not owned, and an owner token
+  (`<host-id>/this_host/<revision>` or `<host-id>/ssh/<target>/<generation>/<revision>`). `automations list` ends with
+  the orphan count and each orphan's reason when there are orphans. `run` and `edit` take `--expect-owner <TOKEN>`.
+
+Not in this amendment:
+
+- Registering, listing and removing SSH targets from a client, SSH automation scheduling, and projects that live on an
+  SSH target (AUTO-09). Until then nothing but the store writes an SSH owner, and every SSH owner with a project spans
+  two hosts.
+- A pairing revision on the authority: pairing is recorded per device by the client, and the service cannot see it.
+- Persisted host filters: no client stores one yet. The owner keeps the stable target id apart from its generation,
+  so a filter can name the id alone.
+- Fencing on enable, disable and remove, an adopt command for an ambiguous or changed-generation owner, the desktop
+  orphan bucket, and hiding orphans from the calendar.
