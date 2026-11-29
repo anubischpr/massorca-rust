@@ -1076,7 +1076,10 @@ impl Render for Shell {
             },
             git: {
                 let state = self.store.read(cx).state();
-                crate::model::git_availability::git_row(state.service_git.as_ref())
+                crate::model::git_availability::git_row_for(
+                    state.tools.as_ref(),
+                    state.service_git.as_ref(),
+                )
             },
             request_notice: self.request_notice.clone(),
             config: self.store.read(cx).state().config.clone(),
