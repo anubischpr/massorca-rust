@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use massorca_ext_package::manifest::agent::{is_uninstall_program, is_vendor_program};
+use massorca_ext_package::manifest::agent::{is_vendor_program, uninstall_refusal};
 use serde::Serialize;
 use serde_json::json;
 
@@ -61,6 +61,11 @@ impl Extensions {
             program: program.to_owned(),
             reason: reason.to_owned(),
         };
+        if crate::catalogue::is_outdated_builtin_install(&entry) {
+            return Err(refused(
+                "the built-in package is older than this build; refresh the built-ins first",
+            ));
+        }
         let record = entry
             .cli
             .iter()
@@ -97,6 +102,9 @@ impl Extensions {
                 .map(|step| step.command.clone())
                 .ok_or_else(|| refused("the package has no uninstall command for this system"))?
         };
+        if !over_install && let Some(reason) = uninstall_refusal(&uninstall) {
+            return Err(refused(&format!("its uninstall is refused: {reason}")));
+        }
         if step.manual {
             return Err(refused(
                 "its install step needs administrator rights, so you run it yourself",
@@ -145,6 +153,7 @@ impl Extensions {
         }
         let _busy = {
             let _changes = self.lock_changes();
+            self.run_guards(id)?;
             self.mark_busy(id, Vec::new())?
         };
         let uninstall_log = self.layout.uninstall_log(id);
@@ -185,11 +194,10 @@ impl Extensions {
             step: step.to_owned(),
             message,
         };
-        if !review.over_install && !is_uninstall_program(&review.uninstall, &review.binary) {
-            return Err(failed(
-                "uninstall",
-                "its program is not on the vendor allowlist".to_owned(),
-            ));
+        if !review.over_install
+            && let Some(reason) = uninstall_refusal(&review.uninstall)
+        {
+            return Err(failed("uninstall", reason.to_owned()));
         }
         if !is_vendor_program(&review.install) {
             return Err(failed(
