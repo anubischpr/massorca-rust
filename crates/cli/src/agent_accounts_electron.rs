@@ -83,7 +83,14 @@ fn run_lines(run: &ElectronImportRun) -> Vec<String> {
     }
     for done in &run.imported {
         match (done.result, &done.account) {
-            (ImportResult::Imported, Some(account)) => lines.extend(summary_lines(account)),
+            (ImportResult::Imported, Some(account)) => {
+                if let Some(updated) = &done.updated {
+                    lines.push(format!(
+                        "updated account {updated} with the imported files instead of adding one"
+                    ));
+                }
+                lines.extend(summary_lines(account));
+            }
             _ => lines.push(format!(
                 "{} {} not imported: {}",
                 done.kind,

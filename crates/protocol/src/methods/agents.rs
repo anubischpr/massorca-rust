@@ -1352,6 +1352,10 @@ pub struct ElectronAccountImported {
     pub account: Option<AccountSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The existing account the import updated instead of adding one, when the login was already that account
+    /// (decision 0098). Absent for a new account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated: Option<String>,
 }
 
 /// Result of `agent.accounts.electron_import`: the preview it acted on, and each importable account's outcome.
