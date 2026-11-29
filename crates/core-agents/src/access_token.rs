@@ -1,7 +1,8 @@
-//! The access token inside a kind's credential file (decision 0176): the only part of the file that leaves this crate.
+//! The access token inside a kind's credential file (decision 0176), and Codex's account id (amendment A1): the only
+//! parts of the file that leave this crate.
 //!
-//! The file is parsed in place: the token comes back borrowed from the zeroed read buffer, so no copy of the file, its
-//! refresh token or any other field is made. Only the token is then copied, once, into a zeroed string. A value that
+//! The file is parsed in place: each value comes back borrowed from the zeroed read buffer, so no copy of the file, its
+//! refresh token or any other field is made. Only each value is then copied, once, into a zeroed string. A value that
 //! is not a plain JSON string (one with escapes would need a copy to unescape) is refused, and every parse error is
 //! dropped: an error message may quote what it read.
 
@@ -17,12 +18,46 @@ const TOKEN_PATHS: &[(&str, [&str; 2])] = &[
     ("codex", ["tokens", "access_token"]),
 ];
 
+/// Where a kind's credential file keeps the account id lent with its token (decision 0176, amendment A1).
+const ACCOUNT_ID_PATHS: &[(&str, [&str; 2])] = &[
+    // Codex's `auth.json`: `{ "tokens": { "account_id": ... } }`, sent as the `ChatGPT-Account-Id` header.
+    ("codex", ["tokens", "account_id"]),
+];
+
 /// The path of `kind`'s access token in its credential file; `None` when this crate knows none.
 pub(crate) fn token_path(kind: &str) -> Option<[&'static str; 2]> {
-    TOKEN_PATHS
+    path_of(TOKEN_PATHS, kind)
+}
+
+/// The path of `kind`'s account id in its credential file; `None` for every kind but `codex`.
+pub(crate) fn account_id_path(kind: &str) -> Option<[&'static str; 2]> {
+    path_of(ACCOUNT_ID_PATHS, kind)
+}
+
+fn path_of(table: &[(&str, [&'static str; 2])], kind: &str) -> Option<[&'static str; 2]> {
+    table
         .iter()
         .find(|(id, _)| *id == kind)
         .map(|(_, path)| *path)
+}
+
+/// An optional value that is present but unusable. It holds nothing read.
+#[derive(Debug)]
+pub(crate) struct Unusable;
+
+/// The optional plain string at `path` in the JSON object `text`, borrowed from `text`: `Ok(None)` when its key is
+/// missing or its value is null; [`Unusable`] when the text is not one JSON object, a key on the path is repeated, or
+/// the value is anything but a plain non-empty string (one with escapes included).
+pub(crate) fn find_optional<'t>(text: &'t str, path: &[&str]) -> Result<Option<&'t str>, Unusable> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let found = Path(path)
+        .deserialize(&mut deserializer)
+        .map_err(|_| Unusable)?;
+    deserializer.end().map_err(|_| Unusable)?;
+    match found {
+        Some("") => Err(Unusable),
+        found => Ok(found),
+    }
 }
 
 /// The non-empty plain string at `path` in the JSON object `text`, borrowed from `text`; `None` when the text is not
@@ -65,6 +100,11 @@ impl<'de> Visitor<'de> for Token {
 
     fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
         Ok(Some(value))
+    }
+
+    // A null is no value, as a missing key is.
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
     }
 
     // A string with escapes arrives unescaped in a scratch buffer: refused, so it is never copied.
@@ -147,6 +187,42 @@ mod tests {
             find_token(codex, &["tokens", "access_token"]),
             Some("fake-codex")
         );
+    }
+
+    #[test]
+    fn only_codex_has_an_account_id_path() {
+        assert_eq!(account_id_path("codex"), Some(["tokens", "account_id"]));
+        assert_eq!(account_id_path("claude"), None);
+        assert_eq!(account_id_path("gentle-shell"), None);
+    }
+
+    #[test]
+    fn an_optional_value_is_borrowed_absent_or_unusable() {
+        const ID: [&str; 2] = ["tokens", "account_id"];
+        let text = r#"{"tokens":{"access_token":"fake-access","account_id":"fake-account"}}"#;
+        let id = find_optional(text, &ID).ok().flatten().unwrap();
+        assert_eq!(id, "fake-account");
+        let start = text.as_ptr() as usize;
+        let at = id.as_ptr() as usize;
+        assert!(at >= start && at + id.len() <= start + text.len());
+        for absent in [
+            r#"{"tokens":{"access_token":"fake-access"}}"#,
+            r#"{"tokens":{"account_id":null}}"#,
+            r#"{}"#,
+        ] {
+            assert!(matches!(find_optional(absent, &ID), Ok(None)), "{absent}");
+        }
+        for unusable in [
+            r#"{"tokens":{"account_id":"fake\/id"}}"#,
+            r#"{"tokens":{"account_id":""}}"#,
+            r#"{"tokens":{"account_id":5}}"#,
+            r#"{"tokens":{"account_id":"a","account_id":"b"}}"#,
+            r#"{"tokens":"fake"}"#,
+            r#"{"tokens":{"account_id":"fake"}} trailing"#,
+            "not json",
+        ] {
+            assert!(find_optional(unusable, &ID).is_err(), "{unusable}");
+        }
     }
 
     #[test]

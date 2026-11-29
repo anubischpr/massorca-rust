@@ -18,6 +18,7 @@ mod migration_files;
 #[cfg(test)]
 mod migration_folder;
 mod migrations;
+mod orchestration;
 mod projects;
 mod script_trust;
 mod secret_key_check;
@@ -55,6 +56,10 @@ pub use bots::BotRow;
 pub use devices::DeviceRow;
 pub use error::StoreError;
 pub use migrations::{MIGRATIONS, Migration};
+pub use orchestration::{
+    OrchestrationChange, OrchestrationOutcome, OrchestrationRequestRow, OrchestrationResetScope,
+    OrchestrationRunRow, OrchestrationTaskRow,
+};
 pub use projects::{ProjectKind, ProjectRow};
 pub use secret_key_check::SecretKeyCheck;
 pub use secrets::{SecretLinkRow, SecretMeta, SecretRequestRow, SecretRow};
@@ -67,7 +72,10 @@ pub use team_room::TeamRoomMessageRow;
 pub use team_room_routes::TeamRoomRouteRow;
 pub use team_routines::{TeamRoutineRow, TeamRoutineRunRow};
 pub use teams::TeamRow;
-pub use workspaces::{WorkspaceKind, WorkspaceRow, WorkspaceState};
+pub use workspaces::{
+    TASK_START_REQUEST_PREFIX, TASK_WORKTREE_REQUEST_PREFIX, WorkspaceKind, WorkspaceRow,
+    WorkspaceState,
+};
 
 /// A new UUID v7 string; ids sort by creation time.
 pub fn new_id() -> String {

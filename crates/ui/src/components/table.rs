@@ -582,7 +582,7 @@ impl TableView {
             label: label.into(),
             state,
             density: TableDensity::default(),
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             scroll: UniformListScrollHandle::new(),
         }
     }
@@ -1050,7 +1050,6 @@ impl Render for TableView {
         div()
             .id(self.id.clone())
             .track_focus(&self.focus)
-            .tab_stop(true)
             .role(Role::Table)
             .aria_label(self.label.clone())
             .aria_row_count(self.state.row_count() + 1)

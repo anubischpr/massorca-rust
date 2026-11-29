@@ -15,6 +15,7 @@ pub mod credentials;
 pub mod electron_import;
 pub mod event;
 pub mod fast_mode;
+mod folder_trust;
 pub mod instructions;
 pub mod kind;
 pub mod kind_settings;
@@ -41,7 +42,7 @@ pub mod title;
 pub mod usage;
 pub mod vendor_endpoint;
 
-pub use account_credential::{CredentialAccessError, Secret, USAGE_ENABLED_SETTING, UsageGate};
+pub use account_credential::{Credential, CredentialAccessError, Secret};
 pub use catalog::{Catalog, CatalogEntry, OWNER_CORE, OWNER_USER, built_ins};
 pub use event::{DoneOutcome, EventTarget};
 pub use kind::KindDecl;

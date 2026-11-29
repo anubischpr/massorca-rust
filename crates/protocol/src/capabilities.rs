@@ -10,6 +10,9 @@ pub const PROJECT_INIT_GIT: &str = "project-init-git/1";
 pub const PROJECT_UPDATE: &str = "project-update/1";
 /// The colour of a Lucide project icon (`ProjectIcon::Lucide` `color`): an older service would drop it silently.
 pub const PROJECT_ICON_COLOR: &str = "project-icon-color/1";
+/// `refresh_icon` on `project.update`: the project's icon is detected again, from its files and then its GitHub owner's
+/// avatar (decision 0182). An older service would ignore the flag and keep the icon.
+pub const PROJECT_ICON_REFRESH: &str = "project-icon-refresh/1";
 /// Per-script trust of a project's `orca.yaml` scripts (`project.scripts`, `project.trust_script`, decision 0095).
 pub const SCRIPT_TRUST: &str = "script-trust/1";
 pub const WORKSPACES: &str = "workspaces/1";
@@ -170,3 +173,6 @@ pub const AUTOMATION_OWNERS: &str = "automation-owners/1";
 pub const AUTOMATION_OWNER_FENCE: &str = "automation-owner-fence/1";
 /// Messages between the bots of a delegation (`team.message_send`, `team.message_reply`, `team.inbox`, decision 0129).
 pub const TEAM_MESSAGES: &str = "team-messages/1";
+/// Orchestration Runs and their tasks (`orchestration.*`, CLI-12, decision 0190), apart from the Bot Teams Board. A CLI
+/// refuses an orchestration mutation with `orchestration.migration_required` when the host does not offer it.
+pub const ORCHESTRATION: &str = "orchestration/1";

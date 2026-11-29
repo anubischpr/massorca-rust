@@ -103,7 +103,11 @@ pub(super) fn row_offers_of(shell: &Shell, cx: &App) -> BTreeMap<MarketplaceItem
         .into_iter()
         .map(|item| {
             let updatable = shell.updatable_program(item.id, cx).is_some();
-            (item.id, row_offers(item, snapshot, updatable, connected))
+            let reinstallable = shell.reinstallable_program(item.id, cx).is_some();
+            (
+                item.id,
+                row_offers(item, snapshot, updatable, reinstallable, connected),
+            )
         })
         .collect()
 }
@@ -263,6 +267,9 @@ fn manager_row(
                     Some(RowAction::Update) => {
                         let _ = chosen.update(cx, |shell, cx| shell.open_program_update(id, cx));
                     }
+                    Some(RowAction::Reinstall) => {
+                        let _ = chosen.update(cx, |shell, cx| shell.open_program_reinstall(id, cx));
+                    }
                     Some(RowAction::Rollback) => {
                         let _ =
                             chosen.update(cx, |shell, cx| shell.ask_marketplace_rollback(id, cx));
@@ -341,19 +348,24 @@ fn app_row(frame: &MarketplaceFrame, app: &AppRow, menu: &Entity<MoreMenu>) -> E
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowAction {
     Update,
+    Reinstall,
     Rollback,
     ViewLog,
     Remove,
 }
 
 /// The entries of an installed row's menu in the artboard's order, each with what choosing it does; a separator has
-/// none. Update comes first, then Roll back to the version an update replaced and View log, each only when offered,
-/// then Remove after a separator. An entry is listed only when it works.
+/// none. Update comes first, then Reinstall, then Roll back to the version an update replaced and View log, each only
+/// when offered, then Remove after a separator. An entry is listed only when it works.
 fn row_menu(previous: Option<&str>, offers: RowOffers) -> Vec<(MenuEntry, Option<RowAction>)> {
     let mut menu: Vec<(MenuEntry, Option<RowAction>)> = Vec::new();
     if offers.update {
         let update = MenuItem::new("Update").icon(IconName::RefreshCw);
         menu.push((update.into(), Some(RowAction::Update)));
+    }
+    if offers.reinstall {
+        let reinstall = MenuItem::new("Reinstall").icon(IconName::RotateCcw);
+        menu.push((reinstall.into(), Some(RowAction::Reinstall)));
     }
     if let (true, Some(version)) = (offers.rollback, previous) {
         let roll_back = MenuItem::new(format!("Roll back to {version}")).icon(IconName::History);
@@ -403,6 +415,7 @@ mod tests {
     fn all() -> RowOffers {
         RowOffers {
             update: true,
+            reinstall: true,
             rollback: true,
             log: true,
             remove: true,
@@ -410,17 +423,24 @@ mod tests {
     }
 
     #[test]
-    fn update_roll_back_view_log_then_remove_in_the_artboard_order() {
+    fn update_reinstall_roll_back_view_log_then_remove_in_the_artboard_order() {
         let menu = row_menu(Some("0.9.0"), all());
         assert_eq!(
             labels(&menu),
-            ["Update", "Roll back to 0.9.0", "View log", "Remove"]
+            [
+                "Update",
+                "Reinstall",
+                "Roll back to 0.9.0",
+                "View log",
+                "Remove"
+            ]
         );
         assert!(matches!(menu[0].1, Some(RowAction::Update)));
-        assert!(matches!(menu[1].1, Some(RowAction::Rollback)));
-        assert!(matches!(menu[2].1, Some(RowAction::ViewLog)));
-        assert!(matches!(menu[3].0, MenuEntry::Separator));
-        assert!(matches!(menu[4].1, Some(RowAction::Remove)));
+        assert!(matches!(menu[1].1, Some(RowAction::Reinstall)));
+        assert!(matches!(menu[2].1, Some(RowAction::Rollback)));
+        assert!(matches!(menu[3].1, Some(RowAction::ViewLog)));
+        assert!(matches!(menu[4].0, MenuEntry::Separator));
+        assert!(matches!(menu[5].1, Some(RowAction::Remove)));
     }
 
     #[test]
@@ -429,8 +449,14 @@ mod tests {
             remove: true,
             ..RowOffers::default()
         };
-        let cases: [(Option<&str>, RowOffers, Vec<&str>); 4] = [
+        let reinstall_and_remove = RowOffers {
+            reinstall: true,
+            remove: true,
+            ..RowOffers::default()
+        };
+        let cases: [(Option<&str>, RowOffers, Vec<&str>); 5] = [
             (Some("0.9.0"), remove_only, vec!["Remove"]),
+            (None, reinstall_and_remove, vec!["Reinstall", "Remove"]),
             (
                 None,
                 RowOffers {

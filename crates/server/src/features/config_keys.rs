@@ -69,10 +69,10 @@ pub(crate) fn core_settings(conversations_root: String) -> Vec<SettingDecl> {
             "Rename a generated workspace after its first agent prompt, from a title the agent writes.",
         ),
         (
-            "usage.enabled",
+            "projects.fetch_owner_avatar",
             Bool,
-            json!(false),
-            "Record and show agent usage and limits for this computer and its hosts.",
+            json!(true),
+            "Use the GitHub avatar of a project's owner as its icon when the repository has no icon of its own.",
         ),
         (
             "sessions.search",

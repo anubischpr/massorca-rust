@@ -7,6 +7,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::process::{self, CaptureError};
+use crate::ssh_program::resolve_ssh;
 
 /// One remote command may run this long before its ssh process is stopped.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
@@ -38,7 +39,9 @@ pub struct SystemSsh {
 /// Why a remote command could not complete.
 #[derive(Debug, Error)]
 pub enum SshError {
-    #[error("OpenSSH (ssh) was not found on this computer")]
+    #[error(
+        "OpenSSH (ssh) was not found on this computer; install OpenSSH or set MASSORCA_SSH to its absolute path"
+    )]
     NotFound,
     #[error("could not run ssh: {0}")]
     Spawn(#[source] io::Error),
@@ -54,7 +57,7 @@ impl SystemSsh {
     /// Targets `destination` (`[user@]host`) with extra `ssh` options, such as `-p 2222`.
     pub fn new(destination: &str, extra_args: Vec<String>) -> Result<Self, SshError> {
         check_destination(destination)?;
-        let program = find_ssh().ok_or(SshError::NotFound)?;
+        let program = resolve_ssh()?.program;
         Ok(Self {
             destination: destination.to_owned(),
             extra_args,
@@ -121,22 +124,9 @@ pub fn stdio_forward_arguments(
     Ok(args)
 }
 
-/// The `ssh` a client dials a host through: the absolute path in `MASSORCA_SSH` when set, as `MASSORCA_GIT` names
-/// git, else the system `ssh` as `SystemSsh` finds it.
+/// The `ssh` a client dials a host through: the same program `SystemSsh` runs (decision 0135).
 pub fn find_system_ssh() -> Result<PathBuf, SshError> {
-    ssh_program_from(std::env::var_os(SSH_PROGRAM_ENV))
-}
-
-/// A relative `MASSORCA_SSH` is refused rather than ignored, so a typo never falls back to another ssh.
-fn ssh_program_from(named: Option<std::ffi::OsString>) -> Result<PathBuf, SshError> {
-    match named.map(PathBuf::from) {
-        Some(program) if program.is_absolute() => Ok(program),
-        Some(program) => Err(SshError::Refused(format!(
-            "{SSH_PROGRAM_ENV} must be an absolute path, not {}",
-            program.display()
-        ))),
-        None => find_ssh().ok_or(SshError::NotFound),
-    }
+    Ok(resolve_ssh()?.program)
 }
 
 /// ssh options that take a value, so the next argument, or the rest of a cluster, is that value.
@@ -232,17 +222,6 @@ fn check_forward(forward: &str) -> Result<(), SshError> {
     }
 }
 
-/// `ssh` on `PATH`, then the Windows OpenSSH feature location.
-fn find_ssh() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "ssh.exe" } else { "ssh" };
-    process::find_on_path(name).or_else(|| process::first_executable(FALLBACK_LOCATIONS))
-}
-
-#[cfg(windows)]
-const FALLBACK_LOCATIONS: &[&str] = &[r"C:\Windows\System32\OpenSSH\ssh.exe"];
-#[cfg(not(windows))]
-const FALLBACK_LOCATIONS: &[&str] = &[];
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,24 +246,6 @@ mod tests {
                 "deploy@203.0.113.7",
                 "uname -sm",
             ]
-        );
-    }
-
-    #[test]
-    fn a_relative_massorca_ssh_is_refused_and_an_absolute_one_is_used() {
-        match ssh_program_from(Some("bin/ssh".into())) {
-            Err(SshError::Refused(message)) => {
-                assert!(
-                    message.contains("MASSORCA_SSH must be an absolute path"),
-                    "{message}"
-                );
-            }
-            other => panic!("expected a refusal, got {other:?}"),
-        }
-        let absolute = std::env::temp_dir().join("ssh");
-        assert_eq!(
-            ssh_program_from(Some(absolute.clone().into_os_string())).expect("used"),
-            absolute
         );
     }
 

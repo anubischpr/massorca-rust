@@ -57,6 +57,8 @@ pub const WORKSPACE_MAIN_WORKTREE: &str = "workspace.main_worktree";
 /// Delegated children run in workspaces of their own under this one; removal needs `with_children` (decision 0110).
 /// `data.children` names them.
 pub const WORKSPACE_HAS_CHILDREN: &str = "workspace.has_children";
+/// `workspace.create` names a request id under a prefix the service keeps for itself, such as `task.worktree:`.
+pub const WORKSPACE_REQUEST_ID_RESERVED: &str = "workspace.request_id_reserved";
 /// Skill placement (SKL-02): a folder for the skill already holds one MassOrca did not place.
 pub const SKILL_NAME_TAKEN: &str = "skill.name_taken";
 /// Skill placement (SKL-02): the skill changed since MassOrca placed it; remove the placed copies first.
@@ -488,3 +490,15 @@ pub const TEAM_MESSAGE_NOT_YOUR_CHILD: &str = "team.message_not_your_child";
 pub const TEAM_MESSAGE_ALREADY_SETTLED: &str = "team.message_already_settled";
 /// A reply to, or a `reply_to` naming, a message that is not in the caller's conversations.
 pub const TEAM_MESSAGE_UNKNOWN: &str = "team.message_unknown";
+/// No orchestration Run has the id given (decision 0190).
+pub const ORCHESTRATION_RUN_NOT_FOUND: &str = "orchestration.run_not_found";
+/// No task of an orchestration Run has the id given (decision 0190).
+pub const ORCHESTRATION_TASK_NOT_FOUND: &str = "orchestration.task_not_found";
+/// The terminal named is bound to no orchestration Run, or no Run was named and no terminal either (decision 0190).
+pub const ORCHESTRATION_NOT_BOUND: &str = "orchestration.not_bound";
+/// The terminal named is not one the host knows, so it cannot be bound to a Run (decision 0190).
+pub const ORCHESTRATION_TERMINAL_UNKNOWN: &str = "orchestration.terminal_unknown";
+/// A request id an earlier orchestration mutation of another method used (decision 0190); `data` names that method.
+pub const ORCHESTRATION_REQUEST_REUSED: &str = "orchestration.request_reused";
+/// The host does not offer `orchestration/1`, so a CLI sent no orchestration mutation and nothing changed (CLI-03).
+pub const ORCHESTRATION_MIGRATION_REQUIRED: &str = "orchestration.migration_required";

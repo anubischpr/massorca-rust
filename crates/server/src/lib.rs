@@ -20,6 +20,8 @@ mod method;
 mod names;
 mod network;
 mod owner;
+mod owner_avatar;
+mod owner_avatar_http;
 mod permission;
 mod readiness;
 mod registry;
@@ -45,6 +47,7 @@ pub use method::{
 };
 pub use network::{ListenSpec, ListenSpecError, NetworkConfig, NetworkState, identity_paths};
 pub use owner::Owner;
+pub use owner_avatar::{AvatarReply, AvatarTransport};
 pub use permission::{Permission, Principal, Scopes, authorize};
 pub use readiness::{Health, NetworkReadiness, PendingOffer, Readiness};
 pub use registry::{Entry, RegistrationError, RegistrationHandle, Registry};

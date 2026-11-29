@@ -902,12 +902,12 @@ impl RenderOnce for PlanView {
                     .enumerate()
                     .map(|(index, row)| step_row(index, row, &look))
                     .collect();
+                let list_focus = focus.clone().tab_stop(interactive);
                 let list = div()
                     .id((id.clone(), "steps"))
                     .role(Role::List)
                     .aria_label("Plan steps")
-                    .track_focus(&focus)
-                    .tab_stop(interactive)
+                    .track_focus(&list_focus)
                     .focus_ring(&theme)
                     .track_scroll(&scroll)
                     .overflow_y_scroll()

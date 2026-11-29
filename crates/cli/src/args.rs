@@ -126,8 +126,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: ServerCommand,
     },
-    /// Shows each agent account's usage and limits, read on the host that runs the agents. Works with --host. Off until
-    /// the setting usage.enabled is on.
+    /// Shows each agent account's usage and limits, read on the host that runs the agents. Works with --host.
     Usage(UsageArgs),
     /// Lists, checks, removes and discovers the hosts this client paired with, and installs new ones over SSH.
     Host {
@@ -160,6 +159,11 @@ pub enum Commands {
     Task {
         #[command(subcommand)]
         command: TaskCommand,
+    },
+    /// Creates and binds orchestration Runs and their tasks for coordinator agents (decision 0190); apart from `task`.
+    Orchestration {
+        #[command(subcommand)]
+        command: crate::orchestration::OrchestrationCommand,
     },
     /// Creates, edits, lists, shows, removes, enables and disables scheduled automations (decision 0123).
     Automations {
@@ -326,7 +330,8 @@ pub enum ProjectCommand {
         #[arg(long, conflicts_with = "base")]
         clear: bool,
     },
-    /// Changes a project's icon: `--icon` sets it, `--clear-icon` removes it so the project shows the default one.
+    /// Changes a project's icon: `--icon` sets it, `--clear-icon` removes it so the project shows the default one, and
+    /// `--refresh-icon` detects it again.
     Update {
         /// Project id, name or path.
         project: String,
@@ -334,13 +339,16 @@ pub enum ProjectCommand {
         #[arg(
             long,
             value_name = "ICON",
-            conflicts_with = "clear_icon",
-            required_unless_present = "clear_icon"
+            conflicts_with_all = ["clear_icon", "refresh_icon"],
+            required_unless_present_any = ["clear_icon", "refresh_icon"]
         )]
         icon: Option<String>,
         /// Removes the icon, so the project shows the default one.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "refresh_icon")]
         clear_icon: bool,
+        /// Detects the icon again: the repository's files, then its GitHub owner's avatar. An icon the owner set is kept.
+        #[arg(long)]
+        refresh_icon: bool,
     },
     /// Turns a folder project into a git project: `git init` and an empty first commit in its folder. Its folder workspaces stay.
     InitGit {
@@ -694,6 +702,9 @@ pub enum HostCommand {
     /// Sets how a paired host is dialed: through ssh (`ssh -W`), for a host only a bastion reaches, or directly.
     /// Makes no connection.
     Route(HostRouteArgs),
+    /// Shows the `ssh` program that SSH routes and installs run, and where it came from: `MASSORCA_SSH`, a fixed
+    /// OpenSSH location or `PATH`. Spawns nothing and reads no ssh configuration.
+    SshInfo,
     /// Shows the memory of the service and of its terminals, read on the host that runs them. Works with --host.
     Memory,
     /// Shows the TCP ports that the processes of each live terminal listen on, read on the host that runs them, with the

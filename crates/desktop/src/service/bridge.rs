@@ -1120,6 +1120,9 @@ impl Link {
         self.emit(StoreUpdate::ProgramUpdateOffered(client.has_capability(
             massorca_protocol::capabilities::EXTENSIONS_PROGRAMS,
         )));
+        self.emit(StoreUpdate::ProgramReinstallOffered(client.has_capability(
+            massorca_protocol::capabilities::EXTENSIONS_REINSTALL,
+        )));
         // Usage is read from the service's cache, which never fetches (decision 0154). A failed read is left for the next
         // change to answer, so it never fails the connect.
         if client.has_capability(massorca_protocol::capabilities::USAGE)

@@ -1,6 +1,6 @@
 # 0176: Account credential access
 
-Status: accepted, 2026-11-27.
+Status: accepted, 2026-11-27. Amended by A1, 2026-11-28 (the Codex account id is lent with the token).
 
 ## Context
 
@@ -16,16 +16,13 @@ contents, and the rules around it.
   Result<T, CredentialAccessError>` in `massorca-core-agents` (`account_credential.rs`). It lends the account's access
   token to the closure beside the checked URL, and returns only the closure's own value. It is blocking (store and
   disk reads); an async caller runs it on a blocking thread.
-- **Refusal order.** The switch is off (`UsageDisabled`); the URL is refused (`Endpoint(EndpointRefused)`, which
+- **Refusal order.** The URL is refused (`Endpoint(EndpointRefused)`, which
   includes a kind with no official origin); the kind is unknown or invalid; this crate knows no token for the kind
   (`TokenUnsupported`); the account is not one of the kind's; a link or bad file (`Refused(AgentError)`); no access
-  token in the file (`TokenMissing`). The first two touch neither the store nor the disk.
-- **One global switch.** It runs only while the setting `usage.enabled` (owner `core`, bool, default false) is on.
-  There is no per-account opt-in. `AgentsConfig.usage_gate` is a `UsageGate`, a shared `Fn() -> bool` asked at every
-  call and never cached; its default is off. Off, the call returns `CredentialAccessError::UsageDisabled` before it
-  touches the store or the disk. The server builds the gate over the settings store: only a stored JSON `true` is on;
-  unset, unreadable or any other value is off. The key is read by name; declaring it on the Settings page belongs to the
-  usage feature's own change, so this decision does not register it.
+  token in the file (`TokenMissing`). The first touches neither the store nor the disk. (Until the amendment of
+  2026-11-28 a refusal for a switch that was off came first.)
+- **One global switch.** Removed by the owner ruling of 2026-11-28 (see the amendment below). No setting gates the
+  call; the usage feature bounds how often it asks instead.
 - **The same checks as showing credentials.** In order: the kind is known and valid (`declared`), the kind has an
   official vendor origin (below), the account is a row of that kind (`account_of`, `agent.account_not_found`
   otherwise), then, under the homes lock, `usable_account_home` (a valid account id, `<profile>/agents` and
@@ -55,7 +52,7 @@ contents, and the rules around it.
 - **Official endpoint only.** `vendor_endpoint::official_origin(kind)` names the one https origin a kind's credential
   may go to: `https://api.anthropic.com` for `claude`, `https://chatgpt.com` for `codex`, none for any other kind. The
   table is code, not kind data, so a kind declared in a profile or a package never names where a credential goes. A
-  kind with no origin is refused before anything is read. `with_account_credential` itself calls `vendor_endpoint::check_url(kind, url)` before anything else but the switch, and
+  kind with no origin is refused before anything is read. `with_account_credential` itself calls `vendor_endpoint::check_url(kind, url)` before anything else, and
   a refused URL never reaches the store or the home. The check returns a `CheckedUrl`, which only the check can make,
   and the closure receives it beside the secret. The scheme must be https and the origin
   (host and port, the default port allowed written or not) exactly the official one. Its parse is strict on purpose, so
@@ -79,14 +76,66 @@ contents, and the rules around it.
 
 ## Consequences
 
-- `AgentsConfig` gains `usage_gate`. Breaks literals of `AgentsConfig`: the server's and the core-agents test service's
-  are updated.
+- `AgentsConfig` gained a gate field, removed again by the amendment of 2026-11-28. Both changes break literals of
+  `AgentsConfig`: the server's and the core-agents test service's are updated.
 - Tests use temporary profiles, fake credential files and loopback origins only; no test reads a real vendor home or
   calls a vendor.
 - The usage feature owns the request itself: it sends to the `CheckedUrl` over TLS with redirects and proxies off,
   and maps `CredentialAccessError` onto its own wire codes. A new vendor is one line in each of the origin and token
-  tables, with their tests. Codex's usage endpoint may also want the account id from `auth.json`; it is not lent, and
-  adding it would be a further, explicit change to this decision.
+  tables, with their tests. Codex's usage endpoint also needs the account id from `auth.json`; amendment A1 lends it.
 - Not covered: on Unix a directory swapped between the second check and the open is not pinned; the no-follow open
   only guards the file itself. A file symlink test on Windows skips when symbolic links cannot be made, as the import
   test does.
+
+## Amendment A1: the Codex account id (2026-11-28)
+
+**Why.** Codex's usage call needs the account id beside the token. In openai/codex at commit
+`065e18b04021008e2e7d504db8dc50275f589f73`, `GET {base}/wham/usage`
+(`codex-rs/backend-client/src/client/rate_limit_resets.rs:73-76`, built at `:128-132`) sends a `ChatGPT-Account-Id`
+header taken from `chatgpt_account_id` (`codex-rs/backend-client/src/client.rs:391-394`). That id is
+`tokens.account_id` in the same `auth.json`.
+
+**What changes.**
+
+- **API.** The closure receives `&Credential` instead of `&Secret`:
+  `Agents::with_account_credential(kind, account, url, |checked: &CheckedUrl, credential: &Credential| -> T)`.
+  `Credential::token() -> &Secret` is the access token as before; `Credential::account_id() -> Option<&Secret>` is the
+  account id. `Credential` has no `Display`, `Serialize` or `Clone`; its `Debug` shows each value as `[redacted]`.
+- **Which field.** For `codex` only, `tokens.account_id` (`access_token::account_id_path`). Every other kind,
+  `claude` included, gets `None`, and its file is not searched for one.
+- **Read like the token.** It is parsed in place from the same zeroed buffer, after the token, and copied once into a
+  zeroed `Secret`; the buffer is still dropped before the closure runs.
+- **Optional.** A missing key or a JSON `null` gives `None` and the call is not refused, because the header is
+  optional upstream. Any other value that is not a plain non-empty string (a string with escapes, an empty string,
+  another type, a repeated key) is refused with `CredentialAccessError::AccountIdInvalid { kind, account }`, which
+  names the kind and account, never a value; parse errors are dropped, as for the token.
+- **Its only use.** The `ChatGPT-Account-Id` header of the request to the `CheckedUrl` it was lent with. Like the
+  token, it is never logged, never put in an argument list or a child's environment, and never returned over the wire.
+
+**Consequences.** The closure's second parameter changes type, and `CredentialAccessError` gains a variant. Nothing
+outside core-agents calls the API yet, so no caller changes. `Credential` is re-exported from the crate root.
+
+## Amendment 2026-11-28 (owner ruling)
+
+> "usage is always on for every active agent account; the global usage switch (off by default) is removed."
+>
+> What stays: "the account credential is lent only through with_account_credential, only to the vendor's official
+> endpoint, ignoring any endpoint override, never logged or stored."
+>
+> What changes: "no setting gates the query. Keep the cost bounded instead (cache, a sane refresh interval, backoff on
+> errors, no query for an account that is signed out)."
+
+**What changes.**
+
+- **The switch is removed.** `AgentsConfig.usage_gate`, the `UsageGate` type, the `USAGE_ENABLED_SETTING` constant and
+  the `CredentialAccessError::UsageDisabled` refusal are gone; the server no longer reads the `usage.enabled` setting,
+  which is no longer declared. No setting gates `Agents::with_account_credential`.
+- **What stays.** `with_account_credential` is still the only way an account credential leaves core-agents. Every other
+  refusal is unchanged and in the same order: the URL off the kind's official origin (endpoint overrides are ignored),
+  an unknown or invalid kind, a kind whose token is not known, an account that is not the kind's, a linked or bad file,
+  no token, an unusable Codex account id. The secret is still never logged, stored or put on the wire.
+- **What bounds the cost.** The usage feature (decision 0154, amendment of 2026-11-28): the cache, one read a minute per
+  account, a doubling backoff after a failed read, and no query for an account that is signed out.
+
+**Consequences.** Breaks literals of `AgentsConfig`: the gate field is gone from the server's and the core-agents test
+service's literals.
