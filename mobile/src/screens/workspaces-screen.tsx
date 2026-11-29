@@ -20,6 +20,7 @@ import { usePalette } from '../theme/palette';
 import { spacingTokens, typeTokens } from '../theme/tokens.generated';
 import { connectionBannerModel, type BannerActionKind } from './connection-banner-model';
 import { FolderWithoutGitSheet } from './folder-without-git-sheet';
+import { latestSessionId } from './sessions-model';
 import { WorkspaceRowView } from './workspace-row';
 import { workspaceSections, type WorkspaceRow } from './workspace-sections';
 
@@ -87,6 +88,20 @@ export function WorkspacesScreen({ navigation, route }: Props) {
     else store.retry(host);
   }
 
+  /**
+   * A row opens its workspace's latest session (screen 6.1), where the Sessions sheet is reached. A workspace with no session
+   * opens its own views instead: the New session screen it would open is not built yet.
+   */
+  function openWorkspace(row: WorkspaceRow) {
+    const latest = latestSessionId((agents?.sessions ?? []).filter((session) => session.workspaceId === row.id));
+    if (latest === undefined) {
+      navigation.navigate('Workspace', { host, workspace: row.id, noGit: row.noGit });
+      return;
+    }
+    const branch = list.status === 'ready' ? list.workspaces.find((candidate) => candidate.id === row.id)?.branch : undefined;
+    navigation.navigate('Session', { host, session: latest, workspace: row.id, caption: branch ?? row.name, noGit: row.noGit });
+  }
+
   const banner = connectionBannerModel(record, host, now);
 
   let body: ReactNode;
@@ -122,7 +137,7 @@ export function WorkspacesScreen({ navigation, route }: Props) {
         renderItem={({ item }) => (
           <WorkspaceRowView
             row={item}
-            onOpen={() => navigation.navigate('Workspace', { host, workspace: item.id, noGit: item.noGit })}
+            onOpen={() => openWorkspace(item)}
             onNoGit={() => setNoGitFolder(item.name)}
           />
         )}

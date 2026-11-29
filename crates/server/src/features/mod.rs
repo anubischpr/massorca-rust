@@ -26,6 +26,7 @@ mod script_trust;
 mod secret_params;
 mod secret_refusals;
 mod secrets;
+pub(crate) mod self_update;
 mod service;
 mod skill_placement;
 pub(crate) mod skills;
@@ -39,6 +40,7 @@ mod workspace_domain;
 mod workspace_setup;
 mod workspaces;
 
+pub(crate) use automations::follow_automations;
 pub(crate) use config::{default_workspace_root, stored_terminal_theme};
 pub(crate) use service::info_of;
 pub(crate) use teams::{follow_routines, follow_task_outcomes};
@@ -69,6 +71,7 @@ pub(crate) fn register_core(
     let mut handles = service::register(registries)?;
     handles.extend(events::register(registries)?);
     handles.extend(host::register(registries)?);
+    handles.extend(self_update::register(registries)?);
     handles.extend(usage::register(registries)?);
     handles.extend(tools::register(registries)?);
     handles.extend(config::register(registries)?);

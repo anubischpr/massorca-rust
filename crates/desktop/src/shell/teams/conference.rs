@@ -6,11 +6,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use super::super::Shell;
+use super::room_mentions::{MentionSuggestions, suggestions_row};
 use super::{team_pill, team_shape};
 use crate::model::canvas::Canvas;
 use crate::model::teams::{
-    BotId, EMPTY_ROOM, NO_BOTS, RoomLine, RoomTask, RoomView, Speaker, Team, TeamId, TeamPage,
-    receiver, room_view,
+    BotId, EMPTY_ROOM, NO_BOTS, RoomChild, RoomLine, RoomTask, RoomView, Speaker, Team, TeamId,
+    TeamPage, receiver, room_view,
 };
 use crate::service::{NO_CARDS, Refusal};
 use gpui::{
@@ -60,6 +61,8 @@ pub(in crate::shell) struct RoomPage {
     /// The room reads asked for, by the service's team id, so each team is read once per open page.
     requested: Option<String>,
     pub(in crate::shell) receiver_menu: Option<OpenReceiverMenu>,
+    /// What the composer's last `@` word can name (AUTO-13).
+    pub(in crate::shell) mentions: MentionSuggestions,
 }
 
 impl fmt::Debug for RoomPage {
@@ -117,6 +120,8 @@ pub(in crate::shell) struct RoomFrame {
     replying: Option<String>,
     /// Whether Just ask is on.
     ask: bool,
+    /// What the composer's last `@` word can name.
+    mentions: Vec<massorca_protocol::methods::team_room::RoomMention>,
     shell: WeakEntity<Shell>,
 }
 
@@ -189,6 +194,7 @@ impl Shell {
                 .filter(|(team, _, _)| *team == team_id && answers_replies)
                 .map(|(_, _, quote)| quote.clone()),
             ask: self.room_page.ask && answers_replies,
+            mentions: self.mentions_of(team_id),
             shell: cx.entity().downgrade(),
         })
     }
@@ -203,6 +209,15 @@ impl Shell {
     ) {
         self.room_page.reply = Some((team, line, quote));
         cx.notify();
+    }
+
+    /// The composer field of `team`'s room, once it has one.
+    pub(in crate::shell) fn room_composer_field(&self, team: TeamId) -> Option<Entity<TextField>> {
+        self.room_page
+            .composer
+            .as_ref()
+            .filter(|composer| composer.team == team)
+            .map(|composer| composer.field.clone())
     }
 
     /// The composer field of `team`'s room; a new team gets a new field.
@@ -225,11 +240,18 @@ impl Shell {
                 .label("Message the team")
                 .placeholder("Ask the team, or name a bot with @")
         });
-        let events = cx.subscribe_in(&field, window, move |shell, _, event, window, cx| {
-            if *event == TextFieldEvent::Submitted {
-                shell.send_room_line(team, window, cx);
-            }
-        });
+        let events =
+            cx.subscribe_in(
+                &field,
+                window,
+                move |shell, field, event, window, cx| match event {
+                    TextFieldEvent::Submitted => shell.send_room_line(team, window, cx),
+                    TextFieldEvent::Changed => {
+                        let text = field.read(cx).text().to_owned();
+                        shell.suggest_mentions(team, &text, cx);
+                    }
+                },
+            );
         self.room_page.composer = Some(RoomComposer {
             team,
             field: field.clone(),
@@ -265,7 +287,8 @@ impl Shell {
         ) else {
             return;
         };
-        let to = receiver(&team_data, self.room_page.picks.get(&team).copied()).and_then(|bot| {
+        let picked = self.room_page.picks.get(&team).copied();
+        let to = receiver(&team_data, picked).and_then(|bot| {
             self.store
                 .read(cx)
                 .state()
@@ -304,6 +327,8 @@ impl Shell {
             start: self.room_page.hold.then_some(false),
             reply_to,
             ask: (self.room_page.ask && replies).then_some(true),
+            // Without a receiver picked, a host that routes places the line; the lead is only the fallback (AUTO-13).
+            route: (picked.is_none() && !self.room_page.ask).then_some(true),
         };
         cx.spawn(async move |this, cx| {
             let answer = service.post_to_team_room(params).await;
@@ -587,7 +612,7 @@ fn line_view(line: &RoomLine, frame: &RoomFrame, theme: &Theme) -> AnyElement {
                 .children(
                     line.task
                         .as_ref()
-                        .map(|task| task_card(task, team.id, &line.id, shell)),
+                        .map(|task| task_card(task, team.id, &line.id, shell, theme)),
                 )
                 .children(line.routine.as_ref().map(|routine| {
                     routine_card(
@@ -637,31 +662,44 @@ fn quote_view(quote: &str, theme: &Theme) -> impl IntoElement {
         .child(quote.to_owned())
 }
 
-/// The card of the task a line is about, with the way to its Board.
+/// The card of the task a line is about, with the way to its Board and the children it delegated (decision 0128).
 fn task_card(
     task: &RoomTask,
     team: TeamId,
     line: &str,
     shell: &WeakEntity<Shell>,
+    theme: &Theme,
 ) -> impl IntoElement {
     let shell = shell.clone();
+    let mut card = Card::new(format!("room-task-{line}"))
+        .padding(CardPadding::Compact)
+        .title(task.title.clone())
+        .child(Badge::tag(task.column));
+    for child in &task.children {
+        card = card.child(delegated_child_row(child, theme));
+    }
     div().max_w(px(420.)).child(
-        Card::new(format!("room-task-{line}"))
-            .padding(CardPadding::Compact)
-            .title(task.title.clone())
-            .child(Badge::tag(task.column))
-            .footer_action(
-                Button::new(format!("room-open-board-{line}"), "Open on Board")
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Compact)
-                    .on_click(move |_, cx| {
-                        let _ = shell.update(cx, |shell, cx| {
-                            shell.model.open_team_page(TeamPage::Board(team));
-                            cx.notify();
-                        });
-                    }),
-            ),
+        card.footer_action(
+            Button::new(format!("room-open-board-{line}"), "Open on Board")
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Compact)
+                .on_click(move |_, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.model.open_team_page(TeamPage::Board(team));
+                        cx.notify();
+                    });
+                }),
+        ),
     )
+}
+
+/// One child a task card lists: its title, its state, where it works, and its last report (decision 0129).
+fn delegated_child_row(child: &RoomChild, theme: &Theme) -> impl IntoElement {
+    div()
+        .text_style(TYPE_CAPTION)
+        .text_color(theme.palette.text.secondary)
+        .debug_selector(|| "room-delegated-child".to_owned())
+        .child(child.row_text())
 }
 
 /// The "Routine created" card of a routine a line scheduled (audit C5), with the way to the team's Routines.
@@ -829,6 +867,7 @@ fn composer(frame: &RoomFrame, ready: bool, theme: &Theme) -> impl IntoElement {
                         }),
                 )
         }))
+        .children(suggestions_row(team, &frame.mentions, &frame.shell, theme))
         .child(frame.field.clone())
         .child(
             div()
@@ -1039,6 +1078,7 @@ mod tests {
             answers_cards: true,
             answers_replies: true,
             typing: Vec::new(),
+            delegations: Vec::new(),
             room: Ok(lines),
         })
     }
@@ -1063,6 +1103,7 @@ mod tests {
                 answers_cards: true,
                 answers_replies: true,
                 typing: Vec::new(),
+                delegations: Vec::new(),
                 room: Ok(vec![
                     line(RoomAuthor::Person, None, "We need sign-in"),
                     line(
@@ -1110,6 +1151,7 @@ mod tests {
         assert_eq!(params.team, "t1");
         assert_eq!(params.text, "Add magic link sign-in");
         assert_eq!(params.to.as_deref(), Some("b2"), "the lead receives it");
+        assert_eq!(params.route, Some(true), "a host that routes places it");
         assert_eq!(params.bot, None);
         assert_eq!(params.start, None, "a task starts at once by default");
         let _ = reply.send(Err(Refusal::Failed {
@@ -1147,6 +1189,7 @@ mod tests {
                 answers_cards: true,
                 answers_replies: true,
                 typing: Vec::new(),
+                delegations: Vec::new(),
                 room: Err(Refusal::Failed {
                     code: "service.capability_missing".into(),
                     message: crate::service::NO_ROOM.into(),
@@ -1210,6 +1253,7 @@ mod tests {
             Some("b1"),
             "Mara, picked in the composer"
         );
+        assert_eq!(params.route, None, "a picked receiver is not routed");
     }
 
     #[gpui::test]
@@ -1273,6 +1317,7 @@ mod tests {
                 answers_cards: true,
                 answers_replies: true,
                 typing: Vec::new(),
+                delegations: Vec::new(),
                 room: Ok(vec![answered]),
             }))
             .expect("the store listens");
@@ -1343,6 +1388,7 @@ mod tests {
                 answers_cards: false,
                 answers_replies: false,
                 typing: Vec::new(),
+                delegations: Vec::new(),
                 room: Ok(vec![card]),
             }))
             .expect("the store listens");
@@ -1362,6 +1408,7 @@ mod tests {
             answers_cards: true,
             answers_replies,
             typing: typing.iter().map(|name| (*name).to_owned()).collect(),
+            delegations: Vec::new(),
             room: Ok(vec![line(RoomAuthor::Bot, Some(("b1", "Mara")), "Parsed")]),
         })
     }
@@ -1424,5 +1471,50 @@ mod tests {
         assert!(cx.debug_bounds("button:room-reply-Parsed").is_none());
         assert!(cx.debug_bounds("room-ask").is_none());
         assert!(cx.debug_bounds("room-typing").is_none());
+    }
+
+    #[gpui::test]
+    fn an_at_word_asks_what_it_can_name_and_a_picked_mention_replaces_it(cx: &mut TestAppContext) {
+        use massorca_protocol::methods::team_room::{RoomMention, RoomMentionKind, RoomMentions};
+        let (mut rig, cx) = open_room(cx);
+        rig.updates
+            .send(room_read(Vec::new()))
+            .expect("the store listens");
+        cx.run_until_parked();
+        draw(cx);
+        type_line(&rig, cx, "ask @ma");
+        cx.run_until_parked();
+        let Some(Command::Room(RoomCommand::Mentions { params, reply })) = rig.script.next() else {
+            panic!("an @ word asks for suggestions");
+        };
+        assert_eq!((params.team.as_str(), params.query.as_str()), ("t1", "ma"));
+        let _ = reply.send(Ok(RoomMentions {
+            mentions: vec![RoomMention {
+                kind: RoomMentionKind::Bot,
+                id: "b1".into(),
+                label: "Mara".into(),
+                insert: "@Mara".into(),
+                project: None,
+            }],
+        }));
+        cx.run_until_parked();
+        draw(cx);
+        assert!(
+            cx.debug_bounds("room-mentions").is_some(),
+            "the suggestions show"
+        );
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.pick_mention(TeamId(1), "@Mara", window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+        rig.shell.read_with(cx, |shell, cx| {
+            let field = shell.room_composer_field(TeamId(1)).expect("the composer");
+            assert_eq!(field.read(cx).text(), "ask @Mara ");
+        });
+        assert!(
+            cx.debug_bounds("room-mentions").is_none(),
+            "a space ends the word"
+        );
     }
 }
