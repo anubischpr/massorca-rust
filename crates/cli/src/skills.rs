@@ -302,8 +302,8 @@ struct BundledText<'a> {
     text: &'a str,
 }
 
-/// Prints the bundled skill's text as this build renders it: exactly the checked-in file, so the file can be regenerated
-/// from this command. Only the MassOrca skill is bundled.
+/// Prints the bundled skill's text as this build renders it: the checked-in part with this build's command reference, the text
+/// a placed copy holds. Only the MassOrca skill is bundled.
 fn show_bundled(name: &str, output: Output) -> Result<(), CliError> {
     if name != SKILL_NAME {
         return Err(CliError::new(

@@ -1,31 +1,30 @@
-//! The `massorca` skill (SKL-04): the guide an agent loads to run this build's command. The command reference is generated from
-//! the clap definitions the command runs with, so every command and flag it names exists in this build. The checked-in
-//! `packages/skills/massorca/SKILL.md` must equal what this build renders; a test fails when they drift.
+//! The `massorca` skill (SKL-04): the guide an agent loads to run this build's command. Its checked-in part is hand-written
+//! (`packages/skills/massorca/SKILL.md`); the command reference at its marker is rendered from the clap definitions the command
+//! runs with, so every command and flag the reference names exists in this build.
 
 use clap::{Arg, ArgAction, Command, CommandFactory};
+use massorca_core_extensions::skills::{find_bundled, render_skill};
 
 use crate::args::Cli;
 
 /// The name the skill is placed under: its folder in each agent tool, and its `name` in the front matter.
 pub const SKILL_NAME: &str = "massorca";
 
-/// The skill text of this build.
+/// The skill text of this build: the checked-in part with this build's command reference at its marker. The host places the
+/// same text, so `skills bundled show` prints what a placed copy holds.
 pub fn massorca_skill_text() -> String {
+    let skill = find_bundled(SKILL_NAME).expect("MassOrca ships the massorca skill");
+    render_skill(skill.hand_written(), &skill_reference())
+}
+
+/// The command reference of this build: its global options and every command, from the clap definitions it runs with.
+pub fn skill_reference() -> String {
     let root = Cli::command();
     let mut lines = vec![
-        "---".to_owned(),
-        format!("name: {SKILL_NAME}"),
-        "description: Runs and controls MassOrca from its massorca command line: services, workspaces, projects, agents, skills, extensions and settings. Use it when a task needs one of those commands.".to_owned(),
-        "---".to_owned(),
-        String::new(),
-        "# massorca".to_owned(),
-        String::new(),
         format!(
-            "This guide is generated from the `massorca` command of MassOrca {}. Every command and flag below exists in that build. If a command or flag is refused, run `massorca --version` and tell the person that the installed build differs from this guide.",
+            "Generated from the `massorca` command of MassOrca {}. Every command and flag below exists in that build.",
             env!("CARGO_PKG_VERSION")
         ),
-        String::new(),
-        "Run `massorca <command> --help` for the full help of one command. Commands that change data, such as removing a workspace or a skill, run only when the person asked for that change.".to_owned(),
         String::new(),
         "## Global options".to_owned(),
         String::new(),
@@ -165,26 +164,67 @@ fn value_name(arg: &Arg) -> String {
 mod tests {
     use super::*;
 
-    /// The checked-in skill is what this build renders. When it fails, regenerate the file with
-    /// `massorca skills bundled show massorca > packages/skills/massorca/SKILL.md`.
+    /// The line of the checked-in skill where the command reference goes.
+    const MARKER: &str = "<!-- massorca:commands -->";
+
+    /// The checked-in skill is the hand-written part only: it marks where the command reference goes, once, and holds no
+    /// command list, so a PR that adds a command leaves this file alone.
     #[test]
-    fn the_checked_in_skill_is_what_this_build_renders() {
+    fn the_checked_in_skill_marks_one_place_for_the_command_reference() {
         let checked_in = include_str!("../../../packages/skills/massorca/SKILL.md");
+        let markers = checked_in.lines().filter(|line| *line == MARKER).count();
         assert_eq!(
-            massorca_skill_text(),
-            checked_in,
-            "the massorca skill drifted from the command definitions; regenerate it"
+            markers, 1,
+            "the checked-in skill must mark the command reference exactly once"
         );
     }
 
     #[test]
-    fn every_leaf_command_has_a_bullet() {
+    fn the_checked_in_skill_has_no_generated_command_list() {
+        let checked_in = include_str!("../../../packages/skills/massorca/SKILL.md");
+        assert!(
+            !checked_in
+                .lines()
+                .any(|line| line.starts_with("- `massorca ")),
+            "the checked-in skill holds a command list; the renderer adds it from the clap definitions"
+        );
+    }
+
+    /// The rendered skill is the checked-in part with the command reference in place of its marker.
+    #[test]
+    fn the_rendered_skill_puts_the_command_reference_where_the_marker_is() {
+        let checked_in = include_str!("../../../packages/skills/massorca/SKILL.md");
+        let (before, after) = checked_in
+            .split_once(MARKER)
+            .expect("the checked-in skill marks where the command reference goes");
+        let text = massorca_skill_text();
+        assert!(
+            text.starts_with(before),
+            "the hand-written part before the marker comes first"
+        );
+        assert!(
+            text.ends_with(after.strip_prefix('\n').unwrap_or(after)),
+            "the hand-written part after the marker comes last"
+        );
+        assert!(
+            text.contains("## Commands"),
+            "the command reference is in the middle"
+        );
+        assert!(!text.contains(MARKER), "the rendered skill keeps no marker");
+    }
+
+    /// Every command this build defines has its full path in the rendered skill.
+    #[test]
+    fn the_rendered_skill_names_every_command_of_this_build() {
         let text = massorca_skill_text();
         let mut paths = Vec::new();
         leaf_paths(&Cli::command(), "massorca", &mut paths);
         assert!(paths.iter().any(|path| path == "massorca service run"));
         for path in paths {
-            assert!(text.contains(&format!("- `{path}")), "no bullet for {path}");
+            assert!(
+                text.contains(&format!("`{path}")),
+                "the rendered skill does not name {path}"
+            );
         }
     }
 

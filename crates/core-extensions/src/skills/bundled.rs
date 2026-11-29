@@ -1,17 +1,47 @@
-//! The skills MassOrca ships (SKL-04). A bundled skill's files are embedded in the binary from `packages/skills/`, and it is
-//! placed by the placement path of a home skill (decision 0150): the source is a folder this host writes from those bytes,
-//! never a path a caller names. The record keeps the placed digest, so a build with other text sees the copies as outdated,
-//! and a refresh brings them up to date.
+//! The skills MassOrca ships (SKL-04). A bundled skill is its checked-in part, embedded from `packages/skills/`; the text a host
+//! places is that part with the command reference of this build at its marker (`COMMANDS_MARKER`). The skill is placed by the
+//! placement path of a home skill (decision 0150): the source is a folder this host writes from that text, never a path a
+//! caller names. The record keeps the placed digest, so a build with other commands sees the copies as outdated, and a refresh
+//! brings them up to date.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use super::placement::{managed_placements, place_skill, unplace_skill};
 use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
 use super::placement_model::{PlacementReport, PlacementStore};
 use super::placement_tree::{FolderDigest, is_plain_folder};
+
+/// The line of a bundled skill's checked-in part where the command reference goes.
+pub const COMMANDS_MARKER: &str = "<!-- massorca:commands -->";
+
+/// The command reference this host renders its bundled skills with. The command of the build sets it when it starts the
+/// service; the first value set stays.
+static COMMAND_REFERENCE: OnceLock<String> = OnceLock::new();
+
+/// Sets the command reference this host renders its bundled skills with.
+pub fn set_command_reference(reference: &str) {
+    let _ = COMMAND_REFERENCE.set(reference.to_owned());
+}
+
+/// The command reference this host renders with: empty until one is set.
+fn command_reference() -> &'static str {
+    COMMAND_REFERENCE.get().map_or("", String::as_str)
+}
+
+/// The checked-in part of a skill with `reference` in place of its marker line. A part without a marker is returned as it is.
+pub fn render_skill(hand_written: &str, reference: &str) -> String {
+    match hand_written.split_once(COMMANDS_MARKER) {
+        Some((before, after)) => format!(
+            "{before}{reference}{}",
+            after.strip_prefix('\n').unwrap_or(after)
+        ),
+        None => hand_written.to_owned(),
+    }
+}
 
 /// One skill this build ships: its folder name and its files, by path below the folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +69,9 @@ pub fn find_bundled(name: &str) -> Option<&'static BundledSkill> {
 }
 
 impl BundledSkill {
-    /// The skill's `SKILL.md`, as this build embeds it.
-    pub fn text(&self) -> &'static str {
+    /// The skill's checked-in part, as this build embeds it: its front matter and text, with the marker where the command
+    /// reference goes.
+    pub fn hand_written(&self) -> &'static str {
         self.files
             .iter()
             .find(|(path, _)| *path == "SKILL.md")
@@ -48,9 +79,14 @@ impl BundledSkill {
             .unwrap_or_default()
     }
 
+    /// The skill's `SKILL.md` as this host renders it: the checked-in part with the command reference.
+    pub fn text(&self) -> String {
+        render_skill(self.hand_written(), command_reference())
+    }
+
     /// The `description` of the skill's front matter.
     pub fn description(&self) -> &'static str {
-        let mut lines = self.text().lines();
+        let mut lines = self.hand_written().lines();
         if lines.next() != Some("---") {
             return "";
         }
@@ -60,13 +96,29 @@ impl BundledSkill {
             .unwrap_or_default()
     }
 
+    /// The files as this host places them: `SKILL.md` rendered, every other file as embedded.
+    fn placed_files(&self) -> Vec<(&'static str, Vec<u8>)> {
+        let text = self.text();
+        self.files
+            .iter()
+            .map(|(path, bytes)| {
+                let contents = if *path == "SKILL.md" {
+                    text.as_bytes().to_vec()
+                } else {
+                    bytes.to_vec()
+                };
+                (*path, contents)
+            })
+            .collect()
+    }
+
     /// The digest of the skill folder as placed: the value the record keeps for it. Folders hash in the order the placed copy
     /// is digested, so this equals the digest of a folder written from the same files.
     pub fn digest(&self) -> String {
-        let mut files: Vec<(PathBuf, &[u8])> = self
-            .files
-            .iter()
-            .map(|(path, bytes)| (PathBuf::from(path), *bytes))
+        let mut files: Vec<(PathBuf, Vec<u8>)> = self
+            .placed_files()
+            .into_iter()
+            .map(|(path, bytes)| (PathBuf::from(path), bytes))
             .collect();
         files.sort_by(|left, right| left.0.cmp(&right.0));
         let dirs: BTreeSet<PathBuf> = files
@@ -86,7 +138,7 @@ impl BundledSkill {
     }
 
     /// Writes the skill's files into `staging/<name>`, replacing what an earlier write left there, and returns that folder.
-    /// The folder is only ever written from the embedded bytes.
+    /// The folder is only ever written from this host's rendered text and the embedded bytes.
     fn write_source(&self, staging: &Path) -> Result<PathBuf, PlacementError> {
         let folder = staging.join(self.name);
         if fs::symlink_metadata(&folder).is_ok() {
@@ -102,7 +154,7 @@ impl BundledSkill {
                 source,
             })?;
         }
-        for (path, bytes) in self.files {
+        for (path, bytes) in self.placed_files() {
             let target = folder.join(path);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|source| PlacementError::Io {
@@ -111,7 +163,7 @@ impl BundledSkill {
                     source,
                 })?;
             }
-            fs::write(&target, bytes).map_err(|source| PlacementError::Io {
+            fs::write(&target, &bytes).map_err(|source| PlacementError::Io {
                 message: "cannot write the bundled skill",
                 path: target,
                 source,
@@ -174,6 +226,17 @@ pub fn bundled_statuses(store: &PlacementStore) -> Result<Vec<BundledStatus>, Pl
         .collect()
 }
 
+/// The refusal for a host whose command reference was never set: a skill placed without it would name no command.
+fn require_command_reference(staging: &Path) -> Result<(), PlacementError> {
+    if command_reference().is_empty() {
+        return Err(PlacementError::Unsupported {
+            path: staging.to_path_buf(),
+            reason: "this host has no command reference to render the bundled skill with",
+        });
+    }
+    Ok(())
+}
+
 /// Places a bundled skill for `agents`, from a folder written under `staging`.
 pub fn install_bundled(
     home: &Path,
@@ -182,6 +245,7 @@ pub fn install_bundled(
     skill: &BundledSkill,
     agents: &[PlacementAgent],
 ) -> Result<PlacementReport, PlacementError> {
+    require_command_reference(staging)?;
     let source = skill.write_source(staging)?;
     place_skill(home, store, &source, agents)
 }
@@ -195,6 +259,7 @@ pub fn refresh_bundled(
     staging: &Path,
     skill: &'static BundledSkill,
 ) -> Result<PlacementReport, PlacementError> {
+    require_command_reference(staging)?;
     let status = bundled_status(store, skill)?;
     if status.state == BundledState::NotPlaced {
         return Err(PlacementError::NotPlaced(skill.name.to_owned()));

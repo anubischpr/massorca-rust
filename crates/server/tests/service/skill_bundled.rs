@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use massorca_core_extensions::skills::SkillRootEnv;
+use massorca_core_extensions::skills::{SkillRootEnv, find_bundled, set_command_reference};
 use massorca_protocol::codes;
 use massorca_protocol::methods::skill_bundled::{
     self as bundled, BundledSkillState, SkillsBundledInstallParams, SkillsBundledListParams,
@@ -19,8 +19,15 @@ use tempfile::TempDir;
 
 use super::common::{connect, remote_code, start_with_discovery, stop, temp_home};
 
-/// The text this build ships: the checked-in file, which a test keeps equal to what the CLI renders.
-const SHIPPED: &str = include_str!("../../../../packages/skills/massorca/SKILL.md");
+/// The command reference this test host renders the bundled skill with; the CLI renders the real one at service start.
+const REFERENCE: &str = "## Commands\n\n- `massorca example run`: Runs the example.\n";
+
+/// The text the host places: the checked-in part with the reference.
+fn shipped() -> String {
+    find_bundled("massorca")
+        .expect("MassOrca ships the massorca skill")
+        .text()
+}
 
 fn discovery_of(home: &Path) -> DiscoveryOptions {
     DiscoveryOptions {
@@ -40,6 +47,7 @@ fn state_of(result: &SkillPlacementResult, agent: PlacementAgent) -> PlacementSt
 
 #[tokio::test]
 async fn the_bundled_skill_is_listed_and_placed_into_every_enabled_agent_folder() {
+    set_command_reference(REFERENCE);
     let profile_home = temp_home();
     let fake = TempDir::new().expect("a temporary folder");
     let user_home = fake.path().join("user-home");
@@ -86,7 +94,7 @@ async fn the_bundled_skill_is_listed_and_placed_into_every_enabled_agent_folder(
         assert_eq!(
             fs::read_to_string(user_home.join(folder).join("massorca/SKILL.md"))
                 .expect("the agent folder reads the skill"),
-            SHIPPED,
+            shipped(),
             "{folder}"
         );
     }
@@ -120,6 +128,7 @@ async fn the_bundled_skill_is_listed_and_placed_into_every_enabled_agent_folder(
 
 #[tokio::test]
 async fn refresh_and_install_refuse_what_cannot_be_placed() {
+    set_command_reference(REFERENCE);
     let profile_home = temp_home();
     let fake = TempDir::new().expect("a temporary folder");
     let user_home = fake.path().join("user-home");

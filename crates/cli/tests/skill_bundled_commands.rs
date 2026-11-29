@@ -1,11 +1,12 @@
 //! `massorca skills bundled list|install|refresh|remove|show` (SKL-04), through the CLI and a service that writes a fake home
-//! folder. `show` answers from this build alone and prints the checked-in skill text.
+//! folder. `show` answers from this build alone and prints the skill text this build renders.
 
 mod harness;
 
 use std::fs;
 
 use harness::{Sandbox, stdout_text};
+use massorca_cli::skill_guide::massorca_skill_text;
 use massorca_server::SKILL_HOME_ENV;
 use predicates::str::contains;
 use serde_json::Value;
@@ -60,7 +61,7 @@ fn bundled_install_places_the_skill_for_each_enabled_agent_and_list_reports_it()
     assert_eq!(
         fs::read_to_string(user_home.join(".claude/skills/massorca/SKILL.md"))
             .expect("the Claude folder reads the skill"),
-        SHIPPED
+        massorca_skill_text()
     );
 
     let listed = sandbox.json_ok("default", &["skills", "bundled", "list"]);
@@ -99,11 +100,27 @@ fn bundled_install_refuses_a_name_this_build_does_not_ship() {
         .stderr(contains("MassOrca ships no skill with that name"));
 }
 
+/// The line of the checked-in skill where the command reference goes.
+const MARKER: &str = "<!-- massorca:commands -->";
+
+/// `show` prints the checked-in part with the command reference in place of its marker, and answers without a service.
 #[test]
-fn bundled_show_prints_the_checked_in_text_without_a_service() {
+fn bundled_show_prints_the_checked_in_part_with_the_command_reference_without_a_service() {
     let sandbox = Sandbox::new();
     let outcome = sandbox.run("default", &["skills", "bundled", "show", "massorca"]);
-    assert_eq!(stdout_text(&outcome), SHIPPED);
+    let text = stdout_text(&outcome);
+    assert_eq!(text, massorca_skill_text());
+    let (before, _) = SHIPPED
+        .split_once(MARKER)
+        .expect("the checked-in skill marks where the command reference goes");
+    assert!(
+        text.starts_with(before),
+        "the hand-written part comes first"
+    );
+    assert!(
+        text.contains("## Commands"),
+        "the command reference follows it"
+    );
     assert!(
         !sandbox.profile_dir("default").join("skills").exists(),
         "show writes nothing"

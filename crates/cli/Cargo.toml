@@ -47,6 +47,7 @@ clap.workspace = true
 crossterm.workspace = true
 massorca-client.workspace = true
 massorca-core-remote.workspace = true
+massorca-core-extensions.workspace = true
 massorca-core-terminal.workspace = true
 massorca-net.workspace = true
 massorca-profile.workspace = true

@@ -16,8 +16,9 @@ mod roots;
 mod walk;
 
 pub use bundled::{
-    BundledSkill, BundledState, BundledStatus, bundled_skills, bundled_status, bundled_statuses,
-    find_bundled, install_bundled, refresh_bundled,
+    BundledSkill, BundledState, BundledStatus, COMMANDS_MARKER, bundled_skills, bundled_status,
+    bundled_statuses, find_bundled, install_bundled, refresh_bundled, render_skill,
+    set_command_reference,
 };
 pub use placement::{
     managed_placements, place_skill, place_skill_in, place_skill_with, place_skill_with_in,

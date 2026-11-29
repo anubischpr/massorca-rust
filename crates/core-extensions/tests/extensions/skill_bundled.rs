@@ -5,9 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use massorca_core_extensions::skills::{
-    BundledState, PlacementAgent, PlacementError, PlacementStore, SkillSource, SkillSourceKind,
-    Topology, bundled_status, detected_agents, find_bundled, install_bundled, managed_placements,
-    place_skill, refresh_bundled, unplace_skill,
+    BundledState, COMMANDS_MARKER, PlacementAgent, PlacementError, PlacementStore, SkillSource,
+    SkillSourceKind, Topology, bundled_status, detected_agents, find_bundled, install_bundled,
+    managed_placements, place_skill, refresh_bundled, render_skill, set_command_reference,
+    unplace_skill,
 };
 use tempfile::TempDir;
 
@@ -19,6 +20,7 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    set_command_reference(REFERENCE);
     let temp = TempDir::new().expect("a temporary folder");
     let home = temp.path().join("home");
     fs::create_dir_all(&home).expect("the fake home");
@@ -262,4 +264,47 @@ fn only_agent_roots_that_exist_count_as_enabled() {
         detected_agents(&sources),
         vec![PlacementAgent::Claude, PlacementAgent::Gemini]
     );
+}
+
+/// The command reference this test host renders the bundled skill with.
+const REFERENCE: &str = "## Commands\n\n- `massorca example run`: Runs the example.\n";
+
+/// The bundled text is the checked-in part with the host's command reference in place of its marker.
+#[test]
+fn the_bundled_text_puts_the_command_reference_where_the_checked_in_marker_is() {
+    set_command_reference(REFERENCE);
+    let skill = massorca();
+    let hand_written = skill.hand_written();
+    let (before, after) = hand_written
+        .split_once(COMMANDS_MARKER)
+        .expect("the checked-in skill marks where the command reference goes");
+    let expected = format!(
+        "{before}{REFERENCE}{}",
+        after.strip_prefix('\n').unwrap_or(after)
+    );
+    assert_eq!(render_skill(hand_written, REFERENCE), expected);
+    assert_eq!(skill.text(), expected);
+}
+
+/// A copy placed under another build's commands is outdated: its digest is of other text.
+#[test]
+fn a_copy_placed_under_other_commands_is_outdated_until_it_is_refreshed() {
+    set_command_reference(REFERENCE);
+    let fixture = fixture();
+    let other = render_skill(
+        massorca().hand_written(),
+        "## Commands\n\n- `massorca other run`: Runs another build's command.\n",
+    );
+    let folder = fixture._temp.path().join("other-build").join("massorca");
+    fs::create_dir_all(&folder).expect("the other build's folder");
+    fs::write(folder.join("SKILL.md"), other).expect("the other build's skill");
+    place_skill(
+        &fixture.home,
+        &fixture.store,
+        &folder,
+        &[PlacementAgent::Claude],
+    )
+    .expect("the other build placed it");
+    let status = bundled_status(&fixture.store, massorca()).expect("the status");
+    assert_eq!(status.state, BundledState::Outdated);
 }
