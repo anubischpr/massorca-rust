@@ -51,7 +51,10 @@ terminals hold (agent runs included), and one status per live terminal:
 | `ports` | One entry per listening socket: `port`, `address` (the bind address: a wildcard or one interface's), `connect_host` (`localhost` for a wildcard bind, otherwise the address), `pid`, `process_name`, `terminal_id`, `workspace_id`, and `session_id` when an agent session's current run uses the terminal. |
 | `terminals` | One status per live terminal, by creation time: `terminal_id`, `workspace_id`, `unverifiable`, and `partial`. |
 | `unverifiable` | The host's socket table cannot be read: nothing is known about any port, so `ports` is empty and every terminal is `unverifiable`. |
+| `truncated` | More than 50 sockets listen: `ports` holds the first 50 in answer order, and the rest are not listed (decision 0134). Absent means false. |
 | `sampled_at_ms` | When the sample was taken. |
+
+Port 22 is never listed, and at most 50 entries are kept (decision 0134).
 
 A process listening on IPv4 and on IPv6 has two entries, with the same `port` and `pid` and two addresses. Nothing is
 merged: a client that shows one row per process groups them by `pid` and `port`. The service's own listener is never
@@ -119,8 +122,8 @@ does not decide them.
 There is no event and no watch. A client polls while it shows the figure: every 2 seconds while a memory detail is
 open, otherwise with its usual status refresh. One sample reads the process table once (Unix) or each terminal's
 job (Windows), and a few system calls per process, so a poll costs little, but nothing samples while nobody asks. A sample is shared for about a second: a call within that
-time is answered with the sample already taken, and its `sampled_at_ms` is when that sample was taken. Ports are polled
-every 30 seconds while they are visible, as the reference does.
+time is answered with the sample already taken, and its `sampled_at_ms` is when that sample was taken. Ports are polled by the
+client: every 12 seconds, 30 while the port set is unchanged, and not while the window is hidden (REM-17, decision 0134).
 
 A client that cannot reach the service shows `unverifiable`, never zero: the CLI exits 4 with `memory.unverifiable`
 (`ports.unverifiable` for ports), and never reports "no ports" for an answer it could not get.
