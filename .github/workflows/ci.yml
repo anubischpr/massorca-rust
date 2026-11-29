@@ -216,6 +216,25 @@ jobs:
       - if: runner.os == 'Linux'
         run: cargo clippy -p massorca-ui -p massorca-desktop --all-targets --locked -- -D warnings
       - run: cargo test -p massorca-ui -p massorca-desktop --locked
+      # The HIST-02 surfaces (the session row tooltip, the Sessions tab rows and the palette's Sessions row) from fixed
+      # sample sessions. The Linux runner has no GPU, so GPUI's headless renderer needs Mesa's software Vulkan adapter.
+      - name: Software Vulkan for the session screenshots
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+      - name: Session screenshots
+        if: runner.os == 'Linux'
+        env:
+          MASSORCA_SCREENSHOT_DIR: ${{ runner.temp }}/session-screenshots
+        run: cargo test -p massorca-ui --test session_screenshots --locked -- --ignored
+      - name: Upload the session screenshots
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: session-screenshots-linux
+          path: ${{ runner.temp }}/session-screenshots
+          if-no-files-found: error
 
   # A core-only change still reaches the desktop through the client and the
   # service, so the desktop's real-service tests run against it. Only the
