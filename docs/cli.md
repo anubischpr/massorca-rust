@@ -52,7 +52,7 @@ machine.
 | `project add <PATH> [--name NAME] [--folder \| --git] [--workspaces-root DIR] [--icon ICON]` | Registers a git repository (its toplevel) or a folder. Without `--folder` or `--git`, a directory inside a repository is a git project. When neither is given and the directory is not inside a repository, a warning on stderr says it was added as a plain folder (text mode only). `--icon ICON` sets the icon: `emoji:<emoji>`, `lucide:<name>` or `image:<PNG file>`, and the CLI sends the file as an upload. Without it, the icon is detected from the repository's files when there is one: the first PNG or WebP at a conventional location, else the icon an `index.html` or a JSX route root (`app/root.tsx`) declares, else the `icon` of `package.json` (a PNG or WebP path inside the repository, or a data URI). Every file read stays inside the repository (decisions 0091 and 0180). |
 | `project list` | Lists every project, ordered by name, with its icon in an `ICON` column and the owner of its remote in an `OWNER` column (`-` when there is none). |
 | `project show <PROJECT>` | Shows one project, with its workspaces root (`workspaces root:`; `workspaces_root` in JSON), its icon when it has one and its remote owner as `owner:` when it has one. The owner is the first path segment group of the primary network remote (`origin` when it is a network remote, else the first network remote, as `git remotes` marks it), such as `acme` for `git@github.com:acme/widgets.git` or `group/sub` for a nested GitLab group; it is absent for a folder project or when no remote is a network remote. It is read from git on every call, so a changed remote shows at once. `PROJECT` is its id, name or path. |
-| `project update <PROJECT> (--icon ICON \| --clear-icon)` | Sets the project's icon with `--icon`, which takes the forms of `project add --icon`, or removes it with `--clear-icon`, so the project shows the default icon. A Lucide icon takes a colour as `lucide:<name>:<colour>`, where `<colour>` is `usage-1` to `usage-6` or `neutral`; without one it is neutral. Prints the icon. |
+| `project update <PROJECT> (--icon ICON \| --clear-icon \| --refresh-icon)` | Sets the project's icon with `--icon`, which takes the forms of `project add --icon`, or removes it with `--clear-icon`, so the project shows the default icon. `--refresh-icon` detects the icon again: the repository's files first, then the GitHub owner's avatar when the setting `projects.fetch_owner_avatar` allows it (decision 0182). An icon the owner set is kept. Needs a service that offers `project-icon-refresh/1`. A Lucide icon takes a colour as `lucide:<name>:<colour>`, where `<colour>` is `usage-1` to `usage-6` or `neutral`; without one it is neutral. Prints the icon. |
 | `project scripts <PROJECT> [--workspace WORKSPACE]` | Shows the scripts as `project trust-scripts` without `--hash` does, and changes nothing. |
 | `project trust-scripts <PROJECT> [--workspace WORKSPACE] [--hash HASH]...` | Shows the `setup` and `archive` scripts of the project's `orca.yaml`, or of `WORKSPACE`'s copy (its `setup` only: removal reads `archive` from the project's), each with its SHA-256 and whether it is `trusted`, `not trusted` or `changed since it was trusted`, and the command that trusts it. `--hash` trusts the shown script with that hash; repeat it for both. A hash no shown script has exits 2 with `usage.unknown_script_hash`, and one that no longer matches the file is refused with `script.changed`. Trusting needs host-admin. A script runs only while its exact content is trusted (decision 0095). |
 | `project inspect <PATH>` | Shows what `project add` without `--folder` or `--git` would register: a git repository at its toplevel, or a plain folder, and the id of a project already registered there. Registers nothing. |
@@ -195,10 +195,16 @@ path inside `.worktrees` longer than 260 characters is refused with `workspace.p
 - The main worktree of a repository is never removed, and a locked worktree is refused
   with `workspace.locked`.
 - A workspace whose delegated children write in workspaces of their own, a child's child
-  included, refuses with `workspace.has_children`; the message names them. The workspace's own
-  refusals above are checked first and come before it. `--with-children` removes them first, deepest first, each with the same checks and the other flags given. A
-  refused child stops the removal: the children already removed stay removed, the message names
-  them, and the workspace is kept (decision 0110).
+  included, refuses with `workspace.has_children`; the message names them. Children are the
+  workspaces of agents delegated from a session in it and, when it is the worktree made for one
+  attempt of a team task, the worktrees made for the tasks delegated during that attempt, in any
+  project; a read-only child or a shared folder is not one, and a folder a task last ran in has
+  no team children. The workspace's own refusals above are checked first and come before it.
+  `--with-children` removes them first, deepest first, each with the same checks and the other
+  flags given, and prints a `removed workspace <NAME>` line for each child before the
+  workspace's own. Every child is checked before the first is removed: a refused child, or any
+  with uncommitted or untracked changes (all of them named), removes nothing and keeps the
+  workspace (decision 0110).
 - Before anything is stopped or removed, the project's `orca.yaml` `scripts.archive` runs in the
   worktree, in a service terminal titled `Archive`, for up to 120 seconds, and the output prints
   `archive script ran in terminal <ID>`. A non-zero exit or a timeout refuses the removal with
@@ -217,6 +223,12 @@ Settings that affect workspace names are changed with `config set` (`config list
 sends to its first session, from a title the kind's one-shot form writes, and its branch with it. Prompts typed by the
 prompt queue count too. A rename by this setting makes the name the person's, so the workspace is renamed once, and
 never a typed name (decision 0118). Set it to `false` to keep the generated names.
+
+`projects.fetch_owner_avatar` (`true` by default) lets a git project whose primary remote is on github.com take its GitHub
+owner's avatar as its icon, when the repository has no icon of its own (decision 0182). The avatar is fetched once, after
+`project add` answers, with a five-second limit; no credential is sent, and a failed fetch leaves the project without an
+icon. `project update <PROJECT> --refresh-icon` detects the icon again the same way, and fetches the avatar only while this
+setting is on. Set it to `false` to fetch no avatar at all.
 
 ### Terminals
 

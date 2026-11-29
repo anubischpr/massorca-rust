@@ -87,6 +87,7 @@ fn package_json_icon(root: &Path) -> Option<ProjectIcon> {
         return ProjectIcon::Image {
             src: icon.to_owned(),
             source: ProjectIconSource::File,
+            origin: None,
             label: Some("package.json".to_owned()),
         }
         .normalized()

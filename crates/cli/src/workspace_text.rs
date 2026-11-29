@@ -1,7 +1,7 @@
 //! Human-readable lines for projects and workspaces: key-value blocks and aligned tables.
 
 use massorca_protocol::methods::projects::{
-    Project, ProjectIcon, ProjectIconSource, ProjectInspection, ProjectKind,
+    IconOrigin, Project, ProjectIcon, ProjectIconSource, ProjectInspection, ProjectKind,
 };
 use massorca_protocol::methods::workspaces::{
     UnregisteredWorktree, Workspace, WorkspaceArchive, WorkspaceCheck, WorkspaceKind,
@@ -307,7 +307,7 @@ pub fn unregistered_line(worktree: &UnregisteredWorktree) -> String {
     )
 }
 
-/// A project's icon as `emoji:<emoji>`, `lucide:<name>[:<colour>]` or `image:<label> (upload|file)`, read as the forms `--icon` takes.
+/// A project's icon as `emoji:<emoji>`, `lucide:<name>[:<colour>]` or `image:<label> (upload|file|avatar|unknown)`, read as the forms `--icon` takes.
 pub fn icon_text(icon: &ProjectIcon) -> String {
     match icon {
         ProjectIcon::Emoji { emoji } => format!("emoji:{emoji}"),
@@ -315,10 +315,17 @@ pub fn icon_text(icon: &ProjectIcon) -> String {
             Some(color) => format!("lucide:{name}:{}", color.token()),
             None => format!("lucide:{name}"),
         },
-        ProjectIcon::Image { source, label, .. } => {
-            let origin = match source {
-                ProjectIconSource::Upload => "upload",
-                ProjectIconSource::File => "file",
+        ProjectIcon::Image {
+            source,
+            origin,
+            label,
+            ..
+        } => {
+            let origin = match (origin, source) {
+                (Some(IconOrigin::Avatar), _) => "avatar",
+                (Some(IconOrigin::Unknown), _) | (None, ProjectIconSource::Unknown) => "unknown",
+                (None, ProjectIconSource::Upload) => "upload",
+                (None, ProjectIconSource::File) => "file",
             };
             format!("image:{} ({origin})", label.as_deref().unwrap_or("image"))
         }
