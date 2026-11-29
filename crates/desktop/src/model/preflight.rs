@@ -2,9 +2,9 @@
 //! after connect. The state and the words come from the Git row of Settings (GIT-01, `git_availability`), so the notice
 //! and the row name the same thing the same way. This file only picks which states reach the Canvas.
 
-use massorca_protocol::methods::service::GitStatus as ServiceGitStatus;
+use massorca_protocol::methods::service::{GitStatus as ServiceGitStatus, ToolList};
 
-use super::git_availability::{GitState, git_row};
+use super::git_availability::{GitState, git_row_for};
 use crate::service::Refusal;
 
 /// A notice above the Canvas: the Git row's state word as its title, and its sentence as the message.
@@ -18,12 +18,13 @@ pub struct PreflightNotice {
 /// Canvas; present, unknown, unreported, refused and not yet answered git stay in Settings.
 pub fn preflight_notice(
     connected: bool,
+    tools: Option<&ToolList>,
     answer: Option<&Result<Option<ServiceGitStatus>, Refusal>>,
 ) -> Option<PreflightNotice> {
     if !connected {
         return None;
     }
-    let row = git_row(answer);
+    let row = git_row_for(tools, answer);
     match row.state {
         GitState::Missing | GitState::TooOld { .. } => Some(PreflightNotice {
             title: row.word,
@@ -40,7 +41,9 @@ pub fn preflight_notice(
 mod tests {
     use super::*;
     use crate::data::{DataSource, SampleDataSource};
+    use crate::model::git_availability::{GIT_TOOL, git_row};
     use crate::model::shell_state::ShellModel;
+    use massorca_protocol::methods::service::{ToolInfo, ToolKind, ToolState};
 
     fn missing() -> PreflightNotice {
         PreflightNotice {
@@ -65,7 +68,7 @@ mod tests {
     #[test]
     fn a_missing_git_reaches_the_canvas_with_the_settings_row_words() {
         let answer = Ok(Some(ServiceGitStatus::Missing));
-        let notice = preflight_notice(true, Some(&answer)).expect("a notice");
+        let notice = preflight_notice(true, None, Some(&answer)).expect("a notice");
         let row = git_row(Some(&answer));
         assert_eq!(notice.title, row.word);
         assert_eq!(notice.message, row.detail);
@@ -83,7 +86,7 @@ mod tests {
             version: "2.20.1".to_owned(),
             required: "2.25.0".to_owned(),
         }));
-        let notice = preflight_notice(true, Some(&answer)).expect("a notice");
+        let notice = preflight_notice(true, None, Some(&answer)).expect("a notice");
         assert_eq!(notice.title, "Too old");
         assert!(notice.message.contains("2.20.1"), "{}", notice.message);
         assert!(notice.message.contains("2.25.0"), "{}", notice.message);
@@ -95,6 +98,24 @@ mod tests {
     }
 
     #[test]
+    fn the_git_tool_decides_the_notice_over_an_older_report() {
+        let tools = ToolList {
+            tools: vec![ToolInfo {
+                id: GIT_TOOL.to_owned(),
+                kind: ToolKind::Vcs,
+                state: ToolState::Missing,
+                version: None,
+                path: None,
+            }],
+        };
+        let present = Ok(Some(ServiceGitStatus::Present {
+            version: "2.49.0".to_owned(),
+        }));
+        let notice = preflight_notice(true, Some(&tools), Some(&present)).expect("a notice");
+        assert_eq!(notice.title, "Not installed");
+    }
+
+    #[test]
     fn present_unknown_unreported_refused_and_unanswered_git_draw_no_notice() {
         let present = Ok(Some(ServiceGitStatus::Present {
             version: "2.49.0".to_owned(),
@@ -103,17 +124,25 @@ mod tests {
             reason: "timed out".to_owned(),
         }));
         let refused = Err(Refusal::unavailable("the service went away"));
-        assert_eq!(preflight_notice(true, Some(&present)), None);
-        assert_eq!(preflight_notice(true, Some(&unknown)), None);
-        assert_eq!(preflight_notice(true, Some(&Ok(None))), None, "unreported");
-        assert_eq!(preflight_notice(true, Some(&refused)), None, "refused");
-        assert_eq!(preflight_notice(true, None), None, "not checked yet");
+        assert_eq!(preflight_notice(true, None, Some(&present)), None);
+        assert_eq!(preflight_notice(true, None, Some(&unknown)), None);
+        assert_eq!(
+            preflight_notice(true, None, Some(&Ok(None))),
+            None,
+            "unreported"
+        );
+        assert_eq!(
+            preflight_notice(true, None, Some(&refused)),
+            None,
+            "refused"
+        );
+        assert_eq!(preflight_notice(true, None, None), None, "not checked yet");
     }
 
     #[test]
     fn nothing_is_named_while_the_link_is_down() {
         let answer = Ok(Some(ServiceGitStatus::Missing));
-        assert_eq!(preflight_notice(false, Some(&answer)), None);
+        assert_eq!(preflight_notice(false, None, Some(&answer)), None);
     }
 
     #[test]
