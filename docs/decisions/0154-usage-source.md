@@ -14,9 +14,8 @@ that hands a credential out yet.
 
 ## Decision
 
-- **One switch.** The core setting `usage.enabled` (boolean, default `false`) in the existing settings store turns usage
-  on for the host. It is not per account. While it is off nothing is read or kept, and every answer is
-  `collection: "off"`, never an empty list. Turning it off drops the cache and announces each dropped account.
+- **One switch.** Superseded by the owner ruling of 2026-11-28 (see the amendment below): usage was turned on for the
+  host by one core boolean setting, off by default, and answered `collection: "off"` while it was off.
 - **Local data only.** A reading comes from the vendor CLI's logs under the account's folder, found through
   `paths::valid_account_home` for the ids the store lists. Only files that hold no secrets are read, and only their
   numbers are kept: never `.credentials.json`, `.claude.json`, `auth.json` or `config.toml`. Walks do not follow links
@@ -52,13 +51,38 @@ that hands a credential out yet.
 
 ## Remaining
 
-- A stacked follow-up adds vendor endpoint sources behind the same switch, through the agents session's
+- A stacked follow-up adds vendor endpoint sources, through the agents session's
   `Agents::with_account_credential` (closure-only access to the zeroized secret). Its rules: the credential goes only to
   that vendor's official endpoint over TLS; results are cached with backoff and respect the vendor's rate limits; nothing
-  is sent anywhere else and each host queries only its own accounts; no query runs while the switch is off; tests use a
+  is sent anywhere else and each host queries only its own accounts; no query runs for a signed-out account; tests use a
   fake vendor endpoint.
 - A byte budget per refresh: the walks bound files and line length, not the total bytes one refresh reads across an
   account's logs.
+
+## Amendment 2026-11-28 (owner ruling)
+
+> "usage is always on for every active agent account; the global usage switch (off by default) is removed."
+>
+> What stays: "the account credential is lent only through with_account_credential, only to the vendor's official
+> endpoint, ignoring any endpoint override, never logged or stored."
+>
+> What changes: "no setting gates the query. Keep the cost bounded instead (cache, a sane refresh interval, backoff on
+> errors, no query for an account that is signed out)."
+
+- **The switch is removed.** The core setting `usage.enabled` is gone: it is no longer declared, `config.set` refuses it
+  as an unknown key, the protocol constant `SETTING_ENABLED` is gone, and the CLI no longer suggests turning it on.
+  Every active agent account of a kind with a usage reader is read on every host.
+- **The wire stays compatible.** `UsageList.collection` stays, because older clients read it; a current host always
+  answers `on`. `off` and `unknown` stay in the enum for older hosts. `usage.changed` now fires when a reading changes
+  or an account is gone.
+- **Signed out.** A new state `signed_out` is an active account whose vendor sign-in is missing: its stored account
+  state is `needs_sign_in` or `not_set_up`. It is never read, carries no figures and no fetch times, and is read again
+  once the account is signed in. An older client decodes it as `unknown`.
+- **What bounds the cost now.** The in-memory cache, which reads always answer; one read a minute per account after a
+  good read; after a failed read a wait that doubles up to 15 minutes, which `usage.refresh` keeps to as well; one fetch
+  per account at a time and none within 5 seconds of the last; and no read of a signed-out account.
+- **An unknown account is refused.** `usage.list` or `usage.refresh` for an account id the host does not know answers
+  `request.invalid_params`, never an empty or `off` answer.
 
 ## Amendment 2026-11-29: usage popover fields
 

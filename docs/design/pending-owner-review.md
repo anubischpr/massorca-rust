@@ -75,6 +75,14 @@ Taken by the orchestrator on the owner's behalf. The decision text is in decisio
 |---|---|---|---|
 | AG-11 | **Standing launch settings accept endpoint overrides** (an explicit list: `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `OPENAI_API_BASE`, the proxy names; any other `*_BASE_URL`, such as a download mirror, stays refused) and keep refusing the injection class (`LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, trust stores and the like). Host-admin runs only, marked `holds_secrets`; the override is shown by name in the CLI and in `agent.settings.get`; the vault still refuses both classes for a secret; the usage query ignores standing overrides. The override shows only in the settings views (`agent.settings.get` and `set`, `massorca agent settings show`), not on a run's start output or session view; the owner may want it shown on the run too. | Refuse every endpoint name in standing settings (amendment A4 as it stood). | A kind can point at another provider or proxy only through a standing wrapper program. |
 
+## Agent usage (2026-11-28)
+
+Decided by the owner. The decision text is in decision 0154 and decision 0176, each in its amendment of 2026-11-28.
+
+| # | Decision taken | Alternative | What changes with the alternative |
+|---|---|---|---|
+| US-1 | **Usage is always on for every active agent account**; the global usage switch (off by default) is removed, with its setting and its CLI hint. The account credential is still lent only through `with_account_credential`, only to the vendor's official endpoint, ignoring any endpoint override, never logged or stored. The cost is bounded by the cache, a one-minute refresh, a doubling backoff after errors and no query for a signed-out account. **Owner-decided 2026-11-28.** | Keep the global switch, off by default. | Usage stays empty until someone turns the setting on, and every vendor query waits on it. |
+
 ## Consistency pass (2026-11-13)
 
 Every screen was checked against [agreements.md](agreements.md) (93 agreements). Where it was unclear whether an agreement reaches a screen, the most consistent reading was applied and is listed here. Where two agreements conflicted, the later one won.
