@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use massorca_client::{Client, ClientError};
 use massorca_core_remote::self_update::Supervisor;
+use massorca_process::test_executable::copy_executable;
 use massorca_protocol::codes as core_codes;
 use massorca_protocol::methods::self_update::{
-    self as update, MAX_BINARY_BYTES, UpdateBeginParams, UpdateBegun, UpdateChunkAccepted,
-    UpdateChunkParams, UpdateFinishParams, UpdateInstalled, UpdateRollbackParams, codes,
+    self as update, MAX_BINARY_BYTES, MAX_CHUNK_BYTES, UpdateBeginParams, UpdateBegun,
+    UpdateChunkAccepted, UpdateChunkParams, UpdateFinishParams, UpdateInstalled,
+    UpdateRollbackParams, codes,
 };
 use massorca_server::{RunningService, SelfUpdateOptions, Service, ServiceConfig};
 use sha2::{Digest, Sha256};
@@ -173,21 +175,55 @@ async fn upload(
             },
         )
         .await?;
-    let half = bytes.len() / 2;
-    for (offset, part) in [(0, &bytes[..half]), (half, &bytes[half..])] {
-        let _: UpdateChunkAccepted = client
-            .call(
-                update::UPDATE_CHUNK,
-                &UpdateChunkParams::new(&begun.upload_id, offset as u64, part),
-            )
-            .await?;
-    }
+    send_chunks(client, &begun.upload_id, bytes).await?;
     client
         .call(update::UPDATE_FINISH, &finish(begun.upload_id))
         .await
 }
 
 /// Finishes expecting the fake's default version.
+/// Sends `bytes` in chunks no larger than the host takes.
+async fn send_chunks(client: &Client, upload_id: &str, bytes: &[u8]) -> Result<(), ClientError> {
+    for (index, part) in bytes.chunks(MAX_CHUNK_BYTES).enumerate() {
+        let offset = (index * MAX_CHUNK_BYTES) as u64;
+        let _: UpdateChunkAccepted = client
+            .call(
+                update::UPDATE_CHUNK,
+                &UpdateChunkParams::new(upload_id, offset, part),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to `path` as an executable, as an install would leave it.
+fn write_executable(path: &Path, bytes: &[u8]) {
+    let source = path.with_extension("bytes");
+    std::fs::write(&source, bytes).expect("the bytes");
+    copy_executable(&source, path).expect("the executable");
+    std::fs::remove_file(&source).expect("the bytes are removed");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    }
+}
+
+/// On Unix, the owner may execute `path`.
+fn assert_executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .expect("the file")
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o100, 0, "{} has mode {mode:o}", path.display());
+    }
+    #[cfg(not(unix))]
+    assert!(path.is_file(), "{}", path.display());
+}
+
 fn plain(upload_id: String) -> UpdateFinishParams {
     UpdateFinishParams {
         upload_id,
@@ -250,6 +286,7 @@ async fn an_update_swaps_the_binary_keeps_previous_and_restarts() {
     assert_eq!(installed.supervisor, "test");
     assert_eq!(std::fs::read(&host.installed).expect("installed"), bytes);
     assert_eq!(std::fs::read(host.previous()).expect("previous"), OLD);
+    assert_executable(&host.installed);
     wait_for(&host.sibling(".restarted")).await;
     stop(host.running).await;
 }
@@ -370,7 +407,7 @@ async fn a_rollback_restores_previous_after_a_dry_run_names_it() {
         "massorca 1.0.0 (protocol 1..{})",
         massorca_protocol::PROTOCOL_VERSION
     )));
-    std::fs::write(host.previous(), &kept).expect("a kept binary");
+    write_executable(&host.previous(), &kept);
     let named: UpdateInstalled = client
         .call(update::UPDATE_ROLLBACK, &rollback(true))
         .await
@@ -441,13 +478,12 @@ async fn a_staged_file_changed_after_its_chunks_is_refused() {
     let client = host.client().await;
     let bytes = fake_bytes(None);
     let begun = begin(&client, &bytes).await.expect("begun");
-    let _: UpdateChunkAccepted = client
-        .call(
-            update::UPDATE_CHUNK,
-            &UpdateChunkParams::new(&begun.upload_id, 0, &bytes),
-        )
+    send_chunks(&client, &begun.upload_id, &bytes)
         .await
-        .expect("the chunk");
+        .expect("the chunks");
+    for staged in host.staged() {
+        assert_executable(&staged);
+    }
     for staged in host.staged() {
         let mut file = std::fs::OpenOptions::new()
             .append(true)
@@ -476,7 +512,7 @@ async fn another_connection_cannot_take_over_an_upload_until_its_owner_leaves() 
     let error = second
         .call::<_, UpdateChunkAccepted>(
             update::UPDATE_CHUNK,
-            &UpdateChunkParams::new(&begun.upload_id, 0, &bytes),
+            &UpdateChunkParams::new(&begun.upload_id, 0, &bytes[..1]),
         )
         .await
         .expect_err("not its upload");
