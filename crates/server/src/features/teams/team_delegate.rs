@@ -436,6 +436,34 @@ fn plan_mode_among(modes: &[PermissionMode]) -> Option<String> {
         .map(|mode| mode.id.clone())
 }
 
+/// The mode of kind `kind` that keeps a one-turn run from changing anything (AUTO-13): its plan mode, else its read-only
+/// sandbox. `None` when the kind declares neither, and the caller then fails closed.
+pub(super) fn read_only_mode_of(agents: &Agents, kind: &str) -> Option<String> {
+    let modes = agents
+        .kinds()
+        .kinds
+        .into_iter()
+        .find(|declared| declared.id == kind)?
+        .permission_modes;
+    read_only_mode_among(&modes)
+}
+
+/// A plan mode, else a read-only sandbox that never asks (a one-turn run has no one to answer), else one that may ask.
+/// A bypass mode, or one the vendor may silently start as another, never counts.
+fn read_only_mode_among(modes: &[PermissionMode]) -> Option<String> {
+    let sure: Vec<PermissionMode> = modes
+        .iter()
+        .filter(|mode| !mode.bypass && !mode.may_fall_back)
+        .cloned()
+        .collect();
+    plan_mode_among(&sure).or_else(|| {
+        ["read-only-never", "read-only"]
+            .into_iter()
+            .find_map(|id| sure.iter().find(|mode| mode.id == id))
+            .map(|mode| mode.id.clone())
+    })
+}
+
 /// The mode a delegated child runs in (decision 0128). A read-only child starts in its kind's plan mode, so it cannot
 /// edit, and keeps the vendor's default when the kind has none. A writing child gets its team's mode, but none when its
 /// parent runs in the default or its parent's bot is gone.
@@ -654,6 +682,35 @@ mod tests {
         let modes = vec![mode("acceptEdits", "Accept edits", false)];
         assert_eq!(plan_mode_among(&modes), None);
         assert_eq!(plan_mode_among(&[]), None);
+    }
+
+    #[test]
+    fn a_read_only_run_takes_plan_else_the_read_only_sandbox_and_never_a_mode_that_may_fall_back() {
+        // Codex's modes: the sandbox that never asks wins over the one that asks.
+        let codex = vec![
+            mode("workspace-write", "Auto", false),
+            mode("read-only", "Read only", false),
+            mode("read-only-never", "Read only, never ask", false),
+            mode("danger-full-access", "Full access", true),
+        ];
+        assert_eq!(
+            read_only_mode_among(&codex).as_deref(),
+            Some("read-only-never")
+        );
+        let claude = vec![
+            mode("acceptEdits", "Accept edits", false),
+            mode("plan", "Plan", false),
+        ];
+        assert_eq!(read_only_mode_among(&claude).as_deref(), Some("plan"));
+        let fallible: PermissionMode = serde_json::from_value(
+            serde_json::json!({ "id": "plan", "label": "Plan", "may_fall_back": true }),
+        )
+        .unwrap();
+        assert_eq!(read_only_mode_among(&[fallible]), None);
+        assert_eq!(
+            read_only_mode_among(&[mode("acceptEdits", "Accept edits", false)]),
+            None
+        );
     }
 
     #[test]
