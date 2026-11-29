@@ -16,6 +16,7 @@ use super::definition::{
 };
 use super::destination::{self, Stored};
 use super::launch_options::{check_effort_declared, check_extra_args, check_reuse, stored_args};
+use super::ownership::{fence, is_orphan};
 use super::selectors::automation;
 use super::view::automation_view;
 use crate::context::RequestCtx;
@@ -31,9 +32,13 @@ pub(super) async fn list(ctx: RequestCtx, _params: NoParams) -> Result<Automatio
             .iter()
             .map(|row| automation_view(store, row, &host))
             .collect::<Result<Vec<_>, _>>()?;
+        let orphans = automations
+            .iter()
+            .filter(|automation| is_orphan(automation.owner.as_ref()))
+            .count();
         Ok(AutomationList {
             automations,
-            orphan_count: 0,
+            orphan_count: u32::try_from(orphans).unwrap_or(u32::MAX),
         })
     })
     .await
@@ -99,6 +104,7 @@ pub(super) async fn update(
     let git = ctx.state.git.clone();
     blocking(&ctx, move |store, agents| {
         let old = automation(store, &params.automation)?;
+        fence(store, &old.id, params.expected_owner.as_ref())?;
         let now = now_ms();
         let mut row = old.clone();
         let schedule_moved = apply_edit(&mut row, &params, &domain, &git, agents, now)?;
@@ -111,6 +117,8 @@ pub(super) async fn update(
             NextRun::Keep
         };
         let written = write_edit(store, &row, next, &mut now_ms)?;
+        // A new project or destination can make an SSH owner span two hosts (AUTO-08).
+        store.classify_automation_owners().map_err(store_error)?;
         automation_view(store, &written, &host)
     })
     .await

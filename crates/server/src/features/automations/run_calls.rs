@@ -4,8 +4,8 @@
 
 use massorca_core_store::{now_ms, run_state};
 use massorca_protocol::methods::automations::{
-    AutomationRef, AutomationRun, AutomationRunList, AutomationRunsParams, DEFAULT_RUNS_LIMIT,
-    MAX_RUNS_LIMIT,
+    AutomationRun, AutomationRunList, AutomationRunNowParams, AutomationRunsParams,
+    DEFAULT_RUNS_LIMIT, MAX_RUNS_LIMIT,
 };
 use massorca_protocol::methods::events::{ChangeEvent, TOPIC_WORKSPACE_CREATED};
 use massorca_protocol::{ErrorBody, codes};
@@ -13,6 +13,7 @@ use massorca_protocol::{ErrorBody, codes};
 use super::destination::refusal;
 use super::launch::dispatch;
 use super::launch_options::session_refusal;
+use super::ownership::fence_run;
 use super::runs::{TRIGGER_MANUAL, placed_run, prune, publish, run_view};
 use super::selectors::automation;
 use crate::context::RequestCtx;
@@ -21,11 +22,13 @@ use crate::features::workspace_domain::for_mutation;
 
 pub(super) async fn run_now(
     ctx: RequestCtx,
-    params: AutomationRef,
+    params: AutomationRunNowParams,
 ) -> Result<AutomationRun, ErrorBody> {
     let workspaces = for_mutation(&ctx).await?;
     let (run, made) = blocking(&ctx, move |store, agents| {
         let row = automation(store, &params.automation)?;
+        // An orphan or a stale owner is refused before anything is recorded (AUTO-08).
+        fence_run(store, &row.id, params.expected_owner.as_ref())?;
         let now = now_ms();
         let refused = refusal(&workspaces, &row).or_else(|| session_refusal(store, agents, &row));
         let mut run = placed_run(&row, TRIGGER_MANUAL, now, refused, now);

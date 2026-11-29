@@ -6,6 +6,7 @@ mod agent_packages;
 mod agents_chat;
 mod agents_redaction;
 mod agents_seen;
+mod automation_owners;
 mod automations;
 mod calendar;
 mod capabilities;
