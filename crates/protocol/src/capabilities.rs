@@ -133,6 +133,8 @@ pub const SERVICES: &str = "services/1";
 pub const HOST: &str = "host/1";
 /// Port forwards to loopback ports on the host (`host.forward*`, decision 0131): needs `binary-frames/1` too.
 pub const PORT_FORWARD: &str = "port-forward/1";
+/// A workspace's files, read-only and held inside its root (`file.list`, `file.read`, decision 0136).
+pub const FILES: &str = "files/1";
 /// The command table: `commands.describe`, which lists every command with its method, permission and parameters.
 pub const COMMANDS: &str = "commands/1";
 /// Scheduled automation definitions (`automation.*`, decision 0123). Not offered by a service that predates them.
