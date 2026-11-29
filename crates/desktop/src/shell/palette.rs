@@ -262,7 +262,7 @@ fn trailing(item: &PaletteItem, theme: &Theme) -> Option<AnyElement> {
             div()
                 .flex_none()
                 .text_style(TYPE_CAPTION)
-                .text_color(theme.palette.text.secondary)
+                .text_color(theme.palette.text.tertiary)
                 .child(text)
                 .into_any_element(),
         ),
