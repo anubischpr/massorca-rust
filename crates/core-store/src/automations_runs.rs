@@ -251,7 +251,8 @@ impl Store {
 
     /// Records what a dispatching run is about to do, before its agent is asked for anything (AUTO-06): the session it
     /// reuses with the time its prompt is recorded, or the session a fresh run starts after. A stop in between is settled
-    /// at the next start. Returns whether the run was still dispatching.
+    /// at the next start. A reused session that another run holds in progress is refused, and nothing is written. Returns
+    /// whether the run was still dispatching and took the claim.
     pub fn claim_automation_run(
         &self,
         id: &str,
@@ -260,10 +261,24 @@ impl Store {
         reuse_baseline_ms: Option<i64>,
         fallback_from: Option<&str>,
     ) -> Result<bool, StoreError> {
-        let changed = self.lock().execute(
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        // A session serves one run in progress at a time: another run that holds it refuses this claim, atomically.
+        if let Some(session) = session_id {
+            let held: bool = transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM automation_runs WHERE session_id = ?1 AND state IN ('dispatching','dispatched') AND id <> ?2)",
+                params![session, id],
+                |row| row.get(0),
+            )?;
+            if held {
+                return Ok(false);
+            }
+        }
+        let changed = transaction.execute(
             "UPDATE automation_runs SET session_id = ?2, workspace_id = ?3, reuse_baseline_ms = ?4, fallback_from_session = ?5 WHERE id = ?1 AND state = 'dispatching'",
             params![id, session_id, workspace_id, reuse_baseline_ms, fallback_from],
         )?;
+        transaction.commit()?;
         Ok(changed > 0)
     }
 

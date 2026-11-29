@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use massorca_core_agents::{Agents, SecretGrant};
 use massorca_core_store::{AutomationRow, AutomationRunRow, Store, destination, now_ms};
@@ -27,6 +28,12 @@ const WITHHELD: &str =
 pub(super) const RUN_REQUEST_PREFIX: &str = "automation.run:";
 /// The name of a folder project's workspace when the project has none at its own path.
 const FOLDER_WORKSPACE: &str = "automations";
+/// The sentence of a run whose reused session another run holds in progress.
+const BUSY: &str =
+    "The session this automation reuses is still running another run, so the run did not start.";
+/// Serializes this process's dispatches: choosing the session a run reuses or falls back from and claiming it are one
+/// step, so two runs never both fall back or both start on one session (AUTO-06).
+static DISPATCH: Mutex<()> = Mutex::new(());
 
 /// Starts the agent of a stored dispatching run and records what happened on it: dispatched with its session, or failed
 /// with the reason. It never fails its caller. Returns the workspace it made, if any, so the caller can announce it.
@@ -37,6 +44,7 @@ pub(super) fn dispatch(
     automation: &AutomationRow,
     run: &AutomationRunRow,
 ) -> Option<String> {
+    let _serial = DISPATCH.lock().unwrap_or_else(PoisonError::into_inner);
     let (started, made) = match start(store, agents, workspaces, automation, run) {
         Ok((session, workspace, made)) => (Ok((session, workspace)), made),
         Err(error) => (Err(error), None),
@@ -121,7 +129,7 @@ fn start(
 }
 
 /// Records what a run is about to do while it is still dispatching, through the store's claim (AUTO-06). A run the claim
-/// does not find dispatching was settled meanwhile, so nothing starts.
+/// does not find dispatching was settled meanwhile. Either way nothing starts.
 fn claim(
     store: &Store,
     run: &AutomationRunRow,
@@ -133,13 +141,14 @@ fn claim(
     let claimed = store
         .claim_automation_run(&run.id, session, workspace_id, reuse_baseline_ms, fallback)
         .map_err(store_error)?;
-    if claimed {
-        Ok(())
-    } else {
-        Err(ErrorBody::new(
+    match (claimed, session) {
+        (true, _) => Ok(()),
+        // Another run holds the reused session in progress, so this run must not start on it (AUTO-06).
+        (false, Some(_)) => Err(ErrorBody::new(codes::AGENT_BUSY, BUSY)),
+        (false, None) => Err(ErrorBody::new(
             codes::INTERNAL,
             "the run was settled before its agent started",
-        ))
+        )),
     }
 }
 
@@ -305,9 +314,10 @@ fn folder(workspaces: &Workspaces, project: &Project) -> Result<(Workspace, bool
 
 #[cfg(test)]
 mod tests {
-    use massorca_core_store::{AutomationRow, AutomationRunRow};
+    use massorca_core_store::{AutomationRow, AutomationRunRow, Store, new_id, run_state};
+    use massorca_protocol::codes;
 
-    use super::{id_tail, start_params, stored_args};
+    use super::{claim, id_tail, start_params, stored_args};
     use crate::features::teams::worktree_name;
 
     #[test]
@@ -333,5 +343,44 @@ mod tests {
         assert_eq!(params.args, ["--model", "sonnet", "--effort=high"]);
         assert_eq!(params.workspace.as_deref(), Some("ws-1"));
         assert_eq!(params.request_id.as_deref(), Some("automation.run:run-1"));
+    }
+
+    #[test]
+    fn a_reused_session_another_run_holds_refuses_the_claim_as_busy() {
+        let store = Store::open_in_memory().expect("in-memory store opens");
+        let automation = AutomationRow {
+            id: new_id(),
+            name: "Morning PRs".to_owned(),
+            prompt: "Summarise the open pull requests".to_owned(),
+            agent_kind: "claude".to_owned(),
+            cadence: "daily".to_owned(),
+            time: "09:00".to_owned(),
+            enabled: true,
+            destination: massorca_core_store::destination::PROJECT_DEFAULT.to_owned(),
+            created_at: 1,
+            updated_at: 1,
+            ..AutomationRow::default()
+        };
+        store.insert_automation(&automation).unwrap();
+        let dispatching = |scheduled_for: i64| AutomationRunRow {
+            id: new_id(),
+            automation_id: automation.id.clone(),
+            trigger: "manual".to_owned(),
+            scheduled_for,
+            occurrences: 1,
+            state: run_state::DISPATCHING.to_owned(),
+            created_at: scheduled_for,
+            ..AutomationRunRow::default()
+        };
+        let mut held = dispatching(1);
+        store.insert_automation_run(&mut held, None).unwrap();
+        let mut second = dispatching(2);
+        store.insert_automation_run(&mut second, None).unwrap();
+        claim(&store, &held, Some("s1"), "w1", Some(10), None).unwrap();
+
+        let error = claim(&store, &second, Some("s1"), "w1", Some(11), None).unwrap_err();
+        assert_eq!(error.code, codes::AGENT_BUSY);
+        // A fresh start claims no session, so the held one does not stop it.
+        claim(&store, &second, None, "w1", None, Some("s1")).unwrap();
     }
 }

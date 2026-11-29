@@ -417,3 +417,68 @@ fn a_fallback_recorded_before_a_fresh_start_survives_a_stop_before_the_start_is_
     assert_eq!(run.state, run_state::DISPATCHED);
     assert_eq!(run.fallback_from_session.as_deref(), Some("old-session"));
 }
+
+#[test]
+fn a_session_serves_one_run_in_progress_and_a_claim_after_it_ends_succeeds() {
+    let (store, automation) = store_with_automation(None);
+    let mut first = run(&automation.id, run_state::DISPATCHING, 1);
+    store.insert_automation_run(&mut first, None).unwrap();
+    let mut second = run(&automation.id, run_state::DISPATCHING, 2);
+    store.insert_automation_run(&mut second, None).unwrap();
+    assert!(
+        store
+            .claim_automation_run(&first.id, Some("s1"), "w1", Some(10), None)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .claim_automation_run(&second.id, Some("s1"), "w1", Some(11), None)
+            .unwrap()
+    );
+    assert!(
+        store
+            .mark_automation_run_dispatched(&first.id, "s1", "w1", 12)
+            .unwrap()
+    );
+    assert!(
+        store
+            .complete_automation_run_by_session("s1", "success", Some("done"), 13, 14)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .claim_automation_run(&second.id, Some("s1"), "w1", Some(15), None)
+            .unwrap()
+    );
+}
+
+#[test]
+fn concurrent_claims_on_one_session_are_won_by_one_run() {
+    let (store, automation) = store_with_automation(None);
+    let mut ids = Vec::new();
+    for at in 1..=8 {
+        let mut row = run(&automation.id, run_state::DISPATCHING, at);
+        store.insert_automation_run(&mut row, None).unwrap();
+        ids.push(row.id);
+    }
+    let won = std::thread::scope(|scope| {
+        let handles: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let store = &store;
+                scope.spawn(move || {
+                    store
+                        .claim_automation_run(id, Some("s1"), "w1", Some(10), None)
+                        .unwrap()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .filter(|claimed| *claimed)
+            .count()
+    });
+    assert_eq!(won, 1);
+}
