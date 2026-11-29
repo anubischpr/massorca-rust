@@ -172,9 +172,31 @@ async fn a_line_resolves_bots_teams_projects_and_files_and_refuses_unknown_ones(
             .team_room_resolve(&resolve("see @file:escape.txt"))
             .await
             .expect_err("a link out of the project");
-        assert_eq!(remote_code(&refused), codes::TEAM_ROOM_FILE_OUTSIDE);
+        // The same refusal as a missing file, so a link reveals nothing about what is outside.
+        assert_eq!(remote_code(&refused), codes::TEAM_ROOM_MENTION_UNKNOWN);
+        let dangling = home.path().join("parser").join("dangling.txt");
+        if make_link(&home.path().join("nothing-here.txt"), &dangling) {
+            let missing = client
+                .team_room_resolve(&resolve("see @file:dangling.txt"))
+                .await
+                .expect_err("a link to nothing");
+            assert_eq!(remote_code(&missing), codes::TEAM_ROOM_MENTION_UNKNOWN);
+            assert_eq!(missing_message(&missing), missing_message(&refused));
+        }
     }
     stop(running).await;
+}
+
+/// A refusal's message without the mention it names.
+fn missing_message(error: &massorca_client::ClientError) -> String {
+    let massorca_client::ClientError::Remote(body) = error else {
+        panic!("a remote refusal: {error:?}");
+    };
+    let mention = body.data.as_ref().unwrap()["mention"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    body.message.replace(&mention, "")
 }
 
 /// A symbolic link at `link` to `target`; `false` where this host may not make one.

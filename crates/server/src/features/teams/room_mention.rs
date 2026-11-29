@@ -89,9 +89,34 @@ impl Mentions {
     }
 }
 
+/// Where a team project's code is, as file mentions read it.
+enum Folder {
+    /// No linked Workspaces project.
+    None,
+    /// A folder this host reads with its own file system.
+    Local(PathBuf),
+    /// A folder this host does not read directly (a network share or a path that is not absolute here); file mentions
+    /// of it are refused rather than read with the wrong file system (decision 0121).
+    NotLocal,
+}
+
+impl Folder {
+    fn of(path: &str) -> Self {
+        let local = Path::new(path);
+        if path.starts_with("\\\\")
+            || path.starts_with("//")
+            || !local.is_absolute()
+            || !local.is_dir()
+        {
+            return Self::NotLocal;
+        }
+        Self::Local(local.to_path_buf())
+    }
+}
+
 /// The team's projects with their code folders, in team order; a project with no folder has none.
 pub(super) struct Projects {
-    rows: Vec<(TeamProjectRow, Option<PathBuf>)>,
+    rows: Vec<(TeamProjectRow, Folder)>,
 }
 
 impl Projects {
@@ -109,7 +134,7 @@ impl Projects {
                     .source_project_id
                     .as_deref()
                     .and_then(|id| workspaces.show_project(id).ok())
-                    .map(|project| PathBuf::from(project.path));
+                    .map_or(Folder::None, |project| Folder::of(&project.path));
                 (row, folder)
             })
             .collect();
@@ -122,11 +147,20 @@ impl Projects {
         mentioned: Option<&'a TeamProjectRow>,
     ) -> impl Iterator<Item = (&'a TeamProjectRow, &'a Path)> {
         self.rows.iter().filter_map(move |(row, folder)| {
-            let folder = folder.as_deref()?;
+            let Folder::Local(folder) = folder else {
+                return None;
+            };
             mentioned
                 .is_none_or(|project| project.id == row.id)
-                .then_some((row, folder))
+                .then_some((row, folder.as_path()))
         })
+    }
+
+    /// Whether `project`'s folder is one this host does not read directly.
+    fn is_remote(&self, project: &TeamProjectRow) -> bool {
+        self.rows
+            .iter()
+            .any(|(row, folder)| row.id == project.id && matches!(folder, Folder::NotLocal))
     }
 }
 
@@ -310,6 +344,7 @@ fn project_mention(row: &TeamProjectRow) -> RoomMention {
 }
 
 /// The file `written` (`@file:path`) names: the first project folder, among those it is looked for in, that holds it.
+/// This check only names a path for a prompt; it is not a sandbox, and the run that reads the file has its own access.
 fn file_mention(
     projects: &Projects,
     mentioned: Option<&TeamProjectRow>,
@@ -320,13 +355,21 @@ fn file_mention(
     if relative.as_os_str().is_empty() {
         return Err(unknown(written, "file", "in this team's projects"));
     }
+    if let Some(project) = mentioned.filter(|project| projects.is_remote(project)) {
+        return Err(unknown(
+            written,
+            "file",
+            &format!(
+                "on this host: project {}'s folder is not on this host",
+                project.name
+            ),
+        ));
+    }
     for (row, root) in projects.roots(mentioned) {
         let candidate = root.join(&relative);
-        if std::fs::symlink_metadata(&candidate).is_err() {
-            continue;
-        }
+        // Missing and leaving the folder through a link get the same refusal, so a mention reveals nothing outside.
         if !stays_inside(root, &candidate) {
-            return Err(outside(written));
+            continue;
         }
         let shown = slashed(&relative);
         return Ok(RoomMention {
@@ -446,10 +489,8 @@ fn files(projects: &Projects, path: &str, limit: usize) -> Result<Vec<RoomMentio
     let mut list = Vec::new();
     for (row, root) in projects.roots(None) {
         let dir = root.join(&relative);
+        // Checked before anything is read, so a link out of the folder reveals nothing about what it points at.
         if !stays_inside(root, &dir) {
-            if dir.exists() {
-                return Err(outside(&written));
-            }
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -486,6 +527,23 @@ fn files(projects: &Projects, path: &str, limit: usize) -> Result<Vec<RoomMentio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_folder_this_host_reads_directly_is_local() {
+        let here = std::env::temp_dir();
+        assert!(matches!(
+            Folder::of(&here.to_string_lossy()),
+            Folder::Local(_)
+        ));
+        for path in [
+            r"\\server\share\repo",
+            "//server/share/repo",
+            "relative/repo",
+            "/no/such/folder/here",
+        ] {
+            assert!(matches!(Folder::of(path), Folder::NotLocal), "{path}");
+        }
+    }
 
     #[test]
     fn a_path_that_climbs_or_is_absolute_is_not_inside() {
