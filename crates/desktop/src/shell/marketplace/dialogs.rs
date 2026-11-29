@@ -110,7 +110,8 @@ fn install_review(
         ),
         None => body,
         Some(ReviewOutcome::Add { body: text, .. })
-        | Some(ReviewOutcome::Update { sentence: text, .. }) => body.child(sentence(text)),
+        | Some(ReviewOutcome::Update { sentence: text, .. })
+        | Some(ReviewOutcome::Reinstall { sentence: text, .. }) => body.child(sentence(text)),
         Some(ReviewOutcome::Install {
             sentence: text,
             command,

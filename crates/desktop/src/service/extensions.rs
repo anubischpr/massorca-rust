@@ -14,7 +14,8 @@ use massorca_protocol::methods::extensions::{
     ExtensionAsset, ExtensionAssetParams, ExtensionEnabled, ExtensionInstallParams,
     ExtensionInstalled, ExtensionItem, ExtensionList, ExtensionLog, ExtensionRemoveParams,
     ExtensionRemoved, ExtensionReview, ExtensionRollbackParams, ExtensionRun,
-    ExtensionSetEnabledParams, ExtensionUpdateParams, ProgramUpdateParams, ProgramUpdateReview,
+    ExtensionSetEnabledParams, ExtensionUpdateParams, ProgramReinstallParams,
+    ProgramReinstallReview, ProgramReinstalled, ProgramUpdateParams, ProgramUpdateReview,
     ProgramUpdated,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -178,6 +179,7 @@ pub(super) fn spawn_host_call(
         ExtensionCommand::Inspect { .. }
             | ExtensionCommand::Asset { .. }
             | ExtensionCommand::ReviewProgramUpdate { .. }
+            | ExtensionCommand::ReviewProgramReinstall { .. }
             | ExtensionCommand::Log { .. }
     );
     tokio::spawn(async move {
@@ -245,6 +247,16 @@ async fn answer_host_call(client: &Client, command: ExtensionCommand) {
             let result = client.extension_program_update(&params).await;
             let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
         }
+        ExtensionCommand::ReviewProgramReinstall { params, reply } => {
+            let result = client
+                .extension_program_reinstall_review(&params.id, &params.program)
+                .await;
+            let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
+        }
+        ExtensionCommand::ReinstallProgram { params, reply } => {
+            let result = client.extension_program_reinstall(&params).await;
+            let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
+        }
         ExtensionCommand::Rollback { params, reply } => {
             let result = rollback_answer(client.extension_rollback(&params).await);
             let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
@@ -294,6 +306,16 @@ pub(crate) enum ExtensionCommand {
     UpdateProgram {
         params: ProgramUpdateParams,
         reply: oneshot::Sender<Result<ProgramUpdated, Refusal>>,
+    },
+    /// `extensions.program_reinstall_review`: what reinstalling a host program runs (decision 0155). Changes nothing.
+    ReviewProgramReinstall {
+        params: ProgramReinstallParams,
+        reply: oneshot::Sender<Result<ProgramReinstallReview, Refusal>>,
+    },
+    /// `extensions.program_reinstall`: runs the reviewed vendor commands of a host program the package installed.
+    ReinstallProgram {
+        params: ProgramReinstallParams,
+        reply: oneshot::Sender<Result<ProgramReinstalled, Refusal>>,
     },
     /// `extensions.rollback`: restores the version an update replaced. Without consent it answers with the consent needed.
     Rollback {
@@ -455,6 +477,33 @@ impl ServiceHandle {
         params: ProgramUpdateParams,
     ) -> Result<ProgramUpdated, Refusal> {
         self.ask(|reply| Command::Extension(ExtensionCommand::UpdateProgram { params, reply }))
+            .await
+    }
+
+    /// `extensions.program_reinstall_review`: what reinstalling a host program would run. Nothing changes on the service.
+    pub async fn review_program_reinstall(
+        &self,
+        id: String,
+        program: String,
+    ) -> Result<ProgramReinstallReview, Refusal> {
+        let params = ProgramReinstallParams {
+            id,
+            program,
+            consent: None,
+            agent_token: None,
+        };
+        self.ask(|reply| {
+            Command::Extension(ExtensionCommand::ReviewProgramReinstall { params, reply })
+        })
+        .await
+    }
+
+    /// `extensions.program_reinstall`, with the consent of its review. The lists are read again after the answer.
+    pub async fn reinstall_program(
+        &self,
+        params: ProgramReinstallParams,
+    ) -> Result<ProgramReinstalled, Refusal> {
+        self.ask(|reply| Command::Extension(ExtensionCommand::ReinstallProgram { params, reply }))
             .await
     }
 
@@ -623,6 +672,21 @@ pub(super) fn spawn_call(
                 client.extension_program_update(&params).await
             });
         }
+        ExtensionCommand::ReviewProgramReinstall { params, reply } => {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let result = client
+                    .extension_program_reinstall_review(&params.id, &params.program)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
+        ExtensionCommand::ReinstallProgram { params, reply } => {
+            write(client, updates, reads, reply, move |client| async move {
+                client.extension_program_reinstall(&params).await
+            });
+        }
         ExtensionCommand::Remove { params, reply } => {
             write(client, updates, reads, reply, move |client| async move {
                 let call = &client;
@@ -703,6 +767,12 @@ pub(super) fn refuse_while_down(command: ExtensionCommand, refusal: Refusal) {
             let _ = reply.send(Err(refusal));
         }
         ExtensionCommand::UpdateProgram { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        ExtensionCommand::ReviewProgramReinstall { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        ExtensionCommand::ReinstallProgram { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         ExtensionCommand::Rollback { reply, .. } => {

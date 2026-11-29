@@ -16,6 +16,7 @@ mod installed_offers;
 mod item_images;
 mod item_page;
 mod package_problem;
+mod program_reinstall;
 mod program_update;
 mod remove_review;
 mod rollback_review;
@@ -58,6 +59,9 @@ pub use item_page::{
 };
 pub use package_problem::{
     PackageAction, ProblemAlert, ProblemTone, package_refusal, problem_alert,
+};
+pub use program_reinstall::{
+    program_reinstall_details, program_reinstall_outcome, reinstallable_program,
 };
 pub use program_update::{
     ItemMenuId, item_menu, program_update_details, program_update_outcome, updatable_program,

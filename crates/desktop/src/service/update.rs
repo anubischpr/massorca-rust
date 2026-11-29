@@ -114,6 +114,8 @@ pub enum StoreUpdate {
     AgentArchiveOffered(bool),
     /// Whether the service offers host program updates (`extensions-programs/1`, decision 0151).
     ProgramUpdateOffered(bool),
+    /// Whether the service offers host program reinstalls (`extensions-reinstall/1`, decision 0155).
+    ProgramReinstallOffered(bool),
     /// Each agent kind's chat support as `agent.kinds` lists it, by kind id, after a connect. Replaces what was held.
     AgentKindChatResync(BTreeMap<String, KindChat>),
     /// What the git watch and the git calls learned about one workspace.
@@ -389,6 +391,8 @@ pub struct StoreState {
     pub agent_archive: bool,
     /// Whether the service offers `extensions-programs/1`; without it no tool shows Update.
     pub program_update: bool,
+    /// Whether the service offers `extensions-reinstall/1`; without it no installed program shows Reinstall.
+    pub program_reinstall: bool,
     /// Each agent kind's chat support by kind id (decision 0101, D10); a kind absent from it cannot chat.
     pub agent_kind_chat: BTreeMap<String, KindChat>,
     /// The transcript of each followed chat session, by session id (decision 0101).
@@ -459,6 +463,7 @@ impl Default for StoreState {
             project_edits: false,
             agent_archive: false,
             program_update: false,
+            program_reinstall: false,
             agent_kind_chat: BTreeMap::new(),
             chat: BTreeMap::new(),
             chat_refused: BTreeMap::new(),
@@ -603,6 +608,7 @@ impl StoreState {
             StoreUpdate::ProjectEditsOffered(offered) => self.project_edits = offered,
             StoreUpdate::AgentArchiveOffered(offered) => self.agent_archive = offered,
             StoreUpdate::ProgramUpdateOffered(offered) => self.program_update = offered,
+            StoreUpdate::ProgramReinstallOffered(offered) => self.program_reinstall = offered,
             StoreUpdate::AgentKindChatResync(chats) => self.agent_kind_chat = chats,
             StoreUpdate::Chat { session, event } => {
                 self.chat_refused.remove(&session);

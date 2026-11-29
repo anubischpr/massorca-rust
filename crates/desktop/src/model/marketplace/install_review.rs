@@ -16,6 +16,8 @@ pub enum ReviewOutcome {
     },
     /// The update of a host program MassOrca installed: one sentence; the command is under Show details.
     Update { title: String, sentence: String },
+    /// The reinstall of a host program MassOrca installed (0155): one sentence; the commands are under Show details.
+    Reinstall { title: String, sentence: String },
     /// Every install step needs administrator rights: the person runs one of these commands; MassOrca never does.
     Manual {
         title: String,
@@ -30,6 +32,7 @@ impl ReviewOutcome {
             Self::Add { title, .. }
             | Self::Install { title, .. }
             | Self::Update { title, .. }
+            | Self::Reinstall { title, .. }
             | Self::Manual { title, .. } => title,
         }
     }
@@ -40,6 +43,7 @@ impl ReviewOutcome {
             Self::Add { .. } | Self::Manual { .. } => "Add to MassOrca",
             Self::Install { .. } => "Install",
             Self::Update { .. } => "Update",
+            Self::Reinstall { .. } => "Reinstall",
         }
     }
 }
@@ -194,6 +198,10 @@ pub(super) mod tests {
 {command}"
             ),
             ReviewOutcome::Update { title, sentence } => format!(
+                "{title}
+{sentence}"
+            ),
+            ReviewOutcome::Reinstall { title, sentence } => format!(
                 "{title}
 {sentence}"
             ),
