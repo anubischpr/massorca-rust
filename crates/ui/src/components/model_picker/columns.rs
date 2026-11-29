@@ -182,6 +182,25 @@ impl ModelPicker {
             .child(mark)
     }
 
+    /// The reason the open agent's model listing failed, under the search: the declared rows are still listed below it.
+    fn listing_reason_line(&self, p: &Palette) -> Option<Stateful<Div>> {
+        let PickerView::Agent(agent) = self.state.view() else {
+            return None;
+        };
+        let reason = self.state.agents().get(agent)?.listing_reason.clone()?;
+        Some(
+            div()
+                .id("model-picker-listing-reason")
+                .debug_selector(|| "model-picker-listing-reason".to_owned())
+                .mx(px(SPACE_2))
+                .mb(px(SPACE_1))
+                .px(px(SPACE_2))
+                .text_style(TYPE_BODY)
+                .text_color(p.text.secondary)
+                .child(reason),
+        )
+    }
+
     /// Search on top, then the model rows; "More models" under the featured four.
     pub(super) fn model_column(&self, cx: &mut Context<Self>) -> Div {
         let theme = *cx.theme();
@@ -233,6 +252,7 @@ impl ModelPicker {
             .border_r_1()
             .border_color(p.border.subtle)
             .child(self.search_row(&p))
+            .children(self.listing_reason_line(&p))
             .child(list);
         if more_available {
             let expanded = self.state.expanded();

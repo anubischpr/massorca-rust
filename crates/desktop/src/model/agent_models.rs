@@ -2,8 +2,10 @@
 //! accepts every level of its kind when it names none, and none when it names an empty list. Free of GPUI, so the rules
 //! test without a window.
 
+use std::collections::BTreeMap;
+
 use massorca_protocol::methods::agents::{
-    AgentKind, AgentModels, KindEffortLevel, KindModelChoice, ModelSource,
+    AgentKind, AgentModels, KindEffortLevel, KindModelChoice, ModelListingError, ModelSource,
 };
 
 /// One reasoning level of a declared model: the id `agent.start` takes and the name the picker shows.
@@ -119,6 +121,24 @@ pub fn preselected_model(kinds: &[AgentKind]) -> Option<String> {
         .flat_map(declared_models)
         .find(|model| model.default)
         .map(|model| model.id)
+}
+
+/// The reason a kind's model listing failed, as the picker shows it under the kind's rows (decision 0166).
+pub fn listing_reason(error: &ModelListingError) -> String {
+    format!("Could not list models: {}", error.message)
+}
+
+/// The reasons of the kinds whose model listing failed, by kind id. A listing that answered has none.
+pub fn listing_reasons(listings: &BTreeMap<String, AgentModels>) -> BTreeMap<String, String> {
+    listings
+        .iter()
+        .filter_map(|(kind, listing)| {
+            listing
+                .error
+                .as_ref()
+                .map(|error| (kind.clone(), listing_reason(error)))
+        })
+        .collect()
 }
 
 /// The kind with the models its vendor CLI lists (`agent.models`, decision 0166) appended to its choices, in listed order.
@@ -348,6 +368,35 @@ mod tests {
         let listing = listing(vec![listed("sonnet", ModelSource::Discovered, None)]);
         let kind = with_listed_models(&claude(), Some(&listing));
         assert_eq!(kind.model.map(|model| model.choices.len()), Some(3));
+    }
+
+    #[test]
+    fn a_failed_listing_gives_its_reason_and_a_listing_that_answered_gives_none() {
+        use massorca_protocol::methods::agents::{ModelListingError, ModelListingFailure};
+        let failed = AgentModels {
+            models: Vec::new(),
+            fetched_at_ms: None,
+            error: Some(ModelListingError {
+                code: ModelListingFailure::NotSignedIn,
+                message: "the account is not signed in".to_owned(),
+            }),
+        };
+        let listings = BTreeMap::from([
+            ("claude".to_owned(), failed),
+            (
+                "codex".to_owned(),
+                listing(vec![listed("gpt", ModelSource::Declared, None)]),
+            ),
+        ]);
+        let reasons = listing_reasons(&listings);
+        assert_eq!(
+            reasons.get("claude").map(String::as_str),
+            Some("Could not list models: the account is not signed in"),
+        );
+        assert!(
+            !reasons.contains_key("codex"),
+            "a listing that answered gives no reason"
+        );
     }
 
     #[test]

@@ -47,6 +47,8 @@ pub struct AgentOption {
     pub models: Vec<ModelOption>,
     /// The brand colours the agent's Marketplace listing gives, which fill its reasoning slider.
     pub brand: Option<AgentBrand>,
+    /// Why the agent's model listing failed, when it did; the picker shows it under the agent's rows.
+    pub listing_reason: Option<SharedString>,
 }
 
 /// The chosen model, reasoning level and speed; what the trigger shows.
@@ -393,8 +395,17 @@ pub(crate) mod fixtures {
             availability: AgentAvailability::Ready,
             list: ModelList::Loaded,
             brand: None,
+            listing_reason: None,
             models,
         }
+    }
+
+    /// The sample picker, with the first agent's listing failed: its reason shows under the agent's rows.
+    pub(crate) fn sample_with_listing_reason() -> PickerState {
+        let mut state = sample();
+        state.agents[0].listing_reason =
+            Some("Could not list models: the account is not signed in".into());
+        state
     }
 
     pub(crate) fn sample() -> PickerState {

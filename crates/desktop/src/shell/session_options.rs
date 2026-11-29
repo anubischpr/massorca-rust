@@ -53,8 +53,15 @@ impl Shell {
                         let (installed, catalogue) = state.extension_lists();
                         agent_brands(installed, catalogue)
                     };
-                    let agents =
-                        picker_agents(&state.agent_kinds, &choices, &brands, state.agent_fast);
+                    let reasons =
+                        crate::model::agent_models::listing_reasons(&state.agent_model_listings);
+                    let agents = picker_agents(
+                        &state.agent_kinds,
+                        &choices,
+                        &brands,
+                        state.agent_fast,
+                        &reasons,
+                    );
                     (!agents.is_empty()).then(|| (agents, session_choice(kind, record)))
                 }
                 _ => None,

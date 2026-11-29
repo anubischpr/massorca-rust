@@ -453,7 +453,7 @@ impl ModelPicker {
 
 #[cfg(test)]
 mod tests {
-    use super::state::fixtures::sample;
+    use super::state::fixtures::{sample, sample_with_listing_reason};
     use super::*;
 
     use gpui::{TestAppContext, VisualTestContext};
@@ -821,6 +821,21 @@ mod tests {
         assert!(
             !picker.read_with(cx, |picker, _| picker.is_open()),
             "the link closes the popover"
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_listing_says_why_under_its_agent(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::components::text_field::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let (picker, cx) =
+            cx.add_window_view(|_, cx| ModelPicker::new(sample_with_listing_reason(), cx));
+        open_and_draw(&picker, cx);
+        assert!(
+            cx.debug_bounds("model-picker-listing-reason").is_some(),
+            "the reason is drawn under the agent whose listing failed"
         );
     }
 
