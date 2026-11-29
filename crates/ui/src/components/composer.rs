@@ -16,6 +16,7 @@ use gpui::{
     SharedString, Subscription, Task, Window, actions,
 };
 
+use crate::components::agent_icon::AgentKind;
 use crate::components::menu::MenuView;
 use crate::components::model_picker::{
     AgentOption, Choice, ModelPicker, ModelPickerAction, ModelPickerEvent, PickerState, RowRef,
@@ -87,12 +88,16 @@ pub enum ComposerEvent {
     RemoveAttachment(u64),
     /// The user asked to send the failed message again.
     RetrySend,
+    /// The user pressed the action beside the send error, set with `set_error_action`.
+    ErrorAction,
     /// The user pressed "Sign in" on a signed-out composer.
     SignIn,
     /// The user pressed "Resume" on the composer of an ended session.
     Resume,
     /// The user pressed "Open Marketplace" in a picker with no agent installed.
     OpenMarketplace,
+    /// The user asked for an agent's models to be read again.
+    RefreshModels(AgentKind),
     /// Files dropped on the composer.
     DroppedFiles(Vec<PathBuf>),
 }
@@ -132,6 +137,8 @@ pub struct Composer {
     /// The disabled composer offers "Resume" beside its reason.
     resume: bool,
     error: Option<SharedString>,
+    /// The action beside the send error's Retry, such as opening the setting behind it; see `set_error_action`.
+    error_action: Option<SharedString>,
     enter_inserts_newline: bool,
     /// Send works with a blank draft (the start page creates a workspace with no prompt).
     sends_empty: bool,
@@ -205,6 +212,7 @@ impl Composer {
             sign_in: false,
             resume: false,
             error: None,
+            error_action: None,
             enter_inserts_newline: false,
             sends_empty: false,
             joined_top: false,
@@ -235,6 +243,9 @@ impl Composer {
                 picker,
                 |_, _, action: &ModelPickerAction, cx| match action {
                     ModelPickerAction::OpenMarketplace => cx.emit(ComposerEvent::OpenMarketplace),
+                    ModelPickerAction::RefreshModels(agent) => {
+                        cx.emit(ComposerEvent::RefreshModels(*agent));
+                    }
                 },
             ),
         ]
@@ -584,6 +595,7 @@ mod tests {
                 availability: AgentAvailability::Ready,
                 list: ModelList::Loaded,
                 brand: None,
+                listing_reason: None,
                 models: vec![ModelOption {
                     id: "opus".into(),
                     name: "Opus 5.5".into(),
@@ -783,6 +795,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_error_offers_its_action_beside_retry_and_pressing_it_emits_the_action(
+        cx: &mut TestAppContext,
+    ) {
+        let (composer, cx) = composer_in(cx);
+        let events = record(&composer, cx);
+        composer.update(cx, |composer, cx| {
+            composer.set_error(Some("This path is too long.".into()), cx);
+            composer.set_error_action(Some("Change workspaces folder".into()), cx);
+        });
+        cx.run_until_parked();
+        let button = cx
+            .debug_bounds("composer-error-action")
+            .expect("the action is drawn")
+            .center();
+        cx.simulate_click(button, gpui::Modifiers::none());
+        assert_eq!(*events.borrow(), vec![ComposerEvent::ErrorAction]);
+    }
+
+    #[gpui::test]
+    fn a_new_error_drops_the_action_of_the_one_before(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_in(cx);
+        composer.update(cx, |composer, cx| {
+            composer.set_error(Some("This path is too long.".into()), cx);
+            composer.set_error_action(Some("Change workspaces folder".into()), cx);
+            composer.set_error(Some("offline".into()), cx);
+        });
+        let action = composer.read_with(cx, |composer, _| composer.error_action.clone());
+        assert_eq!(action, None, "the action belonged to the error it followed");
+    }
+
+    #[gpui::test]
     fn typing_then_enter_sends_the_text_and_keeps_the_draft_until_the_owner_clears_it(
         cx: &mut TestAppContext,
     ) {
@@ -912,6 +955,7 @@ mod tests {
             availability: AgentAvailability::Ready,
             list: ModelList::Loaded,
             brand: None,
+            listing_reason: None,
             models: vec![ModelOption {
                 id: model.into(),
                 name: model.into(),
