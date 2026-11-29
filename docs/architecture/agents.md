@@ -315,7 +315,7 @@ Capability `agents/1`, and `agent-modes/1` for permission modes (decision 0083).
 | Method | Permission | Params | Result |
 |---|---|---|---|
 | `agent.kinds` | read | — | `{ kinds: [{ id, name, icon, owner, installed (deprecated: = detected), detected, package: { state, id?, version? }, program_path?, resumable, status_mechanism, credentials: { supported, imported }, problems, permission_modes?: [{ id, label, description?, bypass, live_switch, may_fall_back, icon?, tone?, selectable? }], default_permission_mode?, model?: { choices?: [{ id, label, default?, efforts?, fast? }] }, effort?: { levels?: [{ id, label }], default? }, fast?: { supported, reason? } }] }` |
-| `agent.start` | workspace, or none for a session with no project | `workspace?`, `kind`, `prompt?`, `args?`, `env?`, `read_only?`, `title?`, `cols?`, `rows?`, `request_id?`, `permission_mode?`, `model?`, `effort?`, `fast?` | `AgentSession`. An absent `workspace` needs capability `agent-no-project/1`; `model` and `effort` need `agent-options/1`; `fast` needs `agent-fast/1` (decision 0165). The client refuses each before sending when the service does not offer it. |
+| `agent.start` | workspace, or none for a session with no project | `workspace?`, `kind`, `prompt?`, `args?`, `env?`, `read_only?`, `title?`, `cols?`, `rows?`, `request_id?`, `permission_mode?`, `model?`, `effort?`, `fast?`, `account?` | `AgentSession`. An absent `workspace` needs capability `agent-no-project/1`; `model` and `effort` need `agent-options/1`; `fast` needs `agent-fast/1` (decision 0165); `account` needs `workspace-startup-agent/1` (decision 0175). The client refuses each before sending when the service does not offer it. |
 | `agent.list` | read | `workspace?`, `include_archived?` | `{ sessions }`, newest first; archived sessions only with `include_archived` (capability `agent-archive/1`) |
 | `agent.show` | read | `session` | `AgentSession` |
 | `agent.stop` | workspace | `session`, `force?` | `AgentSession` (also ends the runs of the sessions delegated from it, 0055) |
@@ -468,6 +468,18 @@ of the endpoint class is accepted, listed in `endpoint_overrides` of `agent.sett
 `endpoint override: NAME`. At launch a run holding secrets refuses a standing variable of the injection class only, and a
 start's own `env` of either class, so the launch plan is told which names came from the standing settings. Standing
 arguments leave a started or resumed mode unconfirmed.
+
+## Startup agent of a workspace create (decision 0175)
+
+`workspace.create` takes `startup_agent` (capability `workspace-startup-agent/1`): the kind and the options of
+`agent.start` (`prompt`, `chat`, `account`, `model`, `permission_mode`, `effort`, `fast`). The workspace is created
+first and the agent starts in it within the same call. The reply is the workspace with `startup_agent`:
+`{ outcome: "started", session }` or `{ outcome: "not_started", code, message }`, where `code` is the protocol code the
+start was refused with. A start that fails never fails the create and never removes the workspace. A request the service
+refuses before it creates anything (a blank `kind`, or a prompt that `agent.start` would refuse) creates nothing. The
+start's request id is `workspace.create:<request_id>:startup-agent`, so a repeated create returns the session its first
+call started. `account` on `agent.start` names the account the run uses instead of the project's choice or the kind's
+active account; an account of another kind is refused with `agent.account_not_found`.
 
 ## Run environment
 

@@ -952,6 +952,7 @@ pub(crate) mod fixtures {
 
     pub fn workspace(id: &str, project_id: &str, name: &str, created: i64) -> Workspace {
         Workspace {
+            startup_agent: None,
             in_place: false,
             id: id.into(),
             project_id: project_id.into(),
@@ -1262,6 +1263,7 @@ pub(crate) mod fixtures {
     /// Every `AgentStartParams` field at its usual value; tests override the fields they vary.
     pub fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartParams {
         massorca_protocol::methods::agents::AgentStartParams {
+            account: None,
             workspace: None,
             kind: "claude".to_owned(),
             prompt: None,
@@ -1341,6 +1343,7 @@ pub(crate) mod fixtures {
     pub fn base_workspace_create_params()
     -> massorca_protocol::methods::workspaces::WorkspaceCreateParams {
         massorca_protocol::methods::workspaces::WorkspaceCreateParams {
+            startup_agent: None,
             project: "p1".to_owned(),
             name: String::new(),
             branch: None,

@@ -441,6 +441,7 @@ fn start_params_default_every_optional_field() {
     assert_eq!(
         decoded,
         AgentStartParams {
+            account: None,
             workspace: Some("main".to_owned()),
             kind: "fake".to_owned(),
             prompt: None,
@@ -464,6 +465,7 @@ fn start_params_default_every_optional_field() {
 #[test]
 fn a_start_without_a_workspace_omits_the_key() {
     let no_project = AgentStartParams {
+        account: None,
         workspace: None,
         kind: "fake".to_owned(),
         prompt: None,
@@ -489,6 +491,7 @@ fn a_start_without_a_workspace_omits_the_key() {
 #[test]
 fn a_start_with_a_model_and_an_effort_carries_both_keys() {
     let chosen = AgentStartParams {
+        account: None,
         workspace: Some("main".to_owned()),
         kind: "fake".to_owned(),
         prompt: None,
@@ -1373,6 +1376,7 @@ fn rename_takes_a_session_and_a_title() {
 #[test]
 fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_session() {
     let asked = AgentStartParams {
+        account: None,
         workspace: Some("main".to_owned()),
         kind: "claude".to_owned(),
         prompt: None,

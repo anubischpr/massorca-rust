@@ -168,11 +168,19 @@ impl Client {
         self.call(projects::REMOVE, params).await
     }
 
-    /// `workspace.create`: creates a worktree, or registers a folder, for a project.
+    /// `workspace.create`: creates a worktree, or registers a folder, for a project. A `startup_agent` needs capability
+    /// `workspace-startup-agent/1` (decision 0175); a service that does not offer it is refused before anything is sent.
     pub async fn workspace_create(
         &self,
         params: &WorkspaceCreateParams,
     ) -> Result<Workspace, ClientError> {
+        if params.startup_agent.is_some() {
+            require_offered(
+                self.has_capability(capabilities::WORKSPACE_STARTUP_AGENT),
+                capabilities::WORKSPACE_STARTUP_AGENT,
+                "a startup agent",
+            )?;
+        }
         self.call(workspaces::CREATE, params).await
     }
 
@@ -368,6 +376,13 @@ impl Client {
                 self.has_capability(capabilities::AGENT_FAST),
                 capabilities::AGENT_FAST,
                 "fast mode",
+            )?;
+        }
+        if params.account.is_some() {
+            require_offered(
+                self.has_capability(capabilities::WORKSPACE_STARTUP_AGENT),
+                capabilities::WORKSPACE_STARTUP_AGENT,
+                "an account for a start",
             )?;
         }
         self.call(agents::START, params).await
@@ -907,6 +922,24 @@ mod require_offered_tests {
                 assert_eq!(capability, "agent-no-project/1");
             }
             other => panic!("unexpected refusal: {other}"),
+        }
+    }
+
+    #[test]
+    fn a_startup_agent_or_an_account_needs_workspace_startup_agent() {
+        for what in ["a startup agent", "an account for a start"] {
+            let refused = require_offered(false, capabilities::WORKSPACE_STARTUP_AGENT, what)
+                .expect_err("refused without the capability");
+            match refused {
+                ClientError::CapabilityMissing {
+                    what: named,
+                    capability,
+                } => {
+                    assert_eq!(named, what);
+                    assert_eq!(capability, "workspace-startup-agent/1");
+                }
+                other => panic!("unexpected refusal: {other}"),
+            }
         }
     }
 
