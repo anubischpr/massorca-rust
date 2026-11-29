@@ -22,38 +22,45 @@ records apart, so no Board behaviour changes, and a later decision can join them
   `orchestration_runs`, `orchestration_tasks`, `orchestration_bindings` and `orchestration_requests`. The protocol
   types are `OrchestrationRun`, `RunTask` and `RunTaskStatus`. None of these names is used by `task.*`, `team.*` or
   `automation.*`.
-- D2 Store. One migration step, `0120-202611291549_orchestration_runs.sql`, adds the four tables. A task's status is
+- D2 Store. One migration step, `0190-202611291808_orchestration_runs.sql`, adds the four tables. A task's status is
   `pending`, `ready`, `dispatched`, `completed`, `failed` or `blocked`, and a CHECK refuses any other word. Removing a
   Run cascades to its tasks and bindings.
 - D3 Request ids. Every mutation takes the optional `request_id` that `workspace.create`, `terminal.create`,
   `agent.start` and `agent.delegate` take, with the same rules: a blank id is refused, and a repeated id changes nothing
   and answers with the record the first call touched, as it is now (`repeated: true`). Those creates keep the id on
   the record they make. Run and task mutations also include binds, status changes and resets, which make no record. So
-  the id is kept in `orchestration_requests` instead, with the method, the Run and the record it touched. The lookup
-  and the change happen in one store transaction, so two retries racing take effect once. A refused mutation rolls
-  back and keeps no id, so the caller may retry it. An id used by one method is refused for another with
-  `orchestration.request_reused`. Without an id the service makes one. The CLI always sends one, from `--request-id` or
-  generated.
+  the id is kept in `orchestration_requests` instead, with the method, the Run, the record it touched and a SHA-256 of
+  its parameters. The service reads the receipt before it checks anything else, so a retry answers even when what the
+  first call checked, such as its terminal, has gone since. The lookup and the change also run in one immediate store
+  transaction, so two retries racing take effect once. A refused mutation rolls back and keeps no id, so the caller
+  may retry it. An id used by another method, or by the same method with other parameters, is refused with
+  `orchestration.request_reused`. The parameters of `run_create` are its title only: the terminal is who calls, so a
+  retry from elsewhere is the same request, and its answer names the terminal the first call bound. Without an id the
+  service makes one. The CLI always sends one, from `--request-id` or generated. An id is at most 128 characters, a
+  title 512 and a task body 65,536; a longer one is refused.
 - D4 `request_show`. It answers `applied`, with the method, Run, record and time, or `unknown`. `unknown` means the id
-  never took effect, or a reset cleared it. A retry with the same id is then safe.
-- D5 Recovery hint. When a CLI mutation fails for any reason, the error names `massorca orchestration request-show
-  <id>` in its message and in `data.recovery`, with `data.request_id`. The error code and exit code stay the ones the
-  failure had.
-- D6 Contract check (CLI-03). The CLI checks that the host offers `orchestration/1` before it sends any orchestration
-  request. An older host is refused with `orchestration.migration_required`, and nothing is sent.
-- D7 Binding. The service sets `MASSORCA_TERMINAL_ID` in every terminal it starts (`core-terminal` shell
-  environment). The CLI reads it and sends it as `terminal`. `run_create` binds it when given. `run_use` needs it and
-  replaces the terminal's earlier binding. A terminal binds to one Run, and a Run may have many terminals. The service
-  accepts only a terminal its terminal manager knows, live or exited. Otherwise it refuses with
-  `orchestration.terminal_unknown`, before anything is stored. Outside a terminal, `task-create` and `task-list` take
-  `--run`. `run-current` and `run-use` are refused, because there is no terminal to read or bind. The variable is an
-  address, not a credential: a caller with `workspace` permission may bind any terminal it names. That is the access
-  it already has to `terminal.input`.
-- D8 Reset. `reset` clears exactly one scope. `all` clears every Run, task, binding and request id. `tasks` clears
-  every task and the request ids of task mutations, and keeps the Runs and their bindings. `messages` clears nothing
-  until messages exist (CLI-13). It answers with what it cleared, and a repeated id answers with the first counts.
-  Forgetting the cleared ids means a later retry of a cleared mutation takes effect again, because the state it
-  touched is gone.
+  never took effect, so a retry with the same id is safe.
+- D5 Recovery hint. When a CLI mutation fails for any reason but D6, the error names `massorca orchestration
+  request-show <id>` in its message and in `data.recovery`, with `data.request_id`. The error code and exit code stay
+  the ones the failure had.
+- D6 Contract check (CLI-03). The client refuses every orchestration call to a host that does not offer
+  `orchestration/1`, before anything is sent. The CLI reports it as `orchestration.migration_required`, with no
+  recovery hint, because nothing was sent.
+- D7 Binding. The service sets `MASSORCA_TERMINAL_ID` in every terminal it starts, with its `MASSORCA_HOME` and
+  `MASSORCA_PROFILE` (`core-terminal` shell environment). The CLI sends the id as `terminal` only to that service: the
+  local service (no `--host`) of the same profile and home. Another target gets no terminal, as outside a terminal.
+  `run_create` binds the terminal when given. `run_use` needs it and replaces the terminal's earlier binding. A
+  terminal binds to one Run, and a Run may have many terminals. A new request accepts only a terminal the terminal
+  manager knows, live or exited. Otherwise it refuses with `orchestration.terminal_unknown`, before anything is
+  stored. Outside a terminal, `task-create` and `task-list` take `--run`. `run-current` and `run-use` are refused,
+  because there is no terminal to read or bind. The variable is an address, not a credential: a caller with
+  `workspace` permission may bind any terminal it names. That is the access it already has to `terminal.input`. A
+  binding stays when its terminal goes away; CLI-14 will clean those up.
+- D8 Reset. `reset` clears exactly one scope. `all` removes every Run, and its tasks and bindings go with it. `tasks`
+  removes every task and keeps the Runs and their bindings. `messages` clears nothing until messages exist (CLI-13).
+  It answers with what it cleared, and a repeated id answers with the first counts. No reset removes a request id. A
+  retried reset therefore never clears work made after it, and a retried create whose record a reset removed answers
+  `repeated: true` and `record_gone: true`, with no record, and creates nothing.
 - D9 Permission. Mutations need `workspace`, and reads need `read`. No method widens who can reach the service. A
   paired device keeps the scopes it was granted.
 - D10 Status changes. Any of the six statuses may follow any other in this version. Dispatch, the circuit breaker and
