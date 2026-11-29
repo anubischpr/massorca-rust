@@ -14,6 +14,7 @@ mod delegate;
 mod diff_image_preview;
 mod diff_page;
 mod display_settings;
+mod git_install;
 mod home_start;
 mod host_remove;
 mod marketplace;
@@ -126,6 +127,8 @@ mod delegate_tests;
 mod diff_image_preview_tests;
 #[cfg(test)]
 mod display_settings_tests;
+#[cfg(test)]
+mod git_install_tests;
 #[cfg(test)]
 mod home_start_tests;
 #[cfg(test)]
@@ -347,6 +350,8 @@ pub struct Shell {
     marketplace_run_log: Option<marketplace::RunLogView>,
     /// The install review on screen, for a catalogue package or a folder, if any (decision 0062).
     marketplace_review: Option<marketplace::InstallReview>,
+    /// The Git install on screen, if any: the review of the Git package and what the person did with it (GIT-31).
+    git_install: Option<git_install::GitInstall>,
     /// The Services section's reads of the picked host (SKL-35).
     marketplace_services: crate::model::marketplace::HostedServicesView,
     /// The connect dialog of a hosted service, if open.
@@ -768,6 +773,7 @@ impl Shell {
             marketplace_rollback: None,
             marketplace_run_log: None,
             marketplace_review: None,
+            git_install: None,
             marketplace_services: crate::model::marketplace::HostedServicesView::default(),
             marketplace_service_dialog: None,
             marketplace_service_error: None,
@@ -1350,6 +1356,7 @@ impl Render for Shell {
             settings_remove_dialog::remove_dialog_view(dialog, &shell, connected, cx)
         });
         let marketplace_dialog = marketplace::dialog(self, &shell, cx);
+        let git_install_dialog = git_install::dialog(self, &shell, cx);
         let bring_back_dialog = bring_back::dialog(self, &shell, cx);
         let delegate_dialog = delegate::dialog(self, &shell, cx);
         let close_dialog = close_confirm::dialog(self, &shell, cx);
@@ -1436,6 +1443,7 @@ impl Render for Shell {
             .when_some(vault_dialog, |el, dialog| el.child(dialog))
             .when_some(vault_remove, |el, dialog| el.child(dialog))
             .when_some(marketplace_dialog, |el, dialog| el.child(dialog))
+            .when_some(git_install_dialog, |el, dialog| el.child(dialog))
             .when_some(bring_back_dialog, |el, dialog| el.child(dialog))
             .when_some(delegate_dialog, |el, dialog| el.child(dialog))
             .when_some(stop_terminal, |el, dialog| el.child(dialog))
