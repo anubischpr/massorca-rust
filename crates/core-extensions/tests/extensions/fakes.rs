@@ -60,6 +60,14 @@ impl FakeHost {
         self
     }
 
+    /// Makes `verb` exit with `code` from now on, for a step that runs after the host was set up.
+    pub fn set_exit(&self, verb: &str, code: i32) {
+        self.exits
+            .lock()
+            .expect("exits")
+            .insert(verb.to_owned(), code);
+    }
+
     pub fn runs(&self) -> Vec<Vec<String>> {
         self.runs.lock().expect("runs").clone()
     }
