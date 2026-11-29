@@ -219,34 +219,13 @@ fn placeholder(status: UsageStatus) -> UsageModel {
 }
 
 impl UsageModel {
-    /// What a refresh of this ring names: its account, or only its kind for a ring that is not one. `None` for a
-    /// placeholder, which names neither, so a refresh never reads every account (A104).
+    /// What a refresh of this ring names: its account. `None` for a ring that is not one, such as a placeholder, so a
+    /// refresh never reads every account of a kind (A104).
     pub fn refresh_params(&self) -> Option<UsageParams> {
-        match (&self.account, kind_of_agent(self.agent)) {
-            (Some(account), _) => Some(UsageParams {
-                kind: Some(account.kind.clone()),
-                account: Some(account.account.clone()),
-            }),
-            (None, Some(kind)) => Some(UsageParams {
-                kind: Some(kind.to_owned()),
-                account: None,
-            }),
-            (None, None) => None,
-        }
-    }
-}
-
-/// The kind id the service names for an agent, or `None` for an agent the desktop has no kind for.
-fn kind_of_agent(agent: Agent) -> Option<&'static str> {
-    match agent {
-        Agent::Claude => Some("claude"),
-        Agent::Codex => Some("codex"),
-        Agent::Antigravity => Some("antigravity"),
-        Agent::GentleShell => Some("gentle-shell"),
-        Agent::Gemini => Some("gemini"),
-        Agent::OpenCode => Some("opencode"),
-        Agent::Cursor => Some("cursor"),
-        Agent::Unknown => None,
+        self.account.as_ref().map(|account| UsageParams {
+            kind: Some(account.kind.clone()),
+            account: Some(account.account.clone()),
+        })
     }
 }
 
@@ -427,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refresh_names_the_account_or_the_kind_and_a_placeholder_names_nothing() {
+    fn a_refresh_names_only_an_account_so_a_ring_without_one_names_nothing() {
         let claude = ring(&account("claude", "a-1", UsageState::Ok), 0, NOW);
         assert_eq!(
             claude.refresh_params(),
@@ -437,13 +416,7 @@ mod tests {
             })
         );
         let kind_only = UsageModel::new(Agent::Codex, 1, UsageStatus::Unavailable, String::new());
-        assert_eq!(
-            kind_only.refresh_params(),
-            Some(UsageParams {
-                kind: Some("codex".into()),
-                account: None,
-            })
-        );
+        assert_eq!(kind_only.refresh_params(), None);
         assert_eq!(placeholder(UsageStatus::Unavailable).refresh_params(), None);
     }
 }

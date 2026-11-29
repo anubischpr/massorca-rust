@@ -451,16 +451,17 @@ fn popover_footer(
         )
 }
 
-/// The refresh button after the reading (A104): a compact icon button, busy while the first reading loads or a refresh runs,
-/// with its name as the tooltip.
+/// The refresh button after the reading (A104): a compact icon button, loading and disabled while the first reading loads,
+/// a refresh runs, or the ring names no account, with its name as the tooltip.
 fn refresh_button(
     usage: &UsageModel,
     position: usize,
     refreshing: bool,
     shell: &WeakEntity<Shell>,
 ) -> impl IntoElement {
-    let busy = refresh_busy(usage.status, refreshing);
     let params = usage.refresh_params();
+    let state = refresh_button_state(params.as_ref(), usage.status, refreshing);
+    let busy = state == RefreshButtonState::Busy;
     let shell = shell.clone();
     let button = IconButton::new(
         SharedString::from(format!("usage-refresh-{position}")),
@@ -484,6 +485,27 @@ fn refresh_button(
 /// Whether a ring's refresh button is busy: while its first reading loads, and while a refresh runs (A104).
 fn refresh_busy(status: UsageStatus, refreshing: bool) -> bool {
     refreshing || status == UsageStatus::Loading
+}
+
+/// Whether a ring's refresh button can be pressed, or is busy and disabled (A104).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshButtonState {
+    Enabled,
+    Busy,
+}
+
+/// A ring refreshes only the account it reads, so a ring that names none is busy: a refresh never reads every account of a kind.
+fn refresh_button_state(
+    params: Option<&UsageParams>,
+    status: UsageStatus,
+    refreshing: bool,
+) -> RefreshButtonState {
+    let names_account = params.is_some_and(|params| params.account.is_some());
+    if names_account && !refresh_busy(status, refreshing) {
+        RefreshButtonState::Enabled
+    } else {
+        RefreshButtonState::Busy
+    }
 }
 
 /// The footer's reading: the age, or "Checking…" in its place while a refresh runs over a shown age (A104).
@@ -557,6 +579,50 @@ mod tests {
         assert!(refresh_busy(UsageStatus::Percent(40), true));
         assert!(!refresh_busy(UsageStatus::Percent(40), false));
         assert!(!refresh_busy(UsageStatus::Failed, false));
+    }
+
+    #[test]
+    fn a_ring_without_an_account_has_a_busy_refresh_button() {
+        assert_eq!(
+            refresh_button_state(None, UsageStatus::Percent(40), false),
+            RefreshButtonState::Busy
+        );
+    }
+
+    #[test]
+    fn a_ring_with_an_account_has_an_enabled_refresh_button() {
+        let account = UsageParams {
+            kind: Some("claude".into()),
+            account: Some("a-1".into()),
+        };
+        assert_eq!(
+            refresh_button_state(Some(&account), UsageStatus::Percent(40), false),
+            RefreshButtonState::Enabled
+        );
+    }
+
+    #[test]
+    fn a_loading_reading_keeps_the_refresh_button_busy() {
+        let account = UsageParams {
+            kind: Some("claude".into()),
+            account: Some("a-1".into()),
+        };
+        assert_eq!(
+            refresh_button_state(Some(&account), UsageStatus::Loading, false),
+            RefreshButtonState::Busy
+        );
+    }
+
+    #[test]
+    fn a_kind_only_refresh_is_never_offered_by_a_ring() {
+        let kind_only = UsageParams {
+            kind: Some("codex".into()),
+            account: None,
+        };
+        assert_eq!(
+            refresh_button_state(Some(&kind_only), UsageStatus::Percent(40), false),
+            RefreshButtonState::Busy
+        );
     }
 
     #[test]
