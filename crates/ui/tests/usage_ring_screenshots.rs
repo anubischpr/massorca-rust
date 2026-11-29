@@ -1,5 +1,5 @@
-//! Opt-in screenshots of the usage ring in each state, from fixed readings, in both themes (UsageRing.md). Nothing here
-//! reads a service: every state is a `UsageReading` written out, and the disconnected one carries the age it shows.
+//! Opt-in screenshots of the usage ring in each state the service can report, from fixed readings, in both themes
+//! (UsageRing.md). Nothing here reads a service: every state is a `UsageReading` written out.
 //!
 //! Run `cargo test -p massorca-ui --test usage_ring_screenshots -- --ignored`. PNGs go to `$MASSORCA_SCREENSHOT_DIR`,
 //! else `target/screenshots/`, as `usage-ring-{state}-{theme}.png`.
@@ -19,38 +19,28 @@ use std::sync::Arc;
 /// The window every state is drawn in: square, with the 32 px ring centred and room around it.
 const WINDOW: f32 = 96.0;
 
-/// Each state's file name, its reading, and the age a disconnected host shows. The warning starts at 80 percent and the
-/// limit at 95; a reading above 100 clamps.
-const STATES: &[(&str, UsageReading, Option<&str>)] = &[
-    ("empty", UsageReading::NotReported, None),
-    ("loading", UsageReading::Loading, None),
-    ("low", UsageReading::Percent(35.0), None),
-    ("warning", UsageReading::Percent(88.0), None),
-    ("over-limit", UsageReading::Percent(104.0), None),
-    ("error", UsageReading::Failed { last: Some(62.0) }, None),
-    ("unavailable", UsageReading::Unavailable, None),
-    ("signed-out", UsageReading::SignedOut, None),
-    (
-        "disconnected",
-        UsageReading::Percent(62.0),
-        Some("5 min ago"),
-    ),
+/// Each state's file name and its reading. The warning starts at 80 percent and the limit at 95; a reading above 100
+/// clamps. Signed out and a disconnected host are not drawn: the service cannot report them yet (A103).
+const STATES: &[(&str, UsageReading)] = &[
+    ("empty", UsageReading::NotReported),
+    ("loading", UsageReading::Loading),
+    ("low", UsageReading::Percent(35.0)),
+    ("warning", UsageReading::Percent(88.0)),
+    ("over-limit", UsageReading::Percent(100.0)),
+    ("error", UsageReading::Failed { last: None }),
+    ("unavailable", UsageReading::Unavailable),
 ];
 
 /// A window that shows one ring on the canvas colour, as the rail paints it.
 struct RingView {
     reading: UsageReading,
-    disconnected: Option<&'static str>,
 }
 
 impl Render for RingView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let canvas = cx.theme().palette.surface.canvas;
-        let mut ring = UsageRing::new(AgentKind::Claude, self.reading)
+        let ring = UsageRing::new(AgentKind::Claude, self.reading)
             .slot(UsageSlot::new(1).expect("slots run from 1 to 6"));
-        if let Some(age) = self.disconnected {
-            ring = ring.disconnected(age);
-        }
         div()
             .flex()
             .size_full()
@@ -73,8 +63,8 @@ fn usage_ring_screenshots() -> anyhow::Result<()> {
 
     for (theme, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
         cx.update(|app| Theme::set(appearance, app));
-        for &(name, reading, disconnected) in STATES {
-            let window = open(&mut cx, reading, disconnected)?;
+        for &(name, reading) in STATES {
+            let window = open(&mut cx, reading)?;
             let path = dir.join(format!("usage-ring-{name}-{theme}.png"));
             support::write_png(&mut cx, window, &path)?;
             cx.update_window(window, |_, window, _| window.remove_window())?;
@@ -84,16 +74,9 @@ fn usage_ring_screenshots() -> anyhow::Result<()> {
 }
 
 /// Opens a window of the ring's size showing `reading`, at 1x so the ring is its design size.
-fn open(
-    cx: &mut HeadlessAppContext,
-    reading: UsageReading,
-    disconnected: Option<&'static str>,
-) -> anyhow::Result<AnyWindowHandle> {
+fn open(cx: &mut HeadlessAppContext, reading: UsageReading) -> anyhow::Result<AnyWindowHandle> {
     let window = cx.open_window(size(px(WINDOW), px(WINDOW)), |_, cx| {
-        cx.new(|_| RingView {
-            reading,
-            disconnected,
-        })
+        cx.new(|_| RingView { reading })
     })?;
     let window: AnyWindowHandle = window.into();
     cx.simulate_window_scale_factor_change(window, 1.0);
