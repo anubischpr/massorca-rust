@@ -464,7 +464,7 @@ fn refresh_button(
     let shell = shell.clone();
     let button = IconButton::new(
         SharedString::from(format!("usage-refresh-{position}")),
-        IconName::RefreshCw,
+        IconName::RotateCw,
         REFRESH_LABEL,
     )
     .size(ButtonSize::Compact)
