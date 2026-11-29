@@ -2,7 +2,8 @@
 //! one automation. The next run is shown in UTC, as the other commands show their dates.
 
 use massorca_protocol::methods::automations::{
-    Automation, AutomationCadence, AutomationDestination, AutomationDestinationKind, AutomationRun,
+    Automation, AutomationCadence, AutomationDestination, AutomationDestinationKind,
+    AutomationList, AutomationOwnerHost, AutomationOwnerState, AutomationOwnership, AutomationRun,
     AutomationRunList, AutomationRunState, AutomationWeekday,
 };
 
@@ -36,9 +37,9 @@ pub fn automation_table(automations: &[Automation]) -> Vec<String> {
         .collect()
 }
 
-/// The fields of one automation, one per line.
+/// The fields of one automation, one per line, then its owner when the host reports one (AUTO-08).
 pub fn automation_details(automation: &Automation) -> Vec<String> {
-    vec![
+    let mut lines = vec![
         format!("name: {}", automation.name),
         format!("id: {}", automation.id),
         format!("project: {}", project_text(automation)),
@@ -49,7 +50,63 @@ pub fn automation_details(automation: &Automation) -> Vec<String> {
         format!("state: {}", state_text(automation)),
         format!("grace: {} minutes", automation.grace_minutes),
         format!("prompt: {}", automation.prompt),
-    ]
+    ];
+    if let Some(ownership) = &automation.owner {
+        lines.extend(owner_lines(ownership));
+    }
+    lines
+}
+
+/// The owner, its state when it is not owned, and the token `run` and `edit` take back.
+fn owner_lines(ownership: &AutomationOwnership) -> Vec<String> {
+    let host = match &ownership.owner.host {
+        AutomationOwnerHost::ThisHost => "this host".to_owned(),
+        AutomationOwnerHost::Ssh { target, .. } => format!("SSH target {target}"),
+        AutomationOwnerHost::Unknown => "a host this version does not know".to_owned(),
+    };
+    let mut lines = vec![format!(
+        "owner: {host}, revision {}",
+        ownership.owner.revision
+    )];
+    let state = match ownership.state {
+        AutomationOwnerState::Owned => None,
+        AutomationOwnerState::Orphan => Some("orphan"),
+        AutomationOwnerState::Ambiguous => Some("ambiguous"),
+        AutomationOwnerState::Unknown => Some("unknown"),
+    };
+    if let Some(state) = state {
+        lines.push(match &ownership.reason {
+            Some(reason) => format!("owner state: {state} ({reason})"),
+            None => format!("owner state: {state}"),
+        });
+    }
+    lines.push(format!("owner token: {}", ownership.owner.token()));
+    lines
+}
+
+/// The orphan count and one line per orphan with its reason; nothing when there is none.
+pub fn orphan_lines(list: &AutomationList) -> Vec<String> {
+    if list.orphan_count == 0 {
+        return Vec::new();
+    }
+    let mut lines = vec![format!("orphans: {}", list.orphan_count)];
+    for automation in &list.automations {
+        let Some(ownership) = &automation.owner else {
+            continue;
+        };
+        if ownership.state == AutomationOwnerState::Owned {
+            continue;
+        }
+        let reason = ownership
+            .reason
+            .as_deref()
+            .unwrap_or("its owner is unclear");
+        lines.push(format!(
+            "orphan {} ({}): {reason}",
+            automation.name, automation.id
+        ));
+    }
+    lines
 }
 
 /// Where the runs work: the project's own place, a new worktree per run, or the existing workspace, by name when it
