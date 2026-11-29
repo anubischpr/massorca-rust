@@ -137,6 +137,7 @@ async fn project_and_workspace(home: &Path, repo_dir: &Path) -> (String, Workspa
         .expect("the project is added");
     let workspace = client
         .workspace_create(&WorkspaceCreateParams {
+            startup_agent: None,
             in_place: false,
             project: project.id.clone(),
             name: "feature".to_owned(),
@@ -581,6 +582,7 @@ async fn a_reconnect_re_establishes_the_watch_with_one_subscription_per_workspac
 /// Every `WorkspaceCreateParams` field at its usual value; tests override the fields they vary.
 fn base_workspace_create_params() -> massorca_protocol::methods::workspaces::WorkspaceCreateParams {
     massorca_protocol::methods::workspaces::WorkspaceCreateParams {
+        startup_agent: None,
         project: String::new(),
         name: "main".to_owned(),
         branch: None,

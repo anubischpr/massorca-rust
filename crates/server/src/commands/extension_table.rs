@@ -98,6 +98,28 @@ pub(super) fn extension_commands() -> Vec<CommandDescriptor> {
             ),
         ),
         command(
+            "extension.reinstall-review",
+            "Show what reinstalling a host program a tool package installed would run",
+            "extensions.program_reinstall_review",
+            args(
+                &["id", "program"],
+                json!({ "id": { "type": "string" }, "program": { "type": "string" } }),
+            ),
+        ),
+        command(
+            "extension.reinstall",
+            "Reinstall a host program a tool package installed, with the reviewed vendor commands",
+            "extensions.program_reinstall",
+            args(
+                &["id", "program", "consent"],
+                json!({
+                    "id": { "type": "string" },
+                    "program": { "type": "string" },
+                    "consent": { "type": "string" }
+                }),
+            ),
+        ),
+        command(
             "extension.points",
             "List what each owner registered on the tool, skill, view, theme and status-rule points",
             "extensions.points",

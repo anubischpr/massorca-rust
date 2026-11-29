@@ -848,7 +848,12 @@ impl Agents {
         let new_ref = uuid::Uuid::new_v4().to_string();
         // The gate holds from the account's resolution until the run is registered, so a removal of the account sees it.
         let gate = credentials::lock_homes();
-        let access = self.resolve_home(&gate, &decl, &workspace.project_id)?;
+        let access = self.resolve_home(
+            &gate,
+            &decl,
+            &workspace.project_id,
+            params.account.as_deref(),
+        )?;
         let plan = launch::plan(&LaunchInput {
             decl: &decl,
             program: &program,
@@ -1202,7 +1207,7 @@ impl Agents {
         let token = new_token();
         // The gate holds from the account's resolution until the run is registered (see `start`).
         let gate = credentials::lock_homes();
-        let access = self.resolve_home(&gate, &decl, &workspace.project_id)?;
+        let access = self.resolve_home(&gate, &decl, &workspace.project_id, None)?;
         // What the session records is kept (decision 0168): the model and the effort it names, where the kind still takes
         // them. The fast mode is the one `agent.set_options` chose for it (decision 0171).
         let origin = self

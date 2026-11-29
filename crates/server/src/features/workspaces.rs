@@ -1,6 +1,6 @@
 //! `workspace.create`, `workspace.list`, `workspace.show` and `workspace.remove` (capability `workspaces/1`),
 //! `workspace.update` (`workspace-update/1`), `workspace.check` (`workspace-check/1`, decision 0089) and
-//! `workspace.current` (`workspace-current/1`), `workspace.rename` (`workspace-rename/1`, decision 0111), `workspace.stop_runs` (`workspace-stop-runs/1`). `workspace-unique-name/1` says `workspace.create` honours `unique_name`. Removal publishes `workspace.removing` between its two halves and `workspace.removed` after the row is gone.
+//! `workspace.current` (`workspace-current/1`), `workspace.rename` (`workspace-rename/1`, decision 0111), `workspace.stop_runs` (`workspace-stop-runs/1`). `workspace-unique-name/1` says `workspace.create` honours `unique_name`. `workspace-startup-agent/1` says it takes a `startup_agent`, an agent started in the new workspace in the same call (decision 0175). Removal publishes `workspace.removing` between its two halves and `workspace.removed` after the row is gone.
 //! A create runs the new worktree's setup script in a service terminal (decision 0086); a removal runs the project's
 //! archive script in the worktree first (decision 0095). With `with_children`, the workspaces of delegated children are
 //! removed first, each the same way (decision 0110).
@@ -26,7 +26,7 @@ use massorca_core_workspace::{RemovalWaivers, Workspaces};
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::features::workspace_domain::{blocking, for_mutation, publish, shared};
-use crate::features::{workspace_archive, workspace_setup};
+use crate::features::{workspace_archive, workspace_setup, workspace_startup_agent};
 use crate::owner::Owner;
 use crate::permission::Permission;
 use crate::registry::RegistrationHandle;
@@ -109,6 +109,9 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         )?,
         registries
             .capabilities
+            .register(capabilities::WORKSPACE_STARTUP_AGENT, Owner::Core)?,
+        registries
+            .capabilities
             .register(capabilities::WORKSPACE_IN_PLACE, Owner::Core)?,
         registries
             .capabilities
@@ -125,6 +128,12 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 
 async fn create(ctx: RequestCtx, params: WorkspaceCreateParams) -> Result<Workspace, ErrorBody> {
     let no_setup = params.no_setup;
+    // A request that the agent start would refuse creates nothing (decision 0175).
+    if let Some(agent) = &params.startup_agent {
+        workspace_startup_agent::check(agent)?;
+    }
+    let request_id = params.request_id.clone();
+    let startup_agent = params.startup_agent.clone();
     let domain = for_mutation(&ctx).await?;
     // Why: a blank name asks for a generated one; the domain refuses a blank typed name.
     let created = blocking(move || domain.create_workspace_once(params)).await?;
@@ -134,6 +143,12 @@ async fn create(ctx: RequestCtx, params: WorkspaceCreateParams) -> Result<Worksp
     // workspace has no new worktree to set up (decision 0112).
     if !created.repeated && !workspace.in_place {
         workspace.setup = workspace_setup::start(&ctx, &workspace, no_setup).await;
+    }
+    // The agent starts in the workspace the create made. Its outcome is reported and never fails the create (decision 0175).
+    if let Some(agent) = startup_agent {
+        workspace.startup_agent = Some(
+            workspace_startup_agent::start(&ctx, &workspace, agent, request_id.as_deref()).await,
+        );
     }
     Ok(workspace)
 }

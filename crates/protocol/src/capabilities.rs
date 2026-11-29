@@ -23,6 +23,9 @@ pub const WORKSPACE_CURRENT: &str = "workspace-current/1";
 pub const WORKSPACE_UNIQUE_NAME: &str = "workspace-unique-name/1";
 /// `workspace.rename` (decision 0111): replacing a name the service chose, and its branch.
 pub const WORKSPACE_RENAME: &str = "workspace-rename/1";
+/// `startup_agent` on `workspace.create`: an agent started in the workspace the create makes, in the same call (decision
+/// 0175). The same capability offers `account` on `agent.start`, which names the account a start uses.
+pub const WORKSPACE_STARTUP_AGENT: &str = "workspace-startup-agent/1";
 /// `in_place` on `workspace.create` (decision 0112): the project's own checkout becomes its workspace, and removal only forgets it.
 pub const WORKSPACE_IN_PLACE: &str = "workspace-in-place/1";
 /// `workspace.stop_runs`: stopping every agent run and terminal of a workspace while the workspace stays.
@@ -119,6 +122,9 @@ pub const EXTENSIONS_ROLLBACK: &str = "extensions-rollback/1";
 /// Updating a host program a tool package installed (`extensions.program_update_review`, `extensions.program_update`,
 /// decision 0151).
 pub const EXTENSIONS_PROGRAMS: &str = "extensions-programs/1";
+/// Reinstalling a host program with its vendor's own commands (`extensions.program_reinstall_review`,
+/// `extensions.program_reinstall`, decision 0155).
+pub const EXTENSIONS_REINSTALL: &str = "extensions-reinstall/1";
 /// What each owner registered on the tool, skill, view, theme and status-rule points (`extensions.points`, decision 0153).
 pub const EXTENSION_POINTS: &str = "extension-points/1";
 /// Usage and limits of each agent account, read on the host that runs the agent (`usage.list`, `usage.refresh` and the

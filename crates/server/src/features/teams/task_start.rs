@@ -324,6 +324,7 @@ fn task_worktree(
     changes: &mut Changes,
 ) -> Result<Workspace, ErrorBody> {
     let workspace = workspaces.create_workspace(WorkspaceCreateParams {
+        startup_agent: None,
         in_place: false,
         project: project.to_owned(),
         name: worktree_name(&task.title, attempt),
@@ -356,6 +357,7 @@ fn linked_folder(
         Some(workspace) => workspace,
         None => {
             let workspace = workspaces.create_workspace(WorkspaceCreateParams {
+                startup_agent: None,
                 in_place: false,
                 project: project.to_owned(),
                 name: TEAMS_FOLDER.to_owned(),
@@ -439,6 +441,7 @@ fn spawn(
 ) -> Result<String, ErrorBody> {
     let session = agents.start(
         AgentStartParams {
+            account: None,
             workspace: Some(place.workspace.id.clone()),
             kind: bot.kind.clone(),
             prompt: Some(prompt),
@@ -510,6 +513,7 @@ pub(super) fn start_room_run(
     let workspace = team_folder(store, workspaces, team, changes)?;
     let session = agents.start(
         AgentStartParams {
+            account: None,
             workspace: Some(workspace.id),
             kind: run.kind,
             prompt: Some(run.prompt),
@@ -699,6 +703,7 @@ fn team_folder(
         }
     };
     let workspace = workspaces.create_workspace(WorkspaceCreateParams {
+        startup_agent: None,
         in_place: false,
         project: project.id,
         name: team.id.clone(),

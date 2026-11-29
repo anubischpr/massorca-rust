@@ -58,6 +58,7 @@ async fn create(client: &Client, project: &str, name: &str) -> Workspace {
         .call(
             workspaces::CREATE,
             &WorkspaceCreateParams {
+                startup_agent: None,
                 in_place: false,
                 project: project.to_owned(),
                 name: name.to_owned(),
@@ -242,6 +243,7 @@ async fn an_in_place_workspace_runs_no_archive_script_and_its_checkout_stays() {
         .call(
             workspaces::CREATE,
             &WorkspaceCreateParams {
+                startup_agent: None,
                 project: project.id.clone(),
                 name: String::new(),
                 branch: None,

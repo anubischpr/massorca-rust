@@ -240,6 +240,7 @@ impl Agents {
         };
         let started = self.start_session(
             AgentStartParams {
+                account: None,
                 workspace: Some(workspace),
                 kind,
                 title: child_title(params.title.as_deref(), &params.prompt),
@@ -579,6 +580,7 @@ impl Agents {
         }
         let create = |name: String| {
             workspaces.create_workspace(WorkspaceCreateParams {
+                startup_agent: None,
                 in_place: false,
                 project: parent.project_id.clone(),
                 name,
@@ -1345,6 +1347,7 @@ then report"
         let start = agents
             .start(
                 AgentStartParams {
+                    account: None,
                     workspace: Some(workspace_id.clone()),
                     kind: "any".to_owned(),
                     prompt: None,
@@ -1432,6 +1435,7 @@ then report"
         let failed = agents
             .start(
                 AgentStartParams {
+                    account: None,
                     workspace: Some(workspace_id.clone()),
                     kind: "broken".to_owned(),
                     prompt: None,
@@ -1474,6 +1478,7 @@ then report"
             .unwrap();
         let lead = workspaces
             .create_workspace(WorkspaceCreateParams {
+                startup_agent: None,
                 in_place: false,
                 project: project.id.clone(),
                 name: "lead".to_owned(),
