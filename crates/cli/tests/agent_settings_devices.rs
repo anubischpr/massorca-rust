@@ -29,7 +29,7 @@ fn start_server(server: &Sandbox) -> ChildGuard {
     let listen = format!("localhost:{}", free_port());
     let child = massorca_in(server.home())
         .args(["--profile", SERVER, "service", "run", "--listen", &listen])
-        .env("FAKE_AGENT_PROBE_ENV", "STANDING_TOKEN,FAKE_BASE_URL")
+        .env("FAKE_AGENT_PROBE_ENV", "STANDING_TOKEN,ANTHROPIC_BASE_URL")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -81,12 +81,12 @@ fn prepare(server: &Sandbox) {
             "--env",
             "STANDING_TOKEN=placeholder-standing-device-4b7e",
             "--env",
-            "FAKE_BASE_URL=http://127.0.0.1:9/",
+            "ANTHROPIC_BASE_URL=http://127.0.0.1:9/",
         ],
     );
     assert_eq!(
         set["env_names"],
-        json!(["FAKE_BASE_URL", "STANDING_TOKEN"]),
+        json!(["ANTHROPIC_BASE_URL", "STANDING_TOKEN"]),
         "{set}"
     );
 }
@@ -159,7 +159,7 @@ fn standing_variables_reach_only_a_host_admin_run_which_then_holds_secrets() {
         "client",
         &["--host", "srv"],
         mine["terminal_id"].as_str().expect("a terminal id"),
-        "fake-agent: env FAKE_BASE_URL unset",
+        "fake-agent: env ANTHROPIC_BASE_URL unset",
     );
 
     // The owner's run gets it, and holds secrets because of it.
@@ -177,6 +177,6 @@ fn standing_variables_reach_only_a_host_admin_run_which_then_holds_secrets() {
         SERVER,
         &[],
         owned["terminal_id"].as_str().expect("a terminal id"),
-        "fake-agent: env FAKE_BASE_URL set",
+        "fake-agent: env ANTHROPIC_BASE_URL set",
     );
 }
