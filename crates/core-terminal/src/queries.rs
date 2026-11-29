@@ -1,5 +1,5 @@
-//! The terminal queries a program waits on, found across reads, and the colours the service
-//! answers with when no emulator is attached (decisions 0034, 0036).
+//! The terminal queries a program waits on, found across reads, and the replies the service
+//! gives when no emulator is attached (decisions 0034, 0036).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -56,9 +56,17 @@ pub(crate) enum Query {
     Cursor,
     /// `ESC ] 10|11|12 ; ?` ended by BEL or by ST (`ESC \`): foreground, background or cursor colour.
     Colour { slot: u8, st: bool },
+    /// `ESC [ c` or `ESC [ 0 c`: primary device attributes.
+    PrimaryDa,
+    /// `ESC [ > c` or `ESC [ > 0 c`: secondary device attributes.
+    SecondaryDa,
+    /// `ESC [ > q` or `ESC [ > 0 q`: XTVERSION, the terminal's name and version.
+    Xtversion,
+    /// `ESC [ 5 n`: device status.
+    DeviceStatus,
 }
 
-const QUERIES: [(&[u8], Query); 7] = [
+const QUERIES: &[(&[u8], Query)] = &[
     (b"\x1b[6n", Query::Cursor),
     (
         b"\x1b]10;?\x07",
@@ -84,6 +92,13 @@ const QUERIES: [(&[u8], Query); 7] = [
     (b"\x1b]10;?\x1b\\", Query::Colour { slot: 10, st: true }),
     (b"\x1b]11;?\x1b\\", Query::Colour { slot: 11, st: true }),
     (b"\x1b]12;?\x1b\\", Query::Colour { slot: 12, st: true }),
+    (b"\x1b[c", Query::PrimaryDa),
+    (b"\x1b[0c", Query::PrimaryDa),
+    (b"\x1b[>c", Query::SecondaryDa),
+    (b"\x1b[>0c", Query::SecondaryDa),
+    (b"\x1b[>q", Query::Xtversion),
+    (b"\x1b[>0q", Query::Xtversion),
+    (b"\x1b[5n", Query::DeviceStatus),
 ];
 const LONGEST: usize = 8;
 
@@ -148,9 +163,43 @@ pub(crate) fn colour_reply(slot: u8, st: bool, theme: TerminalTheme) -> Vec<u8> 
     .into_bytes()
 }
 
+/// The service's reply to a capability query, or None for a query another part answers.
+pub(crate) fn capability_reply(query: Query) -> Option<Vec<u8>> {
+    let reply = match query {
+        // A VT220 (class 62) with ANSI colour (22); the value is recorded in decision 0036.
+        Query::PrimaryDa => "\x1b[?62;22c".to_owned(),
+        Query::SecondaryDa => format!("\x1b[>0;{};0c", version_number(env!("CARGO_PKG_VERSION"))),
+        Query::Xtversion => format!("\x1bP>|MassOrca {}\x1b\\", env!("CARGO_PKG_VERSION")),
+        Query::DeviceStatus => "\x1b[0n".to_owned(),
+        Query::Cursor | Query::Colour { .. } => return None,
+    };
+    Some(reply.into_bytes())
+}
+
+/// `major * 10000 + minor * 100 + patch`, the version as the secondary attributes report it.
+fn version_number(version: &str) -> u32 {
+    let mut parts = version.split('.').map(leading_number);
+    let mut next = || parts.next().unwrap_or(0);
+    let (major, minor, patch) = (next(), next(), next());
+    major.saturating_mul(10_000) + minor.saturating_mul(100) + patch
+}
+
+/// The number at the start of `part`, so `3-rc` reads as 3.
+fn leading_number(part: &str) -> u32 {
+    part.bytes()
+        .take_while(u8::is_ascii_digit)
+        .fold(0, |number, digit| {
+            number
+                .saturating_mul(10)
+                .saturating_add(u32::from(digit - b'0'))
+        })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Query, QueryScanner, TerminalTheme, colour_reply};
+    use super::{
+        Query, QueryScanner, TerminalTheme, capability_reply, colour_reply, version_number,
+    };
 
     fn scan(scanner: &mut QueryScanner, bytes: &[u8]) -> Vec<Query> {
         bytes
@@ -212,6 +261,57 @@ mod tests {
         assert_eq!(
             colour_reply(12, false, TerminalTheme::Dark),
             b"\x1b]12;rgb:e8e8/e8e8/ecec\x07"
+        );
+    }
+
+    #[test]
+    fn finds_each_capability_query_form() {
+        let mut scanner = QueryScanner::default();
+        assert_eq!(
+            scan(
+                &mut scanner,
+                b"\x1b[c\x1b[0c\x1b[>c\x1b[>0c\x1b[>q\x1b[>0q\x1b[5n"
+            ),
+            [
+                Query::PrimaryDa,
+                Query::PrimaryDa,
+                Query::SecondaryDa,
+                Query::SecondaryDa,
+                Query::Xtversion,
+                Query::Xtversion,
+                Query::DeviceStatus,
+            ]
+        );
+        // Other CSI finals are not queries: a colour setting and a cursor movement.
+        assert!(scan(&mut scanner, b"\x1b[38;5;1m\x1b[2A\x1b[>1c").is_empty());
+    }
+
+    #[test]
+    fn a_capability_query_split_across_reads_is_found() {
+        let mut scanner = QueryScanner::default();
+        assert!(scan(&mut scanner, b"out\x1b[>").is_empty());
+        assert_eq!(scan(&mut scanner, b"0q"), [Query::Xtversion]);
+    }
+
+    #[test]
+    fn the_version_number_packs_major_minor_and_patch() {
+        assert_eq!(version_number("0.1.0"), 100);
+        assert_eq!(version_number("1.2.3-rc.1"), 10_203);
+    }
+
+    #[test]
+    fn capability_replies_are_only_for_capability_queries() {
+        assert_eq!(
+            capability_reply(Query::PrimaryDa).as_deref(),
+            Some(b"\x1b[?62;22c".as_slice())
+        );
+        assert!(capability_reply(Query::Cursor).is_none());
+        assert!(
+            capability_reply(Query::Colour {
+                slot: 11,
+                st: false
+            })
+            .is_none()
         );
     }
 }
