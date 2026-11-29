@@ -258,7 +258,7 @@ Chat cards in the transcript (MessageBlocks card frame): "Prototype ready" with 
 
 - **Purpose.** Running agents and their latest step, at a glance.
 - **Decision.** No separate page. The overview is the Project sidebar Sessions tab, grouped "Needs you", "Running", "Recent", plus a Popover from the Status bar agent item ("Agents: 1 waiting for you, 2 running") with the top rows and "Open Sessions". The kanban view and the terminal popout are not carried over.
-- **Layout.** Session rows are 40 px: AgentStatus glyph (16), the agent icon (16, name as tooltip), title, a second line with model and age. Child sessions nest under their parent by indentation only, with their agent icon in line with the first letter of the parent's title (owner, A84 and A85).
+- **Layout.** Session rows are 40 px, two lines (HIST-02, A101, 2026-11-28; this tab is not the Sidebar tree, so A97's one-line rule does not apply). First line: AgentStatus glyph (16), the agent icon (16, name as tooltip), title (`body`), and the last activity at the trailing edge ("12 min", `caption` tabular `text.tertiary`). Second line, aligned with the title: the preview, the start of the last message, one line in `body-sm` `text.tertiary` with an ellipsis; no preview, no second line text. The model, the branch and the full last activity are in the row tooltip, as in the Sidebar session row (SidebarRow.md). Child sessions nest under their parent by indentation only, with their agent icon in line with the first letter of the parent's title (owner, A84 and A85).
 - **States.** Empty ("No sessions yet"); running; waiting (tint); done; host unreachable (dimmed with the age of the last known state).
 - **Artboard.** `ws-workpanel-empty` (Sessions tab).
 
