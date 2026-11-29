@@ -165,9 +165,13 @@ still runs it, and each automation now also names the one host it runs on.
   an owner is refused with `automation.fencing_required`, and an enable is always refused.
 - A10 Fenced start. A recorded run starts its agent only while the automation is still owned at the revision it was
   recorded at: `run_now`'s fence revision, or the revision the timer's claim now also requires. The dispatch checks it
-  under its serializing lock before a workspace is made, and again right before the agent is started or prompted. A run
-  that fails the check starts nothing and is failed with `automation.owner_changed`, or the code its orphan reason maps
-  to (A5).
+  before a workspace is made, and the run's intent (the session it reuses or starts after, and its workspace) is
+  recorded only while the owner is at that revision and owned: the check is part of that write. A run that fails the
+  check starts and prompts nothing and is failed with `automation.owner_changed`, or the code its orphan reason maps to
+  (A5). A workspace placed for it, made or found, stays recorded on the failed run, and one it made is announced as
+  after a start: removing work is riskier than showing it. A gap remains between that write and the agent's start or
+  prompt, since starting an agent is not part of a store write. The dispatch lock only serializes dispatches: SSH target
+  registry changes and owner writes do not take it.
 
 Not in this amendment:
 
