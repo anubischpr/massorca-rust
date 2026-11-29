@@ -26,3 +26,4 @@ mod skill_placement_safety;
 mod source;
 mod sweep;
 mod update;
+mod vendor_commands;

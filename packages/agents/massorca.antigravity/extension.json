@@ -19,11 +19,16 @@
         "binary": "agy",
         "verify": ["agy", "--version"],
         "source": "https://antigravity.google/docs/getting-started?tab=cli",
-        "sourceChecked": "2026-11-22",
+        "sourceChecked": "2026-11-28",
         "install": [
           { "os": "windows", "command": ["powershell", "-NoProfile", "-Command", "irm https://antigravity.google/cli/install.ps1 | iex"] },
           { "os": "linux", "command": ["bash", "-c", "set -o pipefail; curl -fsSL https://antigravity.google/cli/install.sh | bash"] },
           { "os": "macos", "command": ["bash", "-c", "set -o pipefail; curl -fsSL https://antigravity.google/cli/install.sh | bash"] }
+        ],
+        "uninstall": [
+          { "os": "windows", "command": ["powershell", "-NoProfile", "-Command", "$p = Join-Path $env:LOCALAPPDATA 'agy\\bin\\agy.exe'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }"] },
+          { "os": "linux", "command": ["bash", "-c", "set -o pipefail; rm -f \"$HOME/.local/bin/agy\""] },
+          { "os": "macos", "command": ["bash", "-c", "set -o pipefail; rm -f \"$HOME/.local/bin/agy\""] }
         ]
       }
     }]
