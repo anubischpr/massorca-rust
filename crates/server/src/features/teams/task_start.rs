@@ -7,7 +7,10 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use massorca_core_agents::{Agents, SecretGrant};
-use massorca_core_store::{BotRow, Store, TaskRow, TeamProjectRow, TeamRow, new_id, now_ms};
+use massorca_core_store::{
+    BotRow, Store, TASK_START_REQUEST_PREFIX, TASK_WORKTREE_REQUEST_PREFIX, TaskRow,
+    TeamProjectRow, TeamRow, new_id, now_ms,
+};
 use massorca_core_workspace::{DomainError, Workspaces};
 use massorca_protocol::methods::agents::AgentStartParams;
 use massorca_protocol::methods::events::{
@@ -212,7 +215,7 @@ pub(super) fn start_task(
 
 /// The agent request a start attempt is keyed by.
 fn request_id(task: &str, attempt: &str) -> String {
-    format!("task.start:{task}:{attempt}")
+    format!("{TASK_START_REQUEST_PREFIX}{task}:{attempt}")
 }
 
 /// A start that failed after its spawn point may have left a session; it is found by its request id and abandoned. When
@@ -333,7 +336,10 @@ fn task_worktree(
         existing_branch: false,
         refresh_base: false,
         path: None,
-        request_id: Some(format!("task.worktree:{}:{attempt}", task.id)),
+        request_id: Some(format!(
+            "{TASK_WORKTREE_REQUEST_PREFIX}{}:{attempt}",
+            task.id
+        )),
         no_setup: false,
         unique_name: false,
         name_generated: false,

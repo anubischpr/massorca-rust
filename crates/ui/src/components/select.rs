@@ -336,11 +336,11 @@ impl Render for SelectView {
             (p.surface.sunken, text, edge)
         };
 
+        let trigger_focus = self.focus.clone().tab_stop(!self.disabled);
         let mut trigger = div()
             .id("select-trigger")
             .debug_selector(|| "select-trigger".into())
-            .track_focus(&self.focus)
-            .tab_stop(!self.disabled)
+            .track_focus(&trigger_focus)
             .focus_ring(&theme)
             .flex()
             .items_center()

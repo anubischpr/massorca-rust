@@ -21,7 +21,8 @@ use massorca_protocol::methods::workspaces::{
 use massorca_protocol::{ErrorBody, capabilities, codes};
 use serde_json::json;
 
-use massorca_core_workspace::{RemovalWaivers, Workspaces};
+use massorca_core_store::TASK_WORKTREE_REQUEST_PREFIX;
+use massorca_core_workspace::{DelegatedChildren, RemovalWaivers, Workspaces};
 
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
@@ -127,6 +128,19 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 }
 
 async fn create(ctx: RequestCtx, params: WorkspaceCreateParams) -> Result<Workspace, ErrorBody> {
+    // Why: a task worktree's key makes it a parent of delegated children's worktrees, which removal then deletes.
+    if let Some(request_id) = params
+        .request_id
+        .as_deref()
+        .filter(|request_id| request_id.starts_with(TASK_WORKTREE_REQUEST_PREFIX))
+    {
+        return Err(ErrorBody::new(
+            codes::WORKSPACE_REQUEST_ID_RESERVED,
+            format!(
+                "request id {request_id:?} starts with {TASK_WORKTREE_REQUEST_PREFIX:?}, which only a team task's start uses"
+            ),
+        ));
+    }
     let no_setup = params.no_setup;
     // A request that the agent start would refuse creates nothing (decision 0175).
     if let Some(agent) = &params.startup_agent {
@@ -292,13 +306,37 @@ async fn remove(
         forget_orphan: params.forget_orphan,
     };
     let domain = Arc::new(for_mutation(&ctx).await?);
-    let (target, children) = {
+    let DelegatedChildren {
+        workspace: target,
+        dirty,
+        children,
+        child_refusals,
+    } = {
         let domain = Arc::clone(&domain);
         let selector = params.workspace.clone();
         blocking(move || domain.delegated_child_workspaces(&selector, waivers)).await?
     };
     if !children.is_empty() && !params.with_children {
-        return Err(has_children(&target, &children));
+        return Err(dirty.map_or_else(|| has_children(&target, &children), ErrorBody::from));
+    }
+    // Every refusal is known before the first child goes, so a refused removal deletes nothing.
+    let dirty_children: Vec<&Workspace> = child_refusals
+        .iter()
+        .filter(|(_, error)| error.code() == codes::WORKSPACE_DIRTY)
+        .map(|(child, _)| child)
+        .collect();
+    if !dirty_children.is_empty() {
+        return Err(dirty_with_children(
+            &target,
+            dirty.is_some(),
+            &dirty_children,
+        ));
+    }
+    if let Some(error) = dirty {
+        return Err(error.into());
+    }
+    if let Some((child, error)) = child_refusals.into_iter().next() {
+        return Err(child_refused(error.into(), &target, &child, &[]));
     }
     let mut removed_children = Vec::new();
     for child in &children {
@@ -407,6 +445,34 @@ fn has_children(target: &Workspace, children: &[Workspace]) -> ErrorBody {
             codes::WORKSPACE_HAS_CHILDREN,
             format!(
                 "{} has workspaces of delegated children: {}; remove with with_children to remove them first",
+                target.name,
+                names.join(", ")
+            ),
+        )
+    }
+}
+
+/// `workspace.dirty` for children with uncommitted or untracked changes, and the workspace itself when `target_dirty`;
+/// the message and `data.dirty` name them all, and `data.child` the first, deepest first. Nothing was removed.
+fn dirty_with_children(
+    target: &Workspace,
+    target_dirty: bool,
+    children: &[&Workspace],
+) -> ErrorBody {
+    let mut names: Vec<&str> = children.iter().map(|child| child.name.as_str()).collect();
+    if target_dirty {
+        names.push(target.name.as_str());
+    }
+    ErrorBody {
+        data: Some(json!({
+            "child": children.first().map(|child| child.name.as_str()),
+            "dirty": names,
+            "removed_children": [],
+        })),
+        ..ErrorBody::new(
+            codes::WORKSPACE_DIRTY,
+            format!(
+                "{} has uncommitted or untracked changes in {}; nothing was removed; remove with force to discard them",
                 target.name,
                 names.join(", ")
             ),

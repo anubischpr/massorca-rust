@@ -5,6 +5,7 @@ mod agent_accounts;
 mod agent_chat;
 mod agent_prompt_queue;
 mod agent_sessions;
+mod automation_owners;
 mod automations;
 mod automations_runs;
 mod backup;
@@ -23,6 +24,7 @@ mod script_trust;
 mod secret_key_check;
 mod secrets;
 mod settings;
+mod ssh_targets;
 mod store;
 mod tasks;
 mod team_memory;
@@ -44,6 +46,9 @@ pub use agent_prompt_queue::{NewQueuedPrompt, QueuedPromptRow, QueuedState};
 pub use agent_sessions::{
     AgentSessionArchive, AgentSessionRow, PREVIEW_SOURCE_CHARS, RunExit, RunExitReason, RunMode,
     SessionDetails, SessionOrigin, StoredActivity,
+};
+pub use automation_owners::{
+    AutomationOwnerRow, OwnerHost, SshTargetRow, automation_owner_reason, automation_owner_state,
 };
 pub use automations::{AutomationRow, destination};
 pub use automations_runs::{AutomationRunRow, run_state};
@@ -67,7 +72,10 @@ pub use team_room::TeamRoomMessageRow;
 pub use team_room_routes::TeamRoomRouteRow;
 pub use team_routines::{TeamRoutineRow, TeamRoutineRunRow};
 pub use teams::TeamRow;
-pub use workspaces::{WorkspaceKind, WorkspaceRow, WorkspaceState};
+pub use workspaces::{
+    TASK_START_REQUEST_PREFIX, TASK_WORKTREE_REQUEST_PREFIX, WorkspaceKind, WorkspaceRow,
+    WorkspaceState,
+};
 
 /// A new UUID v7 string; ids sort by creation time.
 pub fn new_id() -> String {

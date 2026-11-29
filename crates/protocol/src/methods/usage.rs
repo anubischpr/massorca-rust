@@ -1,8 +1,8 @@
 //! Usage and limits of each agent account, read on the host that runs the agent (capability `usage/1`, decision 0154).
 //!
-//! Each host answers for itself only. Off unless the host's setting [`SETTING_ENABLED`] is on: then nothing is read or
-//! kept, and every answer says `collection: "off"`. When on, the service keeps one cached reading per account and refreshes it on its
-//! own cadence. Reads answer from that cache and never fetch; a reader subscribes to [`TOPIC_USAGE_CHANGED`] and reads
+//! Each host answers for itself only, for every active agent account: no setting turns it off (owner ruling of
+//! 2026-11-28), so a current host always answers `collection: "on"`. The service keeps one cached reading per account and
+//! refreshes it on its own cadence, backing off after a failed read and never reading an account that is signed out. Reads answer from that cache and never fetch; a reader subscribes to [`TOPIC_USAGE_CHANGED`] and reads
 //! again when it fires.
 
 use serde::{Deserialize, Serialize};
@@ -12,13 +12,12 @@ pub const LIST: &str = "usage.list";
 /// Params: [`UsageParams`]. Result: [`UsageList`], after one fetch of each selected account. A fetch is skipped for an
 /// account read in the last few seconds, and concurrent refreshes of one account share one fetch.
 pub const REFRESH: &str = "usage.refresh";
-/// Event topic: an account's usage reading changed, or was dropped because usage was turned off. The id is
+/// Event topic: an account's usage reading changed, or was dropped because the account is gone. The id is
 /// `<kind>/<account id>`.
 pub const TOPIC_USAGE_CHANGED: &str = "usage.changed";
-/// The core setting (owner `core`) that turns usage on. A boolean, off by default.
-pub const SETTING_ENABLED: &str = "usage.enabled";
 
-/// Selects accounts: every account of every kind with a usage reader when both are absent.
+/// Selects accounts: every account of every kind with a usage reader when both are absent. An account id the host does
+/// not know is refused with an error, never answered with an empty list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -31,14 +30,16 @@ pub struct UsageParams {
 /// Result of `usage.list` and `usage.refresh`: one entry per account, by kind then account creation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageList {
-    /// Whether this host collects usage. `off` is an answer of its own, never an empty list of accounts.
+    /// Whether this host collects usage. A current host always answers `on`; the field stays because older clients read
+    /// it, and `off` comes only from an older host whose usage switch was off.
     pub collection: Collection,
     /// The accounts; always empty when `collection` is `off`.
     #[serde(default)]
     pub accounts: Vec<AccountUsage>,
 }
 
-/// Whether a host collects usage: its [`SETTING_ENABLED`] setting.
+/// Whether a host collects usage. A current host always answers [`Collection::On`]; [`Collection::Off`] stays for older
+/// hosts, which had a usage switch that was off by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Collection {
@@ -57,7 +58,7 @@ impl UsageList {
         }
     }
 
-    /// The answer of a host whose collection is off.
+    /// The answer of an older host whose collection was off; a current host never gives it.
     pub fn off() -> Self {
         Self {
             collection: Collection::Off,
@@ -114,6 +115,8 @@ pub enum UsageState {
     NoData,
     /// The last read failed; `error` says why. The service tries again later, backing off.
     Error,
+    /// The account's vendor sign-in is missing, so its usage is not read at all; it is read again once it is signed in.
+    SignedOut,
     /// A state this client does not know.
     #[serde(other)]
     Unknown,

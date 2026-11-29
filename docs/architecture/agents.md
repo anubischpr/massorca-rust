@@ -264,8 +264,9 @@ returns `fetched_at_ms` when a listing succeeded, and `error` (`cli_missing`, `n
 account's access token (from the kind's first required credential file) to a closure in a `Credential`, beside the
 `CheckedUrl`, and returns only the closure's value. No wire method exposes it; the usage feature calls it in process.
 
-- Gate: only while the global setting `usage.enabled` is on (`AgentsConfig.usage_gate`, asked at every call; default
-  off). Off, it returns `UsageDisabled` before touching the store or the disk.
+- Gate: none. Usage is always on for every active agent account (owner ruling of 2026-11-28, 0176 amendment); the
+  usage feature bounds the cost with its cache, a one-minute interval, a doubling backoff after errors and no query for
+  a signed-out account.
 - Endpoint: `vendor_endpoint::check_url(kind, url)` runs first and returns the `CheckedUrl`; a refused URL never
   reaches the store or the home. `official_origin` is `https://api.anthropic.com` for `claude`, `https://chatgpt.com`
   for `codex`, none otherwise, from code only: never standing kind settings, `*_BASE_URL` or proxy variables. The

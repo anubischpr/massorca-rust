@@ -2,7 +2,7 @@
 //! them (decision 0081). A service that cannot be reached, or a host whose socket table cannot be read, makes the answer
 //! `unverifiable`, never "no ports".
 
-use massorca_protocol::methods::host::HostPorts;
+use massorca_protocol::methods::host::{HostPorts, PORTS_LIMIT};
 use serde_json::json;
 
 use super::LOST_CONTACT;
@@ -114,6 +114,11 @@ fn lines(answer: &HostPorts) -> Vec<String> {
             ],
             rows,
         ));
+        if answer.truncated {
+            lines.push(format!(
+                "list truncated: only the first {PORTS_LIMIT} ports are shown"
+            ));
+        }
     }
     if unverifiable > 0 {
         lines.push(format!(
@@ -168,6 +173,7 @@ mod tests {
             ports,
             terminals,
             unverifiable,
+            truncated: false,
             sampled_at_ms: 1,
         }
     }
@@ -266,6 +272,30 @@ mod tests {
         );
         assert!(!none.contains("no listening ports"), "{none}");
         assert!(!none.contains("among the verified terminals"), "{none}");
+    }
+
+    #[test]
+    fn a_truncated_list_says_only_the_first_fifty_are_shown() {
+        let cut = HostPorts {
+            truncated: true,
+            ..answer(
+                vec![port(3000, IpAddr::V4(Ipv4Addr::LOCALHOST), 42, None)],
+                vec![terminal("t-1", false, false)],
+                false,
+            )
+        };
+        let text = lines(&cut).join("\n");
+        assert!(
+            text.contains("list truncated: only the first 50 ports are shown"),
+            "{text}"
+        );
+        let whole = lines(&answer(
+            vec![port(3000, IpAddr::V4(Ipv4Addr::LOCALHOST), 42, None)],
+            vec![terminal("t-1", false, false)],
+            false,
+        ))
+        .join("\n");
+        assert!(!whole.contains("truncated"), "{whole}");
     }
 
     #[test]

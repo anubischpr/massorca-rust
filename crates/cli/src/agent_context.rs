@@ -28,6 +28,7 @@ pub const LOCAL_COMMANDS: &[&str] = &[
     "host.remove",
     "host.route",
     "host.show",
+    "host.ssh-info",
     "host.status",
     "open",
     "orchestration.coordinator-start",

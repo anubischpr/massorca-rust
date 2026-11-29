@@ -5,6 +5,7 @@
 pub mod bootstrap;
 pub mod self_update;
 pub mod ssh;
+pub mod ssh_program;
 pub mod tailscale;
 
 mod process;
