@@ -163,8 +163,10 @@ pub const AUTOMATION_DESTINATIONS: &str = "automation-destinations/1";
 /// Extra arguments and session reuse for automation runs (AUTO-06).
 pub const AUTOMATION_LAUNCH: &str = "automation-launch/1";
 /// Automation owners (AUTO-08): `owner` on each automation, `orphan_count` on the list, and `expected_owner` on
-/// `automation.update`, `automation.run_now`, `automation.enable`, `automation.disable` and `automation.rm`, refused
-/// with a typed conflict when it is not the owner now.
+/// `automation.update` and `automation.run_now`, refused with a typed conflict when it is not the owner now.
 pub const AUTOMATION_OWNERS: &str = "automation-owners/1";
+/// `expected_owner` on `automation.enable`, `automation.disable` and `automation.rm`, checked inside the write, and no
+/// enable of an orphan (AUTO-08). A host with only `automation-owners/1` ignores the field.
+pub const AUTOMATION_OWNER_FENCE: &str = "automation-owner-fence/1";
 /// Messages between the bots of a delegation (`team.message_send`, `team.message_reply`, `team.inbox`, decision 0129).
 pub const TEAM_MESSAGES: &str = "team-messages/1";

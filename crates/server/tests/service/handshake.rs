@@ -46,6 +46,7 @@ async fn welcome_offers_the_registered_capabilities() {
             capabilities::AGENTS,
             capabilities::AUTOMATION_DESTINATIONS,
             capabilities::AUTOMATION_LAUNCH,
+            capabilities::AUTOMATION_OWNER_FENCE,
             capabilities::AUTOMATION_OWNERS,
             capabilities::AUTOMATION_RUNS,
             capabilities::AUTOMATIONS,

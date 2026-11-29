@@ -158,8 +158,9 @@ still runs it, and each automation now also names the one host it runs on.
   part of the write: a disable writes, and a remove deletes, only while the owner is at the revision its fence saw, and an
   enable only while it is also owned. An orphan is never enabled, so it never shows enabled without being able to run: it
   is refused with the code `run_now` gives it (A5). Disabling or removing an orphan stays allowed, so a person can clean
-  up. The CLI's `enable`, `disable` and `remove` take `--expect-owner <TOKEN>`. These are new optional fields under
-  `automation-owners/1`, which has not shipped without them, so no new capability.
+  up. The CLI's `enable`, `disable` and `remove` take `--expect-owner <TOKEN>`. Capability `automation-owner-fence/1`:
+  a host with only `automation-owners/1` ignores the field, so the CLI refuses `--expect-owner` on these three against
+  a host that does not offer it, and sends the plain selector without a token.
 - A10 Fenced start. A recorded run starts its agent only while the automation is still owned at the revision it was
   recorded at: `run_now`'s fence revision, or the revision the timer's claim now also requires. The dispatch checks it
   under its serializing lock before a workspace is made, and again right before the agent is started or prompted. A run

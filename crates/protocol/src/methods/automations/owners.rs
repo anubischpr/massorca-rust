@@ -149,7 +149,7 @@ pub struct AutomationRunNowParams {
 pub struct AutomationFencedRef {
     /// The automation, by id or exact name.
     pub automation: String,
-    /// The owner the client saw (capability `automation-owners/1`).
+    /// The owner the client saw (capability `automation-owner-fence/1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_owner: Option<AutomationOwner>,
 }

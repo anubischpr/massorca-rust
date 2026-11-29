@@ -515,7 +515,8 @@ Each automation belongs to one host (AUTO-08): this host, or an SSH target with 
 An orphan never runs: its SSH target is not registered (`automation.ssh_target_removed`), was registered again since
 (`automation.fencing_required`), its owner is unclear (`automation.fencing_required`), or its owner is an SSH target,
 where nothing runs yet (`automation.destination_invalid`). An orphan is never enabled, with the same codes; it can still
-be edited, disabled and removed. `--expect-owner` needs a host that offers `automation-owners/1`.
+be edited, disabled and removed. `--expect-owner` needs a host that offers `automation-owners/1`, and on `enable`,
+`disable` and `remove` one that offers `automation-owner-fence/1`.
 
 A scheduled occurrence runs once when the service claims it within the automation's grace; a later one, and earlier
 occurrences the service missed, are recorded as missed and never replayed. A run ends completed when its agent reports

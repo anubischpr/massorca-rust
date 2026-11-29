@@ -23,6 +23,10 @@ fn ssh_owner(generation: Option<i64>) -> AutomationOwner {
 #[test]
 fn the_capability_and_conflict_codes_are_documented() {
     assert_eq!(capabilities::AUTOMATION_OWNERS, "automation-owners/1");
+    assert_eq!(
+        capabilities::AUTOMATION_OWNER_FENCE,
+        "automation-owner-fence/1"
+    );
     assert_eq!(codes::AUTOMATION_OWNER_CHANGED, "automation.owner_changed");
     assert_eq!(
         codes::AUTOMATION_SSH_TARGET_REMOVED,
