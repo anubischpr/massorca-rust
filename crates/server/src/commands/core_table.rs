@@ -234,6 +234,10 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
                     "icon": {
                         "type": ["object", "null"],
                         "description": "A Lucide icon, an emoji or an image; null clears the icon and an absent field keeps it"
+                    },
+                    "refresh_icon": {
+                        "type": "boolean",
+                        "description": "Detects the icon again from the repository's files, then its GitHub owner's avatar; an icon the owner set is kept"
                     }
                 }
             }),

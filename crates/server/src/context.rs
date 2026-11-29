@@ -20,6 +20,7 @@ use crate::commands::CommandRegistry;
 use crate::event_bus::EventBus;
 use crate::method::MethodRegistry;
 use crate::network::NetworkState;
+use crate::owner_avatar::AvatarTransport;
 use crate::permission::Principal;
 use crate::settings::SettingsRegistry;
 use crate::shutdown::ShutdownHandle;
@@ -47,6 +48,8 @@ pub struct AppState {
     pub git: Git,
     /// The profile's secret vault (decision 0071); calls run on the blocking pool.
     pub vault: Arc<Vault>,
+    /// Fetches a GitHub owner's avatar for a project icon (decision 0182): HTTP, or a fake in tests.
+    pub avatar: Arc<dyn AvatarTransport>,
     /// The service's terminals (decision 0033); they end with the service.
     pub terminals: TerminalManager,
     /// Agent sessions and their runs (decision 0051).

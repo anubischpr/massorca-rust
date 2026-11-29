@@ -45,6 +45,8 @@ use crate::features::extension_process::HostPrograms;
 use crate::instance_lock;
 use crate::kind_packages::{ExtensionKindPackages, prepare_builtin_agents};
 use crate::network::{self, NetworkConfig};
+use crate::owner_avatar::AvatarTransport;
+use crate::owner_avatar_http::UreqAvatarTransport;
 use crate::readiness::Readiness;
 use crate::service_json;
 use crate::shutdown::{self, ShutdownHandle};
@@ -192,12 +194,48 @@ impl Service {
         Self::start_inner(config, network, vault, discovery, Some(checked)).await
     }
 
+    /// As `start`, with the transport that fetches GitHub owners' avatars instead of the HTTP one (tests use a fake).
+    pub async fn start_with_avatar(
+        config: ServiceConfig,
+        avatar: Arc<dyn AvatarTransport>,
+    ) -> Result<RunningService, ServiceError> {
+        let (vault, discovery) = (VaultOptions::from_env(), DiscoveryOptions::from_env());
+        Self::start_inner_with_avatar(
+            config,
+            NetworkConfig::default(),
+            vault,
+            discovery,
+            None,
+            Some(avatar),
+        )
+        .await
+    }
+
     async fn start_inner(
         config: ServiceConfig,
         network: NetworkConfig,
         vault_options: VaultOptions,
         discovery_options: DiscoveryOptions,
         checked: Option<RootAccess>,
+    ) -> Result<RunningService, ServiceError> {
+        Self::start_inner_with_avatar(
+            config,
+            network,
+            vault_options,
+            discovery_options,
+            checked,
+            None,
+        )
+        .await
+    }
+
+    async fn start_inner_with_avatar(
+        config: ServiceConfig,
+        network: NetworkConfig,
+        vault_options: VaultOptions,
+        discovery_options: DiscoveryOptions,
+        checked: Option<RootAccess>,
+        avatar: Option<Arc<dyn AvatarTransport>>,
     ) -> Result<RunningService, ServiceError> {
         let mut timings = StartTimings::new();
         let ServiceConfig {
@@ -350,6 +388,7 @@ impl Service {
             workspaces,
             git,
             vault,
+            avatar: avatar.unwrap_or_else(|| Arc::new(UreqAvatarTransport)),
             terminals: terminals.clone(),
             agents,
             extensions,
