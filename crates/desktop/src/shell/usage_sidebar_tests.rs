@@ -2,7 +2,7 @@
 //! ring for a host with usage off or without an account, the popover opened by hover after its delay, pinned by a click,
 //! and closed once the pointer leaves a hover-opened one. A scripted handle stands in for the service, so no window opens.
 
-use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
+use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px};
 use massorca_protocol::methods::usage::{
     AccountUsage, UsageList, UsageState, UsageWindow, WindowKind,
 };
@@ -207,5 +207,32 @@ fn a_click_pins_the_popover_open_and_a_second_click_closes_it(cx: &mut TestAppCo
     assert!(
         cx.debug_bounds("usage-window-0-0").is_none(),
         "a second click closes it"
+    );
+}
+
+/// The laid-out bounds of the element with `selector`.
+fn bounds_of(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+    cx.debug_bounds(selector)
+        .unwrap_or_else(|| panic!("no element with selector {selector}"))
+}
+
+#[gpui::test]
+fn a_loading_window_has_a_96_px_label_a_full_bar_and_a_120_px_reset(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    offer_usage(&rig, cx, true, None);
+    open_first_popover(cx);
+    let window = bounds_of(cx, "usage-loading-0");
+    let label = bounds_of(cx, "usage-loading-0-label");
+    let bar = bounds_of(cx, "usage-loading-0-bar");
+    let reset = bounds_of(cx, "usage-loading-0-reset");
+    assert_eq!(f32::from(label.size.width), 96.0, "the label line is 96 px");
+    assert_eq!(
+        f32::from(reset.size.width),
+        120.0,
+        "the reset line is 120 px"
+    );
+    assert_eq!(
+        bar.size.width, window.size.width,
+        "the bar fills the window's width"
     );
 }

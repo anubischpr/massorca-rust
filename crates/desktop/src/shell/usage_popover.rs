@@ -27,6 +27,9 @@ use crate::model::shell_state::ShellModel;
 
 /// The most bars a popover draws; the rest are counted on one line (A102).
 const MAX_BARS: usize = 4;
+/// The label and reset lines of a loading window, in px (A103). Its bar fills the window's width.
+const LOADING_LABEL_WIDTH: f32 = 96.0;
+const LOADING_RESET_WIDTH: f32 = 120.0;
 
 /// Whether a ring's popover is open, and how: opened by hover (it closes when the pointer leaves both the ring and the
 /// popover), or pinned by a click or a key (it stays until a second click, a click outside or Escape).
@@ -307,20 +310,35 @@ fn window_block(
     block.into_any_element()
 }
 
-/// Two skeleton windows while the reading is pending: a label line, a bar and a reset line each, as a real window has (A103).
+/// Two skeleton windows while the reading is pending: a 96 px label line, a full-width bar and a 120 px reset line each, as a real window has (A103).
 fn loading_blocks() -> AnyElement {
     div()
         .flex()
         .flex_col()
         .gap(px(SPACE_3))
-        .children((0..2).map(|_| {
+        .children((0..2_usize).map(|index| {
             div()
+                .debug_selector(move || format!("usage-loading-{index}"))
                 .flex()
                 .flex_col()
                 .gap(px(SPACE_1))
-                .child(Skeleton::line(LineWidth::Partial))
-                .child(Skeleton::line(LineWidth::Full))
-                .child(Skeleton::line(LineWidth::Partial))
+                .child(
+                    div()
+                        .debug_selector(move || format!("usage-loading-{index}-label"))
+                        .w(px(LOADING_LABEL_WIDTH))
+                        .child(Skeleton::line(LineWidth::Full)),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("usage-loading-{index}-bar"))
+                        .child(Skeleton::line(LineWidth::Full)),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("usage-loading-{index}-reset"))
+                        .w(px(LOADING_RESET_WIDTH))
+                        .child(Skeleton::line(LineWidth::Full)),
+                )
         }))
         .into_any_element()
 }
