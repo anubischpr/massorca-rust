@@ -67,9 +67,19 @@ reinstall does not go through removal.
    `npm uninstall -g gentle-pi`, which removes the program only. It never runs `self-uninstall`, which deletes the
    isolated home and the launcher config by default, with no flag to keep them. This replaces the removal 0164 set.
    The isolated home (`~/.gentle-shell/agent`) and the launcher config (`~/.gentle-shell/config.json`) stay in place.
-   The test `crates/cli/tests/extension_gentle_shell_removal.rs` checks the command and that the seeded files survive.
+   The test `crates/cli/tests/extension_gentle_shell_removal.rs` checks the command, and that is the proof: the fake npm
+   never touches a home folder, so a file check could not fail.
 7. **Marketplace reinstall button: out of scope.** The desktop session owns the Marketplace UI and makes that call. The CLI
    is this row's entry point.
+8. **Stored uninstalls and busy agents.** A vendor's `self-uninstall` never runs, whether a manifest declares it or a
+   folder an older build stored: `uninstall_refusal` refuses it on install, on reinstall and on removal. An uninstall
+   starts an allowlisted program only, never the CLI's own binary. A reinstall refuses a built-in install that is older
+   than this build until `refresh_builtins` brings it up to date, and it waits for the guards a removal waits for.
+
+## Remaining work
+
+- The npm 6 preuninstall note from the review of #492; not changed here.
+- The same-version repair note from the review of #492: a program update that installs the same version (decision 4).
 
 ## Alternatives
 
