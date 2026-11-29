@@ -199,7 +199,9 @@ mod tests {
         risky.cli[0].uninstall = Some(vec![
             "winget".to_owned(),
             "uninstall".to_owned(),
+            "--id".to_owned(),
             "Anthropic.ClaudeCode".to_owned(),
+            "-e".to_owned(),
         ]);
         risky
     }
@@ -219,9 +221,9 @@ mod tests {
             "Files (read): Reads the project.",
             "Agent claude starts: claude --json",
             "Agent claude keeps its sign-in in: .claude/.credentials.json",
-            "claude: this vendor command runs: winget --id Anthropic.ClaudeCode -e. It installs the vendor's current release; the version is not pinned.",
+            "claude: this vendor command runs: winget install --id Anthropic.ClaudeCode -e. It installs the vendor's current release; the version is not pinned.",
             "Verify after the install: claude --version",
-            "Uninstall command: winget uninstall Anthropic.ClaudeCode",
+            "Uninstall command: winget uninstall --id Anthropic.ClaudeCode -e",
             "Package SHA-256: abc123",
             "Consent fingerprint (this review, as accepted): fingerprint-1",
         ] {
