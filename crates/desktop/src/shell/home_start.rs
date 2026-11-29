@@ -30,10 +30,11 @@ use super::start_page::{
 use super::start_placement::{host_pill, off_pill, pill, pill_focus, placement_card};
 use super::workspace_dialogs::{MenuTarget, ProjectMenuChoice, project_menu};
 use crate::model::home_start::{
-    BranchPill, CHOOSE_A_PROJECT, FOLDER_NO_GIT_REASON, HOME_START, NEW_WORKTREE_REASON,
-    NO_PROJECT_NEEDS_SERVICE, NO_WORKTREE_REASON, NameOffers, WorkspaceDetails, branch_pill,
-    create_params, folder_start_workspace, home_choice, home_start_params, name_is_derived,
-    no_project_branch_pill, no_project_start_params,
+    BranchPill, CHOOSE_A_PROJECT, FOLDER_NO_GIT_REASON, HOME_START, IN_PLACE_NOTE,
+    NEW_WORKTREE_REASON, NO_PROJECT_NEEDS_SERVICE, NO_WORKTREE_REASON, NameOffers,
+    WorkspaceDetails, branch_pill, create_params, folder_start_workspace, home_choice,
+    home_start_params, in_place_branch_pill, name_is_derived, no_project_branch_pill,
+    no_project_start_params, worktree_location_hint,
 };
 use crate::model::service_view::LOCAL_HOST;
 use crate::model::start_page::{StartMode, StartingSession, TERMINAL_NOTE};
@@ -51,6 +52,8 @@ pub(super) struct HomeFrame {
     pub no_project: bool,
     /// The project's base branch, which a new worktree starts from when the branch menu names none.
     pub project_base: Option<String>,
+    /// The project's workspaces root, where its new worktrees go; `None` with no project.
+    pub workspaces_root: Option<String>,
     /// The start in flight from this page, shown under the composer.
     pub starting: Option<String>,
     pub mode: StartMode,
@@ -62,6 +65,8 @@ pub(super) struct HomeFrame {
     pub branches: Vec<String>,
     /// The branch popover's selection and whether it is open.
     pub details: HomeDetails,
+    /// Whether the service registers a project's own checkout (`workspace-in-place/1`); without it the switch stays on.
+    pub in_place_offered: bool,
 }
 
 /// The branch popover of the start page with no workspace (D-AG-01): whether it is open, the base the person picked,
@@ -71,6 +76,8 @@ pub(super) struct HomeDetails {
     pub branch_menu: bool,
     /// The branch the new worktree starts from, once picked; `None` takes the project's base.
     pub base: Option<String>,
+    /// Whether the "New worktree" switch is on; off, Send registers the project's own checkout (`workspace-in-place/1`).
+    pub new_worktree: bool,
     /// The branches a workspace of the project listed, with the project they belong to.
     pub listed: Option<(String, Vec<String>)>,
     pub search: Entity<TextField>,
@@ -90,6 +97,7 @@ impl HomeDetails {
         Self {
             branch_menu: false,
             base: None,
+            new_worktree: true,
             listed: None,
             search,
             _search_events: Rc::new(events),
@@ -101,6 +109,7 @@ impl HomeDetails {
         WorkspaceDetails {
             name: String::new(),
             base: self.base.clone().unwrap_or_default(),
+            in_place: !self.new_worktree,
         }
     }
 }
@@ -165,6 +174,8 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
             label: "No Git".to_owned(),
             detail: "folder".to_owned(),
         }
+    } else if !frame.details.new_worktree {
+        in_place_branch_pill()
     } else {
         branch_pill(&frame.details.values(), frame.project_base.as_deref())
     };
@@ -228,14 +239,7 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
             })
             .into_any_element()
         };
-        let body = branch_popover(
-            &frame.details,
-            &frame.branches,
-            frame.project_base.as_deref(),
-            frame.shell.clone(),
-            &theme,
-            cx,
-        );
+        let body = branch_popover(&frame, &theme, cx);
         let dismiss = frame.shell.clone();
         Popover::new("home-start-branch-menu", trigger)
             .open(frame.details.branch_menu && !off)
@@ -292,14 +296,14 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
 
 /// The branch popover (D-AG-01): the "New worktree" switch, which stays on, and the branch row, a search over the
 /// project's branches that picks the base the new worktree starts from. A blank base takes the project's.
-fn branch_popover(
-    details: &HomeDetails,
-    branches: &[String],
-    project_base: Option<&str>,
-    shell: WeakEntity<Shell>,
-    theme: &Theme,
-    cx: &App,
-) -> impl IntoElement {
+fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> impl IntoElement {
+    let (details, branches) = (&frame.details, frame.branches.as_slice());
+    let project_base = frame.project_base.as_deref();
+    let (shell, in_place_offered) = (frame.shell.clone(), frame.in_place_offered);
+    let location = frame
+        .workspaces_root
+        .as_deref()
+        .and_then(worktree_location_hint);
     let p = &theme.palette;
     let query = details.search.read(cx).text().to_lowercase();
     let picked = details
@@ -309,13 +313,25 @@ fn branch_popover(
     let current = picked
         .clone()
         .unwrap_or_else(|| "the default branch".to_owned());
-    let switch = TooltipTrigger::new(
-        "home-start-new-worktree-reason",
-        NEW_WORKTREE_REASON,
-        Switch::new("home-start-new-worktree", true)
-            .label("New worktree")
-            .disabled(true),
-    );
+    let in_place = !details.new_worktree;
+    let switch_shell = shell.clone();
+    let switch = Switch::new("home-start-new-worktree", details.new_worktree)
+        .label("New worktree")
+        .disabled(!in_place_offered)
+        .on_change(move |on, _, cx| {
+            let _ = switch_shell.update(cx, |shell, cx| shell.set_new_worktree(on, cx));
+        });
+    // Until the service registers a project's own checkout the switch stays on, disabled, with its reason.
+    let switch = if in_place_offered {
+        switch.into_any_element()
+    } else {
+        TooltipTrigger::new(
+            "home-start-new-worktree-reason",
+            NEW_WORKTREE_REASON,
+            switch,
+        )
+        .into_any_element()
+    };
     let rows = branches
         .iter()
         .filter(|branch| query.is_empty() || branch.to_lowercase().contains(&query))
@@ -362,20 +378,39 @@ fn branch_popover(
                 .debug_selector(|| "home-start-new-worktree".to_owned())
                 .child(switch),
         )
-        .child(
-            div()
-                .text_style(TYPE_CAPTION)
-                .text_color(p.text.secondary)
-                .child(format!("Branch: {current}")),
-        )
-        .child(details.search.clone())
-        .child(
-            div()
-                .debug_selector(|| "home-start-branch-list".to_owned())
-                .flex()
-                .flex_col()
-                .children(rows),
-        )
+        .when(in_place, |column| {
+            column.child(
+                div()
+                    .text_style(TYPE_CAPTION)
+                    .text_color(p.text.secondary)
+                    .child(IN_PLACE_NOTE),
+            )
+        })
+        .when(!in_place, |column| {
+            column
+                .child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.secondary)
+                        .child(format!("Branch: {current}")),
+                )
+                .when_some(location, |column, hint| {
+                    column.child(
+                        div()
+                            .text_style(TYPE_CAPTION)
+                            .text_color(p.text.secondary)
+                            .child(hint),
+                    )
+                })
+                .child(details.search.clone())
+                .child(
+                    div()
+                        .debug_selector(|| "home-start-branch-list".to_owned())
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
+        })
 }
 
 impl Shell {
@@ -418,8 +453,8 @@ impl Shell {
         cx.notify();
     }
 
-    /// Lists the project's branches for the popover through one of its workspaces: branches belong to the repository,
-    /// so any workspace of the project lists them all. Without a workspace the popover keeps the project's base.
+    /// Lists the project's local branches for the popover: through the project's own checkout when the service offers
+    /// `git-project-branches/1`, else through any workspace of the project, since branches belong to the repository.
     fn list_home_branches(&mut self, cx: &mut Context<Self>) {
         let Some(service) = self.service.clone() else {
             return;
@@ -430,6 +465,7 @@ impl Shell {
         ) else {
             return;
         };
+        let by_project = self.store.read(cx).state().git_project_branches;
         let workspace = self
             .store
             .read(cx)
@@ -438,11 +474,15 @@ impl Shell {
             .iter()
             .find(|workspace| workspace.project_id == project)
             .map(|workspace| workspace.id.clone());
-        let Some(workspace) = workspace else {
+        if !by_project && workspace.is_none() {
             return;
-        };
+        }
         cx.spawn(async move |shell, cx| {
-            if let Ok(names) = service.git_branches(workspace).await {
+            let names = match workspace {
+                Some(workspace) if !by_project => service.git_branches(workspace).await,
+                _ => service.git_project_branches(project.clone()).await,
+            };
+            if let Ok(names) = names {
                 let _ = shell.update(cx, |shell, cx| {
                     shell.home_details.listed = Some((project, names));
                     cx.notify();
@@ -481,26 +521,33 @@ impl Shell {
         cx.notify();
     }
 
+    /// Turns the "New worktree" switch on or off, and keeps the popover open: off, Send registers the project's checkout.
+    pub(super) fn set_new_worktree(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.home_details.new_worktree = on;
+        cx.notify();
+    }
+
     /// The page's frame while the Canvas shows it; sample data has no service to start with.
     pub(super) fn home_frame(&mut self, cx: &mut Context<Self>) -> Option<HomeFrame> {
         self.service.as_ref()?;
         let composer = self.start_composer(HOME_START, cx);
-        let (project, project_base, no_project, folder) = {
+        let (project, project_base, workspaces_root, no_project, folder) = {
             let projects = &self.store.read(cx).state().projects;
             match home_choice(projects, self.home_project.as_ref()) {
                 Some(ProjectChoice::NoProject) => {
-                    (Some(NO_PROJECT_LABEL.to_owned()), None, true, false)
+                    (Some(NO_PROJECT_LABEL.to_owned()), None, None, true, false)
                 }
                 Some(ProjectChoice::Project(id)) => match projects.iter().find(|p| p.id == id) {
                     Some(project) => (
                         Some(project.name.clone()),
                         project.base_ref.clone(),
+                        Some(project.workspaces_root.clone()),
                         false,
                         matches!(project.kind, ProjectKind::Folder),
                     ),
-                    None => (None, None, false, false),
+                    None => (None, None, None, false, false),
                 },
-                None => (None, None, false, false),
+                None => (None, None, None, false, false),
             }
         };
         let branches = self.home_branch_list(project_base.as_deref(), cx);
@@ -514,12 +561,14 @@ impl Shell {
             project,
             no_project,
             project_base,
+            workspaces_root,
             starting,
             mode: self.start_mode(HOME_START, cx),
             profile_unsafe: self.profile_unsafe,
             folder,
             branches,
             details: self.home_details.clone(),
+            in_place_offered: self.store.read(cx).state().workspace_in_place,
             composer,
         })
     }
@@ -564,7 +613,9 @@ impl Shell {
             Ok(chosen) => chosen,
             Err(refusal) => return refuse_send(prompt, &composer, refusal, cx),
         };
-        let details = self.home_details.values();
+        let mut details = self.home_details.values();
+        // The switch is off only where the service registers the project's own checkout (`workspace-in-place/1`).
+        details.in_place &= self.store.read(cx).state().workspace_in_place;
         let chat = self.start_mode(HOME_START, cx) == StartMode::Chat;
         self.start_pending = Some(StartingSession {
             workspace: HOME_START.to_owned(),

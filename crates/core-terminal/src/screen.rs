@@ -108,6 +108,20 @@ impl Screen {
         self.parser.screen().cursor_position()
     }
 
+    /// Whether private mode `mode` is set, for the modes this screen follows; None for the rest.
+    pub(crate) fn mode_is_set(&self, mode: u32) -> Option<bool> {
+        let screen = self.parser.screen();
+        Some(match mode {
+            1 => screen.application_cursor(),
+            6 => self.modes.origin[self.modes.grid()],
+            7 => !self.modes.autowrap_off,
+            25 => !screen.hide_cursor(),
+            47 | 1049 => self.modes.alternate,
+            2004 => screen.bracketed_paste(),
+            _ => return None,
+        })
+    }
+
     pub fn title(&self) -> Option<&str> {
         self.parser.callbacks().title.as_deref()
     }

@@ -19,6 +19,18 @@ pub const STREAM_OVERFLOW: &str = "stream.overflow";
 pub const STREAM_ITEM_TOO_LARGE: &str = "stream.item_too_large";
 /// The method sends stream-bytes frames and the client did not negotiate `binary-frames/1`.
 pub const STREAM_BINARY_FRAMES_REQUIRED: &str = "stream.binary_frames_required";
+/// The client sent more stream bytes than the stream accepts unread; the stream ends with this error.
+pub const STREAM_INBOUND_OVERFLOW: &str = "stream.inbound_overflow";
+/// The client sent a payload larger than the stream takes; it is refused unqueued and the stream ends with this error.
+pub const STREAM_INBOUND_TOO_LARGE: &str = "stream.inbound_too_large";
+/// No open forward of this connection has the id (decision 0131).
+pub const FORWARD_NOT_FOUND: &str = "forward.not_found";
+/// A forward's target is not a loopback address on the host.
+pub const FORWARD_TARGET_NOT_LOOPBACK: &str = "forward.target_not_loopback";
+/// Nothing accepted the connection on the forward's port on the host.
+pub const FORWARD_CONNECT_FAILED: &str = "forward.connect_failed";
+/// The connection holds the most forwards, or the forward carries the most connections, allowed at a time.
+pub const FORWARD_LIMIT: &str = "forward.limit";
 /// A reply is larger than a frame; only the request that asked for it fails.
 pub const RESPONSE_TOO_LARGE: &str = "response.too_large";
 pub const PATH_NOT_UTF8: &str = "path.not_utf8";
@@ -34,6 +46,8 @@ pub const WORKSPACE_NOT_FOUND: &str = "workspace.not_found";
 pub const WORKSPACE_NAME_TAKEN: &str = "workspace.name_taken";
 pub const WORKSPACE_NAME_INVALID: &str = "workspace.name_invalid";
 pub const WORKSPACE_PATH_TAKEN: &str = "workspace.path_taken";
+/// The worktree path would pass the Windows path limit; another workspaces root fixes it (decision 0183).
+pub const WORKSPACE_PATH_TOO_LONG: &str = "workspace.path_too_long";
 pub const WORKSPACE_DIRTY: &str = "workspace.dirty";
 pub const WORKSPACE_LOCKED: &str = "workspace.locked";
 pub const WORKSPACE_IGNORED_FILES: &str = "workspace.ignored_files";
@@ -265,6 +279,12 @@ pub const AGENT_QUEUE_FULL: &str = "agent.queue_full";
 pub const AGENT_QUEUE_NOT_FOUND: &str = "agent.queue_not_found";
 /// The request id belongs to a prompt the session already delivered, so it is not typed again (decision 0084).
 pub const AGENT_QUEUE_ALREADY_DELIVERED: &str = "agent.queue_already_delivered";
+/// A file a prompt names is not a regular file inside the session's workspace, is over its size cap, or the prompt names
+/// more files than it may (decision 0172); the message names the file or the cap.
+pub const AGENT_ATTACHMENT_INVALID: &str = "agent.attachment_invalid";
+/// The run cannot take a file of that kind: an image on a terminal run, or an image type a chat run does not take
+/// (decision 0172); the message names the file.
+pub const AGENT_ATTACHMENT_UNSUPPORTED: &str = "agent.attachment_unsupported";
 /// The output of a released session could not be archived, so its terminal was kept (`agent.release`, decision 0090).
 pub const AGENT_ARCHIVE_FAILED: &str = "agent.archive_failed";
 /// `agent.chat.start` refused: the kind has no chat support, or its CLI version is outside the supported range. The
@@ -327,6 +347,16 @@ pub const TASK_CIRCUIT_BROKEN: &str = "task.circuit_broken";
 pub const TASK_NO_BOT: &str = "task.no_bot";
 /// The task changed between the call reading it and writing it; read it again and retry.
 pub const TASK_CHANGED: &str = "task.changed";
+/// `team.delegate` from a call that is not an agent run of a bot with its run token (decision 0128).
+pub const TEAM_DELEGATE_NOT_A_BOT: &str = "team.delegate_not_a_bot";
+/// `team.delegate` without `bot`, where no teammate's job or skills match the task's words.
+pub const TEAM_DELEGATE_NO_BOT: &str = "team.delegate_no_bot";
+/// `team.delegate` naming the bot its own run is; a bot never delegates to itself.
+pub const TEAM_DELEGATE_SELF: &str = "team.delegate_self";
+/// `team.delegate` from a child already `agents.delegation_depth` levels below its root; its data names the limit.
+pub const TEAM_DELEGATE_DEPTH_EXCEEDED: &str = "team.delegate_depth_exceeded";
+/// `team.delegate` with `read_only` to another team: a read-only child shares its parent's workspace, so it stays in its team.
+pub const TEAM_DELEGATE_READS_OTHER_TEAM: &str = "team.delegate_reads_other_team";
 
 /// `marketplace.service.*` names a service this build does not know.
 pub const SERVICE_UNKNOWN: &str = "marketplace.service_unknown";
@@ -396,3 +426,42 @@ pub const AUTOMATION_SCHEDULE_INVALID: &str = "automation.schedule_invalid";
 pub const AUTOMATION_ZONE_INVALID: &str = "automation.zone_invalid";
 /// A calendar window that ends before it starts, or spans more than 62 days.
 pub const CALENDAR_WINDOW_INVALID: &str = "calendar.window_invalid";
+/// An automation run did not start because the automation has no project (decision 0125).
+pub const AUTOMATION_NO_PROJECT: &str = "automation.no_project";
+/// An automation occurrence was later than its grace, or replaced by a later one; it is never replayed.
+pub const AUTOMATION_RUN_MISSED: &str = "automation.run_missed";
+/// The service stopped before an automation run's agent started.
+pub const AUTOMATION_RUN_INTERRUPTED: &str = "automation.run_interrupted";
+/// An automation run's agent exited without reporting completion.
+pub const AUTOMATION_RUN_EXITED: &str = "automation.run_exited";
+/// An automation run's agent session is gone, so how it ended cannot be known.
+pub const AUTOMATION_RUN_STRANDED: &str = "automation.run_stranded";
+/// A run did not start because its destination workspace was removed (decision 0127).
+pub const AUTOMATION_DESTINATION_REMOVED: &str = "automation.destination_removed";
+/// A run did not start because its repository is no longer attached to this host: its folder is gone or it is no
+/// longer a git repository (decision 0127).
+pub const AUTOMATION_REPOSITORY_DETACHED: &str = "automation.repository_detached";
+/// A run did not start because its destination folder moved or is missing (decision 0127).
+pub const AUTOMATION_PATH_CHANGED: &str = "automation.path_changed";
+/// An automation's destination cannot be used: a workspace of another project, a worktree per run in a folder
+/// project, or a blank base branch (decision 0127).
+pub const AUTOMATION_DESTINATION_INVALID: &str = "automation.destination_invalid";
+/// A new worktree per run names a base branch that is not a commit of its project's repository (decision 0127).
+pub const AUTOMATION_BASE_BRANCH_UNKNOWN: &str = "automation.base_branch_unknown";
+/// A room line mentions a bot, team, project or file the room does not know (AUTO-13); `data` names the mention and its
+/// kind.
+pub const TEAM_ROOM_MENTION_UNKNOWN: &str = "team.room_mention_unknown";
+/// A room line's `@file:` mention leaves its project's folder, through `..`, an absolute path or a link (AUTO-13).
+pub const TEAM_ROOM_FILE_OUTSIDE: &str = "team.room_file_outside";
+/// A team message call that is not an agent run of a bot's task with its run token (decision 0129).
+pub const TEAM_MESSAGE_NOT_A_BOT: &str = "team.message_not_a_bot";
+/// A team message to a task that is neither the sender's parent nor one of its children (decision 0129).
+pub const TEAM_MESSAGE_NO_EDGE: &str = "team.message_no_edge";
+/// A `worker_done` naming a task that does not exist.
+pub const TEAM_MESSAGE_UNKNOWN_TASK: &str = "team.message_unknown_task";
+/// A `worker_done` naming a task that is not the sender's own task delegated by the recipient.
+pub const TEAM_MESSAGE_NOT_YOUR_CHILD: &str = "team.message_not_your_child";
+/// A `worker_done` for a task that already ended with another outcome; its data names that outcome.
+pub const TEAM_MESSAGE_ALREADY_SETTLED: &str = "team.message_already_settled";
+/// A reply to, or a `reply_to` naming, a message that is not in the caller's conversations.
+pub const TEAM_MESSAGE_UNKNOWN: &str = "team.message_unknown";

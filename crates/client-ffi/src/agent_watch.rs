@@ -24,9 +24,13 @@ pub struct AgentSessionSummary {
     /// `live`, `unverifiable` or `exited`. `unverifiable` means the host cannot prove the run is alive right now; it is
     /// never read as dead.
     pub execution_state: String,
+    /// The terminal the session runs in. Absent for a chat session, which has none.
+    pub terminal_id: Option<String>,
     /// The latest time the host recorded for the session: its newest activity or exit, else its creation. Milliseconds
     /// on the host's clock.
     pub updated_at_ms: i64,
+    /// When the host created the session, in milliseconds on its clock.
+    pub created_at_ms: i64,
 }
 
 impl From<AgentSession> for AgentSessionSummary {
@@ -45,7 +49,9 @@ impl From<AgentSession> for AgentSessionSummary {
             title: session.title,
             activity_state: session.activity.map(|activity| word(activity.state)),
             execution_state: word(session.execution.state),
+            terminal_id: session.terminal_id,
             updated_at_ms,
+            created_at_ms: session.created_at_ms,
         }
     }
 }

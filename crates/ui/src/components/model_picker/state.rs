@@ -47,6 +47,8 @@ pub struct AgentOption {
     pub models: Vec<ModelOption>,
     /// The brand colours the agent's Marketplace listing gives, which fill its reasoning slider.
     pub brand: Option<AgentBrand>,
+    /// Why the agent's model listing failed, when it did; the picker shows it under the agent's rows.
+    pub listing_reason: Option<SharedString>,
 }
 
 /// The chosen model, reasoning level and speed; what the trigger shows.
@@ -88,7 +90,7 @@ pub struct PickerState {
 }
 
 impl PickerState {
-    /// Rows an agent's list shows before "Show more", and the `Mod+1` to `Mod+4` targets.
+    /// Rows an agent's list shows before "More models", and the `Mod+1` to `Mod+4` targets.
     pub const FEATURED_ROWS: usize = 4;
 
     /// Starts on the agent that offers the chosen model, or on favourites when none does.
@@ -154,6 +156,15 @@ impl PickerState {
         self.expanded
     }
 
+    /// The label of the control under an agent's featured rows: it opens the rest of the list, or folds it back.
+    pub fn fold_label(expanded: bool) -> &'static str {
+        if expanded {
+            "Fewer models"
+        } else {
+            "More models"
+        }
+    }
+
     pub fn highlight(&self) -> usize {
         self.highlight
     }
@@ -216,7 +227,7 @@ impl PickerState {
     }
 
     /// The rows the list shows, in order. A search reads every agent; favourites read in
-    /// starring order; an agent shows its featured rows until "Show more".
+    /// starring order; an agent shows its featured rows until "More models".
     pub fn rows(&self) -> Vec<RowRef> {
         if !self.query.is_empty() {
             let needle = self.query.to_lowercase();
@@ -384,8 +395,17 @@ pub(crate) mod fixtures {
             availability: AgentAvailability::Ready,
             list: ModelList::Loaded,
             brand: None,
+            listing_reason: None,
             models,
         }
+    }
+
+    /// The sample picker, with the first agent's listing failed: its reason shows under the agent's rows.
+    pub(crate) fn sample_with_listing_reason() -> PickerState {
+        let mut state = sample();
+        state.agents[0].listing_reason =
+            Some("Could not list models: the account is not signed in".into());
+        state
     }
 
     pub(crate) fn sample() -> PickerState {
@@ -445,6 +465,12 @@ mod tests {
         state.collapse();
         assert_eq!(names(&state).len(), PickerState::FEATURED_ROWS);
         assert_eq!(state.highlight(), PickerState::FEATURED_ROWS - 1);
+    }
+
+    #[test]
+    fn the_fold_control_reads_more_models_until_the_list_is_expanded() {
+        assert_eq!(PickerState::fold_label(false), "More models");
+        assert_eq!(PickerState::fold_label(true), "Fewer models");
     }
 
     #[test]

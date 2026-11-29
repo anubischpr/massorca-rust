@@ -784,6 +784,46 @@ fn a_refused_start_shows_the_services_sentence_and_keeps_the_prompt(cx: &mut Tes
 }
 
 #[gpui::test]
+fn a_path_past_the_windows_limit_offers_the_folder_setting_beside_retry(cx: &mut TestAppContext) {
+    let (mut rig, cx) = start_page_rig(
+        cx,
+        vec![agent_kind("claude", "Claude", PackageState::Enabled)],
+    );
+    type_and_send(&rig, cx, "fix the login");
+    cx.run_until_parked();
+    let (_, reply) = start_call(&mut rig._script).expect("the start is sent to the service");
+    let refusal = Refusal::PathTooLong {
+        message: "The worktree path is longer than Windows allows.".to_owned(),
+    };
+    reply
+        .send(Err(refusal.clone()))
+        .expect("the shell is waiting for the answer");
+    cx.run_until_parked();
+    draw(cx);
+    let composer = composer_of(&rig, cx);
+    let error = composer.read_with(cx, |composer, _| {
+        composer.error_reason().map(|reason| reason.to_string())
+    });
+    assert_eq!(error, Some(refusal.sentence()));
+    let button = cx
+        .debug_bounds("composer-error-action")
+        .expect("the folder action is drawn beside Retry")
+        .center();
+    cx.simulate_click(button, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let canvas = rig.shell.read_with(cx, |shell, _| shell.model.canvas());
+    assert_eq!(
+        canvas,
+        Canvas::Page(crate::model::navigation::Page::Settings)
+    );
+    let section = rig.shell.read_with(cx, |shell, _| shell.settings.section);
+    assert_eq!(
+        section,
+        crate::model::settings_sections::SettingsSection::General
+    );
+}
+
+#[gpui::test]
 fn nothing_shows_as_started_until_the_service_answers(cx: &mut TestAppContext) {
     let (mut rig, cx) = start_page_rig(
         cx,
@@ -1155,6 +1195,36 @@ fn a_pick_change_between_two_agents_turns_chat_on_and_off(cx: &mut TestAppContex
         mode_of(&rig, cx),
         StartMode::Chat,
         "Chat comes back with an agent that can chat"
+    );
+}
+
+#[gpui::test]
+fn codex_offers_chat_when_the_kinds_advert_lists_chat_for_it(cx: &mut TestAppContext) {
+    let (rig, cx) = start_page_rig(
+        cx,
+        vec![
+            agent_kind("claude", "Claude", PackageState::Enabled),
+            agent_kind("codex", "Codex", PackageState::Enabled),
+        ],
+    );
+    report_kind_chats(&rig, cx, vec![("codex", supported_chat())]);
+    rig._updates
+        .send(StoreUpdate::AgentChatOffered(true))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        mode_of(&rig, cx),
+        StartMode::Terminal,
+        "Claude lists no chat in this advert"
+    );
+
+    pick_agent(cx, "Codex");
+    assert!(chat_availability(&rig, cx).is_available());
+    assert_eq!(
+        mode_of(&rig, cx),
+        StartMode::Chat,
+        "the advert, not a list of names, offers Chat"
     );
 }
 
@@ -1606,7 +1676,13 @@ fn picker_of(
     use massorca_ui::components::model_picker::{Choice, PickerState};
     let installed = session_kind_choices(kinds);
     PickerState::new(
-        picker_agents(kinds, &installed, &std::collections::BTreeMap::new(), false),
+        picker_agents(
+            kinds,
+            &installed,
+            &std::collections::BTreeMap::new(),
+            false,
+            &std::collections::BTreeMap::new(),
+        ),
         Choice {
             model: model.to_owned().into(),
             effort,
@@ -1884,7 +1960,13 @@ fn the_picker_gets_each_kinds_declared_levels_and_its_listed_brand_colours() {
     };
     let brands = std::collections::BTreeMap::from([("claude".to_owned(), brand)]);
 
-    let agents = picker_agents(&kinds, &installed, &brands, false);
+    let agents = picker_agents(
+        &kinds,
+        &installed,
+        &brands,
+        false,
+        &std::collections::BTreeMap::new(),
+    );
     let row = &agents[0].models[0];
     assert_eq!(
         row.efforts
@@ -1925,6 +2007,7 @@ fn a_kind_with_levels_but_no_model_sends_only_the_chosen_level() {
         &installed,
         &std::collections::BTreeMap::new(),
         false,
+        &std::collections::BTreeMap::new(),
     );
     let picker = PickerState::new(
         agents,
@@ -2050,5 +2133,25 @@ fn a_chat_the_service_cannot_run_starts_a_terminal_session_and_says_why(cx: &mut
         Some(
             "Started a terminal session instead of a chat: Claude 2.4.1 is outside the supported range"
         )
+    );
+}
+
+#[test]
+fn a_failed_listing_names_its_reason_on_its_agent() {
+    let kinds = [agent_kind(
+        "claude",
+        "Claude",
+        massorca_protocol::methods::agents::PackageState::Enabled,
+    )];
+    let installed = crate::model::agent_kinds::session_kind_choices(&kinds);
+    let reasons = BTreeMap::from([(
+        "claude".to_owned(),
+        "Could not list models: the account is not signed in".to_owned(),
+    )]);
+    let agents = picker_agents(&kinds, &installed, &BTreeMap::new(), false, &reasons);
+    assert_eq!(
+        agents[0].listing_reason.as_deref(),
+        Some("Could not list models: the account is not signed in"),
+        "the agent whose listing failed carries its reason"
     );
 }

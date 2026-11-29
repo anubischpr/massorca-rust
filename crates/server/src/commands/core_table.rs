@@ -41,6 +41,18 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
             }),
         ),
         command(
+            "usage",
+            "Show each agent account's usage and limits on the service's host",
+            "usage.list",
+            usage_args(),
+        ),
+        command(
+            "usage.refresh",
+            "Read each agent account's usage again, then show it",
+            "usage.refresh",
+            usage_args(),
+        ),
+        command(
             "agent-context",
             "List every command with its method, permission and parameters",
             "commands.describe",
@@ -54,9 +66,55 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
         ),
         command(
             "host.ports",
-            "Show the listening ports of the terminals' processes",
+            "Show the listening ports of the terminals' processes, their URLs and forwards",
             "host.ports",
             no_args(),
+        ),
+        // A CLI composition: it opens `host.forward`, then `host.forward_connect` per local connection; `--list` and
+        // `--stop` call `host.forwards` and `host.forward_stop`.
+        command(
+            "host.forward",
+            "Forward a local port to a loopback port on a paired host, or list or stop the host's forwards",
+            "host.forward",
+            json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "local": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                    "bind": { "type": "string" },
+                    "list": { "type": "boolean" },
+                    "stop": { "type": "string" }
+                }
+            }),
+        ),
+        // Protocol steps of `host forward`, like the chat methods: no CLI path of their own (decision 0131).
+        command(
+            "host.forward-connect",
+            "Carry one connection to a forward's port on the host, as stream bytes both ways",
+            "host.forward_connect",
+            json!({
+                "type": "object",
+                "required": ["forward"],
+                "properties": { "forward": { "type": "string" } }
+            }),
+        ),
+        command(
+            "host.forwards",
+            "List the forwards open on the host (host forward NAME --list)",
+            "host.forwards",
+            no_args(),
+        ),
+        command(
+            "host.forward-stop",
+            "Stop a forward on the host (host forward NAME --stop FORWARD)",
+            "host.forward_stop",
+            json!({
+                "type": "object",
+                "required": ["forward"],
+                "properties": { "forward": { "type": "string" } }
+            }),
         ),
         // A CLI composition like `service.status`: its method is the first request, `service.info`, on the host.
         command(
@@ -64,6 +122,69 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
             "Check a paired host step by step, or this computer's own service: address, port, key, protocol, pairing, service and round trip",
             "service.info",
             json!({ "type": "object", "properties": { "name": { "type": "string" } } }),
+        ),
+        // A CLI composition: `host.update_begin` is its first request on the host, or `host.update_rollback` with
+        // `rollback`.
+        command(
+            "host.update",
+            "Update a paired host's service over its connection: confirm, upload, swap and restart",
+            "host.update_begin",
+            json!({
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "binary": { "type": "string" },
+                    "sha256": { "type": "string" },
+                    "expect_version": { "type": "string" },
+                    "allow_downgrade": { "type": "boolean" },
+                    "force": { "type": "boolean" },
+                    "rollback": { "type": "boolean" },
+                    "yes": { "type": "boolean" }
+                }
+            }),
+        ),
+        // Palette-only: the later steps of `host update`, which a palette must not run on their own.
+        command(
+            "host.update-chunk",
+            "Send one chunk of a host update's binary",
+            "host.update_chunk",
+            json!({
+                "type": "object",
+                "required": ["upload_id", "offset", "data"],
+                "properties": {
+                    "upload_id": { "type": "string" },
+                    "offset": { "type": "integer" },
+                    "data": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "host.update-finish",
+            "Check, install and restart with a host update's uploaded binary",
+            "host.update_finish",
+            json!({
+                "type": "object",
+                "required": ["upload_id"],
+                "properties": {
+                    "upload_id": { "type": "string" },
+                    "expected_version": { "type": "string" },
+                    "allow_downgrade": { "type": "boolean" },
+                    "force": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
+            "host.update-rollback",
+            "Restore the binary the last host update replaced",
+            "host.update_rollback",
+            json!({
+                "type": "object",
+                "properties": {
+                    "expected_version": { "type": "string" },
+                    "dry_run": { "type": "boolean" }
+                }
+            }),
         ),
         command(
             "events.subscribe",
@@ -374,6 +495,18 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
             selector("workspace"),
         ),
         command(
+            "workspace.sessions",
+            "List a workspace's agent sessions and terminals, or stop them with --stop",
+            "agent.list",
+            selector("workspace"),
+        ),
+        command(
+            "workspace.stop_runs",
+            "Stop every agent run and terminal of a workspace, keeping the workspace",
+            "workspace.stop_runs",
+            selector("workspace"),
+        ),
+        command(
             "terminal.create",
             "Start a terminal in a workspace",
             "terminal.create",
@@ -563,7 +696,8 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
                 "properties": {
                     "session": { "type": "string" },
                     "text": { "type": "string" },
-                    "force": { "type": "boolean" }
+                    "force": { "type": "boolean" },
+                    "attachments": attachments_schema()
                 }
             }),
         ),
@@ -577,7 +711,8 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
                 "properties": {
                     "session": { "type": "string" },
                     "text": { "type": "string" },
-                    "request_id": { "type": "string" }
+                    "request_id": { "type": "string" },
+                    "attachments": attachments_schema()
                 }
             }),
         ),
@@ -999,6 +1134,32 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
             }),
         ),
         command(
+            "agent.accounts.import-electron",
+            "Preview importing the Electron app's agent accounts",
+            "agent.accounts.electron_preview",
+            json!({
+                "type": "object",
+                "required": ["from"],
+                "properties": {
+                    "from": { "type": "string" },
+                    "profile": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.import-electron-apply",
+            "Import the Electron app's agent accounts",
+            "agent.accounts.electron_import",
+            json!({
+                "type": "object",
+                "required": ["from"],
+                "properties": {
+                    "from": { "type": "string" },
+                    "profile": { "type": "string" }
+                }
+            }),
+        ),
+        command(
             "agent.accounts.candidates",
             "Show where an import without a folder would copy each agent kind's login files from",
             "agent.accounts.import_candidates",
@@ -1068,6 +1229,17 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
     ]
 }
 
+/// The selection `usage.list` and `usage.refresh` take.
+fn usage_args() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "kind": { "type": "string" },
+            "account": { "type": "string" }
+        }
+    })
+}
+
 pub(super) fn command(
     id: &str,
     title: &str,
@@ -1091,4 +1263,17 @@ pub(super) fn selector(name: &str) -> Value {
     let mut properties = Map::new();
     properties.insert(name.to_owned(), json!({ "type": "string" }));
     json!({ "type": "object", "required": [name], "properties": properties })
+}
+
+/// The `attachments` of `agent.prompt` and `agent.queue.add`: files of the session's workspace (decision 0172).
+pub(super) fn attachments_schema() -> Value {
+    json!({
+        "type": "array",
+        "maxItems": 10,
+        "items": {
+            "type": "object",
+            "required": ["path"],
+            "properties": { "path": { "type": "string" } }
+        }
+    })
 }

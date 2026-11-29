@@ -222,6 +222,78 @@ async fn the_claude_kind_declares_its_models_and_levels_to_the_store_and_the_pic
 }
 
 #[tokio::test]
+async fn a_kinds_listed_models_reach_the_store_after_its_declared_ones() {
+    let home = temp_home();
+    declare_listed_model_kind(home.path());
+    let service = start_service(home.path()).await;
+    let (bridge, mut updates, mut state) =
+        bridge_with_detected_kind(home.path(), "listed-fake").await;
+    fold_until(&mut updates, &mut state, "the listed model", |s| {
+        s.agent_kinds.iter().any(|kind| {
+            kind.id == "listed-fake"
+                && kind
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model.choices.iter().any(|choice| choice.id == "listed-x"))
+        })
+    })
+    .await;
+    let kind = state
+        .agent_kinds
+        .iter()
+        .find(|kind| kind.id == "listed-fake")
+        .expect("listed-fake is declared");
+    let choices = &kind
+        .model
+        .as_ref()
+        .expect("listed-fake declares models")
+        .choices;
+    let ids: Vec<&str> = choices.iter().map(|choice| choice.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["declared-a", "listed-x"],
+        "the listed model follows the declared one"
+    );
+    assert!(!choices[1].default, "a listed model is never the default");
+    drop(bridge);
+    stop_service(service).await;
+}
+
+#[tokio::test]
+async fn a_refresh_reads_a_kinds_models_again_through_the_bridge() {
+    let home = temp_home();
+    let counter = declare_counting_model_kind(home.path());
+    let service = start_service(home.path()).await;
+    let (bridge, mut updates, mut state) =
+        bridge_with_detected_kind(home.path(), "counting-fake").await;
+    fold_until(&mut updates, &mut state, "the first listing", |s| {
+        s.agent_kinds.iter().any(|kind| {
+            kind.id == "counting-fake"
+                && kind
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model.choices.iter().any(|choice| choice.id == "listed-x"))
+        })
+    })
+    .await;
+    let listings =
+        |path: &Path| std::fs::read_to_string(path).map_or(0, |text| text.lines().count());
+    assert_eq!(listings(&counter), 1, "the connect read the listing once");
+    bridge
+        .handle()
+        .refresh_agent_models("counting-fake".to_owned())
+        .await
+        .expect("the refresh is answered");
+    assert_eq!(
+        listings(&counter),
+        2,
+        "the refresh ran the listing again, past the cache"
+    );
+    drop(bridge);
+    stop_service(service).await;
+}
+
+#[tokio::test]
 async fn the_service_offers_agent_chat_and_the_bridge_reports_it() {
     let home = temp_home();
     let service = start_service(home.path()).await;
@@ -392,6 +464,58 @@ fn declare_fast_kind(home: &Path) {
         r#"{{"id":"fast-fake","name":"Fast fake agent","program":["{program}"],"model":{{"flag":"--model","choices":[{{"id":"fast-model","label":"Fast model","default":true,"fast":true}},{{"id":"plain-model","label":"Plain model"}}]}},"fast":{{"settings":{{"fastMode":true}}}}}}"#
     );
     std::fs::write(dir.join("fast-fake.json"), kind).expect("the kind file");
+}
+
+/// Declares kind `model-fake`: the shell again, resumable by an assigned ref, with two models and no live model command.
+fn declare_resumable_model_kind(home: &Path) {
+    let dir = profile(home).dir().join("agents").join("kinds");
+    std::fs::create_dir_all(&dir).expect("the kinds folder");
+    let program = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+    let kind = format!(
+        r#"{{"id":"model-fake","name":"Model fake agent","program":["{program}"],"session_ref":{{"assign":["--session-id","{{ref}}"]}},"resume":["--resume","{{ref}}"],"model":{{"flag":"--model","choices":[{{"id":"fast-model","label":"Fast model","default":true}},{{"id":"plain-model","label":"Plain model"}}]}}}}"#
+    );
+    std::fs::write(dir.join("model-fake.json"), kind).expect("the kind file");
+}
+
+/// Declares kind `listed-fake`: the shell again, with one declared model and a `model.discover` listing whose output is one
+/// `id<TAB>label` line, as a vendor CLI lists the models its account can use (decision 0166).
+fn declare_listed_model_kind(home: &Path) {
+    let dir = profile(home).dir().join("agents").join("kinds");
+    std::fs::create_dir_all(&dir).expect("the kinds folder");
+    let (program, args) = if cfg!(windows) {
+        ("cmd.exe", r#"["/c","echo listed-x\tListed X"]"#)
+    } else {
+        ("/bin/sh", r#"["-c","printf 'listed-x\tListed X\n'"]"#)
+    };
+    let kind = format!(
+        r#"{{"id":"listed-fake","name":"Listed fake agent","program":["{program}"],"model":{{"flag":"--model","choices":[{{"id":"declared-a","label":"Declared A","default":true}}],"discover":{{"args":{args},"format":"lines"}}}}}}"#
+    );
+    std::fs::write(dir.join("listed-fake.json"), kind).expect("the kind file");
+}
+
+/// Declares kind `counting-fake`: like `listed-fake`, but each listing appends a line to a counter file in the home, so a
+/// test can count the listings the service runs (decision 0166). Returns the counter's path.
+fn declare_counting_model_kind(home: &Path) -> std::path::PathBuf {
+    let dir = profile(home).dir().join("agents").join("kinds");
+    std::fs::create_dir_all(&dir).expect("the kinds folder");
+    let counter = home.join("counter.txt");
+    let counter_text = counter.to_string_lossy().replace('\\', "/");
+    let (program, args) = if cfg!(windows) {
+        (
+            "cmd.exe",
+            format!(r#"["/c","echo run>>{counter_text}& echo listed-x\tListed X"]"#),
+        )
+    } else {
+        (
+            "/bin/sh",
+            format!(r#"["-c","echo run >> {counter_text}; printf 'listed-x\tListed X\n'"]"#),
+        )
+    };
+    let kind = format!(
+        r#"{{"id":"counting-fake","name":"Counting fake agent","program":["{program}"],"model":{{"flag":"--model","choices":[{{"id":"declared-a","label":"Declared A","default":true}}],"discover":{{"args":{args},"format":"lines"}}}}}}"#
+    );
+    std::fs::write(dir.join("counting-fake.json"), kind).expect("the kind file");
+    counter
 }
 
 /// Folds the bridge's updates into `state`, as the store does, until `done` holds.
@@ -998,6 +1122,71 @@ async fn a_fast_start_carries_fast_to_the_session_only_when_the_kind_and_model_t
 }
 
 #[tokio::test]
+async fn a_running_sessions_model_changes_for_its_next_resume_through_the_bridge() {
+    let home = temp_home();
+    let repo_dir = home.path().with_file_name("repo");
+    repo(&repo_dir);
+    declare_resumable_model_kind(home.path());
+    let service = start_service(home.path()).await;
+    let (bridge, mut updates, mut state) =
+        bridge_with_detected_kind(home.path(), "model-fake").await;
+    fold_until(
+        &mut updates,
+        &mut state,
+        "the live options capability",
+        |s| s.agent_options_live,
+    )
+    .await;
+    let handle = bridge.handle();
+    let workspace = add_workspace(&handle, &repo_dir).await;
+    let session = handle
+        .agent_start(AgentStartParams {
+            kind: "model-fake".to_owned(),
+            read_only: true,
+            ..fake_start_params(&workspace.id)
+        })
+        .await
+        .expect("the session starts");
+
+    // The kind declares no live model command, so the change waits for the next resume and is stored at once.
+    let set = handle
+        .agent_set_options(massorca_protocol::methods::agents::AgentSetOptionsParams {
+            session: session.id.clone(),
+            model: Some("plain-model".to_owned()),
+            effort: None,
+            fast: None,
+        })
+        .await
+        .expect("the change is accepted");
+    assert_eq!(
+        set.applied.model,
+        Some(massorca_protocol::methods::agents::OptionApplied::NextResume)
+    );
+    assert_eq!((set.applied.effort, set.applied.fast), (None, None));
+    fold_until(&mut updates, &mut state, "the stored model", |s| {
+        s.agents.iter().any(|agent| {
+            agent.id == session.id && agent.meta.model.as_deref() == Some("plain-model")
+        })
+    })
+    .await;
+
+    // An effort the kind declares no flag for is refused as agent.start refuses it.
+    let refused = handle
+        .agent_set_options(massorca_protocol::methods::agents::AgentSetOptionsParams {
+            session: session.id.clone(),
+            model: None,
+            effort: Some("high".to_owned()),
+            fast: None,
+        })
+        .await
+        .expect_err("an effort the kind does not take is refused");
+    assert_eq!(refused.code(), Some(codes::AGENT_OPTION_UNSUPPORTED));
+
+    drop(bridge);
+    stop_service(service).await;
+}
+
+#[tokio::test]
 async fn a_folder_projects_second_start_runs_in_its_folder_beside_the_first() {
     let home = temp_home();
     let folder = home.path().with_file_name("notes");
@@ -1140,6 +1329,7 @@ fn base_agent_prompt_params() -> massorca_protocol::methods::agents::AgentPrompt
         session: String::new(),
         text: "again".to_owned(),
         force: false,
+        attachments: Vec::new(),
     }
 }
 

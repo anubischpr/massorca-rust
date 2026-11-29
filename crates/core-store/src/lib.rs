@@ -6,11 +6,13 @@ mod agent_chat;
 mod agent_prompt_queue;
 mod agent_sessions;
 mod automations;
+mod automations_runs;
 mod backup;
 mod bot_skills;
 mod bots;
 mod devices;
 mod error;
+mod fresh_store;
 mod migration_files;
 #[cfg(test)]
 mod migration_folder;
@@ -23,8 +25,10 @@ mod settings;
 mod store;
 mod tasks;
 mod team_memory;
+mod team_messages;
 mod team_projects;
 mod team_room;
+mod team_room_routes;
 mod team_routines;
 mod teams;
 mod workspaces;
@@ -40,7 +44,8 @@ pub use agent_sessions::{
     AgentSessionArchive, AgentSessionRow, PREVIEW_SOURCE_CHARS, RunExit, RunExitReason, RunMode,
     SessionDetails, SessionOrigin, StoredActivity,
 };
-pub use automations::AutomationRow;
+pub use automations::{AutomationRow, destination};
+pub use automations_runs::{AutomationRunRow, run_state};
 pub use bots::BotRow;
 pub use devices::DeviceRow;
 pub use error::StoreError;
@@ -51,8 +56,10 @@ pub use secrets::{SecretLinkRow, SecretMeta, SecretRequestRow, SecretRow};
 pub use store::Store;
 pub use tasks::{TaskDetails, TaskOrigin, TaskOutcome, TaskRow};
 pub use team_memory::TeamMemoryRow;
+pub use team_messages::{TeamMessageRow, WorkerDoneStored};
 pub use team_projects::TeamProjectRow;
 pub use team_room::TeamRoomMessageRow;
+pub use team_room_routes::TeamRoomRouteRow;
 pub use team_routines::{TeamRoutineRow, TeamRoutineRunRow};
 pub use teams::TeamRow;
 pub use workspaces::{WorkspaceKind, WorkspaceRow, WorkspaceState};
