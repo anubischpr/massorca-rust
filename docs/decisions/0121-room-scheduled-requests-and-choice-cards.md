@@ -169,3 +169,19 @@ This section closes both. A host that does it advertises `team-room/4` and keeps
 - A routed team request is not started there; it waits in that team's Todo like a card's team option.
 - Mentions of Workspaces projects that are not projects of the team, and folders other than project folders, are not
   read.
+
+### 2026-11-28: Security review corrections (AUTO-13)
+
+- The routing query runs in its kind's read-only mode: the plan mode, else the read-only sandbox that never asks
+  (Codex `read-only-never`), else the one that may ask. A bypass mode, or one the vendor may silently start as another,
+  never counts. A default agent that declares none never runs the query; the line gets a choice card instead.
+- A stored routed line always gets a place: when starting the query, or acting on its answer, fails before anything
+  is saved, the line gets the choice card, so `team.room_post` never errors after storing a line a retry would repeat.
+- The session listener's resync (at start and after a lag) sweeps routes left open: a run the agents domain no longer
+  knows, or no run named two minutes after the line was stored. Each gets a choice card.
+- An `@file:` mention is checked for staying inside its project's folder before anything else is read, and a missing
+  file and a link leaving the folder get the same `team.room_mention_unknown`. The check only names a path for a
+  prompt; it is not a sandbox.
+- File mentions read only folders this host reads directly. A project whose folder is a network share, or not an
+  absolute folder on this host, is refused with `team.room_mention_unknown`; resolving files on another host is not
+  done.

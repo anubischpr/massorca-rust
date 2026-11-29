@@ -15,6 +15,12 @@ fn declare_fake(sandbox: &Sandbox) {
         "name": "Fake agent",
         "program": [env!("CARGO_BIN_EXE_massorca-fake-agent")],
         "prompt": { "mode": "argv" },
+        // The routing query runs only in a read-only mode; the fake agent reads `--mode`.
+        "permission_modes": [
+            { "id": "default", "label": "Default", "args": ["--mode", "default"] },
+            { "id": "plan", "label": "Plan", "args": ["--mode", "plan"] }
+        ],
+        "default_permission_mode": "default",
         "status": {
             "mechanism": "env-command",
             "events": {
@@ -108,7 +114,12 @@ fn the_routing_query_gives_a_line_to_the_bot_it_names() {
     let sandbox = sandbox();
     let id = routed(&sandbox, "Tidy the parser please route=bot:bruno");
     let placed = after(&sandbox, &id);
-    assert_eq!(placed[0]["bot_name"], "bruno", "{placed:?}");
+    assert_eq!(
+        placed[0]["bot_name"],
+        "bruno",
+        "{placed:?}\n{}",
+        sandbox.service_log_tail("default")
+    );
     assert_eq!(
         placed[0]["text"],
         "Added to the Board, not started: Tidy the parser please route=bot:bruno"
@@ -165,4 +176,35 @@ fn an_unclear_route_gets_a_choice_card() {
         choices,
         ["mara", "bruno", "beta", "Keep in this team's Todo"]
     );
+}
+
+#[test]
+fn a_default_agent_without_a_read_only_mode_never_runs_the_query_and_the_line_gets_a_card() {
+    let sandbox = sandbox();
+    let bare = json!({
+        "id": "bare",
+        "name": "Bare agent",
+        "program": [env!("CARGO_BIN_EXE_massorca-fake-agent")],
+        "prompt": { "mode": "argv" }
+    });
+    let dir = sandbox.profile_dir("default").join("agents").join("kinds");
+    std::fs::write(dir.join("bare.json"), bare.to_string()).expect("write a kind file");
+    sandbox.json_ok("default", &["config", "set", "agents.default_kind", "bare"]);
+    let posted = sandbox.json_ok(
+        "default",
+        &[
+            "team",
+            "room",
+            "post",
+            "alpha",
+            "Tidy the parser route=bot:bruno",
+            "--route",
+            "--no-start",
+        ],
+    );
+    let lines = posted["messages"].as_array().expect("lines");
+    assert_eq!(lines.len(), 2, "{posted}");
+    assert_eq!(lines[1]["card"]["request_id"], lines[0]["id"], "{posted}");
+    let board = sandbox.json_ok("default", &["task", "list", "--team", "alpha"]);
+    assert_eq!(board["tasks"].as_array().map(Vec::len), Some(0), "{board}");
 }

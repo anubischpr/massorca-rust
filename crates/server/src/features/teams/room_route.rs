@@ -131,7 +131,8 @@ fn prompt(team: &TeamRow, bots: &[BotRow], teams: &[TeamRow], text: &str) -> Str
          route=conversation when the person asks or chats and asks for no work,\n\
          route=unclear when you cannot tell.\n",
     );
-    prompt.push_str(&format!("\nThe request:\n{text}\n"));
+    // The request ends on its own line, so nothing a vendor appends to the prompt joins its last line.
+    prompt.push_str(&format!("\nThe request:\n{text}\nEnd of the request.\n"));
     prompt
 }
 
@@ -167,7 +168,11 @@ pub(super) fn route(
     }
     let (ended, session) = match begin(room, &start, &line, changes) {
         Ok(Some(started)) => started,
-        Ok(None) | Err(_) => (Some(None), None),
+        Ok(None) => (Some(None), None),
+        Err(error) => {
+            tracing::warn!(code = %error.code, "the routing query did not start: {}", error.message);
+            (Some(None), None)
+        }
     };
     if let Some(answer) = ended
         && let Ok(Some(route)) = claim(store, &line.id)
@@ -603,7 +608,9 @@ mod tests {
         let text = prompt(&team("alpha"), &[bot("Mara")], &[team("design")], "Fix it");
         assert!(text.contains("- Mara: \n"));
         assert!(text.contains("- design: \n"));
-        assert!(text.ends_with("route=unclear when you cannot tell.\n\nThe request:\nFix it\n"));
+        assert!(text.ends_with(
+            "route=unclear when you cannot tell.\n\nThe request:\nFix it\nEnd of the request.\n"
+        ));
     }
 
     #[test]
