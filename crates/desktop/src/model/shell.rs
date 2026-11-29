@@ -130,10 +130,8 @@ pub enum UsageStatus {
     NotReported,
     /// The usage cannot be had.
     Unavailable,
-    /// The account has no usable sign-in (missing credentials, a stale token): track only, named "Claude signed out".
-    SignedOut,
-    /// The reading failed; the last value stays.
-    Failed { last: Option<u8> },
+    /// The reading failed and the service dropped the last values (ACC-15): the error row alone, and a danger dot.
+    Failed,
     /// The service does not report usage (`usage/1`), so it needs a newer MassOrca.
     NeedsNewerService,
 }
@@ -146,14 +144,8 @@ impl UsageStatus {
             Self::Loading => None,
             Self::NotReported => Some("Usage not reported".into()),
             Self::Unavailable => Some("Usage unavailable".into()),
-            Self::Failed {
-                last: Some(percent),
-            } => Some(format!(
-                "Usage could not be read. Last value {percent} percent"
-            )),
-            Self::Failed { last: None } => Some("Usage could not be read".into()),
-            Self::SignedOut => Some("Signed out".into()),
-            Self::NeedsNewerService => Some("Needs a newer MassOrca".into()),
+            Self::Failed => Some("Usage could not be read".into()),
+            Self::NeedsNewerService => Some("Usage unavailable".into()),
         }
     }
 }
@@ -177,10 +169,6 @@ pub struct UsageModel {
     pub read_text: String,
     /// Why the last read failed; the ring then holds no numbers.
     pub error: Option<String>,
-    /// The plan name, shown in the popover header only when the provider reports one.
-    pub plan: Option<String>,
-    /// How long ago the host was last heard from, when the host is unreachable: its last values show as last known.
-    pub last_known: Option<String>,
 }
 
 /// The account a usage ring reads, by agent kind and account id.
@@ -218,8 +206,6 @@ impl UsageModel {
             windows: Vec::new(),
             read_text: String::new(),
             error: None,
-            plan: None,
-            last_known: None,
         }
     }
 }
@@ -494,12 +480,12 @@ mod tests {
             Some("Usage unavailable")
         );
         assert_eq!(
-            UsageStatus::Failed { last: Some(62) }.headline().as_deref(),
-            Some("Usage could not be read. Last value 62 percent")
+            UsageStatus::Failed.headline().as_deref(),
+            Some("Usage could not be read")
         );
         assert_eq!(
-            UsageStatus::Failed { last: None }.headline().as_deref(),
-            Some("Usage could not be read")
+            UsageStatus::NeedsNewerService.headline().as_deref(),
+            Some("Usage unavailable")
         );
     }
 }

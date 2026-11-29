@@ -52,7 +52,7 @@ pub fn status_of(account: &AccountUsage) -> UsageStatus {
             percent_of(account).map_or(UsageStatus::NotReported, UsageStatus::Percent)
         }
         UsageState::NoData => UsageStatus::NotReported,
-        UsageState::Error => UsageStatus::Failed { last: None },
+        UsageState::Error => UsageStatus::Failed,
         UsageState::Unknown => UsageStatus::Unavailable,
     }
 }
@@ -294,7 +294,7 @@ mod tests {
         let mut codex = account("codex", "a-2", UsageState::Error);
         codex.error = Some("the log folder is locked".into());
         codex.windows = vec![session(Some(90.0), None)];
-        assert_eq!(status_of(&codex), UsageStatus::Failed { last: None });
+        assert_eq!(status_of(&codex), UsageStatus::Failed);
         let unknown = account("codex", "a-3", UsageState::Unknown);
         assert_eq!(status_of(&unknown), UsageStatus::Unavailable);
     }

@@ -434,7 +434,7 @@ impl DataSource for UsageStates {
             UsageStatus::Loading,
             UsageStatus::NotReported,
             UsageStatus::Unavailable,
-            UsageStatus::Failed { last: Some(62) },
+            UsageStatus::Failed,
         ];
         snapshot.usage = states
             .into_iter()

@@ -69,16 +69,13 @@ pub(super) fn usage_ring(
     let kind = super::rail::agent_kind(usage.agent);
     let reading = usage_reading(usage.status);
     let resets = (!usage.resets_in.is_empty()).then_some(usage.resets_in.as_str());
-    let name = usage_name(kind.label(), reading, resets, usage.last_known.as_deref());
+    let name = usage_name(kind.label(), reading, resets, None);
     let mut ring = UsageRing::new(kind, reading);
     if let Some(resets) = resets {
         ring = ring.resets_in(resets.to_owned());
     }
     if let Some(slot) = UsageSlot::new(usage.slot) {
         ring = ring.slot(slot);
-    }
-    if let Some(age) = usage.last_known.as_deref() {
-        ring = ring.disconnected(age.to_owned());
     }
     let press = shell.clone();
     let key_press = shell.clone();
@@ -186,8 +183,8 @@ fn after_delay(
     .detach();
 }
 
-/// The popover's content, top to bottom (A102): the header, the window blocks, the row of a state that has no windows, and
-/// the footer. Each state draws its own text (UsageRing.md).
+/// The popover's content, top to bottom (A102, A103): the header, then the state's body (bars, text, placeholders or the
+/// error row), then the footer. Only what the service reports is drawn.
 fn usage_popover_body(
     usage: &UsageModel,
     position: usize,
@@ -201,7 +198,7 @@ fn usage_popover_body(
         .flex()
         .flex_col()
         .gap(px(SPACE_3))
-        .child(popover_header(kind, usage.plan.as_deref(), theme));
+        .child(popover_header(kind, theme));
     body = match usage.status {
         UsageStatus::Loading => body.child(loading_blocks()),
         UsageStatus::NotReported => body.child(usage_text(
@@ -211,40 +208,29 @@ fn usage_popover_body(
             ),
             theme,
         )),
-        UsageStatus::Unavailable => body.child(usage_text("Usage unavailable".to_owned(), theme)),
-        UsageStatus::SignedOut => body.child(usage_text(
-            format!(
-                "Signed out. Sign in to {} on This PC to see usage.",
-                kind.label()
-            ),
-            theme,
-        )),
-        UsageStatus::NeedsNewerService => {
-            body.child(usage_text("Needs a newer MassOrca".to_owned(), theme))
+        UsageStatus::Unavailable | UsageStatus::NeedsNewerService => {
+            body.child(usage_text("Usage unavailable".to_owned(), theme))
         }
-        UsageStatus::Percent(_) | UsageStatus::Failed { .. } => body,
+        UsageStatus::Failed => body.child(error_row(theme)),
+        UsageStatus::Percent(_) => body.children(windows_section(usage, position, &palette, theme)),
     };
-    body = body.children(windows_section(usage, position, &palette, theme));
-    if matches!(usage.status, UsageStatus::Failed { .. }) {
-        body = body.child(error_row(theme));
-    }
+    // A successful read, even an empty one, shows its age; loading, unavailable and a dropped error do not (A103).
     let checked = match usage.status {
+        UsageStatus::Percent(_) | UsageStatus::NotReported => {
+            (!usage.read_text.is_empty()).then(|| format!("Checked {}", usage.read_text))
+        }
         UsageStatus::Loading
         | UsageStatus::Unavailable
-        | UsageStatus::SignedOut
-        | UsageStatus::NeedsNewerService => None,
-        _ => match &usage.last_known {
-            Some(age) => Some(format!("Last known state, {age}")),
-            None => (!usage.read_text.is_empty()).then(|| format!("Checked {}", usage.read_text)),
-        },
-    };
-    let link_label = if usage.status == UsageStatus::SignedOut {
-        "Open accounts"
-    } else {
-        "Open usage page"
+        | UsageStatus::NeedsNewerService
+        | UsageStatus::Failed => None,
     };
     body.child(popover_footer(
-        checked, link_label, position, link, shell, theme,
+        checked,
+        "Open usage page",
+        position,
+        link,
+        shell,
+        theme,
     ))
 }
 
@@ -256,13 +242,12 @@ fn windows_section(
     theme: &Theme,
 ) -> Vec<AnyElement> {
     let slot = UsageSlot::new(usage.slot).unwrap_or_default();
-    let stale = usage.last_known.is_some();
     let mut blocks: Vec<AnyElement> = usage
         .windows
         .iter()
         .take(MAX_BARS)
         .enumerate()
-        .map(|(index, line)| window_block(line, position, index, slot, stale, palette, theme))
+        .map(|(index, line)| window_block(line, position, index, slot, palette, theme))
         .collect();
     let more = usage.windows.len().saturating_sub(MAX_BARS);
     if more > 0 {
@@ -277,7 +262,6 @@ fn window_block(
     position: usize,
     index: usize,
     slot: UsageSlot,
-    stale: bool,
     palette: &Palette,
     theme: &Theme,
 ) -> AnyElement {
@@ -312,11 +296,7 @@ fn window_block(
                 .text_color(theme.palette.text.primary)
                 .child(format!("{}%", percent.round() as u64)),
         );
-        let fill = if stale {
-            palette.text.tertiary
-        } else {
-            arc_color(usage_level(percent), slot, palette)
-        };
+        let fill = arc_color(usage_level(percent), slot, palette);
         block = block.child(top).child(usage_bar(percent, fill, palette));
     } else {
         block = block.child(top);
@@ -327,7 +307,7 @@ fn window_block(
     block.into_any_element()
 }
 
-/// Two skeleton windows while the reading is pending: a label line and a bar each (A102).
+/// Two skeleton windows while the reading is pending: a label line, a bar and a reset line each, as a real window has (A103).
 fn loading_blocks() -> AnyElement {
     div()
         .flex()
@@ -340,14 +320,15 @@ fn loading_blocks() -> AnyElement {
                 .gap(px(SPACE_1))
                 .child(Skeleton::line(LineWidth::Partial))
                 .child(Skeleton::line(LineWidth::Full))
+                .child(Skeleton::line(LineWidth::Partial))
         }))
         .into_any_element()
 }
 
-/// The header, one row of 20 px: the agent's mark at 16 px, the title "{agent} usage", and the plan at the trailing edge
-/// when the provider reports one (A102).
-fn popover_header(kind: AgentKind, plan: Option<&str>, theme: &Theme) -> impl IntoElement {
-    let mut header = div()
+/// The header, one row of 20 px: the agent's mark at 16 px and the title "{agent} usage" (A102). The plan is not on the
+/// wire yet, so it is not drawn.
+fn popover_header(kind: AgentKind, theme: &Theme) -> impl IntoElement {
+    div()
         .h(px(20.))
         .flex()
         .items_center()
@@ -361,17 +342,7 @@ fn popover_header(kind: AgentKind, plan: Option<&str>, theme: &Theme) -> impl In
                 .text_style(TYPE_BODY_STRONG)
                 .text_color(theme.palette.text.primary)
                 .child(format!("{} usage", kind.label())),
-        );
-    if let Some(plan) = plan {
-        header = header.child(
-            div()
-                .flex_none()
-                .text_style(TYPE_CAPTION)
-                .text_color(theme.palette.text.secondary)
-                .child(plan.to_owned()),
-        );
-    }
-    header
+        )
 }
 
 /// The error row (A102): an octagon-alert glyph at 12 px and the caveat, in the danger text colour.
@@ -387,12 +358,7 @@ fn error_row(theme: &Theme) -> impl IntoElement {
                 .size(IconSize::XSmall)
                 .color(theme.palette.status.danger_fg),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child("Could not read usage. Showing the last value."),
-        )
+        .child(div().flex_1().min_w_0().child("Could not read usage."))
 }
 
 /// The footer (A102): the age of the reading, or the last known state, at the start, and the link at the trailing edge.
@@ -465,11 +431,7 @@ fn usage_reading(status: UsageStatus) -> UsageReading {
         UsageStatus::Percent(percent) => UsageReading::Percent(f32::from(percent)),
         UsageStatus::Loading => UsageReading::Loading,
         UsageStatus::NotReported => UsageReading::NotReported,
-        UsageStatus::Unavailable => UsageReading::Unavailable,
-        UsageStatus::SignedOut => UsageReading::SignedOut,
-        UsageStatus::NeedsNewerService => UsageReading::Unavailable,
-        UsageStatus::Failed { last } => UsageReading::Failed {
-            last: last.map(f32::from),
-        },
+        UsageStatus::Unavailable | UsageStatus::NeedsNewerService => UsageReading::Unavailable,
+        UsageStatus::Failed => UsageReading::Failed { last: None },
     }
 }
