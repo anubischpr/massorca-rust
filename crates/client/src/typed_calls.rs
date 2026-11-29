@@ -26,15 +26,15 @@ use massorca_protocol::methods::projects::{
 };
 use massorca_protocol::methods::service::{self, ServiceInfo, ToolList, ToolsParams};
 use massorca_protocol::methods::terminals::{
-    self, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalInputParams,
-    TerminalKillParams, TerminalList, TerminalListParams, TerminalRef, TerminalResizeParams,
-    TerminalWait, TerminalWaitParams,
+    self, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalDetails,
+    TerminalInputParams, TerminalKillParams, TerminalList, TerminalListParams, TerminalRef,
+    TerminalResizeParams, TerminalWait, TerminalWaitParams,
 };
 use massorca_protocol::methods::usage::{self, UsageList, UsageParams};
 use massorca_protocol::methods::workspaces::{
     self, Workspace, WorkspaceCheck, WorkspaceCreateParams, WorkspaceCurrentParams, WorkspaceList,
     WorkspaceListParams, WorkspaceRef, WorkspaceRemoveParams, WorkspaceRemoved,
-    WorkspaceRenameParams, WorkspaceUpdateParams,
+    WorkspaceRenameParams, WorkspaceRunsStopped, WorkspaceUpdateParams,
 };
 
 use crate::client::Client;
@@ -219,6 +219,14 @@ impl Client {
         self.call(workspaces::CHECK, params).await
     }
 
+    /// `workspace.stop_runs`: stops every agent run and terminal of a workspace; the workspace itself stays.
+    pub async fn workspace_stop_runs(
+        &self,
+        params: &WorkspaceRef,
+    ) -> Result<WorkspaceRunsStopped, ClientError> {
+        self.call(workspaces::STOP_RUNS, params).await
+    }
+
     /// `terminal.create`: starts a terminal in a workspace.
     pub async fn terminal_create(
         &self,
@@ -240,6 +248,14 @@ impl Client {
 
     /// `terminal.show`: one terminal by id.
     pub async fn terminal_show(&self, terminal: &str) -> Result<Terminal, ClientError> {
+        self.call(terminals::SHOW, &terminal_ref(terminal)).await
+    }
+
+    /// `terminal.show` with where the terminal's PATH came from (TERM-17).
+    pub async fn terminal_show_details(
+        &self,
+        terminal: &str,
+    ) -> Result<TerminalDetails, ClientError> {
         self.call(terminals::SHOW, &terminal_ref(terminal)).await
     }
 

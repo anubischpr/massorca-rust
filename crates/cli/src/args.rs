@@ -14,9 +14,23 @@ use crate::team::TeamCommand;
 use crate::terminal::TerminalCommand;
 use crate::usage::UsageArgs;
 
+/// `--version` after the program name: the version and the protocol range, which a self-update checks (decision 0132).
+pub fn version_text() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        massorca_protocol::methods::self_update::version_text(
+            env!("CARGO_PKG_VERSION"),
+            massorca_protocol::ProtocolRange {
+                min: massorca_protocol::MIN_PROTOCOL_VERSION,
+                max: massorca_protocol::PROTOCOL_VERSION,
+            },
+        )
+    })
+}
+
 /// Runs and controls the MassOrca service and reads and changes its settings.
 #[derive(Debug, Parser)]
-#[command(name = "massorca", version, arg_required_else_help = true)]
+#[command(name = "massorca", version = version_text(), arg_required_else_help = true)]
 pub struct Cli {
     /// Profile to use. Each profile has its own service and data.
     #[arg(long, global = true, value_name = "NAME", env = "MASSORCA_PROFILE")]
@@ -440,6 +454,18 @@ pub enum WorkspaceCommand {
         /// Workspace id, name or path.
         workspace: String,
     },
+    /// Lists a workspace's agent sessions and terminals, or with --stop ends every live run and terminal in it; the
+    /// workspace itself stays.
+    Sessions(WorkspaceSessionsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WorkspaceSessionsArgs {
+    /// Workspace id, name or path.
+    pub workspace: String,
+    /// Stop every live agent run and terminal in the workspace, and keep the workspace.
+    #[arg(long)]
+    pub stop: bool,
 }
 
 #[derive(Debug, Args)]
@@ -637,6 +663,9 @@ pub enum HostCommand {
     Discover,
     /// Installs or upgrades massorca on a Linux host over SSH, then pairs with it.
     AddSsh(HostAddSshArgs),
+    /// Updates a paired host's service over its connection: shows the current version and the one to install, asks
+    /// for confirmation, uploads the binary, and waits for the restarted service. Needs host-admin on the host.
+    Update(HostUpdateArgs),
     /// Sets how a paired host is dialed: through ssh (`ssh -W`), for a host only a bastion reaches, or directly.
     /// Makes no connection.
     Route(HostRouteArgs),
@@ -685,6 +714,33 @@ pub struct HostRemoveArgs {
     /// SSH destination of the host to uninstall, as ssh takes it: [user@]host.
     #[arg(long, value_name = "TARGET", requires = "uninstall")]
     pub ssh: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct HostUpdateArgs {
+    /// Host name.
+    pub name: String,
+    /// massorca binary to install. Defaults to this massorca itself; any other file needs --sha256.
+    #[arg(long, value_name = "PATH", conflicts_with = "rollback")]
+    pub binary: Option<PathBuf>,
+    /// The binary's SHA-256, as its release publishes it. Required with --binary.
+    #[arg(long, value_name = "HEX", requires = "binary")]
+    pub sha256: Option<String>,
+    /// The version the binary reports, when it cannot run on this computer (built for another system).
+    #[arg(long, value_name = "VERSION", conflicts_with = "rollback")]
+    pub expect_version: Option<String>,
+    /// Accepts a version older than the host's.
+    #[arg(long, conflicts_with = "rollback")]
+    pub allow_downgrade: bool,
+    /// Reinstalls the version the host already runs.
+    #[arg(long, conflicts_with = "rollback")]
+    pub force: bool,
+    /// Puts back the binary the last update replaced.
+    #[arg(long)]
+    pub rollback: bool,
+    /// Confirms without asking. Required when the command does not run at a terminal.
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Args)]
