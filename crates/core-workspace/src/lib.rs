@@ -38,5 +38,5 @@ pub use error::DomainError;
 pub use layout::WorkspaceLayout;
 pub use paths::{ContainedFile, FileRefusal, regular_file_inside};
 pub use projects::RemovedProject;
-pub use remove::{RemovalPreview, RemovalWaivers};
+pub use remove::{DelegatedChildren, RemovalPreview, RemovalWaivers};
 pub use workspaces::Workspaces;
