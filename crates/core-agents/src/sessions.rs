@@ -281,6 +281,7 @@ impl From<LaunchError> for AgentError {
             LaunchError::NotForkable => codes::AGENT_FORK_UNAVAILABLE,
             LaunchError::ReservedName(_) => codes::AGENT_SECRETS_UNAVAILABLE,
             LaunchError::DangerousCallerEnv(_) => codes::REQUEST_INVALID_PARAMS,
+            LaunchError::DangerousStandingEnv(_) => codes::AGENT_SECRETS_UNAVAILABLE,
         };
         Self::new(code, error.to_string())
     }
@@ -702,7 +703,7 @@ impl Agents {
         // The kind's standing arguments come before the start's, and its standing variables under the start's (decision
         // 0174): what a start names wins. The variables reach a host-admin caller's run only, which then holds secrets.
         let caller_args = standing.args_with(&params.args);
-        let (caller_env, standing_holds) = standing.env_for(grant, &params.env);
+        let run_env = standing.env_for(grant, &params.env);
         let mode = modes::plan_start(
             &decl,
             params.permission_mode.as_deref(),
@@ -773,7 +774,7 @@ impl Agents {
 
         // Before the homes gate and the status lock: the provider reads the vault, bounded by its timeout.
         let provided = self.provided_env(&workspace.project_id, grant)?;
-        let holds_secrets = !provided.is_empty() || parent_holds || standing_holds;
+        let holds_secrets = !provided.is_empty() || parent_holds || run_env.holds_secrets;
         let token = new_token();
         let new_ref = uuid::Uuid::new_v4().to_string();
         // The gate holds from the account's resolution until the run is registered, so a removal of the account sees it.
@@ -801,7 +802,8 @@ impl Agents {
             caller_args: &caller_args,
             provided_env: &provided,
             holds_secrets,
-            caller_env: &caller_env,
+            caller_env: &run_env.env,
+            standing_env_names: &run_env.standing,
             instructions,
             inherited_path: inherited_path.as_deref(),
             fast,
@@ -1048,7 +1050,7 @@ impl Agents {
         // session (docs/architecture/agents.md). Standing arguments come after the mode's own, so they leave it
         // unconfirmed, as at a start; standing variables reach a host-admin caller's run only, which then holds secrets.
         let standing_args = standing.args_with(&[]);
-        let (standing_env, standing_holds) = standing.env_for(grant, &BTreeMap::new());
+        let standing_env = standing.env_for(grant, &BTreeMap::new());
         let (mode, still_pending) = modes::plan_resume(
             &decl,
             permission_mode,
@@ -1117,7 +1119,7 @@ impl Agents {
         };
         // Sticky: once a run of the session got secrets, its scrollback may hold them, so the mark never clears.
         let holds_secrets =
-            !provided.is_empty() || parent_holds || row.holds_secrets || standing_holds;
+            !provided.is_empty() || parent_holds || row.holds_secrets || standing_env.holds_secrets;
         let token = new_token();
         // The gate holds from the account's resolution until the run is registered (see `start`).
         let gate = credentials::lock_homes();
@@ -1150,7 +1152,8 @@ impl Agents {
             caller_args: &standing_args,
             provided_env: &provided,
             holds_secrets,
-            caller_env: &standing_env,
+            caller_env: &standing_env.env,
+            standing_env_names: &standing_env.standing,
             instructions,
             inherited_path: inherited_path.as_deref(),
             // A resume takes the fast mode `agent.set_options` chose for the session, if any (decisions 0165, 0171).

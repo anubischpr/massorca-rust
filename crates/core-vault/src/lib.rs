@@ -10,7 +10,7 @@ mod value;
 mod vault;
 
 pub use cipher::{Aad, AadError, NONCE_LEN, OpenError, SealError, Sealed, open, seal};
-pub use env_policy::is_dangerous_env_name;
+pub use env_policy::{EnvClass, env_name_class, is_dangerous_env_name};
 pub use key::{KeyError, KeyStore, LockReason, MasterKey, Protection, UnknownProtection};
 pub use names::{Scope, ScopeError, is_valid_name, is_valid_reason, is_valid_session};
 pub use value::{MAX_VALUE_BYTES, SecretValue, ValueTooLarge};

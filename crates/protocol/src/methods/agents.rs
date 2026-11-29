@@ -968,6 +968,10 @@ pub struct KindSettings {
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_names: Vec<String>,
+    /// The names in `env_names` that override a provider's endpoint or a proxy (`*_BASE_URL`, `HTTP_PROXY` and the like,
+    /// decision 0174 amendment A5), so a reader can show the override; never a value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoint_overrides: Vec<String>,
 }
 
 /// Result of `agent.settings.clear`: whether the kind had settings.

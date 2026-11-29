@@ -37,7 +37,7 @@ pub mod title;
 pub use catalog::{Catalog, CatalogEntry, OWNER_CORE, OWNER_USER, built_ins};
 pub use event::{DoneOutcome, EventTarget};
 pub use kind::KindDecl;
-pub use kind_settings::{KindSettingsStore, SettingsVault, StandingSettings};
+pub use kind_settings::{KindSettingsStore, RunEnv, SettingsVault, StandingSettings};
 pub use packages::{BuiltInPackages, KindPackages, PackageKind, PackageState, used_kinds};
 pub use provided_env::{EnvProvider, PROVIDER_TIMEOUT, ProvidedEnv, ProviderError, SecretGrant};
 pub use resolve::{SearchEnv, VendorSearch};
