@@ -12,6 +12,7 @@ mod check_retry;
 pub mod credentials;
 pub mod event;
 pub mod fast_mode;
+mod folder_trust;
 pub mod instructions;
 pub mod kind;
 pub mod launch;
