@@ -984,7 +984,7 @@ impl Core {
             // The answer is the cursor as of the query, not as of the end of the read.
             self.screen.process(&chunk[fed..=index]);
             fed = index + 1;
-            if let Some(reply) = capability_reply(query) {
+            if let Some(reply) = capability_reply(query, &self.screen) {
                 // Never held, as colours are: an attached emulator answers these itself (0036).
                 if !self.emulator_attached() {
                     replies.extend_from_slice(&reply);
@@ -1532,6 +1532,87 @@ mod tests {
         // A log tail answers nothing, so the service answers each query once.
         let mut core = core_with(&[QueryAnswers::Service]);
         assert_eq!(core.ingest(b"\x1b[c", TerminalTheme::Dark), b"\x1b[?62;22c");
+    }
+
+    #[test]
+    fn the_service_reports_the_private_modes_it_follows_and_no_others() {
+        use super::{QueryAnswers, TerminalTheme};
+        let mut core = core_with(&[]);
+        // Autowrap and the cursor start set; the rest start reset.
+        assert_eq!(
+            core.ingest(b"\x1b[?7$p", TerminalTheme::Dark),
+            b"\x1b[?7;1$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?25$p", TerminalTheme::Dark),
+            b"\x1b[?25;1$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?1$p", TerminalTheme::Dark),
+            b"\x1b[?1;2$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?6$p", TerminalTheme::Dark),
+            b"\x1b[?6;2$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?1049$p", TerminalTheme::Dark),
+            b"\x1b[?1049;2$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?2004$p", TerminalTheme::Dark),
+            b"\x1b[?2004;2$y"
+        );
+        // Split across reads, the reply follows the read that completes the query.
+        assert!(core.ingest(b"\x1b[?20", TerminalTheme::Dark).is_empty());
+        assert_eq!(core.ingest(b"04$p", TerminalTheme::Dark), b"\x1b[?2004;2$y");
+        // Set and reset change the answer.
+        core.ingest(
+            b"\x1b[?1h\x1b[?6h\x1b[?25l\x1b[?7l\x1b[?2004h",
+            TerminalTheme::Dark,
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?1$p", TerminalTheme::Dark),
+            b"\x1b[?1;1$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?6$p", TerminalTheme::Dark),
+            b"\x1b[?6;1$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?25$p", TerminalTheme::Dark),
+            b"\x1b[?25;2$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?7$p", TerminalTheme::Dark),
+            b"\x1b[?7;2$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?2004$p", TerminalTheme::Dark),
+            b"\x1b[?2004;1$y"
+        );
+        core.ingest(b"\x1b[?1049h", TerminalTheme::Dark);
+        assert_eq!(
+            core.ingest(b"\x1b[?1049$p", TerminalTheme::Dark),
+            b"\x1b[?1049;1$y"
+        );
+        // A mode the screen does not follow is not recognised, mouse reporting included.
+        assert_eq!(
+            core.ingest(b"\x1b[?1000$p", TerminalTheme::Dark),
+            b"\x1b[?1000;0$y"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[?99999$p", TerminalTheme::Dark),
+            b"\x1b[?99999;0$y"
+        );
+        assert!(core.held.is_empty());
+        // An attached emulator answers the mode query itself.
+        let mut emulator = core_with(&[QueryAnswers::Client]);
+        assert!(
+            emulator
+                .ingest(b"\x1b[?7$p", TerminalTheme::Dark)
+                .is_empty()
+        );
     }
 
     #[test]

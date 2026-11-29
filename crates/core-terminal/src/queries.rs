@@ -3,6 +3,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::screen::Screen;
+
 /// The palette the service reports to a program's colour queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TerminalTheme {
@@ -64,6 +66,8 @@ pub(crate) enum Query {
     Xtversion,
     /// `ESC [ 5 n`: device status.
     DeviceStatus,
+    /// `ESC [ ? Ps $ p`: whether private mode `Ps` is set (DECRQM).
+    Mode(u32),
 }
 
 const QUERIES: &[(&[u8], Query)] = &[
@@ -100,7 +104,11 @@ const QUERIES: &[(&[u8], Query)] = &[
     (b"\x1b[>0q", Query::Xtversion),
     (b"\x1b[5n", Query::DeviceStatus),
 ];
-const LONGEST: usize = 8;
+/// The longest query: a DECRQM with five mode digits, `ESC [ ? 9 9 9 9 9 $ p`.
+const LONGEST: usize = 10;
+/// The start of a DECRQM query, `ESC [ ?`, and the most digits its mode number may have.
+const DECRQM_HEAD: &[u8] = b"\x1b[?";
+const MODE_DIGITS: usize = 5;
 
 /// Finds queries byte by byte, so one split across two reads is still found.
 #[derive(Debug, Default)]
@@ -119,15 +127,11 @@ impl QueryScanner {
         self.len += 1;
         loop {
             let matched = &self.matched[..self.len];
-            if let Some((_, query)) = QUERIES.iter().find(|(pattern, _)| *pattern == matched) {
+            if let Some(query) = exact_query(matched) {
                 self.len = 0;
-                return Some(*query);
+                return Some(query);
             }
-            if self.len == 0
-                || QUERIES
-                    .iter()
-                    .any(|(pattern, _)| pattern.starts_with(matched))
-            {
+            if self.len == 0 || is_query_prefix(matched) {
                 return None;
             }
             // Not a prefix of any query: retry from the next byte, which may start one.
@@ -139,6 +143,41 @@ impl QueryScanner {
         self.matched.copy_within(1..self.len, 0);
         self.len -= 1;
     }
+}
+
+/// The query `bytes` is in full, if it is one.
+fn exact_query(bytes: &[u8]) -> Option<Query> {
+    QUERIES
+        .iter()
+        .find(|(pattern, _)| *pattern == bytes)
+        .map(|(_, query)| *query)
+        .or_else(|| decrqm_mode(bytes).map(Query::Mode))
+}
+
+/// Whether `bytes` could still grow into a query.
+fn is_query_prefix(bytes: &[u8]) -> bool {
+    QUERIES
+        .iter()
+        .any(|(pattern, _)| pattern.starts_with(bytes))
+        || is_decrqm_prefix(bytes)
+}
+
+/// The mode of a whole DECRQM query, `ESC [ ? Ps $ p`.
+fn decrqm_mode(bytes: &[u8]) -> Option<u32> {
+    let digits = bytes.strip_prefix(DECRQM_HEAD)?.strip_suffix(b"$p")?;
+    if digits.is_empty() || digits.len() > MODE_DIGITS || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+/// Whether `bytes` starts a DECRQM query: `ESC [ ?`, up to five digits, then `$p`.
+fn is_decrqm_prefix(bytes: &[u8]) -> bool {
+    let Some(rest) = bytes.strip_prefix(DECRQM_HEAD) else {
+        return DECRQM_HEAD.starts_with(bytes);
+    };
+    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    digits <= MODE_DIGITS && b"$p".starts_with(&rest[digits..])
 }
 
 /// The xterm reply to a colour query: `ESC ] slot ; rgb:RRRR/GGGG/BBBB`, ended as the query was.
@@ -164,13 +203,22 @@ pub(crate) fn colour_reply(slot: u8, st: bool, theme: TerminalTheme) -> Vec<u8> 
 }
 
 /// The service's reply to a capability query, or None for a query another part answers.
-pub(crate) fn capability_reply(query: Query) -> Option<Vec<u8>> {
+pub(crate) fn capability_reply(query: Query, screen: &Screen) -> Option<Vec<u8>> {
     let reply = match query {
         // A VT220 (class 62) with ANSI colour (22); the value is recorded in decision 0036.
         Query::PrimaryDa => "\x1b[?62;22c".to_owned(),
         Query::SecondaryDa => format!("\x1b[>0;{};0c", version_number(env!("CARGO_PKG_VERSION"))),
         Query::Xtversion => format!("\x1bP>|MassOrca {}\x1b\\", env!("CARGO_PKG_VERSION")),
         Query::DeviceStatus => "\x1b[0n".to_owned(),
+        Query::Mode(mode) => {
+            // Pm: 1 when set, 2 when reset, 0 when the mode is not one the screen follows.
+            let pm = match screen.mode_is_set(mode) {
+                Some(true) => 1,
+                Some(false) => 2,
+                None => 0,
+            };
+            format!("\x1b[?{mode};{pm}$y")
+        }
         Query::Cursor | Query::Colour { .. } => return None,
     };
     Some(reply.into_bytes())
@@ -198,8 +246,10 @@ fn leading_number(part: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Query, QueryScanner, TerminalTheme, capability_reply, colour_reply, version_number,
+        DECRQM_HEAD, LONGEST, MODE_DIGITS, QUERIES, Query, QueryScanner, TerminalTheme,
+        capability_reply, colour_reply, version_number,
     };
+    use crate::screen::Screen;
 
     fn scan(scanner: &mut QueryScanner, bytes: &[u8]) -> Vec<Query> {
         bytes
@@ -301,17 +351,46 @@ mod tests {
 
     #[test]
     fn capability_replies_are_only_for_capability_queries() {
+        let screen = Screen::new(80, 24);
         assert_eq!(
-            capability_reply(Query::PrimaryDa).as_deref(),
+            capability_reply(Query::PrimaryDa, &screen).as_deref(),
             Some(b"\x1b[?62;22c".as_slice())
         );
-        assert!(capability_reply(Query::Cursor).is_none());
+        assert!(capability_reply(Query::Cursor, &screen).is_none());
         assert!(
-            capability_reply(Query::Colour {
-                slot: 11,
-                st: false
-            })
+            capability_reply(
+                Query::Colour {
+                    slot: 11,
+                    st: false
+                },
+                &screen
+            )
             .is_none()
         );
+    }
+
+    #[test]
+    fn finds_decrqm_queries_of_any_mode() {
+        let mut scanner = QueryScanner::default();
+        assert_eq!(
+            scan(&mut scanner, b"\x1b[?1$p\x1b[?2004$p"),
+            [Query::Mode(1), Query::Mode(2004)]
+        );
+        assert_eq!(scan(&mut scanner, b"\x1b[?12345$p"), [Query::Mode(12345)]);
+        // Six digits, a missing `p`, and a private sequence that is not a DECRQM are not queries.
+        assert!(scan(&mut scanner, b"\x1b[?123456$p\x1b[?1$x\x1b[?25h").is_empty());
+    }
+
+    #[test]
+    fn a_decrqm_query_split_across_reads_is_found() {
+        let mut scanner = QueryScanner::default();
+        assert!(scan(&mut scanner, b"out\x1b[?20").is_empty());
+        assert_eq!(scan(&mut scanner, b"04$p"), [Query::Mode(2004)]);
+    }
+
+    #[test]
+    fn every_query_fits_the_scanner_window() {
+        assert!(QUERIES.iter().all(|(pattern, _)| pattern.len() <= LONGEST));
+        assert!(DECRQM_HEAD.len() + MODE_DIGITS + b"$p".len() <= LONGEST);
     }
 }
