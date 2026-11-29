@@ -56,6 +56,7 @@ async fn welcome_offers_the_registered_capabilities() {
             capabilities::EXTENSION_POINTS,
             capabilities::EXTENSIONS_LOG,
             capabilities::EXTENSIONS_PROGRAMS,
+            capabilities::EXTENSIONS_REINSTALL,
             capabilities::EXTENSIONS_ROLLBACK,
             capabilities::EXTENSIONS,
             capabilities::GIT_PROJECT_BRANCHES,

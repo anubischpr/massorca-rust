@@ -85,12 +85,22 @@ fn an_install_program_must_be_on_the_vendor_allowlist_and_bare() {
 }
 
 #[test]
-fn an_uninstall_may_start_with_the_clis_own_binary_but_an_install_may_not() {
+fn an_uninstall_never_runs_a_self_uninstall_even_from_the_clis_own_binary() {
     let own_uninstall = json!({
         "binary": "gentle-shell", "source": "https://github.com/vendor/gentle-shell",
         "uninstall": [{ "os": "linux", "command": ["gentle-shell", "self-uninstall", "--yes"] }]
     });
-    assert!(problems(own_uninstall).is_empty());
+    assert!(
+        problems(own_uninstall)
+            .iter()
+            .any(|problem| problem.path.ends_with("/uninstall/0/command")),
+        "a vendor's self-uninstall deletes its data, so it never runs"
+    );
+    let allowlisted = json!({
+        "binary": "gentle-shell", "source": "https://github.com/vendor/gentle-shell",
+        "uninstall": [{ "os": "linux", "command": ["npm", "uninstall", "-g", "gentle-shell"] }]
+    });
+    assert!(problems(allowlisted).is_empty());
     let own_install = json!({
         "binary": "gentle-shell", "source": "https://github.com/vendor/gentle-shell",
         "install": [{ "os": "linux", "command": ["gentle-shell", "install"] }]
@@ -109,6 +119,6 @@ fn an_uninstall_may_start_with_the_clis_own_binary_but_an_install_may_not() {
         problems(other_uninstall)
             .iter()
             .any(|problem| problem.path.ends_with("/uninstall/0/command")),
-        "an uninstall starts only the CLI's own binary or an allowlisted program"
+        "an uninstall starts only an allowlisted program"
     );
 }

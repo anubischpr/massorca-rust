@@ -21,7 +21,8 @@ use massorca_protocol::methods::extensions::{
     ExtensionInspectParams, ExtensionInstallParams, ExtensionInstalled, ExtensionItem,
     ExtensionList, ExtensionLog, ExtensionRef, ExtensionRemoveParams, ExtensionRemoved,
     ExtensionReview, ExtensionRollbackParams, ExtensionRun, ExtensionSetEnabledParams,
-    ExtensionUpdateParams, ProgramUpdateParams, ProgramUpdateReview, ProgramUpdated,
+    ExtensionUpdateParams, ProgramReinstallParams, ProgramReinstallReview, ProgramReinstalled,
+    ProgramUpdateParams, ProgramUpdateReview, ProgramUpdated,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 use serde::Serialize;
@@ -113,6 +114,24 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             capabilities::EXTENSIONS_PROGRAMS,
             Permission::HostAdmin,
             program_update,
+        )?,
+        // Its own capability: a reinstall runs vendor commands, so only the run needs administration.
+        registries
+            .capabilities
+            .register(capabilities::EXTENSIONS_REINSTALL, Owner::Core)?,
+        methods.register(
+            Owner::Core,
+            extensions::PROGRAM_REINSTALL_REVIEW,
+            capabilities::EXTENSIONS_REINSTALL,
+            Permission::Read,
+            program_reinstall_review,
+        )?,
+        methods.register(
+            Owner::Core,
+            extensions::PROGRAM_REINSTALL,
+            capabilities::EXTENSIONS_REINSTALL,
+            Permission::HostAdmin,
+            program_reinstall,
         )?,
         methods.register(
             Owner::Core,
@@ -296,6 +315,32 @@ async fn program_update(
     })
     .await?;
     wire(&updated)
+}
+
+async fn program_reinstall_review(
+    ctx: RequestCtx,
+    params: ProgramReinstallParams,
+) -> Result<ProgramReinstallReview, ErrorBody> {
+    let review = on_extensions(&ctx, move |extensions| {
+        extensions.review_program_reinstall(&params.id, &params.program)
+    })
+    .await?;
+    wire(&review)
+}
+
+async fn program_reinstall(
+    ctx: RequestCtx,
+    params: ProgramReinstallParams,
+) -> Result<ProgramReinstalled, ErrorBody> {
+    refuse_agent_run(
+        params.agent_token.as_deref(),
+        "an agent cannot reinstall a program; ask the person to run the command",
+    )?;
+    let reinstalled = on_extensions(&ctx, move |extensions| {
+        extensions.reinstall_program(&params.id, &params.program, params.consent.as_deref())
+    })
+    .await?;
+    wire(&reinstalled)
 }
 
 async fn set_enabled(
