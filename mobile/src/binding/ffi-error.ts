@@ -24,6 +24,8 @@ export function errorCode(error: FfiError): string {
       return 'host_not_found';
     case 'InvalidHostName':
       return 'invalid_host_name';
+    case 'CapabilityMissing':
+      return 'capability_missing';
     case 'Remote':
       return error.code;
     case 'Storage':
@@ -46,8 +48,10 @@ export function isTransient(error: FfiError): boolean {
 }
 
 /** Builds the case for a stable code, so a scripted failure can name only the code. Unknown codes are `Remote`. */
-export function errorFromCode(code: string, message: string): FfiError {
+export function errorFromCode(code: string, message: string, capability: string = ''): FfiError {
   switch (code) {
+    case 'capability_missing':
+      return { tag: 'CapabilityMissing', message, capability };
     case 'unreachable':
       return { tag: 'Unreachable', message };
     case 'identity_mismatch':

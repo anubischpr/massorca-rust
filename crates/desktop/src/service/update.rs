@@ -7,7 +7,7 @@ use std::time::Instant;
 use massorca_client::{ClientError, HostRecord};
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
-    AccountSummary, AgentKind, AgentQueueList, AgentSession, QueuedPrompt,
+    AccountSummary, AgentKind, AgentModels, AgentQueueList, AgentSession, QueuedPrompt,
 };
 use massorca_protocol::methods::chat::{ChatEvent, ChatHistoryPage};
 use massorca_protocol::methods::config::{ConfigValue, DEFAULT_OWNER};
@@ -29,12 +29,16 @@ use super::refusal::Refusal;
 use super::skills::{PlacementAnswer, PlacementOutcome, SkillsRead};
 use super::team_room::{TeamRoomRead, TeamRooms, keep_newest};
 use super::teams::{TeamIds, TeamRecord, TeamsRead};
+use crate::model::agent_models::with_listed_models;
 use crate::model::chat_transcript::ChatTranscript;
 
 /// One change the bridge sends to the UI thread.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// No `Eq`: the usage readings hold `f64` percentages, which the protocol types derive only `PartialEq` for.
+#[derive(Clone, Debug, PartialEq)]
 pub enum StoreUpdate {
     Connection(ConnectionState),
+    /// A run of the automation with this id was recorded, started or ended (`automation.changed`, decision 0125).
+    AutomationChanged(String),
     /// Every project and workspace, after a connect or an overflow. Replaces what was held.
     Resync {
         projects: Vec<Project>,
@@ -62,6 +66,11 @@ pub enum StoreUpdate {
     },
     /// Every agent kind the service declares, after a connect. Replaces what was held.
     AgentKindsResync(Vec<AgentKind>),
+    /// One kind's model listing, as `agent.models` answered it for the kind's active account (decision 0166).
+    AgentModelsRead {
+        kind: String,
+        listing: AgentModels,
+    },
     /// Every session's prompt queue after a connect, or `None` when the service offers no queue. Replaces what was held.
     AgentQueuesResync(Option<Vec<AgentQueueList>>),
     /// One session's prompt queue as the service lists it now.
@@ -72,6 +81,7 @@ pub enum StoreUpdate {
     AgentNoProjectOffered(bool),
     /// Whether the service offers import source detection (`agent-import-detect/1`), read on each connect.
     AgentImportDetectOffered(bool),
+    AutomationDestinationsOffered(bool),
     /// Whether the service offers a model and an effort on `agent.start` (`agent-options/1`), read on each connect.
     AgentOptionsOffered(bool),
     /// Whether the service offers chat sessions (`agent-chat/1`), read on each connect.
@@ -84,6 +94,18 @@ pub enum StoreUpdate {
     WorkspaceUniqueNameOffered(bool),
     /// Whether the service renames a name it chose (`workspace-rename/1`), read on each connect.
     WorkspaceRenameOffered(bool),
+    /// Whether the service registers a project's own checkout as a workspace (`workspace-in-place/1`), read on each connect.
+    WorkspaceInPlaceOffered(bool),
+    /// Whether the service lists a project's local branches without a workspace (`git-project-branches/1`), read on each connect.
+    GitProjectBranchesOffered(bool),
+    /// Whether the service turns a folder project into a git project (`project-init-git/1`), read on each connect.
+    ProjectInitGitOffered(bool),
+    /// Whether the service reports usage (`usage/1`), read on each connect.
+    UsageOffered(bool),
+    /// The usage readings the service holds for this computer, read again after a change; replaces what was held.
+    UsageResync(massorca_protocol::methods::usage::UsageList),
+    /// The developer tools the service reports for this computer, read on connect and after a refresh (`service.tools`).
+    ToolsResync(massorca_protocol::methods::service::ToolList),
     /// Whether the service offers git sync (`git/1`): the Source control panel's Fetch, Pull and Push.
     GitSyncOffered(bool),
     /// Whether the service offers `projects/1`: Remove project and the project's base branch.
@@ -259,7 +281,8 @@ pub struct SecretsState {
 }
 
 /// The projects and workspaces the service reported, and how the link to it stands.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// No `Eq`: it holds the usage readings, whose `f64` percentages derive only `PartialEq`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct StoreState {
     pub connection: ConnectionState,
     pub projects: Vec<Project>,
@@ -270,6 +293,10 @@ pub struct StoreState {
     pub agents: Vec<AgentSession>,
     /// Every agent kind the service declares, built-ins first, as it lists them (`agent.kinds`).
     pub agent_kinds: Vec<AgentKind>,
+    /// The kinds as `agent.kinds` declares them, before the listed models are added to their choices.
+    pub declared_agent_kinds: Vec<AgentKind>,
+    /// Each kind's model listing by kind id, as the last `agent.models` read answered it (decision 0166).
+    pub agent_model_listings: BTreeMap<String, AgentModels>,
     /// True once the first full list arrived, so an empty tree can tell "none" from "not yet".
     pub loaded: bool,
     /// True once the agent session list arrived, so a debug page for sessions waits for it.
@@ -312,6 +339,8 @@ pub struct StoreState {
     pub placement: Option<PlacementAnswer>,
     /// The newest answer that lists the skills MassOrca placed on This computer.
     pub managed: Option<PlacementAnswer>,
+    /// The newest answer that lists the MassOrca skills this build ships, with their state on This computer (SKL-04).
+    pub bundled: Option<PlacementAnswer>,
     /// Each kind's accounts as last listed, by kind id (decision 0059). Ids, labels and states only.
     pub accounts: BTreeMap<String, Result<Vec<AccountSummary>, Refusal>>,
     /// Each session's prompt queue, head first, by session id (decision 0084); a session with none is absent. `None`
@@ -323,6 +352,8 @@ pub struct StoreState {
     pub agent_no_project: bool,
     /// Whether the service offers import source detection (`agent-import-detect/1`); without it the Import folder is typed.
     pub agent_import_detect: bool,
+    /// Whether the service offers automation destinations (`automation-destinations/1`); without it none is sent.
+    pub automation_destinations: bool,
     /// Whether the service offers `model` and `effort` on `agent.start` (`agent-options/1`); without it neither is sent.
     pub agent_options: bool,
     /// Whether the service offers chat sessions (`agent-chat/1`); without it every start page opens on Terminal.
@@ -336,6 +367,20 @@ pub struct StoreState {
     pub workspace_unique_name: bool,
     /// Whether the service renames a name it chose (`workspace-rename/1`); without it a derived name is not marked as renamable.
     pub workspace_rename: bool,
+    /// Whether the service registers a project's own checkout as a workspace (`workspace-in-place/1`); without it the
+    /// "New worktree" switch stays on.
+    pub workspace_in_place: bool,
+    /// Whether the service lists a project's local branches without a workspace (`git-project-branches/1`).
+    pub git_project_branches: bool,
+    /// Whether the service turns a folder project into a git project (`project-init-git/1`), so the No Git warning
+    /// offers Initialize Git.
+    pub project_init_git: bool,
+    /// Whether the service reports usage (`usage/1`); without it the rail says that it needs a newer MassOrca.
+    pub usage_offered: bool,
+    /// The usage this computer's service last reported; `None` until the first read.
+    pub usage: Option<massorca_protocol::methods::usage::UsageList>,
+    /// The developer tools this computer's service last reported; `None` until the first read.
+    pub tools: Option<massorca_protocol::methods::service::ToolList>,
     /// Whether the service offers git sync (`git/1`), so the panel draws Fetch, Pull and Push.
     pub git_sync: bool,
     /// Whether the service offers `projects/1`, so the Project sidebar offers project edits.
@@ -355,6 +400,8 @@ pub struct StoreState {
     /// Workspaces seen created with no session yet, by id, with the kind chosen for each (`None` when the service made
     /// it). In memory only; a session ends the entry, so no placeholder comes back once its session is archived (A97).
     pub awaiting_session: BTreeMap<String, Option<String>>,
+    /// How many `automation.changed` events arrived; the Automations page reads again when it grows (decision 0125).
+    pub automation_changes: u64,
 }
 
 impl Default for StoreState {
@@ -366,6 +413,8 @@ impl Default for StoreState {
             terminals: Vec::new(),
             agents: Vec::new(),
             agent_kinds: Vec::new(),
+            declared_agent_kinds: Vec::new(),
+            agent_model_listings: BTreeMap::new(),
             loaded: false,
             agents_answered: false,
             down_since: None,
@@ -387,17 +436,25 @@ impl Default for StoreState {
             skills: BTreeMap::new(),
             placement: None,
             managed: None,
+            bundled: None,
             accounts: BTreeMap::new(),
             agent_queues: None,
             agent_seen: false,
             agent_no_project: false,
             agent_import_detect: false,
+            automation_destinations: false,
             agent_options: false,
             agent_chat: false,
             agent_fast: false,
             agent_options_live: false,
             workspace_unique_name: false,
             workspace_rename: false,
+            workspace_in_place: false,
+            git_project_branches: false,
+            project_init_git: false,
+            usage_offered: false,
+            usage: None,
+            tools: None,
             git_sync: false,
             project_edits: false,
             agent_archive: false,
@@ -407,11 +464,20 @@ impl Default for StoreState {
             chat_refused: BTreeMap::new(),
             config: Vec::new(),
             awaiting_session: BTreeMap::new(),
+            automation_changes: 0,
         }
     }
 }
 
 impl StoreState {
+    /// The kinds the store holds, each with the models its last listing adds to its choices (decision 0166).
+    fn listed_kinds(&self) -> Vec<AgentKind> {
+        self.declared_agent_kinds
+            .iter()
+            .map(|kind| with_listed_models(kind, self.agent_model_listings.get(&kind.id)))
+            .collect()
+    }
+
     /// Folds one update in. `now` stamps the moment a connected link goes down.
     pub fn apply(&mut self, update: StoreUpdate, now: Instant) {
         match update {
@@ -496,7 +562,14 @@ impl StoreState {
                     queues.remove(&id);
                 }
             }
-            StoreUpdate::AgentKindsResync(kinds) => self.agent_kinds = kinds,
+            StoreUpdate::AgentKindsResync(kinds) => {
+                self.declared_agent_kinds = kinds;
+                self.agent_kinds = self.listed_kinds();
+            }
+            StoreUpdate::AgentModelsRead { kind, listing } => {
+                self.agent_model_listings.insert(kind, listing);
+                self.agent_kinds = self.listed_kinds();
+            }
             StoreUpdate::AgentQueuesResync(queues) => {
                 self.agent_queues = queues.map(|lists| {
                     lists
@@ -509,6 +582,9 @@ impl StoreState {
             StoreUpdate::AgentSeenOffered(offered) => self.agent_seen = offered,
             StoreUpdate::AgentNoProjectOffered(offered) => self.agent_no_project = offered,
             StoreUpdate::AgentImportDetectOffered(offered) => self.agent_import_detect = offered,
+            StoreUpdate::AutomationDestinationsOffered(offered) => {
+                self.automation_destinations = offered;
+            }
             StoreUpdate::AgentOptionsOffered(offered) => self.agent_options = offered,
             StoreUpdate::AgentChatOffered(offered) => self.agent_chat = offered,
             StoreUpdate::AgentFastOffered(offered) => self.agent_fast = offered,
@@ -517,6 +593,12 @@ impl StoreState {
                 self.workspace_unique_name = offered;
             }
             StoreUpdate::WorkspaceRenameOffered(offered) => self.workspace_rename = offered,
+            StoreUpdate::WorkspaceInPlaceOffered(offered) => self.workspace_in_place = offered,
+            StoreUpdate::GitProjectBranchesOffered(offered) => self.git_project_branches = offered,
+            StoreUpdate::ProjectInitGitOffered(offered) => self.project_init_git = offered,
+            StoreUpdate::UsageOffered(offered) => self.usage_offered = offered,
+            StoreUpdate::UsageResync(list) => self.usage = Some(list),
+            StoreUpdate::ToolsResync(list) => self.tools = Some(list),
             StoreUpdate::GitSyncOffered(offered) => self.git_sync = offered,
             StoreUpdate::ProjectEditsOffered(offered) => self.project_edits = offered,
             StoreUpdate::AgentArchiveOffered(offered) => self.agent_archive = offered,
@@ -549,6 +631,9 @@ impl StoreState {
             }
             StoreUpdate::Git(update) => self.apply_git(update),
             StoreUpdate::Teams(read) => self.apply_teams(read),
+            StoreUpdate::AutomationChanged(_) => {
+                self.automation_changes = self.automation_changes.wrapping_add(1);
+            }
             StoreUpdate::TeamRoom(read) => keep_newest(&mut self.team_rooms, read),
             StoreUpdate::Extensions(read) => self.apply_extensions(read),
             StoreUpdate::HostMarketplace(read) => self.apply_host_marketplace(read),
@@ -649,10 +734,11 @@ impl StoreState {
         self.host_listings.insert(read.host.clone(), read);
     }
 
-    /// Keeps the newest placement answer of each slot: a list of placed skills, or any other placement answer.
+    /// Keeps the newest placement answer of each slot: a list of placed or bundled skills, or any other placement answer.
     fn apply_placement(&mut self, answer: PlacementAnswer) {
         let slot = match answer.outcome {
             PlacementOutcome::Managed(_) => &mut self.managed,
+            PlacementOutcome::Bundled(_) => &mut self.bundled,
             _ => &mut self.placement,
         };
         if slot
@@ -1783,6 +1869,17 @@ pub(crate) mod fixtures {
         }
     }
 
+    /// Every `BundledSkill` field at its usual value; tests override the fields they vary.
+    pub fn base_bundled_skill() -> massorca_protocol::methods::skill_bundled::BundledSkill {
+        massorca_protocol::methods::skill_bundled::BundledSkill {
+            name: String::new(),
+            description: String::new(),
+            version: String::new(),
+            state: massorca_protocol::methods::skill_bundled::BundledSkillState::NotPlaced,
+            agents: Vec::new(),
+        }
+    }
+
     /// Every `AccountsImported` field at its usual value; tests override the fields they vary.
     pub fn base_accounts_imported() -> massorca_protocol::methods::agents::AccountsImported {
         massorca_protocol::methods::agents::AccountsImported {
@@ -2181,6 +2278,64 @@ mod tests {
             state.agents.len(),
             1,
             "a resync drops what the service no longer lists"
+        );
+    }
+
+    #[test]
+    fn a_model_listing_adds_the_listed_models_after_the_declared_ones() {
+        use massorca_protocol::methods::agents::{
+            AgentModel, AgentModels, KindModel, KindModelChoice, ModelSource,
+        };
+        let now = Instant::now();
+        let mut kind = agent_kind("claude", "Claude", PackageState::Enabled);
+        kind.model = Some(KindModel {
+            choices: vec![KindModelChoice {
+                id: "opus".into(),
+                label: "Opus".into(),
+                ..crate::service::fixtures::base_kind_model_choice()
+            }],
+        });
+        let mut state = StoreState::default();
+        state.apply(StoreUpdate::AgentKindsResync(vec![kind]), now);
+        let listed = |id: &str, source: ModelSource| AgentModel {
+            id: id.into(),
+            label: id.into(),
+            default: false,
+            efforts: None,
+            source,
+        };
+        state.apply(
+            StoreUpdate::AgentModelsRead {
+                kind: "claude".to_owned(),
+                listing: AgentModels {
+                    models: vec![
+                        listed("opus", ModelSource::Declared),
+                        listed("haiku", ModelSource::Discovered),
+                    ],
+                    fetched_at_ms: Some(1),
+                    error: None,
+                },
+            },
+            now,
+        );
+        let model_ids = |kinds: &[AgentKind]| -> Vec<String> {
+            kinds[0].model.as_ref().map_or_else(Vec::new, |model| {
+                model
+                    .choices
+                    .iter()
+                    .map(|choice| choice.id.clone())
+                    .collect()
+            })
+        };
+        assert_eq!(
+            model_ids(&state.agent_kinds),
+            ["opus", "haiku"],
+            "the listed model follows the declared one"
+        );
+        assert_eq!(
+            model_ids(&state.declared_agent_kinds),
+            ["opus"],
+            "the declared kind keeps what the service declared"
         );
     }
 
@@ -2607,5 +2762,20 @@ mod tests {
         state.apply(answer(3, PlacementOutcome::Managed(Vec::new())), now);
         assert_eq!(state.placement.as_ref().map(|held| held.request), Some(2));
         assert_eq!(state.managed.as_ref().map(|held| held.request), Some(3));
+    }
+
+    #[test]
+    fn a_bundled_list_answer_keeps_its_own_newest_slot() {
+        use crate::service::{PlacementAnswer, PlacementOutcome};
+        let now = Instant::now();
+        let mut state = StoreState::default();
+        let answer =
+            |request, outcome| StoreUpdate::SkillPlacement(PlacementAnswer { request, outcome });
+        state.apply(answer(4, PlacementOutcome::Bundled(Vec::new())), now);
+        state.apply(answer(3, PlacementOutcome::Bundled(Vec::new())), now);
+        state.apply(answer(5, PlacementOutcome::Managed(Vec::new())), now);
+        assert_eq!(state.bundled.as_ref().map(|held| held.request), Some(4));
+        assert_eq!(state.managed.as_ref().map(|held| held.request), Some(5));
+        assert!(state.placement.is_none());
     }
 }

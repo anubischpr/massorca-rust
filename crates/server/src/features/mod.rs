@@ -2,6 +2,7 @@
 
 mod agent_chat;
 mod agent_redaction;
+pub(crate) mod agent_settings;
 mod agents;
 mod automations;
 mod calendar;
@@ -26,7 +27,9 @@ mod script_trust;
 mod secret_params;
 mod secret_refusals;
 mod secrets;
+pub(crate) mod self_update;
 mod service;
+mod skill_bundled;
 mod skill_placement;
 pub(crate) mod skills;
 mod teams;
@@ -39,6 +42,7 @@ mod workspace_domain;
 mod workspace_setup;
 mod workspaces;
 
+pub(crate) use automations::follow_automations;
 pub(crate) use config::{default_workspace_root, stored_terminal_theme};
 pub(crate) use service::info_of;
 pub(crate) use teams::{follow_routines, follow_task_outcomes};
@@ -69,6 +73,7 @@ pub(crate) fn register_core(
     let mut handles = service::register(registries)?;
     handles.extend(events::register(registries)?);
     handles.extend(host::register(registries)?);
+    handles.extend(self_update::register(registries)?);
     handles.extend(usage::register(registries)?);
     handles.extend(tools::register(registries)?);
     handles.extend(config::register(registries)?);
@@ -80,10 +85,12 @@ pub(crate) fn register_core(
     handles.extend(terminal_attach::register(registries)?);
     handles.extend(agents::register(registries)?);
     handles.extend(agent_chat::register(registries)?);
+    handles.extend(agent_settings::register(registries)?);
     handles.extend(extensions::register(registries)?);
     handles.extend(extension_points::register(registries)?);
     handles.extend(skills::register(registries)?);
     handles.extend(skill_placement::register(registries)?);
+    handles.extend(skill_bundled::register(registries)?);
     handles.extend(hosted_services::register(registries)?);
     handles.extend(git::register(registries)?);
     handles.extend(secrets::register(registries)?);

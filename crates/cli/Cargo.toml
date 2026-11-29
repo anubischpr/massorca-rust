@@ -47,6 +47,7 @@ clap.workspace = true
 crossterm.workspace = true
 massorca-client.workspace = true
 massorca-core-remote.workspace = true
+massorca-core-extensions.workspace = true
 massorca-core-terminal.workspace = true
 massorca-net.workspace = true
 massorca-profile.workspace = true
@@ -54,6 +55,7 @@ massorca-protocol.workspace = true
 massorca-server.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
