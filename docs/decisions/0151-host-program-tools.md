@@ -47,6 +47,8 @@ installer commands in the app; its executors and plans were read by name only.
   Update. Update is not offered for paired hosts yet.
 - **CLI.** `massorca extension program-update <id> <program>` prints the command and stops without `--yes` or
   `--consent`. `extension doctor` and `extension show` list host programs.
+- **Reinstall.** A host program is reinstalled with its uninstall, install and verify commands while the package and its
+  data stay: `extensions.program_reinstall_review` and `extensions.program_reinstall` (decision 0155).
 
 ## Alternatives
 

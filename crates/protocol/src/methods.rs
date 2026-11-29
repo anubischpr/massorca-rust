@@ -21,6 +21,7 @@ pub mod projects;
 pub mod secrets;
 pub mod self_update;
 pub mod service;
+pub mod skill_bundled;
 pub mod skill_placement;
 pub mod skills;
 pub mod tasks;

@@ -142,6 +142,7 @@ fn in_place_params(project: &str) -> WorkspaceCreateParams {
         no_setup: false,
         unique_name: false,
         name_generated: false,
+        startup_agent: None,
     }
 }
 

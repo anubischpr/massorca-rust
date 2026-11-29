@@ -310,6 +310,14 @@ The gradient of the Marketplace invocation banner (components/InvocationBanner.m
 | `banner.palette.8` | `#666c42` | `#e2e5c9` | Banner first stop, slot 8 (olive). |
 | `banner.end` | `#686a69` | `#e4e5e4` | Banner second stop when the listing gives one colour or none. |
 
+### 2.12.2 Review status (A100, 2026-11-28)
+
+The merged state of a pull request or merge request (SidebarRow, Review status). There is no violet status colour, and `accent.fg` means selection and focus, so merged gets its own token. It is not in `tokens.json` yet; the session that builds SCM-07 adds it with the generated code. Open, draft and closed use `status.*.fg` and `text.tertiary`.
+
+| Token | Dark | Light | Use |
+|---|---|---|---|
+| `review.merged.fg` | `#c58af9` | `#8a3fb8` | Merged review glyph. 6.9:1 and 5.6:1 dark, 5.2:1 and 4.3:1 light, on `surface.frame` and `fill.selected.frame`. |
+
 ### 2.13 Other tokens
 
 | Token | Dark | Light | Use |

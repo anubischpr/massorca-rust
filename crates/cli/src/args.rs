@@ -326,7 +326,8 @@ pub enum ProjectCommand {
         #[arg(long, conflicts_with = "base")]
         clear: bool,
     },
-    /// Changes a project's icon: `--icon` sets it, `--clear-icon` removes it so the project shows the default one.
+    /// Changes a project's icon: `--icon` sets it, `--clear-icon` removes it so the project shows the default one, and
+    /// `--refresh-icon` detects it again.
     Update {
         /// Project id, name or path.
         project: String,
@@ -334,13 +335,16 @@ pub enum ProjectCommand {
         #[arg(
             long,
             value_name = "ICON",
-            conflicts_with = "clear_icon",
-            required_unless_present = "clear_icon"
+            conflicts_with_all = ["clear_icon", "refresh_icon"],
+            required_unless_present_any = ["clear_icon", "refresh_icon"]
         )]
         icon: Option<String>,
         /// Removes the icon, so the project shows the default one.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "refresh_icon")]
         clear_icon: bool,
+        /// Detects the icon again: the repository's files, then its GitHub owner's avatar. An icon the owner set is kept.
+        #[arg(long)]
+        refresh_icon: bool,
     },
     /// Turns a folder project into a git project: `git init` and an empty first commit in its folder. Its folder workspaces stay.
     InitGit {
@@ -394,7 +398,7 @@ pub struct ProjectAddArgs {
 pub enum WorkspaceCommand {
     /// Creates a worktree on a new branch (git project), or registers a folder (folder project). With `--in-place`,
     /// registers the project's own checkout instead (decision 0112).
-    Create(WorkspaceCreateArgs),
+    Create(Box<WorkspaceCreateArgs>),
     /// Lists every workspace, or only those of one project.
     List(WorkspaceListArgs),
     /// Shows one workspace, selected by id, name or path.
@@ -511,6 +515,31 @@ pub struct WorkspaceCreateArgs {
     /// `--existing-branch`, `--refresh-base`, `--path`, `--unique` or `--name-generated`.
     #[arg(long)]
     pub in_place: bool,
+    /// Starts this agent kind in the new workspace in the same call, once it exists. A start that fails keeps the
+    /// workspace and is reported; the options below need it (decision 0175).
+    #[arg(long, value_name = "KIND")]
+    pub agent: Option<String>,
+    /// The first prompt of `--agent`, at most 8 KiB.
+    #[arg(long, value_name = "TEXT", requires = "agent")]
+    pub prompt: Option<String>,
+    /// Starts `--agent` as a structured chat (`agent.chat.start`) instead of in a terminal.
+    #[arg(long, requires = "agent")]
+    pub chat: bool,
+    /// The account `--agent` uses, instead of the project's choice or the kind's active account.
+    #[arg(long, value_name = "ACCOUNT", requires = "agent")]
+    pub account: Option<String>,
+    /// The model `--agent` runs, passed to the kind's model flag.
+    #[arg(long, value_name = "MODEL", requires = "agent")]
+    pub model: Option<String>,
+    /// The permission mode of `--agent`, one the kind lists in `agent kinds`; the kind's default otherwise.
+    #[arg(long, value_name = "MODE", requires = "agent")]
+    pub mode: Option<String>,
+    /// The reasoning effort of `--agent`, passed to the kind's effort flag.
+    #[arg(long, value_name = "EFFORT", requires = "agent")]
+    pub effort: Option<String>,
+    /// Fast mode for `--agent`: passed to the settings the kind declares for it.
+    #[arg(long, requires = "agent")]
+    pub fast: bool,
 }
 
 #[derive(Debug, Args)]
