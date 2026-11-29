@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Role, SharedString,
-    Styled, WeakEntity, div, prelude::*, px,
+    AnyElement, App, Div, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Role,
+    SharedString, Styled, WeakEntity, div, prelude::*, px,
 };
 use massorca_ui::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
 use massorca_ui::components::popover::{Popover, PopoverPlacement, PopoverVariant, PopoverWidth};
@@ -254,7 +254,9 @@ fn windows_section(
         .collect();
     let more = usage.windows.len().saturating_sub(MAX_BARS);
     if more > 0 {
-        blocks.push(caption(format!("{more} more on the usage page"), theme).into_any_element());
+        let more_caption = caption(format!("{more} more on the usage page"), theme)
+            .debug_selector(|| "usage-more".to_owned());
+        blocks.push(more_caption.into_any_element());
     }
     blocks
 }
@@ -436,7 +438,7 @@ fn usage_text(text: String, theme: &Theme) -> impl IntoElement {
 }
 
 /// A caption in `caption` `text.tertiary`.
-fn caption(text: String, theme: &Theme) -> impl IntoElement {
+fn caption(text: String, theme: &Theme) -> Div {
     div()
         .text_style(TYPE_CAPTION)
         .text_color(theme.palette.text.tertiary)

@@ -6,7 +6,7 @@ use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, point, 
 use massorca_protocol::methods::usage::{
     AccountUsage, UsageList, UsageState, UsageWindow, WindowKind,
 };
-use massorca_ui::tokens::{DURATION_BASE, DURATION_TOOLTIP_DELAY};
+use massorca_ui::tokens::{DURATION_BASE, DURATION_TOOLTIP_DELAY, SPACE_3};
 
 use super::service_tests::{Rig, click, draw, rig};
 use crate::model::usage::now_ms;
@@ -235,4 +235,19 @@ fn a_loading_window_has_a_96_px_label_a_full_bar_and_a_120_px_reset(cx: &mut Tes
         bar.size.width, window.size.width,
         "the bar fills the window's width"
     );
+}
+
+#[gpui::test]
+fn the_more_caption_sits_12_px_below_the_last_window_shown(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let mut claude = reading("claude", "a-1", "work", 62.0);
+    claude
+        .windows
+        .extend((0..4).map(|_| UsageWindow::new(WindowKind::Weekly)));
+    offer_usage(&rig, cx, true, Some(UsageList::on(vec![claude])));
+    open_first_popover(cx);
+    let last = bounds_of(cx, "usage-window-0-3");
+    let more = bounds_of(cx, "usage-more");
+    let gap = f32::from(more.origin.y) - f32::from(last.origin.y + last.size.height);
+    assert_eq!(gap, SPACE_3, "the caption sits 12 px below the last window");
 }
