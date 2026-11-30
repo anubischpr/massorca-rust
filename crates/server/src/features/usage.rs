@@ -31,6 +31,7 @@ use crate::shutdown::ShutdownSignal;
 use crate::store_blocking;
 
 mod claude_api;
+mod codex_api;
 mod official;
 
 /// How often an account is read when its last read worked.

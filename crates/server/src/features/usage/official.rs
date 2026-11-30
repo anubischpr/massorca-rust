@@ -14,7 +14,7 @@ use massorca_core_agents::vendor_endpoint::{self, CheckedUrl};
 use ureq::Agent;
 use zeroize::Zeroizing;
 
-use super::{Reading, claude_api};
+use super::{Reading, claude_api, codex_api};
 
 /// How long one request may take, from connecting to the last byte of the answer.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -37,6 +37,11 @@ fn endpoint(kind: &str) -> Option<Endpoint> {
             path: "/api/oauth/usage",
             headers: claude_api::headers,
             parse: claude_api::parse,
+        }),
+        "codex" => Some(Endpoint {
+            path: "/backend-api/wham/usage",
+            headers: codex_api::headers,
+            parse: codex_api::parse,
         }),
         _ => None,
     }

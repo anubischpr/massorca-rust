@@ -23,7 +23,7 @@ use serde_json::json;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 
 use super::common::{connect, profile, start, stop, temp_home};
-use super::usage::{CLAUDE, call, insert_account_in, write_fixtures};
+use super::usage::{CLAUDE, CODEX, call, insert_account_in, write_fixtures};
 
 /// Held by every test that sets a vendor override or reads `claude` or `codex` usage.
 static SERIAL: AsyncMutex<()> = AsyncMutex::const_new(());
@@ -33,6 +33,8 @@ pub(super) async fn serial() -> MutexGuard<'static, ()> {
 }
 
 const CLAUDE_TOKEN: &str = "fake-token-claude-usage-5d2a";
+const CODEX_TOKEN: &str = "fake-token-codex-usage-91b4";
+const CODEX_ACCOUNT_ID: &str = "fake-account-id-codex";
 
 /// A fake vendor on a loopback port: it answers each request with the current reply and keeps each request's head.
 struct FakeVendor {
@@ -325,5 +327,99 @@ async fn without_a_fake_origin_a_test_build_reads_the_logs_and_sends_nothing() {
     assert_eq!(claude.state, UsageState::Ok, "{claude:?}");
     assert_eq!(claude.source, UsageSource::LocalLogs);
     assert_eq!(claude.error, None);
+    stop(running).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_account_is_read_from_its_official_endpoint_with_its_account_id() {
+    let _serial = serial().await;
+    let answer = json!({
+        "plan_type": "plus",
+        "rate_limit": {
+            "primary_window": { "used_percent": 104.0, "limit_window_seconds": 604_800, "reset_at": 1_796_000_000 },
+            "secondary_window": { "used_percent": 12.5, "limit_window_seconds": 18_000, "reset_at": 1_795_964_400 }
+        },
+        "rate_limit_reset_credits": { "available_count": 0 }
+    });
+    let vendor = FakeVendor::start(reply("200 OK", &answer.to_string()));
+    let _fake = test_hooks::override_origin("codex", &vendor.origin);
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    insert_account_in(home.path(), "codex", CODEX, 1, "signed_in");
+    let file = json!({ "tokens": {
+        "access_token": CODEX_TOKEN, "refresh_token": "fake-refresh", "account_id": CODEX_ACCOUNT_ID
+    } });
+    write_credential(home.path(), "codex", CODEX, "auth.json", &file.to_string());
+
+    let codex = refresh_one(&client).await;
+    assert_eq!(codex.state, UsageState::Ok, "{codex:?}");
+    assert_eq!(codex.source, UsageSource::OfficialApi);
+    assert_eq!(codex.plan.as_deref(), Some("plus"));
+    assert_eq!(codex.reset_credits_available, Some(0), "zero is an answer");
+    let windows: Vec<_> = codex
+        .windows
+        .iter()
+        .map(|window| (window.window, window.window_minutes, window.used_percent))
+        .collect();
+    assert_eq!(
+        windows,
+        [
+            (WindowKind::Session, Some(300), Some(12.5)),
+            (WindowKind::Weekly, Some(10_080), Some(104.0)),
+        ],
+        "classed by length, not by position"
+    );
+    assert_eq!(codex.windows[0].resets_at_ms, Some(1_795_964_400_000));
+
+    let requests = vendor.requests_with(CODEX_TOKEN);
+    assert_eq!(requests.len(), 1, "one request: {requests:?}");
+    let head = &requests[0];
+    assert!(
+        head.starts_with("get /backend-api/wham/usage http/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.contains(&format!("chatgpt-account-id: {CODEX_ACCOUNT_ID}\r\n")),
+        "{head}"
+    );
+    assert!(head.contains("user-agent: codex-cli\r\n"), "{head}");
+    assert!(
+        !head.contains("fake-refresh"),
+        "only the access token is sent"
+    );
+    stop(running).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_answer_without_a_plan_type_falls_back_to_the_logs() {
+    let _serial = serial().await;
+    let vendor = FakeVendor::start(reply("200 OK", r#"{"rate_limit":{}}"#));
+    let _fake = test_hooks::override_origin("codex", &vendor.origin);
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    insert_account_in(home.path(), "codex", CODEX, 1, "signed_in");
+    write_fixtures(home.path());
+    let file = json!({ "tokens": { "access_token": CODEX_TOKEN } });
+    write_credential(home.path(), "codex", CODEX, "auth.json", &file.to_string());
+
+    let codex = refresh_one(&client).await;
+    assert_eq!(codex.state, UsageState::Error, "{codex:?}");
+    assert_eq!(codex.source, UsageSource::LocalLogs);
+    assert_eq!(
+        codex.windows[0].used_percent,
+        Some(40.0),
+        "the logs' reading"
+    );
+    assert_eq!(codex.plan, None);
+    let error = codex.error.as_deref().expect("an error");
+    assert!(!error.contains(CODEX_TOKEN), "{error}");
+    let requests = vendor.requests_with(CODEX_TOKEN);
+    assert_eq!(requests.len(), 1);
+    assert!(
+        !requests[0].contains("chatgpt-account-id"),
+        "no account id, no header"
+    );
     stop(running).await;
 }
