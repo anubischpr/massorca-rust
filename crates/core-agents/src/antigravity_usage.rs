@@ -5,6 +5,147 @@
 //! (verified on agy 1.2.11). Older builds send `/usage` to the model as a prompt, which is a billed turn, so the read
 //! checks a version floor first and latches a version that billed a turn.
 
+mod command;
 pub mod failure;
+mod latch;
 pub mod reading;
+mod run;
 pub mod version;
+
+use std::io;
+use std::path::Path;
+
+use massorca_core_store::now_ms;
+use massorca_protocol::methods::usage::UsageWindow;
+
+use command::{RETRY_PAUSE, USAGE_ARGS, USAGE_TIMEOUT, VERSION_ARGS, VERSION_TIMEOUT};
+use failure::Cause;
+use reading::{shows_model_turn, windows_from_stdout};
+use run::{AgyRun, AgyRunner, SystemRunner};
+use version::AgyVersion;
+
+pub use command::{AgyProgram, RefusedProgram};
+
+/// What one read of the Antigravity usage found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UsageOutcome {
+    /// agy answered with the quota: its windows, read at `observed_at_ms`.
+    Reading {
+        windows: Vec<UsageWindow>,
+        observed_at_ms: i64,
+    },
+    /// No agy program starts at the path.
+    NotInstalled,
+    /// agy is below [`version::MIN_VERSION`], prints no readable version, or its version latched a billed turn before,
+    /// so `/usage` was not run. `version` is the version agy printed, when it printed one.
+    UpdateRequired { version: Option<String> },
+    /// No account is signed in to agy.
+    SignedOut,
+    /// agy ran `/usage` as a model turn, which spent quota; this version is latched now.
+    Billed { version: String },
+    /// The read failed, for a reason with a fixed message.
+    Failed(FailureReason),
+}
+
+/// Why a read failed. Each reason has one fixed message, which never carries agy's output or a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureReason {
+    /// agy could not be started.
+    CouldNotStart,
+    /// The usage read was still running at its time limit, after its one retry.
+    TimedOut,
+    /// The account is signed in but has no Antigravity subscription.
+    NoSubscription,
+    /// The account's quota is used up for now.
+    RateLimited,
+    /// The Antigravity service failed.
+    ServerError,
+    /// agy answered, but with no quota reading and no known cause.
+    NoReading,
+}
+
+impl FailureReason {
+    /// The fixed text for this reason.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::CouldNotStart => "Antigravity usage is not available: the CLI could not start.",
+            Self::TimedOut => "Antigravity usage is not available: the CLI timed out.",
+            Self::NoSubscription => "No Antigravity subscription, so usage is not available.",
+            Self::RateLimited => "Antigravity usage is rate limited for this account.",
+            Self::ServerError => "Antigravity usage is not available: the service failed.",
+            Self::NoReading => "Antigravity usage is not available: no quota was reported.",
+        }
+    }
+}
+
+/// Reads the Antigravity usage through `program`, with `latch` the file that records the versions that billed a turn.
+/// The read blocks for up to about 70 seconds, so call it off the async runtime.
+pub fn read_usage(program: &AgyProgram, latch: &Path) -> UsageOutcome {
+    run::gated(|| read_with(&SystemRunner, program, latch))
+}
+
+/// The read with `runner` standing in for agy. The caller holds the gate.
+fn read_with(runner: &dyn AgyRunner, program: &AgyProgram, latch: &Path) -> UsageOutcome {
+    let probe = match runner.run(program.path(), VERSION_ARGS, VERSION_TIMEOUT) {
+        Ok(run) => run,
+        Err(error) => return start_failure(&error),
+    };
+    let Some(version) = probe
+        .succeeded()
+        .then(|| AgyVersion::read(&probe.stdout, &probe.stderr))
+        .flatten()
+    else {
+        return UsageOutcome::UpdateRequired { version: None };
+    };
+    let label = version.label().to_owned();
+    if !version.reaches_floor() || latch::load(latch).contains(&label) {
+        return UsageOutcome::UpdateRequired {
+            version: Some(label),
+        };
+    }
+    let usage = match usage_run(runner, program) {
+        Ok(run) => run,
+        Err(error) => return start_failure(&error),
+    };
+    if usage.timed_out {
+        return UsageOutcome::Failed(FailureReason::TimedOut);
+    }
+    if let Some(windows) = windows_from_stdout(&usage.stdout) {
+        return UsageOutcome::Reading {
+            windows,
+            observed_at_ms: now_ms(),
+        };
+    }
+    if shows_model_turn(&usage.stdout) {
+        if let Err(error) = latch::record(latch, &label) {
+            tracing::warn!(%error, "could not record a billed agy version");
+        }
+        return UsageOutcome::Billed { version: label };
+    }
+    match failure::classify(&usage.stdout, &usage.stderr) {
+        Some(Cause::SignedOut) => UsageOutcome::SignedOut,
+        Some(Cause::NoSubscription) => UsageOutcome::Failed(FailureReason::NoSubscription),
+        Some(Cause::RateLimited) => UsageOutcome::Failed(FailureReason::RateLimited),
+        Some(Cause::ServerError) => UsageOutcome::Failed(FailureReason::ServerError),
+        None => UsageOutcome::Failed(FailureReason::NoReading),
+    }
+}
+
+/// The outcome of a program that did not start: none at the path, or any other start failure.
+fn start_failure(error: &io::Error) -> UsageOutcome {
+    if error.kind() == io::ErrorKind::NotFound {
+        UsageOutcome::NotInstalled
+    } else {
+        UsageOutcome::Failed(FailureReason::CouldNotStart)
+    }
+}
+
+/// One usage read, retried once after a pause when the first one timed out.
+fn usage_run(runner: &dyn AgyRunner, program: &AgyProgram) -> io::Result<AgyRun> {
+    let run = runner.run(program.path(), USAGE_ARGS, USAGE_TIMEOUT)?;
+    if !run.timed_out {
+        return Ok(run);
+    }
+    runner.pause(RETRY_PAUSE);
+    runner.run(program.path(), USAGE_ARGS, USAGE_TIMEOUT)
+}

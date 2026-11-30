@@ -963,11 +963,12 @@ pub(crate) struct CappedRun {
     /// Whether the program was still running at its time limit, and was stopped there.
     pub(crate) timed_out: bool,
     pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
 }
 
-/// Runs `command` for at most `timeout`, with `stdin` written to it when set, and reads its stdout to `limit` bytes.
-/// The process tree is stopped before this returns; stdout a process outside the tree still holds is read for a short
-/// grace only.
+/// Runs `command` for at most `timeout`, with `stdin` written to it when set, and reads each output stream to `limit`
+/// bytes. The process tree is stopped before this returns; output a process outside the tree still holds is read for a
+/// short grace only.
 pub(crate) fn run_capped(
     command: &mut Command,
     stdin: Option<&str>,
@@ -992,14 +993,14 @@ pub(crate) fn run_capped(
         });
     }
     let stdout = read_capped(child.stdout.take(), limit);
-    // Drained, so a program that writes to stderr cannot block on a full pipe.
-    drop(read_capped(child.stderr.take(), limit));
+    let stderr = read_capped(child.stderr.take(), limit);
     let exit = wait_until(&mut child, timeout);
     tree.stop();
     Ok(CappedRun {
         exit: exit.flatten(),
         timed_out: exit.is_none(),
         stdout: stdout.recv_timeout(OUTPUT_GRACE).unwrap_or_default(),
+        stderr: stderr.recv_timeout(OUTPUT_GRACE).unwrap_or_default(),
     })
 }
 
