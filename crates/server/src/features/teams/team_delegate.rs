@@ -92,7 +92,7 @@ async fn delegate(ctx: RequestCtx, params: TeamDelegateParams) -> Result<TeamDel
 }
 
 /// A bot's run on its own connection delegates as itself (decision 0191). The child keeps the parent's project or gets
-/// none, and starts without the vault, so nothing else is scoped here; the owner's client may name any run.
+/// none, starts without the vault, and [`plan_child`] checks where it runs; the owner's client may name any run.
 fn delegates_as_itself(principal: &Principal, session: Option<&str>) -> Result<(), ErrorBody> {
     match principal.run() {
         Some(run) if session != Some(&*run.session) => Err(ErrorBody::new(
@@ -145,41 +145,7 @@ fn delegate_task(
     changes: &mut Changes,
 ) -> Result<TeamDelegated, ErrorBody> {
     let (parent, caller) = caller(store, agents, &params)?;
-    let text = non_blank(&params.text, "the task text")?;
-    let parent_team = selectors::team(store, &parent.team_id)?;
-    let team = match optional_text(params.team.clone()) {
-        Some(selector) => selectors::team(store, &selector)?,
-        None => parent_team,
-    };
-    stays_in_team(principal, &parent.team_id, &team.id)?;
-    let (bot, picked) = match optional_text(params.bot.clone()) {
-        Some(selector) => (selectors::bot(store, &team, &selector)?, false),
-        None => (pick_teammate(store, &team, &caller, &text)?, true),
-    };
-    if bot.id == caller.id && team.id == caller.team_id {
-        return Err(ErrorBody::new(
-            codes::TEAM_DELEGATE_SELF,
-            "a bot never delegates to itself; name a teammate with bot",
-        ));
-    }
-    check_reads(params.read_only, &parent.team_id, &team.id)?;
-    ensure_depth(store, &parent.id)?;
-    // A writing child keeps the parent's project, so it gets that project's own worktree. A read-only child shares
-    // the parent's workspace instead. A project of another team is never linked.
-    let project = (!params.read_only && team.id == parent.team_id)
-        .then(|| parent.project_id.clone())
-        .flatten();
-    let child = new_task_row(
-        store,
-        TaskCreateParams {
-            team: team.id.clone(),
-            title: title_of(&text)?,
-            body: Some(text),
-            bot: Some(bot.id.clone()),
-            project,
-            origin: None,
-        },
-    )?;
+    let (child, picked) = plan_child(store, principal, &params, &parent, &caller)?;
     // Stored with its link in one transaction. A repeated request from this parent returns the child it made first.
     let request_id = optional_text(params.request_id.clone());
     let repeated = {
@@ -223,6 +189,57 @@ fn delegate_task(
         parent: parent.id,
         picked,
     })
+}
+
+/// The child task `caller`'s run asks for under `parent`, checked but not yet stored, and whether competence picked its
+/// bot. A writing child runs in its project's worktree or its team's folder, which must lie in a run's scope before
+/// anything is stored or made (decision 0191, G-c); a read-only child shares the parent's own workspace.
+pub(super) fn plan_child(
+    store: &Store,
+    principal: &Principal,
+    params: &TeamDelegateParams,
+    parent: &TaskRow,
+    caller: &BotRow,
+) -> Result<(TaskRow, bool), ErrorBody> {
+    let text = non_blank(&params.text, "the task text")?;
+    let parent_team = selectors::team(store, &parent.team_id)?;
+    let team = match optional_text(params.team.clone()) {
+        Some(selector) => selectors::team(store, &selector)?,
+        None => parent_team,
+    };
+    stays_in_team(principal, &parent.team_id, &team.id)?;
+    let (bot, picked) = match optional_text(params.bot.clone()) {
+        Some(selector) => (selectors::bot(store, &team, &selector)?, false),
+        None => (pick_teammate(store, &team, caller, &text)?, true),
+    };
+    if bot.id == caller.id && team.id == caller.team_id {
+        return Err(ErrorBody::new(
+            codes::TEAM_DELEGATE_SELF,
+            "a bot never delegates to itself; name a teammate with bot",
+        ));
+    }
+    check_reads(params.read_only, &parent.team_id, &team.id)?;
+    ensure_depth(store, &parent.id)?;
+    // A writing child keeps the parent's project, so it gets that project's own worktree. A read-only child shares
+    // the parent's workspace instead. A project of another team is never linked.
+    let project = (!params.read_only && team.id == parent.team_id)
+        .then(|| parent.project_id.clone())
+        .flatten();
+    let child = new_task_row(
+        store,
+        TaskCreateParams {
+            team: team.id.clone(),
+            title: title_of(&text)?,
+            body: Some(text),
+            bot: Some(bot.id.clone()),
+            project,
+            origin: None,
+        },
+    )?;
+    if !params.read_only {
+        super::require_task_place_in_scope(store, principal, teams::DELEGATE, &child)?;
+    }
+    Ok((child, picked))
 }
 
 /// A read-only child shares its parent's workspace, so it stays in the parent's team: another team's bot would share a

@@ -2,13 +2,16 @@
 //! as that run; what it starts, opens or changes must lie in the run's scope: its project, or only its own workspace when
 //! that project is a container shared by unrelated work (the conversations project, the Bot teams folder project).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use massorca_protocol::codes;
 use massorca_protocol::methods::workspaces::Workspace;
 use serde_json::json;
 
+use crate::catalog::Catalog;
 use crate::kind::KindDecl;
+use crate::provided_env::{kind_env_names, run_refuses_env_name};
 use crate::sessions::{AgentError, Agents};
 
 /// The live run a connection proved with its token (decision 0191).
@@ -211,6 +214,45 @@ impl Agents {
                 ),
             )),
             _ => Ok(()),
+        }
+    }
+
+    /// Refuses a variable a run sets in its own start's env that redirects a home, a credential, a vendor endpoint or
+    /// config, or names the run (decision 0191, G-b): the fixed core set, and every variable any declared kind names,
+    /// so a run cannot point one kind's CLI at another kind's home either. The owner passes.
+    pub(crate) fn check_caller_env(
+        &self,
+        env: &BTreeMap<String, String>,
+    ) -> Result<(), AgentError> {
+        let Some(run) = self.caller() else {
+            return Ok(());
+        };
+        if env.is_empty() {
+            return Ok(());
+        }
+        let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
+        let declared: Vec<&str> = catalog
+            .entries
+            .iter()
+            .filter_map(|entry| entry.valid())
+            .flat_map(kind_env_names)
+            .collect();
+        match env
+            .keys()
+            .find(|name| run_refuses_env_name(name, declared.iter().copied()))
+        {
+            Some(name) => Err(AgentError::new(
+                codes::REQUEST_INVALID_PARAMS,
+                format!(
+                    concat!(
+                        "agent run {} cannot set {} in its env: a run never redirects a home, a credential, ",
+                        "a vendor endpoint or config, or sets a MASSORCA_ variable; leave it out and the run gets the ",
+                        "profile's own, or ask the owner to start it from their own client"
+                    ),
+                    run.session, name
+                ),
+            )),
+            None => Ok(()),
         }
     }
 }
