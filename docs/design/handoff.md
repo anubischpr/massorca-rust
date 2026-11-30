@@ -51,6 +51,7 @@ Shortcuts are stored as `Mod+K` and shown per OS by the Kbd badge: `Ctrl+K` on W
 | Action | Windows / Linux | macOS | Owner | Notes |
 |---|---|---|---|---|
 | Command palette | Ctrl+K | Cmd+K | Command palette (D-CP-01) | Shell keeps it in a terminal [P12]; K1. |
+| Keyboard shortcuts list | Ctrl+/ (Ctrl+Shift+/ while a terminal has focus) | Cmd+/ | ShortcutList (status bar item) | A108. Ctrl+/ is Ctrl+_ (0x1F, undo) in a terminal, so the terminal keeps it there. |
 | Quick open | Ctrl+P | Cmd+P | Command palette (D-CP-02) | Shell keeps it in a terminal [P12]; K1. |
 | Search in files | Ctrl+Shift+F | Cmd+Shift+F | Command palette (D-CP-03); file tree | Terminal find is not in v1; K3. |
 | Find in pane | Ctrl+F | Cmd+F | Find bar (D-FD-01) | Shell keeps it in a terminal [P12]; K1. Settings search uses Mod+F too; K4. |

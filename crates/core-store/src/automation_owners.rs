@@ -280,6 +280,16 @@ impl Store {
             })?)
     }
 
+    /// Removes an automation's owner row, as a store from before AUTO-08 had none. For tests only.
+    #[cfg(feature = "test-support")]
+    pub fn delete_automation_owner_row(&self, automation_id: &str) -> Result<bool, StoreError> {
+        let removed = self.lock().execute(
+            "DELETE FROM automation_owners WHERE automation_id = ?1",
+            [automation_id],
+        )?;
+        Ok(removed > 0)
+    }
+
     pub fn automation_owner(
         &self,
         automation_id: &str,

@@ -9,6 +9,7 @@ Inventory IDs: D-SH-17 (Work panel empty state with four actions), D-WS-30 (team
 ## Anatomy
 
 - Panel: `surface.raised` fill, `border.default` 1 px, radius `radius.lg` (8 px). Page size: padding `space.8` (32 px). Section size: padding `space.4` (16 px). No shadow.
+- Inline size (A112): for an empty list inside a popover, menu, card or sidebar group, where a panel would be too heavy. No panel and no icon: the title in `body-sm` `text.primary` ("No ports listening"), the sentence in `caption` `text.tertiary`, and an optional link in `body-sm` `accent.fg`; padding `space.2`. The Ports popover, the usage popover and the mention menu's no-match row are this size. Every empty list uses one of the three sizes; none writes its own empty text.
 - Icon (optional): Lucide, `size.icon.lg` (24 px) in `text.secondary`, above the title, `space.2` gap. Decorative: `aria-hidden`.
 - Title: page size `display` (28 / 36 / 600, -0.01em); section size `title-sm` (14 / 20 / 600). Colour `text.primary`. Sentence case, a noun phrase or a plain fact: "No routines yet".
 - Explanation: `body` (13 / 20 / 400), `text.secondary`, one sentence, at most `layout.empty-state.text.max-width` (60 characters) per line, max two lines. Says what the thing is for, or what to do.
