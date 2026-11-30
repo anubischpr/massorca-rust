@@ -28,6 +28,14 @@ MassOrca now records a session's folder as trusted at session start, but only in
 |---|---|---|---|
 | T1 | **A: write trust only into MassOrca account homes.** The owner's own `~/.claude.json`, `~/.codex/config.toml` and Antigravity's `~/.gemini/antigravity-cli/settings.json` are never edited. | **B: also edit the owner's real vendor home**, with the same limits: only the exact folder, only at session start, additive and idempotent, a store that does not parse left untouched, atomic write. | Sessions without an account, and Antigravity sessions, stop asking to trust the folder. MassOrca then edits the owner's own data outside the project, including a file the vendor CLI may be writing at the same moment. Antigravity also needs its folder spelling confirmed, since its documentation names only the `trustedWorkspaces` key. |
 
+## Conference room sends (2026-11-30)
+
+The owner's rule "the app starts nothing by itself on send" covers a mention inside a chat with one agent: the receiving agent reads it and starts any child session itself.
+
+| # | Decision taken | Alternative | What changes with the alternative |
+|---|---|---|---|
+| R1 | **A line sent in a team's Conference room still starts the addressed bot's session.** The room is addressed to the team's bots, so sending there is the request to run. | The room only posts the line, and a bot runs only when a person or an agent starts it. | Room lines stop starting work; every bot run needs a second action. |
+
 ## Smaller decisions (confirm in one pass)
 
 Navigation and pages
