@@ -27,12 +27,14 @@ Contents: 1 Principles, 2 Colour, 3 Typography, 4 Spacing, sizing, radius, eleva
    | Operation | Component |
    |---|---|
    | Agent, model and effort | Model picker (X-AG-02): the trigger chip in composers, the field trigger in forms (ModelPicker.md) |
-   | Permission or access mode | The access chip's Menu of the agent's access modes (Composer.md); a form uses the same Menu from a field trigger |
-   | Host, project and worktree | The placement bar buttons (Composer.md); a form uses Picker (X-PK-01) with the same rows |
+   | Permission or access mode | The composer's access chip and its Menu of the agent's access modes (Composer.md). It is the only place a session's mode is set: no session header, toolbar or panel draws a second "Mode" select (A112). A form that sets a default mode uses the same Menu from a field trigger |
+   | Host, project, worktree, folder and branch | Picker (X-PK-01, A112) everywhere: the placement bar buttons are Picker triggers (borderless), forms use the Picker field trigger. Its None row, row notes and footer actions cover "No project", paths and "Browse folders…" |
    | Account | Picker (X-PK-01), account list |
-   | Branch, base ref, folder | Picker (X-PK-01) |
+   | Base ref, parent workspace | Picker (X-PK-01) |
+   | Row actions | Menu (context variant, Menu.md), opened from the row's "More actions" IconButton, right-click, Shift+F10 or the Menu key; never a hand-built popover (A112) |
+   | Nothing to show yet | EmptyState (page, section or inline size, A112); never hand-written empty text |
    | Mentions | The composer mention menu and inline chips (X-CH-09, A107) |
-   | Confirm, destructive confirm | Dialog (X-DLG-01) |
+   | Confirm, destructive confirm | Dialog (X-DLG-01) with the caller's title, body text, optional option checkbox and loss list (A112); never a dialog built for one flow |
    | Install and permission review | PermissionReview (D-EX-02) |
    | Keys and commands reference | ShortcutList (A108) |
 
@@ -618,6 +620,16 @@ Shadow values are `offset-x offset-y blur spread colour`. They map one to one to
 ### 4.6 Iconography
 
 Item marks before kind icons: principle 9 (A110). The glyph rules below are for interface icons, not for the marks of tools, agents, providers, skills, projects and extensions.
+
+Marks in use (A111):
+
+| Item | Mark | Source | Drawn |
+|---|---|---|---|
+| MassOrca app (title bar, start page, about) | the pink rose | `crates/ui/assets/brand/massorca-logo.svg` (A26) | full colour |
+| Bundled `massorca` skill (Marketplace card, skills lists) | the same rose outline, single ink | `crates/ui/assets/brand/massorca-logo.svg` with its fill replaced by `currentColor`, shipped as the skill's `listing.logo` | `text.primary`, so it never reads as Gentle Shell |
+| Gentle Shell (agent) | its full-colour rose | the Gentle Shell agent package (AgentIcon) | full colour, as supplied |
+| GitHub, GitLab, Linear, Jira (Services rows, task sources, provider sections) | each service's own logo | the provider package's `listing.logo`, an SVG from the service's published brand assets | single ink in `text.primary` at 16 px, as the review glyphs; never recoloured to the service's brand colour |
+| A self-hosted or custom service with no mark (a plain server URL) | the kind icon `server` | Lucide | `text.secondary`, the fallback of principle 9 |
 
 - **One set: Lucide** (ISC licence), 24 by 24 grid, outline only, round caps and joins. Icons are bundled as SVG; GPUI draws them as SVG paths, React Native through `react-native-svg`. No second icon set, no emoji as icons, no filled variants. Exceptions: agent and provider brand marks (supplied as assets, see below) and the status glyphs in 2.7 and 2.8 (drawn from Lucide shapes plus the spinner arc).
 - **Sizes**: 12 (chevrons and glyphs inside badges), 16 (default in controls, rows, tabs), 20 (rail, composer, Android rows), 24 (empty states, Android toolbar, page headers).

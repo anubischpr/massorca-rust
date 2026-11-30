@@ -23,6 +23,7 @@ pub mod device;
 pub mod error;
 pub mod extension;
 pub mod extension_text;
+pub mod file;
 pub mod git;
 pub mod host;
 pub mod logging;

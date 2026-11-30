@@ -1,11 +1,20 @@
 //! The automation timer driven with an injected clock: one claim per occurrence, the grace window, missed occurrences
-//! recorded and never replayed, and the no-project refusal.
+//! recorded and never replayed, the no-project refusal, and the owner checked again before a recorded run starts.
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use massorca_core_agents::{Agents, AgentsConfig, BuiltInPackages, SearchEnv, VendorSearch};
+use massorca_core_git::Git;
 use massorca_core_store::{
-    AutomationRow, AutomationRunRow, ProjectKind, ProjectRow, Store, new_id, run_state,
+    AutomationRow, AutomationRunRow, OwnerHost, ProjectKind, ProjectRow, Store, new_id, run_state,
 };
+use massorca_core_terminal::shell::EnvSnapshot;
+use massorca_core_terminal::{ManagerConfig, TerminalManager};
+use massorca_core_workspace::Workspaces;
 use massorca_protocol::codes;
 
+use super::super::launch::dispatch;
 use super::tick;
 
 const MINUTE: i64 = 60_000;
@@ -67,7 +76,7 @@ fn check(store: &Store, now: i64) -> Vec<AutomationRunRow> {
         store,
         now,
         &mut |_automation| None,
-        &mut |_automation, run| {
+        &mut |_automation, run, _revision| {
             launched.push(run.clone());
             None
         },
@@ -191,7 +200,7 @@ fn an_automation_that_becomes_an_orphan_after_it_was_read_is_never_claimed() {
                 .unwrap();
             None
         },
-        &mut |_automation, run| {
+        &mut |_automation, run, _revision| {
             launched.push(run.clone());
             None
         },
@@ -208,5 +217,70 @@ fn an_automation_that_becomes_an_orphan_after_it_was_read_is_never_claimed() {
     assert!(
         check(&store, DUE).is_empty(),
         "a later check skips the orphan"
+    );
+}
+
+/// An agent service over `store` that has never started anything.
+fn idle_agents(store: &Store, workspaces: &Arc<Workspaces>, profile: &std::path::Path) -> Agents {
+    Agents::new(AgentsConfig {
+        store: store.clone(),
+        terminals: TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test")),
+        workspaces: Arc::clone(workspaces),
+        profile_dir: profile.to_path_buf(),
+        massorca_bin: PathBuf::from("massorca"),
+        conversations_default: profile.join("Conversations"),
+        env_provider: None,
+        kind_packages: Arc::new(BuiltInPackages),
+        vendor_env: None,
+        vendor_search: VendorSearch::fixed(SearchEnv::current()),
+        kind_settings: None,
+    })
+}
+
+#[test]
+fn a_run_whose_owner_changes_after_its_claim_is_failed_and_starts_nothing() {
+    let (store, id) = store_with(DUE, true);
+    let profile = tempfile::tempdir().unwrap();
+    let workspaces = Arc::new(Workspaces::new(
+        store.clone(),
+        Git::with_binary("git"),
+        profile.path().join("workspaces"),
+    ));
+    let agents = idle_agents(&store, &workspaces, profile.path());
+    let mut launched = 0;
+
+    tick(
+        &store,
+        DUE + 30_000,
+        &mut |_automation| None,
+        &mut |automation, run, revision| {
+            // The owner moves away and back after the claim recorded the run: same host, a later revision.
+            let ssh = OwnerHost::Ssh {
+                target: "build-box".to_owned(),
+                generation: None,
+            };
+            store.set_automation_owner(&automation.id, &ssh).unwrap();
+            store
+                .set_automation_owner(&automation.id, &OwnerHost::ThisHost)
+                .unwrap();
+            launched += 1;
+            dispatch(&store, &agents, &workspaces, automation, run, revision)
+        },
+    )
+    .unwrap();
+
+    assert_eq!(launched, 1);
+    let recorded = runs(&store, &id);
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].state, run_state::DISPATCH_FAILED);
+    assert_eq!(
+        recorded[0].reason_code.as_deref(),
+        Some(codes::AUTOMATION_OWNER_CHANGED)
+    );
+    assert_eq!(recorded[0].session_id, None, "no agent started");
+    assert!(agents.list(None).unwrap().is_empty(), "no agent started");
+    assert!(
+        store.list_workspaces(None).unwrap().is_empty(),
+        "no workspace was made"
     );
 }
