@@ -2,9 +2,9 @@
 
 use serde_json::{Value, json};
 
-use super::CommandDescriptor;
+use crate::commands::CommandDescriptor;
 
-pub(super) fn extension_commands() -> Vec<CommandDescriptor> {
+pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
     vec![
         command(
             "extension.list",

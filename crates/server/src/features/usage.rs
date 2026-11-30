@@ -3,6 +3,8 @@
 //! stays bounded instead: the cache, one read a minute per account, a doubling backoff after a failed read, and no read
 //! at all of an account that is signed out. Reads never fetch.
 
+pub(super) mod commands;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;

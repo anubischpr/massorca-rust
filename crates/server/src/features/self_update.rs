@@ -1,6 +1,8 @@
 //! `host.update_*` (capability `self-update/1`, decision 0132): a `host-admin` client uploads a binary in chunks, the
 //! service checks its length, sha256 and `--version`, swaps it in keeping `.previous`, and asks its supervisor to restart.
 
+pub(super) mod commands;
+
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
