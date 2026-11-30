@@ -218,6 +218,21 @@ impl ModelPicker {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
+        if let (Some(label), PickerView::Agent(agent), true) = (
+            self.state.unset_label(),
+            self.state.view(),
+            self.state.query().is_empty(),
+        ) {
+            // Set apart from the models: shortcuts and favourites count only those.
+            list = list.child(
+                div()
+                    .pb(px(SPACE_1))
+                    .mb(px(SPACE_1))
+                    .border_b_1()
+                    .border_color(p.border.subtle)
+                    .child(self.unset_row(label.clone(), agent, cx)),
+            );
+        }
         if rows.is_empty() {
             list = list.child(self.empty_line(&p, self.empty_copy()));
         }
@@ -383,6 +398,38 @@ impl ModelPicker {
                 }
             }))
             .child("Open Marketplace")
+    }
+
+    /// The row that clears model and level back to the owner's unset choice, on `agent`.
+    fn unset_row(
+        &self,
+        label: SharedString,
+        agent: usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = cx.theme().palette;
+        let current =
+            self.state.choice().model.is_empty() && self.state.current_agent() == Some(agent);
+        let kind = self.state.agents()[agent].kind;
+        div()
+            .id("model-picker-unset")
+            .debug_selector(|| "model-picker-unset".to_owned())
+            .role(Role::ListBoxOption)
+            .aria_label(label.clone())
+            .aria_selected(current)
+            .flex()
+            .items_center()
+            .gap(px(SPACE_2))
+            .h(px(SIZE_CONTROL_COMFORTABLE))
+            .px(px(SPACE_2))
+            .rounded(px(RADIUS_MD))
+            .cursor_pointer()
+            .text_style(if current { TYPE_BODY_STRONG } else { TYPE_BODY })
+            .text_color(p.text.secondary)
+            .hover(move |s| s.bg(p.fill.hover_overlay))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_unset(agent, cx)))
+            .child(AgentIcon::new(kind).size(AgentIconSize::Small))
+            .child(div().flex_1().min_w_0().truncate().child(label))
     }
 
     /// One model row: provider mark, name, a star on hover and the `Mod+n` badge.

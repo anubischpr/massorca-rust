@@ -87,6 +87,12 @@ pub struct PickerState {
     highlight: usize,
     no_agents_installed: bool,
     fast_reason: Option<SharedString>,
+    /// The label of the choice that leaves model and effort to the owner; `None` offers no such choice.
+    unset: Option<SharedString>,
+    /// The agent shown while the model is unset or no agent offers it.
+    agent: Option<usize>,
+    fast_shown: bool,
+    tooltip: Option<SharedString>,
 }
 
 impl PickerState {
@@ -109,7 +115,72 @@ impl PickerState {
             highlight: 0,
             no_agents_installed: false,
             fast_reason: None,
+            unset: None,
+            agent: None,
+            fast_shown: true,
+            tooltip: None,
         }
+    }
+
+    /// Offers a choice that leaves model and effort unset, shown on the trigger as `label`. A model chosen
+    /// afterwards leaves its level unset too, unless the previous level carries over.
+    pub fn with_unset(mut self, label: SharedString) -> Self {
+        self.unset = Some(label);
+        self
+    }
+
+    pub fn unset_label(&self) -> Option<&SharedString> {
+        self.unset.as_ref()
+    }
+
+    /// Hides the Standard or Fast switch, for an owner that sets no speed.
+    pub fn without_fast(mut self) -> Self {
+        self.fast_shown = false;
+        self
+    }
+
+    pub fn fast_shown(&self) -> bool {
+        self.fast_shown
+    }
+
+    /// The trigger's tooltip.
+    pub fn with_tooltip(mut self, tooltip: SharedString) -> Self {
+        self.tooltip = Some(tooltip);
+        self
+    }
+
+    pub fn tooltip(&self) -> Option<&SharedString> {
+        self.tooltip.as_ref()
+    }
+
+    /// Names the agent for a model that is unset or that no agent offers, and opens its list.
+    pub fn set_agent(&mut self, agent: usize) -> bool {
+        if agent >= self.agents.len() {
+            return false;
+        }
+        self.agent = Some(agent);
+        self.select_view(PickerView::Agent(agent));
+        true
+    }
+
+    /// Clears model, level and speed on `agent`; refused when no unset choice is offered.
+    pub fn choose_unset(&mut self, agent: usize) -> bool {
+        if self.unset.is_none() || !self.set_agent(agent) {
+            return false;
+        }
+        self.choice = Choice {
+            model: SharedString::default(),
+            effort: None,
+            fast: false,
+        };
+        true
+    }
+
+    /// The agent of the chosen model, else the agent named for an unset or unoffered model.
+    pub fn current_agent(&self) -> Option<usize> {
+        self.locate(&self.choice.model)
+            .map(|row| row.agent)
+            .or(self.agent)
     }
 
     /// Why Fast is off on every model while the service does not offer it; the Fast segment names it on hover.
@@ -200,8 +271,8 @@ impl PickerState {
 
     /// The agent the chosen model belongs to; the first agent when the model is unknown.
     pub fn current_kind(&self) -> AgentKind {
-        self.locate(&self.choice.model)
-            .and_then(|row| self.agents.get(row.agent))
+        self.current_agent()
+            .and_then(|agent| self.agents.get(agent))
             .or_else(|| self.agents.first())
             .map_or(AgentKind::Unknown, |agent| agent.kind)
     }
@@ -217,7 +288,12 @@ impl PickerState {
     /// model has none.
     pub fn chip_labels(&self) -> (SharedString, Option<SharedString>) {
         let Some(model) = self.current_model() else {
-            return (SharedString::default(), None);
+            let name = match &self.unset {
+                Some(label) if self.choice.model.is_empty() => label.clone(),
+                Some(_) => format!("{} (not offered)", self.choice.model).into(),
+                None => SharedString::default(),
+            };
+            return (name, None);
         };
         let effort = self
             .choice
@@ -317,13 +393,15 @@ impl PickerState {
         } else {
             let carried =
                 kept.and_then(|name| model.efforts.iter().position(|level| *level == name));
-            Some(carried.unwrap_or(model.default_effort.min(model.efforts.len() - 1)))
+            let default = model.default_effort.min(model.efforts.len() - 1);
+            carried.or((self.unset.is_none()).then_some(default))
         };
         self.choice = Choice {
             model: model.id.clone(),
             effort,
             fast: self.choice.fast && model.fast,
         };
+        self.agent = Some(row.agent);
         true
     }
 
@@ -592,5 +670,158 @@ mod tests {
         assert!(!state.no_agents_installed());
         state.set_no_agents_installed(true);
         assert!(state.no_agents_installed());
+    }
+
+    const JOB: &str = "Picked from the job";
+
+    fn unset_on(agent: usize) -> PickerState {
+        let mut state = sample().with_unset(JOB.into());
+        state.choose_unset(agent);
+        state
+    }
+
+    #[test]
+    fn an_unset_choice_shows_its_label_on_the_chosen_agent() {
+        let state = unset_on(1);
+        assert_eq!(state.chip_labels(), (JOB.into(), None));
+        assert_eq!(state.current_agent(), Some(1));
+        assert_eq!(state.current_kind(), AgentKind::Codex);
+        assert_eq!(state.view(), PickerView::Agent(1));
+    }
+
+    #[test]
+    fn choosing_unset_clears_the_model_effort_and_speed_and_keeps_the_agent() {
+        let mut state = sample().with_unset(JOB.into());
+        state.set_fast(true);
+        assert!(state.choose_unset(0));
+        assert_eq!(
+            state.choice(),
+            &Choice {
+                model: SharedString::default(),
+                effort: None,
+                fast: false,
+            }
+        );
+        assert_eq!(state.current_agent(), Some(0));
+    }
+
+    #[test]
+    fn unset_is_refused_without_its_label_or_for_an_unknown_agent() {
+        let mut plain = sample();
+        assert!(!plain.choose_unset(0));
+        assert_eq!(plain.choice().model, "opus");
+        let mut state = sample().with_unset(JOB.into());
+        assert!(!state.choose_unset(9));
+        assert_eq!(state.choice().model, "opus");
+    }
+
+    #[test]
+    fn with_unset_a_new_model_leaves_its_level_to_the_job_unless_one_carries_over() {
+        let mut state = unset_on(0);
+        state.select_model(state.locate("sonnet").unwrap());
+        assert_eq!(state.choice().effort, None);
+        state.select_effort(2);
+        state.select_model(state.locate("opus").unwrap());
+        assert_eq!(state.choice().effort, Some(2));
+        assert_eq!(state.current_agent(), Some(0));
+    }
+
+    #[test]
+    fn a_stored_model_the_agent_no_longer_offers_shows_as_not_offered() {
+        let mut state = PickerState::new(
+            sample().agents().to_vec(),
+            Choice {
+                model: "gpt-old".into(),
+                effort: None,
+                fast: false,
+            },
+        )
+        .with_unset(JOB.into());
+        state.set_agent(1);
+        assert_eq!(state.chip_labels(), ("gpt-old (not offered)".into(), None));
+        assert_eq!(state.current_kind(), AgentKind::Codex);
+        assert!(
+            state
+                .rows()
+                .iter()
+                .all(|row| state.model(*row).is_some_and(|model| model.id != "gpt-old")),
+            "the popover never offers it as a row"
+        );
+        assert_eq!(state.current_model(), None);
+    }
+
+    #[test]
+    fn an_unoffered_model_stays_on_the_chip_until_another_is_chosen() {
+        let mut state = PickerState::new(
+            sample().agents().to_vec(),
+            Choice {
+                model: "gpt-old".into(),
+                effort: None,
+                fast: false,
+            },
+        )
+        .with_unset(JOB.into());
+        state.set_agent(1);
+        state.select_view(PickerView::Agent(0));
+        assert_eq!(state.chip_labels().0, "gpt-old (not offered)");
+        state.select_model(state.locate("gpt").unwrap());
+        assert_eq!(state.chip_labels().0, "GPT-5 Codex");
+    }
+
+    #[test]
+    fn shortcuts_and_favourites_count_only_real_models_beside_the_unset_row() {
+        let mut state = unset_on(0);
+        assert_eq!(state.shortcut_row(1), state.locate("opus"));
+        assert_eq!(state.highlighted_row(), state.locate("opus"));
+        state.toggle_favourite("sonnet");
+        state.select_view(PickerView::Favourites);
+        assert_eq!(state.rows(), vec![state.locate("sonnet").unwrap()]);
+    }
+
+    #[test]
+    fn with_no_options_set_an_empty_choice_reads_as_before() {
+        let state = PickerState::new(
+            sample().agents().to_vec(),
+            Choice {
+                model: SharedString::default(),
+                effort: None,
+                fast: false,
+            },
+        );
+        assert_eq!(state.chip_labels(), (SharedString::default(), None));
+        assert_eq!(state.view(), PickerView::Favourites);
+        assert_eq!(state.current_kind(), AgentKind::Claude);
+        assert!(state.fast_shown());
+        assert_eq!(state.unset_label(), None);
+        assert_eq!(state.tooltip(), None);
+    }
+
+    #[test]
+    fn without_unset_an_unknown_model_keeps_the_empty_chip() {
+        let blank = PickerState::new(
+            sample().agents().to_vec(),
+            Choice {
+                model: "gone".into(),
+                effort: None,
+                fast: false,
+            },
+        );
+        assert_eq!(blank.chip_labels(), (SharedString::default(), None));
+        assert_eq!(blank.current_kind(), AgentKind::Claude);
+    }
+
+    #[test]
+    fn speed_and_tooltip_are_the_owners_choice() {
+        let state = sample();
+        assert!(state.fast_shown());
+        assert_eq!(state.tooltip(), None);
+        let state = sample()
+            .without_fast()
+            .with_tooltip("Agent, model and effort".into());
+        assert!(!state.fast_shown());
+        assert_eq!(
+            state.tooltip(),
+            Some(&SharedString::from("Agent, model and effort"))
+        );
     }
 }
