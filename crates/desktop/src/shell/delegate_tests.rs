@@ -356,7 +356,7 @@ fn the_agent_field_opens_the_picker_on_the_dialog_layer_and_sends_the_chosen_age
     draw(cx);
     click(cx, "model-picker-unset");
     draw(cx);
-    click(cx, "dialog-action");
+    rig.shell.update(cx, |shell, cx| shell.submit_delegate(cx));
 
     let Some(Command::Delegate { params, .. }) = rig.script.next() else {
         panic!("an agent.delegate call was expected");
