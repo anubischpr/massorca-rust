@@ -156,6 +156,20 @@ pub fn is_unread(session: &AgentSession, seen_offered: bool) -> bool {
         })
 }
 
+/// The name an agent has when no kind lists it; empty for `Agent::Unknown`.
+pub fn built_in_agent_name(agent: &Agent) -> &'static str {
+    match agent {
+        Agent::Claude => "Claude",
+        Agent::Codex => "Codex",
+        Agent::Antigravity => "Antigravity",
+        Agent::GentleShell => "Gentle Shell",
+        Agent::Gemini => "Gemini",
+        Agent::OpenCode => "OpenCode",
+        Agent::Cursor => "Cursor",
+        Agent::Unknown => "",
+    }
+}
+
 /// The agent's name as its kind lists it ("Claude"); a kind the store does not list is named by its built-in name, and
 /// an unknown kind by its id.
 fn agent_name(session: &AgentSession, kinds: &[AgentKind]) -> String {
@@ -163,14 +177,8 @@ fn agent_name(session: &AgentSession, kinds: &[AgentKind]) -> String {
         return kind.name.clone();
     }
     match agent_of_kind(&session.kind) {
-        Agent::Claude => "Claude".to_owned(),
-        Agent::Codex => "Codex".to_owned(),
-        Agent::Antigravity => "Antigravity".to_owned(),
-        Agent::GentleShell => "Gentle Shell".to_owned(),
-        Agent::Gemini => "Gemini".to_owned(),
-        Agent::OpenCode => "OpenCode".to_owned(),
-        Agent::Cursor => "Cursor".to_owned(),
         Agent::Unknown => session.kind.clone(),
+        agent => built_in_agent_name(&agent).to_owned(),
     }
 }
 
