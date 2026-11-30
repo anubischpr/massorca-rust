@@ -570,7 +570,7 @@ with `--host`, and not to another profile or home. Elsewhere, `--run` names the 
 | `orchestration task-update <TASK> --status <STATUS> [--request-id <ID>]` | Sets a task's status: `pending`, `ready`, `dispatched`, `completed`, `failed` or `blocked`. Any other word is a usage error (exit 2). |
 | `orchestration request-show <ID>` | Shows whether the mutation with this request id took effect: `applied`, with its method, Run and record, or `unknown`. An unknown id never took effect, so a retry with the same id is safe. |
 | `orchestration reset --scope all\|tasks\|messages [--request-id <ID>]` | Clears one scope. `all` clears every Run with its tasks and bindings. `tasks` clears every task and keeps the Runs. No reset forgets a request id. `messages` clears nothing until orchestration messages exist (CLI-13). |
-| `orchestration coordinator-start`, `coordinator-stop` | Retired. Each prints that coordination moved to the orchestration skill and does nothing. |
+| `orchestration coordinator-start`, `coordinator-stop` | Retired. Each prints that the orchestration skill is now the massorca skill's section "Starting a child session", names `run-create`, `task-create` and `task-update`, and does nothing. |
 
 Every mutation carries a request id: `--request-id`, or one the CLI generates. A retry with the same id takes effect
 once. It answers with the record as it is now and `repeated: true`, or with `record_gone: true` when a reset removed the
