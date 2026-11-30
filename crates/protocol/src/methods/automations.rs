@@ -8,8 +8,8 @@ mod owners;
 use serde::{Deserialize, Serialize};
 
 pub use owners::{
-    AutomationOwner, AutomationOwnerHost, AutomationOwnerState, AutomationOwnership,
-    AutomationRunNowParams,
+    AutomationFencedRef, AutomationOwner, AutomationOwnerHost, AutomationOwnerState,
+    AutomationOwnership, AutomationRunNowParams,
 };
 
 /// Params: [`AutomationCreateParams`]. Result: [`Automation`].
@@ -20,11 +20,14 @@ pub const LIST: &str = "automation.list";
 pub const SHOW: &str = "automation.show";
 /// Params: [`AutomationUpdateParams`]. Result: [`Automation`].
 pub const UPDATE: &str = "automation.update";
-/// Params: [`AutomationRef`]. Result: [`Automation`], the removed automation.
+/// Params: [`AutomationFencedRef`], whose JSON an [`AutomationRef`] also is. Result: [`Automation`], the removed
+/// automation.
 pub const REMOVE: &str = "automation.rm";
-/// Params: [`AutomationRef`]. Result: [`Automation`]; its next run is scheduled from now.
+/// Params: [`AutomationFencedRef`], whose JSON an [`AutomationRef`] also is. Result: [`Automation`]; its next run is
+/// scheduled from now.
 pub const ENABLE: &str = "automation.enable";
-/// Params: [`AutomationRef`]. Result: [`Automation`]; it has no next run until enabled.
+/// Params: [`AutomationFencedRef`], whose JSON an [`AutomationRef`] also is. Result: [`Automation`]; it has no next run
+/// until enabled.
 pub const DISABLE: &str = "automation.disable";
 
 /// Params: [`AutomationRunNowParams`], whose JSON an [`AutomationRef`] also is. Result: [`AutomationRun`], the run it
@@ -241,8 +244,8 @@ pub struct AutomationUpdateParams {
     pub expected_owner: Option<AutomationOwner>,
 }
 
-/// Selects one automation by id or exact name: `automation.show`, `automation.rm`, `automation.enable` and
-/// `automation.disable`.
+/// Selects one automation by id or exact name: `automation.show`, and the plain form of `automation.rm`,
+/// `automation.enable` and `automation.disable`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationRef {
     pub automation: String,

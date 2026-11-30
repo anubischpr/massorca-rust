@@ -15,6 +15,7 @@ mod events;
 mod extension_points;
 pub(crate) mod extension_process;
 mod extensions;
+mod files;
 pub(crate) mod first_prompt_rename;
 mod forwards;
 mod git;
@@ -109,6 +110,7 @@ const FEATURES: &[(Register, Descriptors)] = &[
         hosted_services::commands::descriptors,
     ),
     (git::register, git::commands::descriptors),
+    (files::register, files::commands::descriptors),
     (secrets::register, secrets::commands::descriptors),
     (teams::register, teams::commands::descriptors),
     (automations::register, automations::commands::descriptors),

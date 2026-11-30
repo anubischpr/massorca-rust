@@ -490,6 +490,19 @@ pub const TEAM_MESSAGE_NOT_YOUR_CHILD: &str = "team.message_not_your_child";
 pub const TEAM_MESSAGE_ALREADY_SETTLED: &str = "team.message_already_settled";
 /// A reply to, or a `reply_to` naming, a message that is not in the caller's conversations.
 pub const TEAM_MESSAGE_UNKNOWN: &str = "team.message_unknown";
+/// A file request's path is rooted, a drive, UNC or `~` spelling, has a `..` part, or resolves through a link or junction
+/// to a place outside the workspace root (decision 0136).
+pub const FILE_OUTSIDE_WORKSPACE: &str = "file.outside_workspace";
+/// A file request's path has a `.git` part, or resolves inside git's own folder (decision 0136).
+pub const FILE_GIT_FOLDER: &str = "file.git_folder";
+/// Nothing exists at a file request's path (decision 0136).
+pub const FILE_NOT_FOUND: &str = "file.not_found";
+/// `file.read` named a directory, a FIFO, a socket or a device (decision 0136).
+pub const FILE_NOT_A_FILE: &str = "file.not_a_file";
+/// `file.list` named something that is not a directory (decision 0136).
+pub const FILE_NOT_A_DIRECTORY: &str = "file.not_a_directory";
+/// The host could not read a file or directory inside the workspace (decision 0136).
+pub const FILE_UNREADABLE: &str = "file.unreadable";
 /// No orchestration Run has the id given (decision 0190).
 pub const ORCHESTRATION_RUN_NOT_FOUND: &str = "orchestration.run_not_found";
 /// No task of an orchestration Run has the id given (decision 0190).

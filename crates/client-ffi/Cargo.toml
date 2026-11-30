@@ -26,6 +26,8 @@ massorca-client.workspace = true
 massorca-process.workspace = true
 massorca-profile.workspace = true
 massorca-server.workspace = true
+# The server's tests never reach a real vendor host only with core-agents test hooks (core-agents tests/test_hooks_gate.rs).
+massorca-core-agents = { workspace = true, features = ["test-hooks"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 
