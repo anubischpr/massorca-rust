@@ -3087,14 +3087,14 @@ mod tests {
         assert_eq!(discover.args, ["models"]);
         assert_eq!(discover.stdin, None);
 
-        for text in [include_str!("../kinds/gentle-shell.json")] {
-            let kind = KindDecl::from_json(text).expect("parses");
-            assert!(
-                kind.model
-                    .as_ref()
-                    .is_none_or(|model| model.discover.is_none())
-            );
-        }
+        let gentle =
+            KindDecl::from_json(include_str!("../kinds/gentle-shell.json")).expect("parses");
+        assert!(
+            gentle
+                .model
+                .as_ref()
+                .is_none_or(|model| model.discover.is_none())
+        );
     }
 
     #[test]

@@ -232,7 +232,122 @@ pub fn version_choices(choices: &mut [KindModelChoice], listed: &[Listed]) {
     }
 }
 
-/// The declared models in order, then the listed ones the declaration does not name. A declared model keeps its default
+/// The family a declared id names: the id itself when it is one word (`opus`), else its last word after the vendor (`sol`
+/// in `gpt-6.2-sol`). An id with no such word, such as `gpt-5.5`, names no family.
+fn declared_family(id: &str) -> Option<&str> {
+    let tokens: Vec<&str> = id.split('-').collect();
+    if let [word] = tokens.as_slice() {
+        return is_word(word).then_some(*word);
+    }
+    tokens
+        .iter()
+        .skip(1)
+        .rev()
+        .copied()
+        .find(|token| is_word(token))
+}
+
+/// Whether `text` is one word of letters.
+fn is_word(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphabetic())
+}
+
+/// Whether a model id names `family` among its words, stable or not.
+fn names_family(id: &str, family: &str) -> bool {
+    id.split('-').any(|token| token == family)
+}
+
+/// How a model id ranks among the models of its family (decision 0166, amendment). A stable id ranks above a preview or a
+/// dated one. An alias such as `opus`, which names the family's current model, ranks above any versioned id. Then the higher
+/// version ranks first.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    stable: bool,
+    current: bool,
+    version: Vec<u64>,
+}
+
+/// The rank of `id`. A stable id is `<vendor>-<version>-<family>` (`gpt-6.2-sol`), `<vendor>-<family>-<numbers>`
+/// (`claude-opus-5-5`) or one word (`opus`). Any other shape, such as a preview or a dated id, is unstable.
+fn rank(id: &str) -> Rank {
+    let tokens: Vec<&str> = id.split('-').collect();
+    let stable = match tokens.as_slice() {
+        [word] if is_word(word) => Some(Rank {
+            stable: true,
+            current: true,
+            version: Vec::new(),
+        }),
+        [vendor, version, family] if is_word(vendor) && is_word(family) => dotted_numbers(version)
+            .map(|version| Rank {
+                stable: true,
+                current: false,
+                version,
+            }),
+        [vendor, family, numbers @ ..]
+            if !numbers.is_empty() && is_word(vendor) && is_word(family) =>
+        {
+            numbers
+                .iter()
+                .map(|part| single_number(part))
+                .collect::<Option<Vec<u64>>>()
+                .map(|version| Rank {
+                    stable: true,
+                    current: false,
+                    version,
+                })
+        }
+        _ => None,
+    };
+    stable.unwrap_or(Rank {
+        stable: false,
+        current: false,
+        version: Vec::new(),
+    })
+}
+
+/// The numbers of a dotted version such as `6.2`, each of one to three digits.
+fn dotted_numbers(text: &str) -> Option<Vec<u64>> {
+    text.split('.').map(single_number).collect()
+}
+
+/// One number of one to three digits.
+fn single_number(text: &str) -> Option<u64> {
+    ((1..=3).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+/// The indices of the featured rows, in order: for each family the declaration names, in its first declared order, the row
+/// of that family that ranks highest (decision 0166, amendment). A row is featured once, for the first family it is the
+/// best of.
+fn featured_rows(models: &[AgentModel], declared: &[ModelChoiceDecl]) -> Vec<usize> {
+    let mut families: Vec<&str> = Vec::new();
+    for choice in declared {
+        if let Some(family) = declared_family(&choice.id)
+            && !families.contains(&family)
+        {
+            families.push(family);
+        }
+    }
+    let mut featured: Vec<usize> = Vec::new();
+    for family in families {
+        let best = models
+            .iter()
+            .enumerate()
+            .filter(|(_, model)| names_family(&model.id, family))
+            .min_by_key(|(index, model)| (std::cmp::Reverse(rank(&model.id)), *index))
+            .map(|(index, _)| index);
+        if let Some(index) = best
+            && !featured.contains(&index)
+        {
+            featured.push(index);
+        }
+    }
+    featured
+}
+
+/// The declared models and the listed ones the declaration does not name, the featured rows first (decision 0166,
+/// amendment), then the rest in order. A declared model keeps its default
 /// and its efforts, and its label unless the listing resolves its id to a versioned one; a listed model is never the
 /// default and keeps the vendor's own label.
 pub fn merge(declared: &[ModelChoiceDecl], listed: &[Listed]) -> Vec<AgentModel> {
@@ -257,7 +372,14 @@ pub fn merge(declared: &[ModelChoiceDecl], listed: &[Listed]) -> Vec<AgentModel>
             });
         }
     }
-    models
+    let featured = featured_rows(&models, declared);
+    let mut slots: Vec<Option<AgentModel>> = models.into_iter().map(Some).collect();
+    let mut ordered: Vec<AgentModel> = featured
+        .iter()
+        .filter_map(|&index| slots[index].take())
+        .collect();
+    ordered.extend(slots.into_iter().flatten());
+    ordered
 }
 
 /// The (kind, account) a listing is kept for. `account` is `None` for the vendor's usual home.
@@ -1287,6 +1409,88 @@ mod tests {
         assert!(
             choices[0].fast && choices[1].default,
             "only the label changes"
+        );
+    }
+
+    fn listed_id(id: &str) -> Listed {
+        Listed {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            efforts: None,
+            resolved: None,
+        }
+    }
+
+    fn order_of(models: &[AgentModel]) -> Vec<&str> {
+        models.iter().map(|model| model.id.as_str()).collect()
+    }
+
+    #[test]
+    fn each_declared_family_comes_first_at_its_newest_stable_version() {
+        let declared = [
+            choice("gpt-6.2-astra", "GPT-6.2 Astra", false, None),
+            choice("gpt-6.2-sol", "GPT-6.2 Sol", false, None),
+            choice("gpt-6.1-terra", "GPT-6.1 Terra", false, None),
+            choice("gpt-6-luna", "GPT-6 Luna", false, None),
+        ];
+        let listed: Vec<Listed> = [
+            "gpt-6.3-sol-preview",
+            "gpt-6.2-sol-2026-11-01",
+            "gpt-6.1-sol",
+            "gpt-6.4-terra",
+            "gpt-7-nova",
+        ]
+        .map(listed_id)
+        .to_vec();
+        let models = merge(&declared, &listed);
+        assert_eq!(
+            order_of(&models),
+            [
+                "gpt-6.2-astra",
+                "gpt-6.2-sol",
+                "gpt-6.4-terra",
+                "gpt-6-luna",
+                "gpt-6.1-terra",
+                "gpt-6.3-sol-preview",
+                "gpt-6.2-sol-2026-11-01",
+                "gpt-6.1-sol",
+                "gpt-7-nova",
+            ],
+            "a preview or a dated id never outranks a stable one of its family, and an unknown family follows the featured rows"
+        );
+    }
+
+    #[test]
+    fn claudes_declared_aliases_stay_featured_and_its_listed_versions_follow() {
+        let declared = [
+            choice("fable", "Fable", false, None),
+            choice("opus", "Opus", false, None),
+            choice("sonnet", "Sonnet", true, None),
+            choice("haiku", "Haiku", false, Some(&[])),
+        ];
+        let listed: Vec<Listed> = [
+            "claude-opus-4-1",
+            "opus",
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5-20251001",
+            "claude-fable-5-2",
+        ]
+        .map(listed_id)
+        .to_vec();
+        let models = merge(&declared, &listed);
+        assert_eq!(
+            order_of(&models),
+            [
+                "fable",
+                "opus",
+                "sonnet",
+                "haiku",
+                "claude-opus-4-1",
+                "claude-sonnet-4-5",
+                "claude-haiku-4-5-20251001",
+                "claude-fable-5-2",
+            ],
+            "an alias names its family's current model, so the declared rows stay featured"
         );
     }
 
