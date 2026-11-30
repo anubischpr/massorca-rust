@@ -23,7 +23,7 @@ use massorca_desktop::service::{ConnectionState, ServiceHandle};
 use massorca_desktop::shell::{self, Shell};
 use massorca_desktop::store::ClientDataSource;
 use massorca_protocol::methods::usage::{
-    AccountUsage, UsageList, UsageState, UsageWindow, WindowKind,
+    AccountUsage, ExtraUsage, UsageList, UsageState, UsageWindow, WindowKind,
 };
 use massorca_protocol::methods::workspaces::Workspace;
 use massorca_ui::{Appearance, Assets, Theme};
@@ -121,6 +121,12 @@ enum FixtureState {
     NotReported,
     OverLimit,
     ManyWindows,
+    ErrorKept,
+    CodexPlan,
+    NamedWindows,
+    Extra,
+    TokenOnly,
+    AllTokenOnly,
 }
 
 impl Data {
@@ -468,69 +474,160 @@ const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
-/// One account as `usage.list` reports it, mapped by the shell's own usage mapping (A102). Only what the service carries is
-/// set: no plan, no window names beyond the three kinds, no extra usage.
+/// One account as `usage.list` reports it, mapped by the shell's own usage mapping (A102).
 fn fixture_usage(state: FixtureState) -> Vec<UsageModel> {
-    let (account_state, windows, error) = match state {
-        FixtureState::Normal => (
-            UsageState::Ok,
-            vec![
+    rings(
+        true,
+        true,
+        Some(&UsageList::on(vec![fixture_account(state)])),
+        FIXTURE_NOW_MS,
+    )
+}
+
+/// The account a state reads as: the windows, plan, reset credits, extra usage and read times the service carries for it
+/// (A102, A103). Nothing else is set.
+fn fixture_account(state: FixtureState) -> AccountUsage {
+    let mut account = AccountUsage::pending("claude", "a-1", "work");
+    account.state = UsageState::Ok;
+    account.fetched_at_ms = Some(FIXTURE_NOW_MS - MINUTE_MS);
+    account.windows_read_at_ms = Some(FIXTURE_NOW_MS - MINUTE_MS);
+    match state {
+        FixtureState::Normal => {
+            account.windows = vec![
                 session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
                 weekly(41.0, 3 * DAY_MS),
-            ],
-            None,
-        ),
-        FixtureState::WarnAndLimit => (
-            UsageState::Ok,
-            vec![session(96.0, 38 * MINUTE_MS), weekly(84.0, 3 * DAY_MS)],
-            None,
-        ),
-        FixtureState::OneWindow => (UsageState::Ok, vec![weekly(35.0, 4 * DAY_MS)], None),
-        FixtureState::OverLimit => (
-            UsageState::Ok,
-            vec![
+            ];
+        }
+        FixtureState::WarnAndLimit => {
+            account.windows = vec![session(96.0, 38 * MINUTE_MS), weekly(84.0, 3 * DAY_MS)];
+        }
+        FixtureState::OneWindow => account.windows = vec![weekly(35.0, 4 * DAY_MS)],
+        FixtureState::OverLimit => {
+            account.windows = vec![
                 UsageWindow {
                     limited: true,
                     ..session(100.0, 12 * MINUTE_MS)
                 },
                 weekly(96.0, 3 * DAY_MS),
-            ],
-            None,
-        ),
-        FixtureState::ManyWindows => (
-            UsageState::Ok,
-            vec![
+            ];
+        }
+        FixtureState::ManyWindows => {
+            account.windows = vec![
                 session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
                 weekly(41.0, 3 * DAY_MS),
                 other(30.0, 2 * DAY_MS),
                 other(12.0, 3 * DAY_MS),
                 other(50.0, 2 * HOUR_MS),
                 other(9.0, 4 * DAY_MS),
-            ],
-            None,
-        ),
-        FixtureState::Loading => (UsageState::Pending, Vec::new(), None),
-        FixtureState::Error => (
-            UsageState::Error,
-            Vec::new(),
-            Some("the log folder is locked"),
-        ),
-        FixtureState::Unavailable => (UsageState::Unknown, Vec::new(), None),
-        FixtureState::NotReported => (UsageState::NoData, Vec::new(), None),
-    };
-    let account = AccountUsage {
-        state: account_state,
-        windows,
-        error: error.map(str::to_owned),
-        fetched_at_ms: (account_state != UsageState::Pending).then_some(FIXTURE_NOW_MS - MINUTE_MS),
-        ..AccountUsage::pending("claude", "a-1", "work")
-    };
-    rings(
-        true,
-        true,
-        Some(&UsageList::on(vec![account])),
-        FIXTURE_NOW_MS,
-    )
+            ];
+        }
+        FixtureState::Loading => {
+            account.state = UsageState::Pending;
+            account.fetched_at_ms = None;
+            account.windows_read_at_ms = None;
+        }
+        FixtureState::Error => {
+            account.state = UsageState::Error;
+            account.error = Some("the log folder is locked".into());
+            account.windows_read_at_ms = None;
+        }
+        FixtureState::ErrorKept => {
+            account.state = UsageState::Error;
+            account.error = Some("the log folder is locked".into());
+            account.windows_read_at_ms = Some(FIXTURE_NOW_MS - 12 * MINUTE_MS);
+            account.windows = vec![
+                session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
+                weekly(41.0, 3 * DAY_MS),
+            ];
+        }
+        FixtureState::Unavailable => account.state = UsageState::Unknown,
+        FixtureState::NotReported => {
+            account.state = UsageState::NoData;
+            account.windows_read_at_ms = None;
+        }
+        FixtureState::CodexPlan => {
+            account.kind = "codex".into();
+            account.account = "a-2".into();
+            account.plan = Some("plus".into());
+            account.reset_credits_available = Some(2);
+            account.windows = vec![session(85.0, 38 * MINUTE_MS), weekly(40.0, 3 * DAY_MS)];
+        }
+        FixtureState::NamedWindows => {
+            account.kind = "gemini".into();
+            account.account = "a-3".into();
+            account.windows = vec![
+                named_bucket("Gemini 2.5 Pro", 40.0),
+                named_bucket("Gemini 2.5 Flash", 12.0),
+                named_bucket("Gemini 2.0 Flash", 70.0),
+                named_bucket("Gemini 2.5 Flash Lite", 5.0),
+                named_bucket("Gemini Embedding", 0.0),
+            ];
+        }
+        FixtureState::Extra => {
+            account.windows = vec![
+                session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
+                weekly(41.0, 3 * DAY_MS),
+                named_weekly("Fable", 20.0, 3 * DAY_MS),
+            ];
+            account.extra_usage = Some(ExtraUsage {
+                currency: "USD".into(),
+                exponent: 2,
+                spent_minor: Some(1240),
+                limit_minor: Some(5000),
+                balance_minor: None,
+            });
+        }
+        FixtureState::TokenOnly => {
+            account.windows = vec![
+                session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
+                weekly_tokens(297_000, 3 * DAY_MS),
+            ];
+        }
+        FixtureState::AllTokenOnly => {
+            account.windows = vec![
+                session_tokens(0, 2 * HOUR_MS + 10 * MINUTE_MS),
+                weekly_tokens(297_000, 3 * DAY_MS),
+            ];
+        }
+    }
+    account
+}
+
+/// A bucket a provider names, such as one model's allowance, with its percentage used.
+fn named_bucket(name: &str, percent: f64) -> UsageWindow {
+    UsageWindow {
+        name: Some(name.to_owned()),
+        used_percent: Some(percent),
+        resets_at_ms: Some(FIXTURE_NOW_MS + 2 * DAY_MS),
+        ..UsageWindow::new(WindowKind::Unknown)
+    }
+}
+
+/// A weekly window of one model, such as "Fable".
+fn named_weekly(name: &str, percent: f64, resets_in_ms: i64) -> UsageWindow {
+    UsageWindow {
+        name: Some(name.to_owned()),
+        ..weekly(percent, resets_in_ms)
+    }
+}
+
+/// A 5-hour window that counts tokens and reports no percentage.
+fn session_tokens(tokens: u64, resets_in_ms: i64) -> UsageWindow {
+    UsageWindow {
+        window_minutes: Some(300),
+        tokens: Some(tokens),
+        resets_at_ms: Some(FIXTURE_NOW_MS + resets_in_ms),
+        ..UsageWindow::new(WindowKind::Session)
+    }
+}
+
+/// A weekly window that counts tokens and reports no percentage.
+fn weekly_tokens(tokens: u64, resets_in_ms: i64) -> UsageWindow {
+    UsageWindow {
+        tokens: Some(tokens),
+        resets_at_ms: Some(FIXTURE_NOW_MS + resets_in_ms),
+        ..UsageWindow::new(WindowKind::Weekly)
+    }
 }
 
 /// A 5-hour session window, with its percent and when it resets.
@@ -616,6 +713,42 @@ const USAGE_FIXTURE_SHOTS: &[Shot] = &[
         name: "usage-popover-many-windows",
         width: WIDTH,
         data: Data::UsageFixture(FixtureState::ManyWindows),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-error-kept",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::ErrorKept),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-plan-credits",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::CodexPlan),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-named-windows",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::NamedWindows),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-extra-usage",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::Extra),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-token-only",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::TokenOnly),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-all-token-only",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::AllTokenOnly),
         reach: usage_popover,
     },
     Shot {

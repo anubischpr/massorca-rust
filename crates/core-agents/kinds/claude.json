@@ -28,6 +28,7 @@
     ]
   },
   "chat": { "adapter": "claude-stream-json", "min_version": "2.1.258", "max_major": 2 },
+  "usage_refresh": { "args": [], "input": ["/usage\r"], "start_delay_ms": 2000, "timeout_ms": 25000, "terminal": true, "ready": ["? for shortcuts"] },
   "strip_inherited_env": [
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_SESSION_ID",

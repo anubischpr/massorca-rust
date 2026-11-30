@@ -22,6 +22,14 @@ pub const CHECK: &str = "workspace.check";
 pub const RENAME: &str = "workspace.rename";
 /// Params: [`WorkspaceRef`]. Result: [`WorkspaceRunsStopped`].
 pub const STOP_RUNS: &str = "workspace.stop_runs";
+/// Params: [`WorkspaceRef`]. Result: [`Workspace`]. Capability `workspace-archive/1` (decision 0187).
+pub const ARCHIVE: &str = "workspace.archive";
+/// Params: [`WorkspaceRef`]. Result: [`Workspace`]. Capability `workspace-archive/1` (decision 0187).
+pub const UNARCHIVE: &str = "workspace.unarchive";
+/// Params: [`WorkspaceRef`]. Result: [`Workspace`]. Capability `workspace-pin/1` (decision 0187).
+pub const PIN: &str = "workspace.pin";
+/// Params: [`WorkspaceRef`]. Result: [`Workspace`]. Capability `workspace-pin/1` (decision 0187).
+pub const UNPIN: &str = "workspace.unpin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,6 +142,9 @@ pub enum StartupAgentOutcome {
 pub struct WorkspaceListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Lists the archived workspaces too (capability `workspace-archive/1`, decision 0187). Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_archived: bool,
 }
 
 /// Result of `workspace.list`.
@@ -329,6 +340,13 @@ pub struct Workspace {
     /// The project's own checkout, registered by `workspace.create` with `in_place` (decision 0112): removal only forgets it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_place: bool,
+    /// Archived by `workspace.archive` (decision 0187): left out of `workspace.list` unless it asks for archived
+    /// workspaces. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+    /// Pinned by `workspace.pin` (decision 0187). Stored only: no listing is ordered by it. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     /// Only in the reply of a create that named a `startup_agent`: whether the agent started (decision 0175).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_agent: Option<StartupAgentOutcome>,

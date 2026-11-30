@@ -9,6 +9,17 @@
   "resume": ["resume", "{ref}"],
   "fork": ["fork", "{ref}"],
   "chat": { "adapter": "codex-app-server", "min_version": "0.172.0", "max_major": 0 },
+  "usage_refresh": {
+    "args": ["-c", "approval_policy=never", "-c", "features.plugins=false", "-s", "read-only", "-a", "never", "app-server"],
+    "input": [
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"massorca\",\"version\":\"1.0.0\"}}}\n",
+      "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n",
+      "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n"
+    ],
+    "start_delay_ms": 500,
+    "timeout_ms": 25000,
+    "terminal": false
+  },
   "status": {
     "mechanism": "codex-notify",
     "events": { "turn-complete": "done" }

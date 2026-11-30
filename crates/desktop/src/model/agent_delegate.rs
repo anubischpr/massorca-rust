@@ -5,7 +5,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use massorca_protocol::methods::agents::{AgentDelegateParams, AgentSession};
+use massorca_protocol::methods::agents::{
+    AgentDelegateParams, AgentSession, WritingChild as WireWritingChild,
+};
 
 use super::agent_kinds::KindChoice;
 
@@ -22,6 +24,10 @@ pub const OWN_WORKTREE_NOTICE: &str =
 /// What a writing child in the parent's folder is told before the person types.
 pub const SHARED_FOLDER_NOTICE: &str =
     "This workspace has no Git, so the child works in this folder.";
+
+/// What a form says when the person picked the current worktree for a writing child, so it runs there.
+pub const SAME_WORKSPACE_NOTICE: &str =
+    "The child works in this worktree, and this session waits until it finishes.";
 
 /// What a session that starts no child says when the service gives no reason.
 pub const UNAVAILABLE_NOTICE: &str = "This session cannot start a child.";
@@ -69,6 +75,8 @@ pub struct DelegateDraft {
     pub name: String,
     pub title: String,
     pub read_only: bool,
+    /// The person picked the current worktree for the writing child (the card's manual pick).
+    pub same_workspace: bool,
 }
 
 /// The call one submit sends, carrying that submit's `request_id`. The prompt is trimmed, and a blank name or
@@ -84,14 +92,17 @@ pub fn delegate_params(
     let Some(kind) = &draft.kind else {
         return Err(NO_KIND);
     };
+    // The pick only applies to a writing child, and the service refuses it together with a workspace name, so a pick
+    // sends no name of its own, as a read-only child does not.
+    let same_workspace = draft.same_workspace && !draft.read_only;
     Ok(AgentDelegateParams {
         parent: draft.parent.clone(),
         prompt: prompt.to_owned(),
         kind: Some(kind.clone()),
-        name: optional(&draft.name).filter(|_| !draft.read_only),
+        name: optional(&draft.name).filter(|_| !draft.read_only && !same_workspace),
         title: optional(&draft.title),
         read_only: draft.read_only,
-        same_workspace: false,
+        same_workspace,
         token: None,
         request_id: Some(request_id.to_owned()),
         permission_mode: None,
@@ -119,9 +130,39 @@ pub fn starting_kind(choices: &[KindChoice], parent_kind: &str) -> Option<usize>
         .or_else(|| (!choices.is_empty()).then_some(0))
 }
 
-/// Reads `AgentSession.delegation` once crates/protocol carries it; until then no session declares one.
-pub fn delegation_of(_session: &AgentSession) -> Option<SessionDelegation> {
-    None
+/// The delegation a session declares, from the options the service sets on its view. An older peer sends none.
+pub fn delegation_of(session: &AgentSession) -> Option<SessionDelegation> {
+    let options = session.delegation.as_deref()?;
+    Some(SessionDelegation {
+        writing_child: match options.writing_child {
+            WireWritingChild::OwnWorktree => WritingChild::OwnWorktree,
+            WireWritingChild::SharedFolder => WritingChild::SharedFolder,
+            WireWritingChild::Unavailable | WireWritingChild::Unknown => WritingChild::Unavailable,
+        },
+        read_only_child: options.read_only_child,
+        reason: options.reason.clone(),
+    })
+}
+
+/// Whether the form offers the current-worktree pick: a writing child of a session whose writing child would get its
+/// own worktree, when the person is not on read only. A plain folder has no worktree to pick, so it offers none.
+pub fn same_workspace_offered(delegation: &SessionDelegation, read_only: bool) -> bool {
+    delegation.read_only_child
+        && !read_only
+        && delegation.writing_child == WritingChild::OwnWorktree
+}
+
+/// The line the form states for the choice it holds. A picked current worktree says so, whatever the session's own
+/// line would say; otherwise the session's line applies as before.
+pub fn form_notice(
+    delegation: &SessionDelegation,
+    read_only: bool,
+    same_workspace: bool,
+) -> Option<PlacementNotice> {
+    if same_workspace && same_workspace_offered(delegation, read_only) {
+        return Some(notice(SAME_WORKSPACE_NOTICE));
+    }
+    placement_notice(delegation, read_only)
 }
 
 /// What the form says about its child, and whether it keeps Delegate off. A session with no read-only child starts no
@@ -175,6 +216,7 @@ fn optional(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::service::fixtures::agent;
+    use massorca_protocol::methods::agents::DelegationOptions;
 
     fn draft() -> DelegateDraft {
         DelegateDraft {
@@ -184,6 +226,7 @@ mod tests {
             name: " catalog-api ".to_owned(),
             title: String::new(),
             read_only: false,
+            same_workspace: false,
         }
     }
 
@@ -379,5 +422,105 @@ mod tests {
     fn a_session_that_declares_no_delegation_gives_the_form_no_line() {
         let session = agent("s", "w1", 10);
         assert_eq!(delegation_of(&session), None);
+    }
+
+    #[test]
+    fn a_session_that_declares_its_options_gives_the_form_its_delegation() {
+        let mut session = agent("s", "w1", 10);
+        session.delegation = Some(Box::new(DelegationOptions {
+            writing_child: WireWritingChild::OwnWorktree,
+            read_only_child: true,
+            reason: None,
+        }));
+        assert_eq!(
+            delegation_of(&session),
+            Some(declared(WritingChild::OwnWorktree, true, None))
+        );
+        session.delegation = Some(Box::new(DelegationOptions {
+            writing_child: WireWritingChild::Unknown,
+            read_only_child: false,
+            reason: Some("Writing is paused.".to_owned()),
+        }));
+        assert_eq!(
+            delegation_of(&session),
+            Some(declared(
+                WritingChild::Unavailable,
+                false,
+                Some("Writing is paused.")
+            ))
+        );
+    }
+
+    #[test]
+    fn with_no_pick_the_submit_sends_the_call_it_always_did() {
+        let params = delegate_params(&draft(), "r1").expect("sent");
+        assert_eq!(
+            (
+                params.same_workspace,
+                params.read_only,
+                params.name.as_deref()
+            ),
+            (false, false, Some("catalog-api"))
+        );
+    }
+
+    #[test]
+    fn a_picked_writing_child_runs_in_the_parent_worktree_and_takes_no_name() {
+        let picked = DelegateDraft {
+            same_workspace: true,
+            ..draft()
+        };
+        let params = delegate_params(&picked, "r1").expect("sent");
+        assert_eq!(
+            (params.same_workspace, params.read_only, params.name),
+            (true, false, None)
+        );
+    }
+
+    #[test]
+    fn a_read_only_child_never_sends_the_pick() {
+        let read_only = DelegateDraft {
+            read_only: true,
+            same_workspace: true,
+            ..draft()
+        };
+        let params = delegate_params(&read_only, "r1").expect("sent");
+        assert_eq!(
+            (params.same_workspace, params.read_only, params.name),
+            (false, true, None)
+        );
+    }
+
+    #[test]
+    fn the_pick_is_offered_only_to_a_writing_child_of_a_worktree() {
+        let own = declared(WritingChild::OwnWorktree, true, None);
+        assert!(same_workspace_offered(&own, false));
+        assert!(!same_workspace_offered(&own, true));
+        let folder = declared(WritingChild::SharedFolder, true, None);
+        assert!(!same_workspace_offered(&folder, false));
+        let unavailable = declared(WritingChild::Unavailable, true, None);
+        assert!(!same_workspace_offered(&unavailable, false));
+        let starts_nothing = declared(WritingChild::OwnWorktree, false, Some("depth"));
+        assert!(!same_workspace_offered(&starts_nothing, false));
+    }
+
+    #[test]
+    fn a_picked_worktree_is_described_as_the_parents_and_an_unpicked_one_as_a_copy() {
+        let own = declared(WritingChild::OwnWorktree, true, None);
+        let picked = form_notice(&own, false, true).expect("described");
+        assert_eq!(
+            (picked.text.as_str(), picked.blocks_send),
+            (SAME_WORKSPACE_NOTICE, false)
+        );
+        assert_eq!(
+            form_notice(&own, false, false),
+            placement_notice(&own, false)
+        );
+        assert_eq!(form_notice(&own, true, true), None);
+        let unavailable = declared(WritingChild::Unavailable, true, Some("Writing is paused."));
+        assert_eq!(
+            form_notice(&unavailable, false, true),
+            placement_notice(&unavailable, false)
+        );
     }
 }

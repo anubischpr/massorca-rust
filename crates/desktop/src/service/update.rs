@@ -965,6 +965,8 @@ pub(crate) mod fixtures {
         Workspace {
             startup_agent: None,
             in_place: false,
+            archived: false,
+            pinned: false,
             id: id.into(),
             project_id: project_id.into(),
             kind: WorkspaceKind::Worktree,

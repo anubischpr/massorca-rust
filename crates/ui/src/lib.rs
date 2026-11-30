@@ -5,6 +5,7 @@ pub mod assets;
 pub mod components;
 pub mod gallery;
 pub mod icon;
+pub mod key_table;
 pub mod style;
 pub mod text_preferences;
 pub mod theme;

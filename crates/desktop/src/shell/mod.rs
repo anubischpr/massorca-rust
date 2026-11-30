@@ -17,6 +17,7 @@ mod display_settings;
 mod git_install;
 mod home_start;
 mod host_remove;
+pub mod key_table;
 mod marketplace;
 mod pairing;
 mod pairing_qr;
@@ -135,6 +136,8 @@ mod git_install_tests;
 mod home_start_tests;
 #[cfg(test)]
 mod host_remove_tests;
+#[cfg(test)]
+mod key_table_tests;
 #[cfg(test)]
 mod marketplace_accounts_tests;
 #[cfg(test)]

@@ -131,8 +131,10 @@ pub struct ProjectGroup {
 /// What the shell knows about one provider's usage (D-SH-15, UsageRing.md states).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsageStatus {
-    /// A reported percentage, 0 to 100.
+    /// The percentage left in the window that draws the ring, 0 to 100 (A106).
     Percent(u8),
+    /// The account's own limit is not reported, though windows came back: track only, with no dot (A106).
+    TokensOnly,
     /// Asked for and not back yet.
     Loading,
     /// The provider reports no usage.
@@ -141,8 +143,8 @@ pub enum UsageStatus {
     Unavailable,
     /// The account has no usable sign-in: track only, named "Claude signed out", and the popover asks it to sign in.
     SignedOut,
-    /// The reading failed and the service dropped the last values (ACC-15): the error row alone, and a danger dot.
-    Failed,
+    /// The last read failed (A103). `last` is the percentage left of the windows the service still keeps, when it keeps any.
+    Failed { last: Option<u8> },
     /// The service does not report usage (`usage/1`), so it needs a newer MassOrca.
     NeedsNewerService,
 }
@@ -151,12 +153,13 @@ impl UsageStatus {
     /// The line the usage popover leads with. `None` while loading, when a skeleton shows.
     pub fn headline(self) -> Option<String> {
         match self {
-            Self::Percent(percent) => Some(format!("{percent} percent")),
+            Self::Percent(left) => Some(format!("{left}% left")),
+            Self::TokensOnly => Some("Limits were not reported, so only token counts show.".into()),
             Self::Loading => None,
             Self::NotReported => Some("Usage not reported".into()),
             Self::Unavailable => Some("Usage unavailable".into()),
             Self::SignedOut => Some("Signed out".into()),
-            Self::Failed => Some("Usage could not be read".into()),
+            Self::Failed { .. } => Some("Usage could not be read".into()),
             Self::NeedsNewerService => Some("Usage unavailable".into()),
         }
     }
@@ -175,10 +178,18 @@ pub struct UsageModel {
     pub label: String,
     /// The account the ring reads, which a refresh names; `None` for a ring that is not an account.
     pub account: Option<UsageAccount>,
-    /// The limit windows the account reports, in the order the service gives them.
+    /// The plan the vendor reports, with its first letter capital, such as "Plus"; `None` when it reports none.
+    pub plan: Option<String>,
+    /// The reset credits the account can still spend (Codex); `None` when the count is not known.
+    pub reset_credits: Option<u32>,
+    /// The money the account can spend past its windows, when the vendor reports it.
+    pub extra: Option<UsageExtra>,
+    /// The limit windows the account reports, in the order the popover draws them.
     pub windows: Vec<UsageWindowLine>,
     /// How long ago the account was read, such as "3 min ago"; empty when it was never read.
     pub read_text: String,
+    /// The counts a tokens-only ring names, such as "297k tokens this week"; `None` when no window counts tokens (A106).
+    pub ring_tokens: Option<String>,
     /// Why the last read failed; the ring then holds no numbers.
     pub error: Option<String>,
 }
@@ -190,19 +201,32 @@ pub struct UsageAccount {
     pub account: String,
 }
 
+/// The value of a window that reports neither a percentage nor a token count.
+pub const WINDOW_NOT_REPORTED: &str = "Not reported";
+
 /// One limit window of an account, as the usage popover lists it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UsageWindowLine {
-    /// The window's name, such as "5-hour window" or "Weekly window".
+    /// The window's name, such as "5-hour window", "Weekly, Fable" or a named bucket.
     pub title: String,
-    /// What the window holds: "62 % used", "1.2 M tokens", or "Not reported".
+    /// What the window holds at its trailing edge: "38% left", "Limit reached", or "297k tokens" (A106).
     pub value: String,
     /// When the window resets, such as "Resets in 2 h 10 min"; empty when unknown.
     pub resets: String,
-    /// The percentage the vendor recorded, unclamped (above 100 is over the limit); `None` when unknown.
-    pub percent: Option<f32>,
-    /// The vendor reports the limit as reached in this window.
-    pub limited: bool,
+    /// The percentage left, from 0 to 100; `None` when the window reports only tokens.
+    pub left: Option<u8>,
+    /// Nothing is left: the limit is reached (A106).
+    pub reached: bool,
+}
+
+/// Money past an account's windows: the amount as the popover writes it, and the share of the spend limit used when a
+/// limit is known.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageExtra {
+    /// The amount, such as "$12.40 of $50", "$8 balance" or "1,200 credits".
+    pub amount: String,
+    /// The share of the spend limit used, from 0 to 1; `None` when no limit is known.
+    pub fraction: Option<f32>,
 }
 
 impl UsageModel {
@@ -215,6 +239,10 @@ impl UsageModel {
             resets_in,
             label: String::new(),
             account: None,
+            plan: None,
+            reset_credits: None,
+            extra: None,
+            ring_tokens: None,
             windows: Vec::new(),
             read_text: String::new(),
             error: None,
@@ -480,7 +508,7 @@ mod tests {
     fn usage_copy_follows_the_ring_states() {
         assert_eq!(
             UsageStatus::Percent(62).headline().as_deref(),
-            Some("62 percent")
+            Some("62% left")
         );
         assert_eq!(UsageStatus::Loading.headline(), None);
         assert_eq!(
@@ -488,11 +516,15 @@ mod tests {
             Some("Usage not reported")
         );
         assert_eq!(
+            UsageStatus::TokensOnly.headline().as_deref(),
+            Some("Limits were not reported, so only token counts show.")
+        );
+        assert_eq!(
             UsageStatus::Unavailable.headline().as_deref(),
             Some("Usage unavailable")
         );
         assert_eq!(
-            UsageStatus::Failed.headline().as_deref(),
+            UsageStatus::Failed { last: None }.headline().as_deref(),
             Some("Usage could not be read")
         );
         assert_eq!(

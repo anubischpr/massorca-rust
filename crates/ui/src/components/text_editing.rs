@@ -5,7 +5,6 @@
 use gpui::actions;
 
 pub(crate) mod input;
-pub(crate) mod keymap;
 pub mod layout;
 pub(crate) mod masking;
 pub mod text_area;

@@ -1,4 +1,4 @@
-//! The path an open Windows file handle names now, as the operating system resolves it (decision 0103).
+//! The path an open Windows file handle names now, as the operating system resolves it (decisions 0103, 0136).
 #![allow(unsafe_code)]
 
 use std::ffi::OsString;

@@ -126,7 +126,15 @@ pub enum UsageState {
     /// `windows_read_at_ms`. The service tries again later, backing off.
     Error,
     /// The account's vendor sign-in is missing, so its usage is not read at all; it is read again once it is signed in.
+    /// Also the state of a signed-in account whose sign-in the vendor's usage endpoint still refuses after its own CLI
+    /// was run to refresh it (decision 0056, amendment of 2026-11-30); the account's own state is not changed by that,
+    /// and its usage is read again once its credential changes.
     SignedOut,
+    /// The account's sign-in expired, or the vendor's usage endpoint refused it, while a live session of the account
+    /// runs: that session's CLI refreshes the sign-in itself, and the service reads again on its next cycle (decision
+    /// 0056, amendment of 2026-11-30). Not an error. Windows still shown are those of an earlier `ok` reading, as of
+    /// `windows_read_at_ms`, kept as an `error` keeps them. A client that does not know it reads it as `Unknown`.
+    Refreshing,
     /// A state this client does not know.
     #[serde(other)]
     Unknown,
@@ -139,6 +147,8 @@ pub enum UsageSource {
     /// The vendor CLI's own logs and state files in the account's folder; nothing is fetched.
     #[default]
     LocalLogs,
+    /// The vendor's official usage endpoint, asked with the account's own credential (decisions 0154 and 0176).
+    OfficialApi,
     #[serde(other)]
     Unknown,
 }
@@ -247,7 +257,7 @@ impl UsageWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccountUsage, UsageList, UsageState, UsageWindow, WindowKind};
+    use super::{AccountUsage, UsageList, UsageSource, UsageState, UsageWindow, WindowKind};
     use serde_json::json;
 
     #[test]
@@ -284,11 +294,13 @@ mod tests {
     fn unknown_names_from_a_newer_peer_still_decode() {
         let usage: AccountUsage = serde_json::from_value(json!({
             "kind": "claude", "account": "a-2", "label": "x", "state": "throttled",
-            "windows": [{ "window": "quarterly" }], "source": "vendor_api"
+            "windows": [{ "window": "quarterly" }], "source": "a_future_source"
         }))
         .unwrap();
         assert_eq!(usage.state, UsageState::Unknown);
+        assert_eq!(usage.source, UsageSource::Unknown);
         assert_eq!(usage.windows[0].window, WindowKind::Unknown);
+        assert_eq!(usage.source, super::UsageSource::Unknown);
         assert!(!usage.windows[0].limited);
         assert_eq!(
             serde_json::to_value(UsageList::off()).unwrap(),

@@ -79,21 +79,24 @@ if PREV:
         if re.match(r"^\| [A-Z]+-\d+ \|", l):
             c = [x.strip() for x in l.strip()[2:-2].split(" | ")]
             prev[c[0]] = c[4]
-    assert set(prev) == set(ids), "previous coverage.md does not hold the same IDs"
+    assert set(prev) <= set(ids), "previous coverage.md holds IDs the inventory no longer has"
+NEW_IDS = [i for i in ids if PREV and i not in prev]
 MS = {"M1": "Core and CLI: workspaces, terminals, git", "M2": "Headless server driven by the CLI", "M3": "Agents, status, delegation, credentials", "M4": "Desktop app, first-version scope", "M5": "Android app", "M6": "Extensions and the rest of the inventory"}
 
 def changed_section():
     if not PREV: return ""
     s = f"## Changed since {PREV}\n\nThe previous measurement was taken on commit `{PREV}`. Same method, same reviewers' rules; every status change below was checked against the code on `{COMMIT}`.\n\n"
+    old = [i for i in ids if i in prev]
+    if NEW_IDS: s += f"Rows added to the inventory since `{PREV}`: {', '.join(NEW_IDS)}. Each column uses the rows that existed at its commit.\n\n"
     s += f"| Scope | Done % ({PREV}) | Done % ({COMMIT}) | Done or in review % ({PREV}) | Done or in review % ({COMMIT}) | Weighted % ({PREV}) | Weighted % ({COMMIT}) |\n|---|---|---|---|---|---|---|\n"
-    scopes = [("Whole inventory", ids), ("First version", [i for i in ids if i in fv])]
-    scopes += [(m, [i for i in ids if milestone(i) == m]) for m in MS]
-    for label, sel in scopes:
+    scopes = [("Whole inventory", ids, old), ("First version", [i for i in ids if i in fv], [i for i in old if i in fv])]
+    scopes += [(m, [i for i in ids if milestone(i) == m], [i for i in old if milestone(i) == m]) for m in MS]
+    for label, sel, osel in scopes:
         if not sel: continue
-        a, b = tally(sel, prev), tally(sel)
+        a, b = tally(osel, prev), tally(sel)
         s += f"| {label} | {a['p_done']} | {b['p_done']} | {a['p_dr']} | {b['p_dr']} | {a['p_w']} | {b['p_w']} |\n"
     moves = OrderedDict()
-    for i in ids:
+    for i in old:
         if prev[i] != cov[i][1]: moves.setdefault((prev[i], cov[i][1]), []).append(i)
     s += f"\n{sum(len(v) for v in moves.values())} features changed status:\n\n| From | To | Features | IDs |\n|---|---|---|---|\n"
     for (a, b), v in sorted(moves.items(), key=lambda kv: (-len(kv[1]), kv[0])):
@@ -105,7 +108,7 @@ tot = tally(ids); ftot = tally([i for i in ids if i in fv])
 TODAY = datetime.date.today().isoformat()
 out.write(f"""# Inventory coverage
 
-Status: measured {TODAY} on commit `{COMMIT}` (`origin/main`), against the 542 features of the [functional inventory](README.md). Generated content: regenerate it rather than editing rows by hand (see Method).
+Status: measured {TODAY} on commit `{COMMIT}` (`origin/main`), against the {len(ids)} features of the [functional inventory](README.md). Generated content: regenerate it rather than editing rows by hand (see Method).
 
 ## Headline
 
@@ -147,7 +150,7 @@ out.write("""
 
 1. Worktree at the measured commit; the open pull requests listed by `gh pr list --state open` at the same time.
 2. Eight read-only reviewers, one per group of inventory areas, read the code (`crates/`), the CLI reference (`docs/cli.md`), the decision records (`docs/decisions/`) and the open pull request diffs, and gave each feature one status with evidence. Evidence or it is not done: a name alone was not enough, the reviewer had to open the implementing code; a screen drawn on sample data was not counted as done.
-3. A script (`docs/inventory/coverage_assemble.py`) joined the rows with the inventory's README table and `first-version.md`, checked that every one of the 542 IDs appears exactly once, and computed the totals.
+3. A script (`docs/inventory/coverage_assemble.py`) joined the rows with the inventory's README table and `first-version.md`, checked that every inventory ID appears exactly once, and computed the totals.
 4. Milestone mapping (judgement, applied by prefix with listed exceptions): first-version features of WS, TERM and GIT, the core store (SET-01 to SET-04), `orca.yaml` scripts (CUS-01), core extension points (CUS-08), the local CLI groups (CLI-01, 03, 08, 09, 10, 11, 35) and core service hygiene (PLAT-07, PLAT-14, PLAT-18, PLAT-27) are M1; SRV, REM, CLD and CLI-04, CLI-05 are M2; AG, STAT, ACC, HIST, AUTO, profile import (SET-08), per-agent overrides (CUS-04) and the agent, automation and Bot Teams CLI groups (CLI-12, 14, 23, 24, 25, 32) are M3; every other first-version feature is M4. The inventory describes core behaviour, so no feature row is Android-only and M5 has no rows: Android reaches the M1 to M4 features through the same service.
 5. To regenerate: repeat step 2 on a new commit, starting from the previous rows and re-checking every row the new commits could change, then run `python docs/inventory/coverage_assemble.py <repo-root> <rows-dir> <commit> <previous-commit>`; the last argument reads the existing `coverage.md` as the earlier measurement and writes the \"Changed since\" section. `<rows-dir>` may hold a `reading.txt` with the paragraph shown under the headline. Keep this method section in step with any change.
 
