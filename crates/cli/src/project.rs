@@ -66,9 +66,15 @@ pub async fn execute(
         } => {
             let project = paths.selector(&project)?;
             let forgotten = if forget_workspaces {
+                // The service forgets archived workspaces too, so count them when the host has them.
+                let include_archived = client
+                    .welcome()
+                    .capabilities
+                    .iter()
+                    .any(|name| name == capabilities::WORKSPACE_ARCHIVE);
                 let list = WorkspaceListParams {
                     project: Some(project.clone()),
-                    include_archived: false,
+                    include_archived,
                 };
                 Some(client.workspace_list(&list).await?.workspaces.len())
             } else {
