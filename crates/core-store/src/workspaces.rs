@@ -78,6 +78,13 @@ impl FromSql for WorkspaceState {
     }
 }
 
+/// The archive and pin flags of one workspace (decision 0187). Both are off for a workspace that never set them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkspaceFlags {
+    pub archived: bool,
+    pub pinned: bool,
+}
+
 /// One row of `workspaces`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRow {
@@ -120,6 +127,13 @@ fn workspace_from_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceRow> {
         comment: row.get("comment")?,
         name_generated: row.get("name_generated")?,
         in_place: row.get("in_place")?,
+    })
+}
+
+fn flags_from_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceFlags> {
+    Ok(WorkspaceFlags {
+        archived: row.get("archived")?,
+        pinned: row.get("pinned")?,
     })
 }
 
@@ -270,6 +284,33 @@ impl Store {
         let changed = self.lock().execute(
             "UPDATE workspaces SET state = ?2 WHERE id = ?1",
             params![id, state],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The archive and pin flags of workspace `id`; `None` when there is no such workspace.
+    pub fn workspace_flags(&self, id: &str) -> Result<Option<WorkspaceFlags>, StoreError> {
+        self.query_optional(
+            "SELECT archived, pinned FROM workspaces WHERE id = ?1",
+            [id],
+            flags_from_row,
+        )
+    }
+
+    /// Sets whether workspace `id` is archived. Returns whether a row was found.
+    pub fn set_workspace_archived(&self, id: &str, archived: bool) -> Result<bool, StoreError> {
+        let changed = self.lock().execute(
+            "UPDATE workspaces SET archived = ?2 WHERE id = ?1",
+            params![id, archived],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Sets whether workspace `id` is pinned. Returns whether a row was found.
+    pub fn set_workspace_pinned(&self, id: &str, pinned: bool) -> Result<bool, StoreError> {
+        let changed = self.lock().execute(
+            "UPDATE workspaces SET pinned = ?2 WHERE id = ?1",
+            params![id, pinned],
         )?;
         Ok(changed > 0)
     }

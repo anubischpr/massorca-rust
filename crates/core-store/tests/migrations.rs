@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 use std::thread;
 
-use massorca_core_store::{MIGRATIONS, Store, StoreError};
+use massorca_core_store::{MIGRATIONS, Store, StoreError, WorkspaceFlags};
 use rusqlite::Connection;
 
 fn latest() -> i64 {
@@ -347,4 +347,35 @@ fn a_workspace_from_before_the_generated_name_step_is_not_marked_generated() {
 
     assert_eq!(user_version(&path), latest());
     assert!(!store.get_workspace("w1").unwrap().unwrap().name_generated);
+}
+
+#[test]
+fn a_workspace_from_before_the_archive_and_pin_step_is_neither_archived_nor_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store_path(&dir);
+    {
+        // Every frozen step, as an older build left the file: the file steps are still pending.
+        let connection = Connection::open(&path).unwrap();
+        for step in MIGRATIONS.iter() {
+            connection.execute_batch(step.sql).unwrap();
+        }
+        connection
+            .execute_batch(&format!(
+                "PRAGMA user_version = {};
+                 INSERT INTO projects (id, kind, path, path_key, name, workspaces_root, added_at)
+                 VALUES ('p1', 'git', '/repos/app', '/repos/app', 'app', '/ws', 1);
+                 INSERT INTO workspaces (id, project_id, kind, name, path, path_key, branch, base_ref, created_branch, state, request_id, created_at)
+                 VALUES ('w1', 'p1', 'worktree', 'otter', '/ws/otter', '/ws/otter', 'otter', 'main', 1, 'ready', NULL, 1);",
+                latest()
+            ))
+            .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+
+    assert_eq!(user_version(&path), latest());
+    assert_eq!(
+        store.workspace_flags("w1").unwrap(),
+        Some(WorkspaceFlags::default())
+    );
 }
