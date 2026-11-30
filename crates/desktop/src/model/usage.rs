@@ -253,7 +253,7 @@ fn tokens_text(tokens: u64) -> String {
 #[cfg(test)]
 mod tests {
     use massorca_protocol::methods::usage::{
-        AccountUsage, UsageList, UsageState, UsageWindow, WindowKind,
+        AccountUsage, ExtraUsage, UsageList, UsageState, UsageWindow, WindowKind,
     };
 
     use super::*;
@@ -268,6 +268,13 @@ mod tests {
         }
     }
 
+    fn weekly(percent: Option<f64>) -> UsageWindow {
+        UsageWindow {
+            used_percent: percent,
+            ..UsageWindow::new(WindowKind::Weekly)
+        }
+    }
+
     fn session(percent: Option<f64>, tokens: Option<u64>) -> UsageWindow {
         UsageWindow {
             window_minutes: Some(300),
@@ -279,38 +286,51 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_percent_is_unknown_and_a_reported_zero_is_zero() {
+    fn the_ring_shows_what_is_left_rounded_down_and_never_below_zero() {
+        let mut codex = account("codex", "a-2", UsageState::Ok);
+        codex.windows = vec![session(Some(61.6), None)];
+        assert_eq!(status_of(&codex), UsageStatus::Percent(38));
+        codex.windows = vec![session(Some(0.0), None)];
+        assert_eq!(status_of(&codex), UsageStatus::Percent(100));
+        codex.windows = vec![session(Some(104.0), None)];
+        assert_eq!(status_of(&codex), UsageStatus::Percent(0));
+        codex.windows = vec![UsageWindow {
+            limited: true,
+            ..session(None, None)
+        }];
+        assert_eq!(status_of(&codex), UsageStatus::Percent(0));
+    }
+
+    #[test]
+    fn a_window_with_only_tokens_is_tokens_only_and_one_with_nothing_is_not_reported() {
         let mut claude = account("claude", "a-1", UsageState::Ok);
         claude.windows = vec![session(None, Some(120_000))];
+        assert_eq!(status_of(&claude), UsageStatus::TokensOnly);
+        claude.windows = vec![session(None, None)];
         assert_eq!(status_of(&claude), UsageStatus::NotReported);
-        let mut codex = account("codex", "a-2", UsageState::Ok);
-        codex.windows = vec![session(Some(0.0), None)];
-        assert_eq!(status_of(&codex), UsageStatus::Percent(0));
+        claude.windows = vec![session(Some(0.0), Some(5))];
+        assert_eq!(status_of(&claude), UsageStatus::Percent(100));
     }
 
     #[test]
     fn the_five_hour_window_draws_the_ring_and_the_weekly_one_is_the_fallback() {
         let mut codex = account("codex", "a-2", UsageState::Ok);
-        codex.windows = vec![
-            UsageWindow {
-                used_percent: Some(35.0),
-                ..UsageWindow::new(WindowKind::Weekly)
-            },
-            session(Some(62.4), None),
-        ];
-        assert_eq!(status_of(&codex), UsageStatus::Percent(62));
+        codex.windows = vec![weekly(Some(35.0)), session(Some(62.4), None)];
+        assert_eq!(status_of(&codex), UsageStatus::Percent(37));
         codex.windows.remove(1);
-        assert_eq!(status_of(&codex), UsageStatus::Percent(35));
+        assert_eq!(status_of(&codex), UsageStatus::Percent(65));
         codex.windows.clear();
         assert_eq!(status_of(&codex), UsageStatus::NotReported);
     }
 
     #[test]
-    fn an_error_holds_no_stale_percent_and_an_unknown_state_is_unavailable() {
+    fn an_error_keeps_the_last_value_only_while_the_service_keeps_the_windows() {
         let mut codex = account("codex", "a-2", UsageState::Error);
         codex.error = Some("the log folder is locked".into());
         codex.windows = vec![session(Some(90.0), None)];
-        assert_eq!(status_of(&codex), UsageStatus::Failed);
+        assert_eq!(status_of(&codex), UsageStatus::Failed { last: Some(10) });
+        codex.windows.clear();
+        assert_eq!(status_of(&codex), UsageStatus::Failed { last: None });
         let unknown = account("codex", "a-3", UsageState::Unknown);
         assert_eq!(status_of(&unknown), UsageStatus::Unavailable);
         let signed_out = account("claude", "a-4", UsageState::SignedOut);
@@ -363,22 +383,25 @@ mod tests {
                 account: "a-1".into()
             })
         );
-        assert_eq!(lines[0].status, UsageStatus::NotReported);
+        assert_eq!(lines[0].status, UsageStatus::TokensOnly);
         assert_eq!(lines[0].read_text, "3 min ago");
         assert_eq!(lines[0].windows[0].title, "5-hour window");
-        assert_eq!(lines[0].windows[0].value, "1.2 M tokens");
+        assert_eq!(lines[0].windows[0].value, "1.2M tokens");
         assert_eq!(lines[0].windows[0].resets, "Resets in 2 h");
         assert_eq!(lines[0].windows[1].title, "Weekly window");
-        assert_eq!(lines[0].windows[1].value, "9.0 M tokens");
+        assert_eq!(lines[0].windows[1].value, "9.0M tokens");
         assert!(lines[0].windows[1].resets.starts_with("Resets "));
         assert_eq!((lines[1].agent, lines[1].slot), (Agent::Codex, 2));
         assert_eq!(lines[1].status, UsageStatus::NotReported);
     }
 
     #[test]
-    fn a_window_names_its_percent_and_its_limit_and_an_unreported_one_says_so() {
-        let percent = window_line(&session(Some(62.4), None), NOW);
-        assert_eq!(percent.value, "62 % used");
+    fn a_window_names_what_is_left_and_a_limit_reads_limit_reached() {
+        let left = window_line(&session(Some(62.4), None), NOW);
+        assert_eq!(
+            (left.value.as_str(), left.left, left.reached),
+            ("37% left", Some(37), false)
+        );
         let limited = window_line(
             &UsageWindow {
                 limited: true,
@@ -386,18 +409,137 @@ mod tests {
             },
             NOW,
         );
-        assert!(limited.limited);
+        assert_eq!(
+            (limited.value.as_str(), limited.left, limited.reached),
+            ("Limit reached", Some(0), true)
+        );
+        let tokens = window_line(&session(None, Some(297_000)), NOW);
+        assert_eq!((tokens.value.as_str(), tokens.left), ("297k tokens", None));
         assert_eq!(window_line(&session(None, None), NOW).value, "Not reported");
     }
 
     #[test]
-    fn a_reading_above_100_percent_keeps_its_figure_and_is_over_the_limit() {
+    fn a_named_window_does_not_draw_the_ring_while_an_own_window_has_a_reading() {
         let mut claude = account("claude", "a-1", UsageState::Ok);
-        claude.windows = vec![session(Some(104.0), None)];
-        assert_eq!(status_of(&claude), UsageStatus::Percent(104));
-        let line = window_line(&session(Some(104.0), None), NOW);
-        assert_eq!(line.percent, Some(104.0));
-        assert_eq!(line.value, "104 % used");
+        claude.windows = vec![
+            UsageWindow {
+                name: Some("Fable".into()),
+                ..weekly(Some(99.0))
+            },
+            session(Some(62.0), None),
+        ];
+        assert_eq!(status_of(&claude), UsageStatus::Percent(38));
+        let mut gemini = account("gemini", "a-5", UsageState::Ok);
+        gemini.windows = vec![UsageWindow {
+            name: Some("Gemini 2.5 Pro".into()),
+            ..weekly(Some(40.0))
+        }];
+        assert_eq!(status_of(&gemini), UsageStatus::Percent(60));
+    }
+
+    #[test]
+    fn the_windows_read_in_the_popover_order_and_a_named_one_takes_its_name() {
+        let mut claude = account("claude", "a-1", UsageState::Ok);
+        claude.windows = vec![
+            UsageWindow {
+                name: Some("Fable".into()),
+                ..weekly(Some(20.0))
+            },
+            UsageWindow {
+                used_percent: Some(40.0),
+                ..UsageWindow::new(WindowKind::Monthly)
+            },
+            UsageWindow {
+                name: Some("Pool".into()),
+                used_percent: Some(5.0),
+                ..UsageWindow::new(WindowKind::Unknown)
+            },
+            weekly(Some(10.0)),
+            session(Some(30.0), None),
+        ];
+        let titles: Vec<String> = ring(&claude, 0, NOW)
+            .windows
+            .into_iter()
+            .map(|line| line.title)
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "5-hour window",
+                "Weekly window",
+                "Weekly, Fable",
+                "Monthly window",
+                "Pool"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_plan_reset_credits_and_extra_usage_come_from_the_service() {
+        let mut codex = account("codex", "a-2", UsageState::Ok);
+        codex.plan = Some("plus".into());
+        codex.reset_credits_available = Some(2);
+        codex.extra_usage = Some(ExtraUsage {
+            currency: "USD".into(),
+            exponent: 2,
+            spent_minor: Some(1240),
+            limit_minor: Some(5000),
+            balance_minor: None,
+        });
+        codex.windows = vec![session(Some(62.0), None)];
+        let model = ring(&codex, 0, NOW);
+        assert_eq!(model.plan.as_deref(), Some("Plus"));
+        assert_eq!(model.reset_credits, Some(2));
+        let extra = model.extra.expect("the extra usage is reported");
+        assert_eq!(extra.amount, "$12.40 of $50");
+        assert!(
+            extra
+                .fraction
+                .is_some_and(|fraction| (fraction - 0.248).abs() < 1e-4)
+        );
+    }
+
+    #[test]
+    fn money_reads_in_its_currency_with_the_decimals_the_service_gives() {
+        assert_eq!(money_text(1240, 2, "USD"), "$12.40");
+        assert_eq!(money_text(5000, 2, "USD"), "$50");
+        assert_eq!(money_text(1250, 2, "EUR"), "12.50 EUR");
+        assert_eq!(money_text(1_200, 0, "credits"), "1,200 credits");
+    }
+
+    #[test]
+    fn a_prepaid_balance_alone_reads_as_a_balance_with_no_bar() {
+        let extra = extra_of(&ExtraUsage {
+            currency: "USD".into(),
+            exponent: 2,
+            spent_minor: None,
+            limit_minor: None,
+            balance_minor: Some(800),
+        })
+        .expect("a balance is reported");
+        assert_eq!(extra.amount, "$8 balance");
+        assert_eq!(extra.fraction, None);
+    }
+
+    #[test]
+    fn tokens_read_in_thousands_and_millions() {
+        assert_eq!(tokens_text(297_000), "297k tokens");
+        assert_eq!(tokens_text(1_200_000), "1.2M tokens");
+        assert_eq!(tokens_text(9_000_000), "9.0M tokens");
+        assert_eq!(tokens_text(500), "500 tokens");
+    }
+
+    #[test]
+    fn the_checked_time_is_when_the_shown_windows_were_read_not_the_last_attempt() {
+        let mut claude = account("claude", "a-1", UsageState::Error);
+        claude.error = Some("the read timed out".into());
+        claude.fetched_at_ms = Some(NOW - 60_000);
+        claude.windows = vec![session(Some(62.0), None)];
+        claude.windows_read_at_ms = Some(NOW - 12 * 60_000);
+        assert_eq!(ring(&claude, 0, NOW).read_text, "12 min ago");
+        claude.windows_read_at_ms = None;
+        claude.windows.clear();
+        assert_eq!(ring(&claude, 0, NOW).read_text, "");
     }
 
     #[test]

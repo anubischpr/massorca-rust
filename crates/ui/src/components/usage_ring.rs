@@ -455,14 +455,15 @@ mod tests {
     }
 
     #[test]
-    fn the_warning_and_limit_thresholds_are_inclusive() {
-        assert_eq!(usage_level(0.0), UsageLevel::Normal);
-        assert_eq!(usage_level(79.9), UsageLevel::Normal);
-        assert_eq!(usage_level(80.0), UsageLevel::Warn);
-        assert_eq!(usage_level(94.9), UsageLevel::Warn);
-        assert_eq!(usage_level(95.0), UsageLevel::Limit);
-        assert_eq!(usage_level(120.0), UsageLevel::Limit);
-        assert_eq!(usage_level(f32::NAN), UsageLevel::Normal);
+    fn the_warning_and_limit_thresholds_are_inclusive_on_what_is_left() {
+        assert_eq!(usage_level(100.0), UsageLevel::Normal);
+        assert_eq!(usage_level(20.1), UsageLevel::Normal);
+        assert_eq!(usage_level(20.0), UsageLevel::Warn);
+        assert_eq!(usage_level(5.1), UsageLevel::Warn);
+        assert_eq!(usage_level(5.0), UsageLevel::Limit);
+        assert_eq!(usage_level(0.0), UsageLevel::Limit);
+        assert_eq!(usage_level(150.0), UsageLevel::Normal);
+        assert_eq!(usage_level(f32::NAN), UsageLevel::Limit);
     }
 
     #[test]
@@ -507,42 +508,50 @@ mod tests {
     }
 
     #[test]
-    fn a_rise_across_a_threshold_is_announced_once() {
+    fn a_fall_in_what_is_left_across_a_threshold_is_announced_once() {
         assert_eq!(crossed_threshold(None, 50.0), None);
-        assert_eq!(crossed_threshold(Some(70.0), 85.0), Some(UsageLevel::Warn));
-        assert_eq!(crossed_threshold(Some(79.0), 80.0), Some(UsageLevel::Warn));
-        assert_eq!(crossed_threshold(Some(85.0), 90.0), None);
-        assert_eq!(crossed_threshold(Some(90.0), 96.0), Some(UsageLevel::Limit));
-        assert_eq!(crossed_threshold(Some(96.0), 85.0), None);
+        assert_eq!(crossed_threshold(Some(30.0), 18.0), Some(UsageLevel::Warn));
+        assert_eq!(crossed_threshold(Some(25.0), 20.0), Some(UsageLevel::Warn));
+        assert_eq!(crossed_threshold(Some(18.0), 12.0), None);
+        assert_eq!(crossed_threshold(Some(12.0), 4.0), Some(UsageLevel::Limit));
+        assert_eq!(crossed_threshold(Some(4.0), 12.0), None);
         assert_eq!(
-            announcement(UsageLevel::Warn).as_deref(),
-            Some("Usage at 80 percent")
+            announcement("Claude", UsageLevel::Warn, 19.0).as_deref(),
+            Some("Claude usage: 20 percent left")
         );
         assert_eq!(
-            announcement(UsageLevel::Limit).as_deref(),
-            Some("Usage at 95 percent")
+            announcement("Claude", UsageLevel::Limit, 3.0).as_deref(),
+            Some("Claude usage: 5 percent left")
         );
-        assert_eq!(announcement(UsageLevel::Normal), None);
+        assert_eq!(
+            announcement("Claude", UsageLevel::Limit, 0.0).as_deref(),
+            Some("Claude usage: limit reached")
+        );
+        assert_eq!(announcement("Claude", UsageLevel::Normal, 50.0), None);
     }
 
     #[test]
-    fn the_name_carries_the_numbers_and_the_copy_of_each_state() {
+    fn the_name_carries_the_percent_left_and_the_copy_of_each_state() {
         assert_eq!(
-            usage_name("Claude", UsageReading::Percent(62.4), Some("2 days"), None),
-            "Claude usage 62 percent, resets in 2 days"
+            usage_name("Claude", UsageReading::Percent(38.4), Some("2 days"), None),
+            "Claude usage 38 percent left, resets in 2 days"
         );
         assert_eq!(
             usage_name(
                 "Claude",
-                UsageReading::Percent(62.0),
+                UsageReading::Percent(38.0),
                 None,
                 Some("5 min ago")
             ),
-            "Claude usage 62 percent, last known 5 min ago"
+            "Claude usage 38 percent left, last known 5 min ago"
+        );
+        assert_eq!(
+            usage_name("Claude", UsageReading::Percent(0.0), None, None),
+            "Claude usage 0 percent left"
         );
         assert_eq!(
             usage_name("Claude", UsageReading::Percent(150.0), None, None),
-            "Claude usage 100 percent"
+            "Claude usage 100 percent left"
         );
         assert_eq!(
             usage_name("Claude", UsageReading::Loading, None, None),
@@ -553,17 +562,21 @@ mod tests {
             "Usage not reported"
         );
         assert_eq!(
+            usage_name("Claude", UsageReading::TokensOnly, None, None),
+            "Claude usage: limit not reported"
+        );
+        assert_eq!(
             usage_name("Claude", UsageReading::Unavailable, None, None),
             "Usage unavailable"
         );
         assert_eq!(
             usage_name(
                 "Claude",
-                UsageReading::Failed { last: Some(62.0) },
+                UsageReading::Failed { last: Some(38.0) },
                 None,
                 None
             ),
-            "Usage could not be read, last value 62 percent"
+            "Usage could not be read, last value 38 percent left"
         );
         assert_eq!(
             usage_name("Claude", UsageReading::Failed { last: None }, None, None),
@@ -572,21 +585,31 @@ mod tests {
     }
 
     #[test]
-    fn the_arc_starts_at_twelve_and_spans_the_percentage() {
+    fn the_arc_starts_at_twelve_and_spans_the_percentage_left() {
         let palette = Palette::DARK;
         let slot = UsageSlot::default();
         let half = arc_for(UsageReading::Percent(50.0), false, slot, &palette, 0.0)
-            .expect("50 percent draws an arc");
+            .expect("50 percent left draws an arc");
         assert_eq!(half.start, 0.0);
         assert_close(half.sweep, 180.0);
         let full = arc_for(UsageReading::Percent(150.0), false, slot, &palette, 0.0)
-            .expect("over 100 percent draws a full arc");
+            .expect("over 100 percent clamps to a full arc");
         assert_close(full.sweep, 360.0);
-        assert_eq!(full.color, palette.usage.ring_limit);
+        assert_eq!(full.color, slot.color(&palette));
         assert_eq!(
             arc_for(UsageReading::Percent(0.0), false, slot, &palette, 0.0),
             None
         );
+        let kept = arc_for(
+            UsageReading::Failed { last: Some(38.0) },
+            false,
+            slot,
+            &palette,
+            0.0,
+        )
+        .expect("a kept value draws its last arc");
+        assert_close(kept.sweep, 136.8);
+        assert_eq!(kept.color, slot.color(&palette));
     }
 
     #[test]
@@ -626,7 +649,9 @@ mod tests {
         for reading in [
             UsageReading::NotReported,
             UsageReading::Unavailable,
-            UsageReading::Failed { last: Some(62.0) },
+            UsageReading::TokensOnly,
+            UsageReading::SignedOut,
+            UsageReading::Failed { last: None },
         ] {
             assert_eq!(
                 arc_for(reading, false, slot, &palette, 0.0),
@@ -637,21 +662,30 @@ mod tests {
     }
 
     #[test]
-    fn corner_dots_mark_thresholds_and_failures_but_not_stale_values() {
+    fn corner_dots_mark_thresholds_and_failures_but_not_stale_or_token_only_values() {
         assert_eq!(corner_dot(UsageReading::Percent(62.0), false), None);
         assert_eq!(
-            corner_dot(UsageReading::Percent(85.0), false),
+            corner_dot(UsageReading::Percent(15.0), false),
             Some(CornerDot::Warn)
         );
         assert_eq!(
-            corner_dot(UsageReading::Percent(97.0), false),
+            corner_dot(UsageReading::Percent(3.0), false),
+            Some(CornerDot::Limit)
+        );
+        assert_eq!(
+            corner_dot(UsageReading::Percent(0.0), false),
             Some(CornerDot::Limit)
         );
         assert_eq!(
             corner_dot(UsageReading::Failed { last: None }, false),
             Some(CornerDot::Danger)
         );
-        assert_eq!(corner_dot(UsageReading::Percent(97.0), true), None);
+        assert_eq!(
+            corner_dot(UsageReading::Failed { last: Some(38.0) }, false),
+            Some(CornerDot::Danger)
+        );
+        assert_eq!(corner_dot(UsageReading::TokensOnly, false), None);
+        assert_eq!(corner_dot(UsageReading::Percent(3.0), true), None);
     }
 
     #[test]

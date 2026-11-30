@@ -247,7 +247,7 @@ impl UsageWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccountUsage, UsageList, UsageState, UsageWindow, WindowKind};
+    use super::{AccountUsage, UsageList, UsageSource, UsageState, UsageWindow, WindowKind};
     use serde_json::json;
 
     #[test]
@@ -288,6 +288,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(usage.state, UsageState::Unknown);
+        assert_eq!(usage.source, UsageSource::Unknown);
         assert_eq!(usage.windows[0].window, WindowKind::Unknown);
         assert!(!usage.windows[0].limited);
         assert_eq!(

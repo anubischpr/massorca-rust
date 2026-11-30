@@ -606,7 +606,7 @@ mod tests {
         assert!(refresh_busy(UsageStatus::Loading, false));
         assert!(refresh_busy(UsageStatus::Percent(40), true));
         assert!(!refresh_busy(UsageStatus::Percent(40), false));
-        assert!(!refresh_busy(UsageStatus::Failed, false));
+        assert!(!refresh_busy(UsageStatus::Failed { last: None }, false));
     }
 
     #[test]
@@ -664,5 +664,79 @@ mod tests {
             Some("Checked 3 min ago".into())
         );
         assert_eq!(footer_reading(None, true), None);
+    }
+
+    #[test]
+    fn the_checked_line_shows_the_age_of_the_windows_it_reads() {
+        assert_eq!(
+            checked_text(UsageStatus::Percent(38), "3 min ago"),
+            Some("Checked 3 min ago".into())
+        );
+        assert_eq!(
+            checked_text(UsageStatus::TokensOnly, "1 min ago"),
+            Some("Checked 1 min ago".into())
+        );
+        assert_eq!(
+            checked_text(UsageStatus::NotReported, "3 min ago"),
+            Some("Checked 3 min ago".into())
+        );
+        assert_eq!(
+            checked_text(UsageStatus::Failed { last: Some(38) }, "12 min ago"),
+            Some("Checked 12 min ago".into())
+        );
+        assert_eq!(checked_text(UsageStatus::Failed { last: None }, ""), None);
+        assert_eq!(checked_text(UsageStatus::Loading, "3 min ago"), None);
+        assert_eq!(checked_text(UsageStatus::Percent(38), ""), None);
+    }
+
+    #[test]
+    fn an_error_says_it_shows_the_last_value_only_when_it_keeps_one() {
+        assert_eq!(
+            error_text(true),
+            "Could not read usage. Showing the last value."
+        );
+        assert_eq!(error_text(false), "Could not read usage.");
+    }
+
+    #[test]
+    fn the_tokens_only_note_shows_when_every_shown_window_is_tokens_only() {
+        let tokens = UsageWindowLine {
+            title: "Weekly window".into(),
+            value: "297k tokens".into(),
+            resets: String::new(),
+            left: None,
+            reached: false,
+        };
+        let limit = UsageWindowLine {
+            value: "38% left".into(),
+            left: Some(38),
+            ..tokens.clone()
+        };
+        assert!(all_token_only(std::slice::from_ref(&tokens)));
+        assert!(!all_token_only(&[tokens, limit]));
+        assert!(!all_token_only(&[]));
+    }
+
+    #[test]
+    fn reset_credits_read_as_a_count() {
+        assert_eq!(reset_credits_text(1), "1 reset credit available");
+        assert_eq!(reset_credits_text(2), "2 reset credits available");
+        assert_eq!(reset_credits_text(0), "0 reset credits available");
+    }
+
+    #[test]
+    fn a_kept_error_draws_its_last_arc_and_a_token_only_ring_has_no_value() {
+        assert_eq!(
+            usage_reading(UsageStatus::Failed { last: Some(38) }),
+            UsageReading::Failed { last: Some(38.0) }
+        );
+        assert_eq!(
+            usage_reading(UsageStatus::Percent(0)),
+            UsageReading::Percent(0.0)
+        );
+        assert_eq!(
+            usage_reading(UsageStatus::TokensOnly),
+            UsageReading::TokensOnly
+        );
     }
 }

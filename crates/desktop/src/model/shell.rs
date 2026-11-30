@@ -471,7 +471,7 @@ mod tests {
     fn usage_copy_follows_the_ring_states() {
         assert_eq!(
             UsageStatus::Percent(62).headline().as_deref(),
-            Some("62 percent")
+            Some("62% left")
         );
         assert_eq!(UsageStatus::Loading.headline(), None);
         assert_eq!(
@@ -479,11 +479,15 @@ mod tests {
             Some("Usage not reported")
         );
         assert_eq!(
+            UsageStatus::TokensOnly.headline().as_deref(),
+            Some("Limits were not reported, so only token counts show.")
+        );
+        assert_eq!(
             UsageStatus::Unavailable.headline().as_deref(),
             Some("Usage unavailable")
         );
         assert_eq!(
-            UsageStatus::Failed.headline().as_deref(),
+            UsageStatus::Failed { last: None }.headline().as_deref(),
             Some("Usage could not be read")
         );
         assert_eq!(
