@@ -1,8 +1,10 @@
 //! `commands.describe`: the command table, each command with the capability and permission of the method it issues.
 
+pub(super) mod commands;
+
 use massorca_protocol::ErrorBody;
 use massorca_protocol::capabilities::COMMANDS;
-use massorca_protocol::methods::commands::{self, CommandEntry, CommandTable};
+use massorca_protocol::methods::commands::{CommandEntry, CommandTable, DESCRIBE};
 
 use super::NoParams;
 use crate::context::{Registries, RequestCtx};
@@ -14,13 +16,9 @@ use crate::registry::RegistrationHandle;
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
     Ok(vec![
         registries.capabilities.register(COMMANDS, Owner::Core)?,
-        registries.methods.register(
-            Owner::Core,
-            commands::DESCRIBE,
-            COMMANDS,
-            Permission::Read,
-            describe,
-        )?,
+        registries
+            .methods
+            .register(Owner::Core, DESCRIBE, COMMANDS, Permission::Read, describe)?,
     ])
 }
 

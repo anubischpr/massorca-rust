@@ -2,11 +2,10 @@
 
 use serde_json::json;
 
-use super::CommandDescriptor;
-use super::core_table::{command, no_args, selector};
+use crate::commands::{CommandDescriptor, command, no_args, selector};
 
 /// The team commands, then the palette entries for the team, bot and project methods without a CLI path.
-pub fn team_commands() -> Vec<CommandDescriptor> {
+pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
     vec![
         command(
             "team.create",

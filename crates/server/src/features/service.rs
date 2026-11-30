@@ -1,5 +1,7 @@
 //! `service.info` and `service.shutdown` (capability `service/1`).
 
+pub(super) mod commands;
+
 use std::time::Duration;
 
 use massorca_core_git::{GitAvailability, GitVersion};
