@@ -140,10 +140,11 @@ pub(crate) fn require_team_in_scope(
     Ok(())
 }
 
-/// Refuses an agent run managing Board `task` outside its scope (decision 0191): `task.done`, `reopen`, `rm`, `stop`
-/// and `update`. A run may manage a task of its own team (it is itself the session of a task of that team, as a
-/// coordinator bot is), or a task whose place is in its scope ([`require_task_place_in_scope`]). A task that never
-/// started counts too.
+/// Refuses an agent run managing Board `task` outside its scope (decision 0191): `task.done`, `reopen`, `rm` and
+/// `update`. A run may manage a task of its own team (it is itself the session of a task of that team, as a coordinator
+/// bot is), or a task whose place is in its scope ([`require_task_place_in_scope`]). A task that never started counts
+/// too. `task.start` and `task.stop` follow the place rule alone (G-f): membership never starts or stops a teammate's
+/// run outside the run's scope.
 pub(crate) fn require_task_in_scope(
     store: &Store,
     principal: &Principal,
@@ -153,18 +154,26 @@ pub(crate) fn require_task_in_scope(
     let Some(run) = principal.run() else {
         return Ok(());
     };
-    let own_task = store
-        .find_task_by_session(&run.session)
-        .map_err(store_error)?;
-    if own_task.is_some_and(|own| own.team_id == task.team_id) {
-        return Ok(());
+    if !PLACE_RULE_ONLY.contains(&method) {
+        let own_task = store
+            .find_task_by_session(&run.session)
+            .map_err(store_error)?;
+        if own_task.is_some_and(|own| own.team_id == task.team_id) {
+            return Ok(());
+        }
     }
     require_task_place_in_scope(store, principal, method, task)
 }
 
+/// Board methods a run may call only where the task runs in its scope, whatever team it is in (decision 0191, G-f).
+const PLACE_RULE_ONLY: &[&str] = &[
+    massorca_protocol::methods::tasks::START,
+    massorca_protocol::methods::tasks::STOP,
+];
+
 /// Refuses an agent run a task whose place lies outside its scope (decision 0191): the task runs in its linked project,
 /// which must be the run's project, or else in its team's folder, which must be the run's own workspace. `task.start`
-/// uses this rule alone, so team membership never starts work in another project.
+/// and `task.stop` use this rule alone, so team membership never starts or stops work in another project.
 pub(crate) fn require_task_place_in_scope(
     store: &Store,
     principal: &Principal,
@@ -430,5 +439,35 @@ mod scope_tests {
         assert!(check(&stranger, &never_started).is_err());
         // The owner is never checked.
         assert!(check(&Principal::Owner, &other_team).is_ok());
+    }
+
+    /// `task.stop` follows the place rule, as `task.start` does (decision 0191, G-f): a coordinator bot stops no
+    /// teammate's run outside its scope, while `done`, `reopen`, `rm` and `update` keep team membership.
+    #[test]
+    fn a_bot_stops_only_a_teammates_task_that_runs_in_its_scope() {
+        let store = board();
+        task(&store, "a", None, Some("coordinator"));
+        let in_folder = run("coordinator", "folder-a", "bot-teams", true);
+        let in_linked = task(&store, "a", Some("linked"), Some("worker"));
+        let in_its_folder = task(&store, "a", None, Some("helper"));
+        let stop = |principal: &Principal, task: &TaskRow| {
+            require_task_in_scope(&store, principal, "task.stop", task)
+        };
+
+        let refused = stop(&in_folder, &in_linked).unwrap_err();
+        assert_eq!(refused.code, codes::PERMISSION_RUN_SCOPE);
+        assert!(refused.message.contains("task.stop"), "{}", refused.message);
+        assert!(stop(&in_folder, &in_its_folder).is_ok());
+        for method in ["task.done", "task.reopen", "task.rm", "task.update"] {
+            assert!(
+                require_task_in_scope(&store, &in_folder, method, &in_linked).is_ok(),
+                "{method}"
+            );
+        }
+        // A run of the linked project stops the task that runs there; the owner stops any.
+        let in_app = run("stranger", "app-wt", "app", false);
+        assert!(stop(&in_app, &in_linked).is_ok());
+        assert!(stop(&in_app, &in_its_folder).is_err());
+        assert!(stop(&Principal::Owner, &in_linked).is_ok());
     }
 }

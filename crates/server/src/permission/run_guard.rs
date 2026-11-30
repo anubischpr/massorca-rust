@@ -270,7 +270,7 @@ const HANDLER: &[(&str, &str)] = &[
     ),
     (
         "task.stop",
-        "the handler checks the task's team and project (require_task_in_scope)",
+        "the handler checks where the task runs, as task.start (require_task_place_in_scope)",
     ),
     (
         "task.update",
