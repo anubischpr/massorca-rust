@@ -260,6 +260,26 @@ fn a_read_only_child_is_sent_without_a_name(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_picked_current_worktree_is_sent_without_a_name(cx: &mut TestAppContext) {
+    let (mut rig, cx) = with_running_session(cx);
+    open_form(&rig, cx);
+    declare(&rig, cx, writing(WritingChild::OwnWorktree));
+    type_prompt(&rig, cx, "Fix the parser");
+    type_into(&rig, cx, |form| &form.name, "docs");
+    rig.shell
+        .update(cx, |shell, cx| shell.set_delegate_same_workspace(true, cx));
+    click(cx, "dialog-action");
+
+    let Some(Command::Delegate { params, .. }) = rig.script.next() else {
+        panic!("an agent.delegate call was expected");
+    };
+    assert_eq!(
+        (params.same_workspace, params.read_only, params.name),
+        (true, false, None)
+    );
+}
+
+#[gpui::test]
 fn the_agents_offered_are_the_ones_turned_on_and_detected_here(cx: &mut TestAppContext) {
     let (rig, cx) = with_running_session(cx);
     open_form(&rig, cx);

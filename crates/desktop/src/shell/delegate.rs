@@ -24,7 +24,7 @@ use massorca_ui::{ActiveTheme, TextStyled};
 use super::Shell;
 use crate::model::agent_delegate::{
     DelegateDraft, NO_KIND, PlacementNotice, SessionDelegation, delegate_params, delegation_of,
-    new_request_id, placement_notice, starting_kind,
+    form_notice, new_request_id, same_workspace_offered, starting_kind,
 };
 use crate::model::agent_kinds::{KindChoice, session_kind_choices};
 use crate::service::Refusal;
@@ -45,6 +45,8 @@ pub(super) struct DelegateForm {
     /// The delegation the session declares, or `None` while no session declares one.
     pub(super) delegation: Option<SessionDelegation>,
     pub(super) read_only: bool,
+    /// The person picked the current worktree for the writing child. Offered only where the session allows it.
+    pub(super) same_workspace: bool,
     /// The id of the last submit sent. It stays while the answer or its refusal shows, so the next submit sends it.
     pub(super) request: Option<String>,
     pub(super) sending: bool,
@@ -67,7 +69,7 @@ impl DelegateForm {
     fn notice(&self) -> Option<PlacementNotice> {
         self.delegation
             .as_ref()
-            .and_then(|delegation| placement_notice(delegation, self.read_only))
+            .and_then(|delegation| form_notice(delegation, self.read_only, self.same_workspace))
     }
 
     /// Whether the session's delegation keeps Delegate off for the choice the form holds.
@@ -186,6 +188,7 @@ impl Shell {
             kind: starting,
             delegation,
             read_only: false,
+            same_workspace: false,
             request: None,
             sending: false,
             error: None,
@@ -222,6 +225,7 @@ impl Shell {
             name: form.name.read(cx).text().to_owned(),
             title: form.title.read(cx).text().to_owned(),
             read_only: form.read_only,
+            same_workspace: form.same_workspace,
         };
         let request = form.request.clone().unwrap_or_else(new_request_id);
         let params = match delegate_params(&draft, &request) {
@@ -290,13 +294,36 @@ impl Shell {
         self.delegate_edited(cx);
     }
 
-    /// Turns read only on or off. A read-only child runs in this worktree, so it takes no name of its own.
+    /// Turns read only on or off. A read-only child runs in this worktree, so it takes no name of its own, and it
+    /// cannot also be the current-worktree pick.
     pub(super) fn set_delegate_read_only(&mut self, on: bool, cx: &mut Context<Self>) {
         let Some(form) = self.delegate.as_mut() else {
             return;
         };
         form.read_only = on;
-        form.name.update(cx, |field, cx| field.set_disabled(on, cx));
+        if on {
+            form.same_workspace = false;
+        }
+        let no_name = form.read_only || form.same_workspace;
+        form.name
+            .update(cx, |field, cx| field.set_disabled(no_name, cx));
+        self.delegate_edited(cx);
+    }
+
+    /// Turns the current-worktree pick on or off, where the session offers it. A writing child that runs in the current
+    /// worktree takes no name of its own.
+    pub(super) fn set_delegate_same_workspace(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(form) = self.delegate.as_mut() else {
+            return;
+        };
+        form.same_workspace = on
+            && form
+                .delegation
+                .as_ref()
+                .is_some_and(|delegation| same_workspace_offered(delegation, form.read_only));
+        let no_name = form.read_only || form.same_workspace;
+        form.name
+            .update(cx, |field, cx| field.set_disabled(no_name, cx));
         self.delegate_edited(cx);
     }
 
@@ -322,6 +349,20 @@ fn form_view(form: &DelegateForm, weak: &WeakEntity<Shell>, cx: &App) -> AnyElem
         .on_change(move |on, _, cx| {
             let _ = read_only_weak.update(cx, |shell, cx| shell.set_delegate_read_only(on, cx));
         });
+    let same_workspace_weak = weak.clone();
+    let offered = form
+        .delegation
+        .as_ref()
+        .is_some_and(|delegation| same_workspace_offered(delegation, form.read_only));
+    let same_workspace = offered.then(|| {
+        Switch::new("delegate-same-workspace", form.same_workspace)
+            .label("Current worktree")
+            .helper("The child writes in this session's worktree, and this session waits for it.")
+            .on_change(move |on, _, cx| {
+                let _ = same_workspace_weak
+                    .update(cx, |shell, cx| shell.set_delegate_same_workspace(on, cx));
+            })
+    });
     let body = div()
         .flex()
         .flex_col()
@@ -331,7 +372,8 @@ fn form_view(form: &DelegateForm, weak: &WeakEntity<Shell>, cx: &App) -> AnyElem
         .child(form.kind_select.clone())
         .child(form.name.clone())
         .child(form.title.clone())
-        .child(read_only);
+        .child(read_only)
+        .children(same_workspace);
     let (on_action, on_dismiss) = (weak.clone(), weak.clone());
     let mut dialog = Dialog::new("delegate", "Delegate a subtask")
         .open(true)
