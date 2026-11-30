@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn the_status_environment_drops_a_forbidden_variable_set_on_the_builder() {
-        let mut command = std::process::Command::new("glab");
+        let mut command = massorca_process::command("glab");
         for forbidden in [
             "CI_JOB_TOKEN",
             "GLAB_ENABLE_CI_AUTOLOGIN",
