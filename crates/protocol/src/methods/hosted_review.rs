@@ -13,6 +13,10 @@ pub const CREATE: &str = "hosted_review.create";
 /// Params: [`HostedReviewWorkspaceParams`]. Result: [`HostedReviewCreationEligibility`].
 pub const CREATION_ELIGIBILITY: &str = "hosted_review.creation_eligibility";
 
+/// Params: [`HostedReviewProviderStatusParams`]. Result: [`HostedReviewProviderStatusList`]. Capability
+/// `hosted-review-status/1` (decision 0188).
+pub const PROVIDER_STATUS: &str = "hosted_review.provider_status";
+
 /// Params of the methods that only name a workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedReviewWorkspaceParams {
@@ -159,4 +163,72 @@ pub struct HostedReviewCreationEligibility {
     /// The branch the review would come from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+}
+
+/// Params of `hosted_review.provider_status`. With `workspace`, the provider of its primary remote is listed first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReviewProviderStatusParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// The sign-in status of each provider's command-line tool on the service's host: `github` (`gh`), then `gitlab`
+/// (`glab`), unless the workspace's provider goes first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReviewProviderStatusList {
+    pub providers: Vec<HostedReviewProviderStatus>,
+}
+
+/// Whether the provider's tool is installed on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostedReviewProgram {
+    Found,
+    Missing,
+    /// The tool did not answer, or a value from a newer peer that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whether the provider's tool holds a sign-in. `unknown` when its output could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostedReviewSignedIn {
+    Yes,
+    No,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One sign-in the tool reports. It never carries a token or a token fragment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReviewAccount {
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    pub signed_in: HostedReviewSignedIn,
+    /// Whether this is the host's active account, when the tool says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    /// The token's scopes, when the tool prints them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+}
+
+/// One provider's tool on the service's host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReviewProviderStatus {
+    pub provider: Provider,
+    pub program: HostedReviewProgram,
+    /// The tool's version number, such as `2.40.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub signed_in: HostedReviewSignedIn,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<HostedReviewAccount>,
+    /// A short sentence for a person, such as what to run to sign in. Never the tool's own output.
+    pub diagnostic: String,
+    /// How many lines of the tool's status output were not understood; the lines themselves are never sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unparsed_lines: Option<u32>,
 }

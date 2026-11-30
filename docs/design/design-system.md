@@ -33,6 +33,10 @@ Contents: 1 Principles, 2 Colour, 3 Typography, 4 Spacing, sizing, radius, eleva
    | Base ref, parent workspace | Picker (X-PK-01) |
    | Row actions | Menu (context variant, Menu.md), opened from the row's "More actions" IconButton, right-click, Shift+F10 or the Menu key; never a hand-built popover (A112) |
    | Nothing to show yet | EmptyState (page, section or inline size, A112); never hand-written empty text |
+   | Group a project, move it between groups | The project row's Menu, Move to group submenu ("No group", the groups, "New group…"), or drag onto a group row (A113). A workspace or session never moves to another project |
+   | Group colour | The group row's Menu, Colour submenu with swatch dots (A113); no colour picker |
+   | Rename a row (group, workspace, session) | Inline TextField in the row, from F2 or Rename (A113) |
+   | Reorder groups and projects | Drag with an insertion line, or Move up and Move down in the row's Menu (A113) |
    | Mentions | The composer mention menu and inline chips (X-CH-09, A107) |
    | Confirm, destructive confirm | Dialog (X-DLG-01) with the caller's title, body text, optional option checkbox and loss list (A112); never a dialog built for one flow |
    | Install and permission review | PermissionReview (D-EX-02) |
@@ -310,6 +314,17 @@ The Activity rail shows one ring per agent provider. The ring colour belongs to 
 | `usage.ring.warn` | `#f2bd4a` | `#8a5700` | Arc colour once usage is at or above 80 percent, with a warning dot on the icon. |
 | `usage.ring.limit` | `#ff7b7b` | `#b42323` | Arc colour once usage is at or above 95 percent, with a limit mark on the icon. |
 
+Project group colours (A113). Used only on a project group's `folders` icon and its swatch dot in the Colour submenu; never on text, row fills or states.
+
+| Token | Dark | Light | Use |
+|---|---|---|---|
+| `group.color.blue` | `#5b9cf5` | `#2a63c4` | Project group colour "Blue". |
+| `group.color.teal` | `#3fb8b0` | `#137a74` | Project group colour "Teal". |
+| `group.color.green` | `#6cbf5e` | `#2f7d27` | Project group colour "Green". |
+| `group.color.amber` | `#e0a83a` | `#8f5f00` | Project group colour "Amber". |
+| `group.color.rose` | `#ee6f9d` | `#bb2f66` | Project group colour "Rose". |
+| `group.color.violet` | `#a78bf5` | `#6a4bd0` | Project group colour "Violet". |
+
 Ring anatomy: `size.usage.ring` (32 px), stroke 2 px, track `usage.ring.track`, arc from 12 o'clock clockwise, provider icon 16 px centred. At 80 percent usage the arc becomes `usage.ring.warn` and a warning dot (`size.indicator.dot`, 6 px) shows at the icon's top right; at 95 percent it becomes `usage.ring.limit` with a limit dot of the same size. The accessible name carries the numbers: "Claude usage 62 percent, resets in 2 days".
 
 ### 2.12.1 Banner palette (Ruling R-IB1, 2026-11-25)
@@ -421,6 +436,12 @@ All ratios use WCAG 2 relative luminance, computed from the token values above. 
 | `usage.ring.5` on `surface.frame` | 11.4 | 4.0 | 3:1 | pass |
 | `usage.ring.warn` on `surface.frame` | 10.0 | 5.3 | 3:1 | pass |
 | `usage.ring.limit` on `surface.frame` | 6.9 | 5.7 | 3:1 | pass |
+| `group.color.blue` on `surface.frame` | 6.2 | 4.9 | 3:1 | pass |
+| `group.color.teal` on `surface.frame` | 7.1 | 4.5 | 3:1 | pass |
+| `group.color.green` on `surface.frame` | 7.6 | 4.4 | 3:1 | pass |
+| `group.color.amber` on `surface.frame` | 8.1 | 4.8 | 3:1 | pass |
+| `group.color.rose` on `surface.frame` | 6.1 | 4.9 | 3:1 | pass |
+| `group.color.violet` on `surface.frame` | 6.3 | 5.1 | 3:1 | pass |
 | `status.danger.on` on `status.danger.hover` | 4.7 | 6.5 | 4.5:1 | pass |
 | `status.danger.on` on `status.danger.pressed` | 6.2 | 7.8 | 4.5:1 | pass |
 | `agent.done` on `surface.frame` | 9.0 | 5.6 | 4.5:1 | pass |
@@ -836,6 +857,7 @@ Fixed widths and heights of overlays and panels. Values are logical pixels (dp o
 | V9 | Every `syntax.*` on `surface.sunken` and `surface.canvas` | 4.5:1 |
 | V10 | `usage.ring.1` to `6`, `warn`, `limit` on `surface.frame` | 3:1 |
 | V11 | Frame against Canvas; each hover, selected, pressed fill against its surface | 1.05:1; selected against hover 1.04:1 |
+| V12 | `group.color.*` on `surface.frame` and on `fill.selected.frame` | 3:1 |
 | V12 | Status hue ranges (6.1); font scale, radius scale and density inside their ranges; the mono family must be monospaced | pass or reject |
 
 The validator runs when a theme is loaded, when an extension contributes one, and in the theme editor as the user changes a colour. Derived fills (`fill.*`, `accent.subtle.*`) may be omitted from a theme; the app derives them with the documented blend percentages and then validates them. If a theme gives them, they are validated as given.

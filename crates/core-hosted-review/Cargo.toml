@@ -25,6 +25,12 @@ name = "fake-gh"
 path = "tests/support/fake_gh.rs"
 required-features = ["test-support"]
 
+# A stand-in `glab` for the provider status tests (decision 0188), run through `CARGO_BIN_EXE_fake-glab`.
+[[bin]]
+name = "fake-glab"
+path = "tests/support/fake_glab.rs"
+required-features = ["test-support"]
+
 [dev-dependencies]
 massorca-core-hosted-review = { path = ".", features = ["test-support"] }
 massorca-process = { workspace = true, features = ["test-support"] }

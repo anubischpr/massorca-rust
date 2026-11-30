@@ -1,8 +1,10 @@
 //! Typed helpers over the `hosted-review/1` methods (decision 0186).
 
+use massorca_protocol::capabilities;
 use massorca_protocol::methods::hosted_review::{
     self, HostedReviewCreateParams, HostedReviewCreated, HostedReviewCreationEligibility,
-    HostedReviewForBranch, HostedReviewWorkspaceParams,
+    HostedReviewForBranch, HostedReviewProviderStatusList, HostedReviewProviderStatusParams,
+    HostedReviewWorkspaceParams,
 };
 
 use crate::client::Client;
@@ -31,5 +33,20 @@ impl Client {
         params: &HostedReviewWorkspaceParams,
     ) -> Result<HostedReviewCreationEligibility, ClientError> {
         self.call(hosted_review::CREATION_ELIGIBILITY, params).await
+    }
+
+    /// `hosted_review.provider_status`: whether the host's `gh` and `glab` are installed and signed in (decision 0188). A
+    /// host without `hosted-review-status/1` is refused here with `CapabilityMissing`, before any request is sent.
+    pub async fn hosted_review_provider_status(
+        &self,
+        params: &HostedReviewProviderStatusParams,
+    ) -> Result<HostedReviewProviderStatusList, ClientError> {
+        if !self.has_capability(capabilities::HOSTED_REVIEW_STATUS) {
+            return Err(ClientError::CapabilityMissing {
+                what: "the provider sign-in status".to_owned(),
+                capability: capabilities::HOSTED_REVIEW_STATUS.to_owned(),
+            });
+        }
+        self.call(hosted_review::PROVIDER_STATUS, params).await
     }
 }
