@@ -7,11 +7,15 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{AgentDelegated, AgentSession, PackageState};
 use massorca_ui::components::picker::PickerEvent;
+use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::text_field::TextField;
 
 use super::delegate::DelegateForm;
 use super::service_tests::{Rig, click, draw, rig};
 use crate::model::agent_delegate::{PROMPT_REQUIRED, SessionDelegation, WritingChild};
+use crate::model::canvas::Canvas;
+use crate::model::marketplace::ItemKind;
+use crate::model::navigation::{MarketplacePage, Page};
 use crate::service::fixtures::{agent, agent_kind};
 use crate::service::{Command, Refusal, StoreUpdate};
 
@@ -305,6 +309,91 @@ fn choosing_this_worktree_in_the_placement_picker_sends_the_pick(cx: &mut TestAp
     assert_eq!(
         (params.same_workspace, params.read_only, params.name),
         (true, false, None)
+    );
+}
+
+#[gpui::test]
+fn the_agent_field_starts_on_the_parents_agent_on_its_default_model(cx: &mut TestAppContext) {
+    let (rig, cx) = with_running_session(cx);
+    open_form(&rig, cx);
+    let picker = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .delegate
+            .as_ref()
+            .expect("the form is open")
+            .picker
+            .clone()
+    });
+    picker.read_with(cx, |picker, _| {
+        let state = picker.state();
+        assert!(
+            state.is_unset(),
+            "no model is chosen, so the default one runs"
+        );
+        assert_eq!(state.current_agent(), Some(0), "the parent's agent starts");
+    });
+}
+
+#[gpui::test]
+fn the_agent_field_opens_the_picker_on_the_dialog_layer_and_sends_the_chosen_agent(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = with_running_session(cx);
+    open_form(&rig, cx);
+    type_prompt(&rig, cx, "Fix the parser");
+    declare(&rig, cx, writing(WritingChild::OwnWorktree));
+    click(cx, "model-picker-trigger");
+    draw(cx);
+    let picker = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .delegate
+            .as_ref()
+            .expect("the form is open")
+            .picker
+            .clone()
+    });
+    assert_eq!(
+        picker.read_with(cx, |picker, _| (picker.is_open(), picker.overlay_layer())),
+        (true, OverlayLayer::Dialog)
+    );
+    click(cx, "rail-codex");
+    draw(cx);
+    click(cx, "model-picker-unset");
+    draw(cx);
+    rig.shell.update(cx, |shell, cx| shell.submit_delegate(cx));
+    cx.run_until_parked();
+
+    let Some(Command::Delegate { params, .. }) = rig.script.next() else {
+        panic!("an agent.delegate call was expected");
+    };
+    assert_eq!(params.kind.as_deref(), Some("codex"));
+}
+
+#[gpui::test]
+fn the_zero_agent_marketplace_link_opens_the_agents_marketplace(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    rig.updates
+        .send(StoreUpdate::AgentKindsResync(vec![agent_kind(
+            "claude",
+            "Claude",
+            PackageState::Disabled,
+        )]))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![agent("s", "w1", 10)]))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    open_form(&rig, cx);
+    click(cx, "model-picker-trigger");
+    draw(cx);
+    click(cx, "model-picker-marketplace");
+    draw(cx);
+    assert_eq!(
+        rig.shell.read_with(cx, |shell, _| shell.model.canvas()),
+        Canvas::Page(Page::Marketplace(MarketplacePage::Category(
+            ItemKind::Agent
+        )))
     );
 }
 

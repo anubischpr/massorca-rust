@@ -75,7 +75,7 @@ const PROJECT_SIDEBAR_TOGGLE: (f32, f32) = (1284.0, 18.0);
 const TEAM_CONFERENCE_ROW: (f32, f32) = (152.0, 142.0);
 const TEAM_BOARD_ROW: (f32, f32) = (120.0, 170.0);
 const NEW_TEAM_BUTTON: (f32, f32) = (1363.0, 345.0);
-const TEAM_ADD_BOT_BUTTON: (f32, f32) = (556.0, 548.0);
+const TEAM_ADD_BOT_BUTTON: (f32, f32) = (519.0, 575.0);
 /// The workspace-remove item of the Sidebar row menu, under the workspace row.
 const REMOVE_ITEM: (f32, f32) = (170.0, 352.0);
 /// The Remove button of the remove dialog that opens from the row menu.
@@ -533,6 +533,37 @@ fn usage_fixture_screenshots() -> anyhow::Result<()> {
     for (theme, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
         cx.update(|app| Theme::set(appearance, app));
         for shot in USAGE_FIXTURE_SHOTS {
+            let window = open(&mut cx, shot, home.path())?;
+            (shot.reach)(&mut cx, window)?;
+            let path = dir.join(format!("shell-{theme}-{}.png", shot.name));
+            support::write_png(&mut cx, window, &path)?;
+            cx.update_window(window, |_, window, _| window.remove_window())?;
+        }
+    }
+    Ok(())
+}
+
+/// The shots the teams dialog run writes: the Add bot dialog, whose agent and model field is the shared picker (A109).
+const TEAMS_DIALOG_SHOTS: &[Shot] = &[sample("bot-teams-add-bot", bot_teams_add_bot)];
+
+/// The Add bot dialog in both themes, as the CI screenshot job writes it. Run with
+/// `-- --ignored --exact teams_dialog_screenshots`; no service is needed.
+#[test]
+#[ignore = "writes PNG screenshots; run with -- --ignored"]
+fn teams_dialog_screenshots() -> anyhow::Result<()> {
+    let Some((mut cx, _platform)) = support::headless_context(Arc::new(Assets)) else {
+        return Ok(());
+    };
+    cx.update(|app| massorca_ui::init(Appearance::Dark, app))?;
+    cx.update(shell::bind_keys);
+    support::assert_geist_loaded(&cx)?;
+    let dir = support::output_dir()?;
+    // The profile of the sample shots: an empty home, so no real service is ever reached.
+    let home = TempDir::new()?;
+
+    for (theme, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
+        cx.update(|app| Theme::set(appearance, app));
+        for shot in TEAMS_DIALOG_SHOTS {
             let window = open(&mut cx, shot, home.path())?;
             (shot.reach)(&mut cx, window)?;
             let path = dir.join(format!("shell-{theme}-{}.png", shot.name));
