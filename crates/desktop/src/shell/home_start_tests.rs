@@ -90,6 +90,21 @@ enum Call {
     Start(StartCall),
 }
 
+#[gpui::test]
+fn the_home_composer_has_no_key_hint_row(cx: &mut TestAppContext) {
+    let (rig, cx) = home_rig(cx);
+    let _composer = home_composer(&rig, cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("start-key-hints").is_none(),
+        "no key hint row sits under the home composer"
+    );
+    assert!(
+        cx.debug_bounds("start-key-hint-Enter").is_none(),
+        "no Enter hint either"
+    );
+}
+
 fn next_call(script: &mut Script) -> Option<Call> {
     while let Some(command) = script.next() {
         match command {
