@@ -544,14 +544,15 @@ mod tests {
     use massorca_protocol::methods::usage::{UsageSource, UsageState, UsageWindow, WindowKind};
 
     use super::{
-        INTERVAL_MS, KEPT_LIMITED_MS, KEPT_MS, MAX_BACKOFF_MS, MIN_GAP_MS, Reading, UsageBook,
-        wait_ms,
+        INTERVAL_MS, KEPT_LIMITED_MS, KEPT_MS, MAX_BACKOFF_MS, MIN_GAP_MS, Outcome, Reading,
+        UsageBook, wait_ms,
     };
 
     const MINUTE: i64 = 60_000;
     const HOUR: i64 = 60 * MINUTE;
     const READ_AT: i64 = 1_000_000_000;
     const LOGS_FAILED: &str = "the account's logs could not be read: permission denied";
+    const ENDPOINT_FAILED: &str = "the vendor's usage endpoint answered HTTP 500";
     const ACCOUNT: &str = "0195c0de-0000-7000-8000-0000000000d1";
 
     fn account() -> AgentAccountRow {
@@ -593,6 +594,22 @@ mod tests {
 
     fn failure() -> Result<Option<Reading>, String> {
         Err(LOGS_FAILED.to_owned())
+    }
+
+    /// The vendor endpoint failed; the logs read `logs` instead.
+    fn endpoint_failed(logs: Result<Option<Reading>, String>) -> Outcome {
+        Outcome::EndpointFailed {
+            reason: ENDPOINT_FAILED.to_owned(),
+            logs,
+        }
+    }
+
+    /// A good endpoint reading of one window at `used` percent, with a plan.
+    fn official(used: f64) -> Outcome {
+        Outcome::Read(Some(Reading {
+            plan: Some("plus".to_owned()),
+            ..reading(UsageSource::OfficialApi, used, false)
+        }))
     }
 
     fn key() -> (String, String) {
@@ -787,5 +804,104 @@ mod tests {
         );
         book.record(&account(), failure(), READ_AT + KEPT_MS + 1);
         assert_eq!(book.snapshot(&account(), READ_AT + KEPT_MS + 1).plan, None);
+    }
+
+    #[test]
+    fn an_endpoint_failure_keeps_the_last_endpoint_reading_within_its_limit() {
+        let book = UsageBook::default();
+        book.record(&account(), official(40.0), READ_AT);
+        book.record(
+            &account(),
+            endpoint_failed(read(70.0, false)),
+            READ_AT + KEPT_MS,
+        );
+        let shown = book.snapshot(&account(), READ_AT + KEPT_MS);
+        assert_eq!(shown.state, UsageState::Error);
+        assert_eq!(shown.error.as_deref(), Some(ENDPOINT_FAILED));
+        assert_eq!(shown.source, UsageSource::OfficialApi);
+        assert_eq!(shown.windows[0].used_percent, Some(40.0), "the endpoint's");
+        assert_eq!(shown.plan.as_deref(), Some("plus"));
+        assert_eq!(shown.windows_read_at_ms, Some(READ_AT));
+        assert_eq!(shown.next_fetch_at_ms, Some(READ_AT + KEPT_MS + wait_ms(1)));
+    }
+
+    #[test]
+    fn an_endpoint_failure_past_the_limit_falls_back_to_the_logs_with_the_error() {
+        let book = UsageBook::default();
+        book.record(&account(), official(40.0), READ_AT);
+        let now = READ_AT + KEPT_MS + 1;
+        book.record(&account(), endpoint_failed(read(70.0, false)), now);
+        let shown = book.snapshot(&account(), now);
+        assert_eq!(shown.state, UsageState::Error);
+        assert_eq!(shown.error.as_deref(), Some(ENDPOINT_FAILED));
+        assert_eq!(shown.source, UsageSource::LocalLogs);
+        assert_eq!(shown.windows[0].used_percent, Some(70.0), "the logs'");
+        assert_eq!(
+            shown.plan, None,
+            "the endpoint's plan went with its windows"
+        );
+        assert_eq!(shown.windows_read_at_ms, Some(now));
+    }
+
+    #[test]
+    fn an_endpoint_failure_with_nothing_kept_falls_back_to_the_logs_and_backs_off() {
+        let book = UsageBook::default();
+        book.record(&account(), endpoint_failed(read(70.0, false)), READ_AT);
+        let shown = book.snapshot(&account(), READ_AT);
+        assert_eq!(shown.state, UsageState::Error);
+        assert_eq!(shown.source, UsageSource::LocalLogs);
+        assert_eq!(shown.windows[0].used_percent, Some(70.0));
+        // The fallback is a failure: the next fetch backs off, and the logs are read again then.
+        let later = READ_AT + wait_ms(1);
+        book.record(&account(), endpoint_failed(read(75.0, false)), later);
+        let shown = book.snapshot(&account(), later);
+        assert_eq!(
+            shown.windows[0].used_percent,
+            Some(75.0),
+            "local windows are not kept"
+        );
+        assert_eq!(shown.next_fetch_at_ms, Some(later + wait_ms(2)));
+    }
+
+    #[test]
+    fn an_endpoint_failure_whose_logs_have_no_records_shows_the_error_alone() {
+        let book = UsageBook::default();
+        book.record(&account(), endpoint_failed(Ok(None)), READ_AT);
+        let shown = book.snapshot(&account(), READ_AT);
+        assert_eq!(shown.state, UsageState::Error);
+        assert_eq!(shown.error.as_deref(), Some(ENDPOINT_FAILED));
+        assert_eq!(shown.source, UsageSource::LocalLogs);
+        assert!(shown.windows.is_empty());
+        assert_eq!(shown.windows_read_at_ms, None);
+    }
+
+    #[test]
+    fn an_endpoint_failure_whose_logs_fail_too_keeps_to_the_usual_limit() {
+        let book = UsageBook::default();
+        book.record(&account(), read(40.0, false), READ_AT);
+        book.record(&account(), endpoint_failed(failure()), READ_AT + MINUTE);
+        let shown = book.snapshot(&account(), READ_AT + MINUTE);
+        assert_eq!(shown.error.as_deref(), Some(ENDPOINT_FAILED));
+        assert_eq!(shown.windows[0].used_percent, Some(40.0));
+        book.record(
+            &account(),
+            endpoint_failed(failure()),
+            READ_AT + KEPT_MS + 1,
+        );
+        let shown = book.snapshot(&account(), READ_AT + KEPT_MS + 1);
+        assert!(shown.windows.is_empty());
+    }
+
+    #[test]
+    fn a_good_endpoint_read_replaces_a_fallback_and_clears_the_error() {
+        let book = UsageBook::default();
+        book.record(&account(), endpoint_failed(read(70.0, false)), READ_AT);
+        book.record(&account(), official(30.0), READ_AT + wait_ms(1));
+        let shown = book.snapshot(&account(), READ_AT + wait_ms(1));
+        assert_eq!(shown.state, UsageState::Ok);
+        assert_eq!(shown.error, None);
+        assert_eq!(shown.source, UsageSource::OfficialApi);
+        assert_eq!(shown.windows[0].used_percent, Some(30.0));
+        assert_eq!(shown.plan.as_deref(), Some("plus"));
     }
 }

@@ -152,3 +152,6 @@ pub(super) fn epoch_ms(value: f64) -> Option<i64> {
     // Within what an i64 holds exactly enough for a date; anything larger is not a time.
     (ms < 9e15).then(|| ms.round() as i64)
 }
+
+#[cfg(test)]
+mod tests;

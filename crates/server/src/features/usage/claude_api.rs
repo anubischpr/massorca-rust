@@ -232,3 +232,205 @@ fn legacy(value: Option<&Value>) -> Option<ExtraUsage> {
         balance_minor: None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use massorca_protocol::methods::usage::{ExtraUsage, UsageSource, WindowKind};
+    use serde_json::{Value, json};
+
+    use super::parse;
+    use crate::features::usage::Reading;
+
+    fn read(answer: &Value) -> Reading {
+        parse(answer.to_string().as_bytes()).expect("a reading")
+    }
+
+    #[test]
+    fn the_session_and_weekly_windows_come_from_five_hour_and_seven_day() {
+        let reading = read(&json!({
+            "five_hour": { "utilization": 42.5, "resets_at": "2026-11-29T15:00:00+00:00" },
+            "seven_day": { "used_percentage": 12.0, "resets_at": 1_795_000_000 },
+        }));
+        assert_eq!(reading.source, UsageSource::OfficialApi);
+        assert_eq!(reading.plan, None, "the endpoint reports no plan");
+        let [session, weekly] = &reading.windows[..] else {
+            panic!("two windows: {:?}", reading.windows);
+        };
+        assert_eq!(session.window, WindowKind::Session);
+        assert_eq!(session.window_minutes, Some(300));
+        assert_eq!(session.used_percent, Some(42.5));
+        assert_eq!(session.name, None);
+        assert_eq!(
+            session.resets_at_ms,
+            Some(
+                "2026-11-29T15:00:00Z"
+                    .parse::<jiff::Timestamp>()
+                    .unwrap()
+                    .as_millisecond()
+            )
+        );
+        assert_eq!(weekly.window, WindowKind::Weekly);
+        assert_eq!(weekly.window_minutes, Some(10_080));
+        assert_eq!(weekly.used_percent, Some(12.0));
+        assert_eq!(
+            weekly.resets_at_ms,
+            Some(1_795_000_000_000),
+            "epoch seconds"
+        );
+    }
+
+    #[test]
+    fn utilization_wins_over_used_percentage() {
+        let reading =
+            read(&json!({ "five_hour": { "utilization": 10.0, "used_percentage": 90.0 } }));
+        assert_eq!(reading.windows[0].used_percent, Some(10.0));
+    }
+
+    #[test]
+    fn a_reset_time_may_be_iso_epoch_seconds_or_epoch_milliseconds() {
+        for (resets_at, expected) in [
+            (json!("2026-11-29T15:00:00.500Z"), 1_795_964_400_500),
+            (json!(1_795_964_400), 1_795_964_400_000),
+            (json!(1_795_964_400_500_i64), 1_795_964_400_500),
+            (json!("1795964400"), 1_795_964_400_000),
+        ] {
+            let reading =
+                read(&json!({ "five_hour": { "utilization": 1.0, "resets_at": resets_at } }));
+            assert_eq!(
+                reading.windows[0].resets_at_ms,
+                Some(expected),
+                "{resets_at}"
+            );
+        }
+        let reading = read(&json!({ "five_hour": { "utilization": 1.0, "resets_at": "soon" } }));
+        assert_eq!(reading.windows[0].resets_at_ms, None);
+    }
+
+    #[test]
+    fn a_percent_over_one_hundred_is_kept_and_marks_the_limit_reached() {
+        let reading = read(&json!({ "five_hour": { "utilization": 134.0 } }));
+        assert_eq!(reading.windows[0].used_percent, Some(134.0));
+        assert!(reading.windows[0].limited);
+        let below = read(&json!({ "five_hour": { "utilization": 99.9 } }));
+        assert!(!below.windows[0].limited);
+    }
+
+    #[test]
+    fn a_window_without_a_percent_has_none() {
+        let reading =
+            read(&json!({ "five_hour": { "resets_at": 1_795_964_400 }, "seven_day": null }));
+        assert_eq!(reading.windows.len(), 1, "a null window is not given");
+        assert_eq!(reading.windows[0].used_percent, None);
+        assert!(!reading.windows[0].limited);
+        assert_eq!(reading.windows[0].resets_at_ms, Some(1_795_964_400_000));
+    }
+
+    #[test]
+    fn the_fable_window_is_named_and_comes_after_the_unnamed_ones() {
+        for answer in [
+            json!({ "fable_seven_day": { "utilization": 33.0 } }),
+            json!({ "seven_day_fable": { "utilization": 33.0 } }),
+            json!({ "limits": [
+                { "kind": "weekly_scoped", "percent": 99.0, "scope": { "model": { "display_name": "Other" } } },
+                { "kind": "weekly_scoped", "percent": 33.0, "resets_at": 1_795_964_400,
+                  "scope": { "model": { "display_name": " fable " } } },
+            ], "fable_seven_day": { "utilization": 77.0 } }),
+        ] {
+            let mut full = answer.clone();
+            full["seven_day"] = json!({ "utilization": 5.0 });
+            full["five_hour"] = json!({ "utilization": 1.0 });
+            let reading = read(&full);
+            let kinds: Vec<_> = reading
+                .windows
+                .iter()
+                .map(|window| (window.window, window.name.as_deref()))
+                .collect();
+            assert_eq!(
+                kinds,
+                [
+                    (WindowKind::Session, None),
+                    (WindowKind::Weekly, None),
+                    (WindowKind::Weekly, Some("Fable")),
+                ],
+                "{answer}"
+            );
+            assert_eq!(reading.windows[2].used_percent, Some(33.0), "{answer}");
+            assert_eq!(reading.windows[2].window_minutes, Some(10_080));
+        }
+    }
+
+    #[test]
+    fn extra_usage_comes_from_spend() {
+        let reading = read(&json!({ "spend": {
+            "used": { "amount_minor": 1240, "currency": "EUR" },
+            "limit": { "amount_minor": 5000, "currency": "EUR", "exponent": 2 },
+            "balance": { "amount_minor": 300, "exponent": 2 },
+            "percent": 24.8
+        }, "extra_usage": { "monthly_limit": 999 } }));
+        assert_eq!(
+            reading.extra_usage,
+            Some(ExtraUsage {
+                currency: "EUR".to_owned(),
+                exponent: 2,
+                spent_minor: Some(1240),
+                limit_minor: Some(5000),
+                balance_minor: Some(300),
+            })
+        );
+    }
+
+    #[test]
+    fn a_spend_limit_may_come_from_its_cap_and_amounts_share_one_exponent() {
+        let reading = read(&json!({ "spend": {
+            "used": { "amount_minor": 12, "currency": "USD", "exponent": 1 },
+            "cap": { "money": { "amount_minor": 50_000, "exponent": 3 } },
+        } }));
+        assert_eq!(
+            reading.extra_usage,
+            Some(ExtraUsage {
+                currency: "USD".to_owned(),
+                exponent: 3,
+                spent_minor: Some(1_200),
+                limit_minor: Some(50_000),
+                balance_minor: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_spend_with_neither_limit_nor_balance_is_no_extra_usage() {
+        let reading = read(&json!({ "spend": { "used": { "amount_minor": 5 } } }));
+        assert_eq!(reading.extra_usage, None);
+        let bad_exponent =
+            read(&json!({ "spend": { "limit": { "amount_minor": 5, "exponent": 9 } } }));
+        assert_eq!(bad_exponent.extra_usage, None);
+    }
+
+    #[test]
+    fn legacy_extra_usage_is_read_when_there_is_no_spend() {
+        let reading = read(&json!({ "extra_usage": {
+            "is_enabled": true, "monthly_limit": 2000, "used_credits": 150.0, "utilization": 7.5
+        } }));
+        assert_eq!(
+            reading.extra_usage,
+            Some(ExtraUsage {
+                currency: "USD".to_owned(),
+                exponent: 2,
+                spent_minor: Some(150),
+                limit_minor: Some(2000),
+                balance_minor: None,
+            })
+        );
+        let no_limit = read(&json!({ "extra_usage": { "used_credits": 150 } }));
+        assert_eq!(no_limit.extra_usage, None);
+    }
+
+    #[test]
+    fn an_answer_that_is_not_an_object_is_refused_without_its_body() {
+        for body in [&b"[1,2]"[..], b"not json fake-token", b""] {
+            let error = parse(body).unwrap_err();
+            assert!(!error.contains("fake-token"), "{error}");
+            assert!(!error.contains("1,2"), "{error}");
+        }
+    }
+}
