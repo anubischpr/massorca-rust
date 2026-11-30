@@ -424,3 +424,9 @@ Package: 40 MiB compressed, 1 MiB manifest, 256 KiB upload chunks, skill files s
 - **Rules and edge cases:** Programs, services, custom items and skills are not managed from the phone in pv96. The owner's pending review (item 10) says there is no Android Marketplace entry in v1.
 - **Core and data:** None on the phone beyond the host's state.
 - **Depends on:** SKL-27; SKL-36; SKL-37; server-and-pairing domain.
+### SKL-45 Every item shows its own icon
+
+- **What the user sees.** A tool, agent, skill, provider, project or extension shows its own mark (for example Git, GitHub CLI, Node.js, each agent); the kind icon appears only when the item declares none. Marks come from the package listing.
+- **Source.** Owner finding 2026-11-29. Ruling A110 (open PR #522) makes it design-system principle 9.
+- **Depends on.** SKL-42 (marketplace listings); WS-01 (project icons).
+- **Status.** Later. Size S. Added 2026-11-30; whether it belongs in the first version is for the owner to confirm.

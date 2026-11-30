@@ -262,7 +262,9 @@ returns `fetched_at_ms` when a listing succeeded, and `error` (`cli_missing`, `n
 
 `Agents::with_account_credential(kind, account, url, |checked, credential| ...)` checks `url`, then lends one
 account's access token (from the kind's first required credential file) to a closure in a `Credential`, beside the
-`CheckedUrl`, and returns only the closure's value. No wire method exposes it; the usage feature calls it in process.
+`CheckedUrl`, and returns only the closure's value. No wire method exposes it. Its one production caller is the
+server's usage feature, which reads a signed-in `claude` or `codex` account's official usage endpoint with it before
+the local logs (0154 and 0176, amendments of 2026-11-29).
 
 - Gate: none. Usage is always on for every active agent account (owner ruling of 2026-11-28, 0176 amendment); the
   usage feature bounds the cost with its cache, a one-minute interval, a doubling backoff after errors and no query for
@@ -271,7 +273,11 @@ account's access token (from the kind's first required credential file) to a clo
   reaches the store or the home. `official_origin` is `https://api.anthropic.com` for `claude`, `https://chatgpt.com`
   for `codex`, none otherwise, from code only: never standing kind settings, `*_BASE_URL` or proxy variables. The
   request must not follow redirects or use a proxy. Tests may point a kind at a loopback origin through
-  `vendor_endpoint::test_hooks` (`cfg(test)` or the `test-hooks` feature only).
+  `vendor_endpoint::test_hooks` (`cfg(test)` or the `test-hooks` feature only). In such a build
+  `vendor_endpoint::reachable_origin` and `CheckedUrl::reachable` give only an overridden origin, so a kind with no
+  override is never sent anywhere and no test reaches a real vendor host.
+- Request (usage feature): ureq with `.proxy(None)`, `max_redirects(0)`, `http_status_as_error(false)`, a 10 s limit
+  and a 1 MiB answer; a 3xx, a 429 or any non-2xx is a failure whose reason never holds the token or the body.
 - Checks: those of showing credentials and launch, through the same functions: a known kind, an account row of that
   kind, `usable_account_home` (no link from `<profile>/agents` to the home). The chain is then held (pinned on
   Windows) while the file, a regular file opened without following a link, at most 1 MiB, UTF-8, is read exactly.

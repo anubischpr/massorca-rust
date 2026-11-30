@@ -11,7 +11,8 @@ Inventory IDs: X-DLG-01 (both platforms). Absorbs D-OB-07, D-AC-03, D-HO-03, D-H
 - Scrim: full-window layer in `scrim` (dark `#000000a6`, light `#14141e52`), behind the dialog.
 - Container: `surface.overlay`, `border.default` 1 px, radius `radius.xl` (12 px), `shadow.e3`. Width `layout.dialog.width.md` (440 px) on desktop; `layout.dialog.width.sm` (400 px) for single-field and confirm dialogs that need less room; Permission review uses `layout.dialog.width.lg` (560 px). Android: `layout.dialog.android.min` to `layout.dialog.android.max` (280 to 560 dp). Padding `space.4` (16 px).
 - Title: `title` (16 / 24 / 600), `text.primary`. A question or a noun phrase: "Delete secret DB_PASSWORD?".
-- Body: `body` (13 / 20 / 400), `text.secondary`. Max three lines of plain text, then a list.
+- Body: `body` (13 / 20 / 400), `text.secondary`. The caller's own text for its flow (A112): one to three sentences, with the item named in `body-strong` `text.primary` ("**fix-login** and its 3 sessions are removed."), then an optional list. Every confirm in the app is this Dialog with its own title, body and button label; no flow builds its own dialog.
+- Option (optional, A112): one Checkbox under the body for a choice that belongs to the action, such as "Also delete the branch fix-login" or "Don't ask again for this project". Off by default when it loses data.
 - Loss list (destructive only): up to five rows, `body` with the counts in tabular figures ("3 projects", "2 routines stop"). Beyond five: "and 4 more" as a last row.
 - Footer: right-aligned Buttons, `space.2` (8 px) apart. Order left to right: Cancel (secondary), then the action (primary or danger), so the action is always last.
 - Close: no X in destructive dialogs; Escape and Cancel close. A non-destructive dialog may have an IconButton close in the title row.
