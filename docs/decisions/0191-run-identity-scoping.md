@@ -81,13 +81,17 @@ Option B, a run as another OS user or in a sandbox, is not built. It is an owner
     owner's own shell. A lib test lists every core method at `workspace` permission or above and fails when one is
     neither scoped, refused nor open with a stated reason.
   - Handlers, where the place is read from a record or work starts later with the owner's handle: automations by
-    their project; `task.start` and `task.stop` by the task's place alone, before its worktree or the team's folder is
-    made: its linked project must be the run's project, or else its team folder the run's own workspace; `task.done`,
-    `reopen`, `rm` and `update` by that place, or by team membership when the run is itself the session of a task of
-    the same team (a coordinator bot managing its board, tasks that never started included); routines
-    (`add`, `update`, `resume`, `run`), a person's line in `team.room_post`, `team.bot_update`, `team.project_add` and
-    `team.project_update`, which the router, the timer or a later start acts on, by every place the team uses, and the
-    two project methods also by the Workspaces project they link (`source_project`); `team.delegate` stays in the
+    their project; `task.start` by the task's place alone, before its worktree or the team's folder is made: its
+    linked project must be the run's project, or else its team folder the run's own workspace; `task.stop` by the
+    workspace the task's session runs in, or by the task's place when it has no session, so a link repointed after
+    the start does not move the check; `task.done`, `reopen`, `rm` and `update` by the task's place, or by team
+    membership when the run is itself the session of a task of the same team (a coordinator bot managing its board,
+    tasks that never started included); routines (`add`, `update`, `resume`, `run`), a person's line in
+    `team.room_post`, `team.bot_add`, `team.bot_rm`, and `team.bot_update` when it changes the bot's job, kind,
+    model, effort, lead or skills, which the router, the timer or a later start acts on, by every place the team
+    uses (a rename alone changes no place and is not checked); `team.project_add` and `team.project_update` by where
+    the project runs (its linked Workspaces project, else the team folder), before and after the change; membership
+    alone never passes any of these; `team.delegate` stays in the
     run's own team and session, since a child filed in another team runs in that team's folder, and a writing child's
     place is checked by the same place rule before the child is stored or its worktree made; orchestration binds only
     a terminal in scope.
@@ -104,17 +108,22 @@ Option B, a run as another OS user or in a sandbox, is not built. It is an owner
   `team.create` or `team.update` with full access. Nor around `permission_mode`: a run passes no launch arguments of
   its own at all (`AgentStartParams.args`, what follows `--`), since any of them could pick a model, an effort or a
   mode. It chooses those through the typed `--model`, `--effort` and `--permission-mode` (`permission_mode`), which
-  are checked; the refusal (`request.invalid_params`) says so. The owner's arguments are unchanged. A run's own
+  are checked; the refusal (`request.invalid_params`) says so. The owner's arguments are unchanged. A mode the service
+  derives from the owner's own settings, such as a full-access team the owner made, is not the run's request and
+  stays. A run's own
   `agent.start` env (`--env`) sets no variable that redirects a home, a credential, a vendor endpoint or config, or
   names the run (`request.invalid_params`): every name the vault refuses (decision 0071, 0174 A5: `PATH`, `HOME`,
   `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, temp folders, loaders, trust stores, proxies, every `*_BASE_URL`), the
-  `MASSORCA_` and `XDG_` prefixes, the `_API_KEY`, `_TOKEN`, `_TOKEN_FILE`, `_HOME`, `_CONFIG_DIR`, `_BASE_URL` and
-  `_PROXY` suffixes, and every variable a declared kind names: its credential home (`credentials.home_env`), the
+  `MASSORCA_` and `XDG_` prefixes; the `_KEY`, `_KEY_ID`, `_TOKEN`, `_TOKEN_FILE`, `_SECRET`, `_PASSWORD`,
+  `_CREDENTIALS`, `_PROFILE`, `HOME` (so `GNUPGHOME` too), `_CONFIG_DIR`, `_CONFIG_FILE`, `_BASE_URL`, `_API_URL`,
+  `_ENDPOINT`, `_HOST` and `_PROXY` suffixes; `KUBECONFIG`, `DOCKER_CONFIG` and `ZDOTDIR`; and every variable a
+  declared kind names: its credential home (`credentials.home_env`), the
   vendor override of each credential source, the variables it strips for a profile home or an account sign-in, its
   transcript folder variable and its inherited session markers. The names come from every declared kind, not only the
   one started, so a run cannot point one kind at another kind's home. A kind needs none of them from a start: its home,
-  credentials and endpoint come from the profile and the owner's standing settings. The owner's env is unchanged. A mode the service derives from the owner's own settings, such as a
-  full-access team the owner made, is not the run's request and stays.
+  credentials and endpoint come from the profile and the owner's standing settings. The rule is deliberately broad
+  and refuses some harmless names (`JAVA_HOME`, a `*_HOST` that is only a label): a run that needs one asks the owner
+  to start the agent. The owner's env is unchanged.
 - D7 Delegate token. `agent.delegate` over a run's connection must carry the parent run's token
   (`agent.delegate_token_required` otherwise); core-agents then checks that it is the parent's (decision
   [0170](0170-delegated-children-report-back.md), 0055). The owner's client may still omit it.
@@ -139,36 +148,40 @@ Named gaps, each a follow-up row:
 - G3 Shell terminals a run made. A run may open a shell terminal in its scope, but may not type into it, since only an
   agent run's terminal is recorded. Its own shell stays its own.
 - G4 Records. Bot Teams records (bots, memory, team projects) and orchestration Runs have no workspace; a run may
-  change those of any team or Run, except a bot or a team project, which since G-c only a run of a team in its scope
-  changes. Nothing they hold starts work without passing the checks above.
+  change those of any team or Run, except a bot or a team project, which since G-c a run changes only where the
+  change takes effect in its scope (D4). Nothing they hold starts work without passing the checks above.
 - G-a (fixed, 2026-11-30) The run guard failed open on a missing or unresolved place and read only the first place
   key, so a raw client could name its own session on another method. It now fails closed and checks every key.
 - G-e Accepted for now: a run in project P can update, stop or remove another team's tasks linked to P, which
   follows "the project is the scope". Whether a team's Board should be closed to runs of other teams is an owner
   decision in `docs/design/pending-owner-review.md`.
 - G-f (fixed, 2026-11-30) A bot could stop a teammate's run outside its scope through team membership. `task.stop`
-  now follows the place rule alone, as `task.start` does; `task.done`, `reopen`, `rm` and `update` keep team
-  membership.
+  now checks the workspace the task's session runs in, else the task's place, never membership (D4); `task.done`,
+  `reopen`, `rm` and `update` keep team membership.
 - G-g (fixed, 2026-11-30) `task.show` on a task that never started, and `task.list --project`, were refused for a
   run. The guard now reads an unstarted task where its team runs it, and the `project` of `task.list`, `team.board`
   and `team.project_show` as the named team's project (D4). Both stay scoped: another team's task or project, or one
   linked to a project outside the run's scope, is refused.
 - G-d What a run's lists show. With no place named, these reads return the same as for the owner:
   `agent.list` every session of every project, `workspace.list` every workspace with the unregistered worktrees,
-  `project.list` every listed project, `task.list` the tasks of the team named, any team, `team.show` any team,
+  `project.list` every listed project, `task.list` the tasks of the team named, any team, `team.board` and
+  `team.project_list` without `--project` the Board and projects of the team named with `--team`, any team,
+  `team.show` any team,
   `secret.status` the vault's protection, state and count, and `secret.list` the names (never values) in the scope
   named, any scope. `secret.requests` alone is narrowed: a run sees its own requests, never a value. So `agent.list`,
-  `workspace.list`, `project.list`, `task.list` and `team.show` show a run items outside its scope; they are not
+  `workspace.list`, `project.list`, `task.list`, `team.board`, `team.project_list` and `team.show` show a run items
+  outside its scope; they are not
   filtered, and this is a known gap. The follow-up after the next one filters each list by the run's scope.
 - G-b (fixed, 2026-11-30) `agent.start --env` names were not checked for a run. The rule is in D6: no home,
   credential, vendor endpoint, config or `MASSORCA_*` name, derived from the vault's refused names, a fixed set of
-  prefixes and suffixes, and every variable the declared kinds name. `terminal.create --env` is not checked: a shell
+  prefixes, suffixes and names, and every variable the declared kinds name. It is deliberately broad: a run asks the
+  owner for anything else. `terminal.create --env` is not checked: a shell
   a run opens in its scope is not an agent run (G3).
-- G-c (fixed, 2026-11-30) `team.bot_update`, `team.project_add` and `team.project_update` were open to a run, so a run
-  could repoint its team project's `source_project` to another project and then `team.delegate`, which made the
-  child's worktree there before the core refused the spawn. The three methods are now checked by their handlers (the
-  team in the run's scope, and a linked `source_project` too), and `team.delegate` checks a writing child's place
-  before the child is stored or anything is made (D4).
+- G-c (fixed, 2026-11-30) `team.bot_add`, `team.bot_rm`, `team.bot_update`, `team.project_add` and
+  `team.project_update` were open to a run, so a run could add a bot of its choosing to any team, or repoint its team
+  project's `source_project` to another project and then `team.delegate`, which made the child's worktree there
+  before the core refused the spawn. These methods are now checked by their handlers where the change takes effect
+  (D4), and `team.delegate` checks a writing child's place before the child is stored or anything is made.
 
 ## Consequences
 
