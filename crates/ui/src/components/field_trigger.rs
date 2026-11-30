@@ -65,9 +65,9 @@ mod tests {
     #[test]
     fn the_edge_is_strong_closed_focus_open_and_quiet_disabled() {
         let p = Theme::new(Appearance::Dark).palette;
-        assert_eq!(edge(false, false), Some(p.border.strong));
-        assert_eq!(edge(true, false), Some(p.border.focus));
-        assert_eq!(edge(false, true), Some(p.border.disabled));
+        assert_eq!(edge(false, false), Some(p.border.strong.into()));
+        assert_eq!(edge(true, false), Some(p.border.focus.into()));
+        assert_eq!(edge(false, true), Some(p.border.disabled.into()));
     }
 
     #[test]
