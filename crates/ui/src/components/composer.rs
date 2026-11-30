@@ -583,7 +583,8 @@ mod tests {
     use crate::components::agent_icon::AgentKind;
     use crate::components::model_picker::{AgentAvailability, AgentOption, ModelList, ModelOption};
     use gpui::{
-        InteractiveElement, IntoElement, ParentElement, TestAppContext, VisualTestContext, div,
+        InteractiveElement, IntoElement, ParentElement, Render, TestAppContext, VisualTestContext,
+        div,
     };
     use std::{cell::RefCell, rc::Rc};
 
@@ -778,6 +779,58 @@ mod tests {
         focus_and_draw(&composer, cx);
         cx.simulate_keystrokes("enter");
         assert_eq!(*events.borrow(), vec![ComposerEvent::Send(String::new())]);
+    }
+
+    /// The composer at a fixed width, as a narrow pane draws it.
+    struct AtWidth {
+        composer: Entity<Composer>,
+        width: gpui::Pixels,
+    }
+
+    impl Render for AtWidth {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(self.width).child(self.composer.clone())
+        }
+    }
+
+    /// A send error as the service words it: long enough to need more than one line at every width tested.
+    const LONG_ERROR: &str = "Permission mode yolo of agent kind gentle-shell has no launch arguments, and the kind reports no idle state to switch to it on; start without it and switch once the run is up";
+
+    #[gpui::test]
+    fn a_long_send_error_wraps_inside_the_composer_at_every_width(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        for width in [220.0_f32, 320.0, 640.0] {
+            let (view, cx) = cx.add_window_view(|_, cx| AtWidth {
+                composer: cx.new(|cx| Composer::new(picker_state(), access(), cx)),
+                width: gpui::px(width),
+            });
+            let composer = view.read_with(cx, |view, _| view.composer.clone());
+            composer.update(cx, |composer, cx| {
+                composer.set_error(Some(LONG_ERROR.into()), cx)
+            });
+            cx.run_until_parked();
+            let column = cx
+                .debug_bounds("composer-column")
+                .expect("the composer is drawn");
+            let error = cx
+                .debug_bounds("composer-error")
+                .expect("the line is drawn");
+            let text = cx
+                .debug_bounds("composer-error-text")
+                .expect("the message is drawn");
+            assert!(
+                text.left() >= column.left() && text.right() <= column.right(),
+                "the message stays inside the composer at {width} px"
+            );
+            assert!(
+                error.right() <= column.right() && text.bottom() <= column.bottom(),
+                "the line stays inside the composer at {width} px"
+            );
+            assert!(
+                text.size.height > gpui::px(18.),
+                "the message wraps onto more than one line at {width} px"
+            );
+        }
     }
 
     #[gpui::test]

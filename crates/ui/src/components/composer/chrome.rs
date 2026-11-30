@@ -6,7 +6,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, ExternalPaths, InteractiveElement,
     IntoElement, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, px,
+    Window, div, px, relative,
 };
 
 use super::policy::{PrimaryAction, primary_action, truncate_name, visible_attachments};
@@ -561,7 +561,8 @@ impl Composer {
         lines
     }
 
-    /// The send-failed line, drawn above the text (Composer.md States, error).
+    /// The send-failed line, drawn above the text (Composer.md States, error). The message wraps inside the composer.
+    /// Once the composer is narrow, the actions drop under it, and the message keeps at least half the width.
     fn error_line(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let p = cx.theme().palette;
         self.error.as_ref().map(|reason| {
@@ -569,7 +570,10 @@ impl Composer {
             let action_composer = composer.clone();
             div()
                 .debug_selector(|| "composer-error".into())
+                .w_full()
+                .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(SPACE_2))
@@ -578,18 +582,29 @@ impl Composer {
                 .child(
                     div()
                         .flex()
-                        .items_center()
+                        .flex_1()
+                        .min_w(relative(0.5))
+                        .items_start()
                         .gap(px(SPACE_1))
                         .child(
-                            Icon::new(IconName::OctagonAlert)
-                                .size(IconSize::XSmall)
-                                .color(p.status.danger_fg),
+                            div().flex_none().child(
+                                Icon::new(IconName::OctagonAlert)
+                                    .size(IconSize::XSmall)
+                                    .color(p.status.danger_fg),
+                            ),
                         )
-                        .child(format!("Message not sent: {reason}")),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(|| "composer-error-text".into())
+                                .child(format!("Message not sent: {reason}")),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .gap(px(SPACE_2))
                         .when_some(self.error_action.clone(), |row, label| {
