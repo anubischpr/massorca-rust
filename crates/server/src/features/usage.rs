@@ -1,5 +1,9 @@
 //! `usage.list` and `usage.refresh` (capability `usage/1`, decision 0154): each agent account's usage, read on this host
-//! from its local logs into one cache that a refresher fills while `usage.enabled` is on. Reads never fetch.
+//! from its local logs into one cache that a refresher fills. No setting gates it (owner ruling of 2026-11-28); the cost
+//! stays bounded instead: the cache, one read a minute per account, a doubling backoff after a failed read, and no read
+//! at all of an account that is signed out. Reads never fetch.
+
+pub(super) mod commands;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -8,10 +12,9 @@ use std::time::Duration;
 use massorca_core_agents::paths::valid_account_home;
 use massorca_core_agents::usage;
 use massorca_core_store::{AgentAccountRow, now_ms};
-use massorca_protocol::methods::events::{ChangeEvent, TOPIC_CONFIG_CHANGED};
+use massorca_protocol::methods::events::{ChangeEvent, TOPIC_ACCOUNTS_CHANGED};
 use massorca_protocol::methods::usage::{
-    self as wire, AccountUsage, SETTING_ENABLED, TOPIC_USAGE_CHANGED, UsageList, UsageParams,
-    UsageState,
+    self as wire, AccountUsage, TOPIC_USAGE_CHANGED, UsageList, UsageParams, UsageState,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 use tokio::sync::Notify;
@@ -31,6 +34,10 @@ const INTERVAL_MS: i64 = 60_000;
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
 /// A refresh this soon after a fetch answers the cache.
 const MIN_GAP_MS: i64 = 5_000;
+/// How long an error keeps the windows of its last good read: 30 minutes (ACC-15).
+const KEPT_MS: i64 = 30 * 60_000;
+/// How long an error keeps windows that show the limit reached: 24 hours (ACC-15).
+const KEPT_LIMITED_MS: i64 = 24 * 60 * 60_000;
 /// How often the refresher looks for due accounts.
 const TICK: Duration = Duration::from_secs(5);
 
@@ -41,7 +48,7 @@ type Key = (String, String);
 pub(crate) struct UsageBook {
     entries: Mutex<BTreeMap<Key, Entry>>,
     gates: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
-    /// Wakes the refresher early: an account was seen for the first time, or the setting changed.
+    /// Wakes the refresher early: an account was seen for the first time.
     wake: Notify,
 }
 
@@ -66,13 +73,25 @@ impl UsageBook {
         Arc::clone(gates.entry(key.clone()).or_default())
     }
 
-    /// The cached reading of `row`, or a pending one that the refresher is woken to read.
-    fn snapshot(&self, row: &AgentAccountRow) -> AccountUsage {
+    /// The cached reading of `row`, or a pending one that the refresher is woken to read. A signed-out account answers
+    /// `signed_out` and is never read. A kept reading past its limit is answered without its windows, even before the
+    /// refresher drops it.
+    fn snapshot(&self, row: &AgentAccountRow, now: i64) -> AccountUsage {
         let key = (row.kind.clone(), row.id.clone());
+        if signed_out(row) {
+            self.sign_out(row);
+            return self.entries()[&key].usage.clone();
+        }
         let mut entries = self.entries();
-        if let Some(entry) = entries.get_mut(&key) {
+        if let Some(entry) = entries.get_mut(&key)
+            && entry.usage.state != UsageState::SignedOut
+        {
             entry.usage.label.clone_from(&row.label);
-            return entry.usage.clone();
+            let mut answer = entry.usage.clone();
+            if expired(&answer, now) {
+                drop_reading(&mut answer);
+            }
+            return answer;
         }
         let pending = AccountUsage::pending(&row.kind, &row.id, &row.label);
         entries.insert(
@@ -85,6 +104,20 @@ impl UsageBook {
         drop(entries);
         self.wake.notify_one();
         pending
+    }
+
+    /// Marks `row` signed out: its figures are dropped and nothing is due. Returns whether a reader sees a change.
+    fn sign_out(&self, row: &AgentAccountRow) -> bool {
+        let key = (row.kind.clone(), row.id.clone());
+        let mut entries = self.entries();
+        let before = entries.get(&key).map(|entry| shown(&entry.usage));
+        let usage = AccountUsage {
+            state: UsageState::SignedOut,
+            ..AccountUsage::pending(&row.kind, &row.id, &row.label)
+        };
+        let changed = before.as_ref() != Some(&shown(&usage));
+        entries.insert(key, Entry { usage, failures: 0 });
+        changed
     }
 
     /// Drops every reading whose account is not in `keep`, returning the dropped event ids.
@@ -104,6 +137,21 @@ impl UsageBook {
         dropped
     }
 
+    /// Drops the kept readings past their limit at `now`, returning the ids of the accounts whose shown reading changed.
+    fn expire(&self, now: i64) -> Vec<String> {
+        let mut changed = Vec::new();
+        for entry in self.entries().values_mut() {
+            if expired(&entry.usage, now) {
+                let before = shown(&entry.usage);
+                drop_reading(&mut entry.usage);
+                if shown(&entry.usage) != before {
+                    changed.push(entry.usage.event_id());
+                }
+            }
+        }
+        changed
+    }
+
     /// Whether `key` has no reading or its next fetch is due at `now`.
     fn due(&self, key: &Key, now: i64) -> bool {
         self.entries().get(key).is_none_or(|entry| {
@@ -112,11 +160,19 @@ impl UsageBook {
         })
     }
 
-    fn fetched_within(&self, key: &Key, now: i64, gap: i64) -> bool {
-        self.entries()
-            .get(key)
-            .and_then(|entry| entry.usage.fetched_at_ms)
-            .is_some_and(|at| now - at < gap)
+    /// Whether a fetch of `key` at `now` is skipped: another ran within `gap`, or the last read failed and its backoff has
+    /// not run out. A signed-in account whose entry still says `signed_out` is never skipped.
+    fn skips_fetch(&self, key: &Key, now: i64, gap: i64) -> bool {
+        self.entries().get(key).is_some_and(|entry| {
+            let usage = &entry.usage;
+            if usage.state == UsageState::SignedOut {
+                return false;
+            }
+            let recent = usage.fetched_at_ms.is_some_and(|at| now - at < gap);
+            let backing_off =
+                entry.failures > 0 && usage.next_fetch_at_ms.is_some_and(|next| now < next);
+            recent || backing_off
+        })
     }
 
     /// Stores a fetch's outcome; returns whether anything a reader shows changed.
@@ -151,14 +207,18 @@ impl UsageBook {
                 usage.source = reading.source;
                 usage.windows = reading.windows;
                 usage.observed_at_ms = reading.observed_at_ms;
+                // Only an ok reading sets when its windows were read; a read with no records has no windows to date.
+                usage.windows_read_at_ms = (usage.state == UsageState::Ok).then_some(now);
                 usage.error = None;
                 entry.failures = 0;
             }
             Err(error) => {
-                // The last good figures are dropped: an error state never shows stale numbers as current.
+                // The last good windows stay while they are within their ACC-15 limit, as of when they were read.
                 usage.state = UsageState::Error;
-                usage.windows.clear();
                 usage.error = Some(error);
+                if expired(usage, now) {
+                    drop_reading(usage);
+                }
                 entry.failures = entry.failures.saturating_add(1);
             }
         }
@@ -167,19 +227,50 @@ impl UsageBook {
     }
 }
 
+/// Whether the account's vendor sign-in is missing, so its usage is never read: it needs a sign-in or was never set up.
+fn signed_out(row: &AgentAccountRow) -> bool {
+    matches!(row.state.as_str(), "needs_sign_in" | "not_set_up")
+}
+
 /// The wait before the next fetch after `failures` failures in a row.
 fn wait_ms(failures: u32) -> i64 {
     let factor = 1_i64 << failures.min(10);
     INTERVAL_MS.saturating_mul(factor).min(MAX_BACKOFF_MS)
 }
 
-/// What a reader shows: the reading without its fetch times.
+/// What a reader shows: the reading without its fetch times, and without when its windows were read, which moves on each
+/// successful read. A change to what a reader shows is a change to the windows or the figures.
 fn shown(usage: &AccountUsage) -> AccountUsage {
     AccountUsage {
         fetched_at_ms: None,
         next_fetch_at_ms: None,
+        windows_read_at_ms: None,
         ..usage.clone()
     }
+}
+
+/// Whether an error is past the limit of the windows it keeps (ACC-15): 30 minutes after their read, or 24 hours when they
+/// show the limit reached. Only an error keeps windows past their read; an `ok` reading is read again on its cadence.
+fn expired(usage: &AccountUsage, now: i64) -> bool {
+    usage.state == UsageState::Error
+        && usage.windows_read_at_ms.is_some_and(|read| {
+            let limit = if usage.windows.iter().any(|window| window.limited) {
+                KEPT_LIMITED_MS
+            } else {
+                KEPT_MS
+            };
+            now - read > limit
+        })
+}
+
+/// Drops the reading an error kept: its windows, the fields that came with them, and when they were read.
+fn drop_reading(usage: &mut AccountUsage) {
+    usage.windows.clear();
+    usage.windows_read_at_ms = None;
+    usage.observed_at_ms = None;
+    usage.plan = None;
+    usage.reset_credits_available = None;
+    usage.extra_usage = None;
 }
 
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
@@ -208,33 +299,22 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
     ])
 }
 
+/// Every answer says `collection: "on"`: the field stays for old clients, but a host no longer turns usage off.
 async fn list(state: &AppState, params: &UsageParams) -> Result<UsageList, ErrorBody> {
-    if !enabled(state).await? {
-        return Ok(UsageList::off());
-    }
     let rows = selected(state, params).await?;
+    let now = now_ms();
     Ok(UsageList::on(
-        rows.iter().map(|row| state.usage.snapshot(row)).collect(),
+        rows.iter()
+            .map(|row| state.usage.snapshot(row, now))
+            .collect(),
     ))
 }
 
 async fn refresh(state: &AppState, params: &UsageParams) -> Result<UsageList, ErrorBody> {
-    if !enabled(state).await? {
-        return Ok(UsageList::off());
-    }
     for row in selected(state, params).await? {
         fetch(state, &row, MIN_GAP_MS).await;
     }
     list(state, params).await
-}
-
-/// Whether the `usage.enabled` setting is on.
-async fn enabled(state: &AppState) -> Result<bool, ErrorBody> {
-    let stored = store_blocking::run(state, |store| {
-        store.get_setting(Owner::Core.to_string().as_str(), SETTING_ENABLED)
-    })
-    .await?;
-    Ok(stored.is_some_and(|json| json.trim() == "true"))
 }
 
 /// The accounts of kinds with a usage reader, filtered by `params`; an account asked for by id must exist.
@@ -274,16 +354,20 @@ async fn accounts(state: &AppState) -> Result<Vec<AgentAccountRow>, ErrorBody> {
     Ok(rows)
 }
 
-/// Reads `row`'s usage unless another fetch of it ran within `gap`, and announces a change. One fetch per account at a
-/// time: a caller that waited for another's fetch finds it within the gap and answers the cache.
+/// Reads `row`'s usage unless it is signed out, another fetch of it ran within `gap` or a failed read's backoff has not
+/// run out, and announces a change. One fetch per account at a time: a caller that waited for another's fetch finds it
+/// within the gap and answers the cache.
 async fn fetch(state: &AppState, row: &AgentAccountRow, gap: i64) {
+    if signed_out(row) {
+        if state.usage.sign_out(row) {
+            publish(state, format!("{}/{}", row.kind, row.id));
+        }
+        return;
+    }
     let key = (row.kind.clone(), row.id.clone());
     let gate = state.usage.gate(&key);
     let _held = gate.lock().await;
-    if state.usage.fetched_within(&key, now_ms(), gap) {
-        return;
-    }
-    if !enabled(state).await.unwrap_or(false) {
+    if state.usage.skips_fetch(&key, now_ms(), gap) {
         return;
     }
     let home = valid_account_home(state.profile.dir(), &row.kind, &row.id);
@@ -300,10 +384,6 @@ async fn fetch(state: &AppState, row: &AgentAccountRow, gap: i64) {
     })
     .await
     .unwrap_or_else(|_| Err("the usage read did not finish".to_owned()));
-    // Checked again, so a reading taken while the switch was turned off is not kept.
-    if !enabled(state).await.unwrap_or(false) {
-        return;
-    }
     if state.usage.record(row, outcome, now_ms()) {
         publish(state, format!("{}/{}", row.kind, row.id));
     }
@@ -316,50 +396,37 @@ fn publish(state: &AppState, id: String) {
     });
 }
 
-/// The refresher: while usage is on, fetches each account when it is due, one at a time; while it is off, keeps nothing.
-/// Wakes on its tick, on a newly seen account and on a change of the setting; while off, only on a change of the setting.
+/// The refresher: fetches each account when it is due, one at a time, and keeps nothing of an account that is gone.
+/// Wakes on its tick, on a newly seen account and on a change of the accounts, which drops a removed account's reading
+/// at once.
 pub(crate) async fn follow_usage(state: Arc<AppState>, mut signal: ShutdownSignal) {
     let mut events = state.events.subscribe();
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let setting_id = format!("{}/{SETTING_ENABLED}", Owner::Core);
-    let mut on = true;
     loop {
         tokio::select! {
             biased;
             () = signal.wait() => return,
-            _ = ticks.tick() => if !on { continue },
-            () = state.usage.wake.notified() => if !on { continue },
+            _ = ticks.tick() => {}
+            () = state.usage.wake.notified() => {}
             event = events.next() => match event {
-                Some(event) if event.topic == TOPIC_CONFIG_CHANGED && event.id == setting_id => {}
+                Some(event) if event.topic == TOPIC_ACCOUNTS_CHANGED => {}
                 Some(_) => continue,
                 None => return,
             },
         }
-        on = sweep(&state).await;
+        sweep(&state).await;
     }
 }
 
-/// One pass of the refresher. Returns whether usage is on; a setting or list that cannot be read counts as on, so the
-/// next tick tries again.
-async fn sweep(state: &AppState) -> bool {
-    let on = match enabled(state).await {
-        Ok(on) => on,
+/// One pass of the refresher. A list that cannot be read is tried again on the next tick.
+async fn sweep(state: &AppState) {
+    let rows = match accounts(state).await {
+        Ok(rows) => rows,
         Err(error) => {
-            tracing::warn!(code = %error.code, "the usage setting could not be read: {}", error.message);
-            return true;
+            tracing::warn!(code = %error.code, "the accounts could not be listed for usage: {}", error.message);
+            return;
         }
-    };
-    let rows = if on {
-        match accounts(state).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::warn!(code = %error.code, "the accounts could not be listed for usage: {}", error.message);
-                return true;
-            }
-        }
-    } else {
-        Vec::new()
     };
     let keep: HashSet<Key> = rows
         .iter()
@@ -368,18 +435,127 @@ async fn sweep(state: &AppState) -> bool {
     for id in state.usage.retain(&keep) {
         publish(state, id);
     }
+    for id in state.usage.expire(now_ms()) {
+        publish(state, id);
+    }
     for row in &rows {
         let key = (row.kind.clone(), row.id.clone());
-        if state.usage.due(&key, now_ms()) {
+        if signed_out(row) || state.usage.due(&key, now_ms()) {
             fetch(state, row, 0).await;
         }
     }
-    on
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{INTERVAL_MS, MAX_BACKOFF_MS, wait_ms};
+    use std::collections::HashSet;
+
+    use massorca_core_agents::usage::UsageReading;
+    use massorca_core_store::AgentAccountRow;
+    use massorca_protocol::methods::usage::{UsageSource, UsageState, UsageWindow, WindowKind};
+
+    use super::{
+        INTERVAL_MS, KEPT_LIMITED_MS, KEPT_MS, MAX_BACKOFF_MS, MIN_GAP_MS, UsageBook, wait_ms,
+    };
+
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    const READ_AT: i64 = 1_000_000_000;
+    const LOGS_FAILED: &str = "the account's logs could not be read: permission denied";
+    const ACCOUNT: &str = "0195c0de-0000-7000-8000-0000000000d1";
+
+    fn account() -> AgentAccountRow {
+        AgentAccountRow {
+            id: "a-1".to_owned(),
+            ..row("signed_in")
+        }
+    }
+
+    fn row(state: &str) -> AgentAccountRow {
+        AgentAccountRow {
+            id: ACCOUNT.to_owned(),
+            kind: "claude".to_owned(),
+            label: "work".to_owned(),
+            created_at: 1,
+            identity: None,
+            state: state.to_owned(),
+            origin: "import".to_owned(),
+        }
+    }
+
+    /// A successful read of one 5-hour window at `used` percent, marked as limit reached when `limited`.
+    fn read(used: f64, limited: bool) -> Result<Option<UsageReading>, String> {
+        Ok(Some(UsageReading {
+            source: UsageSource::LocalLogs,
+            windows: vec![UsageWindow {
+                used_percent: Some(used),
+                limited,
+                ..UsageWindow::new(WindowKind::Session)
+            }],
+            observed_at_ms: Some(READ_AT),
+        }))
+    }
+
+    fn failure() -> Result<Option<UsageReading>, String> {
+        Err(LOGS_FAILED.to_owned())
+    }
+
+    fn key() -> (String, String) {
+        ("claude".to_owned(), ACCOUNT.to_owned())
+    }
+
+    #[test]
+    fn a_failed_read_is_not_retried_before_its_backoff_runs_out() {
+        let book = UsageBook::default();
+        let now = 1_000_000;
+        book.record(&row("signed_in"), Err("fake failure".to_owned()), now);
+        let wait = wait_ms(1);
+        assert_eq!(wait, 2 * INTERVAL_MS);
+        // Past the refresh gap, but inside the backoff: neither the refresher nor a refresh reads again.
+        let inside = now + wait - 1;
+        assert!(inside - now > MIN_GAP_MS);
+        assert!(!book.due(&key(), inside));
+        assert!(book.skips_fetch(&key(), inside, MIN_GAP_MS));
+        assert!(book.due(&key(), now + wait));
+        assert!(!book.skips_fetch(&key(), now + wait, MIN_GAP_MS));
+        // A second failure doubles the wait.
+        book.record(
+            &row("signed_in"),
+            Err("fake failure".to_owned()),
+            now + wait,
+        );
+        assert!(!book.due(&key(), now + wait + 2 * INTERVAL_MS));
+        assert!(book.due(&key(), now + wait + wait_ms(2)));
+    }
+
+    #[test]
+    fn a_working_read_is_skipped_only_within_the_gap() {
+        let book = UsageBook::default();
+        book.record(&row("signed_in"), Ok(None), 1_000);
+        assert!(book.skips_fetch(&key(), 1_000 + MIN_GAP_MS - 1, MIN_GAP_MS));
+        assert!(!book.skips_fetch(&key(), 1_000 + MIN_GAP_MS, MIN_GAP_MS));
+        assert!(!book.due(&key(), 1_000 + INTERVAL_MS - 1));
+    }
+
+    #[test]
+    fn a_signed_out_account_answers_signed_out_and_comes_back_pending_once_signed_in() {
+        let book = UsageBook::default();
+        book.record(&row("signed_in"), Err("fake failure".to_owned()), 1_000);
+        for state in ["needs_sign_in", "not_set_up"] {
+            let shown = book.snapshot(&row(state), 1_001);
+            assert_eq!(shown.state, UsageState::SignedOut, "{state}");
+            assert!(shown.windows.is_empty() && shown.error.is_none());
+            assert_eq!(shown.fetched_at_ms, None);
+            assert_eq!(shown.next_fetch_at_ms, None);
+        }
+        assert!(
+            !book.sign_out(&row("needs_sign_in")),
+            "no change the second time"
+        );
+        let back = book.snapshot(&row("signed_in"), 1_001);
+        assert_eq!(back.state, UsageState::Pending);
+        assert!(!book.skips_fetch(&key(), 1_001, MIN_GAP_MS));
+    }
 
     #[test]
     fn failures_back_off_up_to_the_cap() {
@@ -388,5 +564,133 @@ mod tests {
         assert_eq!(wait_ms(3), 8 * INTERVAL_MS);
         assert_eq!(wait_ms(4), MAX_BACKOFF_MS);
         assert_eq!(wait_ms(u32::MAX), MAX_BACKOFF_MS);
+    }
+
+    #[test]
+    fn an_ok_reading_says_when_its_windows_were_read() {
+        let book = UsageBook::default();
+        book.record(&account(), read(40.0, false), READ_AT);
+        let shown = book.snapshot(&account(), READ_AT + MINUTE);
+        assert_eq!(shown.state, UsageState::Ok);
+        assert_eq!(shown.windows_read_at_ms, Some(READ_AT));
+    }
+
+    #[test]
+    fn an_error_keeps_the_last_good_windows_and_their_read_time_for_thirty_minutes() {
+        let book = UsageBook::default();
+        book.record(&account(), read(40.0, false), READ_AT);
+        book.record(&account(), failure(), READ_AT + KEPT_MS);
+        let shown = book.snapshot(&account(), READ_AT + KEPT_MS);
+        assert_eq!(shown.state, UsageState::Error);
+        assert_eq!(shown.error.as_deref(), Some(LOGS_FAILED));
+        assert_eq!(shown.windows.len(), 1);
+        assert_eq!(shown.windows[0].used_percent, Some(40.0));
+        assert_eq!(shown.windows_read_at_ms, Some(READ_AT));
+    }
+
+    #[test]
+    fn an_error_past_thirty_minutes_drops_the_windows() {
+        let book = UsageBook::default();
+        book.record(&account(), read(40.0, false), READ_AT);
+        book.record(&account(), failure(), READ_AT + KEPT_MS + 1);
+        let shown = book.snapshot(&account(), READ_AT + KEPT_MS + 1);
+        assert_eq!(shown.state, UsageState::Error);
+        assert!(shown.windows.is_empty());
+        assert_eq!(shown.windows_read_at_ms, None);
+    }
+
+    #[test]
+    fn windows_showing_the_limit_reached_are_kept_for_a_day_on_error() {
+        let book = UsageBook::default();
+        book.record(&account(), read(100.0, true), READ_AT);
+        book.record(&account(), failure(), READ_AT + 2 * HOUR);
+        let shown = book.snapshot(&account(), READ_AT + 2 * HOUR);
+        assert_eq!(shown.windows.len(), 1);
+        assert_eq!(shown.windows_read_at_ms, Some(READ_AT));
+
+        book.record(&account(), failure(), READ_AT + KEPT_LIMITED_MS + 1);
+        let shown = book.snapshot(&account(), READ_AT + KEPT_LIMITED_MS + 1);
+        assert!(shown.windows.is_empty());
+        assert_eq!(shown.windows_read_at_ms, None);
+    }
+
+    #[test]
+    fn a_kept_reading_is_not_served_past_its_limit_before_the_next_read() {
+        let book = UsageBook::default();
+        book.record(&account(), read(40.0, false), READ_AT);
+        book.record(&account(), failure(), READ_AT + 10 * MINUTE);
+        let shown = book.snapshot(&account(), READ_AT + KEPT_MS + 1);
+        assert_eq!(shown.state, UsageState::Error);
+        assert!(shown.windows.is_empty());
+        assert_eq!(shown.windows_read_at_ms, None);
+    }
+
+    #[test]
+    fn expiry_drops_a_kept_reading_once_and_reports_its_account() {
+        let book = UsageBook::default();
+        book.record(&account(), read(40.0, false), READ_AT);
+        book.record(&account(), failure(), READ_AT + 10 * MINUTE);
+        assert!(
+            book.expire(READ_AT + KEPT_MS).is_empty(),
+            "still within its limit"
+        );
+        assert_eq!(
+            book.expire(READ_AT + KEPT_MS + 1),
+            ["claude/a-1".to_owned()]
+        );
+        assert!(
+            book.expire(READ_AT + 2 * KEPT_MS).is_empty(),
+            "nothing is left to drop"
+        );
+    }
+
+    #[test]
+    fn a_removed_account_loses_its_kept_reading_at_the_next_sweep() {
+        let book = UsageBook::default();
+        book.record(&account(), read(40.0, false), READ_AT);
+        book.record(&account(), failure(), READ_AT + MINUTE);
+        assert_eq!(book.retain(&HashSet::new()), ["claude/a-1".to_owned()]);
+        let shown = book.snapshot(&account(), READ_AT + 2 * MINUTE);
+        assert_eq!(shown.state, UsageState::Pending);
+        assert!(shown.windows.is_empty());
+    }
+
+    #[test]
+    fn a_good_read_after_an_error_replaces_the_kept_windows() {
+        let book = UsageBook::default();
+        book.record(&account(), read(40.0, false), READ_AT);
+        book.record(&account(), failure(), READ_AT + MINUTE);
+        book.record(&account(), read(55.0, false), READ_AT + 2 * MINUTE);
+        let shown = book.snapshot(&account(), READ_AT + 2 * MINUTE);
+        assert_eq!(shown.state, UsageState::Ok);
+        assert_eq!(shown.error, None);
+        assert_eq!(shown.windows[0].used_percent, Some(55.0));
+        assert_eq!(shown.windows_read_at_ms, Some(READ_AT + 2 * MINUTE));
+    }
+
+    #[test]
+    fn a_read_with_no_records_keeps_nothing_on_error() {
+        let book = UsageBook::default();
+        book.record(&account(), read(40.0, false), READ_AT);
+        book.record(&account(), Ok(None), READ_AT + MINUTE);
+        book.record(&account(), failure(), READ_AT + 2 * MINUTE);
+        let shown = book.snapshot(&account(), READ_AT + 2 * MINUTE);
+        assert!(shown.windows.is_empty());
+        assert_eq!(shown.windows_read_at_ms, None);
+    }
+
+    #[test]
+    fn the_fields_that_came_with_kept_windows_go_with_them() {
+        let book = UsageBook::default();
+        let key = ("claude".to_owned(), "a-1".to_owned());
+        book.record(&account(), read(40.0, false), READ_AT);
+        book.entries().get_mut(&key).expect("a reading").usage.plan = Some("plus".to_owned());
+        book.record(&account(), failure(), READ_AT + KEPT_MS);
+        assert_eq!(
+            book.snapshot(&account(), READ_AT + KEPT_MS).plan.as_deref(),
+            Some("plus")
+        );
+        book.record(&account(), failure(), READ_AT + KEPT_MS + 1);
+        assert_eq!(book.snapshot(&account(), READ_AT + KEPT_MS + 1).plan, None);
     }
 }

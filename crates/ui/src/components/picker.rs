@@ -856,11 +856,11 @@ impl Render for PickerView {
             };
             (p.surface.sunken, ink, edge)
         };
+        let trigger_focus = self.trigger_focus.clone().tab_stop(!self.disabled);
         let mut trigger = div()
             .id((self.id.clone(), "trigger"))
             .debug_selector(|| "picker-trigger".into())
-            .track_focus(&self.trigger_focus)
-            .tab_stop(!self.disabled)
+            .track_focus(&trigger_focus)
             .focus_ring(&theme)
             .role(Role::ComboBox)
             .aria_label(self.label.clone())

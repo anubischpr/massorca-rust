@@ -78,3 +78,8 @@ version leaves out.
 - Runs are stored in `automation_runs`, which removing an automation removes with it (D3). The timer advances
   `next_run_at` and sets `last_run_at`, so reads show the stored next run (D5). Topic `automation.changed` fires when a
   run of the automation is recorded, starts or ends.
+
+## Amendment (decision 0125, AUTO-08, 2026-11-29)
+
+- Each automation has one owner host, classified when the store opens (decision 0125, amendment A1 to A8). An
+  automation without a project is not an owner orphan: it stays owned and its runs record `automation.no_project` (D3).

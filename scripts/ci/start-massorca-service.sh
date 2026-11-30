@@ -2,7 +2,7 @@
 # Starts the massorca service on the runner for the Android emulator flow (decision 0080, task A11). It listens on
 # localhost:7347, which the emulator reaches at 10.0.2.2, and holds the folder project, its workspace and one terminal
 # in that workspace, which the flow opens, and a team with one bot and one monthly routine, which the Routines screen lists,
-# and a second folder workspace with one agent session, which the Sessions view lists.
+# and a second folder workspace with one agent session, which the Sessions view lists, and a third with one idle shell.
 # Later steps read the paths and the CLI location from the job environment.
 set -euo pipefail
 
@@ -75,8 +75,17 @@ for _ in $(seq 1 30); do
 done
 "$bin" --json terminal screen "$session_terminal" | jq -e '.result.lines | any(test("e2e-session-alive"))' >/dev/null
 # A failed flow keeps the server's text of this session's terminal too.
-printf 'MASSORCA_E2E_SESSION_TERMINAL=%s
-' "$session_terminal" >> "$GITHUB_ENV"
+printf 'MASSORCA_E2E_SESSION_TERMINAL=%s\n' "$session_terminal" >> "$GITHUB_ENV"
+# A third folder with one idle sh terminal, which the evidence flow attaches to after the main flow passes.
+idle_dir="$root/e2e-idle"
+mkdir -p "$idle_dir"
+idle_project_id="$("$bin" --json project add "$idle_dir" --folder --name e2e-idle | jq -r '.result.id')"
+test -n "$idle_project_id"
+idle_workspace_id="$("$bin" --json workspace create "$idle_project_id" e2e-idle | jq -r '.result.id')"
+test -n "$idle_workspace_id"
+idle_terminal="$("$bin" --json terminal create "$idle_workspace_id" --shell /bin/sh | jq -r '.result.id')"
+test -n "$idle_terminal"
+printf 'MASSORCA_E2E_IDLE_TERMINAL=%s\n' "$idle_terminal" >> "$GITHUB_ENV"
 # The routine is due on the 28th at 23:59 UTC, so no run starts while the flow is on screen.
 team_id="$("$bin" --json team create e2e-team | jq -r '.result.id')"
 test -n "$team_id"

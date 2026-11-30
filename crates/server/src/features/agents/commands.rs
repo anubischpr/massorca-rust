@@ -1,0 +1,526 @@
+//! The agent commands, except the chat ones.
+
+use serde_json::json;
+
+use crate::commands::{CommandDescriptor, command, no_args, selector};
+
+pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
+    vec![
+        command(
+            "agent.kinds",
+            "List agent kinds: package state (installed), whether a program is detected, and problems",
+            "agent.kinds",
+            no_args(),
+        ),
+        command(
+            "agent.models",
+            "List the models a kind's picker offers for an account: declared choices, then the vendor CLI's listing",
+            "agent.models",
+            json!({
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "account": { "type": "string" },
+                    "refresh": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
+            "agent.start",
+            "Start an agent in a workspace, or with no project in the conversations folder",
+            "agent.start",
+            json!({
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "read_only": { "type": "boolean" },
+                    "title": { "type": "string" },
+                    "request_id": { "type": "string" },
+                    "model": { "type": "string" },
+                    "effort": { "type": "string" },
+                    "account": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.list",
+            "List agent sessions",
+            "agent.list",
+            json!({
+                "type": "object",
+                "properties": { "workspace": { "type": "string" }, "archived": { "type": "boolean" } }
+            }),
+        ),
+        command(
+            "agent.status",
+            "Show an agent session's execution and activity",
+            "agent.show",
+            json!({ "type": "object", "properties": { "session": { "type": "string" } } }),
+        ),
+        command(
+            "agent.stop",
+            "Stop an agent session's run",
+            "agent.stop",
+            json!({
+                "type": "object",
+                "required": ["session"],
+                "properties": { "session": { "type": "string" }, "force": { "type": "boolean" } }
+            }),
+        ),
+        command(
+            "agent.prompt",
+            "Type a prompt into an agent session's terminal",
+            "agent.prompt",
+            json!({
+                "type": "object",
+                "required": ["session", "text"],
+                "properties": {
+                    "session": { "type": "string" },
+                    "text": { "type": "string" },
+                    "force": { "type": "boolean" },
+                    "attachments": attachments_schema()
+                }
+            }),
+        ),
+        command(
+            "agent.queue.add",
+            "Queue a prompt behind a busy agent",
+            "agent.queue",
+            json!({
+                "type": "object",
+                "required": ["session", "text"],
+                "properties": {
+                    "session": { "type": "string" },
+                    "text": { "type": "string" },
+                    "request_id": { "type": "string" },
+                    "attachments": attachments_schema()
+                }
+            }),
+        ),
+        command(
+            "agent.queue.list",
+            "List the queued prompts of a session",
+            "agent.queue.list",
+            selector("session"),
+        ),
+        command(
+            "agent.queue.edit",
+            "Replace the text of a waiting or failed queued prompt",
+            "agent.queue.edit",
+            json!({
+                "type": "object",
+                "required": ["id", "text"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "text": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.queue.remove",
+            "Remove a waiting or failed queued prompt",
+            "agent.queue.remove",
+            json!({
+                "type": "object",
+                "required": ["id"],
+                "properties": { "id": { "type": "string" } }
+            }),
+        ),
+        command(
+            "agent.queue.send-now",
+            "Send a queued prompt at once, ahead of the queue",
+            "agent.queue.send_now",
+            json!({
+                "type": "object",
+                "required": ["id"],
+                "properties": { "id": { "type": "string" } }
+            }),
+        ),
+        command(
+            "agent.queue.resume",
+            "Lift a session's queue pauses and deliver its head once the agent is ready",
+            "agent.queue.resume",
+            selector("session"),
+        ),
+        command(
+            "agent.resume",
+            "Start a new run of an exited agent session",
+            "agent.resume",
+            json!({
+                "type": "object",
+                "required": ["session"],
+                "properties": {
+                    "session": { "type": "string" },
+                    "permission_mode": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.fork",
+            "Start a new agent session from a copy of an exited session's conversation",
+            "agent.fork",
+            json!({
+                "type": "object",
+                "required": ["session"],
+                "properties": {
+                    "session": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "permission_mode": { "type": "string" },
+                    "title": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.mode",
+            "Switch an agent session's permission mode, live or at its next resume",
+            "agent.set_mode",
+            json!({
+                "type": "object",
+                "required": ["session", "permission_mode"],
+                "properties": {
+                    "session": { "type": "string" },
+                    "permission_mode": { "type": "string" },
+                    "force": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
+            "agent.set-options",
+            "Change an agent session's model, effort or fast mode, live where its kind allows or at its next resume",
+            "agent.set_options",
+            json!({
+                "type": "object",
+                "required": ["session"],
+                "properties": {
+                    "session": { "type": "string" },
+                    "model": { "type": "string" },
+                    "effort": { "type": "string" },
+                    "fast": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
+            "agent.seen",
+            "Mark an agent session's waiting or done state as seen",
+            "agent.mark_seen",
+            selector("session"),
+        ),
+        command(
+            "agent.forget",
+            "Forget an agent session whose run has ended; with remove_workspace, remove its workspace too",
+            "agent.forget",
+            json!({
+                "type": "object",
+                "required": ["session"],
+                "properties": {
+                    "session": { "type": "string" },
+                    "remove_workspace": { "type": "boolean" },
+                    "force": { "type": "boolean" },
+                    "discard_ignored": { "type": "boolean" },
+                    "expect_dirty": { "type": "boolean" },
+                    "allow_failed_archive": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
+            "agent.forget_preview",
+            "Say what forgetting an agent session would do to it and to its workspace, changing nothing",
+            "agent.forget_preview",
+            selector("session"),
+        ),
+        command(
+            "agent.rename",
+            "Set an agent session's title",
+            "agent.rename",
+            json!({
+                "type": "object",
+                "required": ["session", "title"],
+                "properties": { "session": { "type": "string" }, "title": { "type": "string" } }
+            }),
+        ),
+        command(
+            "agent.hide",
+            "Archive (hide) an exited agent session from agent lists, or show it again with archived false",
+            "agent.archive_session",
+            json!({
+                "type": "object",
+                "required": ["session", "archived"],
+                "properties": { "session": { "type": "string" }, "archived": { "type": "boolean" } }
+            }),
+        ),
+        command(
+            "agent.release",
+            "Archive an exited agent session's output and free its terminal; the record stays",
+            "agent.release",
+            selector("session"),
+        ),
+        command(
+            "agent.retain",
+            "Keep an agent session's exited terminal from eviction, or clear it with retained false",
+            "agent.retain",
+            json!({
+                "type": "object",
+                "required": ["session", "retained"],
+                "properties": { "session": { "type": "string" }, "retained": { "type": "boolean" } }
+            }),
+        ),
+        command(
+            "agent.archive",
+            "Show the archived output of a released agent session",
+            "agent.archive",
+            selector("session"),
+        ),
+        command(
+            "agent.hook",
+            "Report an agent run's status from its hook",
+            "agent.hook",
+            json!({
+                "type": "object",
+                "required": ["session", "token", "event"],
+                "properties": {
+                    "session": { "type": "string" },
+                    "token": { "type": "string" },
+                    "event": { "type": "string" },
+                    "payload": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.watch",
+            "Stream agent sessions' execution and activity",
+            "agent.watch",
+            json!({
+                "type": "object",
+                "properties": { "workspace": { "type": "string" }, "session": { "type": "string" } }
+            }),
+        ),
+        command(
+            "agent.delegate",
+            "Start a child session for a parent session",
+            "agent.delegate",
+            json!({
+                "type": "object",
+                "required": ["parent", "prompt"],
+                "properties": {
+                    "parent": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "name": { "type": "string" },
+                    "read_only": { "type": "boolean" },
+                    "request_id": { "type": "string" },
+                    "permission_mode": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.tree",
+            "Show an agent session's delegation tree",
+            "agent.tree",
+            selector("session"),
+        ),
+        command(
+            "agent.bring-back",
+            "Merge a finished child session back into its parent",
+            "agent.bring_back",
+            json!({
+                "type": "object",
+                "required": ["child"],
+                "properties": {
+                    "child": { "type": "string" },
+                    "merge": { "type": "boolean" },
+                    "prompt": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
+            "agent.attach",
+            "Attach to an agent session's terminal",
+            "agent.show",
+            selector("session"),
+        ),
+        command(
+            "agent.credentials.import",
+            "Copy an agent kind's login files into this profile",
+            "agent.credentials.import",
+            json!({
+                "type": "object",
+                "required": ["kind", "from"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "from": { "type": "string" },
+                    "replace": { "type": "boolean" }
+                }
+            }),
+        ),
+        command(
+            "agent.credentials.show",
+            "Show an agent kind's credential home in this profile",
+            "agent.credentials.show",
+            selector("kind"),
+        ),
+        command(
+            "agent.credentials.remove",
+            "Delete an agent kind's credential home in this profile",
+            "agent.credentials.remove",
+            selector("kind"),
+        ),
+        command(
+            "agent.accounts.list",
+            "List an agent kind's accounts and their states",
+            "agent.accounts.list",
+            selector("kind"),
+        ),
+        command(
+            "agent.accounts.add",
+            "Sign a new account of an agent kind in",
+            "agent.accounts.add",
+            json!({
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "label": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.sign-in",
+            "Sign an existing account of an agent kind in again",
+            "agent.accounts.sign_in",
+            json!({
+                "type": "object",
+                "required": ["kind", "account"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "account": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.import",
+            "Import an agent kind's login files into a new account",
+            "agent.accounts.import",
+            json!({
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "from": { "type": "string" },
+                    "label": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.import-electron",
+            "Preview importing the Electron app's agent accounts",
+            "agent.accounts.electron_preview",
+            json!({
+                "type": "object",
+                "required": ["from"],
+                "properties": {
+                    "from": { "type": "string" },
+                    "profile": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.import-electron-apply",
+            "Import the Electron app's agent accounts",
+            "agent.accounts.electron_import",
+            json!({
+                "type": "object",
+                "required": ["from"],
+                "properties": {
+                    "from": { "type": "string" },
+                    "profile": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.candidates",
+            "Show where an import without a folder would copy each agent kind's login files from",
+            "agent.accounts.import_candidates",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.activate",
+            "Make an agent account the active one, or a project's choice",
+            "agent.accounts.activate",
+            json!({
+                "type": "object",
+                "required": ["kind", "account"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "account": { "type": "string" },
+                    "project": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.remove",
+            "Delete an agent account",
+            "agent.accounts.remove",
+            json!({
+                "type": "object",
+                "required": ["kind", "account"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "account": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.check",
+            "Check an agent account's sign-in now",
+            "agent.accounts.check",
+            json!({
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "account": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.title",
+            "Name a chat from its first prompt and reply",
+            "agent.generate_title",
+            json!({
+                "type": "object",
+                "required": ["kind", "prompt"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "reply": { "type": "string" },
+                    "model": { "type": "string" },
+                    "account": { "type": "string" }
+                }
+            }),
+        ),
+    ]
+}
+
+/// The `attachments` of `agent.prompt` and `agent.queue.add`: files of the session's workspace (decision 0172).
+fn attachments_schema() -> serde_json::Value {
+    json!({
+        "type": "array",
+        "maxItems": 10,
+        "items": {
+            "type": "object",
+            "required": ["path"],
+            "properties": { "path": { "type": "string" } }
+        }
+    })
+}

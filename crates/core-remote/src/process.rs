@@ -83,12 +83,12 @@ pub(crate) fn find_in_dirs(dirs: impl IntoIterator<Item = PathBuf>, name: &str) 
 }
 
 /// The first of `candidates` that is an executable file.
-pub(crate) fn first_executable(candidates: &[&str]) -> Option<PathBuf> {
+pub(crate) fn first_executable<P: AsRef<Path>>(candidates: &[P]) -> Option<PathBuf> {
     candidates
         .iter()
-        .copied()
-        .map(PathBuf::from)
+        .map(AsRef::as_ref)
         .find(|candidate| is_executable(candidate))
+        .map(Path::to_path_buf)
 }
 
 /// The start of some command output, trimmed for a message; a placeholder when it is empty.

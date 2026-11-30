@@ -92,6 +92,7 @@ impl Agents {
         // The model and effort the source's kind still takes, as a resume passes them (decision 0168).
         let kept = super::kept_options(&decl, &origin);
         let start = AgentStartParams {
+            account: None,
             workspace: Some(source.workspace_id.clone()),
             kind: source.kind.clone(),
             prompt: params.prompt,

@@ -446,6 +446,11 @@ fn the_remote_owner_is_shown_by_list_and_show_and_carried_in_json() {
         &repo,
         &["remote", "add", "origin", "git@github.com:acme/widgets.git"],
     );
+    // Adding a GitHub project fetches its owner's avatar in the background: keep this test off the network.
+    sandbox.json_ok(
+        "default",
+        &["config", "set", "projects.fetch_owner_avatar", "false"],
+    );
     let repo_text = repo.to_string_lossy().into_owned();
     sandbox.json_ok("default", &["project", "add", repo_text.as_str()]);
 

@@ -5,12 +5,12 @@ use crate::components::progress::{arc_points, ring_in, spin_angle_now, stroke_po
 use crate::theme::ActiveTheme;
 use crate::tokens::{
     BORDER_WIDTH_THICK, Color, DURATION_TOOLTIP_DELAY, Palette, SIZE_ICON_SM, SIZE_INDICATOR_DOT,
-    SIZE_USAGE_RING,
+    SIZE_PROGRESS_HEIGHT, SIZE_USAGE_RING,
 };
 use gpui::{
     App, AppContext, Bounds, Corners, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
     Pixels, RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
-    div, fill, point, px, size,
+    div, fill, point, px, relative, size,
 };
 
 /// Usage from which the arc turns to the warning colour (design-system 2.12).
@@ -133,6 +133,8 @@ pub enum UsageReading {
     NotReported,
     /// The usage cannot be had: track only, and the mark is unavailable.
     Unavailable,
+    /// No usable sign-in: track only, and the name says the agent is signed out.
+    SignedOut,
     /// The reading failed: track only, with a danger dot. The last value stays in the name.
     Failed { last: Option<f32> },
 }
@@ -159,6 +161,7 @@ pub fn usage_name(
         UsageReading::Loading => format!("{agent} usage loading"),
         UsageReading::NotReported => "Usage not reported".to_owned(),
         UsageReading::Unavailable => "Usage unavailable".to_owned(),
+        UsageReading::SignedOut => format!("{agent} signed out"),
         UsageReading::Failed { last: Some(last) } => format!(
             "Usage could not be read, last value {} percent",
             whole_percent(last)
@@ -207,7 +210,10 @@ pub fn arc_for(
             sweep: LOADING_SWEEP,
             color: palette.text.tertiary,
         }),
-        UsageReading::NotReported | UsageReading::Unavailable | UsageReading::Failed { .. } => None,
+        UsageReading::NotReported
+        | UsageReading::Unavailable
+        | UsageReading::SignedOut
+        | UsageReading::Failed { .. } => None,
     }
 }
 
@@ -234,7 +240,10 @@ pub fn corner_dot(reading: UsageReading, dimmed: bool) -> Option<CornerDot> {
             UsageLevel::Limit => Some(CornerDot::Limit),
         },
         UsageReading::Failed { .. } => Some(CornerDot::Danger),
-        UsageReading::Loading | UsageReading::NotReported | UsageReading::Unavailable => None,
+        UsageReading::Loading
+        | UsageReading::NotReported
+        | UsageReading::Unavailable
+        | UsageReading::SignedOut => None,
     }
 }
 
@@ -400,6 +409,30 @@ fn corner_dot_element(dot: CornerDot, palette: &Palette) -> Div {
         .size(px(SIZE_INDICATOR_DOT))
         .rounded_full()
         .bg(color)
+}
+
+/// A window's bar in the usage popover: `size.progress.height`, fully rounded, on the progress track with a subtle border,
+/// filled from the left to the percentage (clamped at 100) in `fill`.
+pub fn usage_bar(percent: f32, fill: Color, palette: &Palette) -> Div {
+    div()
+        .relative()
+        .w_full()
+        .h(px(SIZE_PROGRESS_HEIGHT))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(palette.progress.track)
+        .border_1()
+        .border_color(palette.border.subtle)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(relative(clamp_percent(percent) / 100.0))
+                .rounded_full()
+                .bg(fill),
+        )
 }
 
 #[cfg(test)]

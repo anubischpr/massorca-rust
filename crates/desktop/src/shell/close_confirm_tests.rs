@@ -6,6 +6,7 @@ use massorca_protocol::methods::agents::{Activity, AgentSession};
 
 use super::close_confirm::sessions_line;
 use super::service_tests::{Rig, click, draw, rig};
+use super::tests::press_key;
 use crate::model::close_confirm::CloseRisk;
 use crate::service::StoreUpdate;
 use crate::service::fixtures::agent;
@@ -97,6 +98,42 @@ fn close_window_removes_the_window_and_sends_the_service_no_call(cx: &mut TestAp
         rig.script.next().is_none(),
         "closing sends the service no call"
     );
+}
+
+#[gpui::test]
+fn tab_moves_from_cancel_to_close_window_once(cx: &mut TestAppContext) {
+    let (rig, cx) = shell_with(cx, vec![working("s1")]);
+    let window = cx.window_handle();
+    press_close(&rig, cx);
+    draw(cx);
+    // The destructive confirm starts on Cancel: one Tab moves to Close window, and Enter runs it.
+    press_key(cx, "tab");
+    press_key(cx, "enter");
+    assert!(
+        !cx.windows().contains(&window),
+        "one Tab reaches Close window, so Enter closes the window"
+    );
+}
+
+#[gpui::test]
+fn tab_wraps_inside_the_close_confirm(cx: &mut TestAppContext) {
+    let (rig, cx) = shell_with(cx, vec![working("s1")]);
+    let window = cx.window_handle();
+    press_close(&rig, cx);
+    draw(cx);
+    press_key(cx, "tab");
+    press_key(cx, "tab");
+    press_key(cx, "enter");
+    assert!(
+        cx.windows().contains(&window),
+        "two Tabs wrap back to Cancel, so Enter keeps the window open"
+    );
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(
+            shell.close_confirm.is_none(),
+            "Cancel takes the confirm away"
+        );
+    });
 }
 
 #[gpui::test]

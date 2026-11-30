@@ -177,6 +177,7 @@ async fn add_workspace(handle: &ServiceHandle, repo_dir: &Path) -> Workspace {
         .expect("the project is added");
     handle
         .create_workspace(WorkspaceCreateParams {
+            startup_agent: None,
             in_place: false,
             project: project.id,
             ..base_workspace_create_params()
@@ -188,6 +189,7 @@ async fn add_workspace(handle: &ServiceHandle, repo_dir: &Path) -> Workspace {
 async fn start_fake(handle: &ServiceHandle, workspace: &str) -> AgentSession {
     handle
         .agent_start(AgentStartParams {
+            account: None,
             workspace: Some(workspace.to_owned()),
             env: BTreeMap::new(),
             title: Some("Host session".to_owned()),
@@ -385,6 +387,7 @@ async fn a_host_that_stops_is_reported_out_of_contact_and_its_terminal_is_not_en
 /// Every `AgentStartParams` field at its usual value; tests override the fields they vary.
 fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartParams {
     massorca_protocol::methods::agents::AgentStartParams {
+        account: None,
         workspace: None,
         kind: "fake".to_owned(),
         prompt: None,
@@ -405,6 +408,7 @@ fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartPa
 /// Every `WorkspaceCreateParams` field at its usual value; tests override the fields they vary.
 fn base_workspace_create_params() -> massorca_protocol::methods::workspaces::WorkspaceCreateParams {
     massorca_protocol::methods::workspaces::WorkspaceCreateParams {
+        startup_agent: None,
         project: String::new(),
         name: "main".to_owned(),
         branch: None,

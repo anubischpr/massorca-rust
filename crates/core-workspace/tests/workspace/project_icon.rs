@@ -40,6 +40,7 @@ fn update(project: &str, icon: Option<Option<ProjectIcon>>) -> ProjectUpdatePara
     ProjectUpdateParams {
         project: project.to_owned(),
         icon,
+        refresh_icon: false,
     }
 }
 

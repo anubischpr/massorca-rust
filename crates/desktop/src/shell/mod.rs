@@ -58,7 +58,7 @@ mod teams;
 mod title_bar;
 mod tooltip;
 mod transcript_rows;
-mod usage_sidebar;
+mod usage_popover;
 mod work_panel;
 mod workspace_dialog_views;
 mod workspace_dialogs;
@@ -92,8 +92,8 @@ use actions::{
     ToggleCommandPalette,
 };
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, IntoElement, MouseButton, MouseDownEvent, Render,
-    Subscription, WeakEntity, Window, div, prelude::*,
+    App, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, Render, Subscription, WeakEntity, Window, div, prelude::*,
 };
 use massorca_ui::components::menu::{MenuOrigin, menu_overlay};
 use massorca_ui::components::search_field::{SearchField, SearchFieldEvent};
@@ -1374,6 +1374,24 @@ impl Render for Shell {
             .text_color(theme.palette.text.primary)
             .text_body()
             .track_focus(&self.focus)
+            // Tab moves focus after the focused widget had the key, so a dialog, sheet, menu or
+            // terminal that handles Tab keeps it. A key binding would run before them.
+            .on_key_down(|event: &KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if event.keystroke.key != "tab"
+                    || modifiers.control
+                    || modifiers.alt
+                    || modifiers.platform
+                {
+                    return;
+                }
+                cx.stop_propagation();
+                if modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            })
             // Escape closes the palette first, then an overlay region. The palette's own
             // Escape binding loses to this one, so the palette is handled here. With nothing
             // of the shell open it propagates, so a focused Search field clears.

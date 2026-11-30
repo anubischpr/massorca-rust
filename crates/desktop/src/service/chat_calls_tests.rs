@@ -15,6 +15,7 @@ use super::{Refusal, ServiceHandle, StoreUpdate};
 
 fn start_params() -> AgentStartParams {
     AgentStartParams {
+        account: None,
         workspace: Some("w1".to_owned()),
         prompt: Some("hi".to_owned()),
         cols: Some(120),
