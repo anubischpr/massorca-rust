@@ -244,19 +244,21 @@ fn usage_popover_body(
             ),
             theme,
         )),
-        UsageStatus::Failed => body.child(error_row(theme)),
-        UsageStatus::Percent(_) => body.children(windows_section(usage, position, &palette, theme)),
+        UsageStatus::Failed { .. } => body.child(error_row(theme)),
+        UsageStatus::Percent(_) | UsageStatus::TokensOnly => {
+            body.children(windows_section(usage, position, &palette, theme))
+        }
     };
     // A successful read, even an empty one, shows its age; loading, unavailable and a dropped error do not (A103).
     let checked = match usage.status {
-        UsageStatus::Percent(_) | UsageStatus::NotReported => {
+        UsageStatus::Percent(_) | UsageStatus::TokensOnly | UsageStatus::NotReported => {
             (!usage.read_text.is_empty()).then(|| format!("Checked {}", usage.read_text))
         }
         UsageStatus::Loading
         | UsageStatus::Unavailable
         | UsageStatus::NeedsNewerService
         | UsageStatus::SignedOut
-        | UsageStatus::Failed => None,
+        | UsageStatus::Failed { .. } => None,
     };
     // Signed out sends the person to the accounts page instead of the usage page (A102), and hides the refresh (A104).
     let link_label = if usage.status == UsageStatus::SignedOut {
@@ -332,19 +334,19 @@ fn window_block(
         .flex()
         .flex_col()
         .gap(px(SPACE_1));
-    if let Some(percent) = line.percent {
+    if let Some(left) = line.left {
         top = top.child(
             div()
                 .flex_none()
                 .text_style(TYPE_BODY_STRONG)
                 .tabular_figures()
                 .text_color(theme.palette.text.primary)
-                .child(format!("{}%", percent.round() as u64)),
+                .child(line.value.clone()),
         );
-        let fill = arc_color(usage_level(percent), slot, palette);
+        let fill = arc_color(usage_level(f32::from(left)), slot, palette);
         block = block
             .child(top)
-            .child(usage_bar(percent, fill, palette.border.subtle, palette));
+            .child(usage_bar(f32::from(left), fill, palette.border.subtle, palette));
     } else {
         block = block.child(top);
     }
@@ -590,12 +592,15 @@ fn caption(text: String, theme: &Theme) -> Div {
 /// The ring's reading for the status: a percentage draws its arc; the others draw none.
 fn usage_reading(status: UsageStatus) -> UsageReading {
     match status {
-        UsageStatus::Percent(percent) => UsageReading::Percent(f32::from(percent)),
+        UsageStatus::Percent(left) => UsageReading::Percent(f32::from(left)),
+        UsageStatus::TokensOnly => UsageReading::TokensOnly,
         UsageStatus::Loading => UsageReading::Loading,
         UsageStatus::NotReported => UsageReading::NotReported,
         UsageStatus::Unavailable | UsageStatus::NeedsNewerService => UsageReading::Unavailable,
         UsageStatus::SignedOut => UsageReading::SignedOut,
-        UsageStatus::Failed => UsageReading::Failed { last: None },
+        UsageStatus::Failed { last } => UsageReading::Failed {
+            last: last.map(f32::from),
+        },
     }
 }
 

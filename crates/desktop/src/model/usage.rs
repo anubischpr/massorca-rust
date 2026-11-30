@@ -3,11 +3,12 @@
 //! cannot report usage. Free of GPUI.
 
 use massorca_protocol::methods::usage::{
-    AccountUsage, Collection, UsageList, UsageParams, UsageState, UsageWindow, WindowKind,
+    AccountUsage, Collection, ExtraUsage, UsageList, UsageParams, UsageState, UsageWindow,
+    WindowKind,
 };
 
 use super::agent_sessions::agent_of_kind;
-use super::shell::{Agent, UsageAccount, UsageModel, UsageStatus, UsageWindowLine};
+use super::shell::{Agent, UsageAccount, UsageExtra, UsageModel, UsageStatus, UsageWindowLine};
 
 /// The usage colour slots the rings cycle through, as the core assigns them (decision 0154).
 const USAGE_SLOTS: usize = 6;
@@ -43,37 +44,40 @@ pub fn rings(
     }
 }
 
-/// The ring's reading for an account: the 5-hour window's percent when the vendor recorded it, else the weekly one's.
-/// A missing percent is unknown and never zero; an error holds no numbers, so no stale percent shows (ACC-15).
+/// The ring's reading for an account: the percentage left of the window that draws the ring, token counts only, or not
+/// reported (A102, A106). A missing percent is unknown and never zero; an error keeps the last value only while the service
+/// keeps the windows (A103).
 pub fn status_of(account: &AccountUsage) -> UsageStatus {
     match account.state {
         UsageState::Pending => UsageStatus::Loading,
-        UsageState::Ok => {
-            percent_of(account).map_or(UsageStatus::NotReported, UsageStatus::Percent)
-        }
+        UsageState::Ok => reading_status(account),
         UsageState::NoData => UsageStatus::NotReported,
-        UsageState::Error => UsageStatus::Failed,
+        UsageState::Error => UsageStatus::Failed {
+            last: ring_window(account).and_then(window_left),
+        },
         // A signed-out account is never read, so it shows as signed out, not as unavailable.
         UsageState::SignedOut => UsageStatus::SignedOut,
         UsageState::Unknown => UsageStatus::Unavailable,
     }
 }
 
-/// One window's line in the popover: its name, what it holds, its percentage and when it resets.
+/// A reading with windows: the ring's percentage left, else token counts only, else not reported.
+fn reading_status(account: &AccountUsage) -> UsageStatus {
+    if let Some(left) = ring_window(account).and_then(window_left) {
+        UsageStatus::Percent(left)
+    } else if account.windows.iter().any(|window| window.tokens.is_some()) {
+        UsageStatus::TokensOnly
+    } else {
+        UsageStatus::NotReported
+    }
+}
+
+/// One window's line in the popover: its name, what it holds at its trailing edge, its percentage left and when it resets.
 pub fn window_line(window: &UsageWindow, now_ms: i64) -> UsageWindowLine {
-    let title = match window.window {
-        WindowKind::Session if window.window_minutes == Some(300) => "5-hour window".to_owned(),
-        WindowKind::Session => "Session window".to_owned(),
-        WindowKind::Weekly => "Weekly window".to_owned(),
-        WindowKind::Monthly => "Monthly window".to_owned(),
-        WindowKind::Unknown => "Limit window".to_owned(),
-    };
-    let percent = window
-        .used_percent
-        .filter(|percent| percent.is_finite())
-        .map(|percent| percent.max(0.0) as f32);
-    let value = match (percent, window.tokens) {
-        (Some(percent), _) => format!("{} % used", percent.round() as u64),
+    let left = window_left(window);
+    let value = match (left, window.tokens) {
+        (Some(0), _) => "Limit reached".to_owned(),
+        (Some(left), _) => format!("{left}% left"),
         (None, Some(tokens)) => tokens_text(tokens),
         (None, None) => "Not reported".to_owned(),
     };
@@ -82,12 +86,45 @@ pub fn window_line(window: &UsageWindow, now_ms: i64) -> UsageWindowLine {
         _ => String::new(),
     };
     UsageWindowLine {
-        title,
+        title: window_title(window),
         value,
         resets,
-        percent,
-        limited: window.limited,
+        left,
+        reached: left == Some(0),
     }
+}
+
+/// A window's name: its kind and length for the account's own window, or the model's or pool's name for a named one.
+fn window_title(window: &UsageWindow) -> String {
+    let name = window.name.as_deref().filter(|name| !name.is_empty());
+    match (window.window, name) {
+        (WindowKind::Weekly, Some(name)) => format!("Weekly, {name}"),
+        (_, Some(name)) => name.to_owned(),
+        (WindowKind::Session, None) if window.window_minutes == Some(300) => {
+            "5-hour window".to_owned()
+        }
+        (WindowKind::Session, None) => "Session window".to_owned(),
+        (WindowKind::Weekly, None) => "Weekly window".to_owned(),
+        (WindowKind::Monthly, None) => "Monthly window".to_owned(),
+        (WindowKind::Unknown, None) => "Limit window".to_owned(),
+    }
+}
+
+/// What is left of a window: nothing when the vendor marks it limited, else what its used percentage leaves, or `None`
+/// when it reports no percentage (A106).
+fn window_left(window: &UsageWindow) -> Option<u8> {
+    if window.limited {
+        return Some(0);
+    }
+    window
+        .used_percent
+        .filter(|used| used.is_finite())
+        .map(left_of)
+}
+
+/// What is left of a percentage used: 100 minus the use, rounded down, and never below 0 (A106).
+fn left_of(used: f64) -> u8 {
+    (100.0 - used.clamp(0.0, 100.0)).floor() as u8
 }
 
 /// When a window resets: "Resets in 2 h 10 min", or "Resets Monday 09:00" when it is more than a day away.
@@ -148,31 +185,36 @@ pub fn now_ms() -> i64 {
     i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// The order of a reading's windows in the popover and the ring: the 5-hour session, the weekly, the monthly, then the rest
-/// (A102).
-fn window_rank(kind: WindowKind) -> u8 {
-    match kind {
-        WindowKind::Session => 0,
-        WindowKind::Weekly => 1,
-        WindowKind::Monthly => 2,
-        WindowKind::Unknown => 3,
+/// The order of an account's windows in the popover (A102): the 5-hour session, the weekly, a model's weekly, the monthly,
+/// then the named buckets and the rest, each group in the order the service gives.
+fn window_order(window: &UsageWindow) -> u8 {
+    match (window.window, window.name.is_some()) {
+        (WindowKind::Session, false) => 0,
+        (WindowKind::Weekly, false) => 1,
+        (WindowKind::Weekly, true) => 2,
+        (WindowKind::Monthly, false) => 3,
+        _ => 4,
     }
 }
 
-/// The percent a ring draws: the 5-hour window's when the vendor recorded it, else the weekly one's. A missing percent is
-/// unknown, never zero. Named windows are not skipped yet: the protocol has no name field until part 2b.
-fn percent_of(account: &AccountUsage) -> Option<u8> {
-    let used = |kind: WindowKind| {
-        own_windows(account)
-            .find(|window| window.window == kind)
-            .and_then(|window| window.used_percent)
-    };
-    let percent = used(WindowKind::Session).or_else(|| used(WindowKind::Weekly))?;
-    percent.is_finite().then(|| percent.max(0.0).round() as u8)
+/// The window a ring reads: the account's own 5-hour, weekly or monthly window with a reading, in that order. A named window
+/// draws the ring only when no own window has a reading (A102).
+fn ring_window(account: &AccountUsage) -> Option<&UsageWindow> {
+    [WindowKind::Session, WindowKind::Weekly, WindowKind::Monthly]
+        .into_iter()
+        .find_map(|kind| {
+            own_windows(account)
+                .find(|window| window.window == kind && window_left(window).is_some())
+        })
+        .or_else(|| {
+            account
+                .windows
+                .iter()
+                .find(|window| window_left(window).is_some())
+        })
 }
 
-/// The account's own windows: a named window (a model's or a pool's) has no label in this popover yet, so it is not drawn
-/// and does not set the ring.
+/// The account's own windows: a named window (a model's or a pool's) does not set the ring while one of these has a reading.
 fn own_windows(account: &AccountUsage) -> impl Iterator<Item = &UsageWindow> {
     account
         .windows
@@ -182,10 +224,7 @@ fn own_windows(account: &AccountUsage) -> impl Iterator<Item = &UsageWindow> {
 
 /// One account's ring, with its windows and times, in the order the service lists the accounts.
 fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
-    let drawn = own_windows(account)
-        .find(|window| window.window == WindowKind::Session)
-        .or_else(|| own_windows(account).find(|window| window.window == WindowKind::Weekly));
-    let resets_in = drawn
+    let resets_in = ring_window(account)
         .and_then(|window| window.resets_at_ms)
         .filter(|at| *at > now_ms)
         .map(|at| span_text(at - now_ms))
@@ -201,14 +240,20 @@ fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
         kind: account.kind.clone(),
         account: account.account.clone(),
     });
-    let mut windows: Vec<&UsageWindow> = own_windows(account).collect();
-    windows.sort_by_key(|window| window_rank(window.window));
+    let mut windows: Vec<&UsageWindow> = account.windows.iter().collect();
+    windows.sort_by_key(|&window| window_order(window));
     ring.windows = windows
         .into_iter()
         .map(|window| window_line(window, now_ms))
         .collect();
-    ring.read_text = account
-        .fetched_at_ms
+    ring.plan = account
+        .plan
+        .as_deref()
+        .filter(|plan| !plan.is_empty())
+        .map(plan_text);
+    ring.reset_credits = account.reset_credits_available;
+    ring.extra = account.extra_usage.as_ref().and_then(extra_of);
+    ring.read_text = read_at(account)
         .map(|at| ago_text(now_ms - at))
         .unwrap_or_default();
     ring.error = account
@@ -216,6 +261,15 @@ fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
         .clone()
         .filter(|_| account.state == UsageState::Error);
     ring
+}
+
+/// When the shown values were read (A103): the windows' own read time, or a fresh reading's fetch time. A kept error never
+/// shows its last attempt.
+fn read_at(account: &AccountUsage) -> Option<i64> {
+    account.windows_read_at_ms.or(match account.state {
+        UsageState::Ok | UsageState::NoData => account.fetched_at_ms,
+        _ => None,
+    })
 }
 
 /// A ring that is not an account: the state of usage on this computer.
@@ -239,15 +293,81 @@ fn slot_for(index: usize) -> u8 {
     u8::try_from(index % USAGE_SLOTS + 1).unwrap_or(1)
 }
 
-/// A token count, in millions, thousands or whole tokens.
+/// A token count in millions or thousands, or whole tokens: "1.2M tokens", "297k tokens", "500 tokens".
 fn tokens_text(tokens: u64) -> String {
     if tokens >= 1_000_000 {
-        format!("{:.1} M tokens", tokens as f64 / 1_000_000.0)
+        format!("{:.1}M tokens", tokens as f64 / 1_000_000.0)
     } else if tokens >= 1_000 {
-        format!("{} k tokens", tokens / 1_000)
+        format!("{}k tokens", tokens / 1_000)
     } else {
         format!("{tokens} tokens")
     }
+}
+
+/// A plan name with its first letter capital, as the popover writes it: "plus" reads "Plus".
+fn plan_text(plan: &str) -> String {
+    let mut chars = plan.chars();
+    chars
+        .next()
+        .map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
+/// The extra usage as the popover writes it: spend of a limit, spend alone, a limit alone, or a prepaid balance (A102).
+fn extra_of(extra: &ExtraUsage) -> Option<UsageExtra> {
+    let money = |minor: i64| money_text(minor, extra.exponent, &extra.currency);
+    match (extra.spent_minor, extra.limit_minor, extra.balance_minor) {
+        (Some(spent), Some(limit), _) => Some(UsageExtra {
+            amount: format!("{} of {}", money(spent), money(limit)),
+            fraction: (limit > 0).then(|| (spent as f64 / limit as f64).clamp(0.0, 1.0) as f32),
+        }),
+        (Some(spent), None, _) => Some(UsageExtra {
+            amount: format!("{} spent", money(spent)),
+            fraction: None,
+        }),
+        (None, Some(limit), _) => Some(UsageExtra {
+            amount: format!("{} limit", money(limit)),
+            fraction: None,
+        }),
+        (None, None, Some(balance)) => Some(UsageExtra {
+            amount: format!("{} balance", money(balance)),
+            fraction: None,
+        }),
+        (None, None, None) => None,
+    }
+}
+
+/// An amount in minor units of a currency, as the popover writes it: "$12.40", "$50" for a whole amount, "12.50 EUR", or
+/// "1,200 credits" for a currency with no decimals.
+fn money_text(minor: i64, exponent: u8, currency: &str) -> String {
+    let sign = if minor < 0 { "-" } else { "" };
+    let digits = minor.unsigned_abs();
+    if exponent == 0 {
+        return format!("{sign}{} {currency}", group_digits(digits));
+    }
+    let scale = 10_u64.saturating_pow(u32::from(exponent));
+    let whole = group_digits(digits / scale);
+    let amount = match digits % scale {
+        0 => whole,
+        fraction => format!("{whole}.{fraction:0>width$}", width = usize::from(exponent)),
+    };
+    if currency == "USD" {
+        format!("{sign}${amount}")
+    } else {
+        format!("{sign}{amount} {currency}")
+    }
+}
+
+/// A whole number with a comma every three digits: "1,200".
+fn group_digits(value: u64) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 #[cfg(test)]
