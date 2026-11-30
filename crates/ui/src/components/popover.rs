@@ -210,6 +210,7 @@ pub struct Popover {
     layer: OverlayLayer,
     title: Option<SharedString>,
     children: Vec<AnyElement>,
+    pinned: Option<AnyElement>,
     footer: Option<AnyElement>,
     trigger_focus: Option<FocusHandle>,
     initial_focus: Option<FocusHandle>,
@@ -243,6 +244,7 @@ impl Popover {
             layer: OverlayLayer::default(),
             title: None,
             children: Vec::new(),
+            pinned: None,
             footer: None,
             trigger_focus: None,
             initial_focus: None,
@@ -294,6 +296,12 @@ impl Popover {
     /// One body element, in order. The body scrolls past [`BODY_MAX_HEIGHT`].
     pub fn child(mut self, child: impl IntoElement) -> Self {
         self.children.push(child.into_any_element());
+        self
+    }
+
+    /// Content fixed between the header and the scrolling body, such as a search field.
+    pub fn pinned(mut self, pinned: impl IntoElement) -> Self {
+        self.pinned = Some(pinned.into_any_element());
         self
     }
 
@@ -402,9 +410,13 @@ impl RenderOnce for Popover {
                     ),
             );
         }
+        if let Some(pinned) = self.pinned {
+            panel = panel.child(pinned);
+        }
         panel = panel.child(
             div()
                 .id((self.id.clone(), "body"))
+                .debug_selector(|| "popover-body".into())
                 .flex()
                 .flex_col()
                 .gap(px(SPACE_2))

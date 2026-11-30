@@ -185,7 +185,8 @@ fn shortcut_item(list: &ShortcutList<'_>, shell: &WeakEntity<Shell>, theme: &The
                 shell.model.close_shortcut_list();
             });
         })
-        .child(shortcut_list::body(list, theme))
+        .pinned(shortcut_list::search(list))
+        .child(shortcut_list::rows(list, theme))
         .footer(shortcut_list::footer(shell, theme))
         .into_any_element()
 }

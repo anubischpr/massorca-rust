@@ -7,7 +7,7 @@ use massorca_ui::Theme;
 use massorca_ui::components::kbd::Kbd;
 use massorca_ui::components::scroll_area::ScrollArea;
 use massorca_ui::components::search_field::SearchField;
-use massorca_ui::tokens::{SPACE_1, SPACE_2, TYPE_BODY_SM, TYPE_CAPTION};
+use massorca_ui::tokens::{SPACE_2, TYPE_BODY_SM, TYPE_CAPTION};
 
 use super::Shell;
 use super::key_table::all_entries;
@@ -25,11 +25,16 @@ pub(super) struct ShortcutList<'a> {
     pub(super) query: &'a str,
 }
 
-/// The popover's body: the search field, then the groups, which scroll once they pass the limit. The link to
-/// Settings is the popover's footer, pinned below the rows (see [`footer`]).
-pub(super) fn body(list: &ShortcutList<'_>, theme: &Theme) -> impl IntoElement {
+/// The search field, pinned above the rows so it stays in view while they scroll (A108).
+pub(super) fn search(list: &ShortcutList<'_>) -> impl IntoElement {
+    div().w_full().child(list.search.clone())
+}
+
+/// The groups, which scroll once they pass the limit (A108). The search field and the link to Settings stay pinned
+/// around them (see [`search`] and [`footer`]).
+pub(super) fn rows(list: &ShortcutList<'_>, theme: &Theme) -> impl IntoElement {
     let shown = groups(&all_entries(), cfg!(target_os = "macos"), list.query);
-    let rows = if shown.is_empty() {
+    if shown.is_empty() {
         no_match(list.query, theme).into_any_element()
     } else {
         let height = content_height(&shown).min(LIST_MAX_HEIGHT);
@@ -45,13 +50,7 @@ pub(super) fn body(list: &ShortcutList<'_>, theme: &Theme) -> impl IntoElement {
                 ),
             )
             .into_any_element()
-    };
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_1))
-        .child(div().w_full().child(list.search.clone()))
-        .child(rows)
+    }
 }
 
 /// One group: its header, then its note or its rows (A108).
