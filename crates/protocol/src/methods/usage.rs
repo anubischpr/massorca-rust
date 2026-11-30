@@ -68,7 +68,7 @@ impl UsageList {
 }
 
 /// The last reading of one account.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AccountUsage {
     pub kind: String,
     pub account: String,
@@ -78,9 +78,16 @@ pub struct AccountUsage {
     /// reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
-    /// The windows the reading found; empty unless `state` is `ok`.
+    /// The windows the reading found. Empty unless `state` is `ok`, or `error` while the windows of an earlier `ok`
+    /// reading are kept: `windows_read_at_ms` then says when they were read.
     #[serde(default)]
     pub windows: Vec<UsageWindow>,
+    /// When the windows shown were read. Set when `state` is `ok`, and when an `error` still shows the windows of an
+    /// earlier `ok` reading, which are kept for 30 minutes after that read, or 24 hours when the windows show the limit
+    /// reached (ACC-15). Absent otherwise. Kept in the service's memory only, per account; cleared when the account is
+    /// removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_read_at_ms: Option<i64>,
     /// The reset credits the account can still spend, when the vendor reports them (Codex). Zero is an answer; absent
     /// means the count is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,7 +95,8 @@ pub struct AccountUsage {
     /// Money the account can spend past its windows, when the vendor reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_usage: Option<ExtraUsage>,
-    /// When the service last read the account, successful or not. Absent before the first read.
+    /// When the service last tried to read the account, successful or not. Absent before the first read. The time the
+    /// shown windows were read is `windows_read_at_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetched_at_ms: Option<i64>,
     /// The time of the newest record the reading used: how fresh the figures are, not when they were read.
@@ -105,15 +113,17 @@ pub struct AccountUsage {
 }
 
 /// The state of an account's reading.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageState {
     /// Not read yet; the service reads it shortly.
+    #[default]
     Pending,
     Ok,
     /// The account's folder holds no usage records the reader knows.
     NoData,
-    /// The last read failed; `error` says why. The service tries again later, backing off.
+    /// The last read failed; `error` says why. Windows still shown are those of an earlier `ok` reading, as of
+    /// `windows_read_at_ms`. The service tries again later, backing off.
     Error,
     /// The account's vendor sign-in is missing, so its usage is not read at all; it is read again once it is signed in.
     SignedOut,
@@ -202,6 +212,7 @@ impl AccountUsage {
             state: UsageState::Pending,
             plan: None,
             windows: Vec::new(),
+            windows_read_at_ms: None,
             reset_credits_available: None,
             extra_usage: None,
             fetched_at_ms: None,

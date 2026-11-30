@@ -464,6 +464,15 @@ jobs:
           if-no-files-found: ignore
           include-hidden-files: true
           retention-days: 7
+      # Written only when the non-blocking idle-terminal check fails; it never fails the job.
+      - name: Keep the idle terminal's snapshot evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: idle-snapshot-evidence
+          path: ${{ runner.temp }}/idle-snapshot-evidence.txt
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Linux programs for the desktop bundle (decisions 0075, 0076): build and check only, no secrets, nothing published.
   # zig pins the glibc version the programs link against, so the floor does not depend on the runner image.
