@@ -236,10 +236,23 @@ impl UsageBook {
     }
 
     /// Keeps `marks` for `key`, when it has an entry; [`UsageBook::record`] clears them on a good read.
+    #[cfg(test)]
     fn set_marks(&self, key: &Key, marks: AuthMarks) {
         if let Some(entry) = self.entries().get_mut(key) {
             entry.auth = marks;
         }
+    }
+
+    /// Stores a fetch's outcome with the sign-in marks it leaves, in one hold of the entries, creating the account's entry
+    /// when it has none yet (the refresher's first read of it); returns whether anything a reader shows changed.
+    fn store_read(
+        &self,
+        row: &AgentAccountRow,
+        outcome: Outcome,
+        marks: AuthMarks,
+        now: i64,
+    ) -> bool {
+        self.record_marked(row, outcome, Some(marks), now)
     }
 
     /// Whether `key` has no reading or its next fetch is due at `now`.
@@ -267,7 +280,19 @@ impl UsageBook {
     }
 
     /// Stores a fetch's outcome; returns whether anything a reader shows changed.
+    #[cfg(test)]
     fn record(&self, row: &AgentAccountRow, outcome: impl Into<Outcome>, now: i64) -> bool {
+        self.record_marked(row, outcome.into(), None, now)
+    }
+
+    /// [`UsageBook::record`], also keeping `marks` when given; a good read clears them whatever is given.
+    fn record_marked(
+        &self,
+        row: &AgentAccountRow,
+        outcome: Outcome,
+        marks: Option<AuthMarks>,
+        now: i64,
+    ) -> bool {
         let key = (row.kind.clone(), row.id.clone());
         let mut entries = self.entries();
         let entry = entries.entry(key).or_insert_with(|| Entry {
@@ -275,11 +300,14 @@ impl UsageBook {
             failures: 0,
             auth: AuthMarks::default(),
         });
+        if let Some(marks) = marks {
+            entry.auth = marks;
+        }
         let before = shown(&entry.usage);
         let usage = &mut entry.usage;
         usage.label.clone_from(&row.label);
         usage.fetched_at_ms = Some(now);
-        match outcome.into() {
+        match outcome {
             Outcome::Read(reading) => {
                 usage.state = if reading.is_some() {
                     UsageState::Ok
@@ -551,8 +579,7 @@ async fn fetch(state: &AppState, row: &AgentAccountRow, gap: i64) {
             marks,
         )
     });
-    state.usage.set_marks(&key, marks);
-    if state.usage.record(row, outcome, now_ms()) {
+    if state.usage.store_read(row, outcome, marks, now_ms()) {
         publish(state, format!("{}/{}", row.kind, row.id));
     }
 }
@@ -905,6 +932,48 @@ mod tests {
         );
         book.record(&account(), failure(), READ_AT + KEPT_MS + 1);
         assert_eq!(book.snapshot(&account(), READ_AT + KEPT_MS + 1).plan, None);
+    }
+
+    #[test]
+    fn the_first_read_of_an_expired_token_starts_the_cli_once_and_the_next_does_not() {
+        use std::cell::Cell;
+
+        use massorca_core_agents::account_credential::Fingerprint;
+
+        use super::official::Failure;
+        use super::recovery::{Recovery, settle};
+
+        // The background refresher reads an account it has no entry for yet.
+        let book = UsageBook::default();
+        let signed_in = row("signed_in");
+        let refreshes = Cell::new(0);
+        let expired = || {
+            Some(Err(Failure::SignIn {
+                fingerprint: Fingerprint::of(b"fake-expired"),
+            }))
+        };
+        for cycle in 0..3 {
+            let marks = book.marks(&key());
+            let (outcome, marks) = settle(
+                expired(),
+                marks,
+                Recovery {
+                    live: &|| false,
+                    refresh: &mut || {
+                        refreshes.set(refreshes.get() + 1);
+                        Ok(())
+                    },
+                    read_again: &mut |_| expired(),
+                    logs: &mut || Ok(None),
+                },
+            );
+            book.store_read(&signed_in, outcome, marks, READ_AT + cycle);
+            assert_eq!(
+                book.snapshot(&signed_in, READ_AT + cycle).state,
+                UsageState::SignedOut
+            );
+        }
+        assert_eq!(refreshes.get(), 1, "one CLI start for the token");
     }
 
     #[test]
