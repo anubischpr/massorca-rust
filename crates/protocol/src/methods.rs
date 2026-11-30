@@ -16,6 +16,7 @@ pub mod extensions;
 pub mod forwards;
 pub mod git;
 pub mod host;
+pub mod hosted_review;
 pub mod hosted_services;
 pub mod orchestration;
 pub mod projects;
