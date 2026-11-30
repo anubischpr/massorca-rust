@@ -185,7 +185,7 @@ Proposed marks and the proposed extension role are proposals for the owner.
 | [Terminals](terminals.md) | TERM | 28 | 19 | 9 | 0 | 7 / 17 / 4 / 0 | 24 / 3 / 1 | 5 |
 | [Git and source control](git.md) | GIT | 31 | 13 | 17 | 1 | 13 / 14 / 4 / 0 | 29 / 2 / 0 | 5 |
 | [Hosting providers and issue trackers](providers-and-trackers.md) | SCM | 32 | 6 | 24 | 2 | 7 / 15 / 10 / 0 | 7 / 14 / 11 | 8 |
-| [Agent integrations](agents.md) | AG | 36 | 15 | 21 | 0 | 8 / 13 / 10 / 5 | 11 / 21 / 4 | 17 |
+| [Agent integrations](agents.md) | AG | 37 | 15 | 22 | 0 | 8 / 14 / 10 / 5 | 12 / 21 / 4 | 17 |
 | [Agent status and hooks](agent-status.md) | STAT | 26 | 12 | 14 | 0 | 7 / 14 / 5 / 0 | 16 / 8 / 2 | 3 |
 | [Accounts, credentials and usage](accounts-and-usage.md) | ACC | 26 | 14 | 9 | 3 | 8 / 14 / 4 / 0 | 17 / 4 / 5 | 5 |
 | [Session history](session-history.md) | HIST | 18 | 5 | 13 | 0 | 6 / 6 / 6 / 0 | 10 / 5 / 3 | 5 |
@@ -193,18 +193,18 @@ Proposed marks and the proposed extension role are proposals for the owner.
 | [Headless server and pairing](server-and-pairing.md) | SRV | 22 | 13 | 8 | 1 | 7 / 9 / 5 / 1 | 21 / 0 / 1 | 3 |
 | [Automations, bot teams and orchestration](automations.md) | AUTO | 37 | 20 | 15 | 2 | 7 / 13 / 15 / 2 | 26 / 7 / 4 | 16 |
 | [Browser pane and devices](browser-and-devices.md) | BRW | 30 | 3 | 25 | 2 | 4 / 12 / 10 / 4 | 18 / 5 / 7 | 3 |
-| [Skills, plugins and marketplace](skills-and-plugins.md) | SKL | 44 | 1 | 41 | 2 | 8 / 27 / 9 / 0 | 31 / 5 / 8 | 27 |
+| [Skills, plugins and marketplace](skills-and-plugins.md) | SKL | 45 | 1 | 42 | 2 | 9 / 27 / 9 / 0 | 32 / 5 / 8 | 27 |
 | [Command-line interface](cli.md) | CLI | 37 | 17 | 20 | 0 | 7 / 19 / 10 / 1 | 26 / 5 / 6 | 14 |
 | [Cloud services](cloud.md) | CLD | 18 | 0 | 9 | 9 | 3 / 7 / 6 / 2 | 14 / 0 / 4 | 2 |
 | [Desktop app platform](app-platform.md) | PLAT | 31 | 10 | 14 | 7 | 13 / 15 / 3 / 0 | 25 / 4 / 2 | 6 |
 | [Settings, persistence and files](settings-and-files.md) | SET | 30 | 8 | 21 | 1 | 12 / 13 / 5 / 0 | 22 / 5 / 3 | 8 |
 | [Customisation and extensibility](customisation.md) | CUS | 11 | 3 | 8 | 0 | 3 / 7 / 1 / 0 | 2 / 6 / 3 | 4 |
 | [Prototypes and design system](prototypes.md) | PROTO | 14 | 4 | 10 | 0 | 1 / 8 / 4 / 1 | 12 / 2 / 0 | 13 |
-| **Total** | | **543** | **190** | **320** | **33** | 141 / 262 / 121 / 19 | 371 / 107 / 65 | 171 |
+| **Total** | | **545** | **190** | **322** | **33** | 142 / 263 / 121 / 19 | 373 / 107 / 65 | 171 |
 
 ## Reading the proposal
 
-- **The first-version proposal is still large.** 190 of 543 features are
+- **The first-version proposal is still large.** 190 of 545 features are
   proposed for the first version (49 S, 96 M, 42 L, 3 XL). Each domain worker
   proposed in isolation, so the total has not yet been cut to a coherent
   minimum. How it grew: 137 of 455 from the first pass on `custom/integration`;
@@ -416,6 +416,7 @@ Proposed marks and the proposed extension role are proposals for the owner.
 | AG-34 | Ask the person a question from a chat agent | Agent integrations | An agent asks the person a question in its chat through a card and gets the answer back in its command | S | AG-15, AG-16 | later | Claude and Codex already ask through their own question tools; this is a fallback for other agents | built-in + extension point: The question card is core; any tool can request it through the command surface. | pv96 (unmerged) |
 | AG-35 | Results card: environment URLs and opened files | Agent integrations | The chat summary lists where to test the work and the files the agent opened for preview | S | AG-15, AG-16, Workspaces | later | A convenience for reviewing built pages; not needed for daily agent work | built-in: Results rows come from core journal and file-open events. | pv96 (unmerged) |
 | AG-36 | Design-system folder access for chat agents in linked worktrees | Agent integrations | A chat in a linked worktree can write the project's shared design system in the main checkout | S | AG-15, AG-17, AG-18, AG-20, PROTO-10, PROTO-11 | later | Needed only by the prototype (design) flow in linked worktrees | built-in: The design-system grant is core sandbox plumbing, applied per adapter. | pv96 (unmerged) |
+| AG-37 | Composer @ mention menu | Agent integrations | Typing @ in a composer opens a menu of agents, files and sessions; each pick shows in the composer as a chip with its own icon | M | AG-07; AG-22; SKL-45 | later | Owner finding 2026-11-29, ruling A107 (open PR #522); first-version placement is for the owner to confirm | built-in: the mention menu is core composer behaviour. | owner finding |
 | STAT-01 | Agent status states and the status row | Agent status, hooks and notifications | Every agent pane and structured chat shows one of four states, and a delegated child row names its parent | M | Terminals and panes, AG-26 (parent link) | first version | One shared state model that CLI, desktop and phone all read; design it once | built-in: The shared agent status state model is core for every client. | pv96 (unmerged) |
 | STAT-02 | Hook listener and provider event mapping | Agent status, hooks and notifications | Status updates live from each hook-capable agent CLI without polling | L | STAT-01, STAT-06, STAT-14 | first version | Full set is L; first version needs one or two providers, about M each, as the Phase 4 scope says | built-in + extension point: The listener is core; per-provider event mappers plug in. | custom/integration |
 | STAT-03 | Agent coverage and detection paths | Agent status, hooks and notifications | Tells the user which agents report status and through which path | S | STAT-02, STAT-04, STAT-09, STAT-12 | later | Decision input for the owner rather than code; per-agent work sits in STAT-02 and STAT-04 | built-in: Coverage reporting is core status metadata. | custom/integration |
@@ -646,6 +647,7 @@ Proposed marks and the proposed extension role are proposals for the owner.
 | SKL-42 | Marketplace actions in the CLI | Skills, plugins and marketplace | Every Marketplace action has an orca marketplace command: apps, services, programs, GitHub accounts and access, with tokens only from stdin or an env var | M | SKL-27; SKL-30 to SKL-41 | later | Each action gets its command when its feature ships, as the PLAN requires; none is needed on day one | built-in: the CLI is a core client | pv96 (unmerged) |
 | SKL-43 | Marketplace audit | Skills, plugins and marketplace | Check each catalog row on a chosen host: whether its page opens, why not, its sections, and whether it is native or depends on something outside MassOrca | M | SKL-27; SKL-29; CLI domain | later | A developer check of the pages, not a user feature; the first version can test pages through their own tests | built-in: developer tooling inside the core | pv96 (unmerged) |
 | SKL-44 | Marketplace on the phone | Skills, plugins and marketplace | A Marketplace screen under Settings with the catalog sections, Your apps, and pages for Engram, OpenMetadata, Git, GitHub and each agent; it manages apps only, not programs, services or skills | M | SKL-27; SKL-36; SKL-37; server-and-pairing domain | later | The owner's pending review (item 10) says no Android Marketplace entry in v1 | built-in: a client of the host's app methods | pv96 (unmerged) |
+| SKL-45 | Every item shows its own icon | Skills, plugins and marketplace | Tools, agents, skills, providers, projects and extensions show their own mark, from the package listing; the kind icon is only the fallback | S | SKL-42; WS-01 | later | Owner finding 2026-11-29, ruling A110 (open PR #522); first-version placement is for the owner to confirm | built-in: icons come from each package's listing. | owner finding |
 | CLI-01 | Put orca on PATH and inside app terminals | Command-line interface | One stable orca command per OS, and agent terminals reach the bundled CLI without a global install | M | Desktop app packaging (name) | first version | The CLI is the first client and agents must run the same build; keep the production and dev naming rules | built-in: One stable orca command is core packaging that agents depend on. | custom/integration |
 | CLI-02 | Use the CLI from WSL | Command-line interface | Users on WSL reach the Windows app's CLI from inside the distribution | M | CLI-01; WSL support (name) | later | Only for Windows plus WSL users; the native Windows CLI covers the first version, so the owner decides | built-in: The WSL bridge is core CLI transport for Windows and WSL users. | custom/integration |
 | CLI-03 | Reach the running app: local connection, status and open | Command-line interface | Every command talks to the local app; status shows its state and open starts it | S | Desktop app runtime (name); CLI-08 | first version | Every other command depends on this connection | built-in: Local connection and status are core; every other command depends on it. | custom/integration |
