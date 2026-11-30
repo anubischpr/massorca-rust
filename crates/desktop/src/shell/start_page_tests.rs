@@ -175,6 +175,22 @@ fn the_start_page_places_its_host_project_and_branch_in_one_card(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn the_start_page_composer_has_no_key_hint_row(cx: &mut TestAppContext) {
+    let (projects, workspaces) = two_projects();
+    let (rig, cx) = rig(cx, projects, workspaces);
+    let _composer = focused_start_composer(&rig, cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("start-key-hints").is_none(),
+        "no key hint row sits under the composer"
+    );
+    assert!(
+        cx.debug_bounds("start-key-hint-Enter").is_none(),
+        "no Enter hint either"
+    );
+}
+
+#[gpui::test]
 fn the_placement_card_sits_on_the_composer_inset_twelve_px_from_each_side(cx: &mut TestAppContext) {
     let (_rig, cx) = start_page_rig(cx, Vec::new());
     draw(cx);
