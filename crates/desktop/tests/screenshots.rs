@@ -13,14 +13,18 @@ mod service;
 #[path = "../../ui/tests/support/mod.rs"]
 mod support;
 
-use drive::{click, press, right_click, type_text};
+use drive::{click, hover, press, right_click, type_text};
 use gpui::{AnyWindowHandle, AppContext, HeadlessAppContext, WindowHandle, px, size};
 use massorca_desktop::data::{DataSource, SampleDataSource};
-use massorca_desktop::model::shell::ShellSnapshot;
+use massorca_desktop::model::shell::{ShellSnapshot, UsageModel};
 use massorca_desktop::model::teams::SampleTeamsSource;
+use massorca_desktop::model::usage::rings;
 use massorca_desktop::service::{ConnectionState, ServiceHandle};
 use massorca_desktop::shell::{self, Shell};
 use massorca_desktop::store::ClientDataSource;
+use massorca_protocol::methods::usage::{
+    AccountUsage, UsageList, UsageState, UsageWindow, WindowKind,
+};
 use massorca_protocol::methods::workspaces::Workspace;
 use massorca_ui::{Appearance, Assets, Theme};
 use service::{LocalService, add_project_and_workspace, block_on, profile, repo};
@@ -58,7 +62,7 @@ const MODE_BUTTON: (f32, f32) = (24.0, 24.0);
 const TASKS_BUTTON: (f32, f32) = (24.0, 66.0);
 const CALENDAR_BUTTON: (f32, f32) = (24.0, 106.0);
 const MARKETPLACE_BUTTON: (f32, f32) = (24.0, 146.0);
-const USAGE_RING: (f32, f32) = (24.0, 752.0);
+const USAGE_RING: (f32, f32) = (24.0, 832.0);
 const CREATE_BUTTON: (f32, f32) = (176.0, 53.0);
 const PROTOTYPES_ROW: (f32, f32) = (120.0, 114.0);
 const AUTOMATIONS_ROW: (f32, f32) = (127.0, 174.0);
@@ -95,6 +99,22 @@ enum Data {
     Empty,
     /// A client to a service that is not running, so the shell says it cannot reach it.
     Unreachable,
+    /// One account's usage as `usage.list` reports it, mapped as the shell maps it, so the rail needs no service (A102).
+    UsageFixture(FixtureState),
+}
+
+/// The states of a usage ring and its popover: readings the service can report, mapped as the shell maps them (A102).
+#[derive(Clone, Copy)]
+enum FixtureState {
+    Normal,
+    WarnAndLimit,
+    OneWindow,
+    Loading,
+    Error,
+    Unavailable,
+    NotReported,
+    OverLimit,
+    ManyWindows,
 }
 
 impl Data {
@@ -103,6 +123,7 @@ impl Data {
         let mut snapshot = SampleDataSource.snapshot();
         match self {
             Data::Sample | Data::Unreachable => {}
+            Data::UsageFixture(state) => snapshot.usage = fixture_usage(state),
             Data::NoSession => {
                 snapshot.session_title = None;
                 snapshot.active_session = None;
@@ -315,6 +336,211 @@ fn quick_open(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::R
 
 fn usage_popover(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
     click(cx, window, USAGE_RING)
+}
+
+/// The clock the fixture shots read usage at, so their check and reset times are the same on every run.
+const FIXTURE_NOW_MS: i64 = 1_800_000_000_000;
+const MINUTE_MS: i64 = 60_000;
+const HOUR_MS: i64 = 60 * MINUTE_MS;
+const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// One account as `usage.list` reports it, mapped by the shell's own usage mapping (A102). Only what the service carries is
+/// set: no plan, no window names beyond the three kinds, no extra usage.
+fn fixture_usage(state: FixtureState) -> Vec<UsageModel> {
+    let (account_state, windows, error) = match state {
+        FixtureState::Normal => (
+            UsageState::Ok,
+            vec![
+                session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
+                weekly(41.0, 3 * DAY_MS),
+            ],
+            None,
+        ),
+        FixtureState::WarnAndLimit => (
+            UsageState::Ok,
+            vec![session(96.0, 38 * MINUTE_MS), weekly(84.0, 3 * DAY_MS)],
+            None,
+        ),
+        FixtureState::OneWindow => (UsageState::Ok, vec![weekly(35.0, 4 * DAY_MS)], None),
+        FixtureState::OverLimit => (
+            UsageState::Ok,
+            vec![
+                UsageWindow {
+                    limited: true,
+                    ..session(100.0, 12 * MINUTE_MS)
+                },
+                weekly(96.0, 3 * DAY_MS),
+            ],
+            None,
+        ),
+        FixtureState::ManyWindows => (
+            UsageState::Ok,
+            vec![
+                session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
+                weekly(41.0, 3 * DAY_MS),
+                other(30.0, 2 * DAY_MS),
+                other(12.0, 3 * DAY_MS),
+                other(50.0, 2 * HOUR_MS),
+                other(9.0, 4 * DAY_MS),
+            ],
+            None,
+        ),
+        FixtureState::Loading => (UsageState::Pending, Vec::new(), None),
+        FixtureState::Error => (
+            UsageState::Error,
+            Vec::new(),
+            Some("the log folder is locked"),
+        ),
+        FixtureState::Unavailable => (UsageState::Unknown, Vec::new(), None),
+        FixtureState::NotReported => (UsageState::NoData, Vec::new(), None),
+    };
+    let account = AccountUsage {
+        state: account_state,
+        windows,
+        error: error.map(str::to_owned),
+        fetched_at_ms: (account_state != UsageState::Pending).then_some(FIXTURE_NOW_MS - MINUTE_MS),
+        ..AccountUsage::pending("claude", "a-1", "work")
+    };
+    rings(
+        true,
+        true,
+        Some(&UsageList::on(vec![account])),
+        FIXTURE_NOW_MS,
+    )
+}
+
+/// A 5-hour session window, with its percent and when it resets.
+fn session(percent: f64, resets_in_ms: i64) -> UsageWindow {
+    UsageWindow {
+        window_minutes: Some(300),
+        used_percent: Some(percent),
+        resets_at_ms: Some(FIXTURE_NOW_MS + resets_in_ms),
+        ..UsageWindow::new(WindowKind::Session)
+    }
+}
+
+/// A weekly window, with its percent and when it resets.
+fn weekly(percent: f64, resets_in_ms: i64) -> UsageWindow {
+    UsageWindow {
+        window_minutes: Some(10_080),
+        used_percent: Some(percent),
+        resets_at_ms: Some(FIXTURE_NOW_MS + resets_in_ms),
+        ..UsageWindow::new(WindowKind::Weekly)
+    }
+}
+
+/// A window of a kind the service does not name further, which the popover calls a limit window.
+fn other(percent: f64, resets_in_ms: i64) -> UsageWindow {
+    UsageWindow {
+        used_percent: Some(percent),
+        resets_at_ms: Some(FIXTURE_NOW_MS + resets_in_ms),
+        ..UsageWindow::new(WindowKind::Unknown)
+    }
+}
+
+/// The popover is opened by a click, which pins it open (A102).
+const USAGE_FIXTURE_SHOTS: &[Shot] = &[
+    Shot {
+        name: "usage-popover-normal",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::Normal),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-warn-limit",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::WarnAndLimit),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-one-window",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::OneWindow),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-loading",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::Loading),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-error",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::Error),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-unavailable",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::Unavailable),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-not-reported",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::NotReported),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-over-limit",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::OverLimit),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-many-windows",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::ManyWindows),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-hover-normal",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::Normal),
+        reach: usage_hover,
+    },
+    Shot {
+        name: "usage-rail-normal",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::Normal),
+        reach: nothing,
+    },
+];
+
+/// Points at the first ring and waits out the tooltip delay, so the popover opens on hover (A102).
+fn usage_hover(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
+    hover(cx, window, USAGE_RING)?;
+    cx.advance_clock(massorca_ui::tokens::DURATION_TOOLTIP_DELAY);
+    support::draw(cx, window)
+}
+
+/// The usage ring and its popover in every state the service can report, in both themes (A102). Run with
+/// `-- --ignored --exact usage_fixture_screenshots`; no service is needed.
+#[test]
+#[ignore = "writes PNG screenshots; run with -- --ignored"]
+fn usage_fixture_screenshots() -> anyhow::Result<()> {
+    let Some((mut cx, _platform)) = support::headless_context(Arc::new(Assets)) else {
+        return Ok(());
+    };
+    cx.update(|app| massorca_ui::init(Appearance::Dark, app))?;
+    cx.update(shell::bind_keys);
+    support::assert_geist_loaded(&cx)?;
+    let dir = support::output_dir()?;
+    // The profile of the fixture shots: an empty home, so no real service is ever reached.
+    let home = TempDir::new()?;
+
+    for (theme, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
+        cx.update(|app| Theme::set(appearance, app));
+        for shot in USAGE_FIXTURE_SHOTS {
+            let window = open(&mut cx, shot, home.path())?;
+            (shot.reach)(&mut cx, window)?;
+            let path = dir.join(format!("shell-{theme}-{}.png", shot.name));
+            support::write_png(&mut cx, window, &path)?;
+            cx.update_window(window, |_, window, _| window.remove_window())?;
+        }
+    }
+    Ok(())
 }
 
 fn status_menu(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {

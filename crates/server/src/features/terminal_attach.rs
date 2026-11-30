@@ -1,6 +1,8 @@
 //! `terminal.attach`: a byte stream of JSON attach events and binary chunks (decision 0035). Needs `binary-frames/1`.
 //! Dropping the stream detaches; a terminal that exits ends it after the `exited` event.
 
+pub(super) mod commands;
+
 use massorca_core_terminal::pty::PtySize;
 use massorca_core_terminal::{AttachItem, AttachMode as CoreAttachMode, Attachment, QueryAnswers};
 use massorca_protocol::methods::terminals::{

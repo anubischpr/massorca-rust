@@ -4,14 +4,14 @@
 
 A 32 px circular meter that shows one agent provider's usage, with the provider's mark inside it. On desktop it sits in the Activity rail and opens a usage popover. On Android it sits on the host card as a read-only meter.
 
-Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104 (2026-11-29).
+Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104, A106 (2026-11-29).
 
 ## Anatomy
 
 | Part | Tokens | Size |
 |---|---|---|
 | Track, full circle | `usage.ring.track` | ring 32 px (`size.usage.ring`), stroke `border.width.thick` (2 px) |
-| Arc, from 12 o'clock, clockwise, round ends | `usage.ring.1` to `usage.ring.6` by provider slot; `usage.ring.warn` from 80 percent; `usage.ring.limit` from 95 percent | same stroke |
+| Arc, from 12 o'clock, clockwise, round ends | `usage.ring.1` to `usage.ring.6` by provider slot; `usage.ring.warn` when 20 percent or less is left (80 percent used); `usage.ring.limit` when 5 percent or less is left (95 percent used) | same stroke; length is the percentage left (A106) |
 | Provider mark, centred | the shared AgentIcon asset in its own colours, never the slot colour and never tinted (A102); a single-ink mark (for example Codex) draws in `text.primary` | `size.icon.sm` (16 px) (A102: 16 px is right; artboards that drew 14 px were wrong) |
 | Warning dot, top-right of the mark | `usage.ring.warn` | `size.indicator.dot` (6 px) |
 | Limit dot, top-right of the mark | `usage.ring.limit` | `size.indicator.dot` (6 px) |
@@ -29,7 +29,7 @@ The mark never changes colour. State is carried by the track, the arc, the dot a
 
 | State | Tokens | Rule |
 |---|---|---|
-| Default | arc on `usage.ring.track` | Arc length equals the usage percentage. |
+| Default | arc on `usage.ring.track` | Arc length equals the percentage left: 100 minus the percentage used, rounded down, never below 0. A full ring is an unused window; the arc shrinks as the window is used (A106). |
 | Hover (desktop) | fill `fill.hover.frame` behind the rail button; ring unchanged | Popover opens after `duration.tooltip-delay`. |
 | Pressed | fill `fill.pressed.frame` | While the pointer is down. |
 | Focus-visible | `border.focus` ring, 2 px, offset 2 px, around the 36 px rail button | Keyboard only. |
@@ -37,9 +37,10 @@ The mark never changes colour. State is carried by the track, the arc, the dot a
 | Disabled or unavailable | track only, no arc; mark unchanged | Name: "Usage unavailable". |
 | Loading | 90 degree arc in `text.tertiary`, turning at `duration.spinner` with `ease.linear` | No value yet. |
 | Empty | track only | Name: "Usage not reported". |
+| Tokens only | track only, no arc, no dot | Windows came back with token counts but no percentage (A106). Name: "Claude usage: 297k tokens this week, limit not reported". |
 | Signed out | track only; mark unchanged | Name: "Claude signed out". |
-| Error | track and the last arc, plus a `size.indicator.dot` (6 px) dot in `status.danger.solid`; mark unchanged. Once the last value is older than the ACC-15 cache limit (30 min, 24 h for rate-limited data), track only plus the dot (A103) | Name keeps the last value while it is kept: "Usage could not be read, last value 62 percent"; after it is dropped: "Usage could not be read". |
-| Long content | N/A | Percentages above 100 clamp to a full arc in the limit colour. |
+| Error | track and the last arc, plus a `size.indicator.dot` (6 px) dot in `status.danger.solid`; mark unchanged. Once the last value is older than the ACC-15 cache limit (30 min, 24 h for rate-limited data), track only plus the dot (A103) | Name keeps the last value while it is kept: "Usage could not be read, last value 38 percent left"; after it is dropped: "Usage could not be read". |
+| Long content | N/A | Used at or above 100 percent, or a window the vendor marks `limited`, is 0 percent left: no arc, and the limit dot shows (A106). |
 | Disconnected host | arc in `text.tertiary`; mark unchanged | Name adds the age: "last known 5 min ago". Android host card. |
 
 ## Usage popover (desktop, A102)
@@ -52,9 +53,10 @@ From top to bottom:
 
 1. **Header**, one row, height 20 px: the AgentIcon (16 px, own colours), `space.2`, the title "Claude usage" in `body-strong` `text.primary`. At the trailing edge the plan name ("Max") in `caption` `text.secondary`. When the provider does not report a plan, the plan name is left out; there is no "Plan not reported" text.
 2. **Window blocks**, `space.3` below the header and `space.3` apart, one per reported window, in this order: 5-hour, weekly, per-model weekly ("Weekly, Fable"), monthly, then named buckets in the provider's order (label = the bucket name, for example "Gemini 2.5 Pro"). At most 4 bars; the rest is counted in a line "2 more on the usage page" (`caption` `text.tertiary`, `space.2` below the last block). Each block is three lines:
-   - Line 1, height 20 px: the window label ("5-hour window", "Weekly window") in `body-sm` `text.secondary` at the start; the percentage ("62%") in `body-strong` tabular `text.primary` at the trailing edge.
-   - Line 2, `space.1` below: the bar, full width, height `size.progress.height` (4 px), `radius.full`. Track `progress.track` with `border.subtle` 1 px, as in Progress; fill the provider's slot colour `usage.ring.N`, `usage.ring.warn` from 80 percent, `usage.ring.limit` from 95 percent. Fill width equals the percentage, clamped at 100.
+   - Line 1, height 20 px: the window label ("5-hour window", "Weekly window") in `body-sm` `text.secondary` at the start; what is left ("38% left") in `body-strong` tabular `text.primary` at the trailing edge (A106). The number is 100 minus the percentage used, rounded down, so it never shows more than is left. At 0 left the trailing text reads "Limit reached" in `body-strong` `status.danger.fg`.
+   - Line 2, `space.1` below: the bar, full width, height `size.progress.height` (4 px), `radius.full`. Track `progress.track` with `border.subtle` 1 px, as in Progress; fill the provider's slot colour `usage.ring.N`, `usage.ring.warn` when 20 percent or less is left, `usage.ring.limit` when 5 percent or less is left. Fill width equals the percentage left, so the bar drains as the window is used, like the ring's arc (A106). At 0 left there is no fill and the track's 1 px border takes `usage.ring.limit`, so the empty bar still reads as the limit.
    - Line 3, `space.1` below: "Resets in 2 h 10 min" (or "Resets Monday 09:00" when more than a day away) in `caption` `text.tertiary`.
+   - Tokens-only block (A106): a window with `tokens` but no `used_percent` keeps its place in the order. Line 1 has the label and the count ("297k tokens", the desktop model's existing token text) in `body-strong` tabular `text.primary`. There is no bar, because there is no limit to measure against; line 3 shows the reset when it is known and is left out when it is not. When every shown block is tokens-only, one note follows the last block, `space.2` below it: "Limits were not reported, so only token counts show." in `caption` `text.tertiary`. A window with both a percentage and tokens shows the percentage only; the usage page (D-AC-06) has the tokens.
 3. **Extras**, only when reported, after a `border.subtle` 1 px line with `space.2` above: "Extra usage" in `body-sm` `text.secondary` with the amount at the trailing edge ("$12.40 of $50", or "1,200 credits", `caption` tabular `text.primary`), plus a 4 px bar in `text.secondary` when a spend limit is known; Codex reset credits as a line "2 reset credits available". Extras never take the slot or warning colours.
 4. **Footer**, `space.3` below the last block, with a `border.subtle` 1 px line above it and `space.2` padding above the text: "Checked 1 min ago" in `caption` `text.tertiary` at the start, then `space.1` and a compact IconButton (24 px, rotate-cw 16 px) with the tooltip and name "Refresh usage" (A104); the link "Open usage page" in `body-sm` `accent.fg` at the trailing edge, which opens D-AC-06.
 
@@ -64,12 +66,13 @@ Popover states:
 |---|---|
 | Loading | Header, then one Skeleton block per expected window with the same three lines as a real block (label line, bar, reset line), so the height does not change when values arrive (A103); no percentages. Footer without "Checked". |
 | Unavailable | Header, then "Usage unavailable" in `body-sm` `text.secondary` and the reason when the provider gives one. No bars. Footer without "Checked". |
-| Not reported (empty) | Signed in, but no window came back. The ring is track only and the popover says "Usage not reported. Claude did not return any usage window for this account." in `body-sm` `text.secondary`. This is a successful read, so the footer shows "Checked 1 min ago" (A103). |
+| Tokens only (A106) | Signed in, and windows came back with token counts but no percentage (the owner's Claude account: "5-hour: 0 tokens", "Weekly: 297k tokens"). The ring is track only, with no dot. The popover shows a tokens-only block per window ("5-hour window" "0 tokens", "Weekly window" "297k tokens") and the note "Limits were not reported, so only token counts show.". A successful read, so the footer shows "Checked 1 min ago". |
+| Not reported (empty) | Signed in, but no window came back, or none carries a percentage or a token count. The ring is track only and the popover says "Usage not reported. Claude did not return any usage window for this account." in `body-sm` `text.secondary`. This is a successful read, so the footer shows "Checked 1 min ago" (A103). |
 | Signed out | The account has no usable sign-in (pv96 failure kinds missing credentials, stale token). Ring: track only. Popover: "Signed out. Sign in to Claude on This PC to see usage." and the footer link becomes "Open accounts" (D-AC-01). Ring name: "Claude signed out". |
-| Warning | A window at 80 percent or more: its bar and the ring arc in `usage.ring.warn`, plus the warning dot on the ring. |
+| Warning | A window with 20 percent or less left (80 percent or more used): its bar and the ring arc in `usage.ring.warn`, plus the warning dot on the ring. |
 | Error | While the last good values are no older than the ACC-15 cache limit (30 min, 24 h for rate-limited data): those values with their bars, then a row with octagon-alert 12 px, `space.1` gap, and "Could not read usage. Showing the last value." in `body-sm` `status.danger.fg`; footer "Checked 12 min ago" shows the age of the last good read. Past the limit the values are dropped: no bars, the row reads "Could not read usage.", and the footer has no "Checked" (A103). The core keeps the last good windows and their read time for this. |
 | Disconnected host | The last values; bar fills in `text.tertiary`; footer "Last known state, 5 min ago". |
-| Over the limit | Bar full in `usage.ring.limit`; the percentage shows the real number ("104%"). |
+| Over the limit | Used at or above 100 percent, or the vendor marks the window `limited`: the bar has no fill and its track border is `usage.ring.limit`; the trailing text reads "Limit reached" in `body-strong` `status.danger.fg`; the ring has no arc and shows the limit dot (A106). |
 
 Refresh (A104). The footer's "Refresh usage" button calls `usage.refresh` for this provider and its active account. It is the only refresh control besides the usage page (D-AC-06); the row menu gets none. The core applies the ACC-15 debounce, so the button never disables itself to enforce it.
 
@@ -108,7 +111,7 @@ Opening and closing (A102):
 Other:
 
 - Motion: the popover fades and moves 4 px over `duration.fast` with `ease.enter`. A changed value sweeps the arc and the bar over `duration.base` with `ease.standard`. Loading turns at `duration.spinner` with `ease.linear`. Reduced motion: the popover appears instantly and values change instantly; the loading spinner keeps turning (4.7).
-- Accessibility: the ring has role `progressbar`, value 0 to 100, with the name carrying the numbers: "Claude usage 62 percent, resets in 2 days". The popover is a dialog named "Claude usage"; each bar is a `progressbar` named "5-hour window 62 percent, resets in 2 hours 10 minutes". Announce only when a threshold (80 or 95 percent) is crossed, as a polite status.
+- Accessibility: the ring has role `progressbar`, value 0 to 100 as the percentage left, with the name carrying the numbers: "Claude usage 38 percent left, resets in 2 days" (A106). The popover is a dialog named "Claude usage"; each bar is a `progressbar` whose value is the percentage left, named "5-hour window 38 percent left, resets in 2 hours 10 minutes"; a tokens-only block is plain text named "Weekly window 297k tokens, limit not reported". Announce only when a threshold (20 or 5 percent left) is crossed, as a polite status.
 - Responsive: fixed size.
 - Extensions: an extension may ask for a usage slot through the model picker (contribution point 12). It cannot choose a colour; the core assigns slots 1 to 6 in order of first use.
 
@@ -128,17 +131,18 @@ Desktop: an interactive rail item with a popover, and the full view at D-AC-06. 
 
 ## Copy
 
-- Name: "Claude usage 62 percent, resets in 2 days".
-- Popover title: "Claude usage" (the provider's name). Window labels: "5-hour window", "Weekly window". Reset lines: "Resets in 2 h 10 min", "Resets Monday 09:00". Footer: "Checked 1 min ago", "Open usage page".
+- Name: "Claude usage 38 percent left, resets in 2 days"; tokens only: "Claude usage: 297k tokens this week, limit not reported".
+- Popover title: "Claude usage" (the provider's name). Window labels: "5-hour window", "Weekly window". Values: "38% left", "Limit reached", "297k tokens" (A106). Reset lines: "Resets in 2 h 10 min", "Resets Monday 09:00". Footer: "Checked 1 min ago", "Open usage page".
 - The plan name shows only when the provider reports it.
-- Unavailable: "Usage unavailable". Empty: "Usage not reported". Error: "Usage could not be read. Last value 62 percent"; in the popover "Could not read usage. Showing the last value."
-- Threshold announcements: "Usage at 80 percent", "Usage at 95 percent".
+- Unavailable: "Usage unavailable". Empty: "Usage not reported". Tokens only: "Limits were not reported, so only token counts show.". Error: "Usage could not be read. Last value 38 percent left"; in the popover "Could not read usage. Showing the last value."
+- Threshold announcements: "Claude usage: 20 percent left", "Claude usage: 5 percent left", "Claude usage: limit reached".
 
 ## Token gaps and open points
 
 Token gaps: none. Where the artboard CSS differs from a token, the token wins (A103): captions are `caption` (11 px on desktop), the popover radius is `radius.lg` (8 px), the error icon-to-text gap is `space.1` (4 px). The ring is `size.usage.ring` on both platforms, the dots are `size.indicator.dot`, the popover is `layout.popover.width.sm`, and the bars use `size.progress.height` and `progress.track`.
 
 Open points:
+- A106 counts what is left; the thresholds stay on what is used (80 and 95 percent used, 20 and 5 percent left). The usage page (D-AC-06) and the Android host card (M-HM-02) follow the same reading when they are drawn.
 - Double arc (5-hour inside, weekly outside) comes from the pv96 build only. The owner decides whether v1 shows one arc or two.
 - Provider marks in full colour (pending-owner-review item 32). A102 applies full colour now, matching Avatar; if the owner chooses single-ink marks, only the mark asset changes.
 - The thresholds (80 and 95 percent) follow design-system section 2.12. Confirm they match the provider limits shown on D-AC-06.

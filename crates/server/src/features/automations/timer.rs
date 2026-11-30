@@ -150,7 +150,9 @@ async fn check(state: &Arc<AppState>) {
                 refusal(&workspaces, automation)
                     .or_else(|| session_refusal(store, agents, automation))
             },
-            &mut |automation, run| dispatch(store, agents, &workspaces, automation, run),
+            &mut |automation, run, revision| {
+                dispatch(store, agents, &workspaces, automation, run, revision)
+            },
         )
     })
     .await;
@@ -172,8 +174,10 @@ async fn check(state: &Arc<AppState>) {
     }
 }
 
-/// Starts a stored dispatching run; returns the workspace it made. The timer passes `dispatch`.
-pub(super) type Launch<'a> = dyn FnMut(&AutomationRow, &AutomationRunRow) -> Option<String> + 'a;
+/// Starts a stored dispatching run recorded at an owner revision; returns the workspace it made. The timer passes
+/// `dispatch`.
+pub(super) type Launch<'a> =
+    dyn FnMut(&AutomationRow, &AutomationRunRow, i64) -> Option<String> + 'a;
 /// The refusal an automation's destination meets now, if any; the timer passes `refusal`.
 pub(super) type Refuse<'a> = dyn FnMut(&AutomationRow) -> Option<Refusal> + 'a;
 
@@ -195,19 +199,20 @@ pub(super) fn tick(
     for automation in store.due_automations(now).map_err(store_error)? {
         let refused = refuse(&automation);
         let runs = match claim(store, &automation, now, refused) {
-            Ok(Some(runs)) => runs,
+            Ok(Some(claimed)) => claimed,
             Ok(None) => continue,
             Err(error) => {
                 tracing::warn!(code = %error.code, "an automation could not be claimed: {}", error.message);
                 continue;
             }
         };
+        let (revision, runs) = runs;
         let mut workspace = None;
         for run in runs
             .iter()
             .filter(|run| run.state == run_state::DISPATCHING)
         {
-            workspace = launch(&automation, run).or(workspace);
+            workspace = launch(&automation, run, revision).or(workspace);
         }
         prune(store, &automation.id);
         changed.push(Changed {
@@ -218,15 +223,22 @@ pub(super) fn tick(
     Ok(changed)
 }
 
-/// Claims `automation` when its next run is due and stores the runs the claim records. A claim another caller won is
-/// `None`. A schedule that no longer compiles is skipped and tried again at the next check, so a repaired one resumes.
+/// Claims `automation` when its next run is due and stores the runs the claim records, at the owner's revision it
+/// returns with them. A claim another caller won, or one whose owner moved, is `None`. A schedule that no longer compiles
+/// is skipped and tried again at the next check, so a repaired one resumes.
 fn claim(
     store: &Store,
     automation: &AutomationRow,
     now: i64,
     refused: Option<Refusal>,
-) -> Result<Option<Vec<AutomationRunRow>>, ErrorBody> {
+) -> Result<Option<(i64, Vec<AutomationRunRow>)>, ErrorBody> {
     let Some(stored) = automation.next_run_at else {
+        return Ok(None);
+    };
+    let Some(owner) = store
+        .automation_owner(&automation.id)
+        .map_err(store_error)?
+    else {
         return Ok(None);
     };
     let schedule = compile(automation)?;
@@ -267,9 +279,16 @@ fn claim(
     let started = (latest.state == run_state::DISPATCHING).then_some(now);
     runs.push(latest);
     let won = store
-        .claim_automation_runs(&automation.id, stored, next_run_at, started, &mut runs)
+        .claim_automation_runs_at_revision(
+            &automation.id,
+            stored,
+            next_run_at,
+            started,
+            &mut runs,
+            owner.revision,
+        )
         .map_err(store_error)?;
-    Ok(won.then_some(runs))
+    Ok(won.then_some((owner.revision, runs)))
 }
 
 #[cfg(test)]

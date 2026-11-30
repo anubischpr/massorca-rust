@@ -161,6 +161,19 @@ pub(super) fn fence(
     ))
 }
 
+/// The fence of a disable or a removal: as [`fence`], except that an automation without an owner row passes when the
+/// caller echoed no owner, as before AUTO-08, since it never runs anyway. `None` then.
+pub(super) fn fence_cleanup(
+    store: &Store,
+    id: &str,
+    expected: Option<&AutomationOwner>,
+) -> Result<Option<AutomationOwnership>, ErrorBody> {
+    if expected.is_none() && ownership(store, id)?.is_none() {
+        return Ok(None);
+    }
+    fence(store, id, expected).map(Some)
+}
+
 /// The fence of a run: the echoed owner is the owner now, and the automation is owned. Returns the owner's revision,
 /// which the run's write checks again, so an owner changed meanwhile records nothing.
 pub(super) fn fence_run(
@@ -168,12 +181,37 @@ pub(super) fn fence_run(
     id: &str,
     expected: Option<&AutomationOwner>,
 ) -> Result<i64, ErrorBody> {
-    let ownership = fence(store, id, expected)?;
+    runnable(&fence(store, id, expected)?)
+}
+
+/// The owner's revision when the automation may run; otherwise the refusal its orphan reason maps to.
+pub(super) fn runnable(ownership: &AutomationOwnership) -> Result<i64, ErrorBody> {
     if ownership.state == AutomationOwnerState::Owned {
         Ok(ownership.owner.revision)
     } else {
-        Err(not_owned(&ownership))
+        Err(not_owned(ownership))
     }
+}
+
+/// The fence a recorded run passes again right before its agent starts: the automation is still owned at the revision
+/// the run was recorded at. Otherwise the owner-changed refusal, or the one its orphan reason maps to.
+pub(super) fn still_runnable(store: &Store, id: &str, revision: i64) -> Result<(), ErrorBody> {
+    let Some(ownership) = ownership(store, id)? else {
+        return Err(ErrorBody::new(
+            codes::AUTOMATION_FENCING_REQUIRED,
+            "the automation lost its owner before its agent started",
+        ));
+    };
+    if ownership.owner.revision != revision {
+        return Err(with_owner(
+            ErrorBody::new(
+                codes::AUTOMATION_OWNER_CHANGED,
+                "the automation's owner changed after the run was recorded, so its agent did not start",
+            ),
+            &ownership,
+        ));
+    }
+    runnable(&ownership).map(|_| ())
 }
 
 /// The refusal of a write whose owner check failed: the fence again with the owner it was given, which now names the

@@ -19,6 +19,7 @@ Decisions taken while the owner was away (night of 2026-11-12). Each follows the
 | 11 | **Security defaults**: approvals have no keyboard shortcut; terminal clipboard writes (OSC 52) are blocked until the user allows them; a high-risk extension install needs an extra acknowledgement; the composer chip shows a warning glyph in Full access mode. | Shortcut to approve; allow clipboard writes with a notice; no extra acknowledgement; no glyph. | Faster but riskier flows. |
 | 12 | **Terminal keys on Windows and Linux**: while a terminal has focus, the shell keeps Ctrl+F, Ctrl+E, Ctrl+K, Ctrl+P, Ctrl+T and Ctrl+W; app shortcuts work again when focus leaves it. `Mod+W` elsewhere closes the active Work panel tab, never the window. | App shortcuts win inside the terminal. | Shell users lose those keys inside MassOrca. |
 | 13 | **Keep running keeps the tab in the strip**: it hides the terminal's pane, and the process goes on in the service. The spec says the pane closes (D-TM-04, A9, app-flow J5 step 4). No screen lists terminals that run in no pane (app-flow G6), and this design does not invent one, so the tab is the only way back to a kept process. | The pane closes and the tab leaves the strip. | A kept process has no way back in the UI until the owner names a screen that lists kept terminals. |
+| 14 | **Remote files stay inside the workspace root** (REM-13, decision 0136, 2026-11-29). `file.list` and `file.read` serve only the files of a workspace: an absolute, drive, UNC or `~` path, a `..` part, a `.git` part, a git directory of any name, and a link or junction that resolves outside the root are refused. This departs from pv96, which serves any path the SSH user can reach. | Follow pv96: any path the host's user can read. | The file explorer and agents on a paired device could read the host user's home, other repositories and system files; containment and its typed refusals go. |
 
 ## Folder trust outside MassOrca account homes (2026-11-29)
 
@@ -27,6 +28,13 @@ MassOrca now records a session's folder as trusted at session start, but only in
 | # | Decision taken | Alternative | What changes with the alternative |
 |---|---|---|---|
 | T1 | **A: write trust only into MassOrca account homes.** The owner's own `~/.claude.json`, `~/.codex/config.toml` and Antigravity's `~/.gemini/antigravity-cli/settings.json` are never edited. | **B: also edit the owner's real vendor home**, with the same limits: only the exact folder, only at session start, additive and idempotent, a store that does not parse left untouched, atomic write. | Sessions without an account, and Antigravity sessions, stop asking to trust the folder. MassOrca then edits the owner's own data outside the project, including a file the vendor CLI may be writing at the same moment. Antigravity also needs its folder spelling confirmed, since its documentation names only the `trustedWorkspaces` key. |
+
+### AG-12 cases under T1
+
+Two cases still prompt for folder trust. Both stay untrusted under option A. The list says what option B would edit, under the limits of the T1 row above.
+
+- **Sessions with no MassOrca account** (Claude or Codex). Option A, today: nothing is written, the session notes "Folder not trusted for <agent>: no MassOrca account home", and the vendor may ask. Option B edits the person's own vendor home. For Claude, it is `<home>/.claude.json`, setting `projects["<folder>"].hasTrustDialogAccepted` to `true` and keeping every other key. For Codex, it is `<home>/.codex/config.toml`, adding `[projects."<folder>"]` with `trust_level = "trusted"` and keeping the rest of the file as written.
+- **Antigravity sessions.** Option A, today: nothing is written, with the same note. Option B adds the session's exact folder to the `trustedWorkspaces` entry of `<home>/.gemini/antigravity-cli/settings.json`. No vendor document confirms that entry's format or how it spells a folder. The inventory (`docs/inventory/agents.md`) describes one exact-folder entry per worktree, but that is not a vendor source.
 
 ## Conference room sends (2026-11-30)
 
