@@ -17,11 +17,12 @@ pub enum PlacementAgent {
     Aug,
     Muse,
     Zcode,
+    Antigravity,
 }
 
 impl PlacementAgent {
-    /// Every agent, in pv96's registry order.
-    pub const ALL: [PlacementAgent; 11] = [
+    /// Every agent, in pv96's registry order, then the ones MassOrca adds.
+    pub const ALL: [PlacementAgent; 12] = [
         PlacementAgent::Codex,
         PlacementAgent::Claude,
         PlacementAgent::Cursor,
@@ -33,6 +34,7 @@ impl PlacementAgent {
         PlacementAgent::Aug,
         PlacementAgent::Muse,
         PlacementAgent::Zcode,
+        PlacementAgent::Antigravity,
     ];
 
     /// The id the CLI, the protocol and the record use.
@@ -49,6 +51,7 @@ impl PlacementAgent {
             PlacementAgent::Aug => "aug",
             PlacementAgent::Muse => "muse",
             PlacementAgent::Zcode => "zcode",
+            PlacementAgent::Antigravity => "antigravity",
         }
     }
 
@@ -70,6 +73,8 @@ impl PlacementAgent {
             PlacementAgent::Grok => Some(&[".grok", "skills"]),
             PlacementAgent::Aug => Some(&[".augment", "skills"]),
             PlacementAgent::Zcode => Some(&[".zcode", "skills"]),
+            // The root of the Antigravity CLI the kind runs, one of the roots discovery reads for it.
+            PlacementAgent::Antigravity => Some(&[".gemini", "antigravity-cli", "skills"]),
         }
     }
 }
@@ -86,4 +91,31 @@ pub fn detected_agents(sources: &[SkillSource]) -> Vec<PlacementAgent> {
         }
     }
     agents
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_is_placed_in_the_antigravity_cli_skill_root() {
+        let agent = PlacementAgent::from_id("antigravity").expect("a placement id");
+        assert_eq!(agent.id(), "antigravity");
+        assert_eq!(
+            agent.home_folder(),
+            Some(&[".gemini", "antigravity-cli", "skills"][..])
+        );
+    }
+
+    #[test]
+    fn every_id_names_one_agent() {
+        for agent in PlacementAgent::ALL {
+            assert_eq!(PlacementAgent::from_id(agent.id()), Some(agent));
+        }
+        assert_eq!(
+            PlacementAgent::from_id("gentle-shell"),
+            None,
+            "its root is unconfirmed"
+        );
+    }
 }
