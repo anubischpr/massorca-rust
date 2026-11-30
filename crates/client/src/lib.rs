@@ -25,6 +25,7 @@ mod orchestration_calls;
 mod pump;
 mod reconnect;
 mod remote;
+mod saved_forward;
 mod secret_calls;
 mod skill_calls;
 #[cfg(feature = "local")]
@@ -58,6 +59,7 @@ pub use reconnect::{
     AttachStep, Backoff, Connect, Link, RECONNECT_MAX, RECONNECT_RESET_AFTER, RECONNECT_START,
     Reopen, Resilient, ResilientAttach, ResilientSubscription, is_transient, jittered,
 };
+pub use saved_forward::{SavedForward, SavedForwardError};
 pub use subscription::{StreamItem, Subscription};
 pub use terminal_attach::{AttachUpdate, TerminalAttachment};
 pub use transport::{FrameIo, FrameQueues};

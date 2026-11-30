@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use crate::client::Client;
 use crate::error::ClientError;
 use crate::host_storage::{HostRecord, HostRemoved, HostStorage, SshRoute, validate_host_name};
+use crate::saved_forward::{
+    SavedForward, SavedForwardError, SavedForwardFile, with_added, without,
+};
 use massorca_net::TlsIdentity;
 use massorca_profile::Profile;
 use massorca_protocol::methods::devices::DeviceRevokeParams;
@@ -28,6 +31,8 @@ const CERT_FILE: &str = "device.crt";
 const INSTALL_FILE: &str = "install.json";
 /// The SSH route of decision 0133; `null` once cleared, so clearing needs no file removal.
 const ROUTE_FILE: &str = "route.json";
+/// The forwards saved for this host (REM-16, decision 0138), in the order they were added.
+const FORWARDS_FILE: &str = "forwards.json";
 
 /// How `host add-ssh` installed a host: the SSH target and the `ssh` options it was given, kept beside the host file so
 /// `host self-test` can name the log command. The host record itself does not change.
@@ -155,6 +160,52 @@ impl Hosts {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// The forwards saved for host `name`, in the order they were added. A host without a file saves none.
+    pub fn saved_forwards(&self, name: &str) -> Result<Vec<SavedForward>, ClientError> {
+        validate_host_name(name)?;
+        read_saved_forwards(&self.dir.join(name).join(FORWARDS_FILE), name)
+    }
+
+    /// Saves a forward for host `name`, restored at each connection to it (decision 0138).
+    pub fn add_saved_forward(
+        &self,
+        name: &str,
+        forward: SavedForward,
+    ) -> Result<(), SavedForwardError> {
+        self.change_saved_forwards(name, |saved| with_added(name, saved, forward))
+    }
+
+    /// Removes the forward host `name` saves on local port `local`.
+    pub fn remove_saved_forward(&self, name: &str, local: u16) -> Result<(), SavedForwardError> {
+        self.change_saved_forwards(name, |saved| without(name, saved, local))
+    }
+
+    /// Rewrites the forwards saved for host `name` with the list `change` makes of them. Read and written under the hosts
+    /// lock, so two writers never lose each other's change.
+    fn change_saved_forwards(
+        &self,
+        name: &str,
+        change: impl FnOnce(&[SavedForward]) -> Result<Vec<SavedForward>, SavedForwardError>,
+    ) -> Result<(), SavedForwardError> {
+        validate_host_name(name)?;
+        if !self.exists(name) {
+            return Err(ClientError::HostNotFound(name.to_owned()).into());
+        }
+        massorca_profile::secure_root(&self.profile).map_err(ClientError::from)?;
+        let hosts = open_hosts(&self.dir)?;
+        let _lock = hosts.lock().map_err(busy)?;
+        let current = read_saved_forwards(&self.dir.join(name).join(FORWARDS_FILE), name)?;
+        let next = change(&current)?;
+        let json = serde_json::to_vec_pretty(&SavedForwardFile { forwards: next })
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        hosts
+            .child(name)
+            .map_err(ClientError::from)?
+            .write_file(FORWARDS_FILE, &json)
+            .map_err(ClientError::from)?;
+        Ok(())
     }
 
     /// Checks the profile as a service start does and opens `hosts` without following links, so a pairing is refused
@@ -323,6 +374,19 @@ fn read_record(path: &Path) -> Result<Option<HostRecord>, ClientError> {
     }
 }
 
+/// The forwards in `path`, or none when the host has no such file.
+fn read_saved_forwards(path: &Path, name: &str) -> Result<Vec<SavedForward>, ClientError> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let file: SavedForwardFile = serde_json::from_slice(&bytes)
+                .map_err(|error| ClientError::Protocol(format!("{name}: {error}")))?;
+            Ok(file.forwards)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl HostStorage for Hosts {
     fn list(&self) -> Result<Vec<HostRecord>, ClientError> {
         Hosts::list(self)
@@ -363,6 +427,7 @@ mod tests {
     use massorca_profile::Profile;
 
     use super::{HostRecord, Hosts, SshInstall, SshRoute};
+    use crate::saved_forward::{SavedForward, SavedForwardError};
 
     #[test]
     fn a_new_host_folder_is_private_before_the_device_key_is_written() {
@@ -958,6 +1023,147 @@ mod tests {
             .add(&office(), &identity)
             .expect("the next add sweeps the old files");
         assert!(!leftover.exists());
+    }
+
+    #[test]
+    fn a_host_keeps_its_saved_forwards_apart_from_other_hosts_and_they_survive_a_reload() {
+        let temp = tempfile::tempdir().expect("a temporary folder");
+        let profile = private_profile(temp.path());
+        let identity = TlsIdentity::generate("laptop").expect("a device identity");
+        let hosts = Hosts::of(&profile);
+        hosts.add(&office(), &identity).expect("a host");
+        let mut home = office();
+        home.name = "home".to_owned();
+        hosts.add(&home, &identity).expect("another host");
+        assert!(hosts.saved_forwards("office").expect("readable").is_empty());
+
+        hosts
+            .add_saved_forward(
+                "office",
+                SavedForward {
+                    local: 3000,
+                    remote: 3000,
+                },
+            )
+            .expect("saved");
+        hosts
+            .add_saved_forward(
+                "office",
+                SavedForward {
+                    local: 5173,
+                    remote: 5173,
+                },
+            )
+            .expect("saved");
+
+        assert_eq!(
+            Hosts::of(&profile)
+                .saved_forwards("office")
+                .expect("read back"),
+            vec![
+                SavedForward {
+                    local: 3000,
+                    remote: 3000
+                },
+                SavedForward {
+                    local: 5173,
+                    remote: 5173
+                },
+            ]
+        );
+        assert!(
+            Hosts::of(&profile)
+                .saved_forwards("home")
+                .expect("readable")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn saving_a_forward_for_an_unpaired_host_or_a_taken_port_is_refused_and_nothing_changes() {
+        let temp = tempfile::tempdir().expect("a temporary folder");
+        let profile = private_profile(temp.path());
+        let identity = TlsIdentity::generate("laptop").expect("a device identity");
+        let hosts = Hosts::of(&profile);
+        hosts.add(&office(), &identity).expect("a host");
+        let saved = SavedForward {
+            local: 3000,
+            remote: 3000,
+        };
+        hosts.add_saved_forward("office", saved).expect("saved");
+
+        assert!(matches!(
+            hosts.add_saved_forward("nowhere", saved),
+            Err(SavedForwardError::Client(crate::ClientError::HostNotFound(
+                _
+            )))
+        ));
+        assert!(matches!(
+            hosts.add_saved_forward(
+                "office",
+                SavedForward {
+                    local: 3000,
+                    remote: 8080
+                }
+            ),
+            Err(SavedForwardError::Exists { local: 3000, .. })
+        ));
+        assert_eq!(
+            hosts.saved_forwards("office").expect("readable"),
+            vec![saved]
+        );
+    }
+
+    #[test]
+    fn a_saved_forward_is_removed_by_its_local_port_and_another_port_is_refused() {
+        let temp = tempfile::tempdir().expect("a temporary folder");
+        let profile = private_profile(temp.path());
+        let identity = TlsIdentity::generate("laptop").expect("a device identity");
+        let hosts = Hosts::of(&profile);
+        hosts.add(&office(), &identity).expect("a host");
+        hosts
+            .add_saved_forward(
+                "office",
+                SavedForward {
+                    local: 3000,
+                    remote: 3000,
+                },
+            )
+            .expect("saved");
+
+        assert!(matches!(
+            hosts.remove_saved_forward("office", 4000),
+            Err(SavedForwardError::NotSaved { local: 4000, .. })
+        ));
+        hosts.remove_saved_forward("office", 3000).expect("removed");
+        assert!(hosts.saved_forwards("office").expect("readable").is_empty());
+    }
+
+    #[test]
+    fn removing_a_host_removes_the_forwards_saved_for_it() {
+        let temp = tempfile::tempdir().expect("a temporary folder");
+        let profile = private_profile(temp.path());
+        let identity = TlsIdentity::generate("laptop").expect("a device identity");
+        let hosts = Hosts::of(&profile);
+        hosts.add(&office(), &identity).expect("a host");
+        hosts
+            .add_saved_forward(
+                "office",
+                SavedForward {
+                    local: 3000,
+                    remote: 3000,
+                },
+            )
+            .expect("saved");
+
+        hosts.remove("office").expect("removed");
+
+        assert!(!profile.dir().join("hosts").join("office").exists());
+        hosts.add(&office(), &identity).expect("paired again");
+        assert!(
+            hosts.saved_forwards("office").expect("readable").is_empty(),
+            "the forwards went with the host"
+        );
     }
 
     #[test]
