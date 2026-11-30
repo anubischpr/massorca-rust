@@ -55,6 +55,11 @@ pub fn status_of(account: &AccountUsage) -> UsageStatus {
         UsageState::Error => UsageStatus::Failed,
         // A signed-out account is never read, so it shows as signed out, not as unavailable.
         UsageState::SignedOut => UsageStatus::SignedOut,
+        // A live session is refreshing the sign-in: not an error. The kept windows show while it does; with none kept,
+        // it shows as loading, since the service reads again on its next cycle.
+        UsageState::Refreshing => {
+            percent_of(account).map_or(UsageStatus::Loading, UsageStatus::Percent)
+        }
         UsageState::Unknown => UsageStatus::Unavailable,
     }
 }
@@ -304,6 +309,14 @@ mod tests {
         assert_eq!(status_of(&unknown), UsageStatus::Unavailable);
         let signed_out = account("claude", "a-4", UsageState::SignedOut);
         assert_eq!(status_of(&signed_out), UsageStatus::SignedOut);
+    }
+
+    #[test]
+    fn refreshing_shows_the_kept_percent_or_loading_never_a_failure() {
+        let mut claude = account("claude", "a-5", UsageState::Refreshing);
+        assert_eq!(status_of(&claude), UsageStatus::Loading);
+        claude.windows = vec![session(Some(40.0), None)];
+        assert_eq!(status_of(&claude), UsageStatus::Percent(40));
     }
 
     #[test]
