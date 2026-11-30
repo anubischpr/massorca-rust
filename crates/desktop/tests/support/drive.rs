@@ -56,6 +56,26 @@ pub fn right_click(
     press_button(cx, window, MouseButton::Right, at)
 }
 
+/// Moves the pointer to `at`, in window pixels, and draws the window again, so hover handlers see the pointer.
+pub fn hover(
+    cx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    at: (f32, f32),
+) -> anyhow::Result<()> {
+    let position = point(px(at.0), px(at.1));
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+    })?;
+    settle(cx, window)
+}
+
 fn press_button(
     cx: &mut HeadlessAppContext,
     window: AnyWindowHandle,

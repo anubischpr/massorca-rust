@@ -3993,6 +3993,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "vt100",
  "win32job",
  "zeroize",
 ]

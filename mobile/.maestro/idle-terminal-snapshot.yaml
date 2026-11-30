@@ -1,0 +1,24 @@
+# The idle-terminal evidence check (decision 0080, task A11), run after pairing-home-workspaces.yaml passed by
+# scripts/ci/run-emulator-flow.sh. It is non-blocking: a failure only warns and keeps the texts as an artifact. The app is
+# already paired, so the state is not cleared. It opens the e2e-idle workspace's idle sh terminal and waits for its prompt.
+# Its first snapshot is the only text that reaches the phone when it attaches to an idle terminal.
+appId: dev.massorca.app
+---
+- launchApp:
+    clearState: false
+- extendedWaitUntil:
+    visible: ".*, Connected"
+    timeout: 150000
+- tapOn: ".*, Connected"
+- extendedWaitUntil:
+    visible: "Projects"
+    timeout: 60000
+- extendedWaitUntil:
+    visible: "e2e-idle, No Git"
+    timeout: 60000
+- tapOn: "^e2e-idle$"
+- tapOn:
+    id: "workspace-view-terminal"
+- extendedWaitUntil:
+    visible: '.*\$.*'
+    timeout: 60000
