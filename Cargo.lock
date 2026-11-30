@@ -3656,6 +3656,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "massorca-client",
+ "massorca-core-agents",
  "massorca-net",
  "massorca-process",
  "massorca-profile",

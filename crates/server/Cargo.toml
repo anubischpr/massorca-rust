@@ -52,6 +52,8 @@ win32job.workspace = true
 
 [dev-dependencies]
 massorca-process = { workspace = true, features = ["test-support"] }
+# Fake vendor origins for the usage endpoint tests; only a dev-dependency may enable it (core-agents tests/test_hooks_gate.rs).
+massorca-core-agents = { workspace = true, features = ["test-hooks"] }
 massorca-core-store = { workspace = true, features = ["test-support"] }
 massorca-client.workspace = true
 massorca-ext-package.workspace = true
