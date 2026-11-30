@@ -110,8 +110,8 @@ async fn history_lists_the_user_folders_and_the_account_folders_without_setup() 
     assert_eq!(
         ids,
         [
-            format!("claude/default/{CLAUDE_SESSION}"),
             format!("claude/{ACCOUNT}/{ACCOUNT_SESSION}"),
+            format!("claude/default/{CLAUDE_SESSION}"),
             format!("codex/default/{ROLLOUT}"),
         ]
     );
