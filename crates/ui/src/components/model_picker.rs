@@ -19,15 +19,16 @@ use std::time::Instant;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Anchor, App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
-    FontWeight, InteractiveElement, IntoElement, KeyBinding, MouseDownEvent, ParentElement, Render,
-    Role, StatefulInteractiveElement, Styled, Subscription, Window, actions, anchored, deferred,
-    div, point, px,
+    FontWeight, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Render, Role,
+    StatefulInteractiveElement, Styled, Subscription, Window, actions, anchored, deferred, div,
+    point, px,
 };
 
 use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
 use crate::components::popover::{OverlayLayer, TriggerBounds, fade_in, overlay_surface};
 use crate::components::text_field::{TextField, TextFieldEvent};
 use crate::icon::{Icon, IconName, IconSize};
+use crate::key_table::{self, KeyGroup};
 use crate::style::FocusRing;
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{
@@ -56,23 +57,7 @@ const NO_AGENTS: &str = "No agents installed";
 
 /// Binds the picker's keys under its key context; apps call this once at startup.
 pub fn bind_keys(cx: &mut App) {
-    let context = Some(KEY_CONTEXT);
-    // `KeyBinding::new` cannot resolve `secondary-`, so Mod is spelled out per OS.
-    let [one, two, three, four] = if cfg!(target_os = "macos") {
-        ["cmd-1", "cmd-2", "cmd-3", "cmd-4"]
-    } else {
-        ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4"]
-    };
-    cx.bind_keys([
-        KeyBinding::new("escape", Close, context),
-        KeyBinding::new("up", MoveUp, context),
-        KeyBinding::new("down", MoveDown, context),
-        KeyBinding::new("alt-enter", ToggleFavourite, context),
-        KeyBinding::new(one, Shortcut1, context),
-        KeyBinding::new(two, Shortcut2, context),
-        KeyBinding::new(three, Shortcut3, context),
-        KeyBinding::new(four, Shortcut4, context),
-    ]);
+    key_table::bind_group(cx, KeyGroup::ModelPicker);
     reasoning_slider::bind_keys(cx);
 }
 

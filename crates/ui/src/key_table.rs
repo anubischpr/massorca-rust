@@ -329,3 +329,28 @@ fn composer_rows() -> Vec<KeyEntry> {
         key_binding_route!(composer::OpenModelPicker),
     )]
 }
+
+/// Undo and redo as the platform spells them, for the input tests.
+#[cfg(test)]
+pub(crate) const UNDO_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-z"
+} else {
+    "ctrl-z"
+};
+
+#[cfg(test)]
+pub(crate) const REDO_KEYS: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-z"
+} else {
+    "ctrl-y"
+};
+
+/// The key string of the platform this build targets, for tests that drive the keyboard.
+#[cfg(test)]
+pub(crate) fn platform_keys(macos: &'static str, elsewhere: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        macos
+    } else {
+        elsewhere
+    }
+}

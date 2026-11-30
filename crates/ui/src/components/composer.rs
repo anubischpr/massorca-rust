@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, KeyBinding,
-    SharedString, Subscription, Task, Window, actions,
+    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, SharedString,
+    Subscription, Task, Window, actions,
 };
 
 use crate::components::agent_icon::AgentKind;
@@ -24,6 +24,7 @@ use crate::components::model_picker::{
 use crate::components::popover::TriggerBounds;
 use crate::components::text_editing::text_area::{TextArea, TextAreaEvent, TextAreaKey};
 use crate::icon::IconName;
+use crate::key_table::{self, KeyGroup};
 use crate::tokens::{SIZE_COMPOSER_MAX_HEIGHT, SIZE_COMPOSER_MIN_HEIGHT};
 
 use self::policy::{
@@ -45,12 +46,7 @@ pub fn bind_keys(cx: &mut App) {
     crate::components::text_editing::text_area::bind_keys(cx);
     crate::components::model_picker::bind_keys(cx);
     crate::components::text_field::bind_keys(cx);
-    let open = if cfg!(target_os = "macos") {
-        "cmd-shift-m"
-    } else {
-        "ctrl-shift-m"
-    };
-    cx.bind_keys([KeyBinding::new(open, OpenModelPicker, Some(KEY_CONTEXT))]);
+    key_table::bind_group(cx, KeyGroup::Composer);
 }
 
 /// An access mode the agent offers, with its icon; the chip shows the selected one.
