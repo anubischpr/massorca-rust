@@ -222,7 +222,7 @@ fn the_usage_command_is_sent_only_once_the_prompt_shows() {
 #[test]
 fn a_prompt_that_never_shows_gets_nothing_and_ends_unchanged() {
     let (agents, _profile, home) = fixture(true, 2_500, "never");
-    assert_eq!(refresh(&agents).unwrap(), Refreshed::Unchanged);
+    assert_eq!(refresh(&agents).unwrap(), Refreshed::PromptNotFound);
     assert!(!home.join(EARLY).exists(), "nothing was typed");
     assert!(!home.join(SEEN).exists(), "nothing was typed");
     assert_eq!(fs::read_to_string(home.join(FILE)).unwrap(), BEFORE);
@@ -262,7 +262,7 @@ fn the_account_is_busy_for_removal_sign_in_again_and_another_refresh_while_it_ru
     let running = agents.clone();
     let run = thread::spawn(move || refresh(&running));
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !agents.account_busy().refreshing.contains(ACCOUNT) {
+    while !agents.account_busy().refreshing.contains_key(ACCOUNT) {
         assert!(
             Instant::now() < deadline,
             "the refresh never marked the account"
@@ -280,6 +280,72 @@ fn the_account_is_busy_for_removal_sign_in_again_and_another_refresh_while_it_ru
     };
     assert_eq!(second.code, codes::AGENT_BUSY);
     assert_eq!(run.join().unwrap().unwrap(), Refreshed::Unchanged);
+    assert_not_refreshing(&agents);
+}
+
+/// Starts a refresh of the fixture's account on a thread, and returns once the account is marked refreshing.
+fn refresh_in_background(
+    agents: &Agents,
+) -> thread::JoinHandle<Result<Refreshed, UsageRefreshError>> {
+    let running = agents.clone();
+    let run = thread::spawn(move || refresh(&running));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !agents.account_busy().refreshing.contains_key(ACCOUNT) {
+        assert!(
+            Instant::now() < deadline,
+            "the refresh never marked the account"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    run
+}
+
+/// What a session launch on the fixture's account does: resolve its home, waiting for a refresh of it.
+fn launch(agents: &Agents) -> Result<Option<PathBuf>, AgentError> {
+    let (decl, _) = agents.runnable_kind("fake").unwrap();
+    let (_gate, access) = agents.resolve_home_waiting(&decl, "fake-project", Some(ACCOUNT))?;
+    Ok(access.home)
+}
+
+#[test]
+fn a_launch_waits_for_the_refresh_and_starts_with_the_rotated_credential() {
+    let (agents, _profile, home) = fixture(true, 20_000, "late");
+    let run = refresh_in_background(&agents);
+    let started = Instant::now();
+    let launched = launch(&agents).expect("the launch is not refused");
+    assert_eq!(launched.as_deref(), Some(home.as_path()));
+    assert_eq!(
+        fs::read_to_string(home.join(FILE)).unwrap(),
+        AFTER,
+        "the launch starts once the credential is rotated"
+    );
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(run.join().unwrap().unwrap(), Refreshed::Rotated);
+    assert_not_refreshing(&agents);
+    assert_stopped(&home);
+}
+
+#[test]
+fn a_launch_stops_a_refresh_that_would_outlast_its_bound_and_starts_within_it() {
+    let (agents, _profile, home) = fixture(true, 4_000, "silent");
+    let refresh_started = Instant::now();
+    let run = refresh_in_background(&agents);
+    let launched = launch(&agents).expect("the launch is not refused");
+    assert_eq!(launched.as_deref(), Some(home.as_path()));
+    assert!(
+        refresh_started.elapsed() < Duration::from_millis(4_000 + 1_500),
+        "the launch waited past the refresh's bound: {:?}",
+        refresh_started.elapsed()
+    );
+    assert_eq!(run.join().unwrap().unwrap(), Refreshed::Stopped);
+    assert_not_refreshing(&agents);
+    assert_stopped(&home);
+    // Removal still refuses a running refresh; only a launch waits for it.
+    let run = refresh_in_background(&agents);
+    let removal = agents.accounts_remove("fake", ACCOUNT).unwrap_err();
+    assert_eq!(removal.code, codes::AGENT_BUSY, "{}", removal.message);
+    drop(launch(&agents));
+    let _ = run.join();
     assert_not_refreshing(&agents);
 }
 
