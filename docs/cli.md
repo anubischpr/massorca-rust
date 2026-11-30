@@ -299,7 +299,7 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   kind that declares neither refuses the option with `agent.option_unsupported`. An `--effort`
   that the kind's levels do not list, or that the named model does not accept, fails with
   `request.invalid_params` naming the allowed ids. A resumed run gets the model and effort of the
-  start again when the kind still takes them (decision 0168, amended 2026-11-30: a model its flag takes is kept even when its declared choices do not name it); one it no longer takes is left out, and the run's `notes` say
+  start again when the kind still takes them (decision 0168); one it no longer takes is left out, and the run's `notes` say
   so. The session shows the model and effort its latest run used, as `model:` and `effort:`, with `branch:` and a
   one-line `preview:` of its result.
 - `agent start` runs the kind's program directly in a new terminal of the workspace (no
