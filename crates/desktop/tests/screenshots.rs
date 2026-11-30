@@ -336,13 +336,13 @@ fn hist02_tooltip(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyho
     support::draw(cx, window)
 }
 
-/// New chat selects the open session's workspace, so the Project sidebar's Sessions tab lists its project's sessions.
-/// The sidebar opens with its palette command; the toolbar toggle's pixel spot is the title bar's drag area here.
+/// Opens the Project sidebar with its palette command, then New chat selects the open session's workspace, so the
+/// Sessions tab lists that project's sessions. The palette runs first: the composer New chat focuses takes the keys.
 fn hist02_sessions_tab(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
-    click(cx, window, NEW_CHAT_BUTTON)?;
     press(cx, window, PALETTE_KEY)?;
     type_text(cx, window, "project sidebar")?;
     press(cx, window, "enter")?;
+    click(cx, window, NEW_CHAT_BUTTON)?;
     let Some(shell_window) = window.downcast::<Shell>() else {
         anyhow::bail!("the window is not the shell");
     };
