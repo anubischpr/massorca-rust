@@ -143,8 +143,8 @@ pub(crate) fn require_team_in_scope(
 /// Refuses an agent run managing Board `task` outside its scope (decision 0191): `task.done`, `reopen`, `rm` and
 /// `update`. A run may manage a task of its own team (it is itself the session of a task of that team, as a coordinator
 /// bot is), or a task whose place is in its scope ([`require_task_place_in_scope`]). A task that never started counts
-/// too. `task.start` and `task.stop` follow the place rule alone (G-f): membership never starts or stops a teammate's
-/// run outside the run's scope.
+/// too. `task.start` follows the place rule alone and `task.stop` [`require_task_run_in_scope`] (G-f): membership never
+/// starts or stops a teammate's run outside the run's scope.
 pub(crate) fn require_task_in_scope(
     store: &Store,
     principal: &Principal,
