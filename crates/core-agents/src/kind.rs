@@ -241,6 +241,8 @@ pub enum ListingFormat {
     Lines,
     /// A stream-json `control_response` whose `models` lists the CLI's picker rows.
     ClaudeControl,
+    /// The `model/list` reply of `app-server`, asked over the chat client's handshake (decision 0166, amendment).
+    CodexAppServer,
 }
 
 impl ModelDecl {
@@ -1244,6 +1246,12 @@ impl KindDecl {
                 problems.push(format!(
                     "model.discover.stdin is longer than {MAX_DISCOVER_STDIN} bytes"
                 ));
+            }
+            if discover.format == ListingFormat::CodexAppServer && discover.stdin.is_some() {
+                problems.push(
+                    "model.discover.stdin is not used by the codex-app-server format: its requests wait for each reply"
+                        .to_owned(),
+                );
             }
         }
         let mut seen = std::collections::HashSet::new();
@@ -3012,6 +3020,32 @@ mod tests {
         let unknown: Result<DiscoverDecl, _> =
             serde_json::from_value(serde_json::json!({ "args": ["models"], "format": "table" }));
         assert!(unknown.is_err(), "an unknown format is refused");
+    }
+
+    #[test]
+    fn a_codex_app_server_listing_takes_no_stdin() {
+        let listing = |stdin: Option<&str>| {
+            let mut discover =
+                serde_json::json!({ "args": ["app-server"], "format": "codex-app-server" });
+            if let Some(text) = stdin {
+                discover["stdin"] = serde_json::json!(text);
+            }
+            problems_of(|value| {
+                value["model"] = serde_json::json!({ "flag": "--model", "discover": discover });
+            })
+        };
+        let parsed: DiscoverDecl = serde_json::from_value(serde_json::json!({
+            "args": ["app-server"], "format": "codex-app-server"
+        }))
+        .expect("the format parses");
+        assert_eq!(parsed.format, ListingFormat::CodexAppServer);
+        let valid = listing(None);
+        assert!(valid.is_empty(), "{valid:?}");
+        let with_stdin = listing(Some("{}\n"));
+        assert!(
+            with_stdin.iter().any(|problem| problem.contains("stdin")),
+            "a stdin is refused: {with_stdin:?}"
+        );
     }
 
     #[test]

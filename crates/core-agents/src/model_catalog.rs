@@ -27,6 +27,8 @@ use crate::process_tree;
 use crate::resolve::{SearchEnv, resolve_first};
 use crate::sessions::{AgentError, Agents, Change};
 
+mod app_server;
+
 /// The most output a listing may print that is read; a longer one is cut off.
 const LISTING_OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
 /// How long the output is waited for once the listing's process tree is stopped.
@@ -67,6 +69,7 @@ pub fn parse_listing(format: ListingFormat, stdout: &str) -> Vec<Listed> {
     let rows = match format {
         ListingFormat::Lines => lines_rows(stdout),
         ListingFormat::ClaudeControl => claude_control_rows(stdout),
+        ListingFormat::CodexAppServer => app_server::codex_app_server_rows(stdout),
     };
     let mut seen = HashSet::new();
     rows.into_iter()
@@ -657,6 +660,16 @@ pub(crate) fn listing_timeout_from(value: Option<&str>) -> Duration {
         .map_or(LISTING_TIMEOUT, Duration::from_millis)
 }
 
+/// The error of a vendor CLI that could not be started: missing when its program is not found, else failed.
+fn spawn_error(error: io::Error) -> ModelListingError {
+    let code = if error.kind() == io::ErrorKind::NotFound {
+        ModelListingFailure::CliMissing
+    } else {
+        ModelListingFailure::Failed
+    };
+    listing_error(code, "the vendor CLI could not be started")
+}
+
 fn listing_error(code: ModelListingFailure, message: &str) -> ModelListingError {
     ModelListingError {
         code,
@@ -918,6 +931,9 @@ fn run_listing(
     strip: &[String],
     timeout: Duration,
 ) -> Result<String, ModelListingError> {
+    if discover.format == ListingFormat::CodexAppServer {
+        return app_server::run_listing(program, discover, home, strip, timeout);
+    }
     let mut command = massorca_process::command(program);
     command
         .args(&discover.args)
@@ -934,14 +950,7 @@ fn run_listing(
     for name in strip {
         command.env_remove(name);
     }
-    let (mut child, mut tree) = process_tree::spawn(&mut command).map_err(|error| {
-        let code = if error.kind() == io::ErrorKind::NotFound {
-            ModelListingFailure::CliMissing
-        } else {
-            ModelListingFailure::Failed
-        };
-        listing_error(code, "the vendor CLI could not be started")
-    })?;
+    let (mut child, mut tree) = process_tree::spawn(&mut command).map_err(spawn_error)?;
     if let (Some(mut pipe), Some(text)) = (child.stdin.take(), discover.stdin.clone()) {
         // Written on a thread of its own, so a CLI that never reads its stdin cannot hold up the deadline; dropping the
         // pipe closes it.
