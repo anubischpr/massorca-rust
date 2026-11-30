@@ -173,3 +173,7 @@ pub const TEAM_MESSAGES: &str = "team-messages/1";
 /// Orchestration Runs and their tasks (`orchestration.*`, CLI-12, decision 0190), apart from the Bot Teams Board. A CLI
 /// refuses an orchestration mutation with `orchestration.migration_required` when the host does not offer it.
 pub const ORCHESTRATION: &str = "orchestration/1";
+/// Agent run identity (decision 0191): a local `hello.auth` may carry a run's session and token, and the connection then
+/// acts as that run, which may create sessions, workspaces and terminals only in its own project. A client without it
+/// acts as the owner, as before.
+pub const AGENT_RUN_IDENTITY: &str = "agent-run-identity/1";
