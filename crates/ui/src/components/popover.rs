@@ -211,6 +211,7 @@ pub struct Popover {
     title: Option<SharedString>,
     children: Vec<AnyElement>,
     pinned: Option<AnyElement>,
+    max_height: Option<f32>,
     footer: Option<AnyElement>,
     trigger_focus: Option<FocusHandle>,
     initial_focus: Option<FocusHandle>,
@@ -245,6 +246,7 @@ impl Popover {
             title: None,
             children: Vec::new(),
             pinned: None,
+            max_height: None,
             footer: None,
             trigger_focus: None,
             initial_focus: None,
@@ -296,6 +298,13 @@ impl Popover {
     /// One body element, in order. The body scrolls past [`BODY_MAX_HEIGHT`].
     pub fn child(mut self, child: impl IntoElement) -> Self {
         self.children.push(child.into_any_element());
+        self
+    }
+
+    /// Caps the whole panel at `height`. The body then takes what the pinned parts leave and scrolls, so the header,
+    /// the pinned content and the footer stay in view (A108).
+    pub fn max_height(mut self, height: f32) -> Self {
+        self.max_height = Some(height);
         self
     }
 
@@ -410,20 +419,25 @@ impl RenderOnce for Popover {
                     ),
             );
         }
+        if let Some(max) = self.max_height {
+            panel = panel.max_h(px(max));
+        }
         if let Some(pinned) = self.pinned {
             panel = panel.child(pinned);
         }
-        panel = panel.child(
-            div()
-                .id((self.id.clone(), "body"))
-                .debug_selector(|| "popover-body".into())
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_2))
-                .max_h(px(BODY_MAX_HEIGHT))
-                .overflow_y_scroll()
-                .children(self.children),
-        );
+        let body = div()
+            .id((self.id.clone(), "body"))
+            .debug_selector(|| "popover-body".into())
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2))
+            .overflow_y_scroll();
+        // A capped panel gives the body what the pinned parts leave; any other body caps itself.
+        let body = match self.max_height {
+            Some(_) => body.flex_1().min_h_0(),
+            None => body.max_h(px(BODY_MAX_HEIGHT)),
+        };
+        panel = panel.child(body.children(self.children));
         if let Some(footer) = self.footer {
             panel = panel.child(div().flex().justify_end().gap(px(SPACE_2)).child(footer));
         }

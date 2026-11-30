@@ -179,6 +179,7 @@ fn shortcut_item(list: &ShortcutList<'_>, shell: &WeakEntity<Shell>, theme: &The
         .width(PopoverWidth::Large)
         .placement(PopoverPlacement::AboveEnd)
         .flush_to_window_edge()
+        .max_height(shortcut_list::PANEL_MAX_HEIGHT)
         .title("Keyboard shortcuts")
         .on_dismiss(move |_, cx| {
             change(&dismiss, cx, |shell| {

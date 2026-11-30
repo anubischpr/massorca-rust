@@ -5,7 +5,6 @@ use gpui::{Entity, IntoElement, ParentElement, Styled, WeakEntity, div, prelude:
 use massorca_ui::TextStyled;
 use massorca_ui::Theme;
 use massorca_ui::components::kbd::Kbd;
-use massorca_ui::components::scroll_area::ScrollArea;
 use massorca_ui::components::search_field::SearchField;
 use massorca_ui::tokens::{SPACE_2, TYPE_BODY_SM, TYPE_CAPTION};
 
@@ -15,8 +14,8 @@ use crate::model::shortcut_list::{
     HEADER_HEIGHT, ROW_HEIGHT, ShortcutGroup, content_height, groups,
 };
 
-/// The most the rows take before they scroll: the popover's 480 px less its header, search and footer.
-const LIST_MAX_HEIGHT: f32 = 360.0;
+/// The popover's height cap: the artboard's 480 px (A108). The groups scroll inside it.
+pub(super) const PANEL_MAX_HEIGHT: f32 = 480.0;
 
 /// What the popover shows: whether it is open, its search field, and the query the field holds.
 pub(super) struct ShortcutList<'a> {
@@ -30,25 +29,19 @@ pub(super) fn search(list: &ShortcutList<'_>) -> impl IntoElement {
     div().w_full().child(list.search.clone())
 }
 
-/// The groups, which scroll once they pass the limit (A108). The search field and the link to Settings stay pinned
+/// The groups. The popover's body scrolls them once the panel reaches its cap (A108). The search and the link stay pinned
 /// around them (see [`search`] and [`footer`]).
 pub(super) fn rows(list: &ShortcutList<'_>, theme: &Theme) -> impl IntoElement {
     let shown = groups(&all_entries(), cfg!(target_os = "macos"), list.query);
     if shown.is_empty() {
         no_match(list.query, theme).into_any_element()
     } else {
-        let height = content_height(&shown).min(LIST_MAX_HEIGHT);
         div()
-            .h(px(height))
+            .h(px(content_height(&shown)))
             .debug_selector(|| "shortcut-list-rows".to_owned())
-            .child(
-                ScrollArea::new("shortcut-list-rows").child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .children(shown.iter().map(|group| group_view(group, theme))),
-                ),
-            )
+            .flex()
+            .flex_col()
+            .children(shown.iter().map(|group| group_view(group, theme)))
             .into_any_element()
     }
 }
