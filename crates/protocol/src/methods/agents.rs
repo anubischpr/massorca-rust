@@ -813,7 +813,8 @@ pub struct AgentDelegateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
     /// The child's model, one its kind takes at start (decisions 0094, 0096); the kind's default when absent. A host that
-    /// does not offer `agent-delegate-options/1` ignores it, so a client does not send it there (decision 0055).
+    /// does not offer `agent-delegate-options/1` would ignore it, so a client refuses a call that names it there
+    /// (decision 0055).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The child's reasoning effort, as `agent.start` takes it (decision 0096); the kind's default when absent.
