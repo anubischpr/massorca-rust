@@ -13,11 +13,11 @@ use gpui::{
     div, fill, point, px, relative, size,
 };
 
-/// Usage from which the arc turns to the warning colour (design-system 2.12).
-pub const WARN_PERCENT: f32 = 80.0;
+/// Percentage left at or below which the arc turns to the warning colour (A106: 80 percent used).
+pub const WARN_LEFT: f32 = 20.0;
 
-/// Usage from which the arc turns to the limit colour (design-system 2.12).
-pub const LIMIT_PERCENT: f32 = 95.0;
+/// Percentage left at or below which the arc turns to the limit colour (A106: 95 percent used).
+pub const LIMIT_LEFT: f32 = 5.0;
 
 /// Degrees of arc per percent of usage.
 const DEGREES_PER_PERCENT: f32 = 360.0 / 100.0;
@@ -85,12 +85,12 @@ fn whole_percent(percent: f32) -> u32 {
     clamp_percent(percent).round() as u32
 }
 
-/// The level of a percentage.
-pub fn usage_level(percent: f32) -> UsageLevel {
-    let percent = clamp_percent(percent);
-    if percent >= LIMIT_PERCENT {
+/// The level of a percentage left: limit at 5 or less, warn at 20 or less (A106).
+pub fn usage_level(left: f32) -> UsageLevel {
+    let left = clamp_percent(left);
+    if left <= LIMIT_LEFT {
         UsageLevel::Limit
-    } else if percent >= WARN_PERCENT {
+    } else if left <= WARN_LEFT {
         UsageLevel::Warn
     } else {
         UsageLevel::Normal
@@ -106,36 +106,41 @@ pub fn arc_color(level: UsageLevel, slot: UsageSlot, palette: &Palette) -> Color
     }
 }
 
-/// The level a change from `previous` to `next` crosses upward into, which is announced politely.
+/// The level a reading falls into when it moves to a more severe one, which is announced politely.
 pub fn crossed_threshold(previous: Option<f32>, next: f32) -> Option<UsageLevel> {
     let before = previous.map_or(UsageLevel::Normal, usage_level);
     let after = usage_level(next);
     (after > before && after != UsageLevel::Normal).then_some(after)
 }
 
-/// The announcement for a threshold level (UsageRing.md copy).
-pub fn announcement(level: UsageLevel) -> Option<String> {
+/// The announcement for a threshold the reading just entered (UsageRing.md copy), with what is left now.
+pub fn announcement(agent: &str, level: UsageLevel, left: f32) -> Option<String> {
     match level {
         UsageLevel::Normal => None,
-        UsageLevel::Warn => Some(format!("Usage at {} percent", WARN_PERCENT as u32)),
-        UsageLevel::Limit => Some(format!("Usage at {} percent", LIMIT_PERCENT as u32)),
+        UsageLevel::Warn => Some(format!("{agent} usage: {} percent left", WARN_LEFT as u32)),
+        UsageLevel::Limit if clamp_percent(left) <= 0.0 => {
+            Some(format!("{agent} usage: limit reached"))
+        }
+        UsageLevel::Limit => Some(format!("{agent} usage: {} percent left", LIMIT_LEFT as u32)),
     }
 }
 
 /// What the ring knows about a provider's usage right now.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UsageReading {
-    /// A reported percentage. Above 100 it draws a full arc in the limit colour.
+    /// The percentage left, from 0 to 100 (A106); above 100 it clamps to a full arc. Nothing left draws no arc.
     Percent(f32),
     /// Asked for and not back yet: a short arc turns.
     Loading,
     /// The provider reports no usage: track only.
     NotReported,
+    /// Windows came back with token counts and no percentage: track only, with no dot (A106).
+    TokensOnly,
     /// The usage cannot be had: track only, and the mark is unavailable.
     Unavailable,
     /// No usable sign-in: track only, and the name says the agent is signed out.
     SignedOut,
-    /// The reading failed: track only, with a danger dot. The last value stays in the name.
+    /// The reading failed: the last percentage left keeps its arc while the service keeps it (A103), with a danger dot.
     Failed { last: Option<f32> },
 }
 
@@ -149,7 +154,7 @@ pub fn usage_name(
 ) -> String {
     match reading {
         UsageReading::Percent(percent) => {
-            let mut name = format!("{agent} usage {} percent", whole_percent(percent));
+            let mut name = format!("{agent} usage {} percent left", whole_percent(percent));
             if let Some(resets) = resets_in {
                 name = format!("{name}, resets in {resets}");
             }
@@ -160,14 +165,20 @@ pub fn usage_name(
         }
         UsageReading::Loading => format!("{agent} usage loading"),
         UsageReading::NotReported => "Usage not reported".to_owned(),
+        UsageReading::TokensOnly => format!("{agent} usage: limit not reported"),
         UsageReading::Unavailable => "Usage unavailable".to_owned(),
         UsageReading::SignedOut => format!("{agent} signed out"),
         UsageReading::Failed { last: Some(last) } => format!(
-            "Usage could not be read, last value {} percent",
+            "Usage could not be read, last value {} percent left",
             whole_percent(last)
         ),
         UsageReading::Failed { last: None } => "Usage could not be read".to_owned(),
     }
+}
+
+/// The name of a tokens-only ring: its counts stand in for the limit, which is not reported (A106).
+pub fn tokens_only_name(agent: &str, tokens: &str) -> String {
+    format!("{agent} usage: {tokens}, limit not reported")
 }
 
 /// The arc of a ring: where it starts and how far it sweeps, in degrees from 12 o'clock, and
@@ -189,21 +200,8 @@ pub fn arc_for(
     spin_start: f32,
 ) -> Option<UsageArc> {
     match reading {
-        UsageReading::Percent(percent) => {
-            let sweep = clamp_percent(percent) * DEGREES_PER_PERCENT;
-            if sweep <= 0.0 {
-                return None;
-            }
-            let color = if dimmed {
-                palette.text.tertiary
-            } else {
-                arc_color(usage_level(percent), slot, palette)
-            };
-            Some(UsageArc {
-                start: 0.0,
-                sweep,
-                color,
-            })
+        UsageReading::Percent(left) | UsageReading::Failed { last: Some(left) } => {
+            percent_arc(left, dimmed, slot, palette)
         }
         UsageReading::Loading => Some(UsageArc {
             start: spin_start,
@@ -211,10 +209,30 @@ pub fn arc_for(
             color: palette.text.tertiary,
         }),
         UsageReading::NotReported
+        | UsageReading::TokensOnly
         | UsageReading::Unavailable
         | UsageReading::SignedOut
-        | UsageReading::Failed { .. } => None,
+        | UsageReading::Failed { last: None } => None,
     }
+}
+
+/// The arc of a percentage left: from 12 o'clock, as long as the percentage, in the colour of its level.
+fn percent_arc(left: f32, dimmed: bool, slot: UsageSlot, palette: &Palette) -> Option<UsageArc> {
+    let left = clamp_percent(left);
+    let sweep = left * DEGREES_PER_PERCENT;
+    if sweep <= 0.0 {
+        return None;
+    }
+    let color = if dimmed {
+        palette.text.tertiary
+    } else {
+        arc_color(usage_level(left), slot, palette)
+    };
+    Some(UsageArc {
+        start: 0.0,
+        sweep,
+        color,
+    })
 }
 
 /// The dot on the mark's top-right corner.
@@ -234,7 +252,7 @@ pub fn corner_dot(reading: UsageReading, dimmed: bool) -> Option<CornerDot> {
         return None;
     }
     match reading {
-        UsageReading::Percent(percent) => match usage_level(percent) {
+        UsageReading::Percent(left) => match usage_level(left) {
             UsageLevel::Normal => None,
             UsageLevel::Warn => Some(CornerDot::Warn),
             UsageLevel::Limit => Some(CornerDot::Limit),
@@ -242,6 +260,7 @@ pub fn corner_dot(reading: UsageReading, dimmed: bool) -> Option<CornerDot> {
         UsageReading::Failed { .. } => Some(CornerDot::Danger),
         UsageReading::Loading
         | UsageReading::NotReported
+        | UsageReading::TokensOnly
         | UsageReading::Unavailable
         | UsageReading::SignedOut => None,
     }
@@ -301,6 +320,7 @@ pub struct UsageRing {
     slot: UsageSlot,
     resets_in: Option<SharedString>,
     host_age: Option<SharedString>,
+    tokens: Option<SharedString>,
 }
 
 impl UsageRing {
@@ -311,6 +331,7 @@ impl UsageRing {
             slot: UsageSlot::default(),
             resets_in: None,
             host_age: None,
+            tokens: None,
         }
     }
 
@@ -331,6 +352,12 @@ impl UsageRing {
         self.host_age = Some(age.into());
         self
     }
+
+    /// Sets the token counts a tokens-only ring names, such as "297k tokens this week".
+    pub fn tokens(mut self, tokens: impl Into<SharedString>) -> Self {
+        self.tokens = Some(tokens.into());
+        self
+    }
 }
 
 impl RenderOnce for UsageRing {
@@ -344,12 +371,17 @@ impl RenderOnce for UsageRing {
         let spin_start = if loading { spin_angle_now() } else { 0.0 };
         let arc = arc_for(self.reading, dimmed, self.slot, &palette, spin_start);
         let track = Hsla::from(palette.usage.ring_track);
-        let name = SharedString::from(usage_name(
-            self.agent.label(),
-            self.reading,
-            self.resets_in.as_deref(),
-            self.host_age.as_deref(),
-        ));
+        let name = SharedString::from(match (self.reading, self.tokens.as_deref()) {
+            (UsageReading::TokensOnly, Some(tokens)) => {
+                tokens_only_name(self.agent.label(), tokens)
+            }
+            _ => usage_name(
+                self.agent.label(),
+                self.reading,
+                self.resets_in.as_deref(),
+                self.host_age.as_deref(),
+            ),
+        });
         let value = match self.reading {
             UsageReading::Percent(percent) => Some(f64::from(clamp_percent(percent))),
             _ => None,
@@ -411,9 +443,9 @@ fn corner_dot_element(dot: CornerDot, palette: &Palette) -> Div {
         .bg(color)
 }
 
-/// A window's bar in the usage popover: `size.progress.height`, fully rounded, on the progress track with a subtle border,
-/// filled from the left to the percentage (clamped at 100) in `fill`.
-pub fn usage_bar(percent: f32, fill: Color, palette: &Palette) -> Div {
+/// A window's bar in the usage popover: `size.progress.height`, fully rounded, on the progress track with a 1 px border in
+/// `border`, filled from the left to the percentage left (clamped at 100) in `fill`.
+pub fn usage_bar(percent: f32, fill: Color, border: Color, palette: &Palette) -> Div {
     div()
         .relative()
         .w_full()
@@ -422,7 +454,7 @@ pub fn usage_bar(percent: f32, fill: Color, palette: &Palette) -> Div {
         .overflow_hidden()
         .bg(palette.progress.track)
         .border_1()
-        .border_color(palette.border.subtle)
+        .border_color(border)
         .child(
             div()
                 .absolute()
@@ -455,14 +487,15 @@ mod tests {
     }
 
     #[test]
-    fn the_warning_and_limit_thresholds_are_inclusive() {
-        assert_eq!(usage_level(0.0), UsageLevel::Normal);
-        assert_eq!(usage_level(79.9), UsageLevel::Normal);
-        assert_eq!(usage_level(80.0), UsageLevel::Warn);
-        assert_eq!(usage_level(94.9), UsageLevel::Warn);
-        assert_eq!(usage_level(95.0), UsageLevel::Limit);
-        assert_eq!(usage_level(120.0), UsageLevel::Limit);
-        assert_eq!(usage_level(f32::NAN), UsageLevel::Normal);
+    fn the_warning_and_limit_thresholds_are_inclusive_on_what_is_left() {
+        assert_eq!(usage_level(100.0), UsageLevel::Normal);
+        assert_eq!(usage_level(20.1), UsageLevel::Normal);
+        assert_eq!(usage_level(20.0), UsageLevel::Warn);
+        assert_eq!(usage_level(5.1), UsageLevel::Warn);
+        assert_eq!(usage_level(5.0), UsageLevel::Limit);
+        assert_eq!(usage_level(0.0), UsageLevel::Limit);
+        assert_eq!(usage_level(150.0), UsageLevel::Normal);
+        assert_eq!(usage_level(f32::NAN), UsageLevel::Limit);
     }
 
     #[test]
@@ -507,42 +540,50 @@ mod tests {
     }
 
     #[test]
-    fn a_rise_across_a_threshold_is_announced_once() {
+    fn a_fall_in_what_is_left_across_a_threshold_is_announced_once() {
         assert_eq!(crossed_threshold(None, 50.0), None);
-        assert_eq!(crossed_threshold(Some(70.0), 85.0), Some(UsageLevel::Warn));
-        assert_eq!(crossed_threshold(Some(79.0), 80.0), Some(UsageLevel::Warn));
-        assert_eq!(crossed_threshold(Some(85.0), 90.0), None);
-        assert_eq!(crossed_threshold(Some(90.0), 96.0), Some(UsageLevel::Limit));
-        assert_eq!(crossed_threshold(Some(96.0), 85.0), None);
+        assert_eq!(crossed_threshold(Some(30.0), 18.0), Some(UsageLevel::Warn));
+        assert_eq!(crossed_threshold(Some(25.0), 20.0), Some(UsageLevel::Warn));
+        assert_eq!(crossed_threshold(Some(18.0), 12.0), None);
+        assert_eq!(crossed_threshold(Some(12.0), 4.0), Some(UsageLevel::Limit));
+        assert_eq!(crossed_threshold(Some(4.0), 12.0), None);
         assert_eq!(
-            announcement(UsageLevel::Warn).as_deref(),
-            Some("Usage at 80 percent")
+            announcement("Claude", UsageLevel::Warn, 19.0).as_deref(),
+            Some("Claude usage: 20 percent left")
         );
         assert_eq!(
-            announcement(UsageLevel::Limit).as_deref(),
-            Some("Usage at 95 percent")
+            announcement("Claude", UsageLevel::Limit, 3.0).as_deref(),
+            Some("Claude usage: 5 percent left")
         );
-        assert_eq!(announcement(UsageLevel::Normal), None);
+        assert_eq!(
+            announcement("Claude", UsageLevel::Limit, 0.0).as_deref(),
+            Some("Claude usage: limit reached")
+        );
+        assert_eq!(announcement("Claude", UsageLevel::Normal, 50.0), None);
     }
 
     #[test]
-    fn the_name_carries_the_numbers_and_the_copy_of_each_state() {
+    fn the_name_carries_the_percent_left_and_the_copy_of_each_state() {
         assert_eq!(
-            usage_name("Claude", UsageReading::Percent(62.4), Some("2 days"), None),
-            "Claude usage 62 percent, resets in 2 days"
+            usage_name("Claude", UsageReading::Percent(38.4), Some("2 days"), None),
+            "Claude usage 38 percent left, resets in 2 days"
         );
         assert_eq!(
             usage_name(
                 "Claude",
-                UsageReading::Percent(62.0),
+                UsageReading::Percent(38.0),
                 None,
                 Some("5 min ago")
             ),
-            "Claude usage 62 percent, last known 5 min ago"
+            "Claude usage 38 percent left, last known 5 min ago"
+        );
+        assert_eq!(
+            usage_name("Claude", UsageReading::Percent(0.0), None, None),
+            "Claude usage 0 percent left"
         );
         assert_eq!(
             usage_name("Claude", UsageReading::Percent(150.0), None, None),
-            "Claude usage 100 percent"
+            "Claude usage 100 percent left"
         );
         assert_eq!(
             usage_name("Claude", UsageReading::Loading, None, None),
@@ -553,17 +594,21 @@ mod tests {
             "Usage not reported"
         );
         assert_eq!(
+            usage_name("Claude", UsageReading::TokensOnly, None, None),
+            "Claude usage: limit not reported"
+        );
+        assert_eq!(
             usage_name("Claude", UsageReading::Unavailable, None, None),
             "Usage unavailable"
         );
         assert_eq!(
             usage_name(
                 "Claude",
-                UsageReading::Failed { last: Some(62.0) },
+                UsageReading::Failed { last: Some(38.0) },
                 None,
                 None
             ),
-            "Usage could not be read, last value 62 percent"
+            "Usage could not be read, last value 38 percent left"
         );
         assert_eq!(
             usage_name("Claude", UsageReading::Failed { last: None }, None, None),
@@ -572,21 +617,31 @@ mod tests {
     }
 
     #[test]
-    fn the_arc_starts_at_twelve_and_spans_the_percentage() {
+    fn the_arc_starts_at_twelve_and_spans_the_percentage_left() {
         let palette = Palette::DARK;
         let slot = UsageSlot::default();
         let half = arc_for(UsageReading::Percent(50.0), false, slot, &palette, 0.0)
-            .expect("50 percent draws an arc");
+            .expect("50 percent left draws an arc");
         assert_eq!(half.start, 0.0);
         assert_close(half.sweep, 180.0);
         let full = arc_for(UsageReading::Percent(150.0), false, slot, &palette, 0.0)
-            .expect("over 100 percent draws a full arc");
+            .expect("over 100 percent clamps to a full arc");
         assert_close(full.sweep, 360.0);
-        assert_eq!(full.color, palette.usage.ring_limit);
+        assert_eq!(full.color, slot.color(&palette));
         assert_eq!(
             arc_for(UsageReading::Percent(0.0), false, slot, &palette, 0.0),
             None
         );
+        let kept = arc_for(
+            UsageReading::Failed { last: Some(38.0) },
+            false,
+            slot,
+            &palette,
+            0.0,
+        )
+        .expect("a kept value draws its last arc");
+        assert_close(kept.sweep, 136.8);
+        assert_eq!(kept.color, slot.color(&palette));
     }
 
     #[test]
@@ -626,7 +681,9 @@ mod tests {
         for reading in [
             UsageReading::NotReported,
             UsageReading::Unavailable,
-            UsageReading::Failed { last: Some(62.0) },
+            UsageReading::TokensOnly,
+            UsageReading::SignedOut,
+            UsageReading::Failed { last: None },
         ] {
             assert_eq!(
                 arc_for(reading, false, slot, &palette, 0.0),
@@ -637,21 +694,30 @@ mod tests {
     }
 
     #[test]
-    fn corner_dots_mark_thresholds_and_failures_but_not_stale_values() {
+    fn corner_dots_mark_thresholds_and_failures_but_not_stale_or_token_only_values() {
         assert_eq!(corner_dot(UsageReading::Percent(62.0), false), None);
         assert_eq!(
-            corner_dot(UsageReading::Percent(85.0), false),
+            corner_dot(UsageReading::Percent(15.0), false),
             Some(CornerDot::Warn)
         );
         assert_eq!(
-            corner_dot(UsageReading::Percent(97.0), false),
+            corner_dot(UsageReading::Percent(3.0), false),
+            Some(CornerDot::Limit)
+        );
+        assert_eq!(
+            corner_dot(UsageReading::Percent(0.0), false),
             Some(CornerDot::Limit)
         );
         assert_eq!(
             corner_dot(UsageReading::Failed { last: None }, false),
             Some(CornerDot::Danger)
         );
-        assert_eq!(corner_dot(UsageReading::Percent(97.0), true), None);
+        assert_eq!(
+            corner_dot(UsageReading::Failed { last: Some(38.0) }, false),
+            Some(CornerDot::Danger)
+        );
+        assert_eq!(corner_dot(UsageReading::TokensOnly, false), None);
+        assert_eq!(corner_dot(UsageReading::Percent(3.0), true), None);
     }
 
     #[test]
@@ -659,6 +725,18 @@ mod tests {
         let (left, top) = dot_origin();
         assert_close(left, 21.0);
         assert_close(top, 5.0);
+    }
+
+    #[test]
+    fn a_tokens_only_name_carries_its_counts_and_that_the_limit_is_not_reported() {
+        assert_eq!(
+            tokens_only_name("Claude", "297k tokens this week"),
+            "Claude usage: 297k tokens this week, limit not reported"
+        );
+        assert_eq!(
+            usage_name("Claude", UsageReading::TokensOnly, None, None),
+            "Claude usage: limit not reported"
+        );
     }
 }
 
@@ -690,5 +768,19 @@ mod a11y_tests {
         })
         .expect("reported");
         assert_eq!(node.numeric_value(), None);
+    }
+
+    #[gpui::test]
+    fn a_tokens_only_ring_is_named_with_its_counts(cx: &mut TestAppContext) {
+        let node = root(cx, |window, cx| {
+            reported(
+                UsageRing::new(AgentKind::Claude, UsageReading::TokensOnly)
+                    .tokens("297k tokens this week")
+                    .render(window, cx),
+            )
+        })
+        .expect("reported");
+        let expected = "Claude usage: 297k tokens this week, limit not reported";
+        assert!(node.label().is_some_and(|label| label == expected));
     }
 }
