@@ -18,6 +18,7 @@ pub mod delegation_tree;
 pub mod dialog;
 pub mod diff_view;
 pub mod empty_state;
+pub mod field_trigger;
 pub mod error_state;
 pub mod extension_card;
 pub mod extension_manager_row;
