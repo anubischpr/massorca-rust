@@ -138,9 +138,11 @@ Artboard: `sh-usage-popover`, cases "Antigravity: 5-hour, weekly and a named buc
 Each agent's ring and bars take that agent's own colour, the same source the effort bars of the model picker use, so an agent reads the same everywhere. The colour carries no state. State is carried by the dots, the popover glyphs and the limit colour.
 
 **Source, in this order:**
+Where the colours come from: the ring knows its account's kind id (`AccountUsage.kind`) and looks up the same per-kind `AgentBrand` map the effort bars use. The ring's own host comes first, with its installed package and then its catalogue listing; the local catalogue is the fallback, for a kind that host does not list. No wire change is needed.
+
 1. **Declared brand colours.** These are the agent package's `listing.banner.colors` (first and second), the values the effort bars use (the desktop's `AgentBrand`): Claude #D97757 and #B5532F, Codex #4B5563 and #9CA3AF, Antigravity #4285F4 and #34A853, Gentle Shell #FF2E8A and #FF8CC2. The ring and the bars use one solid colour, never the gradient: a 2 px arc cannot carry a gradient legibly, and GPUI draws the arc as one stroked path. Per theme, the colour is the first of the two declared colours that has at least 3:1 on both `surface.frame` (the ring) and `surface.overlay` (the bars). V12's floor applies. When neither passes, the first colour is fitted: its OKLCH lightness moves in steps of 0.01, darker in the light theme and lighter in the dark theme, keeping hue and chroma, until both ratios pass. An agent that declares one colour uses it, fitted if needed.
 2. **A colour derived from the icon**, for an agent that declares none. It is computed once per icon asset, so every build gets the same colour:
-   - Rasterise the icon at 64 x 64 and drop pixels with alpha below 0.5.
+   - A PNG mark (Antigravity, Gentle Shell): decode it with the `image` crate, scale it to 64 x 64 and drop pixels with alpha below 0.5. An SVG mark is not rasterised: its literal `fill` and `stroke` colours are read from the SVG text, each weighted by how many times it occurs, and `none` and `currentColor` are ignored. An SVG drawn only in `currentColor` has no colour of its own, so it falls to step 3.
    - Convert the rest to OKLCH, and drop pixels with chroma below 0.06 (greys, black, white).
    - Sort the remaining pixels into 12 hue bins of 30 degrees, starting at 0. Each pixel weighs its chroma.
    - Take the heaviest bin; ties go to the lower bin.
