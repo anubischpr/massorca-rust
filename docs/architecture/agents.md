@@ -1133,7 +1133,28 @@ breach.
   written through. A state file that cannot be repaired (not a JSON object, over its cap, a link) is left as it is;
   the check reports `needs_sign_in` and a launch is refused with `agent.credentials_invalid` naming the file, so the
   check and the session never disagree. Existing accounts are repaired this way without a new import.
-- Only `claude` declares a rule. Folder trust prompts are out of scope.
+- Only `claude` declares a rule. Folder trust at a session's start is in the next section.
+
+## Folder trust at session start (decision 0099, amended 2026-11-28)
+
+`core-agents::folder_trust`, called by `Agents::start_session_as` under `credentials::lock_homes`, after the run's account
+home is resolved and before the program starts. On an account home of a kind whose `credentials.home_env` is
+`CLAUDE_CONFIG_DIR` (Claude Code: `projects["<folder>"].hasTrustDialogAccepted` in `.claude.json`) or `CODEX_HOME` (Codex:
+`[projects."<folder>"]` with `trust_level = "trusted"` in `config.toml`), the session's exact workspace folder is recorded
+as trusted in that store. Forks and delegated children are included; a resume writes nothing. The session notes
+`Folder trusted for <kind name>`, or `Folder not trusted for <kind name>: <reason>`, and starts anyway. A store that is a
+link, over 64 MiB, does not parse, changed while it was read, or marks the folder otherwise is left as it is.
+
+Two kinds of session stay untrusted. Trusting them needs the owner's decision T1 (`docs/design/pending-owner-review.md`):
+
+- A session with no account. `resolve_home` gives no home to a kind that has never had an account, so the run keeps the
+  vendor's usual home, which is the person's own. Its note is `Folder not trusted for <kind name>: no MassOrca account home`.
+- Every Antigravity session. `kinds/antigravity.json` declares neither `credentials` nor `accounts`, so no account home can
+  exist: an import refuses a kind with no declared files. The store is selected in code by kind id
+  (`folder_trust::Store::of`) and is never written. It is `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json`,
+  the person's own file.
+
+Writing either store would edit the owner's own vendor files, which the ruling of 2026-11-29 forbids under option A of T1.
 
 ## Accounts (decision 0059)
 
