@@ -104,3 +104,70 @@ fn decode(data: &str) -> Option<Arc<Image>> {
     image::load_from_memory_with_format(&bytes, format).ok()?;
     Some(Arc::new(Image::from_bytes(listed, bytes)))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use massorca_ui::Appearance;
+
+    use super::*;
+
+    /// A single-ink mark, as the GitHub CLI and the massorca skill marks are: its paint is `currentColor`.
+    const SINGLE_INK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0z"/></svg>"##;
+    /// A full-colour mark: its paint is fixed, so it is drawn as listed.
+    const FULL_COLOUR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="#f05133" d="M8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0z"/></svg>"##;
+
+    fn key() -> ImageKey {
+        ImageKey {
+            host: HostTarget::Local.id(),
+            package: "acme.notes".to_owned(),
+            version: "1.0.0".to_owned(),
+            path: "logo.svg".to_owned(),
+        }
+    }
+
+    fn svg(text: &str) -> Arc<Image> {
+        Arc::new(Image::from_bytes(ImageFormat::Svg, text.as_bytes().to_vec()))
+    }
+
+    fn text_of(image: &Image) -> &str {
+        std::str::from_utf8(&image.bytes).expect("an SVG is text")
+    }
+
+    #[test]
+    fn a_single_ink_mark_takes_the_text_colour_of_each_theme() {
+        let dark = ink_of(&Theme::new(Appearance::Dark));
+        let light = ink_of(&Theme::new(Appearance::Light));
+        assert_eq!(dark, "#ececef", "the dark theme's text.primary");
+        assert_eq!(light, "#17171c", "the light theme's text.primary");
+        let mut cache = BTreeMap::new();
+        let in_dark = inked(&mut cache, &key(), svg(SINGLE_INK), &dark);
+        let in_light = inked(&mut cache, &key(), svg(SINGLE_INK), &light);
+        assert!(text_of(&in_dark).contains(dark.as_str()));
+        assert!(text_of(&in_light).contains(light.as_str()));
+        assert!(!text_of(&in_light).contains("currentColor"));
+    }
+
+    #[test]
+    fn a_theme_switch_does_not_serve_the_dark_image() {
+        let dark = ink_of(&Theme::new(Appearance::Dark));
+        let light = ink_of(&Theme::new(Appearance::Light));
+        let mut cache = BTreeMap::new();
+        let mark = svg(SINGLE_INK);
+        let in_dark = inked(&mut cache, &key(), mark.clone(), &dark);
+        let in_light = inked(&mut cache, &key(), mark, &light);
+        assert!(!Arc::ptr_eq(&in_dark, &in_light), "light draws its own image");
+        assert!(!text_of(&in_light).contains(dark.as_str()));
+    }
+
+    #[test]
+    fn a_full_colour_mark_keeps_its_bytes() {
+        let dark = ink_of(&Theme::new(Appearance::Dark));
+        let mut cache = BTreeMap::new();
+        let mark = svg(FULL_COLOUR);
+        let drawn = inked(&mut cache, &key(), mark.clone(), &dark);
+        assert!(Arc::ptr_eq(&drawn, &mark), "a full-colour mark is drawn as listed");
+        assert_eq!(drawn.bytes, FULL_COLOUR.as_bytes());
+    }
+}
