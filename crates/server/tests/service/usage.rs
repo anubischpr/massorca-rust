@@ -142,10 +142,12 @@ async fn readings_come_from_the_logs_are_cached_and_announced() {
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
     let mut events = client.subscribe_events().await.unwrap();
+    // The logs come first: the refresher's first sweep can land at any moment, and an account it sees before its log is
+    // there is cached as no data until the next fetch is due.
+    write_fixtures(home.path());
     insert_account(home.path(), "claude", CLAUDE, 1);
     insert_account(home.path(), "codex", CODEX, 2);
     insert_account(home.path(), "gentle-shell", OTHER, 3);
-    write_fixtures(home.path());
 
     let refreshed = call(&client, usage::REFRESH, &UsageParams::default()).await;
     changed(&mut events, &format!("claude/{CLAUDE}")).await;
@@ -268,8 +270,8 @@ async fn an_ok_reading_says_when_its_windows_were_read() {
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
-    insert_account(home.path(), "claude", CLAUDE, 1);
     write_fixtures(home.path());
+    insert_account(home.path(), "claude", CLAUDE, 1);
 
     let refreshed = call(&client, usage::REFRESH, &UsageParams::default()).await;
     let claude = &refreshed.accounts[0];
@@ -286,8 +288,8 @@ async fn removing_an_account_drops_its_reading_and_the_service_says_so() {
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
     let mut events = client.subscribe_events().await.unwrap();
-    insert_account(home.path(), "claude", CLAUDE, 1);
     write_fixtures(home.path());
+    insert_account(home.path(), "claude", CLAUDE, 1);
     call(&client, usage::REFRESH, &UsageParams::default()).await;
     changed(&mut events, &format!("claude/{CLAUDE}")).await;
 
