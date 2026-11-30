@@ -35,6 +35,9 @@ use crate::store_blocking;
 mod claude_api;
 mod codex_api;
 mod official;
+mod recovery;
+
+use recovery::{AuthMarks, Recovery};
 
 /// How often an account is read when its last read worked.
 const INTERVAL_MS: i64 = 60_000;
@@ -64,6 +67,8 @@ pub(crate) struct UsageBook {
 struct Entry {
     usage: AccountUsage,
     failures: u32,
+    /// What is known of the account's sign-in from its reads (see [`recovery`]).
+    auth: AuthMarks,
 }
 
 /// One read of an account: the windows a reader found, with the fields only a vendor endpoint reports.
@@ -101,6 +106,14 @@ enum Outcome {
         reason: String,
         logs: Result<Option<Reading>, String>,
     },
+    /// The sign-in expired or was refused while a live session of the account runs, which refreshes it; `logs` stands
+    /// in as for [`Outcome::EndpointFailed`]. Not a failure: read again on the usual cadence.
+    Refreshing {
+        logs: Result<Option<Reading>, String>,
+    },
+    /// The endpoint still refuses the sign-in after the account's CLI ran to refresh it: read as signed out, while the
+    /// account's own state stays the account check's.
+    SignInRefused,
 }
 
 impl From<Result<Option<Reading>, String>> for Outcome {
@@ -138,7 +151,7 @@ impl UsageBook {
         }
         let mut entries = self.entries();
         if let Some(entry) = entries.get_mut(&key)
-            && entry.usage.state != UsageState::SignedOut
+            && (entry.usage.state != UsageState::SignedOut || entry.auth.refused.is_some())
         {
             entry.usage.label.clone_from(&row.label);
             let mut answer = entry.usage.clone();
@@ -153,6 +166,7 @@ impl UsageBook {
             Entry {
                 usage: pending.clone(),
                 failures: 0,
+                auth: AuthMarks::default(),
             },
         );
         drop(entries);
@@ -170,7 +184,14 @@ impl UsageBook {
             ..AccountUsage::pending(&row.kind, &row.id, &row.label)
         };
         let changed = before.as_ref() != Some(&shown(&usage));
-        entries.insert(key, Entry { usage, failures: 0 });
+        entries.insert(
+            key,
+            Entry {
+                usage,
+                failures: 0,
+                auth: AuthMarks::default(),
+            },
+        );
         changed
     }
 
@@ -206,6 +227,21 @@ impl UsageBook {
         changed
     }
 
+    /// What is known of `key`'s sign-in from its reads.
+    fn marks(&self, key: &Key) -> AuthMarks {
+        self.entries()
+            .get(key)
+            .map(|entry| entry.auth)
+            .unwrap_or_default()
+    }
+
+    /// Keeps `marks` for `key`, when it has an entry; [`UsageBook::record`] clears them on a good read.
+    fn set_marks(&self, key: &Key, marks: AuthMarks) {
+        if let Some(entry) = self.entries().get_mut(key) {
+            entry.auth = marks;
+        }
+    }
+
     /// Whether `key` has no reading or its next fetch is due at `now`.
     fn due(&self, key: &Key, now: i64) -> bool {
         self.entries().get(key).is_none_or(|entry| {
@@ -215,11 +251,12 @@ impl UsageBook {
     }
 
     /// Whether a fetch of `key` at `now` is skipped: another ran within `gap`, or the last read failed and its backoff has
-    /// not run out. A signed-in account whose entry still says `signed_out` is never skipped.
+    /// not run out. A signed-in account whose entry still says `signed_out` is never skipped, unless its usage read it
+    /// signed out (its sign-in refused, see [`recovery`]).
     fn skips_fetch(&self, key: &Key, now: i64, gap: i64) -> bool {
         self.entries().get(key).is_some_and(|entry| {
             let usage = &entry.usage;
-            if usage.state == UsageState::SignedOut {
+            if usage.state == UsageState::SignedOut && entry.auth.refused.is_none() {
                 return false;
             }
             let recent = usage.fetched_at_ms.is_some_and(|at| now - at < gap);
@@ -236,6 +273,7 @@ impl UsageBook {
         let entry = entries.entry(key).or_insert_with(|| Entry {
             usage: AccountUsage::pending(&row.kind, &row.id, &row.label),
             failures: 0,
+            auth: AuthMarks::default(),
         });
         let before = shown(&entry.usage);
         let usage = &mut entry.usage;
@@ -257,6 +295,7 @@ impl UsageBook {
                 usage.windows_read_at_ms = (usage.state == UsageState::Ok).then_some(now);
                 usage.error = None;
                 entry.failures = 0;
+                entry.auth = AuthMarks::default();
             }
             Outcome::Failed(error) => {
                 // The last good windows stay while they are within their ACC-15 limit, as of when they were read.
@@ -270,29 +309,49 @@ impl UsageBook {
             Outcome::EndpointFailed { reason, logs } => {
                 usage.state = UsageState::Error;
                 usage.error = Some(reason);
-                // The last good endpoint reading stays within its limit; past it, or without one, the logs stand in.
-                let kept = usage.source == UsageSource::OfficialApi
-                    && !usage.windows.is_empty()
-                    && !expired(usage, now);
-                if !kept {
-                    match logs {
-                        Ok(Some(reading)) => {
-                            show(usage, reading);
-                            usage.windows_read_at_ms = (!usage.windows.is_empty()).then_some(now);
-                        }
-                        Ok(None) => {
-                            drop_reading(usage);
-                            usage.source = UsageSource::LocalLogs;
-                        }
-                        Err(_) if expired(usage, now) => drop_reading(usage),
-                        Err(_) => {}
-                    }
-                }
+                stand_in(usage, logs, now);
                 entry.failures = entry.failures.saturating_add(1);
+            }
+            Outcome::Refreshing { logs } => {
+                // Not a failure: the live session refreshes the sign-in, and the next cycle reads again.
+                usage.state = UsageState::Refreshing;
+                usage.error = None;
+                stand_in(usage, logs, now);
+                entry.failures = 0;
+            }
+            Outcome::SignInRefused => {
+                usage.state = UsageState::SignedOut;
+                usage.error = None;
+                drop_reading(usage);
+                // Each later read is a file read only: the refused token is never sent again (see [`recovery`]).
+                entry.failures = 0;
             }
         }
         entry.usage.next_fetch_at_ms = Some(now + wait_ms(entry.failures));
         before != shown(&entry.usage)
+    }
+}
+
+/// Keeps the last good endpoint reading within its limit after a read that gave none; past it, or without one, the
+/// logs stand in.
+fn stand_in(usage: &mut AccountUsage, logs: Result<Option<Reading>, String>, now: i64) {
+    let kept = usage.source == UsageSource::OfficialApi
+        && !usage.windows.is_empty()
+        && !expired(usage, now);
+    if kept {
+        return;
+    }
+    match logs {
+        Ok(Some(reading)) => {
+            show(usage, reading);
+            usage.windows_read_at_ms = (!usage.windows.is_empty()).then_some(now);
+        }
+        Ok(None) => {
+            drop_reading(usage);
+            usage.source = UsageSource::LocalLogs;
+        }
+        Err(_) if expired(usage, now) => drop_reading(usage),
+        Err(_) => {}
     }
 }
 
@@ -331,7 +390,7 @@ fn shown(usage: &AccountUsage) -> AccountUsage {
 /// Whether an error is past the limit of the windows it keeps (ACC-15): 30 minutes after their read, or 24 hours when they
 /// show the limit reached. Only an error keeps windows past their read; an `ok` reading is read again on its cadence.
 fn expired(usage: &AccountUsage, now: i64) -> bool {
-    usage.state == UsageState::Error
+    matches!(usage.state, UsageState::Error | UsageState::Refreshing)
         && usage.windows_read_at_ms.is_some_and(|read| {
             let limit = if usage.windows.iter().any(|window| window.limited) {
                 KEPT_LIMITED_MS
@@ -454,31 +513,70 @@ async fn fetch(state: &AppState, row: &AgentAccountRow, gap: i64) {
     let account = row.id.clone();
     let agents = state.agents.clone();
     let work = state.activity.enter();
-    let outcome = tokio::task::spawn_blocking(move || {
+    let marks = state.usage.marks(&key);
+    let (outcome, marks) = tokio::task::spawn_blocking(move || {
         let _work = work;
         let Some(home) = home else {
-            return Outcome::Failed("the account id is not valid".to_owned());
+            return (
+                Outcome::Failed("the account id is not valid".to_owned()),
+                marks,
+            );
         };
         // The error names its kind only: never a path or file contents.
-        let logs = || {
+        let mut logs = || {
             usage::read(&kind, &home, now_ms())
                 .map(|reading| reading.map(Reading::from))
                 .map_err(|error| format!("the account's logs could not be read: {}", error.kind()))
         };
-        // The vendor endpoint first, for a kind that has one; its failure falls back to the logs.
-        match official::read(&agents, &kind, &account) {
-            None => Outcome::from(logs()),
-            Some(Ok(reading)) => Outcome::Read(Some(reading)),
-            Some(Err(reason)) => Outcome::EndpointFailed {
-                reason,
-                logs: logs(),
+        // The vendor endpoint first, for a kind that has one; its failure falls back to the logs, and a sign-in it
+        // will not take is recovered as the account's own CLI would (decision 0056, amendment of 2026-11-30).
+        let first = official::read(&agents, &kind, &account, marks.refused, now_ms());
+        recovery::settle(
+            first,
+            marks,
+            Recovery {
+                live: &|| agents.account_in_live_session(&account),
+                refresh: &mut || refresh_sign_in(&agents, &kind, &account),
+                read_again: &mut |refused| {
+                    official::read(&agents, &kind, &account, refused, now_ms())
+                },
+                logs: &mut logs,
             },
-        }
+        )
     })
     .await
-    .unwrap_or_else(|_| Outcome::Failed("the usage read did not finish".to_owned()));
+    .unwrap_or_else(|_| {
+        (
+            Outcome::Failed("the usage read did not finish".to_owned()),
+            marks,
+        )
+    });
+    state.usage.set_marks(&key, marks);
     if state.usage.record(row, outcome, now_ms()) {
         publish(state, format!("{}/{}", row.kind, row.id));
+    }
+}
+
+/// Runs the delegated refresh of `account` (decision 0056, amendment of 2026-11-30); `Ok` once its run completed. Only
+/// the kind and whether it ran are logged, at debug.
+fn refresh_sign_in(
+    agents: &massorca_core_agents::Agents,
+    kind: &str,
+    account: &str,
+) -> Result<(), ()> {
+    match agents.refresh_usage_credential(kind, account) {
+        Ok(refreshed) => {
+            tracing::debug!(
+                kind,
+                ?refreshed,
+                "a delegated sign-in refresh ran for usage"
+            );
+            Ok(())
+        }
+        Err(error) => {
+            tracing::debug!(kind, %error, "no delegated sign-in refresh ran for usage");
+            Err(())
+        }
     }
 }
 
@@ -547,8 +645,8 @@ mod tests {
     use massorca_protocol::methods::usage::{UsageSource, UsageState, UsageWindow, WindowKind};
 
     use super::{
-        INTERVAL_MS, KEPT_LIMITED_MS, KEPT_MS, MAX_BACKOFF_MS, MIN_GAP_MS, Outcome, Reading,
-        UsageBook, wait_ms,
+        AuthMarks, INTERVAL_MS, KEPT_LIMITED_MS, KEPT_MS, MAX_BACKOFF_MS, MIN_GAP_MS, Outcome,
+        Reading, UsageBook, wait_ms,
     };
 
     const MINUTE: i64 = 60_000;
@@ -807,6 +905,64 @@ mod tests {
         );
         book.record(&account(), failure(), READ_AT + KEPT_MS + 1);
         assert_eq!(book.snapshot(&account(), READ_AT + KEPT_MS + 1).plan, None);
+    }
+
+    #[test]
+    fn refreshing_keeps_the_last_good_windows_without_an_error_or_a_backoff() {
+        let book = UsageBook::default();
+        book.record(&account(), official(40.0), READ_AT);
+        let later = READ_AT + 1_000;
+        book.record(
+            &account(),
+            Outcome::Refreshing {
+                logs: read(70.0, false),
+            },
+            later,
+        );
+        let shown = book.snapshot(&account(), later);
+        assert_eq!(shown.state, UsageState::Refreshing);
+        assert_eq!(shown.error, None);
+        assert_eq!(shown.windows[0].used_percent, Some(40.0), "kept per A103");
+        assert_eq!(shown.windows_read_at_ms, Some(READ_AT));
+        assert_eq!(
+            shown.next_fetch_at_ms,
+            Some(later + INTERVAL_MS),
+            "the next cycle, no backoff"
+        );
+        // Past the limit of the kept windows, they go, as an error's do.
+        let past = READ_AT + KEPT_MS + 1;
+        assert!(book.snapshot(&account(), past).windows.is_empty());
+    }
+
+    #[test]
+    fn a_refused_sign_in_reads_signed_out_and_stays_so_without_touching_the_account() {
+        let book = UsageBook::default();
+        let signed_in = row("signed_in");
+        book.record(&signed_in, official(40.0), READ_AT);
+        book.set_marks(
+            &key(),
+            AuthMarks {
+                refused: Some(massorca_core_agents::account_credential::Fingerprint::of(
+                    b"fake",
+                )),
+                refreshed: None,
+            },
+        );
+        book.record(&signed_in, Outcome::SignInRefused, READ_AT + 1);
+        let shown = book.snapshot(&signed_in, READ_AT + 2);
+        assert_eq!(shown.state, UsageState::SignedOut, "not reset to pending");
+        assert!(shown.windows.is_empty());
+        assert_eq!(shown.error, None);
+        assert_eq!(shown.next_fetch_at_ms, Some(READ_AT + 1 + INTERVAL_MS));
+        assert!(
+            book.skips_fetch(&key(), READ_AT + 2, MIN_GAP_MS),
+            "within the gap"
+        );
+        assert!(!book.skips_fetch(&key(), READ_AT + 1 + MIN_GAP_MS, MIN_GAP_MS));
+        // A good read, once the credential changed, clears it all.
+        book.record(&signed_in, official(10.0), READ_AT + 3);
+        assert_eq!(book.marks(&key()), AuthMarks::default());
+        assert_eq!(book.snapshot(&signed_in, READ_AT + 3).state, UsageState::Ok);
     }
 
     #[test]
