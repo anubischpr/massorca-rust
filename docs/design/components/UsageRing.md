@@ -4,7 +4,7 @@
 
 A 32 px circular meter that shows one agent provider's usage, with the provider's mark inside it. On desktop it sits in the Activity rail and opens a usage popover. On Android it sits on the host card as a read-only meter.
 
-Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104, A106 (2026-11-29).
+Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104, A106 (2026-11-29), A114 (2026-11-30).
 
 ## Anatomy
 
@@ -40,6 +40,7 @@ The mark never changes colour. State is carried by the track, the arc, the dot a
 | Tokens only | track only, no arc, no dot | Windows came back with token counts but no percentage (A106). Name: "Claude usage: 297k tokens this week, limit not reported". |
 | Signed out | track only; mark unchanged | Name: "Claude signed out". |
 | Error | track and the last arc, plus a `size.indicator.dot` (6 px) dot in `status.danger.solid`; mark unchanged. Once the last value is older than the ACC-15 cache limit (30 min, 24 h for rate-limited data), track only plus the dot (A103) | Name keeps the last value while it is kept: "Usage could not be read, last value 38 percent left"; after it is dropped: "Usage could not be read". |
+| Refreshing sign-in | track and the last arc in the colour it was read with (slot, `usage.ring.warn` or `usage.ring.limit`, with the warning or limit dot when the last value had one); no danger dot; mark unchanged. Once the last value is older than the ACC-15 cache limit, track only, no dot (A114) | The stored access token expired and the agent's CLI is refreshing its sign-in. Name: "Claude usage 38 percent left, refreshing sign-in"; after the value is dropped: "Claude refreshing sign-in". |
 | Long content | N/A | Used at or above 100 percent, or a window the vendor marks `limited`, is 0 percent left: no arc, and the limit dot shows (A106). |
 | Disconnected host | arc in `text.tertiary`; mark unchanged | Name adds the age: "last known 5 min ago". Android host card. |
 
@@ -68,9 +69,10 @@ Popover states:
 | Unavailable | Header, then "Usage unavailable" in `body-sm` `text.secondary` and the reason when the provider gives one. No bars. Footer without "Checked". |
 | Tokens only (A106) | Signed in, and windows came back with token counts but no percentage (the owner's Claude account: "5-hour: 0 tokens", "Weekly: 297k tokens"). The ring is track only, with no dot. The popover shows a tokens-only block per window ("5-hour window" "0 tokens", "Weekly window" "297k tokens") and the note "Limits were not reported, so only token counts show.". A successful read, so the footer shows "Checked 1 min ago". |
 | Not reported (empty) | Signed in, but no window came back, or none carries a percentage or a token count. The ring is track only and the popover says "Usage not reported. Claude did not return any usage window for this account." in `body-sm` `text.secondary`. This is a successful read, so the footer shows "Checked 1 min ago" (A103). |
-| Signed out | The account has no usable sign-in (pv96 failure kinds missing credentials, stale token). Ring: track only. Popover: "Signed out. Sign in to Claude on This PC to see usage." and the footer link becomes "Open accounts" (D-AC-01). Ring name: "Claude signed out". |
+| Signed out | The account has no usable sign-in (pv96 failure kinds missing credentials, and a second 401 after a completed sign-in refresh, A114). Ring: track only. Popover: "Signed out. Sign in to Claude on This PC to see usage." and the footer link becomes "Open accounts" (D-AC-01). Ring name: "Claude signed out". |
 | Warning | A window with 20 percent or less left (80 percent or more used): its bar and the ring arc in `usage.ring.warn`, plus the warning dot on the ring. |
 | Error | While the last good values are no older than the ACC-15 cache limit (30 min, 24 h for rate-limited data): those values with their bars, then a row with octagon-alert 12 px, `space.1` gap, and "Could not read usage. Showing the last value." in `body-sm` `status.danger.fg`; footer "Checked 12 min ago" shows the age of the last good read. Past the limit the values are dropped: no bars, the row reads "Could not read usage.", and the footer has no "Checked" (A103). The core keeps the last good windows and their read time for this. |
+| Refreshing sign-in (A114) | The stored access token expired and the agent's CLI is refreshing its sign-in. There are two cases with the same look: a live session of that account exists and its own CLI rotates the credentials, so the service waits and reads again; or no session is live and the service starts the vendor CLI in the background once to rotate them. This is neither Error nor Signed out, and no copy promises a time. While the last good values are no older than the ACC-15 cache limit, they show with their bars in the colours they were read with. Below them is a row: a spinner arc at `size.icon.xs` (12 px) in `text.secondary`, turning at `duration.spinner` with `ease.linear`, then a `space.1` gap and "Refreshing sign-in. Showing the last value." in `body-sm` `text.secondary`. The footer shows "Checked 12 min ago", the age of the last good read. Past the limit there are no bars, the row reads "Refreshing sign-in." and the footer has no "Checked". When the refresh completes, the core reads usage again and the new values replace the old ones. If that read gets a second 401, the state becomes Signed out (footer link "Open accounts"), which drops the values. Any other failure (network, server) becomes Error, which keeps the last values under A103. These are usage states only: a 401 never changes the account's own state on D-AC-01. Disconnected host wins over this state, because nothing about the host is known then. |
 | Disconnected host | The last values; bar fills in `text.tertiary`; footer "Last known state, 5 min ago". |
 | Over the limit | Used at or above 100 percent, or the vendor marks the window `limited`: the bar has no fill and its track border is `usage.ring.limit`; the trailing text reads "Limit reached" in `body-strong` `status.danger.fg`; the ring has no arc and shows the limit dot (A106). |
 
@@ -83,6 +85,7 @@ Refresh (A104). The footer's "Refresh usage" button calls `usage.refresh` for th
 | Loading (no value yet) | Shown in its loading state, disabled. |
 | Signed out | Hidden; the footer link is "Open accounts". |
 | Disconnected host | Shown and disabled; tooltip "Host disconnected". |
+| Refreshing sign-in (A114) | Shown and disabled, with the normal icon (not the loading state: the CLI is refreshing the sign-in, `usage.refresh` is not running); tooltip "Refreshing sign-in". The footer link stays "Open usage page". |
 
 Tab order in the popover: Refresh usage, then the footer link. Enter or Space on the ring still moves focus to the link.
 
@@ -111,7 +114,7 @@ Opening and closing (A102):
 Other:
 
 - Motion: the popover fades and moves 4 px over `duration.fast` with `ease.enter`. A changed value sweeps the arc and the bar over `duration.base` with `ease.standard`. Loading turns at `duration.spinner` with `ease.linear`. Reduced motion: the popover appears instantly and values change instantly; the loading spinner keeps turning (4.7).
-- Accessibility: the ring has role `progressbar`, value 0 to 100 as the percentage left, with the name carrying the numbers: "Claude usage 38 percent left, resets in 2 days" (A106). The popover is a dialog named "Claude usage"; each bar is a `progressbar` whose value is the percentage left, named "5-hour window 38 percent left, resets in 2 hours 10 minutes"; a tokens-only block is plain text named "Weekly window 297k tokens, limit not reported". Announce only when a threshold (20 or 5 percent left) is crossed, as a polite status.
+- Accessibility: the ring has role `progressbar`, value 0 to 100 as the percentage left, with the name carrying the numbers: "Claude usage 38 percent left, resets in 2 days" (A106). The popover is a dialog named "Claude usage"; each bar is a `progressbar` whose value is the percentage left, named "5-hour window 38 percent left, resets in 2 hours 10 minutes"; a tokens-only block is plain text named "Weekly window 297k tokens, limit not reported". Announce only when a threshold (20 or 5 percent left) is crossed, as a polite status. Entering Refreshing sign-in is not announced; when that refresh fails into Signed out, announce "Claude signed out" as a polite status (A114).
 - Responsive: fixed size.
 - Extensions: an extension may ask for a usage slot through the model picker (contribution point 12). It cannot choose a colour; the core assigns slots 1 to 6 in order of first use.
 
@@ -134,8 +137,8 @@ Desktop: an interactive rail item with a popover, and the full view at D-AC-06. 
 - Name: "Claude usage 38 percent left, resets in 2 days"; tokens only: "Claude usage: 297k tokens this week, limit not reported".
 - Popover title: "Claude usage" (the provider's name). Window labels: "5-hour window", "Weekly window". Values: "38% left", "Limit reached", "297k tokens" (A106). Reset lines: "Resets in 2 h 10 min", "Resets Monday 09:00". Footer: "Checked 1 min ago", "Open usage page".
 - The plan name shows only when the provider reports it.
-- Unavailable: "Usage unavailable". Empty: "Usage not reported". Tokens only: "Limits were not reported, so only token counts show.". Error: "Usage could not be read. Last value 38 percent left"; in the popover "Could not read usage. Showing the last value."
-- Threshold announcements: "Claude usage: 20 percent left", "Claude usage: 5 percent left", "Claude usage: limit reached".
+- Unavailable: "Usage unavailable". Empty: "Usage not reported". Tokens only: "Limits were not reported, so only token counts show.". Error: "Usage could not be read. Last value 38 percent left"; in the popover "Could not read usage. Showing the last value." Refreshing sign-in (A114): names "Claude usage 38 percent left, refreshing sign-in" and "Claude refreshing sign-in"; popover "Refreshing sign-in. Showing the last value." and "Refreshing sign-in."; Refresh tooltip "Refreshing sign-in"
+- Threshold announcements: "Claude usage: 20 percent left", "Claude usage: 5 percent left", "Claude usage: limit reached". Failed sign-in refresh: "Claude signed out".
 
 ## Token gaps and open points
 
