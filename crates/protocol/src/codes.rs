@@ -183,6 +183,12 @@ pub const AUTH_REQUIRED: &str = "auth.required";
 /// The client certificate belongs to no paired device.
 pub const AUTH_UNKNOWN_DEVICE: &str = "auth.unknown_device";
 pub const AUTH_DEVICE_REVOKED: &str = "auth.device_revoked";
+/// A local `hello.auth` named an agent run whose token does not match a live run of that session (decision 0191).
+pub const AUTH_RUN_TOKEN_INVALID: &str = "auth.run_token_invalid";
+/// An agent run asked for something outside its own project (decision 0191); `data` names what it may use instead.
+pub const PERMISSION_RUN_SCOPE: &str = "permission.run_scope";
+/// `agent.delegate` from an agent run's connection without the parent run's token (decision 0191).
+pub const AGENT_DELEGATE_TOKEN_REQUIRED: &str = "agent.delegate_token_required";
 /// A wrong, unknown or already used pairing secret.
 pub const PAIRING_INVALID: &str = "pairing.invalid";
 pub const PAIRING_EXPIRED: &str = "pairing.expired";

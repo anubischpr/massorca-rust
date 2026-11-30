@@ -28,6 +28,7 @@ use massorca_core_workspace::{DelegatedChildren, RemovalWaivers, Workspaces};
 
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
+use crate::features::agents::on_agents;
 use crate::features::workspace_domain::{blocking, for_mutation, publish, shared};
 use crate::features::{workspace_archive, workspace_setup, workspace_startup_agent};
 use crate::owner::Owner;
@@ -142,6 +143,16 @@ async fn create(ctx: RequestCtx, params: WorkspaceCreateParams) -> Result<Worksp
                 "request id {request_id:?} starts with {TASK_WORKTREE_REQUEST_PREFIX:?}, which only a team task's start uses"
             ),
         ));
+    }
+    // The run guard keeps an agent run's new workspace in its project; its startup agent takes no bypass mode either
+    // (decision 0191).
+    if let Some(agent) = params.startup_agent.clone()
+        && ctx.principal.run().is_some()
+    {
+        on_agents(&ctx, move |agents| {
+            agents.refuse_requested_bypass(&agent.kind, agent.permission_mode.as_deref())
+        })
+        .await?;
     }
     let no_setup = params.no_setup;
     // A request that the agent start would refuse creates nothing (decision 0175).

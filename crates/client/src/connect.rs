@@ -31,7 +31,7 @@ pub(crate) async fn connect(
         let stream = establish(profile, name.clone(), &options).await?;
         ensure_trusted_endpoint(&stream)?;
         let mut io = transport::spawn_local(stream);
-        let exchanged = handshake::exchange(&mut io, &options.client, None).await;
+        let exchanged = handshake::exchange(&mut io, &options.client, options.auth.clone()).await;
         if exchanged.is_err() {
             io.abort();
         }
