@@ -19,9 +19,9 @@ use crate::icon::{Icon, IconName, IconSize};
 use crate::style::FocusRing;
 use crate::theme::{ActiveTheme, TextStyled, box_shadows};
 use crate::tokens::{
-    LAYOUT_CONVERSATION_READING, RADIUS_FULL, RADIUS_XL, SIZE_CONTROL_COMPACT,
-    SIZE_CONTROL_DEFAULT, SIZE_ICON_XS, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
-    TYPE_CAPTION, TYPE_CHAT, TYPE_LABEL,
+    DURATION_TOOLTIP_DELAY, LAYOUT_CONVERSATION_READING, RADIUS_FULL, RADIUS_XL,
+    SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_ICON_XS, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+    TYPE_BODY_SM, TYPE_CAPTION, TYPE_CHAT, TYPE_LABEL,
 };
 
 const CHIP_NAME_MAX: usize = 24;
@@ -752,6 +752,7 @@ pub(super) fn error_row(
                         .min_w_0()
                         .debug_selector(|| "composer-error-text".into())
                         .line_clamp(3)
+                        .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
                         .tooltip(tooltip_view(Tooltip::new(full.clone())))
                         .child(full.clone()),
                 ),
