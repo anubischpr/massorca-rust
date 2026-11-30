@@ -12,7 +12,7 @@ use crate::components::popover::{OverlayLayer, TriggerBounds};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::style::FocusRing;
 use crate::theme::{ActiveTheme, TextStyled};
-use crate::tokens::{SPACE_1, SPACE_2, TYPE_BODY, TYPE_CAPTION, TYPE_MONO};
+use crate::tokens::{SPACE_1, TYPE_BODY, TYPE_CAPTION, TYPE_MONO};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, InteractiveElement,
@@ -472,7 +472,9 @@ mod element_tests {
 
     impl Render for Harness {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().p(px(SPACE_2)).children(self.select.clone())
+            div()
+                .p(px(crate::tokens::SPACE_2))
+                .children(self.select.clone())
         }
     }
 
