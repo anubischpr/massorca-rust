@@ -6,9 +6,9 @@ use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{AgentListParams, AgentSession};
 use massorca_protocol::methods::terminals::Terminal;
 use massorca_protocol::methods::workspaces::{
-    BaseRefresh, Workspace, WorkspaceCreateParams, WorkspaceCurrentParams, WorkspaceListParams,
-    WorkspaceRef, WorkspaceRemoveParams, WorkspaceRenameParams, WorkspaceRunsStopped,
-    WorkspaceSetup, WorkspaceUpdateParams,
+    BaseRefresh, StartupAgentOutcome, Workspace, WorkspaceCreateParams, WorkspaceCurrentParams,
+    WorkspaceListParams, WorkspaceRef, WorkspaceRemoveParams, WorkspaceRenameParams,
+    WorkspaceRunsStopped, WorkspaceSetup, WorkspaceStartupAgent, WorkspaceUpdateParams,
 };
 use serde_json::json;
 
@@ -33,7 +33,7 @@ pub async fn execute(
     let paths = PathRules::for_target(target);
     match command {
         WorkspaceCommand::Create(args) => {
-            let params = create_params(args, paths)?;
+            let params = create_params(*args, paths)?;
             let created = client.workspace_create(&params).await?;
             let mut lines = vec![workspace_text::workspace_line(&created, "created")];
             if let Some(BaseRefresh::Failed { reason }) = &created.base_refresh {
@@ -42,6 +42,7 @@ pub async fn execute(
                 ));
             }
             lines.extend(setup_lines(created.setup.as_ref()));
+            lines.extend(startup_agent_lines(created.startup_agent.as_ref()));
             output.success(&created, &lines);
         }
         WorkspaceCommand::List(args) => {
@@ -207,6 +208,16 @@ fn create_params(
         .as_deref()
         .map(|path| paths.path(path))
         .transpose()?;
+    let startup_agent = args.agent.map(|kind| WorkspaceStartupAgent {
+        kind,
+        prompt: args.prompt,
+        chat: args.chat,
+        account: args.account,
+        model: args.model,
+        permission_mode: args.mode,
+        effort: args.effort,
+        fast: args.fast.then_some(true),
+    });
     Ok(WorkspaceCreateParams {
         in_place: args.in_place,
         project: paths.selector(&args.project)?,
@@ -220,7 +231,32 @@ fn create_params(
         no_setup: args.no_setup,
         unique_name: args.unique,
         name_generated: args.name_generated,
+        startup_agent,
     })
+}
+
+/// What the create did with its startup agent: the session it started and how to watch it, or why it did not start.
+/// The workspace exists either way, so the create still succeeds.
+fn startup_agent_lines(outcome: Option<&StartupAgentOutcome>) -> Vec<String> {
+    match outcome {
+        None => Vec::new(),
+        Some(StartupAgentOutcome::Started { session }) => {
+            let mut lines = vec![format!(
+                "agent started: session {} ({})",
+                session.id, session.kind
+            )];
+            if let Some(terminal) = &session.terminal_id {
+                lines.push(format!("watch it: massorca terminal attach {terminal}"));
+            }
+            lines
+        }
+        Some(StartupAgentOutcome::NotStarted { code, message }) => {
+            vec![format!("agent did not start ({code}): {message}")]
+        }
+        Some(StartupAgentOutcome::Unknown) => {
+            vec!["agent: an outcome this client does not know".to_owned()]
+        }
+    }
 }
 
 /// What the create did with the setup script, and how to watch it run.

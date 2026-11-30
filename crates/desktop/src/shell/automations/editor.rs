@@ -29,6 +29,11 @@ pub(in crate::shell) struct AutomationEditor {
     workspace: Entity<SelectView>,
     /// Whether the host offers destinations; without it the picker is replaced by a note and none is sent.
     supported: bool,
+    /// Whether the service offers launch options (`automation-launch/1`); without it the fields are replaced by a note.
+    launch_supported: bool,
+    extra_args: Entity<TextField>,
+    /// The session choice: fresh for each run, or reuse of the previous session (an existing workspace only).
+    reuse: Entity<SelectView>,
     /// The destination and project the editor opened with: a destination left as it was is not sent on an edit.
     original_destination: FormDestination,
     original_project: String,
@@ -50,6 +55,7 @@ impl AutomationEditor {
         automation: Option<&Automation>,
         workspaces: &[(String, String)],
         supported: bool,
+        launch_supported: bool,
         cx: &mut Context<Shell>,
     ) -> Self {
         let form = automation.map_or_else(AutomationForm::starting, AutomationForm::of);
@@ -85,6 +91,20 @@ impl AutomationEditor {
                     .selected(workspace_index)
             }),
             supported,
+            launch_supported,
+            extra_args: text_field(
+                cx,
+                "Extra arguments",
+                "--model sonnet --effort high",
+                &form.extra_args,
+            ),
+            reuse: cx.new(|cx| {
+                SelectView::new(
+                    ["Fresh session for each run", "Reuse the previous session"],
+                    cx,
+                )
+                .selected(Some(usize::from(form.reuse_session)))
+            }),
             original_destination: form.destination.clone(),
             original_project: form.project.clone(),
             base_branch: text_field(
@@ -171,8 +191,16 @@ impl AutomationEditor {
             zone: self.zone.read(cx).text().to_owned(),
             destination,
             destination_supported: self.supported,
+            extra_args: self.extra_args.read(cx).text().to_owned(),
+            reuse_session: self.reuse.read(cx).selected_index() == Some(1),
+            launch_supported: self.launch_supported,
             destination_edited: edited,
         }
+    }
+
+    /// Whether the destination picker names an existing workspace, the only destination reuse applies to.
+    pub(in crate::shell) fn destination_is_workspace(&self, cx: &App) -> bool {
+        self.destination.read(cx).selected_index() == Some(2)
     }
 
     fn first_field(&self) -> Entity<TextField> {
@@ -206,6 +234,24 @@ pub(in crate::shell) fn editor_dialog(
             div()
                 .text_style(TYPE_BODY_SM)
                 .child("This host predates automation destinations, so runs use the project's own place. Update the host to choose one."),
+        )
+    };
+    let body = if editor.launch_supported {
+        let body = body.child(editor.extra_args.clone());
+        if editor.destination_is_workspace(cx) {
+            body.child(editor.reuse.clone())
+        } else {
+            body.child(
+                div()
+                    .text_style(TYPE_BODY_SM)
+                    .child("Session reuse needs an existing workspace destination."),
+            )
+        }
+    } else {
+        body.child(
+            div()
+                .text_style(TYPE_BODY_SM)
+                .child("This host predates automation launch options, so runs use the agent's own arguments and a fresh session."),
         )
     };
     let body = body

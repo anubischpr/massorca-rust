@@ -82,12 +82,13 @@ pub(super) fn usage_ring(
     let hover = shell.clone();
     let hover_later = shell.clone();
     let link = focus.link.clone();
+    // A tracked handle ignores the element's own tab_stop, so the stop is set on the handle (main's rail does the same).
+    let ring_focus = focus.ring.clone().tab_stop(focus.tab_stop);
     let mut trigger = div()
         .id(SharedString::from(format!("rail-usage-{position}")))
         .debug_selector(move || format!("rail-usage-{position}"))
         .group("rail-item")
-        .track_focus(focus.ring)
-        .tab_stop(focus.tab_stop)
+        .track_focus(&ring_focus)
         .focus_ring(theme)
         .role(Role::Button)
         .aria_label(name)
@@ -211,6 +212,13 @@ fn usage_popover_body(
         UsageStatus::Unavailable | UsageStatus::NeedsNewerService => {
             body.child(usage_text("Usage unavailable".to_owned(), theme))
         }
+        UsageStatus::SignedOut => body.child(usage_text(
+            format!(
+                "Signed out. Sign in to {} on This PC to see usage.",
+                kind.label()
+            ),
+            theme,
+        )),
         UsageStatus::Failed => body.child(error_row(theme)),
         UsageStatus::Percent(_) => body.children(windows_section(usage, position, &palette, theme)),
     };
@@ -222,15 +230,17 @@ fn usage_popover_body(
         UsageStatus::Loading
         | UsageStatus::Unavailable
         | UsageStatus::NeedsNewerService
+        | UsageStatus::SignedOut
         | UsageStatus::Failed => None,
     };
+    // Signed out sends the person to the accounts page instead of the usage page (A102).
+    let link_label = if usage.status == UsageStatus::SignedOut {
+        "Open accounts"
+    } else {
+        "Open usage page"
+    };
     body.child(popover_footer(
-        checked,
-        "Open usage page",
-        position,
-        link,
-        shell,
-        theme,
+        checked, link_label, position, link, shell, theme,
     ))
 }
 
@@ -372,6 +382,7 @@ fn popover_footer(
     theme: &Theme,
 ) -> impl IntoElement {
     let leave = shell.clone();
+    let link_focus = link.clone().tab_stop(true);
     div()
         .flex()
         .items_center()
@@ -392,8 +403,7 @@ fn popover_footer(
             div()
                 .id(SharedString::from(format!("usage-link-{position}")))
                 .debug_selector(|| "usage-link".to_owned())
-                .track_focus(link)
-                .tab_stop(true)
+                .track_focus(&link_focus)
                 .flex_none()
                 .text_style(TYPE_BODY_SM)
                 .text_color(theme.palette.accent.fg)
@@ -432,6 +442,7 @@ fn usage_reading(status: UsageStatus) -> UsageReading {
         UsageStatus::Loading => UsageReading::Loading,
         UsageStatus::NotReported => UsageReading::NotReported,
         UsageStatus::Unavailable | UsageStatus::NeedsNewerService => UsageReading::Unavailable,
+        UsageStatus::SignedOut => UsageReading::SignedOut,
         UsageStatus::Failed => UsageReading::Failed { last: None },
     }
 }

@@ -65,6 +65,8 @@ fn start(profile: &Profile, args: &RunArgs) -> Result<Started, CliError> {
         );
     }
     let runtime = Builder::new_multi_thread().enable_all().build()?;
+    // The host renders its bundled skills with the command reference of this build.
+    massorca_core_extensions::skills::set_command_reference(&crate::skill_guide::skill_reference());
     let config = ServiceConfig {
         profile: profile.clone(),
         server_name: "massorca".to_owned(),

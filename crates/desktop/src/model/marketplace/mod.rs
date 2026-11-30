@@ -3,6 +3,7 @@
 
 mod accounts;
 mod agent_links;
+mod bundled_skills;
 mod catalogue;
 mod extension_items;
 mod extension_refusals;
@@ -15,6 +16,7 @@ mod installed_offers;
 mod item_images;
 mod item_page;
 mod package_problem;
+mod program_reinstall;
 mod program_update;
 mod remove_review;
 mod rollback_review;
@@ -33,6 +35,7 @@ pub use accounts::{
     connection_rows, import_outcome, import_update_sentence, terminal_sign_in,
 };
 pub use agent_links::{AgentLink, installed_agent_links};
+pub use bundled_skills::{BundledAction, BundledRow, bundled_review_sentence, bundled_rows};
 pub use catalogue::{count_line, counts, heading, intro, listed, no_match_text, status_word};
 pub use extension_items::risk_word;
 pub use extension_refusals::extension_refusal_text;
@@ -56,6 +59,9 @@ pub use item_page::{
 };
 pub use package_problem::{
     PackageAction, ProblemAlert, ProblemTone, package_refusal, problem_alert,
+};
+pub use program_reinstall::{
+    program_reinstall_details, program_reinstall_outcome, reinstallable_program,
 };
 pub use program_update::{
     ItemMenuId, item_menu, program_update_details, program_update_outcome, updatable_program,

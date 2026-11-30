@@ -130,6 +130,8 @@ pub enum UsageStatus {
     NotReported,
     /// The usage cannot be had.
     Unavailable,
+    /// The account has no usable sign-in: track only, named "Claude signed out", and the popover asks it to sign in.
+    SignedOut,
     /// The reading failed and the service dropped the last values (ACC-15): the error row alone, and a danger dot.
     Failed,
     /// The service does not report usage (`usage/1`), so it needs a newer MassOrca.
@@ -144,6 +146,7 @@ impl UsageStatus {
             Self::Loading => None,
             Self::NotReported => Some("Usage not reported".into()),
             Self::Unavailable => Some("Usage unavailable".into()),
+            Self::SignedOut => Some("Signed out".into()),
             Self::Failed => Some("Usage could not be read".into()),
             Self::NeedsNewerService => Some("Usage unavailable".into()),
         }

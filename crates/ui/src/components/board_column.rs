@@ -68,7 +68,7 @@ impl BoardCard {
         Self {
             id: id.into(),
             title: title.into(),
-            focus,
+            focus: focus.tab_stop(true),
             bot: None,
             unassigned: false,
             status: None,
@@ -230,7 +230,6 @@ impl RenderOnce for BoardCard {
         let mut card = div()
             .id(self.id.clone())
             .track_focus(&self.focus)
-            .tab_stop(true)
             .focus_ring(&theme)
             .role(Role::ListItem)
             .aria_label(self.title.clone())

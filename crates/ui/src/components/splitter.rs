@@ -250,7 +250,7 @@ impl RenderOnce for Splitter {
             let state = state.read(cx);
             (state.focus.clone(), state.press)
         };
-        let focus = self.focus.clone().unwrap_or(own_focus);
+        let focus = self.focus.clone().unwrap_or(own_focus).tab_stop(true);
         let model = self.model;
         let on_change = self.on_change.clone();
         let pressed = press.is_some() || self.preview == Some(SplitterPreview::Pressed);
@@ -269,7 +269,6 @@ impl RenderOnce for Splitter {
         let mut line = div()
             .id((self.id.clone(), "line"))
             .track_focus(&focus)
-            .tab_stop(true)
             .role(Role::Splitter)
             .aria_label(format!("Resize {}", self.region))
             .aria_orientation(Orientation::Vertical)

@@ -19,10 +19,11 @@ use crate::context::AppState;
 use crate::features::teams::{blocking_state, store_error};
 use crate::shutdown::ShutdownSignal;
 
-use super::completion::{follow_runs, settle_forgotten, settle_session};
+use super::completion::{follow_runs, reported_since, settle_forgotten, settle_session};
 use super::definition::compile;
 use super::destination::{Refusal, refusal};
 use super::launch::{RUN_REQUEST_PREFIX, dispatch};
+use super::launch_options::session_refusal;
 use super::runs::{TRIGGER_SCHEDULE, missed_run, placed_run, prune, publish};
 
 /// How often the host checks for due automations (AUTO-03).
@@ -116,6 +117,24 @@ fn reattach(store: &Store, agents: &Agents, started_at: i64) -> Result<Vec<Strin
         };
         ended.extend(settled);
     }
+    // A reusing run stopped after its prompt was recorded. It is attached when the agent reported activity since, so the
+    // prompt reached it; otherwise it stays dispatching and the start settles it as interrupted (AUTO-06).
+    for (run, session, recorded_at) in store
+        .reuse_intents_dispatching(started_at)
+        .map_err(store_error)?
+    {
+        match agents.show(&session) {
+            Ok(view) if reported_since(&view, recorded_at) => {
+                store
+                    .mark_automation_run_dispatched(&run, &session, &view.workspace_id, now_ms())
+                    .map_err(store_error)?;
+                ended.extend(settle_session(store, &view)?);
+            }
+            Ok(_) => {}
+            Err(error) if error.code == codes::AGENT_NOT_FOUND => {}
+            Err(error) => return Err(ErrorBody::from(error)),
+        }
+    }
     Ok(ended)
 }
 
@@ -127,7 +146,10 @@ async fn check(state: &Arc<AppState>) {
         tick(
             store,
             now,
-            &mut |automation| refusal(&workspaces, automation),
+            &mut |automation| {
+                refusal(&workspaces, automation)
+                    .or_else(|| session_refusal(store, agents, automation))
+            },
             &mut |automation, run| dispatch(store, agents, &workspaces, automation, run),
         )
     })

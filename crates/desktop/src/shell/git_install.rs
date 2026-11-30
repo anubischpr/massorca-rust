@@ -224,7 +224,8 @@ pub(super) fn dialog(shell: &Shell, weak: &WeakEntity<Shell>, cx: &App) -> Optio
             }
         }
         Some(ReviewOutcome::Add { body: text, .. })
-        | Some(ReviewOutcome::Update { sentence: text, .. }) => {
+        | Some(ReviewOutcome::Update { sentence: text, .. })
+        | Some(ReviewOutcome::Reinstall { sentence: text, .. }) => {
             body = body.child(sentence(text));
         }
     }

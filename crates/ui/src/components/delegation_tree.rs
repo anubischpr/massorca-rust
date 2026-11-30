@@ -945,7 +945,7 @@ impl RenderOnce for DelegationTree {
         let p = theme.palette;
         let id = self.id.clone();
         let state = window.use_keyed_state(id.clone(), cx, |_, cx| TreeUi {
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             scroll: ScrollHandle::new(),
             open: true,
             cursor: 0,
@@ -1038,7 +1038,6 @@ impl RenderOnce for DelegationTree {
                 .role(Role::Tree)
                 .aria_label("Delegation")
                 .track_focus(&focus)
-                .tab_stop(true)
                 .focus_ring(&theme)
                 .track_scroll(&scroll)
                 .flex()

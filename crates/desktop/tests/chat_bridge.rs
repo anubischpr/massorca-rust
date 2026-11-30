@@ -257,6 +257,7 @@ async fn a_chat_started_through_the_bridge_streams_answers_an_approval_and_inter
         .expect("the project is added");
     let workspace = handle
         .create_workspace(WorkspaceCreateParams {
+            startup_agent: None,
             in_place: false,
             project: project.id,
             ..base_workspace_create_params()
@@ -268,6 +269,7 @@ async fn a_chat_started_through_the_bridge_streams_answers_an_approval_and_inter
     let started = handle
         .start_session(
             AgentStartParams {
+                account: None,
                 workspace: Some(workspace.id),
                 kind: "fakeclaude".to_owned(),
                 prompt: Some("say hello".to_owned()),
@@ -436,6 +438,7 @@ fn base_agent_prompt_params() -> massorca_protocol::methods::agents::AgentPrompt
 /// Every `AgentStartParams` field at its usual value; tests override the fields they vary.
 fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartParams {
     massorca_protocol::methods::agents::AgentStartParams {
+        account: None,
         workspace: None,
         kind: "fake".to_owned(),
         prompt: None,
@@ -456,6 +459,7 @@ fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartPa
 /// Every `WorkspaceCreateParams` field at its usual value; tests override the fields they vary.
 fn base_workspace_create_params() -> massorca_protocol::methods::workspaces::WorkspaceCreateParams {
     massorca_protocol::methods::workspaces::WorkspaceCreateParams {
+        startup_agent: None,
         project: String::new(),
         name: "main".to_owned(),
         branch: None,
