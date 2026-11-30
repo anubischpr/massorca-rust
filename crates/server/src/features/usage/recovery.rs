@@ -21,19 +21,45 @@ use super::{Outcome, Reading};
 pub(super) struct AuthMarks {
     /// A token the endpoint refused, or that had expired: never sent again.
     pub(super) refused: Option<Fingerprint>,
-    /// The token a delegated refresh ran for, and whether the run completed: one run per token at most.
-    pub(super) refreshed: Option<(Fingerprint, bool)>,
+    /// The token a delegated refresh ran for, and how its run ended: one run per token at most.
+    pub(super) refreshed: Option<(Fingerprint, RunEnd)>,
+}
+
+/// How a delegated refresh's run ended, as the marks keep it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunEnd {
+    /// The CLI was handed its usage command: a token still refused after it is refused by the vendor.
+    Completed,
+    /// The CLI could not be started.
+    NotStarted,
+    /// The CLI never showed its input prompt, so it was handed nothing.
+    PromptNotFound,
+}
+
+/// How a delegated refresh that ran ended, as the caller reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ran {
+    /// The CLI was handed its usage command (rotated or not).
+    Completed,
+    /// The CLI never showed its input prompt.
+    PromptNotFound,
+    /// A session launch on the account stopped it: that session refreshes the credential.
+    Stopped,
 }
 
 /// The error of an account whose sign-in expired when its CLI could not be started to refresh it.
 pub(super) const NOT_REFRESHED: &str =
     "the account's sign-in expired, and its agent could not be started to refresh it";
 
-/// How a read recovers: whether a live session uses the account, the delegated refresh (`Ok` once its run completed),
+/// The error of an account whose sign-in expired when its CLI ran but never showed its input prompt, so it could not be
+/// asked to refresh it. Distinct from a refusal (state `signed_out`): nothing was asked. It names no screen text.
+pub(super) const PROMPT_NOT_FOUND: &str = "the account's sign-in expired, and its agent ran to refresh it but never showed its input prompt";
+
+/// How a read recovers: whether a live session uses the account, the delegated refresh (`Ok` once its run ended),
 /// the endpoint read again with the token it must not send, and the local logs.
 pub(super) struct Recovery<'a> {
     pub(super) live: &'a dyn Fn() -> bool,
-    pub(super) refresh: &'a mut dyn FnMut() -> Result<(), ()>,
+    pub(super) refresh: &'a mut dyn FnMut() -> Result<Ran, ()>,
     pub(super) read_again:
         &'a mut dyn FnMut(Option<Fingerprint>) -> Option<Result<Reading, Failure>>,
     pub(super) logs: &'a mut dyn FnMut() -> Result<Option<Reading>, String>,
@@ -66,22 +92,42 @@ pub(super) fn settle(
             kept,
         );
     }
+    let failed = |reason: &str, with: Recovery<'_>| {
+        let logs = (with.logs)();
+        Outcome::EndpointFailed {
+            reason: reason.to_owned(),
+            logs,
+        }
+    };
     match marks.refreshed {
-        Some((ran_for, true)) if ran_for == fingerprint => return (Outcome::SignInRefused, kept),
-        Some((ran_for, false)) if ran_for == fingerprint => {
-            let logs = (with.logs)();
-            let reason = NOT_REFRESHED.to_owned();
-            return (Outcome::EndpointFailed { reason, logs }, kept);
+        Some((ran_for, end)) if ran_for == fingerprint => {
+            let outcome = match end {
+                RunEnd::Completed => Outcome::SignInRefused,
+                RunEnd::NotStarted => failed(NOT_REFRESHED, with),
+                RunEnd::PromptNotFound => failed(PROMPT_NOT_FOUND, with),
+            };
+            return (outcome, kept);
         }
         _ => {}
     }
-    if (with.refresh)().is_err() {
-        kept.refreshed = Some((fingerprint, false));
-        let logs = (with.logs)();
-        let reason = NOT_REFRESHED.to_owned();
-        return (Outcome::EndpointFailed { reason, logs }, kept);
+    match (with.refresh)() {
+        Err(()) => {
+            kept.refreshed = Some((fingerprint, RunEnd::NotStarted));
+            return (failed(NOT_REFRESHED, with), kept);
+        }
+        Ok(Ran::PromptNotFound) => {
+            kept.refreshed = Some((fingerprint, RunEnd::PromptNotFound));
+            return (failed(PROMPT_NOT_FOUND, with), kept);
+        }
+        // A launch won: its session refreshes the credential. Neither signed out nor a refused token: the marks are as
+        // they were, and the next cycle reads again.
+        Ok(Ran::Stopped) => {
+            let logs = (with.logs)();
+            return (Outcome::Refreshing { logs }, marks);
+        }
+        Ok(Ran::Completed) => {}
     }
-    kept.refreshed = Some((fingerprint, true));
+    kept.refreshed = Some((fingerprint, RunEnd::Completed));
     match (with.read_again)(Some(fingerprint)) {
         Some(Ok(reading)) => (Outcome::Read(Some(reading)), AuthMarks::default()),
         // Refused after a run that completed, rotated or not: signed out, until the credential changes.
@@ -89,7 +135,7 @@ pub(super) fn settle(
             Outcome::SignInRefused,
             AuthMarks {
                 refused: Some(fingerprint),
-                refreshed: Some((fingerprint, true)),
+                refreshed: Some((fingerprint, RunEnd::Completed)),
             },
         ),
         Some(Err(Failure::Other(reason))) => {

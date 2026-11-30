@@ -33,7 +33,8 @@ fn refused(name: &str) -> Option<Result<Reading, Failure>> {
 /// A fake world: whether a live session runs, what the delegated refresh does, and what the endpoint answers next.
 struct Fake {
     live: bool,
-    refresh_starts: bool,
+    /// How the delegated refresh ends: `Err` when it cannot start.
+    run: Result<Ran, ()>,
     answers: RefCell<VecDeque<Option<Result<Reading, Failure>>>>,
     refreshes: Cell<u32>,
     /// The token each read again was told not to send.
@@ -44,7 +45,7 @@ impl Fake {
     fn new(live: bool, answers: Vec<Option<Result<Reading, Failure>>>) -> Self {
         Self {
             live,
-            refresh_starts: true,
+            run: Ok(Ran::Completed),
             answers: RefCell::new(answers.into()),
             refreshes: Cell::new(0),
             not_sent: RefCell::new(Vec::new()),
@@ -59,7 +60,7 @@ impl Fake {
         let live = || self.live;
         let mut refresh = || {
             self.refreshes.set(self.refreshes.get() + 1);
-            if self.refresh_starts { Ok(()) } else { Err(()) }
+            self.run
         };
         let mut read_again = |refused: Option<Fingerprint>| {
             self.not_sent.borrow_mut().push(refused);
@@ -139,13 +140,13 @@ fn a_refresh_that_rotates_to_a_token_still_refused_reads_signed_out() {
     let (outcome, marks) = fake.settle(refused("old"), AuthMarks::default());
     assert!(matches!(outcome, Outcome::SignInRefused), "{outcome:?}");
     assert_eq!(marks.refused, Some(token("rotated")));
-    assert_eq!(marks.refreshed, Some((token("rotated"), true)));
+    assert_eq!(marks.refreshed, Some((token("rotated"), RunEnd::Completed)));
 }
 
 #[test]
 fn a_refresh_that_cannot_start_is_an_error_and_is_not_retried_for_that_token() {
     let mut fake = Fake::new(false, Vec::new());
-    fake.refresh_starts = false;
+    fake.run = Err(());
     let (outcome, marks) = fake.settle(refused("old"), AuthMarks::default());
     let Outcome::EndpointFailed { reason, .. } = &outcome else {
         panic!("{outcome:?}");
@@ -180,4 +181,48 @@ fn a_5xx_is_an_endpoint_error_with_no_refresh() {
     );
     assert_eq!(kept, marks);
     assert_eq!(fake.refreshes.get(), 0);
+}
+
+#[test]
+fn a_run_that_never_found_the_prompt_says_so_and_is_not_a_refusal() {
+    let mut fake = Fake::new(false, Vec::new());
+    fake.run = Ok(Ran::PromptNotFound);
+    let (outcome, marks) = fake.settle(refused("old"), AuthMarks::default());
+    let Outcome::EndpointFailed { reason, .. } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(reason, PROMPT_NOT_FOUND);
+    assert_ne!(PROMPT_NOT_FOUND, NOT_REFRESHED);
+    assert!(
+        fake.not_sent.borrow().is_empty(),
+        "nothing was asked, so nothing is read again"
+    );
+    // The next cycle keeps the same text and starts no second run for the token.
+    let (outcome, _) = fake.settle(refused("old"), marks);
+    let Outcome::EndpointFailed { reason, .. } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(reason, PROMPT_NOT_FOUND);
+    assert_eq!(fake.refreshes.get(), 1);
+    // A run that did send the usage command and did not rotate is the refusal: signed out.
+    let refusing = Fake::new(false, vec![refused("old")]);
+    let (outcome, _) = refusing.settle(refused("old"), AuthMarks::default());
+    assert!(matches!(outcome, Outcome::SignInRefused), "{outcome:?}");
+}
+
+#[test]
+fn a_run_a_launch_stopped_leaves_the_marks_as_they_were() {
+    let mut fake = Fake::new(false, Vec::new());
+    fake.run = Ok(Ran::Stopped);
+    let before = AuthMarks::default();
+    let (outcome, marks) = fake.settle(refused("old"), before);
+    assert!(matches!(outcome, Outcome::Refreshing { .. }), "{outcome:?}");
+    assert_eq!(marks, before, "neither a refused token nor a run for it");
+    assert!(fake.not_sent.borrow().is_empty());
+    // The next cycle may run again, as the launched session may not have rotated it yet.
+    fake.run = Ok(Ran::Completed);
+    let again = Fake::new(false, vec![Some(Ok(reading()))]);
+    let (outcome, _) = again.settle(refused("old"), marks);
+    assert!(matches!(outcome, Outcome::Read(Some(_))), "{outcome:?}");
+    assert_eq!(again.refreshes.get(), 1);
 }
