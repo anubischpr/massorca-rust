@@ -2,6 +2,8 @@
 //! (D-SH-05). Values come from the status view model; the glyphs are the shell's own.
 
 use super::Shell;
+use super::change;
+use super::shortcut_list::{self, ShortcutList};
 use super::tooltip::tooltip;
 use super::zones::region_focus_ring;
 use crate::model::navigation::Mode;
@@ -14,6 +16,7 @@ use gpui::{
 use massorca_ui::components::agent_status::{
     AgentState as GlyphState, AgentStatus, AgentStatusSize,
 };
+use massorca_ui::components::popover::{Popover, PopoverPlacement, PopoverVariant, PopoverWidth};
 use massorca_ui::style::Surface;
 use massorca_ui::tokens::{
     Color, DURATION_TOOLTIP_DELAY, RADIUS_FULL, RADIUS_SM, SIZE_INDICATOR_DOT, SIZE_STATUSBAR,
@@ -33,6 +36,7 @@ pub(super) fn status_bar(
     mode: Mode,
     shell: &WeakEntity<Shell>,
     theme: &Theme,
+    shortcuts: &ShortcutList<'_>,
 ) -> Stateful<Div> {
     let bot_teams = mode == Mode::BotTeams;
     let secondary = theme.palette.text.secondary;
@@ -132,7 +136,56 @@ pub(super) fn status_bar(
     if visible.is_shown(StatusItem::Hosts) {
         bar = bar.child(hosts_item(status, service, bot_teams, theme));
     }
+    bar = bar.child(shortcut_item(shortcuts, shell, theme));
     bar
+}
+
+/// The Keyboard shortcuts item, last on the right: a keyboard glyph and no text. Its click opens the
+/// list above it, with the trailing edges aligned, and a second click closes it (A108).
+fn shortcut_item(list: &ShortcutList<'_>, shell: &WeakEntity<Shell>, theme: &Theme) -> AnyElement {
+    let secondary = theme.palette.text.secondary;
+    let primary = theme.palette.text.primary;
+    let fills = Surface::Canvas.fills(theme);
+    let toggle = shell.clone();
+    let dismiss = shell.clone();
+    let trigger = div()
+        .id("status-shortcuts")
+        .debug_selector(|| "status-shortcuts".to_owned())
+        .role(Role::Button)
+        .aria_label("Keyboard shortcuts")
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(SIZE_STATUSBAR))
+        .px(px(SPACE_1))
+        .rounded(px(RADIUS_SM))
+        .text_color(secondary)
+        .hover(move |style| style.bg(fills.hover).text_color(primary))
+        .active(move |style| style.bg(fills.pressed))
+        .cursor_pointer()
+        .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+        .tooltip(tooltip("Keyboard shortcuts"))
+        .on_click(move |_, _, cx| {
+            change(&toggle, cx, |shell| shell.model.toggle_shortcut_list());
+        })
+        .child(
+            Icon::new(IconName::Keyboard)
+                .size(IconSize::XSmall)
+                .color(secondary),
+        );
+    Popover::new("status-shortcut-list", trigger)
+        .open(list.open)
+        .variant(PopoverVariant::Picker)
+        .width(PopoverWidth::Large)
+        .placement(PopoverPlacement::AboveEnd)
+        .title("Keyboard shortcuts")
+        .on_dismiss(move |_, cx| {
+            change(&dismiss, cx, |shell| {
+                shell.model.close_shortcut_list();
+            });
+        })
+        .child(shortcut_list::body(list, shell, theme))
+        .into_any_element()
 }
 
 /// One status item: an optional glyph and a caption. Its hover fill sits on the Canvas.
