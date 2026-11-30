@@ -21,7 +21,21 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "existing_branch": { "type": "boolean" },
                     "refresh_base": { "type": "boolean" },
                     "path": { "type": "string" },
-                    "request_id": { "type": "string" }
+                    "request_id": { "type": "string" },
+                    "startup_agent": {
+                        "type": "object",
+                        "required": ["kind"],
+                        "properties": {
+                            "kind": { "type": "string" },
+                            "prompt": { "type": "string" },
+                            "chat": { "type": "boolean" },
+                            "account": { "type": "string" },
+                            "model": { "type": "string" },
+                            "permission_mode": { "type": "string" },
+                            "effort": { "type": "string" },
+                            "fast": { "type": "boolean" }
+                        }
+                    }
                 }
             }),
         ),

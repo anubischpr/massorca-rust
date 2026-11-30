@@ -415,11 +415,19 @@ fn row(
         RowBody::AddHost => (row, Some(add_host_button(id.clone(), frame))),
         RowBody::GitAvailability => {
             let key = frame.git.state.key();
-            let control = div()
+            let mut control = div()
                 .debug_selector(move || format!("settings-git-{key}"))
-                .child(value_box(frame.git.word.clone(), &theme))
-                .into_any_element();
-            (row.helper(frame.git.detail.clone()), Some(control))
+                .flex()
+                .items_center()
+                .gap(px(SPACE_2))
+                .child(value_box(frame.git.word.clone(), &theme));
+            if frame.git.install {
+                control = control.child(git_install_button(frame));
+            }
+            (
+                row.helper(frame.git.detail.clone()),
+                Some(control.into_any_element()),
+            )
         }
         RowBody::PairingLink => (
             row,
@@ -438,6 +446,20 @@ fn row(
 }
 
 /// The "Add host" button of its row: it opens the dialog on this page (D-HO-02).
+/// Install for this computer's Git, offered while the Git tool is missing or too old (GIT-31).
+fn git_install_button(frame: &SettingsFrame<'_>) -> AnyElement {
+    let shell = frame.shell.clone();
+    let button = Button::new(SharedString::from("settings-git-install-button"), "Install")
+        .variant(ButtonVariant::Secondary)
+        .on_click(move |_, cx| {
+            let _ = shell.update(cx, |shell, cx| shell.open_git_install(cx));
+        });
+    div()
+        .debug_selector(|| "settings-git-install".to_owned())
+        .child(button)
+        .into_any_element()
+}
+
 fn add_host_button(id: SharedString, frame: &SettingsFrame<'_>) -> AnyElement {
     let shell = frame.shell.clone();
     let button = Button::new(id, "Add host")

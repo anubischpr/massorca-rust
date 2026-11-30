@@ -4,7 +4,8 @@ use massorca_protocol::methods::extensions::{
     self, ExtensionAsset, ExtensionAssetParams, ExtensionEnabled, ExtensionInspectParams,
     ExtensionInstallParams, ExtensionInstalled, ExtensionItem, ExtensionList, ExtensionLog,
     ExtensionRef, ExtensionRemoveParams, ExtensionRemoved, ExtensionReview,
-    ExtensionRollbackParams, ExtensionSetEnabledParams, ExtensionUpdateParams, ProgramUpdateParams,
+    ExtensionRollbackParams, ExtensionSetEnabledParams, ExtensionUpdateParams,
+    ProgramReinstallParams, ProgramReinstallReview, ProgramReinstalled, ProgramUpdateParams,
     ProgramUpdateReview, ProgramUpdated,
 };
 
@@ -104,6 +105,30 @@ impl Client {
         params: &ProgramUpdateParams,
     ) -> Result<ProgramUpdated, ClientError> {
         self.call(extensions::PROGRAM_UPDATE, params).await
+    }
+
+    /// `extensions.program_reinstall_review`: what reinstalling a host program would run (decision 0155). Changes nothing.
+    pub async fn extension_program_reinstall_review(
+        &self,
+        id: &str,
+        program: &str,
+    ) -> Result<ProgramReinstallReview, ClientError> {
+        let params = ProgramReinstallParams {
+            id: id.to_owned(),
+            program: program.to_owned(),
+            consent: None,
+            agent_token: None,
+        };
+        self.call(extensions::PROGRAM_REINSTALL_REVIEW, &params)
+            .await
+    }
+
+    /// `extensions.program_reinstall`: runs the reviewed vendor commands of a host program the package installed.
+    pub async fn extension_program_reinstall(
+        &self,
+        params: &ProgramReinstallParams,
+    ) -> Result<ProgramReinstalled, ClientError> {
+        self.call(extensions::PROGRAM_REINSTALL, params).await
     }
 
     /// `extensions.log`: the recent runs of a package, oldest first.

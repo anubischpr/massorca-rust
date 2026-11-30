@@ -6,6 +6,7 @@ import { errorFromCode } from './ffi-error';
 import {
   FfiException,
   type AgentEvent,
+  type AgentSessionSummary,
   type BotSummary,
   type FfiError,
   type GitEvent,
@@ -46,6 +47,8 @@ export type FakeCall =
   | 'terminals'
   | 'gitStatus'
   | 'watchAgents'
+  | 'agentSessions'
+  | 'agentSession'
   | 'watchGit'
   | 'attachTerminal';
 
@@ -69,6 +72,7 @@ export interface FakeOptions {
   readonly bots?: readonly BotSummary[];
   readonly routines?: readonly RoutineSummary[];
   readonly routineRuns?: readonly RoutineRunSummary[];
+  readonly agentSessions?: readonly AgentSessionSummary[];
 }
 
 interface FakeState {
@@ -91,6 +95,8 @@ interface FakeState {
   readonly routines: RoutineSummary[];
   /** Newest first, as the host lists them. */
   readonly routineRuns: RoutineRunSummary[];
+  /** The agent sessions of the host, newest first; `agentSessions` filters them by workspace. */
+  readonly agentSessions: AgentSessionSummary[];
   /** Calls whose next run never answers, for the loading state. */
   readonly stalls: Set<FakeCall>;
   gitStatus: GitStatusSummary;
@@ -352,6 +358,19 @@ class FakeHost implements Host {
     return new FakeWatch(this.state.agentWatches.shift() ?? []);
   }
 
+  async agentSessions(workspace?: string): Promise<AgentSessionSummary[]> {
+    enter(this.state, 'agentSessions');
+    if (this.state.stalls.delete('agentSessions')) return new Promise<AgentSessionSummary[]>(() => undefined);
+    return this.state.agentSessions.filter((session) => workspace === undefined || session.workspaceId === workspace);
+  }
+
+  async agentSession(session: string): Promise<AgentSessionSummary> {
+    enter(this.state, 'agentSession');
+    const found = this.state.agentSessions.find((known) => known.id === session);
+    if (found === undefined) throw new FfiException({ tag: 'Remote', code: 'agent.not_found', message: `No agent session ${session}.` });
+    return found;
+  }
+
   async attachTerminal(terminal: string, cols: number, rows: number): Promise<TerminalView> {
     enter(this.state, 'attachTerminal');
     this.state.attaches.push({ terminal, cols, rows });
@@ -383,6 +402,7 @@ export class FakeMassOrca implements MassOrcaBinding {
       bots: options.bots ?? [],
       routines: [...(options.routines ?? [])],
       routineRuns: [...(options.routineRuns ?? [])],
+      agentSessions: [...(options.agentSessions ?? [])],
       stalls: new Set(),
       gitStatus: EMPTY_GIT_STATUS,
     };
@@ -406,6 +426,11 @@ export class FakeMassOrca implements MassOrcaBinding {
   /** The events of the next terminal view: it delivers them in order, then stays open until it is closed. */
   scriptTerminal(events: readonly TerminalEvent[]): void {
     this.state.terminalScripts.push([...events]);
+  }
+
+  /** The next `agentSessions` call never answers, so the list stays in its loading state. */
+  stallNextAgentSessions(): void {
+    this.state.stalls.add('agentSessions');
   }
 
   /** The next `teams` call never answers, so the list stays in its loading state. */

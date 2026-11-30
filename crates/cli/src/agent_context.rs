@@ -28,13 +28,17 @@ pub const LOCAL_COMMANDS: &[&str] = &[
     "host.remove",
     "host.route",
     "host.show",
+    "host.ssh-info",
     "host.status",
     "open",
+    "orchestration.coordinator-start",
+    "orchestration.coordinator-stop",
     "pair.accept",
     "profile.secure",
     "service.log.path",
     "service.run",
     "service.unit",
+    "skills.bundled.show",
 ];
 
 /// The document `agent-context` prints: every command, sorted by its typed form.

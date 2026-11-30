@@ -222,6 +222,78 @@ async fn the_claude_kind_declares_its_models_and_levels_to_the_store_and_the_pic
 }
 
 #[tokio::test]
+async fn a_kinds_listed_models_reach_the_store_after_its_declared_ones() {
+    let home = temp_home();
+    declare_listed_model_kind(home.path());
+    let service = start_service(home.path()).await;
+    let (bridge, mut updates, mut state) =
+        bridge_with_detected_kind(home.path(), "listed-fake").await;
+    fold_until(&mut updates, &mut state, "the listed model", |s| {
+        s.agent_kinds.iter().any(|kind| {
+            kind.id == "listed-fake"
+                && kind
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model.choices.iter().any(|choice| choice.id == "listed-x"))
+        })
+    })
+    .await;
+    let kind = state
+        .agent_kinds
+        .iter()
+        .find(|kind| kind.id == "listed-fake")
+        .expect("listed-fake is declared");
+    let choices = &kind
+        .model
+        .as_ref()
+        .expect("listed-fake declares models")
+        .choices;
+    let ids: Vec<&str> = choices.iter().map(|choice| choice.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["declared-a", "listed-x"],
+        "the listed model follows the declared one"
+    );
+    assert!(!choices[1].default, "a listed model is never the default");
+    drop(bridge);
+    stop_service(service).await;
+}
+
+#[tokio::test]
+async fn a_refresh_reads_a_kinds_models_again_through_the_bridge() {
+    let home = temp_home();
+    let counter = declare_counting_model_kind(home.path());
+    let service = start_service(home.path()).await;
+    let (bridge, mut updates, mut state) =
+        bridge_with_detected_kind(home.path(), "counting-fake").await;
+    fold_until(&mut updates, &mut state, "the first listing", |s| {
+        s.agent_kinds.iter().any(|kind| {
+            kind.id == "counting-fake"
+                && kind
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model.choices.iter().any(|choice| choice.id == "listed-x"))
+        })
+    })
+    .await;
+    let listings =
+        |path: &Path| std::fs::read_to_string(path).map_or(0, |text| text.lines().count());
+    assert_eq!(listings(&counter), 1, "the connect read the listing once");
+    bridge
+        .handle()
+        .refresh_agent_models("counting-fake".to_owned())
+        .await
+        .expect("the refresh is answered");
+    assert_eq!(
+        listings(&counter),
+        2,
+        "the refresh ran the listing again, past the cache"
+    );
+    drop(bridge);
+    stop_service(service).await;
+}
+
+#[tokio::test]
 async fn the_service_offers_agent_chat_and_the_bridge_reports_it() {
     let home = temp_home();
     let service = start_service(home.path()).await;
@@ -405,6 +477,47 @@ fn declare_resumable_model_kind(home: &Path) {
     std::fs::write(dir.join("model-fake.json"), kind).expect("the kind file");
 }
 
+/// Declares kind `listed-fake`: the shell again, with one declared model and a `model.discover` listing whose output is one
+/// `id<TAB>label` line, as a vendor CLI lists the models its account can use (decision 0166).
+fn declare_listed_model_kind(home: &Path) {
+    let dir = profile(home).dir().join("agents").join("kinds");
+    std::fs::create_dir_all(&dir).expect("the kinds folder");
+    let (program, args) = if cfg!(windows) {
+        ("cmd.exe", r#"["/c","echo listed-x\tListed X"]"#)
+    } else {
+        ("/bin/sh", r#"["-c","printf 'listed-x\tListed X\n'"]"#)
+    };
+    let kind = format!(
+        r#"{{"id":"listed-fake","name":"Listed fake agent","program":["{program}"],"model":{{"flag":"--model","choices":[{{"id":"declared-a","label":"Declared A","default":true}}],"discover":{{"args":{args},"format":"lines"}}}}}}"#
+    );
+    std::fs::write(dir.join("listed-fake.json"), kind).expect("the kind file");
+}
+
+/// Declares kind `counting-fake`: like `listed-fake`, but each listing appends a line to a counter file in the home, so a
+/// test can count the listings the service runs (decision 0166). Returns the counter's path.
+fn declare_counting_model_kind(home: &Path) -> std::path::PathBuf {
+    let dir = profile(home).dir().join("agents").join("kinds");
+    std::fs::create_dir_all(&dir).expect("the kinds folder");
+    let counter = home.join("counter.txt");
+    let counter_text = counter.to_string_lossy().replace('\\', "/");
+    let (program, args) = if cfg!(windows) {
+        (
+            "cmd.exe",
+            format!(r#"["/c","echo run>>{counter_text}& echo listed-x\tListed X"]"#),
+        )
+    } else {
+        (
+            "/bin/sh",
+            format!(r#"["-c","echo run >> {counter_text}; printf 'listed-x\tListed X\n'"]"#),
+        )
+    };
+    let kind = format!(
+        r#"{{"id":"counting-fake","name":"Counting fake agent","program":["{program}"],"model":{{"flag":"--model","choices":[{{"id":"declared-a","label":"Declared A","default":true}}],"discover":{{"args":{args},"format":"lines"}}}}}}"#
+    );
+    std::fs::write(dir.join("counting-fake.json"), kind).expect("the kind file");
+    counter
+}
+
 /// Folds the bridge's updates into `state`, as the store does, until `done` holds.
 async fn fold_until(
     updates: &mut UnboundedReceiver<StoreUpdate>,
@@ -510,6 +623,7 @@ async fn add_workspace(handle: &ServiceHandle, repo_dir: &Path) -> Workspace {
         .expect("the project is added");
     handle
         .create_workspace(WorkspaceCreateParams {
+            startup_agent: None,
             in_place: false,
             project: project.id,
             ..base_workspace_create_params()
@@ -521,6 +635,7 @@ async fn add_workspace(handle: &ServiceHandle, repo_dir: &Path) -> Workspace {
 /// The `agent.start` params of a fake session in `workspace`, sized for the feed the test reads it into.
 fn fake_start_params(workspace: &str) -> AgentStartParams {
     AgentStartParams {
+        account: None,
         workspace: Some(workspace.to_owned()),
         env: BTreeMap::new(),
         cols: Some(100),
@@ -1104,6 +1219,7 @@ async fn a_folder_projects_second_start_runs_in_its_folder_beside_the_first() {
         .await
         .expect("the folder project is added");
     let params = WorkspaceCreateParams {
+        startup_agent: None,
         in_place: false,
         project: project.id.clone(),
         name: "notes".to_owned(),
@@ -1220,6 +1336,7 @@ fn base_agent_prompt_params() -> massorca_protocol::methods::agents::AgentPrompt
 /// Every `AgentStartParams` field at its usual value; tests override the fields they vary.
 fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartParams {
     massorca_protocol::methods::agents::AgentStartParams {
+        account: None,
         workspace: None,
         kind: "fake".to_owned(),
         prompt: None,
@@ -1240,6 +1357,7 @@ fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartPa
 /// Every `WorkspaceCreateParams` field at its usual value; tests override the fields they vary.
 fn base_workspace_create_params() -> massorca_protocol::methods::workspaces::WorkspaceCreateParams {
     massorca_protocol::methods::workspaces::WorkspaceCreateParams {
+        startup_agent: None,
         project: String::new(),
         name: "main".to_owned(),
         branch: None,

@@ -14,7 +14,7 @@ pub mod destination {
 }
 
 /// One row of `automations` (decision 0123): a scheduled agent run, defined and listed. Its runs are `automation_runs`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutomationRow {
     pub id: String,
     /// The project the runs work in; `None` once that project is removed, so the automation never starts.
@@ -50,11 +50,15 @@ pub struct AutomationRow {
     pub destination_path: Option<String>,
     /// The base a per-run worktree starts from; `None` is the project's base.
     pub base_branch: Option<String>,
+    /// The extra agent arguments, as a JSON array of strings; `None` is none (decision 0127, AUTO-06).
+    pub extra_args: Option<String>,
+    /// Whether later runs are submitted to the previous live session of the automation (AUTO-06).
+    pub reuse_session: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-const SELECT_AUTOMATIONS: &str = "SELECT id, project_id, name, prompt, agent_kind, cadence, time, weekday, cron, zone, grace_minutes, enabled, creation_key, next_run_at, last_run_at, destination, destination_workspace_id, destination_path, base_branch, created_at, updated_at FROM automations";
+const SELECT_AUTOMATIONS: &str = "SELECT id, project_id, name, prompt, agent_kind, cadence, time, weekday, cron, zone, grace_minutes, enabled, creation_key, next_run_at, last_run_at, destination, destination_workspace_id, destination_path, base_branch, extra_args, reuse_session, created_at, updated_at FROM automations";
 
 fn automation_from_row(row: &Row<'_>) -> rusqlite::Result<AutomationRow> {
     Ok(AutomationRow {
@@ -77,17 +81,21 @@ fn automation_from_row(row: &Row<'_>) -> rusqlite::Result<AutomationRow> {
         destination_workspace_id: row.get("destination_workspace_id")?,
         destination_path: row.get("destination_path")?,
         base_branch: row.get("base_branch")?,
+        extra_args: row.get("extra_args")?,
+        reuse_session: row.get::<_, i64>("reuse_session")? != 0,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
 }
 
 impl Store {
-    /// Inserts an automation. An unknown project, a cadence the table refuses, or a grace window out of range is
+    /// Inserts an automation, owned by this host (AUTO-08). An unknown project, a cadence the table refuses, or a grace window out of range is
     /// `StoreError::Constraint`, and a repeated creation key is `StoreError::Conflict`.
     pub fn insert_automation(&self, row: &AutomationRow) -> Result<(), StoreError> {
-        self.lock().execute(
-            "INSERT INTO automations (id, project_id, name, prompt, agent_kind, cadence, time, weekday, cron, zone, grace_minutes, enabled, creation_key, next_run_at, last_run_at, destination, destination_workspace_id, destination_path, base_branch, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO automations (id, project_id, name, prompt, agent_kind, cadence, time, weekday, cron, zone, grace_minutes, enabled, creation_key, next_run_at, last_run_at, destination, destination_workspace_id, destination_path, base_branch, extra_args, reuse_session, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 row.id,
                 row.project_id,
@@ -108,10 +116,14 @@ impl Store {
                 row.destination_workspace_id,
                 row.destination_path,
                 row.base_branch,
+                row.extra_args,
+                i64::from(row.reuse_session),
                 row.created_at,
                 row.updated_at
             ],
         )?;
+        crate::automation_owners::insert_owned(&transaction, &row.id)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -148,7 +160,7 @@ impl Store {
     /// exists. The creation key and the creation time never change.
     pub fn update_automation(&self, row: &AutomationRow) -> Result<bool, StoreError> {
         let changed = self.lock().execute(
-            "UPDATE automations SET project_id = ?2, name = ?3, prompt = ?4, agent_kind = ?5, cadence = ?6, time = ?7, weekday = ?8, cron = ?9, zone = ?10, grace_minutes = ?11, enabled = ?12, next_run_at = ?13, last_run_at = ?14, destination = ?15, destination_workspace_id = ?16, destination_path = ?17, base_branch = ?18, updated_at = ?19 WHERE id = ?1",
+            "UPDATE automations SET project_id = ?2, name = ?3, prompt = ?4, agent_kind = ?5, cadence = ?6, time = ?7, weekday = ?8, cron = ?9, zone = ?10, grace_minutes = ?11, enabled = ?12, next_run_at = ?13, last_run_at = ?14, destination = ?15, destination_workspace_id = ?16, destination_path = ?17, base_branch = ?18, extra_args = ?19, reuse_session = ?20, updated_at = ?21 WHERE id = ?1",
             params![
                 row.id,
                 row.project_id,
@@ -168,6 +180,8 @@ impl Store {
                 row.destination_workspace_id,
                 row.destination_path,
                 row.base_branch,
+                row.extra_args,
+                i64::from(row.reuse_session),
                 row.updated_at
             ],
         )?;
@@ -177,8 +191,37 @@ impl Store {
     /// Writes the definition fields of the row with `row.id`: never `next_run_at` or `last_run_at`, which a claim moves.
     /// Returns `false`, and writes nothing, when no such row exists.
     pub fn update_automation_definition(&self, row: &AutomationRow) -> Result<bool, StoreError> {
+        self.write_definition(row, None, false)
+    }
+
+    /// Like `update_automation_definition`, only while the automation's owner is still at `revision` (AUTO-08): the
+    /// check is part of the write, so an owner changed meanwhile is never overwritten. Returns `false` otherwise.
+    pub fn update_automation_definition_at_revision(
+        &self,
+        row: &AutomationRow,
+        revision: i64,
+    ) -> Result<bool, StoreError> {
+        self.write_definition(row, Some(revision), false)
+    }
+
+    /// Like `update_automation_definition_at_revision`, only while the automation is also owned (AUTO-08): an enable
+    /// writes nothing on an orphan. Returns `false` otherwise.
+    pub fn update_automation_definition_owned_at(
+        &self,
+        row: &AutomationRow,
+        revision: i64,
+    ) -> Result<bool, StoreError> {
+        self.write_definition(row, Some(revision), true)
+    }
+
+    fn write_definition(
+        &self,
+        row: &AutomationRow,
+        revision: Option<i64>,
+        owned: bool,
+    ) -> Result<bool, StoreError> {
         let changed = self.lock().execute(
-            "UPDATE automations SET project_id = ?2, name = ?3, prompt = ?4, agent_kind = ?5, cadence = ?6, time = ?7, weekday = ?8, cron = ?9, zone = ?10, grace_minutes = ?11, enabled = ?12, destination = ?13, destination_workspace_id = ?14, destination_path = ?15, base_branch = ?16, updated_at = ?17 WHERE id = ?1",
+            "UPDATE automations SET project_id = ?2, name = ?3, prompt = ?4, agent_kind = ?5, cadence = ?6, time = ?7, weekday = ?8, cron = ?9, zone = ?10, grace_minutes = ?11, enabled = ?12, destination = ?13, destination_workspace_id = ?14, destination_path = ?15, base_branch = ?16, extra_args = ?17, reuse_session = ?18, updated_at = ?19 WHERE id = ?1 AND (?20 IS NULL OR EXISTS (SELECT 1 FROM automation_owners WHERE automation_id = ?1 AND revision = ?20 AND (?21 = 0 OR state = 'owned')))",
             params![
                 row.id,
                 row.project_id,
@@ -196,7 +239,11 @@ impl Store {
                 row.destination_workspace_id,
                 row.destination_path,
                 row.base_branch,
-                row.updated_at
+                row.extra_args,
+                i64::from(row.reuse_session),
+                row.updated_at,
+                revision,
+                i64::from(owned)
             ],
         )?;
         Ok(changed > 0)
@@ -222,6 +269,21 @@ impl Store {
         let removed = self
             .lock()
             .execute("DELETE FROM automations WHERE id = ?1", [id])?;
+        Ok(removed > 0)
+    }
+
+    /// Like `delete_automation`, only while the automation's owner is still at `revision` (AUTO-08): the check is part
+    /// of the delete. Returns `false`, and removes nothing, otherwise.
+    pub fn delete_automation_at_revision(
+        &self,
+        id: &str,
+        revision: i64,
+    ) -> Result<bool, StoreError> {
+        let removed = self.lock().execute(
+            "DELETE FROM automations WHERE id = ?1 \
+             AND EXISTS (SELECT 1 FROM automation_owners WHERE automation_id = ?1 AND revision = ?2)",
+            params![id, revision],
+        )?;
         Ok(removed > 0)
     }
 }

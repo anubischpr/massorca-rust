@@ -19,7 +19,7 @@ Inventory IDs: D-SH-05 (Desktop). Android: none; the system status bar stays, an
 ## Variants and sizes
 
 - One desktop variant at 24 px, at every density.
-- Items: agent status (AgentStatus glyph at 12 px, `size.icon.xs`, like every other item), memory ("1.22 GB"), terminals ("3 terminals"), ports ("2 ports"), hosts ("2 hosts" with the dot).
+- Items: agent status (AgentStatus glyph at 12 px, `size.icon.xs`, like every other item), memory ("1.22 GB"), terminals ("3 terminals"), ports ("2 ports"; a click opens the Ports popover, PortsPopover.md, A105; "Ports unknown" when the host cannot read them, "50+ ports" when truncated), hosts ("2 hosts" with the dot), then Keyboard shortcuts: the `keyboard` icon at 12 px with no text, always the last item on the right (A108). It opens the Keyboard shortcuts popover (ShortcutList.md); its tooltip reads "Keyboard shortcuts" followed by the key cap ("Ctrl+/", "⌘/" on macOS). It hides last when the window narrows and is listed in the visibility menu as "Keyboard shortcuts".
 - Narrow windows: the lowest priority item hides first. Hidden items stay in the visibility menu.
 - Right-click on the bar opens the visibility menu, which lists each item with a checkbox.
 
@@ -68,7 +68,7 @@ Not shown on Android: the system status bar stays. Host connection and usage app
 
 ## Copy
 
-- Item labels and values: "Agent status", "1.22 GB", "3 terminals", "2 ports", "2 hosts".
+- Item labels and values: "Agent status", "1.22 GB", "3 terminals", "2 ports", "2 hosts", "Keyboard shortcuts".
 - Empty values: "No ports", "No terminals".
 - Visibility menu heading: "Status bar items". Hidden item note: "Hidden, window too narrow".
 - Tooltips: "Agents: 1 waiting for you, 2 running"; "Disconnected. Last known state, 5 min ago."

@@ -18,7 +18,7 @@ The nine core cards, in this fixed order (extension cards follow):
 
 | Card | Appears when | Header value | Collapsed rows | Expanded content |
 |---|---|---|---|---|
-| Environment | The session has a host | Host name, with the host status glyph | Account (`person`), repository (`book`), branch (`git-branch`), pipeline (`workflow`) | All fields with their icons; host (`server`) with state and age |
+| Environment | The session has a host | Host name, with the host status glyph | Account (`person`), repository (`book`), branch (`git-branch`), review (the review glyph of SidebarRow, A100), pipeline (`workflow`) | All fields with their icons; host (`server`) with state and age. The review row reads "Pull request #128 · Open · Checks failing" ("Merge request" for GitLab), truncated with an ellipsis; under it, indented to the text, an "Open review page" link (`accent.fg`, `external-link` 12 px) when the provider gives a URL. No model, preview or last activity, on purpose (A101): the composer chip shows the model and the transcript is the preview |
 | Plan | The agent reports a plan | "3 of 7" | Current step, next step | The step list (PlanView card form) and an "Open plan" link |
 | Checklist | The session has checklist items | "2 of 5" | First 3 items with glyphs | All items |
 | Context | Context use is known | "35%" | A 4 px Progress bar (`accent.default` on `progress.track`) | Used and total tokens; compaction note |

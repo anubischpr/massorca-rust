@@ -53,6 +53,11 @@ pub struct ShellModel {
     palette: Option<PaletteModel>,
     /// The ring whose usage popover is open, by its position in the snapshot.
     usage_popover: Option<usize>,
+    /// Whether the open usage popover was opened by a click or a key, so the pointer leaving does not close it.
+    usage_pinned: bool,
+    /// The usage ring under the pointer, and whether the pointer is over the open popover (A102).
+    usage_hover: Option<usize>,
+    usage_panel_hover: bool,
     /// The Status bar items this window hides.
     status_items: StatusItemVisibility,
     /// The commands and workspaces the palette ran last, for its Recent rows.
@@ -86,6 +91,9 @@ impl ShellModel {
             window_width,
             palette: None,
             usage_popover: None,
+            usage_pinned: false,
+            usage_hover: None,
+            usage_panel_hover: false,
             status_items: StatusItemVisibility::default(),
             recent: RecentActions::default(),
             selected_workspace: None,
@@ -524,17 +532,69 @@ impl ShellModel {
             .filter(|&position| position < self.snapshot.usage.len())
     }
 
-    /// Opens a ring's usage popover, or closes it when that one is open (D-SH-15). Only one is
-    /// open at a time.
+    /// Whether the open usage popover is pinned: opened by a click or a key, so the pointer leaving does not close it.
+    pub fn usage_pinned(&self) -> bool {
+        self.usage_pinned && self.usage_popover().is_some()
+    }
+
+    /// A click on a ring: pins its popover open, or closes it when it is already pinned there (D-SH-15, A102).
     pub fn toggle_usage_popover(&mut self, position: usize) {
-        self.usage_popover = match self.usage_popover() {
-            Some(open) if open == position => None,
-            _ => Some(position),
-        };
+        if self.usage_popover() == Some(position) && self.usage_pinned {
+            self.close_usage_popover();
+        } else {
+            self.open_usage_popover(position, true);
+        }
+    }
+
+    /// Enter or Space on a focused ring: opens its popover pinned (A102).
+    pub fn pin_usage_popover(&mut self, position: usize) {
+        self.open_usage_popover(position, true);
+    }
+
+    /// Opens a ring's popover. Only one is open at a time, so this replaces any other.
+    fn open_usage_popover(&mut self, position: usize, pinned: bool) {
+        self.usage_popover = Some(position);
+        self.usage_pinned = pinned;
+    }
+
+    /// The pointer entering or leaving a ring. Opening waits for the tooltip delay; see `usage_hover_opens`.
+    pub fn hover_usage_ring(&mut self, position: usize, hovered: bool) {
+        if hovered {
+            self.usage_hover = Some(position);
+        } else if self.usage_hover == Some(position) {
+            self.usage_hover = None;
+        }
+    }
+
+    /// The pointer entering or leaving the open popover.
+    pub fn hover_usage_panel(&mut self, hovered: bool) {
+        self.usage_panel_hover = hovered;
+    }
+
+    /// After the tooltip delay: a ring still hovered opens its popover, replacing any other, unless it is already open
+    /// (A102). Returns whether the popover changed.
+    pub fn usage_hover_opens(&mut self, position: usize) -> bool {
+        if self.usage_hover != Some(position) || self.usage_popover() == Some(position) {
+            return false;
+        }
+        self.open_usage_popover(position, false);
+        true
+    }
+
+    /// After the close delay: a popover opened by hover closes once the pointer has left both its ring and the popover.
+    /// A pinned popover stays open (A102). Returns whether the popover changed.
+    pub fn usage_hover_closes(&mut self, position: usize) -> bool {
+        let left = self.usage_hover != Some(position) && !self.usage_panel_hover;
+        if self.usage_popover() != Some(position) || self.usage_pinned || !left {
+            return false;
+        }
+        self.close_usage_popover();
+        true
     }
 
     pub fn close_usage_popover(&mut self) {
         self.usage_popover = None;
+        self.usage_pinned = false;
     }
 
     /// The palette while it is open.

@@ -102,3 +102,83 @@ the timer, the claim and the sweep at start.
   retention (AUTO-10). Destinations, per-run worktrees and folding repeated `skipped_unavailable` rows (AUTO-02) are
   decision 0127.
 - Token usage (no session reports it) and the plain-text output snapshot beyond the result text.
+
+## Amendment: host ownership, fencing and orphans (AUTO-08, 2026-11-29)
+
+The Teams decision block is full, so AUTO-08 is recorded here. It refines D1: the service that keeps an automation
+still runs it, and each automation now also names the one host it runs on.
+
+- A1 Owner. An owner is the authority, the keeping service's host id (a random id the store creates once and keeps
+  across opens), plus a host selector: this host, or an SSH target by its stable id with the registration generation
+  the owner was captured at. A revision rises each time the owner changes or is adopted again. The desktop has no
+  authority of its own, since the core always runs as a service (D1); a paired client sees the service's host id. A
+  copied profile keeps the store, so it keeps the same authority as the profile it was copied from.
+- A2 Store. One file step, `0120-202611291200_automation_owners`: `service_host` (the host id), `ssh_targets` (id,
+  generation, registered) and `automation_owners` (one row per automation, removed with it, with the host selector,
+  the revision, the state `owned`, `orphan` or `ambiguous`, and the reason). `host_kind` has no CHECK, so a kind another
+  build wrote reads as ambiguous instead of failing the open. A new automation is owned by this host at revision 1.
+- A3 Load pass. Each store open classifies every owner in one immediate transaction (it waits for another writer
+  instead of failing a lock upgrade) and writes only what changed, so a second pass writes nothing. A pass that still
+  fails is logged as a warning and does not fail the open: an automation without an owner row is never due. A row without an owner (stored before AUTO-08) is adopted as this host's. An SSH owner captured
+  before generations gets the live target's generation stamped and its revision raised. Then: target not registered is
+  an orphan `ssh_target_removed`; another generation is an orphan `ssh_generation_changed`; an SSH owner whose project or
+  destination workspace lives on this host is an orphan `workspace_spans_hosts`; any other SSH owner, such as one whose
+  project was removed, is an orphan `ssh_runs_unavailable`, since nothing runs on an SSH target until AUTO-09. So no SSH
+  owner is runnable here yet. Fields that contradict each other
+  (an SSH kind without a target, this host with a target, an unknown kind) are `ambiguous`. A registry change and an
+  edit run the same pass.
+- A4 Re-adoption. Registering a removed SSH target again under the same id moves it to the next generation and rewrites
+  the generation of the owners captured at an older one, raising their revision. Runs belong to their automation, so
+  they move with it. A target registered again while live keeps its generation and adopts nothing. So an orphan
+  `ssh_generation_changed` arises only from a stale owner, one written with a generation the target no longer has; a
+  register never clears it.
+- A5 Never run blindly. The timer only reads owned automations, and its claim writes only while the automation is still
+  owned. `automation.run_now` refuses an orphan before anything is recorded: `automation.ssh_target_removed`,
+  `automation.fencing_required` (generation changed or ambiguous) or `automation.destination_invalid` (spans two hosts,
+  or SSH runs unavailable). Its run record is written only while the automation is owned at the revision the fence saw.
+  An orphan may still be edited, enabled, disabled or removed.
+- A6 Fencing. `automation.update` and `automation.run_now` take an optional `expected_owner`. One that is not the owner
+  now is refused with `automation.owner_changed`, or `automation.ssh_target_removed` when it names a target that is not
+  registered; the refusal's data is the owner now. A request without it, from an older client, is checked against the
+  owner now: the owner is captured at the protocol boundary. `run_now`'s params stay a selector for older clients. An
+  edit writes only while the owner is at the revision its fence saw, so an owner changed between the check and the
+  write is refused with the same conflict codes.
+- A7 Protocol. Capability `automation-owners/1`. `Automation.owner` (owner, state, reason code and sentence) and
+  `AutomationList.orphan_count` are optional with serde defaults. A host kind or state this build does not know decodes
+  as `Unknown`; a service also sends host `Unknown` for an ambiguous owner. The orphan reason codes are
+  `automation.ssh_target_removed`, `automation.ssh_generation_changed`, `automation.workspace_spans_hosts`,
+  `automation.ssh_runs_unavailable` and `automation.owner_ambiguous`.
+- A8 CLI. `automations show` prints the owner, its state when not owned, and an owner token
+  (`<host-id>/this_host/<revision>`, `<host-id>/ssh/<target>/<generation>/<revision>` or `<host-id>/unknown/<revision>`,
+  with `%` and `/` inside the host id and target written `%25` and `%2F`). `automations list` ends with
+  the orphan count and each orphan's reason when there are orphans. `run` and `edit` take `--expect-owner <TOKEN>`.
+- A9 Enable, disable and remove. `automation.enable`, `automation.disable` and `automation.rm` take the same optional
+  `expected_owner`, refused as in A6 with `automation.owner_changed` or `automation.ssh_target_removed`; their params
+  (`AutomationFencedRef`) decode an older client's plain selector, which is checked against the owner now. The check is
+  part of the write: a disable writes, and a remove deletes, only while the owner is at the revision its fence saw, and an
+  enable only while it is also owned. An orphan is never enabled, so it never shows enabled without being able to run: it
+  is refused with the code `run_now` gives it (A5). Disabling or removing an orphan stays allowed, so a person can clean
+  up. The CLI's `enable`, `disable` and `remove` take `--expect-owner <TOKEN>`. Capability `automation-owner-fence/1`:
+  a host with only `automation-owners/1` ignores the field, so the CLI refuses `--expect-owner` on these three against
+  a host that does not offer it, and sends the plain selector without a token. An automation without an owner row can
+  still be disabled or removed by a request that echoes no owner, as before AUTO-08, since it never runs; one that echoes
+  an owner is refused with `automation.fencing_required`, and an enable is always refused.
+- A10 Fenced start. A recorded run starts its agent only while the automation is still owned at the revision it was
+  recorded at: `run_now`'s fence revision, or the revision the timer's claim now also requires. The dispatch checks it
+  before a workspace is made, and the run's intent (the session it reuses or starts after, and its workspace) is
+  recorded only while the owner is at that revision and owned: the check is part of that write. A run that fails the
+  check starts and prompts nothing and is failed with `automation.owner_changed`, or the code its orphan reason maps to
+  (A5). A workspace placed for it, made or found, stays recorded on the failed run, and one it made is announced as
+  after a start: removing work is riskier than showing it. A gap remains between that write and the agent's start or
+  prompt, since starting an agent is not part of a store write. The dispatch lock only serializes dispatches: SSH target
+  registry changes and owner writes do not take it.
+
+Not in this amendment:
+
+- Registering, listing and removing SSH targets from a client, SSH automation scheduling, and projects that live on an
+  SSH target (AUTO-09). Until then nothing but the store writes an SSH owner, and no SSH owner runs here.
+- A pairing revision on the authority: pairing is recorded per device by the client, and the service cannot see it.
+- Persisted host filters: no client stores one yet. The owner keeps the stable target id apart from its generation,
+  so a filter can name the id alone.
+- An adopt command for an ambiguous or changed-generation owner, the desktop
+  orphan bucket, and hiding orphans from the calendar.

@@ -22,7 +22,25 @@ Contents: 1 Principles, 2 Colour, 3 Typography, 4 Spacing, sizing, radius, eleva
 4. **Native-buildable.** Everything is drawn by a GPU toolkit with no browser: solid fills, rounded rectangles, 1 px borders, vector icons, text, and box shadows with offset, blur, spread and colour. There is no backdrop blur, no CSS blend modes, no `color-mix`, no gradients in the core. Every hover, selected and pressed fill is a precomputed solid colour. The same token names exist on Android.
 5. **Status is never colour alone.** Every state that matters (agent running, waiting for you, error, unreachable, diff added or removed, success, danger) carries a shape, a glyph or a word besides its colour. Contrast floors (4.5:1 text, 3:1 icons, borders and focus) apply to every theme, including themes written by users; the app rejects a theme that misses them.
 6. **Honest state.** The host that executes work owns its status. A disconnected host shows its last known state with its age, dimmed, in the `agent.unreachable` style. Silence never looks like "stopped". Nothing says "saved" or "deleted" before it is true.
-7. **Motion explains, then gets out of the way.** Animation shows where something came from or went (a card inserted, a region collapsed, a mode switched). It is short, never decorative, and every animation has an instant replacement when reduced motion is on.
+8. **One component per operation (A109, owner 2026-11-29).** An operation that is already solved somewhere is done with the same component everywhere, with the same look, words and keys. A form never brings its own Select for something a shared control already chooses. The single component for each recurring operation:
+
+   | Operation | Component |
+   |---|---|
+   | Agent, model and effort | Model picker (X-AG-02): the trigger chip in composers, the field trigger in forms (ModelPicker.md) |
+   | Permission or access mode | The composer's access chip and its Menu of the agent's access modes (Composer.md). It is the only place a session's mode is set: no session header, toolbar or panel draws a second "Mode" select (A112). A form that sets a default mode uses the same Menu from a field trigger |
+   | Host, project, worktree, folder and branch | Picker (X-PK-01, A112) everywhere: the placement bar buttons are Picker triggers (borderless), forms use the Picker field trigger. Its None row, row notes and footer actions cover "No project", paths and "Browse folders…" |
+   | Account | Picker (X-PK-01), account list |
+   | Base ref, parent workspace | Picker (X-PK-01) |
+   | Row actions | Menu (context variant, Menu.md), opened from the row's "More actions" IconButton, right-click, Shift+F10 or the Menu key; never a hand-built popover (A112) |
+   | Nothing to show yet | EmptyState (page, section or inline size, A112); never hand-written empty text |
+   | Mentions | The composer mention menu and inline chips (X-CH-09, A107) |
+   | Confirm, destructive confirm | Dialog (X-DLG-01) with the caller's title, body text, optional option checkbox and loss list (A112); never a dialog built for one flow |
+   | Install and permission review | PermissionReview (D-EX-02) |
+   | Keys and commands reference | ShortcutList (A108) |
+
+   A new screen that needs one of these uses the listed component; a need it does not cover changes that component for everyone, never a local copy.
+9. **Every item shows its own icon (A110, owner 2026-11-29).** A tool, agent, skill, provider, project or extension is drawn with its own mark (Git, GitHub CLI, Node.js, each agent, each provider). The kind icon (a generic terminal, package, puzzle or folder glyph) is only the fallback for an item that declares none. Marks come from the item's package (`listing.logo` in the manifest for extensions and bundled packages; AgentIcon for agents); a design never draws a generic glyph where the item has a mark.
+10. **Motion explains, then gets out of the way.** Animation shows where something came from or went (a card inserted, a region collapsed, a mode switched). It is short, never decorative, and every animation has an instant replacement when reduced motion is on.
 
 ---
 
@@ -310,6 +328,14 @@ The gradient of the Marketplace invocation banner (components/InvocationBanner.m
 | `banner.palette.8` | `#666c42` | `#e2e5c9` | Banner first stop, slot 8 (olive). |
 | `banner.end` | `#686a69` | `#e4e5e4` | Banner second stop when the listing gives one colour or none. |
 
+### 2.12.2 Review status (A100, 2026-11-28)
+
+The merged state of a pull request or merge request (SidebarRow, Review status). There is no violet status colour, and `accent.fg` means selection and focus, so merged gets its own token. It is not in `tokens.json` yet; the session that builds SCM-07 adds it with the generated code. Open, draft and closed use `status.*.fg` and `text.tertiary`.
+
+| Token | Dark | Light | Use |
+|---|---|---|---|
+| `review.merged.fg` | `#c58af9` | `#8a3fb8` | Merged review glyph. 6.9:1 and 5.6:1 dark, 5.2:1 and 4.3:1 light, on `surface.frame` and `fill.selected.frame`. |
+
 ### 2.13 Other tokens
 
 | Token | Dark | Light | Use |
@@ -592,6 +618,18 @@ Depth is shown with surface level, a border and, for floating layers, a drop sha
 Shadow values are `offset-x offset-y blur spread colour`. They map one to one to a GPUI box shadow (offset, blur radius, spread radius, colour; confirm the blur convention in the pinned GPUI version). On Android, map e1 to elevation 1 dp, e2 to 6 dp, e3 to 12 dp and use the surface-level difference in dark; Android draws its own shadow colour. In dark, the lighter surface and the border do most of the work; shadows are a secondary cue.
 
 ### 4.6 Iconography
+
+Item marks before kind icons: principle 9 (A110). The glyph rules below are for interface icons, not for the marks of tools, agents, providers, skills, projects and extensions.
+
+Marks in use (A111):
+
+| Item | Mark | Source | Drawn |
+|---|---|---|---|
+| MassOrca app (title bar, start page, about) | the pink rose | `crates/ui/assets/brand/massorca-logo.svg` (A26) | full colour |
+| Bundled `massorca` skill (Marketplace card, skills lists) | the same rose outline, single ink | `crates/ui/assets/brand/massorca-logo.svg` with its fill replaced by `currentColor`, shipped as the skill's `listing.logo` | `text.primary`, so it never reads as Gentle Shell |
+| Gentle Shell (agent) | its full-colour rose | the Gentle Shell agent package (AgentIcon) | full colour, as supplied |
+| GitHub, GitLab, Linear, Jira (Services rows, task sources, provider sections) | each service's own logo | the provider package's `listing.logo`, an SVG from the service's published brand assets | single ink in `text.primary` at 16 px, as the review glyphs; never recoloured to the service's brand colour |
+| A self-hosted or custom service with no mark (a plain server URL) | the kind icon `server` | Lucide | `text.secondary`, the fallback of principle 9 |
 
 - **One set: Lucide** (ISC licence), 24 by 24 grid, outline only, round caps and joins. Icons are bundled as SVG; GPUI draws them as SVG paths, React Native through `react-native-svg`. No second icon set, no emoji as icons, no filled variants. Exceptions: agent and provider brand marks (supplied as assets, see below) and the status glyphs in 2.7 and 2.8 (drawn from Lucide shapes plus the spinner arc).
 - **Sizes**: 12 (chevrons and glyphs inside badges), 16 (default in controls, rows, tabs), 20 (rail, composer, Android rows), 24 (empty states, Android toolbar, page headers).

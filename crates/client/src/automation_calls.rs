@@ -2,8 +2,9 @@
 //! `automation-runs/1`: run now and run history (decision 0125).
 
 use massorca_protocol::methods::automations::{
-    self, Automation, AutomationCreateParams, AutomationList, AutomationRef, AutomationRun,
-    AutomationRunList, AutomationRunsParams, AutomationUpdateParams,
+    self, Automation, AutomationCreateParams, AutomationFencedRef, AutomationList, AutomationRef,
+    AutomationRun, AutomationRunList, AutomationRunNowParams, AutomationRunsParams,
+    AutomationUpdateParams,
 };
 
 use crate::client::Client;
@@ -60,10 +61,42 @@ impl Client {
         self.call(automations::DISABLE, params).await
     }
 
+    /// `automation.rm` with the owner the caller saw (AUTO-08); a stale one is refused with a typed conflict.
+    pub async fn automation_remove_expecting(
+        &self,
+        params: &AutomationFencedRef,
+    ) -> Result<Automation, ClientError> {
+        self.call(automations::REMOVE, params).await
+    }
+
+    /// `automation.enable` with the owner the caller saw (AUTO-08); a stale owner or an orphan is refused.
+    pub async fn automation_enable_expecting(
+        &self,
+        params: &AutomationFencedRef,
+    ) -> Result<Automation, ClientError> {
+        self.call(automations::ENABLE, params).await
+    }
+
+    /// `automation.disable` with the owner the caller saw (AUTO-08); a stale one is refused with a typed conflict.
+    pub async fn automation_disable_expecting(
+        &self,
+        params: &AutomationFencedRef,
+    ) -> Result<Automation, ClientError> {
+        self.call(automations::DISABLE, params).await
+    }
+
     /// `automation.run_now`: runs an automation now; returns the run it recorded, also when it could not start.
     pub async fn automation_run_now(
         &self,
         params: &AutomationRef,
+    ) -> Result<AutomationRun, ClientError> {
+        self.call(automations::RUN_NOW, params).await
+    }
+
+    /// `automation.run_now` with the owner the caller saw (AUTO-08); a stale one is refused with a typed conflict.
+    pub async fn automation_run_now_expecting(
+        &self,
+        params: &AutomationRunNowParams,
     ) -> Result<AutomationRun, ClientError> {
         self.call(automations::RUN_NOW, params).await
     }

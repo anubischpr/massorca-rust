@@ -24,6 +24,7 @@ mod item_images_tests;
 mod log_view;
 mod more_menu;
 mod package;
+mod program_reinstall;
 mod program_update;
 mod review;
 mod rollback;
@@ -54,7 +55,9 @@ use gpui::{
     AnyElement, App, Context, Entity, IntoElement, ParentElement, SharedString, Styled, WeakEntity,
     Window, div, prelude::*, px,
 };
-use massorca_protocol::methods::extensions::{ExtensionReview, ProgramUpdateReview};
+use massorca_protocol::methods::extensions::{
+    ExtensionReview, ProgramReinstallReview, ProgramUpdateReview,
+};
 use massorca_ui::components::banner::{Banner, BannerVariant};
 use massorca_ui::components::search_field::SearchField;
 use massorca_ui::components::select::SelectView;
@@ -63,7 +66,7 @@ use massorca_ui::tokens::{SPACE_4, SPACE_6};
 use accounts::AccountWrite;
 pub(super) use accounts::AccountsUi;
 pub(super) use add_folder::AddFolderDialog;
-pub(super) use dialogs::dialog;
+pub(super) use dialogs::{details, dialog};
 
 /// The uninstall confirm on screen: the item, and the refusal to show in it, if any.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +101,10 @@ pub(super) struct InstallReview {
     /// For an update of a host program MassOrca installed: the program, and its review once read (decision 0151).
     pub program: Option<String>,
     pub update: Option<ProgramUpdateReview>,
+    /// For a reinstall of that program (decision 0155): its review once read.
+    pub reinstall: Option<ProgramReinstallReview>,
+    /// Whether the dialog is the reinstall of `program` rather than its update (decision 0155).
+    pub reinstalling: bool,
 }
 
 /// What the Marketplace pages draw for one frame, gathered by the shell.

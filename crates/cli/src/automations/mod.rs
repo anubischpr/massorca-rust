@@ -1,5 +1,6 @@
 //! `massorca automations ...`: scheduled automations (decision 0123). Creates, edits, shows, lists, removes, enables and
-//! disables them; runs one now and lists its runs (decision 0125).
+//! disables them; runs one now and lists its runs (decision 0125). Shows each automation's owner and the orphans, and takes
+//! the owner seen on run and edit (AUTO-08).
 
 mod destination;
 mod options;
@@ -10,12 +11,13 @@ use massorca_client::Client;
 use massorca_protocol::capabilities;
 use massorca_protocol::codes;
 use massorca_protocol::methods::automations::{
-    AutomationCadence, AutomationCreateParams, AutomationDestination, AutomationRef,
+    Automation, AutomationCadence, AutomationCreateParams, AutomationDestination,
+    AutomationFencedRef, AutomationOwner, AutomationRef, AutomationRunNowParams,
     AutomationRunsParams, AutomationUpdateParams, AutomationWeekday,
 };
 use massorca_protocol::methods::workspaces::WorkspaceRef;
 
-pub use options::{CadenceArg, CreateArgs, EditArgs, WeekdayArg};
+pub use options::{CadenceArg, CreateArgs, EditArgs, WeekdayArg, owner_token};
 
 use crate::connect::connect;
 use crate::cwd_path::PathRules;
@@ -40,16 +42,25 @@ pub enum AutomationsCommand {
     Remove {
         /// Automation id or exact name.
         automation: String,
+        /// The owner token `show` printed; refused when the owner changed since (AUTO-08).
+        #[arg(long, value_name = "TOKEN", value_parser = owner_token)]
+        expect_owner: Option<AutomationOwner>,
     },
     /// Enables an automation and schedules its next run from now.
     Enable {
         /// Automation id or exact name.
         automation: String,
+        /// The owner token `show` printed; refused when the owner changed since (AUTO-08).
+        #[arg(long, value_name = "TOKEN", value_parser = owner_token)]
+        expect_owner: Option<AutomationOwner>,
     },
     /// Disables an automation; it has no next run until it is enabled.
     Disable {
         /// Automation id or exact name.
         automation: String,
+        /// The owner token `show` printed; refused when the owner changed since (AUTO-08).
+        #[arg(long, value_name = "TOKEN", value_parser = owner_token)]
+        expect_owner: Option<AutomationOwner>,
     },
     /// Runs an automation now. The schedule does not move; `--now` is required.
     Run {
@@ -58,6 +69,9 @@ pub enum AutomationsCommand {
         /// Confirms the run now.
         #[arg(long)]
         now: bool,
+        /// The owner token `show` printed; the run is refused when the owner changed since (AUTO-08).
+        #[arg(long, value_name = "TOKEN", value_parser = owner_token)]
+        expect_owner: Option<AutomationOwner>,
     },
     /// Lists an automation's runs, newest first.
     Runs {
@@ -84,6 +98,7 @@ pub async fn execute(
         AutomationsCommand::Create(args) => {
             let params = create_params(&client, target, args).await?;
             require_destinations(&client, params.destination.as_ref())?;
+            require_launch(&client, params.extra_args.as_deref(), params.reuse_session)?;
             let created = client
                 .automation_create(&params)
                 .await
@@ -93,7 +108,9 @@ pub async fn execute(
         AutomationsCommand::Edit(args) => {
             check_time_given(&client, &args).await?;
             let update = update_params(args);
+            require_owners(&client, update.expected_owner.as_ref())?;
             require_destinations(&client, update.destination.as_ref())?;
+            require_launch(&client, update.extra_args.as_deref(), update.reuse_session)?;
             let edited = client
                 .automation_update(&update)
                 .await
@@ -112,35 +129,40 @@ pub async fn execute(
                 .automation_list()
                 .await
                 .map_err(|error| too_old(error.into()))?;
-            let lines = if list.automations.is_empty() {
+            let mut lines = if list.automations.is_empty() {
                 vec!["no automations".to_owned()]
             } else {
                 text::automation_table(&list.automations)
             };
+            lines.extend(text::orphan_lines(&list));
             output.success(&list, &lines);
         }
-        AutomationsCommand::Remove { automation } => {
-            let removed = client
-                .automation_remove(&AutomationRef { automation })
-                .await
-                .map_err(|error| too_old(error.into()))?;
+        AutomationsCommand::Remove {
+            automation,
+            expect_owner,
+        } => {
+            let removed = switch(&client, Switch::Remove, automation, expect_owner).await?;
             output.success(&removed, &[text::automation_line(&removed, "removed")]);
         }
-        AutomationsCommand::Enable { automation } => {
-            let enabled = client
-                .automation_enable(&AutomationRef { automation })
-                .await
-                .map_err(|error| too_old(error.into()))?;
+        AutomationsCommand::Enable {
+            automation,
+            expect_owner,
+        } => {
+            let enabled = switch(&client, Switch::Enable, automation, expect_owner).await?;
             output.success(&enabled, &[text::automation_line(&enabled, "enabled")]);
         }
-        AutomationsCommand::Disable { automation } => {
-            let disabled = client
-                .automation_disable(&AutomationRef { automation })
-                .await
-                .map_err(|error| too_old(error.into()))?;
+        AutomationsCommand::Disable {
+            automation,
+            expect_owner,
+        } => {
+            let disabled = switch(&client, Switch::Disable, automation, expect_owner).await?;
             output.success(&disabled, &[text::automation_line(&disabled, "disabled")]);
         }
-        AutomationsCommand::Run { automation, now } => {
+        AutomationsCommand::Run {
+            automation,
+            now,
+            expect_owner,
+        } => {
             if !now {
                 return Err(CliError::new(
                     codes::REQUEST_INVALID_PARAMS,
@@ -148,10 +170,24 @@ pub async fn execute(
                     exit::ERROR,
                 ));
             }
-            let run = client
-                .automation_run_now(&AutomationRef { automation })
-                .await
-                .map_err(|error| too_old(error.into()))?;
+            require_owners(&client, expect_owner.as_ref())?;
+            let run = match expect_owner {
+                Some(owner) => {
+                    client
+                        .automation_run_now_expecting(&AutomationRunNowParams {
+                            automation,
+                            expected_owner: Some(owner),
+                        })
+                        .await
+                }
+                // Without a token the request stays the plain selector an older host knows.
+                None => {
+                    client
+                        .automation_run_now(&AutomationRef { automation })
+                        .await
+                }
+            }
+            .map_err(|error| too_old(error.into()))?;
             output.success(&run, &[text::run_line(&run)]);
         }
         AutomationsCommand::Runs {
@@ -300,6 +336,8 @@ async fn create_params(
         grace_minutes: args.grace,
         creation_key: args.creation_key,
         destination,
+        extra_args: extra_args_of(args.extra_arg),
+        reuse_session: reuse_of(args.reuse_session, args.fresh_session),
     })
 }
 
@@ -317,5 +355,143 @@ fn update_params(args: EditArgs) -> AutomationUpdateParams {
         zone: args.zone,
         grace_minutes: args.grace,
         destination: destination::from_flags(args.workspace, args.new_worktree, args.base_branch),
+        extra_args: if args.no_extra_args {
+            Some(Vec::new())
+        } else {
+            extra_args_of(args.extra_arg)
+        },
+        reuse_session: reuse_of(args.reuse_session, args.fresh_session),
+        expected_owner: args.expect_owner,
+    }
+}
+
+/// A change of an automation that takes the owner seen: remove, enable or disable.
+#[derive(Clone, Copy)]
+enum Switch {
+    Remove,
+    Enable,
+    Disable,
+}
+
+/// Sends a remove, enable or disable, with the owner seen when one is given. Without a token the request stays the plain
+/// selector an older host knows.
+async fn switch(
+    client: &Client,
+    change: Switch,
+    automation: String,
+    expect_owner: Option<AutomationOwner>,
+) -> Result<Automation, CliError> {
+    require_fence(|name| client.has_capability(name), expect_owner.as_ref())?;
+    let done = match expect_owner {
+        Some(owner) => {
+            let params = AutomationFencedRef {
+                automation,
+                expected_owner: Some(owner),
+            };
+            match change {
+                Switch::Remove => client.automation_remove_expecting(&params).await,
+                Switch::Enable => client.automation_enable_expecting(&params).await,
+                Switch::Disable => client.automation_disable_expecting(&params).await,
+            }
+        }
+        None => {
+            let params = AutomationRef { automation };
+            match change {
+                Switch::Remove => client.automation_remove(&params).await,
+                Switch::Enable => client.automation_enable(&params).await,
+                Switch::Disable => client.automation_disable(&params).await,
+            }
+        }
+    };
+    done.map_err(|error| too_old(error.into()))
+}
+
+/// An expected owner on enable, disable or remove needs a host that offers `automation-owner-fence/1`; one with only
+/// `automation-owners/1` would ignore it and change the automation whatever its owner.
+fn require_fence(
+    offers: impl Fn(&str) -> bool,
+    owner: Option<&AutomationOwner>,
+) -> Result<(), CliError> {
+    if owner.is_some() && !offers(capabilities::AUTOMATION_OWNER_FENCE) {
+        return Err(CliError::new(
+            codes::METHOD_NOT_FOUND,
+            "this host is too old to check the owner on enable, disable or remove; update it",
+            exit::ERROR,
+        ));
+    }
+    Ok(())
+}
+
+/// An expected owner needs a host that knows `automation-owners/1`; an older one would drop it and run blindly.
+fn require_owners(client: &Client, owner: Option<&AutomationOwner>) -> Result<(), CliError> {
+    if owner.is_some() && !client.has_capability(capabilities::AUTOMATION_OWNERS) {
+        return Err(CliError::new(
+            codes::METHOD_NOT_FOUND,
+            "this host is too old for automation owners; update it",
+            exit::ERROR,
+        ));
+    }
+    Ok(())
+}
+
+/// The extra arguments a create or edit gives; none when no option was given.
+fn extra_args_of(args: Vec<String>) -> Option<Vec<String>> {
+    (!args.is_empty()).then_some(args)
+}
+
+/// Session reuse as the flags set it: on, off, or unchanged when neither flag is given.
+fn reuse_of(reuse: bool, fresh: bool) -> Option<bool> {
+    match (reuse, fresh) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    }
+}
+
+/// The launch options need a host that knows `automation-launch/1`; an older one would drop them.
+fn require_launch(
+    client: &Client,
+    extra_args: Option<&[String]>,
+    reuse: Option<bool>,
+) -> Result<(), CliError> {
+    let given = extra_args.is_some() || reuse.is_some();
+    if given && !client.has_capability(capabilities::AUTOMATION_LAUNCH) {
+        return Err(CliError::new(
+            codes::METHOD_NOT_FOUND,
+            "this host is too old for automation launch options; update it",
+            exit::ERROR,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use massorca_protocol::capabilities;
+    use massorca_protocol::codes;
+    use massorca_protocol::methods::automations::{AutomationOwner, AutomationOwnerHost};
+
+    use super::require_fence;
+
+    fn owner() -> AutomationOwner {
+        AutomationOwner {
+            authority: "host-id".to_owned(),
+            host: AutomationOwnerHost::ThisHost,
+            revision: 1,
+        }
+    }
+
+    #[test]
+    fn an_expected_owner_is_refused_against_a_host_with_only_automation_owners() {
+        let owners_only = |name: &str| name == capabilities::AUTOMATION_OWNERS;
+        let refused = require_fence(owners_only, Some(&owner())).unwrap_err();
+        assert_eq!(refused.code, codes::METHOD_NOT_FOUND);
+        assert!(refused.message.contains("too old"), "{}", refused.message);
+        assert!(
+            require_fence(owners_only, None).is_ok(),
+            "without a token the plain selector still goes"
+        );
+        let fenced = |name: &str| name == capabilities::AUTOMATION_OWNER_FENCE;
+        assert!(require_fence(fenced, Some(&owner())).is_ok());
     }
 }

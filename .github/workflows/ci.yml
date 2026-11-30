@@ -216,6 +216,28 @@ jobs:
       - if: runner.os == 'Linux'
         run: cargo clippy -p massorca-ui -p massorca-desktop --all-targets --locked -- -D warnings
       - run: cargo test -p massorca-ui -p massorca-desktop --locked
+      # The usage ring in each state and the rail with its usage popover open, from fixed readings (no service). Only these
+      # fixture shots run, not the whole shell harness, so the job stays short.
+      # The runner has no GPU, so GPUI's headless renderer needs a software Vulkan adapter (Mesa's lavapipe).
+      - name: Software Vulkan for the usage screenshots
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+      - name: Usage screenshots
+        if: runner.os == 'Linux'
+        env:
+          MASSORCA_SCREENSHOT_DIR: ${{ runner.temp }}/usage-screenshots
+        run: |
+          cargo test -p massorca-ui --test usage_ring_screenshots --locked -- --ignored
+          cargo test -p massorca-desktop --test screenshots --locked -- --ignored --exact usage_fixture_screenshots
+      - name: Upload the usage screenshots
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: usage-screenshots-linux
+          path: ${{ runner.temp }}/usage-screenshots
+          if-no-files-found: error
 
   # A core-only change still reaches the desktop through the client and the
   # service, so the desktop's real-service tests run against it. Only the
@@ -441,6 +463,15 @@ jobs:
             ${{ runner.temp }}/phone-screen-text.txt
           if-no-files-found: ignore
           include-hidden-files: true
+          retention-days: 7
+      # Written only when the non-blocking idle-terminal check fails; it never fails the job.
+      - name: Keep the idle terminal's snapshot evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: idle-snapshot-evidence
+          path: ${{ runner.temp }}/idle-snapshot-evidence.txt
+          if-no-files-found: ignore
           retention-days: 7
 
   # Linux programs for the desktop bundle (decisions 0075, 0076): build and check only, no secrets, nothing published.

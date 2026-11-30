@@ -22,12 +22,12 @@
         "source": "https://code.claude.com/docs/en/setup",
         "sourceChecked": "2026-11-22",
         "install": [
-          { "os": "windows", "command": ["winget", "install", "Anthropic.ClaudeCode"] },
+          { "os": "windows", "command": ["winget", "install", "--id", "Anthropic.ClaudeCode", "-e"] },
           { "os": "linux", "command": ["npm", "install", "-g", "@anthropic-ai/claude-code@latest"] },
           { "os": "macos", "command": ["brew", "install", "--cask", "claude-code"] }
         ],
         "uninstall": [
-          { "os": "windows", "command": ["winget", "uninstall", "Anthropic.ClaudeCode"] },
+          { "os": "windows", "command": ["winget", "uninstall", "--id", "Anthropic.ClaudeCode", "-e"] },
           { "os": "linux", "command": ["npm", "uninstall", "-g", "@anthropic-ai/claude-code"] },
           { "os": "macos", "command": ["brew", "uninstall", "--cask", "claude-code"] }
         ]

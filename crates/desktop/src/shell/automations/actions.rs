@@ -40,10 +40,12 @@ impl Shell {
         self.automations.open_editor(target);
         let workspaces = self.workspace_choices();
         let supported = self.store.read(cx).state().automation_destinations;
+        let launch_supported = self.store.read(cx).state().automation_launch;
         self.automation_editor = Some(AutomationEditor::new(
             automation.as_ref(),
             &workspaces,
             supported,
+            launch_supported,
             cx,
         ));
         cx.notify();

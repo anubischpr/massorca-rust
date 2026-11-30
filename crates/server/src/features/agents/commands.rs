@@ -38,11 +38,13 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "kind": { "type": "string" },
                     "prompt": { "type": "string" },
                     "args": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "read_only": { "type": "boolean" },
                     "title": { "type": "string" },
                     "request_id": { "type": "string" },
                     "model": { "type": "string" },
-                    "effort": { "type": "string" }
+                    "effort": { "type": "string" },
+                    "account": { "type": "string" }
                 }
             }),
         ),
@@ -411,6 +413,32 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "kind": { "type": "string" },
                     "from": { "type": "string" },
                     "label": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.import-electron",
+            "Preview importing the Electron app's agent accounts",
+            "agent.accounts.electron_preview",
+            json!({
+                "type": "object",
+                "required": ["from"],
+                "properties": {
+                    "from": { "type": "string" },
+                    "profile": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.import-electron-apply",
+            "Import the Electron app's agent accounts",
+            "agent.accounts.electron_import",
+            json!({
+                "type": "object",
+                "required": ["from"],
+                "properties": {
+                    "from": { "type": "string" },
+                    "profile": { "type": "string" }
                 }
             }),
         ),
