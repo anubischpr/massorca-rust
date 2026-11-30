@@ -40,6 +40,8 @@ const RING_TOP_INSET: f32 = (SIZE_RAIL_BUTTON - SIZE_USAGE_RING) / 2.0;
 const REFRESH_LABEL: &str = "Refresh usage";
 /// The footer's reading while a refresh runs over a shown reading (A104).
 const CHECKING_LABEL: &str = "Checking…";
+/// The note under a list whose windows all count tokens only: their limits were not reported (A106).
+const TOKENS_ONLY_NOTE: &str = "Limits were not reported, so only token counts show.";
 
 /// Whether a ring's popover is open, and how: opened by hover (it closes when the pointer leaves both the ring and the
 /// popover), or pinned by a click or a key (it stays until a second click, a click outside or Escape).
@@ -207,8 +209,8 @@ fn after_delay(
     .detach();
 }
 
-/// The popover's content, top to bottom (A102, A103): the header, then the state's body (bars, text, placeholders or the
-/// error row), then the footer. Only what the service reports is drawn.
+/// The popover's content, top to bottom (A102, A103): the header, the state's body, the extras, then the footer. Only what
+/// the service reports is drawn.
 fn usage_popover_body(
     usage: &UsageModel,
     position: usize,
@@ -220,46 +222,13 @@ fn usage_popover_body(
 ) -> impl IntoElement {
     let kind = super::rail::agent_kind(usage.agent);
     let palette = theme.palette;
-    let mut body = div()
+    let body = div()
         .flex()
         .flex_col()
         .gap(px(SPACE_3))
-        .child(popover_header(kind, theme));
-    body = match usage.status {
-        UsageStatus::Loading => body.child(loading_blocks()),
-        UsageStatus::NotReported => body.child(usage_text(
-            format!(
-                "Usage not reported. {} did not return any usage window for this account.",
-                kind.label()
-            ),
-            theme,
-        )),
-        UsageStatus::Unavailable | UsageStatus::NeedsNewerService => {
-            body.child(usage_text("Usage unavailable".to_owned(), theme))
-        }
-        UsageStatus::SignedOut => body.child(usage_text(
-            format!(
-                "Signed out. Sign in to {} on This PC to see usage.",
-                kind.label()
-            ),
-            theme,
-        )),
-        UsageStatus::Failed { .. } => body.child(error_row(theme)),
-        UsageStatus::Percent(_) | UsageStatus::TokensOnly => {
-            body.children(windows_section(usage, position, &palette, theme))
-        }
-    };
-    // A successful read, even an empty one, shows its age; loading, unavailable and a dropped error do not (A103).
-    let checked = match usage.status {
-        UsageStatus::Percent(_) | UsageStatus::TokensOnly | UsageStatus::NotReported => {
-            (!usage.read_text.is_empty()).then(|| format!("Checked {}", usage.read_text))
-        }
-        UsageStatus::Loading
-        | UsageStatus::Unavailable
-        | UsageStatus::NeedsNewerService
-        | UsageStatus::SignedOut
-        | UsageStatus::Failed { .. } => None,
-    };
+        .child(popover_header(kind, usage.plan.as_deref(), theme))
+        .children(status_body(usage, position, kind, &palette, theme))
+        .children(extras_section(usage, &palette, theme));
     // Signed out sends the person to the accounts page instead of the usage page (A102), and hides the refresh (A104).
     let link_label = if usage.status == UsageStatus::SignedOut {
         "Open accounts"
@@ -268,6 +237,7 @@ fn usage_popover_body(
     };
     let refresh = (usage.status != UsageStatus::SignedOut)
         .then(|| refresh_button(usage, position, refreshing, shell, refresh_focus));
+    let checked = checked_text(usage.status, &usage.read_text);
     body.child(popover_footer(
         footer_reading(checked, refreshing),
         refresh,
@@ -279,7 +249,50 @@ fn usage_popover_body(
     ))
 }
 
-/// The window blocks in the order A102 gives, at most `MAX_BARS` of them with a bar. The rest are counted on one line.
+/// The body under the header, by the reading's state (A102, A103): the windows, a line of text, the loading blocks or the
+/// error row, where a kept error shows its windows above its row.
+fn status_body(
+    usage: &UsageModel,
+    position: usize,
+    kind: AgentKind,
+    palette: &Palette,
+    theme: &Theme,
+) -> Vec<AnyElement> {
+    match usage.status {
+        UsageStatus::Loading => vec![loading_blocks()],
+        UsageStatus::NotReported => {
+            let text = format!(
+                "Usage not reported. {} did not return any usage window for this account.",
+                kind.label()
+            );
+            vec![usage_text(text, theme).into_any_element()]
+        }
+        UsageStatus::Unavailable | UsageStatus::NeedsNewerService => {
+            vec![usage_text("Usage unavailable".to_owned(), theme).into_any_element()]
+        }
+        UsageStatus::SignedOut => {
+            let text = format!(
+                "Signed out. Sign in to {} on This PC to see usage.",
+                kind.label()
+            );
+            vec![usage_text(text, theme).into_any_element()]
+        }
+        UsageStatus::Failed { .. } if usage.windows.is_empty() => {
+            vec![error_row(false, theme).into_any_element()]
+        }
+        UsageStatus::Failed { .. } => {
+            let mut blocks = windows_section(usage, position, palette, theme);
+            blocks.push(error_row(true, theme).into_any_element());
+            blocks
+        }
+        UsageStatus::Percent(_) | UsageStatus::TokensOnly => {
+            windows_section(usage, position, palette, theme)
+        }
+    }
+}
+
+/// The window blocks in the order A102 gives, at most `MAX_BARS` of them. The rest are counted on one line, and a list whose
+/// windows all count tokens ends with its note (A106).
 fn windows_section(
     usage: &UsageModel,
     position: usize,
@@ -287,13 +300,15 @@ fn windows_section(
     theme: &Theme,
 ) -> Vec<AnyElement> {
     let slot = UsageSlot::new(usage.slot).unwrap_or_default();
-    let mut blocks: Vec<AnyElement> = usage
-        .windows
+    let shown = &usage.windows[..usage.windows.len().min(MAX_BARS)];
+    let mut blocks: Vec<AnyElement> = shown
         .iter()
-        .take(MAX_BARS)
         .enumerate()
         .map(|(index, line)| window_block(line, position, index, slot, palette, theme))
         .collect();
+    if all_token_only(shown) {
+        blocks.push(caption(TOKENS_ONLY_NOTE.to_owned(), theme).into_any_element());
+    }
     let more = usage.windows.len().saturating_sub(MAX_BARS);
     if more > 0 {
         let more_caption = caption(format!("{more} more on the usage page"), theme)
@@ -303,7 +318,7 @@ fn windows_section(
     blocks
 }
 
-/// One window (A102): its label and percentage, the bar, and the reset time, `space.1` apart.
+/// One window (A102): its label and its value at the trailing edge, the bar when a percentage is left, and the reset time.
 fn window_block(
     line: &UsageWindowLine,
     position: usize,
@@ -312,7 +327,7 @@ fn window_block(
     palette: &Palette,
     theme: &Theme,
 ) -> AnyElement {
-    let mut top = div()
+    let top = div()
         .h(px(20.))
         .flex()
         .items_center()
@@ -325,7 +340,8 @@ fn window_block(
                 .text_style(TYPE_BODY_SM)
                 .text_color(theme.palette.text.secondary)
                 .child(line.title.clone()),
-        );
+        )
+        .child(window_value(line, theme));
     let mut block = div()
         .id(SharedString::from(format!(
             "usage-window-{position}-{index}"
@@ -333,27 +349,130 @@ fn window_block(
         .debug_selector(move || format!("usage-window-{position}-{index}"))
         .flex()
         .flex_col()
-        .gap(px(SPACE_1));
+        .gap(px(SPACE_1))
+        .child(top);
     if let Some(left) = line.left {
-        top = top.child(
-            div()
-                .flex_none()
-                .text_style(TYPE_BODY_STRONG)
-                .tabular_figures()
-                .text_color(theme.palette.text.primary)
-                .child(line.value.clone()),
-        );
         let fill = arc_color(usage_level(f32::from(left)), slot, palette);
-        block = block
-            .child(top)
-            .child(usage_bar(f32::from(left), fill, palette.border.subtle, palette));
-    } else {
-        block = block.child(top);
+        let border = if line.reached {
+            palette.usage.ring_limit
+        } else {
+            palette.border.subtle
+        };
+        block = block.child(usage_bar(f32::from(left), fill, border, palette));
     }
     if !line.resets.is_empty() {
         block = block.child(caption(line.resets.clone(), theme));
     }
     block.into_any_element()
+}
+
+/// A window's value at its trailing edge: what is left, "Limit reached" in the danger colour, or its tokens (A106).
+fn window_value(line: &UsageWindowLine, theme: &Theme) -> Div {
+    let colour = if line.reached {
+        theme.palette.status.danger_fg
+    } else {
+        theme.palette.text.primary
+    };
+    div()
+        .flex_none()
+        .text_style(TYPE_BODY_STRONG)
+        .tabular_figures()
+        .text_color(colour)
+        .child(line.value.clone())
+}
+
+/// The extras below a subtle line, after the windows (A102): the extra usage, with its bar when a spend limit is known, and
+/// the reset credits. They never take the slot or the warning colours.
+fn extras_section(usage: &UsageModel, palette: &Palette, theme: &Theme) -> Option<AnyElement> {
+    if usage.extra.is_none() && usage.reset_credits.is_none() {
+        return None;
+    }
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1))
+        .pt(px(SPACE_2))
+        .border_t_1()
+        .border_color(palette.border.subtle);
+    if let Some(extra) = &usage.extra {
+        section = section.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_2))
+                .child(
+                    div()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(theme.palette.text.secondary)
+                        .child("Extra usage"),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_style(TYPE_CAPTION)
+                        .tabular_figures()
+                        .text_color(theme.palette.text.primary)
+                        .child(extra.amount.clone()),
+                ),
+        );
+        if let Some(fraction) = extra.fraction {
+            section = section.child(usage_bar(
+                fraction * 100.0,
+                palette.text.secondary,
+                palette.border.subtle,
+                palette,
+            ));
+        }
+    }
+    if let Some(credits) = usage.reset_credits {
+        section = section.child(
+            div()
+                .text_style(TYPE_BODY_SM)
+                .text_color(theme.palette.text.secondary)
+                .child(reset_credits_text(credits)),
+        );
+    }
+    Some(section.into_any_element())
+}
+
+/// The reset credits line: "1 reset credit available", or "2 reset credits available" (A102).
+fn reset_credits_text(credits: u32) -> String {
+    if credits == 1 {
+        "1 reset credit available".to_owned()
+    } else {
+        format!("{credits} reset credits available")
+    }
+}
+
+/// The footer's age of the reading: a successful read, or a kept error's last good read. Loading, unavailable, signed out
+/// and an error that dropped its values show none (A103).
+fn checked_text(status: UsageStatus, read_text: &str) -> Option<String> {
+    let reads = match status {
+        UsageStatus::Percent(_)
+        | UsageStatus::TokensOnly
+        | UsageStatus::NotReported
+        | UsageStatus::Failed { .. } => true,
+        UsageStatus::Loading
+        | UsageStatus::Unavailable
+        | UsageStatus::NeedsNewerService
+        | UsageStatus::SignedOut => false,
+    };
+    (reads && !read_text.is_empty()).then(|| format!("Checked {read_text}"))
+}
+
+/// The error row's words: it shows the last value only when it keeps one (A103).
+fn error_text(showing_last: bool) -> &'static str {
+    if showing_last {
+        "Could not read usage. Showing the last value."
+    } else {
+        "Could not read usage."
+    }
+}
+
+/// Whether every window in the list counts tokens only, so the popover says that limits were not reported (A106).
+fn all_token_only(lines: &[UsageWindowLine]) -> bool {
+    !lines.is_empty() && lines.iter().all(|line| line.left.is_none())
 }
 
 /// Two skeleton windows while the reading is pending: a 96 px label line, a full-width bar and a 120 px reset line each, as a real window has (A103).
@@ -389,9 +508,9 @@ fn loading_blocks() -> AnyElement {
         .into_any_element()
 }
 
-/// The header, one row of 20 px: the agent's mark at 16 px and the title "{agent} usage" (A102). The plan is not on the
-/// wire yet, so it is not drawn.
-fn popover_header(kind: AgentKind, theme: &Theme) -> impl IntoElement {
+/// The header, one row of 20 px: the agent's mark at 16 px, the title "{agent} usage" and, when the provider reports one, the
+/// plan at the trailing edge (A102).
+fn popover_header(kind: AgentKind, plan: Option<&str>, theme: &Theme) -> impl IntoElement {
     div()
         .h(px(20.))
         .flex()
@@ -407,10 +526,17 @@ fn popover_header(kind: AgentKind, theme: &Theme) -> impl IntoElement {
                 .text_color(theme.palette.text.primary)
                 .child(format!("{} usage", kind.label())),
         )
+        .children(plan.map(|plan| {
+            div()
+                .flex_none()
+                .text_style(TYPE_CAPTION)
+                .text_color(theme.palette.text.secondary)
+                .child(plan.to_owned())
+        }))
 }
 
-/// The error row (A102): an octagon-alert glyph at 12 px and the caveat, in the danger text colour.
-fn error_row(theme: &Theme) -> impl IntoElement {
+/// The error row (A102, A103): an octagon-alert glyph at 12 px and the caveat, in the danger text colour.
+fn error_row(showing_last: bool, theme: &Theme) -> impl IntoElement {
     div()
         .flex()
         .items_start()
@@ -422,7 +548,7 @@ fn error_row(theme: &Theme) -> impl IntoElement {
                 .size(IconSize::XSmall)
                 .color(theme.palette.status.danger_fg),
         )
-        .child(div().flex_1().min_w_0().child("Could not read usage."))
+        .child(div().flex_1().min_w_0().child(error_text(showing_last)))
 }
 
 /// The footer (A102, A104): the age of the reading and the refresh button at the start, and the link at the trailing edge.
