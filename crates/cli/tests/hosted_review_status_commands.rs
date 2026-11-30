@@ -109,3 +109,27 @@ fn providers_says_how_to_sign_in_a_signed_out_glab() {
     );
     assert_eq!(answer["providers"][0]["program"], "missing");
 }
+
+/// A folder workspace has no remote, so the rows keep the default order instead of being refused.
+#[test]
+fn providers_of_a_folder_workspace_answer_in_the_default_order() {
+    let sandbox = Sandbox::new();
+    let gh_dir = tempfile::tempdir().expect("temp dir");
+    let glab_dir = tempfile::tempdir().expect("temp dir");
+    let gh = stand_in(gh_dir.path(), "gh", "gh version 2.40.0\n", GH_STATUS);
+    let glab = stand_in(glab_dir.path(), "glab", "glab 1.36.0\n", GLAB_SIGNED_OUT);
+    sandbox.set_env("MASSORCA_GH", utf8(&gh));
+    sandbox.set_env("MASSORCA_GLAB", utf8(&glab));
+    let notes = sandbox.home().join("notes");
+    std::fs::create_dir_all(&notes).expect("create the folder");
+    sandbox.json_ok("default", &["project", "add", utf8(&notes), "--folder"]);
+    let workspace = sandbox.json_ok("default", &["workspace", "create", "notes", "main"]);
+    let id = workspace["id"].as_str().expect("the workspace id");
+
+    let answer = sandbox.json_ok("default", &["review", "providers", "-w", id]);
+
+    assert_eq!(answer["providers"][0]["provider"], "github", "{answer}");
+    assert_eq!(answer["providers"][0]["signed_in"], "yes", "{answer}");
+    assert_eq!(answer["providers"][1]["provider"], "gitlab", "{answer}");
+    assert_eq!(answer["providers"][1]["signed_in"], "no", "{answer}");
+}
