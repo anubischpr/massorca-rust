@@ -36,6 +36,14 @@ Two cases still prompt for folder trust. Both stay untrusted under option A. The
 - **Sessions with no MassOrca account** (Claude or Codex). Option A, today: nothing is written, the session notes "Folder not trusted for <agent>: no MassOrca account home", and the vendor may ask. Option B edits the person's own vendor home. For Claude, it is `<home>/.claude.json`, setting `projects["<folder>"].hasTrustDialogAccepted` to `true` and keeping every other key. For Codex, it is `<home>/.codex/config.toml`, adding `[projects."<folder>"]` with `trust_level = "trusted"` and keeping the rest of the file as written.
 - **Antigravity sessions.** Option A, today: nothing is written, with the same note. Option B adds the session's exact folder to the `trustedWorkspaces` entry of `<home>/.gemini/antigravity-cli/settings.json`. No vendor document confirms that entry's format or how it spells a folder. The inventory (`docs/inventory/agents.md`) describes one exact-folder entry per worktree, but that is not a vendor source.
 
+## Conference room sends (2026-11-30)
+
+The owner's rule "the app starts nothing by itself on send" covers a mention inside a chat with one agent: the receiving agent reads it and starts any child session itself.
+
+| # | Decision taken | Alternative | What changes with the alternative |
+|---|---|---|---|
+| R1 | **A line sent in a team's Conference room still starts the addressed bot's session.** The room is addressed to the team's bots, so sending there is the request to run. | The room only posts the line, and a bot runs only when a person or an agent starts it. | Room lines stop starting work; every bot run needs a second action. |
+
 ## Smaller decisions (confirm in one pass)
 
 Navigation and pages

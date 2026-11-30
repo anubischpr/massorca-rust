@@ -433,6 +433,67 @@ fn fold_accent(ch: char) -> char {
     }
 }
 
+/// The model and effort a bot's start names: its stored choices, each only while its kind still offers it. `agent.start`
+/// refuses a model or effort the kind does not take, and a stale one would fail the whole start.
+fn bot_options(
+    agents: &Agents,
+    kind: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let declared = agents
+        .kinds()
+        .kinds
+        .into_iter()
+        .find(|candidate| candidate.id == kind);
+    let models: Vec<(String, Option<Vec<String>>)> = declared
+        .as_ref()
+        .and_then(|kind| kind.model.as_ref())
+        .map(|declared| {
+            declared
+                .choices
+                .iter()
+                .map(|choice| (choice.id.clone(), choice.efforts.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let levels: Vec<String> = declared
+        .as_ref()
+        .and_then(|kind| kind.effort.as_ref())
+        .map(|declared| {
+            declared
+                .levels
+                .iter()
+                .map(|level| level.id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    offered_options(&models, &levels, model, effort)
+}
+
+/// The stored model and effort that the kind still offers: a model it no longer declares drops its level too, and a
+/// level stays only when the kind declares it and the model accepts it (`None` accepts every level).
+fn offered_options(
+    models: &[(String, Option<Vec<String>>)],
+    levels: &[String],
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let declared = model.and_then(|model| models.iter().find(|(id, _)| id == model));
+    let dropped = model.is_some() && declared.is_none();
+    let kept_effort = effort
+        .filter(|_| !dropped)
+        .filter(|effort| levels.iter().any(|level| level == *effort))
+        .filter(|effort| match declared {
+            Some((_, Some(accepted))) => accepted.iter().any(|id| id == *effort),
+            _ => true,
+        });
+    (
+        declared.map(|(id, _)| id.clone()),
+        kept_effort.map(str::to_owned),
+    )
+}
+
 /// Starts the bot's agent. A failure here is a start that spawned nothing.
 #[allow(clippy::too_many_arguments)]
 fn spawn(
@@ -445,6 +506,12 @@ fn spawn(
     request: &str,
     grant: SecretGrant,
 ) -> Result<String, ErrorBody> {
+    let (model, effort) = bot_options(
+        agents,
+        &bot.kind,
+        bot.model.as_deref(),
+        bot.effort.as_deref(),
+    );
     let session = agents.start(
         AgentStartParams {
             account: None,
@@ -460,9 +527,9 @@ fn spawn(
             // A retry of an attempt that left a live run finds that run instead of starting a second one.
             request_id: Some(request.to_owned()),
             permission_mode: mode,
-            model: None,
+            model,
             fast: None,
-            effort: None,
+            effort,
         },
         grant,
     )?;
@@ -491,7 +558,15 @@ pub(super) fn start_reply_run(
         read_only: false,
         permission_mode: team_mode(agents, team, bot),
     };
-    start_room_run(store, agents, workspaces, team, run, grant, changes)
+    let options = bot_options(
+        agents,
+        &bot.kind,
+        bot.model.as_deref(),
+        bot.effort.as_deref(),
+    );
+    start_room_session(
+        store, agents, workspaces, team, run, options, grant, changes,
+    )
 }
 
 /// A one-turn run of the Conference room in the team's folder: a bot's reply, or the routing query (AUTO-13).
@@ -504,7 +579,7 @@ pub(super) struct RoomRun {
     pub(super) permission_mode: Option<String>,
 }
 
-/// Starts `run` in `team`'s folder and returns its session.
+/// Starts `run` in `team`'s folder and returns its session, with the default model and effort of its kind.
 pub(super) fn start_room_run(
     store: &Store,
     agents: &Agents,
@@ -514,9 +589,34 @@ pub(super) fn start_room_run(
     grant: SecretGrant,
     changes: &mut Changes,
 ) -> Result<String, ErrorBody> {
+    start_room_session(
+        store,
+        agents,
+        workspaces,
+        team,
+        run,
+        (None, None),
+        grant,
+        changes,
+    )
+}
+
+/// Starts `run` in `team`'s folder with the model and effort the run names, and returns its session.
+#[allow(clippy::too_many_arguments)]
+fn start_room_session(
+    store: &Store,
+    agents: &Agents,
+    workspaces: &Workspaces,
+    team: &TeamRow,
+    run: RoomRun,
+    options: (Option<String>, Option<String>),
+    grant: SecretGrant,
+    changes: &mut Changes,
+) -> Result<String, ErrorBody> {
     // The team folder is made under the gate, as a task start makes it.
     let _gate = start_gate();
     let workspace = team_folder(store, workspaces, team, changes)?;
+    let (model, effort) = options;
     let session = agents.start(
         AgentStartParams {
             account: None,
@@ -531,9 +631,9 @@ pub(super) fn start_room_run(
             rows: None,
             request_id: Some(run.request),
             permission_mode: run.permission_mode,
-            model: None,
+            model,
             fast: None,
-            effort: None,
+            effort,
         },
         grant,
     )?;
@@ -809,6 +909,77 @@ mod tests {
     };
 
     use super::*;
+
+    fn declared_models() -> Vec<(String, Option<Vec<String>>)> {
+        vec![
+            ("opus".to_owned(), None),
+            ("haiku".to_owned(), Some(vec!["low".to_owned()])),
+        ]
+    }
+
+    fn declared_levels() -> Vec<String> {
+        vec!["low".to_owned(), "high".to_owned()]
+    }
+
+    #[test]
+    fn a_stored_model_and_level_the_kind_still_offers_are_sent() {
+        assert_eq!(
+            offered_options(
+                &declared_models(),
+                &declared_levels(),
+                Some("opus"),
+                Some("high")
+            ),
+            (Some("opus".to_owned()), Some("high".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_level_the_stored_model_does_not_accept_falls_back_to_none() {
+        assert_eq!(
+            offered_options(
+                &declared_models(),
+                &declared_levels(),
+                Some("haiku"),
+                Some("high")
+            ),
+            (Some("haiku".to_owned()), None)
+        );
+    }
+
+    #[test]
+    fn a_model_the_kind_no_longer_declares_falls_back_to_none_with_its_level() {
+        assert_eq!(
+            offered_options(
+                &declared_models(),
+                &declared_levels(),
+                Some("gone"),
+                Some("low")
+            ),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_level_the_kind_no_longer_declares_falls_back_to_none() {
+        assert_eq!(
+            offered_options(
+                &declared_models(),
+                &declared_levels(),
+                Some("opus"),
+                Some("max")
+            ),
+            (Some("opus".to_owned()), None)
+        );
+    }
+
+    #[test]
+    fn a_level_without_a_model_stands_when_the_kind_declares_it() {
+        assert_eq!(
+            offered_options(&declared_models(), &declared_levels(), None, Some("low")),
+            (None, Some("low".to_owned()))
+        );
+    }
 
     fn task_in(store: &Store) -> TaskRow {
         let id = new_id();

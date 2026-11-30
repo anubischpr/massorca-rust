@@ -44,6 +44,11 @@ const SPARKLE_SIZE: f32 = 14.0;
 /// Why Fast is off for a model that offers none, when neither the service nor its agent gave a reason.
 const NO_FAST_MODEL: &str = "This model does not support fast mode.";
 
+/// The wand of the row that leaves model and effort to the job; its agent's own mark is not used there.
+fn unset_mark() -> Icon {
+    Icon::new(IconName::WandSparkles).size(IconSize::Small)
+}
+
 /// What one model row shows.
 struct ModelRow {
     row: RowRef,
@@ -218,6 +223,21 @@ impl ModelPicker {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
+        if let (Some(label), PickerView::Agent(agent), true) = (
+            self.state.unset_label(),
+            self.state.view(),
+            self.state.query().is_empty(),
+        ) {
+            // Set apart from the models: shortcuts and favourites count only those.
+            list = list.child(
+                div()
+                    .pb(px(SPACE_1))
+                    .mb(px(SPACE_1))
+                    .border_b_1()
+                    .border_color(p.border.subtle)
+                    .child(self.unset_row(label.clone(), agent, cx)),
+            );
+        }
         if rows.is_empty() {
             list = list.child(self.empty_line(&p, self.empty_copy()));
         }
@@ -385,6 +405,45 @@ impl ModelPicker {
             .child("Open Marketplace")
     }
 
+    /// The row that clears model and level back to the owner's unset choice, on `agent`.
+    fn unset_row(
+        &self,
+        label: SharedString,
+        agent: usize,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = cx.theme().palette;
+        let current =
+            self.state.choice().model.is_empty() && self.state.current_agent() == Some(agent);
+        div()
+            .id("model-picker-unset")
+            .debug_selector(|| "model-picker-unset".to_owned())
+            .role(Role::ListBoxOption)
+            .aria_label(label.clone())
+            .aria_selected(current)
+            .flex()
+            .items_center()
+            .gap(px(SPACE_2))
+            .h(px(SIZE_CONTROL_COMFORTABLE))
+            .px(px(SPACE_2))
+            .rounded(px(RADIUS_MD))
+            .cursor_pointer()
+            .text_style(if current { TYPE_BODY_STRONG } else { TYPE_BODY })
+            .text_color(p.text.secondary)
+            .hover(move |s| s.bg(p.fill.hover_overlay))
+            .when(self.state.unset_highlighted(), |row| {
+                row.bg(p.fill.selected_overlay)
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_unset(agent, cx)))
+            .child(
+                div()
+                    .debug_selector(|| "model-picker-unset-icon".to_owned())
+                    .flex_none()
+                    .child(unset_mark().color(p.text.secondary)),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(label))
+    }
+
     /// One model row: provider mark, name, a star on hover and the `Mod+n` badge.
     fn model_row(&self, item: ModelRow, cx: &mut Context<Self>) -> Stateful<Div> {
         let ModelRow {
@@ -433,6 +492,7 @@ impl ModelPicker {
             .child(star);
         div()
             .id(("model-row", position))
+            .debug_selector(move || format!("model-row-{position}"))
             .group(star_group)
             .role(Role::ListBoxOption)
             .aria_label(name.clone())
@@ -660,5 +720,15 @@ impl ModelPicker {
                     picker.update(cx, |picker, cx| picker.set_speed(index == 1, cx));
                 }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unset_mark;
+
+    #[test]
+    fn the_unset_row_is_marked_with_the_wand_sparkles_icon() {
+        assert!(format!("{:?}", unset_mark()).contains("WandSparkles"));
     }
 }

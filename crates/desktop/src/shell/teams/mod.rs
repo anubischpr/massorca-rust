@@ -2,7 +2,7 @@
 
 mod access;
 mod board;
-mod bot_advanced;
+mod bot_choice;
 mod bot_skills;
 mod card_menu;
 mod conference;

@@ -2,45 +2,49 @@
 //! project or a memory entry. A form reads its fields when it is submitted; a refusal keeps it open
 //! with the reason, and nothing changes until the state accepts the change.
 
+use std::collections::BTreeMap;
+
 use super::super::Shell;
-use super::bot_advanced::{AdvancedOptions, advanced_view};
+use super::bot_choice::{OpenedBotChoice, bot_picker, kind_id, sent_values};
 use super::bot_skills::{SkillChips, skills_view};
 use super::new_project::{NewProjectDialog, new_project_view};
 use super::team_bots::bots_section;
 use crate::model::agent_kinds::{
-    KindChoice, bot_kind_choices, choice_at, first_available, sample_bot_kind_choices,
+    KindChoice, bot_kind_choices, sample_bot_kind_choices, session_kind_choices,
 };
+use crate::model::agent_models::listing_reasons;
 use crate::model::marketplace::MarketplaceItemId;
 use crate::model::navigation::MarketplacePage;
 use crate::model::teams::{
     Bot, BotChange, BotForm, BotId, CHARACTER_CHOICES, MemoryId, NewBot, NewTeam, ProjectId,
-    TeamChange, TeamError, TeamForm, TeamId, TeamPage, TeamsState, check_name, kind_options,
+    TeamChange, TeamError, TeamForm, TeamId, TeamPage, TeamsState, check_name,
     new_team_access_hint,
 };
 use crate::service::ServiceHandle;
+use crate::shell::start_page::agent_brands;
 use gpui::{
     App, Context, Entity, Focusable, SharedString, Subscription, WeakEntity, Window, div,
     prelude::*, px,
 };
+use massorca_protocol::methods::agents::AgentKind;
 use massorca_protocol::methods::teams::{
     BotAddParams, BotRemoveParams, BotUpdateParams, TeamCharacter, TeamCreateParams,
     TeamUpdateParams,
 };
 use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::dialog::{Dialog, DialogVariant, DialogWidth};
+use massorca_ui::components::model_picker::ModelPicker;
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::select::{SelectEvent, SelectView};
 use massorca_ui::components::switch::Switch;
 use massorca_ui::components::text_field::{TextField, TextFieldEvent};
-use massorca_ui::tokens::{SPACE_1, SPACE_3, TYPE_BODY_SM};
+use massorca_ui::tokens::{SPACE_1, SPACE_3, TYPE_BODY_SM, TYPE_LABEL};
 use massorca_ui::{ActiveTheme, TextStyled};
 
 /// Why an Add bot form cannot be sent when the service lists no kind a bot can run on.
 const NO_AGENT_KIND: &str = "No agent kind is installed on this service.";
 /// Why an Add bot form cannot be sent when every kind the service lists is unavailable on this host.
 const NO_AVAILABLE_KIND: &str = "No agent kind is available on this host.";
-/// Why an Edit bot form lists a bot's kind that the service does not offer; the form keeps it unchanged.
-const KIND_NOT_LISTED: &str = "Not installed on this service.";
 
 /// The New team form, or the Edit team form of an existing team: the same fields, with a new team's lead and
 /// host or an existing team's shape.
@@ -102,15 +106,16 @@ pub(in crate::shell) struct AddBotDialog {
     edit: Option<BotEdit>,
     name: Entity<TextField>,
     role: Entity<TextField>,
-    /// The kinds the form offers, in the order the service lists them (`agent.kinds`).
+    /// The kinds the service lists, the ones this host cannot run included: those keep their Marketplace links.
     kinds: Vec<KindChoice>,
-    agent: usize,
-    agent_select: Entity<SelectView>,
+    /// The service's agent kinds, which the picker reads for each kind's models and levels.
+    catalogue: Vec<AgentKind>,
+    /// The shared model picker: the form's "Agent and model" field.
+    picker: Entity<ModelPicker>,
+    opened: OpenedBotChoice,
     host_select: Entity<SelectView>,
     /// The offered kinds this host cannot run, each with the Marketplace item its link opens.
     unavailable: Vec<UnavailableKind>,
-    /// The Model and Effort choices under Advanced options, for the kind the form has chosen.
-    pub(super) advanced: AdvancedOptions,
     pub(super) skills: SkillChips,
     error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
@@ -126,19 +131,21 @@ struct BotEdit {
 impl AddBotDialog {
     /// The values the form holds now, as the service names them.
     fn form(&self, cx: &App) -> BotForm {
-        let (model, effort) = self.advanced.values(cx);
+        let picker = self.picker.read(cx).state();
+        let (model, effort) = sent_values(picker, &self.catalogue, &self.opened);
         BotForm {
             name: self.name.read(cx).text().to_owned(),
             job: self.role.read(cx).text().to_owned(),
-            kind: self
-                .kinds
-                .get(self.agent)
-                .map(|kind| kind.id.clone())
-                .unwrap_or_default(),
+            kind: kind_id(picker, &self.opened.agents).unwrap_or_default(),
             model,
             effort,
             skills: self.skills.chosen.clone(),
         }
+    }
+
+    /// The service's kind the picker's agent names; `None` when the picker names no agent.
+    fn kind(&self, cx: &App) -> Option<String> {
+        kind_id(self.picker.read(cx).state(), &self.opened.agents)
     }
 }
 
@@ -319,45 +326,49 @@ impl Shell {
             name.update(cx, |field, cx| field.set_text(&current.name, window, cx));
             role.update(cx, |field, cx| field.set_text(&current.role, window, cx));
         }
-        // A connected service offers the kinds it lists as installed; sample data offers the four built-ins.
-        let mut kinds = match &self.service {
-            Some(_) => bot_kind_choices(&self.store.read(cx).state().agent_kinds),
-            None => sample_bot_kind_choices(),
-        };
-        // A bot kind the service does not list stays on the form as a choice nobody can pick, so saving keeps it.
-        let agent = match &bot {
-            Some(current) => match kinds.iter().position(|kind| kind.id == current.kind) {
-                Some(index) => index,
-                None => {
-                    kinds.push(KindChoice {
-                        id: current.kind.clone(),
-                        name: current.kind.clone(),
-                        unavailable: Some(KIND_NOT_LISTED),
-                    });
-                    kinds.len() - 1
-                }
-            },
-            None => first_available(&kinds).unwrap_or(0),
-        };
-        let selected = if bot.is_some() {
-            Some(agent)
-        } else {
-            first_available(&kinds)
-        };
-        // A kind this host cannot run, or that is turned off, is listed disabled, with why; the form cannot choose it.
-        let agent_select = cx.new(|cx| {
-            let mut select = SelectView::new(kinds.iter().map(|kind| kind.name.clone()), cx)
-                .label("Agent")
-                .selected(selected)
-                .layer(OverlayLayer::Dialog);
-            for (index, reason) in kinds
-                .iter()
-                .enumerate()
-                .filter_map(|(index, kind)| kind.unavailable.map(|reason| (index, reason)))
-            {
-                select = select.option_unavailable(index, reason);
+        // A connected service offers the kinds it lists; sample data offers the four built-ins. The picker offers the
+        // kinds this host can run, and the others keep their Marketplace links.
+        let (kinds, offered, catalogue, brands, reasons, fast_offered) = match &self.service {
+            Some(_) => {
+                let state = self.store.read(cx).state();
+                let (installed, catalogue) = state.extension_lists();
+                (
+                    bot_kind_choices(&state.agent_kinds),
+                    session_kind_choices(&state.agent_kinds),
+                    state.agent_kinds.clone(),
+                    agent_brands(installed, catalogue),
+                    listing_reasons(&state.agent_model_listings),
+                    state.agent_fast,
+                )
             }
-            select
+            None => (
+                sample_bot_kind_choices(),
+                sample_bot_kind_choices(),
+                Vec::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                false,
+            ),
+        };
+        let stored = bot.as_ref().map(|current| {
+            (
+                current.kind.as_str(),
+                current.model.as_deref(),
+                current.effort.as_deref(),
+            )
+        });
+        let (picker_state, opened) = bot_picker(
+            &catalogue,
+            &offered,
+            &brands,
+            &reasons,
+            fast_offered,
+            stored,
+        );
+        let picker = cx.new(|cx| {
+            ModelPicker::new(picker_state, cx)
+                .field_style()
+                .layer(OverlayLayer::Dialog)
         });
         let marketplace = self.model.marketplace();
         let unavailable: Vec<UnavailableKind> = kinds
@@ -375,13 +386,6 @@ impl Shell {
                 })
             })
             .collect();
-        let agent_events = cx.subscribe_in(
-            &agent_select,
-            window,
-            |shell, _, event: &SelectEvent, _, cx| match event {
-                SelectEvent::Changed(index) => shell.set_add_bot_agent(*index, cx),
-            },
-        );
         // Bots run on the team's host; choosing another host waits for per-bot hosts.
         let team_host = self
             .model
@@ -396,25 +400,6 @@ impl Shell {
                 .disabled(true)
                 .layer(OverlayLayer::Dialog)
         });
-        // Advanced options are offered for a connected service's kinds only; sample data has none to offer.
-        let catalogue = match &self.service {
-            Some(_) => kind_options(&self.store.read(cx).state().agent_kinds),
-            None => Vec::new(),
-        };
-        let kind_id = kinds
-            .get(agent)
-            .map(|kind| kind.id.clone())
-            .unwrap_or_default();
-        let (stored_model, stored_effort) = bot.as_ref().map_or((None, None), |current| {
-            (current.model.clone(), current.effort.clone())
-        });
-        let advanced = AdvancedOptions::new(
-            catalogue,
-            &kind_id,
-            stored_model.as_deref(),
-            stored_effort.as_deref(),
-            cx,
-        );
         let skills = SkillChips::new(
             bot.as_ref()
                 .map(|current| current.skills.clone())
@@ -433,14 +418,14 @@ impl Shell {
             name,
             role,
             kinds,
-            agent,
-            agent_select,
+            catalogue,
+            picker,
+            opened,
             host_select,
             unavailable,
-            advanced,
             skills,
             error: None,
-            _subscriptions: vec![name_events, role_events, agent_events],
+            _subscriptions: vec![name_events, role_events],
         })));
         cx.notify();
     }
@@ -472,18 +457,6 @@ impl Shell {
             && let Some(&(shape, _)) = CHARACTER_CHOICES.get(index)
         {
             *character = shape;
-        }
-        cx.notify();
-    }
-
-    /// Chooses the kind at `index`. A kind this host cannot run is refused, so the form keeps its choice.
-    pub(super) fn set_add_bot_agent(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(TeamDialog::AddBot(dialog)) = &mut self.team_dialog
-            && let Some(choice) = choice_at(&dialog.kinds, index)
-        {
-            let kind = choice.id.clone();
-            dialog.agent = index;
-            dialog.advanced.choose_kind(&kind, cx);
         }
         cx.notify();
     }
@@ -710,9 +683,9 @@ impl Shell {
         }
         let name = dialog.name.read(cx).text().to_owned();
         let job = dialog.role.read(cx).text().trim().to_owned();
-        let kind = choice_at(&dialog.kinds, dialog.agent).map(|kind| kind.id.clone());
-        let (model, effort) = dialog.advanced.values(cx);
-        let skills = dialog.skills.chosen.clone();
+        let kind = dialog.kind(cx);
+        let form = dialog.form(cx);
+        let (model, effort, skills) = (form.model, form.effort, form.skills);
         let no_kinds = dialog.kinds.is_empty();
         let team = self.team_key(dialog.team, cx);
         let form = TeamDialog::AddBot(Box::new(dialog));
@@ -1269,21 +1242,32 @@ fn team_form_view(
 }
 
 fn add_bot_view(form: &AddBotDialog, shell: &WeakEntity<Shell>, cx: &App) -> Dialog {
+    let theme = *cx.theme();
+    let agent_and_model = div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1))
+        .child(
+            div()
+                .text_style(TYPE_LABEL)
+                .text_color(theme.palette.text.secondary)
+                .child("Agent and model"),
+        )
+        .child(form.picker.clone());
     let body = div()
         .flex()
         .flex_col()
         .gap(px(SPACE_3))
         .child(form.name.clone())
         .child(form.role.clone())
-        .child(form.agent_select.clone())
+        .child(agent_and_model)
         .child(form.host_select.clone())
         .children(
             form.unavailable
                 .iter()
                 .map(|kind| unavailable_link(kind, shell)),
         )
-        .child(skills_view(&form.skills, shell, cx))
-        .child(advanced_view(&form.advanced, shell));
+        .child(skills_view(&form.skills, shell, cx));
     let can_submit = !form.name.read(cx).text().trim().is_empty();
     let (on_action, on_dismiss) = (shell.clone(), shell.clone());
     let (id, title) = if form.edit.is_some() {
@@ -1504,17 +1488,18 @@ mod tests {
         });
         shell.read_with(cx, |shell, cx| match &shell.team_dialog {
             Some(TeamDialog::AddBot(form)) => {
-                let agent = form
-                    .agent_select
-                    .read(cx)
-                    .selected_label()
-                    .map(ToString::to_string);
+                let picker = form.picker.read(cx).state();
                 let host = form
                     .host_select
                     .read(cx)
                     .selected_label()
                     .map(ToString::to_string);
-                assert_eq!(agent.as_deref(), Some("Claude"));
+                assert_eq!(
+                    picker.chip_labels(),
+                    ("Claude".into(), Some("Picked from the job".into())),
+                    "a new bot opens unset on the first kind"
+                );
+                assert_eq!(picker.current_agent(), Some(0));
                 assert_eq!(host.as_deref(), Some("VPS"));
             }
             other => panic!("the Add bot form should open, found {other:?}"),
@@ -1590,26 +1575,16 @@ mod tests {
         rig.shell
             .read_with(cx, |shell, cx| match &shell.team_dialog {
                 Some(TeamDialog::AddBot(form)) => {
-                    let select = form.agent_select.read(cx);
+                    let picker = form.picker.read(cx).state();
+                    let offered: Vec<_> = picker.agents().iter().map(|agent| agent.kind).collect();
                     assert_eq!(
-                        select.selected_label().map(ToString::to_string).as_deref(),
-                        Some("Claude")
+                        offered,
+                        vec![massorca_ui::components::agent_icon::AgentKind::Claude],
+                        "the kind the host cannot run is not offered"
                     );
-                    assert_eq!(
-                        select.option_reason(1).map(ToString::to_string).as_deref(),
-                        Some("Not available on this host")
-                    );
+                    assert_eq!(picker.current_agent(), Some(0));
                 }
                 other => panic!("the Add bot form should open, found {other:?}"),
-            });
-        rig.shell
-            .update(cx, |shell, cx| shell.set_add_bot_agent(1, cx));
-        rig.shell
-            .read_with(cx, |shell, _| match &shell.team_dialog {
-                Some(TeamDialog::AddBot(form)) => {
-                    assert_eq!(form.agent, 0, "the unavailable kind is refused")
-                }
-                other => panic!("the Add bot form should stay open, found {other:?}"),
             });
         click(cx, "button:add-bot-marketplace-codex");
         rig.shell.read_with(cx, |shell, _| {
@@ -1645,26 +1620,16 @@ mod tests {
         rig.shell
             .read_with(cx, |shell, cx| match &shell.team_dialog {
                 Some(TeamDialog::AddBot(form)) => {
-                    let select = form.agent_select.read(cx);
+                    let picker = form.picker.read(cx).state();
+                    let offered: Vec<_> = picker.agents().iter().map(|agent| agent.kind).collect();
                     assert_eq!(
-                        select.selected_label().map(ToString::to_string).as_deref(),
-                        Some("Claude")
+                        offered,
+                        vec![massorca_ui::components::agent_icon::AgentKind::Claude],
+                        "the turned-off kind is not offered"
                     );
-                    assert_eq!(
-                        select.option_reason(1).map(ToString::to_string).as_deref(),
-                        Some("Turned off")
-                    );
+                    assert_eq!(picker.current_agent(), Some(0));
                 }
                 other => panic!("the Add bot form should open, found {other:?}"),
-            });
-        rig.shell
-            .update(cx, |shell, cx| shell.set_add_bot_agent(1, cx));
-        rig.shell
-            .read_with(cx, |shell, _| match &shell.team_dialog {
-                Some(TeamDialog::AddBot(form)) => {
-                    assert_eq!(form.agent, 0, "the turned-off kind is refused")
-                }
-                other => panic!("the Add bot form should stay open, found {other:?}"),
             });
         click(cx, "button:add-bot-marketplace-codex");
         rig.shell.read_with(cx, |shell, _| {
@@ -2256,7 +2221,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_new_bot_sends_the_model_and_effort_its_advanced_options_set(cx: &mut TestAppContext) {
+    fn a_new_bot_sends_the_model_and_effort_the_picker_chose(cx: &mut TestAppContext) {
         let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
         connect(
             &rig,
@@ -2271,12 +2236,11 @@ mod tests {
         draw(cx);
         let name = bot_form(&rig.shell, cx, |form| form.name.clone());
         name.update_in(cx, |field, window, cx| field.set_text("Ada", window, cx));
-        click(cx, "button:bot-form-advanced");
-        let model = bot_form(&rig.shell, cx, |form| form.advanced.model.clone());
-        choose(&model, 1, cx);
-        // The effort select is offered again once the model is chosen, so it is read after that.
-        let effort = bot_form(&rig.shell, cx, |form| form.advanced.effort.clone());
-        choose(&effort, 2, cx);
+        click(cx, "model-picker-trigger");
+        draw(cx);
+        click(cx, "model-row-0");
+        draw(cx);
+        click(cx, "reasoning-level-1");
         rig.shell
             .update(cx, |shell, cx| shell.submit_team_dialog(cx));
         cx.run_until_parked();
@@ -2290,9 +2254,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_new_bot_sends_no_model_or_effort_while_its_advanced_options_are_untouched(
-        cx: &mut TestAppContext,
-    ) {
+    fn a_new_bot_sends_no_model_or_effort_while_the_picker_is_untouched(cx: &mut TestAppContext) {
         let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
         connect(&rig, vec![claude_options()], team("t1", "Desarrollo"), cx);
         rig.shell.update_in(cx, |shell, window, cx| {
@@ -2300,9 +2262,10 @@ mod tests {
         });
         cx.run_until_parked();
         draw(cx);
+        let picker = bot_form(&rig.shell, cx, |form| form.picker.clone());
         assert!(
-            !bot_form(&rig.shell, cx, |form| form.advanced.open),
-            "the Advanced options start collapsed"
+            !picker.read_with(cx, |picker, _| picker.is_open()),
+            "the picker starts closed"
         );
         let name = bot_form(&rig.shell, cx, |form| form.name.clone());
         name.update_in(cx, |field, window, cx| field.set_text("Ada", window, cx));
@@ -2333,15 +2296,9 @@ mod tests {
                         (sent.model.as_deref(), sent.effort.as_deref()),
                         (Some("opus"), Some("high"))
                     );
-                    let shown = |select: &Entity<SelectView>| {
-                        select
-                            .read(app)
-                            .selected_label()
-                            .map(|label| label.to_string())
-                    };
-                    assert_eq!(shown(&form.advanced.model), Some("Opus".to_owned()));
-                    assert_eq!(shown(&form.advanced.effort), Some("High".to_owned()));
-                    assert!(!form.advanced.open, "the Advanced options start collapsed");
+                    let picker = form.picker.read(app).state();
+                    assert_eq!(picker.chip_labels(), ("Opus".into(), Some("High".into())));
+                    assert_eq!(picker.current_agent(), Some(0));
                 }
                 other => panic!("the Edit bot form should open, found {other:?}"),
             });
@@ -2377,7 +2334,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn choosing_the_job_for_a_stored_model_sends_an_empty_model(cx: &mut TestAppContext) {
+    fn choosing_the_job_for_a_stored_model_sends_an_empty_model_and_effort(
+        cx: &mut TestAppContext,
+    ) {
         let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
         connect(
             &rig,
@@ -2386,9 +2345,9 @@ mod tests {
             cx,
         );
         open_first_bot_edit(&rig.shell, cx);
-        click(cx, "button:bot-form-advanced");
-        let model = bot_form(&rig.shell, cx, |form| form.advanced.model.clone());
-        choose(&model, 0, cx);
+        click(cx, "model-picker-trigger");
+        draw(cx);
+        click(cx, "model-picker-unset");
         rig.shell
             .update(cx, |shell, cx| shell.submit_team_dialog(cx));
         cx.run_until_parked();
@@ -2396,14 +2355,16 @@ mod tests {
             panic!("the edit goes to the service");
         };
         assert_eq!(
-            (params.model.as_deref(), params.effort),
-            (Some(""), None),
-            "the model clears, and the effort the new model still offers is untouched"
+            (params.model.as_deref(), params.effort.as_deref()),
+            (Some(""), Some("")),
+            "the job's row clears the model and the effort together"
         );
     }
 
     #[gpui::test]
-    fn changing_the_kind_drops_a_stored_model_the_new_kind_does_not_offer(cx: &mut TestAppContext) {
+    fn choosing_the_job_on_another_kind_sends_that_kind_and_clears_the_model_and_effort(
+        cx: &mut TestAppContext,
+    ) {
         let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
         connect(
             &rig,
@@ -2412,8 +2373,11 @@ mod tests {
             cx,
         );
         open_first_bot_edit(&rig.shell, cx);
-        let agent = bot_form(&rig.shell, cx, |form| form.agent_select.clone());
-        choose(&agent, 1, cx);
+        click(cx, "model-picker-trigger");
+        draw(cx);
+        click(cx, "rail-codex");
+        draw(cx);
+        click(cx, "model-picker-unset");
         rig.shell
             .update(cx, |shell, cx| shell.submit_team_dialog(cx));
         cx.run_until_parked();
@@ -2424,9 +2388,9 @@ mod tests {
             (
                 params.kind.as_deref(),
                 params.model.as_deref(),
-                params.effort
+                params.effort.as_deref()
             ),
-            (Some("codex"), Some(""), None)
+            (Some("codex"), Some(""), Some(""))
         );
     }
 
