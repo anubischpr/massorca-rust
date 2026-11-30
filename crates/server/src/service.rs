@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use interprocess::local_socket::{ListenerOptions, tokio::Listener};
+use massorca_core_agents::history::UsualHomes;
 use massorca_core_agents::{
     Agents, AgentsConfig, Change, EnvProvider, Listener as ChangeListener, ProvidedEnv,
     ProviderError,
@@ -121,6 +122,26 @@ impl DiscoveryOptions {
     }
 }
 
+/// Where the history readers look beyond the user's home folder: `CODEX_HOME`, which Codex reads for its own logs
+/// (decision 0157). Only the environment's starts read it, so the explicit starts never reach a real folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HistoryOptions {
+    /// `CODEX_HOME`, when it is an absolute path.
+    pub(crate) codex_home: Option<PathBuf>,
+}
+
+impl HistoryOptions {
+    /// `codex_home` from `CODEX_HOME`.
+    #[must_use]
+    pub(crate) fn from_env() -> Self {
+        Self {
+            codex_home: std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute()),
+        }
+    }
+}
+
 /// Starts services.
 #[derive(Debug)]
 pub struct Service;
@@ -143,6 +164,7 @@ impl Service {
             NetworkConfig::default(),
             vault_options,
             discovery,
+            HistoryOptions::from_env(),
             None,
             self_update,
         )
@@ -169,6 +191,7 @@ impl Service {
             network,
             vault,
             discovery,
+            HistoryOptions::default(),
             None,
             SelfUpdateOptions::from_env(),
         )
@@ -186,6 +209,7 @@ impl Service {
             NetworkConfig::default(),
             vault,
             discovery,
+            HistoryOptions::from_env(),
             None,
             self_update,
         )
@@ -203,6 +227,7 @@ impl Service {
             network,
             vault,
             DiscoveryOptions::default(),
+            HistoryOptions::default(),
             None,
             SelfUpdateOptions::from_env(),
         )
@@ -220,6 +245,7 @@ impl Service {
             network,
             vault,
             discovery,
+            HistoryOptions::from_env(),
             None,
             SelfUpdateOptions::from_env(),
         )
@@ -240,6 +266,7 @@ impl Service {
             network,
             vault,
             discovery,
+            HistoryOptions::from_env(),
             Some(checked),
             SelfUpdateOptions::from_env(),
         )
@@ -257,6 +284,7 @@ impl Service {
             NetworkConfig::default(),
             vault,
             discovery,
+            HistoryOptions::from_env(),
             None,
             Some(avatar),
             SelfUpdateOptions::from_env(),
@@ -269,6 +297,7 @@ impl Service {
         network: NetworkConfig,
         vault_options: VaultOptions,
         discovery_options: DiscoveryOptions,
+        history_options: HistoryOptions,
         checked: Option<RootAccess>,
         self_update: SelfUpdateOptions,
     ) -> Result<RunningService, ServiceError> {
@@ -277,6 +306,7 @@ impl Service {
             network,
             vault_options,
             discovery_options,
+            history_options,
             checked,
             None,
             self_update,
@@ -289,6 +319,7 @@ impl Service {
         network: NetworkConfig,
         vault_options: VaultOptions,
         discovery_options: DiscoveryOptions,
+        history_options: HistoryOptions,
         checked: Option<RootAccess>,
         avatar: Option<Arc<dyn AvatarTransport>>,
         self_update: SelfUpdateOptions,
@@ -437,8 +468,14 @@ impl Service {
             Arc::clone(&first_prompt_state),
             tokio::runtime::Handle::current(),
         ));
+        let usual_homes = UsualHomes {
+            user_home: discovery_options.home.clone(),
+            claude_config_dir: discovery_options.env.claude_config_dir.clone(),
+            codex_home: history_options.codex_home,
+        };
         let state = Arc::new(AppState {
             profile: profile.clone(),
+            usual_homes,
             store,
             events,
             agent_changes,
