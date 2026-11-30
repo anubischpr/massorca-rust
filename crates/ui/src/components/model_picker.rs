@@ -25,7 +25,7 @@ use gpui::{
     deferred, div, point, px,
 };
 
-use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
+use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind, NameTooltip};
 use crate::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuOrigin, MenuView, menu_overlay};
 use crate::components::popover::{OverlayLayer, TriggerBounds, fade_in, overlay_surface};
 use crate::components::text_field::{TextField, TextFieldEvent};
@@ -343,6 +343,14 @@ impl ModelPicker {
         cx.notify();
     }
 
+    /// Clears model and level back to the owner's unset choice on `agent`.
+    fn choose_unset(&mut self, agent: usize, cx: &mut Context<Self>) {
+        if self.state.choose_unset(agent) {
+            self.emit_change(cx);
+        }
+        cx.notify();
+    }
+
     /// Starts the bounded move of the slider from the level it was on, when the selected level changed.
     fn note_level_change(&mut self, before: Option<usize>) {
         let now = self.state.choice().effort;
@@ -442,6 +450,9 @@ impl Render for ModelPicker {
             .cursor_pointer()
             .hover(move |s| s.bg(p.fill.hover_raised))
             .when(open, |chip| chip.bg(p.fill.selected_raised))
+            .when_some(self.state.tooltip().cloned(), |chip, tooltip| {
+                chip.tooltip(move |_, cx| cx.new(|_| NameTooltip(tooltip.clone())).into())
+            })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle(window, cx)))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "down" && !this.open {
@@ -816,6 +827,45 @@ mod tests {
             PickerView::Agent(1)
         );
         assert_eq!(rows_of(&picker, cx), 1, "Codex offers one model");
+    }
+
+    #[gpui::test]
+    fn the_unset_row_clears_the_model_on_the_open_agent_and_reports_it(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::components::text_field::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let (picker, cx) = cx.add_window_view(|_, cx| {
+            ModelPicker::new(
+                sample()
+                    .with_unset("Picked from the job".into())
+                    .without_fast(),
+                cx,
+            )
+        });
+        let choices = record_choices(&picker, cx);
+        open_and_draw(&picker, cx);
+        assert!(cx.debug_bounds("segment-1").is_none(), "no speed switch");
+        click(cx, "rail-codex");
+        draw(cx);
+        click(cx, "model-picker-unset");
+        let (labels, agent) = picker.read_with(cx, |picker, _| {
+            (picker.state().chip_labels(), picker.state().current_agent())
+        });
+        assert_eq!(labels, ("Picked from the job".into(), None));
+        assert_eq!(agent, Some(1));
+        assert_eq!(
+            choices.borrow().last().map(|choice| choice.model.clone()),
+            Some(gpui::SharedString::default())
+        );
+    }
+
+    #[gpui::test]
+    fn without_unset_the_list_has_no_unset_row(cx: &mut TestAppContext) {
+        let (picker, cx) = picker_in(cx);
+        open_and_draw(&picker, cx);
+        draw(cx);
+        assert!(cx.debug_bounds("model-picker-unset").is_none());
     }
 
     #[gpui::test]
