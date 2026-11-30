@@ -51,7 +51,7 @@ pub(super) struct DelegateForm {
     /// The agents the form offers: the ones turned on and detected here, in the order the service lists them.
     pub(super) kinds: Vec<KindChoice>,
     /// The Agent field: the shared model picker, which names the agent alone (see [`agent_picker`]).
-    picker: Entity<ModelPicker>,
+    pub(super) picker: Entity<ModelPicker>,
     /// The index into `kinds` of the agent the child starts on: the parent's, or the one the person picked.
     pub(super) kind: Option<usize>,
     /// The delegation the session declares, or `None` while no session declares one.
