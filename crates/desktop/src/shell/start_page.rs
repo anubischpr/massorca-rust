@@ -1111,7 +1111,7 @@ impl Shell {
     }
 
     /// Opens Settings at General, where the workspace folder is set.
-    fn open_general_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_general_settings(&mut self, cx: &mut Context<Self>) {
         self.model.open_page(Page::Settings);
         self.settings.section = crate::model::settings_sections::SettingsSection::General;
         cx.notify();
