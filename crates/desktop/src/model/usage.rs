@@ -701,7 +701,10 @@ mod tests {
         let mut session_only = account("claude", "a-2", UsageState::Ok);
         session_only.windows = vec![session(None, Some(0))];
         let session_model = ring(&session_only, 0, NOW);
-        assert_eq!(session_model.ring_tokens.as_deref(), Some("0 tokens this session"));
+        assert_eq!(
+            session_model.ring_tokens.as_deref(),
+            Some("0 tokens this session")
+        );
     }
 
     #[test]
