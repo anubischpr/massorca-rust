@@ -43,4 +43,4 @@ gave no owner. The port 22 exclusion and the cap were not in the protocol either
 - The cap counts sockets in terminal order, so an early terminal with many listeners can leave later terminals with no
   entries while they still read as verifiable; `truncated` is the only sign of that.
 - `host forward` finds a port's printed URL through `host.ports`, so a forward to port 22 or to a port past the cap
-  prints the guessed `http://` URL.
+  prints the guessed URL (`https://` for ports 443 and 8443, as the reference guesses, `http://` otherwise).

@@ -21,12 +21,18 @@ fn without_query(url: &str) -> &str {
     url.find(['?', '#']).map_or(url, |end| &url[..end])
 }
 
-/// The URL a socket is opened at when nothing printed one, or when the caller may not read what was printed.
+/// The URL a socket is opened at when nothing printed one, or when the caller may not read what was printed. Ports 443
+/// and 8443 are guessed as `https`, as the reference does.
 pub(crate) fn guessed_url(connect_host: &str, port: u16) -> String {
-    if connect_host.contains(':') {
-        format!("http://[{connect_host}]:{port}/")
+    let scheme = if matches!(port, 443 | 8443) {
+        "https"
     } else {
-        format!("http://{connect_host}:{port}/")
+        "http"
+    };
+    if connect_host.contains(':') {
+        format!("{scheme}://[{connect_host}]:{port}/")
+    } else {
+        format!("{scheme}://{connect_host}:{port}/")
     }
 }
 
@@ -142,6 +148,26 @@ mod tests {
         assert_eq!(
             advertised_url("see http://[::1]:3000/x", 3000, "::1"),
             ("http://[::1]:3000/x".to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn ports_443_and_8443_are_guessed_as_https_but_a_printed_url_still_wins() {
+        assert_eq!(
+            advertised_url("", 443, "localhost"),
+            ("https://localhost:443/".to_owned(), false)
+        );
+        assert_eq!(
+            advertised_url("", 8443, "::1"),
+            ("https://[::1]:8443/".to_owned(), false)
+        );
+        assert_eq!(
+            advertised_url("", 8080, "localhost"),
+            ("http://localhost:8080/".to_owned(), false)
+        );
+        assert_eq!(
+            advertised_url("serving http://localhost:8443/app", 8443, "localhost"),
+            ("http://localhost:8443/app".to_owned(), true)
         );
     }
 }
