@@ -714,6 +714,56 @@ pub enum HostCommand {
     /// forward is stopped on the host. Needs host-admin on the host. With --list or --stop, reads or stops the host's
     /// forwards instead.
     Forward(HostForwardArgs),
+    /// Saves port forwards per host (decision 0138): `add` saves one, `ls` lists them, `rm` removes one, and `restore`
+    /// keeps the saved ones open until Ctrl+C, reopening them each time the host connects again.
+    SavedForward(HostSavedForwardArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct HostSavedForwardArgs {
+    #[command(subcommand)]
+    pub action: HostSavedForwardCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HostSavedForwardCommand {
+    /// Saves a forward from a loopback port on this computer to a loopback port on host NAME. Makes no connection.
+    Add(HostSavedForwardAddArgs),
+    /// Lists the forwards saved for host NAME. Makes no connection.
+    Ls {
+        /// Host name.
+        name: String,
+    },
+    /// Removes the forward saved on a local port of host NAME. Makes no connection.
+    Rm(HostSavedForwardRmArgs),
+    /// Opens the forwards saved for host NAME and keeps them open until Ctrl+C. Each state change is printed: active,
+    /// port_in_use, failed or waiting, and stopped at the end. A forward that cannot open stays saved and is tried again
+    /// at the next connection. Needs host-admin on the host.
+    Restore {
+        /// Host name.
+        name: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct HostSavedForwardAddArgs {
+    /// Host name.
+    pub name: String,
+    /// Port on this computer, listened on at 127.0.0.1. Above 0: a restored forward keeps this port.
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    pub local: u16,
+    /// Port on the host, reached on its loopback address (127.0.0.1, then ::1).
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    pub remote: u16,
+}
+
+#[derive(Debug, Args)]
+pub struct HostSavedForwardRmArgs {
+    /// Host name.
+    pub name: String,
+    /// Local port of the saved forward to remove.
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    pub local: u16,
 }
 
 #[derive(Debug, Args)]
