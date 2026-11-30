@@ -543,6 +543,37 @@ fn usage_fixture_screenshots() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The shots the teams dialog run writes: the Add bot dialog, whose agent and model field is the shared picker (A109).
+const TEAMS_DIALOG_SHOTS: &[Shot] = &[sample("bot-teams-add-bot", bot_teams_add_bot)];
+
+/// The Add bot dialog in both themes, as the CI screenshot job writes it. Run with
+/// `-- --ignored --exact teams_dialog_screenshots`; no service is needed.
+#[test]
+#[ignore = "writes PNG screenshots; run with -- --ignored"]
+fn teams_dialog_screenshots() -> anyhow::Result<()> {
+    let Some((mut cx, _platform)) = support::headless_context(Arc::new(Assets)) else {
+        return Ok(());
+    };
+    cx.update(|app| massorca_ui::init(Appearance::Dark, app))?;
+    cx.update(shell::bind_keys);
+    support::assert_geist_loaded(&cx)?;
+    let dir = support::output_dir()?;
+    // The profile of the sample shots: an empty home, so no real service is ever reached.
+    let home = TempDir::new()?;
+
+    for (theme, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
+        cx.update(|app| Theme::set(appearance, app));
+        for shot in TEAMS_DIALOG_SHOTS {
+            let window = open(&mut cx, shot, home.path())?;
+            (shot.reach)(&mut cx, window)?;
+            let path = dir.join(format!("shell-{theme}-{}.png", shot.name));
+            support::write_png(&mut cx, window, &path)?;
+            cx.update_window(window, |_, window, _| window.remove_window())?;
+        }
+    }
+    Ok(())
+}
+
 fn status_menu(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
     right_click(cx, window, STATUS_HOSTS)
 }
