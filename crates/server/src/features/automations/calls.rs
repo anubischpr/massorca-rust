@@ -144,8 +144,11 @@ pub(super) async fn remove(
     params: AutomationRef,
 ) -> Result<Automation, ErrorBody> {
     let host = HostZone::read();
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, _agents| {
         let row = automation(store, &params.automation)?;
+        // Removal stays in a run's scope too (decision 0191).
+        run_scope(&principal, automations::REMOVE, row.project_id.as_deref())?;
         let removed = automation_view(store, &row, &host)?;
         if store.delete_automation(&row.id).map_err(store_error)? {
             Ok(removed)
@@ -179,10 +182,13 @@ async fn set_enabled(
     let principal = ctx.principal.clone();
     blocking(&ctx, move |store, agents| {
         let row = automation(store, &params.automation)?;
-        // Enabling lets the timer start runs in the automation's project.
-        if enabled {
-            run_scope(&principal, automations::ENABLE, row.project_id.as_deref())?;
-        }
+        // Enabling lets the timer start runs in the automation's project; disabling stays in a run's scope too.
+        let method = if enabled {
+            automations::ENABLE
+        } else {
+            automations::DISABLE
+        };
+        run_scope(&principal, method, row.project_id.as_deref())?;
         let written = switch(store, row, enabled, &mut now_ms, |row| {
             check(row, agents, &host)
         })?;

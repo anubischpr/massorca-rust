@@ -37,7 +37,7 @@ use crate::registry::RegistrationHandle;
 /// An agent run may create, edit, enable or run now only an automation of its own project, since each starts agents
 /// there (decision 0191). An automation whose project was removed is in none.
 fn run_scope(principal: &Principal, method: &str, project: Option<&str>) -> Result<(), ErrorBody> {
-    require_run_scope(principal, method, project)
+    require_run_scope(principal, method, None, project)
 }
 
 /// Registers the automations capability and its methods. Reading is `read`; changing a definition is `workspace`,

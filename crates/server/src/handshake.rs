@@ -17,7 +17,7 @@ use tokio::time::timeout;
 use crate::connection::Origin;
 use crate::context::AppState;
 use crate::network::{self, LiveGuard};
-use crate::permission::{Principal, RunScope};
+use crate::permission::Principal;
 
 /// How long a client may take to send its first frame.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -139,11 +139,7 @@ fn local_principal(
         return Ok(Principal::Owner);
     };
     match identify(&run.session, &run.token)? {
-        Some(identity) => Ok(Principal::Run(RunScope {
-            session: Arc::from(identity.session),
-            workspace: Arc::from(identity.workspace),
-            project: Arc::from(identity.project),
-        })),
+        Some(identity) => Ok(Principal::Run(Arc::new(identity))),
         None => Err(ErrorBody::new(
             codes::AUTH_RUN_TOKEN_INVALID,
             format!(
@@ -194,6 +190,7 @@ mod tests {
             session: "run-1".to_owned(),
             workspace: "ws-1".to_owned(),
             project: "proj-1".to_owned(),
+            workspace_only: false,
         }
     }
 

@@ -115,18 +115,24 @@ fn known_terminal(
             .get_workspace(&info.workspace_id)
             .map_err(store_error)?
             .map(|workspace| workspace.project_id);
-        binding_scope(&ctx.principal, method, project.as_deref())?;
+        binding_scope(
+            &ctx.principal,
+            method,
+            &info.workspace_id,
+            project.as_deref(),
+        )?;
     }
     Ok(Some(terminal))
 }
 
-/// Whether `principal` may bind a terminal of `project` to a Run: an agent run only one of its own project.
+/// Whether `principal` may bind a terminal of `workspace` to a Run: an agent run only one in its scope.
 fn binding_scope(
     principal: &Principal,
     method: &str,
+    workspace: &str,
     project: Option<&str>,
 ) -> Result<(), ErrorBody> {
-    require_run_scope(principal, method, project)
+    require_run_scope(principal, method, Some(workspace), project)
 }
 
 /// The SHA-256 of a mutation's parameters in a fixed form, so a reused id with other parameters is told apart.
@@ -568,13 +574,13 @@ mod tests {
         let run = run_principal();
         for method in [orchestration::RUN_CREATE, orchestration::RUN_USE] {
             assert!(
-                binding_scope(&run, method, Some("proj-1")).is_ok(),
+                binding_scope(&run, method, "ws-9", Some("proj-1")).is_ok(),
                 "{method}"
             );
-            let refused = binding_scope(&run, method, Some("proj-2")).unwrap_err();
+            let refused = binding_scope(&run, method, "ws-2", Some("proj-2")).unwrap_err();
             assert_eq!(refused.code, codes::PERMISSION_RUN_SCOPE);
             assert!(refused.message.starts_with(method), "{}", refused.message);
-            assert!(binding_scope(&Principal::Owner, method, Some("proj-2")).is_ok());
+            assert!(binding_scope(&Principal::Owner, method, "ws-2", Some("proj-2")).is_ok());
         }
     }
 }

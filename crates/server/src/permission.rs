@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use massorca_core_agents::RunIdentity;
 use massorca_protocol::methods::devices::scopes;
 use massorca_protocol::{ErrorBody, codes};
 
@@ -86,14 +87,6 @@ impl fmt::Debug for Scopes {
     }
 }
 
-/// The agent run a local connection proved with its run token (decision 0191).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunScope {
-    pub session: Arc<str>,
-    pub workspace: Arc<str>,
-    pub project: Arc<str>,
-}
-
 /// Who is calling: the local owner of the profile, a paired network device, or an agent run on the owner's pipe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -103,9 +96,9 @@ pub enum Principal {
         id: Arc<str>,
         scopes: Scopes,
     },
-    /// Holds every class, as the owner does (no per-device tiers); [`require_run_scope`] keeps what it creates inside
-    /// its own project, and a run's children get no vault grant.
-    Run(RunScope),
+    /// Holds every class, as the owner does (no per-device tiers); the run guard keeps what it touches inside its scope
+    /// and refuses host-wide vault and device operations (decision 0191).
+    Run(Arc<RunIdentity>),
 }
 
 impl Principal {
@@ -125,7 +118,7 @@ impl Principal {
     }
 
     /// The run, for a connection made from inside an agent run.
-    pub fn run(&self) -> Option<&RunScope> {
+    pub fn run(&self) -> Option<&Arc<RunIdentity>> {
         match self {
             Self::Run(run) => Some(run),
             Self::Owner | Self::Device { .. } => None,
@@ -141,41 +134,21 @@ impl Principal {
     }
 }
 
-/// Refuses an agent run creating or starting something in `project` (`None`: in no project) unless that is the run's own
-/// project (decision 0191). Every other principal passes. The refusal says what the run may do instead, so it does not
-/// retry blindly.
+/// Refuses an agent run acting in `workspace` of `project` outside its scope (decision 0191): its project, or only its own
+/// workspace when that project is a shared container. `None` names no place, which is outside every scope. Every other
+/// principal passes. The refusal says what the run may do instead, so it does not retry blindly.
 pub fn require_run_scope(
     principal: &Principal,
     method: &str,
+    workspace: Option<&str>,
     project: Option<&str>,
 ) -> Result<(), ErrorBody> {
-    let Some(run) = principal.run() else {
-        return Ok(());
-    };
-    if project == Some(&*run.project) {
-        return Ok(());
+    match principal.run() {
+        Some(run) if !run.permits(workspace, project) => {
+            Err(ErrorBody::from(run.refusal(method, project)))
+        }
+        _ => Ok(()),
     }
-    let target = match project {
-        Some(project) => format!("project {project}"),
-        None => "no project".to_owned(),
-    };
-    let mut error = ErrorBody::new(
-        codes::PERMISSION_RUN_SCOPE,
-        format!(
-            "{method} from agent run {session} may act only in its own project {own}, not in {target}; use your own \
-             workspace {workspace} or another workspace of project {own}, or ask the owner to do this from their own client",
-            session = run.session,
-            own = run.project,
-            workspace = run.workspace,
-        ),
-    );
-    error.data = Some(serde_json::json!({
-        "session": &*run.session,
-        "workspace": &*run.workspace,
-        "project": &*run.project,
-        "requested_project": project,
-    }));
-    Err(error)
 }
 
 /// The single permission check. Handlers take the principal from their request context and never look at the connection.
@@ -199,13 +172,24 @@ pub fn authorize(principal: &Principal, permission: Permission) -> Result<(), Er
 pub(crate) mod tests {
     use super::*;
 
-    /// The principal of a run of session `run-1` in workspace `ws-1` of project `proj-1`.
+    /// A run of session `run-1` in workspace `ws-1` of project `proj-1`, scoped to that project.
     pub(crate) fn run_principal() -> Principal {
-        Principal::Run(RunScope {
-            session: Arc::from("run-1"),
-            workspace: Arc::from("ws-1"),
-            project: Arc::from("proj-1"),
-        })
+        Principal::Run(Arc::new(RunIdentity {
+            session: "run-1".to_owned(),
+            workspace: "ws-1".to_owned(),
+            project: "proj-1".to_owned(),
+            workspace_only: false,
+        }))
+    }
+
+    /// A run in a conversation or a team folder, scoped to its workspace `ws-1`.
+    pub(crate) fn contained_run_principal() -> Principal {
+        Principal::Run(Arc::new(RunIdentity {
+            session: "run-1".to_owned(),
+            workspace: "ws-1".to_owned(),
+            project: "proj-1".to_owned(),
+            workspace_only: true,
+        }))
     }
 
     #[test]
@@ -221,9 +205,10 @@ pub(crate) mod tests {
     #[test]
     fn a_run_acts_only_in_its_own_project() {
         let run = run_principal();
-        assert!(require_run_scope(&run, "agent.start", Some("proj-1")).is_ok());
+        assert!(require_run_scope(&run, "agent.start", Some("ws-9"), Some("proj-1")).is_ok());
 
-        let refused = require_run_scope(&run, "agent.start", Some("proj-2")).unwrap_err();
+        let refused =
+            require_run_scope(&run, "agent.start", Some("ws-2"), Some("proj-2")).unwrap_err();
         assert_eq!(refused.code, codes::PERMISSION_RUN_SCOPE);
         assert!(
             refused.message.contains("agent.start"),
@@ -241,24 +226,37 @@ pub(crate) mod tests {
         assert_eq!(data["workspace"], "ws-1");
         assert_eq!(data["requested_project"], "proj-2");
 
-        let nowhere = require_run_scope(&run, "agent.start", None).unwrap_err();
+        let nowhere = require_run_scope(&run, "agent.start", None, None).unwrap_err();
         assert_eq!(nowhere.code, codes::PERMISSION_RUN_SCOPE);
-        assert!(
-            nowhere.message.contains("no project"),
-            "{}",
-            nowhere.message
-        );
     }
 
     #[test]
-    fn the_owner_and_devices_are_never_scoped_to_a_project() {
+    fn a_run_in_a_shared_container_acts_only_in_its_own_workspace() {
+        let run = contained_run_principal();
+        assert!(require_run_scope(&run, "terminal.create", Some("ws-1"), Some("proj-1")).is_ok());
+        let refused =
+            require_run_scope(&run, "terminal.create", Some("ws-2"), Some("proj-1")).unwrap_err();
+        assert_eq!(refused.code, codes::PERMISSION_RUN_SCOPE);
+        assert!(
+            refused.message.contains("its own workspace ws-1"),
+            "{}",
+            refused.message
+        );
+        // A project-wide request, such as a new workspace, is outside a single workspace.
+        assert!(require_run_scope(&run, "workspace.create", None, Some("proj-1")).is_err());
+    }
+
+    #[test]
+    fn the_owner_and_devices_are_never_scoped() {
         let device = Principal::Device {
             id: Arc::from("phone"),
             scopes: Scopes::STANDARD,
         };
         for principal in [Principal::Owner, device] {
-            assert!(require_run_scope(&principal, "agent.start", Some("proj-2")).is_ok());
-            assert!(require_run_scope(&principal, "agent.start", None).is_ok());
+            assert!(
+                require_run_scope(&principal, "agent.start", Some("w"), Some("proj-2")).is_ok()
+            );
+            assert!(require_run_scope(&principal, "agent.start", None, None).is_ok());
         }
     }
 }

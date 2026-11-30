@@ -35,11 +35,10 @@ use super::agent_redaction::{for_caller, is_host_admin, watch_item_for};
 use super::teams::start_gate;
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
-use crate::features::workspace_domain::{blocking, shared};
 use crate::features::{NoParams, first_prompt_rename, sees_account_details};
 use crate::method::{StreamSource, encode};
 use crate::owner::Owner;
-use crate::permission::{Permission, Principal, authorize, require_run_scope};
+use crate::permission::{Permission, Principal, authorize};
 use crate::registry::RegistrationHandle;
 
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
@@ -436,10 +435,14 @@ async fn models(ctx: RequestCtx, params: AgentModelsParams) -> Result<AgentModel
 }
 
 async fn start(ctx: RequestCtx, params: AgentStartParams) -> Result<AgentSession, ErrorBody> {
-    require_run_workspace(&ctx, agents::START, params.workspace.clone()).await?;
     let grant = secret_grant(&ctx);
     let (model, prompt) = (params.model.clone(), params.prompt.clone());
-    let session = on_agents(&ctx, move |agents| agents.start(params, grant)).await?;
+    let session = on_agents(&ctx, move |agents| {
+        // A run never picks a bypass mode itself (decision 0191, 0083 R1).
+        agents.refuse_requested_bypass(&params.kind, params.permission_mode.as_deref())?;
+        agents.start(params, grant)
+    })
+    .await?;
     first_prompt_rename::note_started(&ctx.state, &session, model, prompt.as_deref());
     Ok(for_caller(&ctx, session))
 }
@@ -622,11 +625,11 @@ async fn archive(ctx: RequestCtx, params: AgentSessionRef) -> Result<AgentArchiv
 
 /// Starts a new run of an exited session, which keeps its id (0054), in the mode decision 0083 gives it.
 async fn resume(ctx: RequestCtx, params: AgentResumeParams) -> Result<AgentSession, ErrorBody> {
-    require_run_session(&ctx, agents::RESUME, params.session.clone()).await?;
     require_admin_for_session(&ctx, params.session.clone()).await?;
     let grant = secret_grant(&ctx);
     let session = on_agents(&ctx, move |agents| {
         // A chat resume probes its CLI's version, which can take seconds: before the gate (decision 0101).
+        agents.refuse_requested_bypass_of(&params.session, params.permission_mode.as_deref())?;
         agents.prepare_chat_resume(&params.session);
         // A resume can revive a task's session, so it waits for task starts and for done, reopen and bot changes.
         let _gate = start_gate();
@@ -645,11 +648,11 @@ async fn resume(ctx: RequestCtx, params: AgentResumeParams) -> Result<AgentSessi
 /// Forks an exited session into a new one (decision 0168). The fork copies the source's conversation, so a source holding
 /// vault secrets needs host-admin scope, as its resume does.
 async fn fork(ctx: RequestCtx, params: AgentForkParams) -> Result<AgentSession, ErrorBody> {
-    require_run_session(&ctx, agents::FORK, params.session.clone()).await?;
     require_admin_for_session(&ctx, params.session.clone()).await?;
     let grant = secret_grant(&ctx);
     let session = on_agents(&ctx, move |agents| {
         // As a start, the fork waits for task starts and for done, reopen and bot changes.
+        agents.refuse_requested_bypass_of(&params.session, params.permission_mode.as_deref())?;
         let _gate = start_gate();
         agents.fork(params, grant)
     })
@@ -663,6 +666,7 @@ async fn fork(ctx: RequestCtx, params: AgentForkParams) -> Result<AgentSession, 
 async fn set_mode(ctx: RequestCtx, params: AgentSetModeParams) -> Result<AgentModeSet, ErrorBody> {
     require_admin_for_session(&ctx, params.session.clone()).await?;
     let mut set = on_agents(&ctx, move |agents| {
+        agents.refuse_requested_bypass_of(&params.session, Some(&params.permission_mode))?;
         agents.set_mode(&params.session, &params.permission_mode, params.force)
     })
     .await?;
@@ -782,7 +786,6 @@ async fn delegate(
     params: AgentDelegateParams,
 ) -> Result<AgentDelegated, ErrorBody> {
     require_delegate_token(&ctx.principal, params.token.as_deref())?;
-    require_run_session(&ctx, agents::DELEGATE, params.parent.clone()).await?;
     require_admin_for_session(&ctx, params.parent.clone()).await?;
     let grant = secret_grant(&ctx);
     let mut delegated = on_agents(&ctx, move |agents| agents.delegate(params, grant)).await?;
@@ -1295,44 +1298,10 @@ fn require_delegate_token(principal: &Principal, token: Option<&str>) -> Result<
     }
 }
 
-/// Refuses an agent run acting in workspace `selector` outside its project; `None` names no workspace, which is outside
-/// every project (decision 0191). Other callers pass without a lookup.
-pub(crate) async fn require_run_workspace(
-    ctx: &RequestCtx,
-    method: &str,
-    selector: Option<String>,
-) -> Result<(), ErrorBody> {
-    if ctx.principal.run().is_none() {
-        return Ok(());
-    }
-    let project = match selector {
-        Some(selector) => {
-            let domain = shared(ctx);
-            Some(
-                blocking(move || {
-                    domain
-                        .show_workspace(&selector)
-                        .map(|shown| shown.project_id)
-                })
-                .await?,
-            )
-        }
-        None => None,
-    };
-    require_run_scope(&ctx.principal, method, project.as_deref())
-}
-
-/// [`require_run_workspace`] for the workspace of session `session`.
-async fn require_run_session(
-    ctx: &RequestCtx,
-    method: &str,
-    session: String,
-) -> Result<(), ErrorBody> {
-    if ctx.principal.run().is_none() {
-        return Ok(());
-    }
-    let workspace = on_agents(ctx, move |agents| Ok(agents.show(&session)?.workspace_id)).await?;
-    require_run_workspace(ctx, method, Some(workspace)).await
+/// The agents service as the caller sees it (decision 0191): an agent run's handle keeps every start and resume in the
+/// run's scope. Every handler takes its handle here; background jobs keep the owner's.
+pub(crate) fn agents_for(ctx: &RequestCtx) -> Agents {
+    ctx.state.agents.for_caller(ctx.principal.run().cloned())
 }
 
 /// Refuses a caller below host-admin scope when `session`'s run holds vault secrets (decision 0071).
@@ -1355,7 +1324,7 @@ where
     T: Send + 'static,
     F: FnOnce(&Agents) -> Result<T, AgentError> + Send + 'static,
 {
-    let agents = ctx.state.agents.clone();
+    let agents = agents_for(ctx);
     match tokio::task::spawn_blocking(move || call(&agents)).await {
         Ok(result) => result.map_err(ErrorBody::from),
         Err(error) => Err(ErrorBody::new(
