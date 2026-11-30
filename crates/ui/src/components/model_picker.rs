@@ -195,6 +195,11 @@ impl ModelPicker {
         self.open
     }
 
+    /// The layer the popover paints on, as [`ModelPicker::layer`] set it.
+    pub fn overlay_layer(&self) -> OverlayLayer {
+        self.layer
+    }
+
     /// Opens the popover and moves focus into its search field, or onto the Marketplace link while
     /// no agent is installed.
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
