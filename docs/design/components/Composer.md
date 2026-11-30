@@ -120,7 +120,12 @@ Typing `@` opens a menu of things the message can point at. A pick becomes a chi
 
 **Accessibility.** The menu is a listbox named "Mention" with one group per section, named by its header; the text area points to it with `aria-activedescendant` while it is open. A chip is read as its name and kind: "Claude, agent", "Composer.md, file", "Fix the build, session". Accepting announces "Mentioned Claude".
 
-**What a mention sends.** A file chip becomes an attachment, which the agent kind's template writes as `@path`. An agent chip and a session chip are sent as readable text in the message, "@antigravity" or "@Fix the build", so the receiving agent can act on it; a mention starts nothing by itself. The chip's tooltip says so: agent "Antigravity, agent. Sent as @antigravity in your message; it does not start a session.", session "Fix the build, session. Sent as @Fix the build in your message."; a file chip's tooltip is its path. The owner's example reads as written: "use @antigravity in a child session to explore the file list" asks the receiving agent to do that.
+**What a mention sends (owner, 2026-11-29).** The mention travels inside the message, and the agent that receives the message acts on it; the app starts nothing on send. The goal is to drive other agents from one agent without leaving the chat and without "+ Create".
+- Agent chip: shows the agent's own icon and name and carries the agent kind id (`antigravity`). It is sent as `@` plus the kind id, "@antigravity", which names one agent kind with no ambiguity. The receiving agent starts the child session with that agent and chooses the effort that fits the task. Tooltip: "Antigravity, agent (antigravity)". No copy says or implies that the app will launch, start or create anything.
+- Session chip: a reference the receiving agent can act on (read it, continue from it). It carries the session id and is sent as "@" plus the session title, with the id beside it in the reference the core attaches. Tooltip: "Fix the build, session. Codex, 2 h ago".
+- File chip: becomes an attachment, which the agent kind's template writes as `@path`. Tooltip: its path.
+- The owner's example reads as written: "use @antigravity in a child session to explore the file list" asks the receiving agent to start that child.
+- Trace, existing surfaces only: when the receiving agent starts a child, it shows where every child already shows. That is the Delegation tree card in the transcript (DelegationTree.md: the child's row with its agent icon, status and the task it was given) and the Child sessions card in the Session summary. No new surface, no extra row for the mention itself.
 
 ## GPUI notes
 
@@ -159,7 +164,7 @@ Typing `@` opens a menu of things the message can point at. A pick becomes a chi
 Token gaps: none. The text area limits are `size.composer.min-height` and `size.composer.max-height`; the Send button diameter is `size.control.default`.
 
 Open points:
-- Mentions (A107): an agent or session chip is readable text for now. If the core later gives a mention a meaning of its own (a delegation, a reference with the item's id), the chip and its tooltip change; the menu does not.
+- Mentions (A107): the exact wire form of the agent and session references (how the kind id and session id travel beside the readable `@` text) is the core's; the chip and its tooltips do not change with it.
 - Escape twice to stop is a proposal; the owner has not set an interrupt key.
 - Large pastes (over 2,000 characters) could become an attachment chip; not designed.
 - Resolved (consistency pass, 2026-11-13): access is its own chip in the bottom row (A33), not only inside the Model picker; the "Chat | Terminal" switch survives in the bottom row of composers with placement (A30, A32).
