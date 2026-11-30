@@ -28,12 +28,12 @@ use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind, NameToo
 use crate::components::popover::{OverlayLayer, TriggerBounds, fade_in, overlay_surface};
 use crate::components::text_field::{TextField, TextFieldEvent};
 use crate::icon::{Icon, IconName, IconSize};
-use crate::style::FocusRing;
+use crate::style::{FocusRing, StateFill, Surface};
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{
     LAYOUT_MODEL_PICKER_CHIP_MAX_WIDTH, LAYOUT_MODEL_PICKER_MAX_HEIGHT,
-    LAYOUT_MODEL_PICKER_MODEL_COLUMN, LAYOUT_MODEL_PICKER_WIDTH, RADIUS_FULL, RADIUS_XL,
-    SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, TYPE_LABEL,
+    LAYOUT_MODEL_PICKER_MODEL_COLUMN, LAYOUT_MODEL_PICKER_WIDTH, RADIUS_FULL, RADIUS_MD, RADIUS_XL,
+    SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, TYPE_BODY, TYPE_LABEL,
 };
 
 actions!(
@@ -113,6 +113,10 @@ pub struct ModelPicker {
     trigger_bounds: TriggerBounds,
     search: Entity<TextField>,
     _search_events: Subscription,
+    /// Whether the trigger is a form field, as a Select is (see [`ModelPicker::field_style`]).
+    field_style: bool,
+    /// The layer the popover paints on (see [`ModelPicker::layer`]).
+    layer: OverlayLayer,
 }
 
 impl fmt::Debug for ModelPicker {
@@ -160,7 +164,22 @@ impl ModelPicker {
             trigger_bounds: TriggerBounds::default(),
             search,
             _search_events: search_events,
+            field_style: false,
+            layer: OverlayLayer::default(),
         }
+    }
+
+    /// Draws the trigger as a form field, as a Select is: full width, 28 px, bordered and sunken, with the chevron
+    /// at its end. The owner's form lays it out; the plain chip stays the default in a composer.
+    pub fn field_style(mut self) -> Self {
+        self.field_style = true;
+        self
+    }
+
+    /// The layer the popover paints on. A picker inside a dialog takes [`OverlayLayer::Dialog`], or the dialog covers it.
+    pub fn layer(mut self, layer: OverlayLayer) -> Self {
+        self.layer = layer;
+        self
     }
 
     pub fn state(&self) -> &PickerState {
@@ -305,6 +324,27 @@ impl Render for ModelPicker {
             Some(effort) => format!("Model: {name}, {effort}"),
             None => format!("Model: {name}"),
         };
+        let field = self.field_style;
+        let unset = self.state.is_unset();
+        // The job's label while unset, in tertiary text; the reasoning level otherwise.
+        let note = effort.map(|effort| {
+            div()
+                .debug_selector(|| "model-picker-note".to_owned())
+                .flex_none()
+                .font_weight(FontWeight::NORMAL)
+                .text_color(if unset {
+                    p.text.tertiary
+                } else {
+                    p.text.secondary
+                })
+                .child(effort)
+        });
+        let name = div()
+            .min_w_0()
+            .truncate()
+            .max_w(px(LAYOUT_MODEL_PICKER_CHIP_MAX_WIDTH))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(name);
         let chip = div()
             .id("model-picker-trigger")
             .debug_selector(|| "model-picker-trigger".to_owned())
@@ -314,17 +354,12 @@ impl Render for ModelPicker {
             .track_focus(&self.trigger_focus)
             .focus_ring(&theme)
             .flex()
-            .flex_none()
             .items_center()
             .gap(px(SPACE_1))
             .h(px(SIZE_CONTROL_DEFAULT))
             .px(px(SPACE_2))
-            .rounded(px(RADIUS_FULL))
-            .text_style(TYPE_LABEL)
             .text_color(label)
             .cursor_pointer()
-            .hover(move |s| s.bg(p.fill.hover_raised))
-            .when(open, |chip| chip.bg(p.fill.selected_raised))
             .when_some(self.state.tooltip().cloned(), |chip, tooltip| {
                 chip.tooltip(move |_, cx| cx.new(|_| NameTooltip(tooltip.clone())).into())
             })
@@ -334,37 +369,64 @@ impl Render for ModelPicker {
                     this.open(window, cx);
                 }
             }))
-            .child(AgentIcon::new(kind).size(AgentIconSize::Small))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .max_w(px(LAYOUT_MODEL_PICKER_CHIP_MAX_WIDTH))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(name),
-            )
-            .when_some(effort, |chip, effort| {
-                chip.child(
+            .child(AgentIcon::new(kind).size(AgentIconSize::Small));
+        let chip = if field {
+            let edge = if open {
+                p.border.focus
+            } else {
+                p.border.strong
+            };
+            chip.w_full()
+                .justify_between()
+                .rounded(px(RADIUS_MD))
+                .bg(p.surface.sunken)
+                .border_color(edge)
+                .text_style(TYPE_BODY)
+                .when(open, |chip| chip.border_2())
+                .when(!open, |chip| chip.border_1())
+                .state_fills(&theme, Surface::Raised)
+                .child(
                     div()
-                        .flex_none()
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(p.text.secondary)
-                        .child(effort),
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(SPACE_1))
+                        .child(name)
+                        .children(note),
                 )
-            })
-            .child(
-                Icon::new(if open {
-                    IconName::ChevronUp
-                } else {
-                    IconName::ChevronDown
-                })
-                .size(IconSize::XSmall)
-                .color(p.text.tertiary),
-            );
+                .child(
+                    Icon::new(IconName::ChevronsUpDown)
+                        .size(IconSize::Small)
+                        .color(if open { p.accent.fg } else { p.text.secondary }),
+                )
+        } else {
+            chip.flex_none()
+                .rounded(px(RADIUS_FULL))
+                .text_style(TYPE_LABEL)
+                .hover(move |s| s.bg(p.fill.hover_raised))
+                .when(open, |chip| chip.bg(p.fill.selected_raised))
+                .child(name)
+                .children(note)
+                .child(
+                    Icon::new(if open {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .size(IconSize::XSmall)
+                    .color(p.text.tertiary),
+                )
+        };
 
         // The tracked box hugs the chip, so the popover aligns to the chip's right edge even when
-        // the host is stretched by a column parent.
-        let anchor = self.trigger_bounds.track(div().flex_none()).child(chip);
+        // the host is stretched by a column parent; a form field fills its row instead.
+        let slot = if field {
+            div().w_full()
+        } else {
+            div().flex_none()
+        };
+        let anchor = self.trigger_bounds.track(slot).child(chip);
         let host = div().relative().flex().child(anchor);
         let overlay = open.then(|| self.overlay(window, cx));
         host.when_some(overlay, |host, overlay| host.child(overlay))
@@ -393,7 +455,7 @@ impl ModelPicker {
             .aria_label("Choose model")
             .child(fade_in("model-picker-enter", panel, cx));
         deferred(layer.child(dialog))
-            .priority(OverlayLayer::Page.priority())
+            .priority(self.layer.priority())
             .into_any_element()
     }
 
@@ -617,7 +679,7 @@ mod tests {
         let (labels, agent) = picker.read_with(cx, |picker, _| {
             (picker.state().chip_labels(), picker.state().current_agent())
         });
-        assert_eq!(labels, ("Picked from the job".into(), None));
+        assert_eq!(labels, ("Codex".into(), Some("Picked from the job".into())));
         assert_eq!(agent, Some(1));
         assert_eq!(
             choices.borrow().last().map(|choice| choice.model.clone()),
@@ -631,6 +693,69 @@ mod tests {
         open_and_draw(&picker, cx);
         draw(cx);
         assert!(cx.debug_bounds("model-picker-unset").is_none());
+    }
+
+    /// A picker as a form draws it: a field trigger, its popover on the dialog layer and an unset choice.
+    fn field_in(cx: &mut TestAppContext) -> (Entity<ModelPicker>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            crate::components::text_field::bind_keys(cx);
+            bind_keys(cx);
+        });
+        cx.add_window_view(|_, cx| {
+            ModelPicker::new(
+                sample()
+                    .with_unset("Picked from the job".into())
+                    .without_fast(),
+                cx,
+            )
+            .field_style()
+            .layer(OverlayLayer::Dialog)
+        })
+    }
+
+    #[gpui::test]
+    fn the_field_trigger_is_as_tall_as_a_select_field(cx: &mut TestAppContext) {
+        let (_picker, cx) = field_in(cx);
+        cx.run_until_parked();
+        let chip = cx
+            .debug_bounds("model-picker-trigger")
+            .expect("the field is drawn");
+        assert_eq!(chip.size.height, px(SIZE_CONTROL_DEFAULT));
+    }
+
+    #[gpui::test]
+    fn an_unset_field_names_the_agent_and_shows_the_job_in_its_note(cx: &mut TestAppContext) {
+        let (picker, cx) = field_in(cx);
+        picker.update(cx, |picker, _| {
+            picker.state.choose_unset(0);
+        });
+        draw(cx);
+        let shown = picker.read_with(cx, |picker, _| picker.state().chip_labels());
+        assert_eq!(
+            shown,
+            (
+                AgentKind::Claude.label().into(),
+                Some("Picked from the job".into())
+            )
+        );
+        assert!(
+            cx.debug_bounds("model-picker-note").is_some(),
+            "the job's label is the note"
+        );
+    }
+
+    #[gpui::test]
+    fn the_popover_of_a_field_draws_on_the_dialog_layer(cx: &mut TestAppContext) {
+        let (picker, cx) = field_in(cx);
+        assert!(picker.read_with(cx, |picker, _| matches!(picker.layer, OverlayLayer::Dialog)));
+    }
+
+    #[gpui::test]
+    fn the_unset_row_draws_the_wand_mark(cx: &mut TestAppContext) {
+        let (picker, cx) = field_in(cx);
+        open_and_draw(&picker, cx);
+        draw(cx);
+        assert!(cx.debug_bounds("model-picker-unset-icon").is_some());
     }
 
     #[gpui::test]

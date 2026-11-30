@@ -284,16 +284,22 @@ impl PickerState {
             .and_then(|agent| agent.brand.as_ref())
     }
 
+    /// Whether the choice leaves model and effort to the owner, so the trigger reads the agent and the job's label.
+    pub fn is_unset(&self) -> bool {
+        self.unset.is_some() && self.choice.model.is_empty()
+    }
+
     /// The model name and the reasoning level the trigger shows; the level is absent when the
-    /// model has none.
+    /// model has none. Unset, it shows the agent's name and the unset label.
     pub fn chip_labels(&self) -> (SharedString, Option<SharedString>) {
         let Some(model) = self.current_model() else {
-            let name = match &self.unset {
-                Some(label) if self.choice.model.is_empty() => label.clone(),
-                Some(_) => format!("{} (not offered)", self.choice.model).into(),
-                None => SharedString::default(),
+            return match &self.unset {
+                Some(label) if self.choice.model.is_empty() => {
+                    (self.current_kind().label().into(), Some(label.clone()))
+                }
+                Some(_) => (format!("{} (not offered)", self.choice.model).into(), None),
+                None => (SharedString::default(), None),
             };
-            return (name, None);
         };
         let effort = self
             .choice
@@ -681,9 +687,10 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_choice_shows_its_label_on_the_chosen_agent() {
+    fn an_unset_choice_names_the_agent_and_then_shows_the_job_label() {
         let state = unset_on(1);
-        assert_eq!(state.chip_labels(), (JOB.into(), None));
+        assert!(state.is_unset());
+        assert_eq!(state.chip_labels(), ("Codex".into(), Some(JOB.into())));
         assert_eq!(state.current_agent(), Some(1));
         assert_eq!(state.current_kind(), AgentKind::Codex);
         assert_eq!(state.view(), PickerView::Agent(1));

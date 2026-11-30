@@ -44,6 +44,11 @@ const SPARKLE_SIZE: f32 = 14.0;
 /// Why Fast is off for a model that offers none, when neither the service nor its agent gave a reason.
 const NO_FAST_MODEL: &str = "This model does not support fast mode.";
 
+/// The wand of the row that leaves model and effort to the job; its agent's own mark is not used there.
+fn unset_mark() -> Icon {
+    Icon::new(IconName::WandSparkles).size(IconSize::Small)
+}
+
 /// What one model row shows.
 struct ModelRow {
     row: RowRef,
@@ -410,7 +415,6 @@ impl ModelPicker {
         let p = cx.theme().palette;
         let current =
             self.state.choice().model.is_empty() && self.state.current_agent() == Some(agent);
-        let kind = self.state.agents()[agent].kind;
         div()
             .id("model-picker-unset")
             .debug_selector(|| "model-picker-unset".to_owned())
@@ -428,7 +432,12 @@ impl ModelPicker {
             .text_color(p.text.secondary)
             .hover(move |s| s.bg(p.fill.hover_overlay))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_unset(agent, cx)))
-            .child(AgentIcon::new(kind).size(AgentIconSize::Small))
+            .child(
+                div()
+                    .debug_selector(|| "model-picker-unset-icon".to_owned())
+                    .flex_none()
+                    .child(unset_mark().color(p.text.secondary)),
+            )
             .child(div().flex_1().min_w_0().truncate().child(label))
     }
 
@@ -480,6 +489,7 @@ impl ModelPicker {
             .child(star);
         div()
             .id(("model-row", position))
+            .debug_selector(move || format!("model-row-{position}"))
             .group(star_group)
             .role(Role::ListBoxOption)
             .aria_label(name.clone())
@@ -707,5 +717,15 @@ impl ModelPicker {
                     picker.update(cx, |picker, cx| picker.set_speed(index == 1, cx));
                 }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unset_mark;
+
+    #[test]
+    fn the_unset_row_is_marked_with_the_wand_sparkles_icon() {
+        assert!(format!("{:?}", unset_mark()).contains("WandSparkles"));
     }
 }
