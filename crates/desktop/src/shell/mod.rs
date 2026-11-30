@@ -1457,6 +1457,8 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|shell, _: &ToggleShortcutList, _, cx| {
                 shell.model.toggle_shortcut_list();
+                // The shortcut's key is not typed into the focused terminal.
+                cx.stop_propagation();
                 cx.notify();
             }))
             .child(rail)

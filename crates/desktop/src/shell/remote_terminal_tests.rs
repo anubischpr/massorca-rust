@@ -155,6 +155,40 @@ fn typing_in_a_remote_session_goes_to_its_host_and_never_to_this_computers_servi
     );
 }
 
+/// Ctrl+Shift+/ opens the shortcut list with a remote terminal focused, and types nothing into it (A108).
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn ctrl_shift_slash_opens_the_shortcut_list_and_types_nothing_into_the_terminal(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = open_remote(cx);
+    let mut attach = host_attach(&mut rig.script).expect("the view attaches the host's terminal");
+    let focus = rig.shell.read_with(cx, |shell, cx| {
+        shell
+            .remote_terminal
+            .as_ref()
+            .expect("the remote terminal is attached")
+            .surface
+            .read(cx)
+            .focus_handle()
+            .clone()
+    });
+    cx.update(|window, cx| window.focus(&focus, cx));
+
+    cx.simulate_keystrokes("ctrl-shift-/");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("popover-panel").is_some(),
+        "Ctrl+Shift+/ opens the shortcut list with the terminal focused"
+    );
+    let writes: Vec<HostWrite> = std::iter::from_fn(|| attach.writes.try_recv().ok()).collect();
+    assert!(
+        !writes.iter().any(|write| matches!(write, HostWrite::Input(_))),
+        "the shortcut's key is not typed into the terminal: {writes:?}"
+    );
+}
+
 #[gpui::test]
 fn a_lost_host_keeps_the_screen_and_says_so_until_its_attach_is_back(cx: &mut TestAppContext) {
     let (mut rig, cx) = open_remote(cx);
