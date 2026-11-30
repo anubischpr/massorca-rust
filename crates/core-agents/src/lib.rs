@@ -21,6 +21,7 @@ pub mod instructions;
 pub mod kind;
 pub mod kind_settings;
 pub mod launch;
+mod log_files;
 mod model_catalog;
 mod modes;
 pub mod oneshot;
