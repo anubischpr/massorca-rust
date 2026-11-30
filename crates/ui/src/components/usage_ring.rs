@@ -13,11 +13,11 @@ use gpui::{
     div, fill, point, px, relative, size,
 };
 
-/// Usage from which the arc turns to the warning colour (design-system 2.12).
-pub const WARN_PERCENT: f32 = 80.0;
+/// Percentage left at or below which the arc turns to the warning colour (A106: 80 percent used).
+pub const WARN_LEFT: f32 = 20.0;
 
-/// Usage from which the arc turns to the limit colour (design-system 2.12).
-pub const LIMIT_PERCENT: f32 = 95.0;
+/// Percentage left at or below which the arc turns to the limit colour (A106: 95 percent used).
+pub const LIMIT_LEFT: f32 = 5.0;
 
 /// Degrees of arc per percent of usage.
 const DEGREES_PER_PERCENT: f32 = 360.0 / 100.0;
@@ -85,12 +85,12 @@ fn whole_percent(percent: f32) -> u32 {
     clamp_percent(percent).round() as u32
 }
 
-/// The level of a percentage.
-pub fn usage_level(percent: f32) -> UsageLevel {
-    let percent = clamp_percent(percent);
-    if percent >= LIMIT_PERCENT {
+/// The level of a percentage left: limit at 5 or less, warn at 20 or less (A106).
+pub fn usage_level(left: f32) -> UsageLevel {
+    let left = clamp_percent(left);
+    if left <= LIMIT_LEFT {
         UsageLevel::Limit
-    } else if percent >= WARN_PERCENT {
+    } else if left <= WARN_LEFT {
         UsageLevel::Warn
     } else {
         UsageLevel::Normal
@@ -106,36 +106,41 @@ pub fn arc_color(level: UsageLevel, slot: UsageSlot, palette: &Palette) -> Color
     }
 }
 
-/// The level a change from `previous` to `next` crosses upward into, which is announced politely.
+/// The level a reading falls into when it moves to a more severe one, which is announced politely.
 pub fn crossed_threshold(previous: Option<f32>, next: f32) -> Option<UsageLevel> {
     let before = previous.map_or(UsageLevel::Normal, usage_level);
     let after = usage_level(next);
     (after > before && after != UsageLevel::Normal).then_some(after)
 }
 
-/// The announcement for a threshold level (UsageRing.md copy).
-pub fn announcement(level: UsageLevel) -> Option<String> {
+/// The announcement for a threshold the reading just entered (UsageRing.md copy), with what is left now.
+pub fn announcement(agent: &str, level: UsageLevel, left: f32) -> Option<String> {
     match level {
         UsageLevel::Normal => None,
-        UsageLevel::Warn => Some(format!("Usage at {} percent", WARN_PERCENT as u32)),
-        UsageLevel::Limit => Some(format!("Usage at {} percent", LIMIT_PERCENT as u32)),
+        UsageLevel::Warn => Some(format!("{agent} usage: {} percent left", WARN_LEFT as u32)),
+        UsageLevel::Limit if clamp_percent(left) <= 0.0 => {
+            Some(format!("{agent} usage: limit reached"))
+        }
+        UsageLevel::Limit => Some(format!("{agent} usage: {} percent left", LIMIT_LEFT as u32)),
     }
 }
 
 /// What the ring knows about a provider's usage right now.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UsageReading {
-    /// A reported percentage. Above 100 it draws a full arc in the limit colour.
+    /// The percentage left, from 0 to 100 (A106); above 100 it clamps to a full arc. Nothing left draws no arc.
     Percent(f32),
     /// Asked for and not back yet: a short arc turns.
     Loading,
     /// The provider reports no usage: track only.
     NotReported,
+    /// Windows came back with token counts and no percentage: track only, with no dot (A106).
+    TokensOnly,
     /// The usage cannot be had: track only, and the mark is unavailable.
     Unavailable,
     /// No usable sign-in: track only, and the name says the agent is signed out.
     SignedOut,
-    /// The reading failed: track only, with a danger dot. The last value stays in the name.
+    /// The reading failed: the last percentage left keeps its arc while the service keeps it (A103), with a danger dot.
     Failed { last: Option<f32> },
 }
 
@@ -149,7 +154,7 @@ pub fn usage_name(
 ) -> String {
     match reading {
         UsageReading::Percent(percent) => {
-            let mut name = format!("{agent} usage {} percent", whole_percent(percent));
+            let mut name = format!("{agent} usage {} percent left", whole_percent(percent));
             if let Some(resets) = resets_in {
                 name = format!("{name}, resets in {resets}");
             }
@@ -160,10 +165,11 @@ pub fn usage_name(
         }
         UsageReading::Loading => format!("{agent} usage loading"),
         UsageReading::NotReported => "Usage not reported".to_owned(),
+        UsageReading::TokensOnly => format!("{agent} usage: limit not reported"),
         UsageReading::Unavailable => "Usage unavailable".to_owned(),
         UsageReading::SignedOut => format!("{agent} signed out"),
         UsageReading::Failed { last: Some(last) } => format!(
-            "Usage could not be read, last value {} percent",
+            "Usage could not be read, last value {} percent left",
             whole_percent(last)
         ),
         UsageReading::Failed { last: None } => "Usage could not be read".to_owned(),
@@ -189,21 +195,8 @@ pub fn arc_for(
     spin_start: f32,
 ) -> Option<UsageArc> {
     match reading {
-        UsageReading::Percent(percent) => {
-            let sweep = clamp_percent(percent) * DEGREES_PER_PERCENT;
-            if sweep <= 0.0 {
-                return None;
-            }
-            let color = if dimmed {
-                palette.text.tertiary
-            } else {
-                arc_color(usage_level(percent), slot, palette)
-            };
-            Some(UsageArc {
-                start: 0.0,
-                sweep,
-                color,
-            })
+        UsageReading::Percent(left) | UsageReading::Failed { last: Some(left) } => {
+            percent_arc(left, dimmed, slot, palette)
         }
         UsageReading::Loading => Some(UsageArc {
             start: spin_start,
@@ -211,10 +204,30 @@ pub fn arc_for(
             color: palette.text.tertiary,
         }),
         UsageReading::NotReported
+        | UsageReading::TokensOnly
         | UsageReading::Unavailable
         | UsageReading::SignedOut
-        | UsageReading::Failed { .. } => None,
+        | UsageReading::Failed { last: None } => None,
     }
+}
+
+/// The arc of a percentage left: from 12 o'clock, as long as the percentage, in the colour of its level.
+fn percent_arc(left: f32, dimmed: bool, slot: UsageSlot, palette: &Palette) -> Option<UsageArc> {
+    let left = clamp_percent(left);
+    let sweep = left * DEGREES_PER_PERCENT;
+    if sweep <= 0.0 {
+        return None;
+    }
+    let color = if dimmed {
+        palette.text.tertiary
+    } else {
+        arc_color(usage_level(left), slot, palette)
+    };
+    Some(UsageArc {
+        start: 0.0,
+        sweep,
+        color,
+    })
 }
 
 /// The dot on the mark's top-right corner.
@@ -234,7 +247,7 @@ pub fn corner_dot(reading: UsageReading, dimmed: bool) -> Option<CornerDot> {
         return None;
     }
     match reading {
-        UsageReading::Percent(percent) => match usage_level(percent) {
+        UsageReading::Percent(left) => match usage_level(left) {
             UsageLevel::Normal => None,
             UsageLevel::Warn => Some(CornerDot::Warn),
             UsageLevel::Limit => Some(CornerDot::Limit),
@@ -242,6 +255,7 @@ pub fn corner_dot(reading: UsageReading, dimmed: bool) -> Option<CornerDot> {
         UsageReading::Failed { .. } => Some(CornerDot::Danger),
         UsageReading::Loading
         | UsageReading::NotReported
+        | UsageReading::TokensOnly
         | UsageReading::Unavailable
         | UsageReading::SignedOut => None,
     }
@@ -411,9 +425,9 @@ fn corner_dot_element(dot: CornerDot, palette: &Palette) -> Div {
         .bg(color)
 }
 
-/// A window's bar in the usage popover: `size.progress.height`, fully rounded, on the progress track with a subtle border,
-/// filled from the left to the percentage (clamped at 100) in `fill`.
-pub fn usage_bar(percent: f32, fill: Color, palette: &Palette) -> Div {
+/// A window's bar in the usage popover: `size.progress.height`, fully rounded, on the progress track with a 1 px border in
+/// `border`, filled from the left to the percentage left (clamped at 100) in `fill`.
+pub fn usage_bar(percent: f32, fill: Color, border: Color, palette: &Palette) -> Div {
     div()
         .relative()
         .w_full()
@@ -422,7 +436,7 @@ pub fn usage_bar(percent: f32, fill: Color, palette: &Palette) -> Div {
         .overflow_hidden()
         .bg(palette.progress.track)
         .border_1()
-        .border_color(palette.border.subtle)
+        .border_color(border)
         .child(
             div()
                 .absolute()

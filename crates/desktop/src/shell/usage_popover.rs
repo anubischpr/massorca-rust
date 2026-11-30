@@ -342,7 +342,9 @@ fn window_block(
                 .child(format!("{}%", percent.round() as u64)),
         );
         let fill = arc_color(usage_level(percent), slot, palette);
-        block = block.child(top).child(usage_bar(percent, fill, palette));
+        block = block
+            .child(top)
+            .child(usage_bar(percent, fill, palette.border.subtle, palette));
     } else {
         block = block.child(top);
     }
