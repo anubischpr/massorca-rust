@@ -1,0 +1,92 @@
+# REM-23 spike: can a hosted macOS runner reach itself over SSH, as MassOrca's bootstrap would reach a macOS host?
+# It proves only the runner side (Remote Login, a key login, the launchd user domain); no MassOrca binary is built yet.
+# The key is generated in the job and discarded; nothing of anyone's own keys, agent or ssh config is used.
+name: macOS SSH spike
+
+on:
+  pull_request:
+    paths:
+      - crates/core-remote/**
+      - .github/workflows/macos-ssh-spike.yml
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ssh-spike-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  self-ssh:
+    name: macOS reaches itself over SSH
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Runner
+        run: |
+          sw_vers
+          uname -sm
+          echo "user: $(id -un) uid: $(id -u)"
+
+      - name: Enable Remote Login
+        run: |
+          # systemsetup needs Full Disk Access on recent macOS, so launchctl goes first; both outcomes are recorded.
+          if sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist; then
+            echo "launchctl load: ok" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "launchctl load: failed" | tee -a "$GITHUB_STEP_SUMMARY"
+            sudo systemsetup -setremotelogin on && echo "systemsetup: ok" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          for _ in $(seq 1 30); do
+            nc -z localhost 22 && break
+            sleep 1
+          done
+          nc -z localhost 22
+
+      - name: Throwaway key
+        run: |
+          scratch="$(mktemp -d)"
+          echo "SPIKE_DIR=$scratch" >> "$GITHUB_ENV"
+          ssh-keygen -t ed25519 -N '' -C massorca-spike -f "$scratch/key" -q
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          cat "$scratch/key.pub" >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+
+      - name: ssh localhost
+        run: |
+          run_ssh() {
+            ssh -i "$SPIKE_DIR/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+              -o UserKnownHostsFile="$SPIKE_DIR/known_hosts" -o StrictHostKeyChecking=accept-new \
+              localhost "$@"
+          }
+          {
+            echo "uname -sm over ssh: $(run_ssh uname -sm)"
+            echo "macOS over ssh: $(run_ssh sw_vers -productVersion)"
+            echo "login shell over ssh: $(run_ssh 'echo $SHELL')"
+            # The launchd domain a LaunchAgent would be bootstrapped into from an SSH session.
+            if run_ssh 'launchctl print user/$(id -u) >/dev/null'; then
+              echo "launchd user/\$UID domain over ssh: reachable"
+            else
+              echo "launchd user/\$UID domain over ssh: not reachable"
+            fi
+            if run_ssh 'launchctl print gui/$(id -u) >/dev/null 2>&1'; then
+              echo "launchd gui/\$UID domain over ssh: reachable"
+            else
+              echo "launchd gui/\$UID domain over ssh: not reachable"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Discard the key
+        if: always()
+        run: |
+          if [ -f ~/.ssh/authorized_keys ]; then
+            grep -v ' massorca-spike$' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.spike || true
+            mv ~/.ssh/authorized_keys.spike ~/.ssh/authorized_keys
+          fi
+          if [ -n "${SPIKE_DIR:-}" ]; then
+            rm -rf "$SPIKE_DIR"
+          fi
