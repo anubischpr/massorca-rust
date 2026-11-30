@@ -165,3 +165,10 @@ usage endpoint of a signed-in `claude` or `codex` account before its local logs 
   server service test, so this keeps every test build off the real vendor hosts. The server's dev-dependencies enable
   `test-hooks` for its own tests. An override is one global per kind, so the server's tests that set one, and its usage
   tests, run one at a time behind a lock.
+
+## Amendment 2026-11-30: expiry, and no refresh by MassOrca
+
+`Credential` also carries the token's expiry (`expires_at_ms`, `expired(now)`) and a `Fingerprint`: a keyed hash of the
+token, its keys random per run of the service, so usage can tell a rotated token from a refused one without keeping
+it. Neither is the token. The refresh token still never leaves core-agents, and MassOrca still never sends it: an
+expired sign-in is refreshed by the account's own CLI (0056, amendment of 2026-11-30).
