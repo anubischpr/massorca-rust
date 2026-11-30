@@ -1,4 +1,4 @@
-//! `project.add`, `project.list`, `project.show`, `project.inspect`, `project.remove` and `project.set_base` (capability `projects/1`), `project.update` (capability `project-update/1`, with `project-icon-color/1` for a Lucide icon's colour) and `project.init_git` (capability `project-init-git/1`), over the workspace domain.
+//! `project.add`, `project.list`, `project.show`, `project.inspect`, `project.remove` and `project.set_base` (capability `projects/1`), `project.update` (capability `project-update/1`, with `project-icon-color/1` for a Lucide icon's colour and `project-icon-refresh/1` for `refresh_icon`) and `project.init_git` (capability `project-init-git/1`), over the workspace domain.
 
 pub(super) mod commands;
 
@@ -19,9 +19,12 @@ use massorca_protocol::{ErrorBody, capabilities, codes};
 use crate::context::{AppState, Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::features::NoParams;
-use crate::features::config::workspace_layout;
-use crate::features::workspace_domain::{blocking, for_mutation, publish, shared};
+use crate::features::config::{PROJECTS_FETCH_OWNER_AVATAR, workspace_layout};
+use crate::features::workspace_domain::{
+    blocking, core_setting, for_mutation, publish, publish_in, shared,
+};
 use crate::owner::Owner;
+use crate::owner_avatar::fetch_owner_avatar;
 use crate::permission::Permission;
 use crate::registry::RegistrationHandle;
 
@@ -78,6 +81,9 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::PROJECT_ICON_COLOR, Owner::Core)?,
+        registries
+            .capabilities
+            .register(capabilities::PROJECT_ICON_REFRESH, Owner::Core)?,
         registries.methods.register(
             Owner::Core,
             projects::UPDATE,
@@ -103,7 +109,35 @@ async fn add(ctx: RequestCtx, params: ProjectAddParams) -> Result<Project, Error
     let domain = for_mutation(&ctx).await?.with_layout(layout);
     let project = blocking(move || domain.add_project(params)).await?;
     publish(&ctx, TOPIC_PROJECT_ADDED, &project.id);
+    fill_avatar_in_background(Arc::clone(&ctx.state), project.id.clone());
     Ok(project)
+}
+
+/// Fills a project's icon from its GitHub owner's avatar after `project.add` has answered, so the add waits for nothing
+/// and a failed fetch leaves the project as it was (decision 0182).
+fn fill_avatar_in_background(state: Arc<AppState>, project: String) {
+    tokio::spawn(async move {
+        if !avatar_fetch_enabled(&state).await {
+            return;
+        }
+        let transport = Arc::clone(&state.avatar);
+        let domain = Arc::clone(&state.workspaces);
+        let filled = tokio::task::spawn_blocking(move || {
+            let fetch = |owner: &str| fetch_owner_avatar(transport.as_ref(), owner);
+            domain.fill_project_avatar(&project, &fetch)
+        })
+        .await;
+        if let Ok(Ok(Some(filled))) = filled {
+            publish_in(&state, TOPIC_PROJECT_CHANGED, &filled.id);
+        }
+    });
+}
+
+/// Whether `projects.fetch_owner_avatar` lets the service fetch an avatar; a setting that cannot be read lets none.
+async fn avatar_fetch_enabled(state: &AppState) -> bool {
+    core_setting(state, PROJECTS_FETCH_OWNER_AVATAR)
+        .await
+        .is_ok_and(|value| value.as_bool() != Some(false))
 }
 
 async fn list(ctx: RequestCtx, _params: NoParams) -> Result<ProjectList, ErrorBody> {
@@ -199,8 +233,26 @@ async fn set_base(ctx: RequestCtx, params: ProjectSetBaseParams) -> Result<Proje
 }
 
 async fn update(ctx: RequestCtx, params: ProjectUpdateParams) -> Result<Project, ErrorBody> {
-    let domain = for_mutation(&ctx).await?;
-    let project = blocking(move || domain.update_project(params)).await?;
+    let refresh = params.refresh_icon;
+    let selector = params.project.clone();
+    let domain = Arc::new(for_mutation(&ctx).await?);
+    let mut project = {
+        let domain = Arc::clone(&domain);
+        blocking(move || domain.update_project(params)).await?
+    };
+    if refresh {
+        let enabled = avatar_fetch_enabled(&ctx.state).await;
+        let transport = Arc::clone(&ctx.state.avatar);
+        project = blocking(move || {
+            let fetch = |owner: &str| fetch_owner_avatar(transport.as_ref(), owner);
+            if enabled {
+                domain.refresh_project_icon(&selector, Some(&fetch))
+            } else {
+                domain.refresh_project_icon(&selector, None)
+            }
+        })
+        .await?;
+    }
     publish(&ctx, TOPIC_PROJECT_CHANGED, &project.id);
     Ok(project)
 }

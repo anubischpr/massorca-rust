@@ -40,6 +40,8 @@ export interface TerminalScreenProps {
   readonly terminal: string;
   /** The workspace the terminal belongs to; the status pill shows its agent state. */
   readonly workspace?: string;
+  /** Shows the screen only: no key row and no typing, for a session the phone watches (M-SE-02). */
+  readonly viewOnly?: boolean;
   readonly onOpenDetails: () => void;
 }
 
@@ -61,7 +63,7 @@ interface Notice {
   readonly details: boolean;
 }
 
-export function TerminalScreen({ host, terminal, workspace, onOpenDetails }: TerminalScreenProps) {
+export function TerminalScreen({ host, terminal, workspace, viewOnly = false, onOpenDetails }: TerminalScreenProps) {
   const store = useHostStore();
   const palette = usePalette();
   const record = useHostRecord(host);
@@ -81,7 +83,7 @@ export function TerminalScreen({ host, terminal, workspace, onOpenDetails }: Ter
   const connection = record?.connection;
   const connected = connection?.status === 'connected' ? connection.host : undefined;
   const pageReady = page.tag === 'ready';
-  const readOnly = !pageReady || session.phase.tag === 'exited' || session.link.tag === 'Unverifiable';
+  const readOnly = viewOnly || !pageReady || session.phase.tag === 'exited' || session.link.tag === 'Unverifiable';
 
   useEffect(() => {
     store.ensure(host);
@@ -246,8 +248,8 @@ export function TerminalScreen({ host, terminal, workspace, onOpenDetails }: Ter
         )}
         {failure !== undefined && <View style={styles.overlay}>{failure}</View>}
       </View>
-      <TerminalKeyRow ctrlArmed={ctrlArmed} disabled={keysDisabled} onKey={onKey} />
-      <TerminalInputDock disabled={keysDisabled} onChangeText={setTyped} onSend={sendLine} value={typed} />
+      {!viewOnly && <TerminalKeyRow ctrlArmed={ctrlArmed} disabled={keysDisabled} onKey={onKey} />}
+      {!viewOnly && <TerminalInputDock disabled={keysDisabled} onChangeText={setTyped} onSend={sendLine} value={typed} />}
     </View>
   );
 

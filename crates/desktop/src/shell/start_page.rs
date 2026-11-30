@@ -36,11 +36,13 @@ use super::start_placement::{host_pill, off_pill, pill_focus, placement_card};
 use super::workspace_dialogs::{MenuTarget, project_menu};
 use crate::launch_options::DebugFocus;
 use crate::model::agent_kinds::{KindChoice, session_kind_choices};
-use crate::model::agent_models::{choice_kind, declared_model, declared_models, preselected_model};
+use crate::model::agent_models::{
+    choice_kind, declared_model, declared_models, listing_reasons, preselected_model,
+};
 use crate::model::agent_sessions::agent_of_kind;
 use crate::model::home_start::{ADD_A_PROJECT, HOME_START, home_choice};
 use crate::model::marketplace::ItemKind;
-use crate::model::navigation::MarketplacePage;
+use crate::model::navigation::{MarketplacePage, Page};
 use crate::model::permission_modes::{DEFAULT_TAG, ModeChoice, remembered_mode, start_choices};
 use crate::model::start_page::{
     CHOOSE_AN_AGENT, ChatAvailability, GIT_LATER, KEY_HINTS, NO_AGENTS_INSTALLED, StartMode,
@@ -101,6 +103,9 @@ pub(super) struct StartComposer {
     pub chat: ChatAvailability,
     _events: Subscription,
 }
+
+/// The folder action beside a path-too-long refusal: it opens Settings at General, where the workspace folder is set.
+const CHANGE_FOLDER_ACTION: &str = "Change workspaces folder";
 
 /// The start page for one workspace, centred in the Canvas.
 pub(super) fn start_page(frame: StartFrame, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -362,6 +367,7 @@ pub(super) fn picker_agents(
     installed: &[KindChoice],
     brands: &BTreeMap<String, AgentBrand>,
     fast_offered: bool,
+    reasons: &BTreeMap<String, String>,
 ) -> Vec<AgentOption> {
     installed
         .iter()
@@ -409,6 +415,9 @@ pub(super) fn picker_agents(
                 list: ModelList::Loaded,
                 models,
                 brand: brands.get(&choice.id).copied(),
+                listing_reason: reasons
+                    .get(&choice.id)
+                    .map(|reason| SharedString::from(reason.clone())),
             }
         })
         .collect()
@@ -744,11 +753,15 @@ impl Shell {
                                     shell.start_session(&workspace, prompt, composer.clone(), cx);
                                 }
                             }
+                            ComposerEvent::ErrorAction => shell.open_general_settings(cx),
                             ComposerEvent::OpenMarketplace => shell
                                 .open_marketplace(MarketplacePage::Category(ItemKind::Agent), cx),
                             ComposerEvent::AccessChanged(index) => {
                                 shell.record_start_pick(&workspace, *index, composer.clone(), cx);
                                 shell.remember_start_mode(&composer, *index, cx);
+                            }
+                            ComposerEvent::RefreshModels(agent) => {
+                                shell.refresh_agent_models(*agent, cx);
                             }
                             ComposerEvent::ModelChanged(_) => {
                                 // Chat follows the picked agent: the page refreshes it, the composer redraws.
@@ -831,9 +844,10 @@ impl Shell {
             .cloned()
             .collect();
         let preselect = preselected_model(&installed_kinds).map(SharedString::from);
+        let reasons = listing_reasons(&self.store.read(cx).state().agent_model_listings);
         composer.update(cx, |composer, cx| {
             composer.set_picker_agents(
-                picker_agents(&kinds, &choices, &brands, agent_fast),
+                picker_agents(&kinds, &choices, &brands, agent_fast, &reasons),
                 preselect,
                 cx,
             );
@@ -1114,8 +1128,18 @@ impl Shell {
             Err(refusal) => composer.update(cx, |composer, cx| {
                 composer.set_draft(prompt, cx);
                 composer.set_error(Some(start_refusal_sentence(&refusal).into()), cx);
+                if matches!(refusal, Refusal::PathTooLong { .. }) {
+                    composer.set_error_action(Some(CHANGE_FOLDER_ACTION.into()), cx);
+                }
             }),
         }
+        cx.notify();
+    }
+
+    /// Opens Settings at General, where the workspace folder is set.
+    fn open_general_settings(&mut self, cx: &mut Context<Self>) {
+        self.model.open_page(Page::Settings);
+        self.settings.section = crate::model::settings_sections::SettingsSection::General;
         cx.notify();
     }
 

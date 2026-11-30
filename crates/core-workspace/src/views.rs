@@ -31,6 +31,7 @@ pub(crate) fn project_kind(kind: ProjectKind) -> projects::ProjectKind {
 
 pub(crate) fn workspace(row: &WorkspaceRow) -> Workspace {
     Workspace {
+        startup_agent: None,
         id: row.id.clone(),
         project_id: row.project_id.clone(),
         kind: workspace_kind(row.kind),

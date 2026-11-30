@@ -73,6 +73,10 @@ const ERROR_CODES: &[(&str, &str)] = &[
     (codes::WORKSPACE_MAIN_WORKTREE, "workspace.main_worktree"),
     (codes::WORKSPACE_HAS_CHILDREN, "workspace.has_children"),
     (
+        codes::WORKSPACE_REQUEST_ID_RESERVED,
+        "workspace.request_id_reserved",
+    ),
+    (
         codes::WORKSPACE_NAME_NOT_GENERATED,
         "workspace.name_not_generated",
     ),
@@ -165,6 +169,11 @@ const ERROR_CODES: &[(&str, &str)] = &[
     (codes::TEAM_ROOM_CARD_NOT_FOUND, "team.room_card_not_found"),
     (codes::TEAM_ROOM_CARD_ANSWERED, "team.room_card_answered"),
     (codes::TEAM_ROOM_LINE_NOT_FOUND, "team.room_line_not_found"),
+    (
+        codes::TEAM_ROOM_MENTION_UNKNOWN,
+        "team.room_mention_unknown",
+    ),
+    (codes::TEAM_ROOM_FILE_OUTSIDE, "team.room_file_outside"),
     (codes::BOT_NOT_FOUND, "bot.not_found"),
     (codes::BOT_NAME_IN_USE, "bot.name_in_use"),
     (codes::BOT_LEAD_TAKEN, "bot.lead_taken"),
@@ -230,6 +239,7 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::TEAMS, "teams/1");
     assert_eq!(capabilities::EXTENSION_POINTS, "extension-points/1");
     assert_eq!(capabilities::TEAM_ROOM_REPLIES, "team-room/3");
+    assert_eq!(capabilities::TEAM_ROOM_ROUTING, "team-room/4");
     assert_eq!(capabilities::AUTOMATIONS, "automations/1");
     assert_eq!(capabilities::USAGE, "usage/1");
 }

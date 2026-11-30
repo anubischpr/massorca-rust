@@ -16,7 +16,7 @@ use crate::review::uninstall_fingerprint;
 use crate::run_log::RunAction;
 use crate::run_log::log_len;
 use crate::service::{Extensions, describe};
-use massorca_ext_package::manifest::agent::CliOs;
+use massorca_ext_package::manifest::agent::{CliOs, uninstall_refusal};
 
 /// The result of `set_enabled`. `changed` is false when the package was already in that state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -285,8 +285,14 @@ impl Extensions {
                 .map(|step| step.command.clone());
             match command {
                 None => CliAction::NoCommand,
-                Some(command) if !uninstall_cli => CliAction::Offered { command },
-                Some(command) => self.run_uninstall(id, command, &cli.binary),
+                Some(command) => match uninstall_refusal(&command) {
+                    Some(reason) => CliAction::Failed {
+                        message: reason.to_owned(),
+                        command,
+                    },
+                    None if !uninstall_cli => CliAction::Offered { command },
+                    None => self.run_uninstall(id, command),
+                },
             }
         };
         CliRemoval {
@@ -296,13 +302,7 @@ impl Extensions {
         }
     }
 
-    fn run_uninstall(&self, id: &str, command: Vec<String>, binary: &str) -> CliAction {
-        if !massorca_ext_package::manifest::agent::is_uninstall_program(&command, binary) {
-            return CliAction::Failed {
-                message: "its program is not on the vendor allowlist".to_owned(),
-                command,
-            };
-        }
+    fn run_uninstall(&self, id: &str, command: Vec<String>) -> CliAction {
         let log = self.layout.uninstall_log(id);
         let ran = log
             .parent()
@@ -350,6 +350,7 @@ fn pending_uninstalls(
                 .find(|step| Some(step.os) == os)
                 .map(|step| step.command.clone())
         })
+        .filter(|command| uninstall_refusal(command).is_none())
         .collect()
 }
 

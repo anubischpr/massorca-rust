@@ -140,7 +140,8 @@ impl RenderOnce for ExtensionManagerRow {
                 |_, cx| cx.focus_handle(),
             )
             .read(cx)
-            .clone();
+            .clone()
+            .tab_stop(true);
         let enabled = matches!(self.state, ExtensionState::Installed { enabled: true, .. });
         let installing = matches!(self.state, ExtensionState::Installing { .. });
         let name_color = if matches!(self.state, ExtensionState::Installed { enabled: false, .. }) {
@@ -172,7 +173,6 @@ impl RenderOnce for ExtensionManagerRow {
             .id(SharedString::from(format!("{key}-name")))
             .debug_selector(move || format!("row-name:{name_selector}"))
             .track_focus(&name_focus)
-            .tab_stop(true)
             .focus_ring(&theme)
             .cursor_pointer()
             .min_w_0()

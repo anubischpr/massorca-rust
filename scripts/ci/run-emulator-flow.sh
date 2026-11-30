@@ -14,6 +14,9 @@ readonly CRASHLOG="$RUNNER_TEMP/logcat-crash.txt"
 readonly SCREENLOG="$RUNNER_TEMP/terminal-screen.txt"
 readonly SCREENTEXT="$RUNNER_TEMP/phone-screen-text.txt"
 readonly DEBUG_DIR="$RUNNER_TEMP/maestro-debug"
+readonly IDLE_FLOW=mobile/.maestro/idle-terminal-snapshot.yaml
+readonly IDLE_DEBUG_DIR="$RUNNER_TEMP/maestro-idle-debug"
+readonly IDLE_EVIDENCE="$RUNNER_TEMP/idle-snapshot-evidence.txt"
 offer=""
 logcat_pid=""
 
@@ -32,7 +35,7 @@ for name in sys.argv[2:]:
         data = path.read_bytes()
         if secret in data:
             path.write_bytes(data.replace(secret, b"<pairing offer redacted>"))
-' "$offer" "$LOGCAT" "$CRASHLOG" "$SCREENLOG" "$SCREENTEXT" "$DEBUG_DIR" || true
+' "$offer" "$LOGCAT" "$CRASHLOG" "$SCREENLOG" "$SCREENTEXT" "$DEBUG_DIR" "$IDLE_EVIDENCE" "$IDLE_DEBUG_DIR" || true
 }
 
 # The phone's text and labels as its accessibility tree has them, the tree the flow's assertions read. Text that starts like
@@ -71,6 +74,11 @@ cleanup() {
       "$MASSORCA_BIN" --json terminal screen "$MASSORCA_E2E_TERMINAL" 2>/dev/null |
         jq -r '.result.lines[]' >"$SCREENLOG" 2>/dev/null || true
     fi
+    if [ -n "${MASSORCA_E2E_SESSION_TERMINAL:-}" ]; then
+      { echo "--- e2e-session terminal ---"
+        "$MASSORCA_BIN" --json terminal screen "$MASSORCA_E2E_SESSION_TERMINAL" 2>&1 | jq -r '.result.lines[]? // .' 2>&1
+      } >>"$SCREENLOG" || true
+    fi
     phone_text
     echo "Phone text at the failure (filtered; the pairing offer is left out):"
     head -n 120 "$SCREENTEXT" 2>/dev/null || true
@@ -94,3 +102,17 @@ test -n "$offer"
 echo "::add-mask::$offer"
 
 maestro test --debug-output "$DEBUG_DIR" -e "MASSORCA_PAIRING_OFFER=$offer" "$FLOW"
+
+# Evidence only, after the main flow passed: the paired app attaches to the idle e2e-idle terminal and expects its prompt. A
+# miss warns and keeps both texts for the idle-snapshot-evidence artifact; the job still passes.
+if ! maestro test --debug-output "$IDLE_DEBUG_DIR" "$IDLE_FLOW"; then
+  echo "::warning::The idle terminal's first snapshot showed no prompt; its text is in the idle-snapshot-evidence artifact"
+  {
+    echo "Host text of the e2e-idle terminal:"
+    "$MASSORCA_BIN" --json terminal screen "${MASSORCA_E2E_IDLE_TERMINAL:-}" 2>&1 | jq -r '.result.lines[]? // .' 2>&1 || true
+    echo "Phone text (filtered; the pairing offer is left out):"
+    phone_text
+    cat "$SCREENTEXT" 2>/dev/null || true
+  } >"$IDLE_EVIDENCE" || true
+  exit 0
+fi

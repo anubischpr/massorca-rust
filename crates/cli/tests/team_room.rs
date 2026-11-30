@@ -397,7 +397,15 @@ fn a_card_answered_with_a_bot_starts_its_task_and_a_second_answer_is_refused() {
         line["text"],
         "Added to the Board: Parse the headers with hold"
     );
-    assert_eq!(line["task"]["column"], "running", "the fake agent started");
+    // The fake agent reports idle at start and working at its prompt, so the answer may catch it between the two.
+    let task = line["task"]["id"]
+        .as_str()
+        .expect("the line's task")
+        .to_owned();
+    eventually("the fake agent started", || {
+        let shown = sandbox.json_ok("default", &["task", "show", task.as_str()]);
+        (shown["column"] == "running").then_some(())
+    });
 
     let refused = error_of(
         &sandbox,

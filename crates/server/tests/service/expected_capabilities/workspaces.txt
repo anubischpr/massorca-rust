@@ -6,3 +6,4 @@ workspace-unique-name/1
 workspace-rename/1
 workspace-in-place/1
 workspace-stop-runs/1
+workspace-startup-agent/1

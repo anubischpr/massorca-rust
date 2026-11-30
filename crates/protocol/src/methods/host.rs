@@ -68,6 +68,9 @@ pub struct TerminalMemory {
     pub partial: bool,
 }
 
+/// Most entries `host.ports` reports; more listening sockets set `truncated` (decision 0134).
+pub const PORTS_LIMIT: usize = 50;
+
 /// Result of `host.ports`: the TCP sockets in the LISTEN state that the processes of each live terminal hold (agent runs
 /// included), read on this host when asked (decision 0081). One entry per socket: a process listening on IPv4 and IPv6
 /// has two.
@@ -79,6 +82,9 @@ pub struct HostPorts {
     /// The socket table cannot be read on this host, so nothing is known about any port: `ports` is then empty and
     /// every terminal is `unverifiable`. Never read as "no ports".
     pub unverifiable: bool,
+    /// More than `PORTS_LIMIT` sockets were listening, and the rest are not in `ports`. Absent from older hosts: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
     pub sampled_at_ms: i64,
 }
 
@@ -161,6 +167,7 @@ mod ports_tests {
                 },
             ],
             unverifiable: false,
+            truncated: false,
             sampled_at_ms: 1_700_000_000_000,
         };
         let value = serde_json::to_value(&answer).unwrap();
@@ -206,6 +213,36 @@ mod ports_tests {
         let older: PortTerminal =
             serde_json::from_value(json!({ "terminal_id": "t-3", "workspace_id": "w-1" })).unwrap();
         assert!(!older.unverifiable && !older.partial);
+    }
+
+    #[test]
+    fn truncated_is_omitted_unless_set_and_absent_from_an_older_host() {
+        let answer = HostPorts {
+            ports: Vec::new(),
+            terminals: Vec::new(),
+            unverifiable: false,
+            truncated: false,
+            sampled_at_ms: 1,
+        };
+        let value = serde_json::to_value(&answer).unwrap();
+        assert!(
+            !value.as_object().unwrap().contains_key("truncated"),
+            "{value}"
+        );
+
+        let cut = HostPorts {
+            truncated: true,
+            ..answer.clone()
+        };
+        let value = serde_json::to_value(&cut).unwrap();
+        assert_eq!(value["truncated"], true);
+        assert_eq!(serde_json::from_value::<HostPorts>(value).unwrap(), cut);
+
+        let older: HostPorts = serde_json::from_value(json!({
+            "ports": [], "terminals": [], "unverifiable": false, "sampled_at_ms": 1
+        }))
+        .unwrap();
+        assert!(!older.truncated);
     }
 }
 

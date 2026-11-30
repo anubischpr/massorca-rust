@@ -10,6 +10,9 @@ pub const PROJECT_INIT_GIT: &str = "project-init-git/1";
 pub const PROJECT_UPDATE: &str = "project-update/1";
 /// The colour of a Lucide project icon (`ProjectIcon::Lucide` `color`): an older service would drop it silently.
 pub const PROJECT_ICON_COLOR: &str = "project-icon-color/1";
+/// `refresh_icon` on `project.update`: the project's icon is detected again, from its files and then its GitHub owner's
+/// avatar (decision 0182). An older service would ignore the flag and keep the icon.
+pub const PROJECT_ICON_REFRESH: &str = "project-icon-refresh/1";
 /// Per-script trust of a project's `orca.yaml` scripts (`project.scripts`, `project.trust_script`, decision 0095).
 pub const SCRIPT_TRUST: &str = "script-trust/1";
 pub const WORKSPACES: &str = "workspaces/1";
@@ -23,6 +26,9 @@ pub const WORKSPACE_CURRENT: &str = "workspace-current/1";
 pub const WORKSPACE_UNIQUE_NAME: &str = "workspace-unique-name/1";
 /// `workspace.rename` (decision 0111): replacing a name the service chose, and its branch.
 pub const WORKSPACE_RENAME: &str = "workspace-rename/1";
+/// `startup_agent` on `workspace.create`: an agent started in the workspace the create makes, in the same call (decision
+/// 0175). The same capability offers `account` on `agent.start`, which names the account a start uses.
+pub const WORKSPACE_STARTUP_AGENT: &str = "workspace-startup-agent/1";
 /// `in_place` on `workspace.create` (decision 0112): the project's own checkout becomes its workspace, and removal only forgets it.
 pub const WORKSPACE_IN_PLACE: &str = "workspace-in-place/1";
 /// `workspace.stop_runs`: stopping every agent run and terminal of a workspace while the workspace stays.
@@ -69,6 +75,9 @@ pub const AGENT_PROMPT_ATTACHMENTS: &str = "agent-prompt-attachments/1";
 /// `agent.set_options` (decision 0171): a session's `model`, `effort` and `fast` change while it runs, typed into the run
 /// where its kind declares a live command for them, and kept for the session's next resume otherwise.
 pub const AGENT_OPTIONS_LIVE: &str = "agent-options-live/1";
+/// `agent.settings.get`, `agent.settings.set` and `agent.settings.clear` (decision 0174): a kind's standing program,
+/// arguments and environment, applied to every terminal and chat run of the kind.
+pub const AGENT_SETTINGS: &str = "agent-settings/1";
 /// `fast` on `agent.start` and `fast` on the kinds, models and sessions (decision 0165): fast mode passed to the settings the
 /// kind declares for it.
 pub const AGENT_FAST: &str = "agent-fast/1";
@@ -104,6 +113,9 @@ pub const TEAM_ROOM_CARDS: &str = "team-room/2";
 /// Conversation replies in a team's room: `ask` and `reply_to` of `team.room_post`, and the `quoted` and `typing` fields
 /// of `team.room_list` (decision 0122). A host that has it also keeps `team-room/1` and `team-room/2`.
 pub const TEAM_ROOM_REPLIES: &str = "team-room/3";
+/// Request routing and typed mentions in a team's room: `route` of `team.room_post`, `@team:`, `@project:` and `@file:`
+/// mentions, `team.room_mentions` and `team.room_resolve` (AUTO-13). A host that has it also keeps `team-room/1` to `/3`.
+pub const TEAM_ROOM_ROUTING: &str = "team-room/4";
 /// Bot delegation (`team.delegate`, `team.delegation_tree`, decision 0128). A host that has it also keeps `teams/1`.
 pub const TEAM_DELEGATE: &str = "team-delegate/1";
 /// Extension install and management (`extensions.*`, decision 0062).
@@ -113,6 +125,9 @@ pub const EXTENSIONS_ROLLBACK: &str = "extensions-rollback/1";
 /// Updating a host program a tool package installed (`extensions.program_update_review`, `extensions.program_update`,
 /// decision 0151).
 pub const EXTENSIONS_PROGRAMS: &str = "extensions-programs/1";
+/// Reinstalling a host program with its vendor's own commands (`extensions.program_reinstall_review`,
+/// `extensions.program_reinstall`, decision 0155).
+pub const EXTENSIONS_REINSTALL: &str = "extensions-reinstall/1";
 /// What each owner registered on the tool, skill, view, theme and status-rule points (`extensions.points`, decision 0153).
 pub const EXTENSION_POINTS: &str = "extension-points/1";
 /// Usage and limits of each agent account, read on the host that runs the agent (`usage.list`, `usage.refresh` and the
@@ -127,10 +142,14 @@ pub const SKILLS_PLACE: &str = "skills-place/1";
 /// Workspace scope for placements and the agent switch (`skills.agents`, decision 0150). A client sends `scope: workspace`
 /// only to a service that offers it.
 pub const SKILLS_PLACE_SCOPES: &str = "skills-place/2";
+/// The skills MassOrca ships (`skills.bundled.list`, `skills.bundled.install`, `skills.bundled.refresh`, SKL-04).
+pub const SKILLS_BUNDLED: &str = "skills-bundled/1";
 /// Hosted-service connections (`marketplace.service.*`, SKL-35, decision 0097).
 pub const SERVICES: &str = "services/1";
 /// Figures read on the host that runs the service: `host.memory` (decision 0081).
 pub const HOST: &str = "host/1";
+/// Self-update over the paired link: `host.update_*` (decision 0132). A host with no supervisor refuses `update.unsupported`.
+pub const SELF_UPDATE: &str = "self-update/1";
 /// Port forwards to loopback ports on the host (`host.forward*`, decision 0131): needs `binary-frames/1` too.
 pub const PORT_FORWARD: &str = "port-forward/1";
 /// A workspace's files, read-only and held inside its root (`file.list`, `file.read`, decision 0136).
@@ -146,5 +165,13 @@ pub const CALENDAR: &str = "calendar/1";
 pub const AUTOMATION_RUNS: &str = "automation-runs/1";
 /// Automation destinations (decision 0127): `destination` on create, update and show, and the refusals of a run.
 pub const AUTOMATION_DESTINATIONS: &str = "automation-destinations/1";
+/// Extra arguments and session reuse for automation runs (AUTO-06).
+pub const AUTOMATION_LAUNCH: &str = "automation-launch/1";
+/// Automation owners (AUTO-08): `owner` on each automation, `orphan_count` on the list, and `expected_owner` on
+/// `automation.update` and `automation.run_now`, refused with a typed conflict when it is not the owner now.
+pub const AUTOMATION_OWNERS: &str = "automation-owners/1";
 /// Messages between the bots of a delegation (`team.message_send`, `team.message_reply`, `team.inbox`, decision 0129).
 pub const TEAM_MESSAGES: &str = "team-messages/1";
+/// Orchestration Runs and their tasks (`orchestration.*`, CLI-12, decision 0190), apart from the Bot Teams Board. A CLI
+/// refuses an orchestration mutation with `orchestration.migration_required` when the host does not offer it.
+pub const ORCHESTRATION: &str = "orchestration/1";

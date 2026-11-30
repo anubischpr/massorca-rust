@@ -14,6 +14,7 @@ mod delegate;
 mod diff_image_preview;
 mod diff_page;
 mod display_settings;
+mod git_install;
 mod home_start;
 mod host_remove;
 mod marketplace;
@@ -55,6 +56,7 @@ mod teams;
 mod title_bar;
 mod tooltip;
 mod transcript_rows;
+mod usage_popover;
 mod work_panel;
 mod workspace_dialog_views;
 mod workspace_dialogs;
@@ -88,8 +90,8 @@ use actions::{
     ToggleCommandPalette,
 };
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, IntoElement, MouseButton, MouseDownEvent, Render,
-    Subscription, WeakEntity, Window, div, prelude::*,
+    App, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, Render, Subscription, WeakEntity, Window, div, prelude::*,
 };
 use massorca_ui::components::menu::{MenuOrigin, menu_overlay};
 use massorca_ui::components::search_field::{SearchField, SearchFieldEvent};
@@ -126,6 +128,8 @@ mod diff_image_preview_tests;
 #[cfg(test)]
 mod display_settings_tests;
 #[cfg(test)]
+mod git_install_tests;
+#[cfg(test)]
 mod home_start_tests;
 #[cfg(test)]
 mod host_remove_tests;
@@ -156,11 +160,15 @@ mod session_menu_tests;
 #[cfg(test)]
 mod session_options_tests;
 #[cfg(test)]
+mod session_secret_card_tests;
+#[cfg(test)]
 mod session_view_tests;
 #[cfg(test)]
 mod setting_rows_tests;
 #[cfg(test)]
 mod settings_git_tests;
+#[cfg(test)]
+mod settings_secret_link_tests;
 #[cfg(test)]
 mod settings_tests;
 #[cfg(test)]
@@ -181,6 +189,8 @@ mod tests;
 mod title_bar_tests;
 #[cfg(test)]
 mod ui_state_tests;
+#[cfg(test)]
+mod usage_sidebar_tests;
 #[cfg(test)]
 mod work_panel_tests;
 
@@ -321,6 +331,8 @@ pub struct Shell {
     vault_remove: Option<settings_remove_dialog::RemoveDialog>,
     /// The last refused answer to a secret request, with the request it concerns (decision 0071).
     request_notice: Option<(String, String)>,
+    /// Each request's card focus handles, by request id: focus returns to a card when its Add dialog closes.
+    secret_focus: HashMap<String, massorca_ui::components::secret_request_card::SecretFocus>,
     /// The Marketplace data source: the sample, or none while no service answers (decision 0059).
     marketplace: Box<dyn MarketplaceSource>,
     /// The catalogue's search field; its settled text becomes the Marketplace query.
@@ -338,6 +350,8 @@ pub struct Shell {
     marketplace_run_log: Option<marketplace::RunLogView>,
     /// The install review on screen, for a catalogue package or a folder, if any (decision 0062).
     marketplace_review: Option<marketplace::InstallReview>,
+    /// The Git install on screen, if any: the review of the Git package and what the person did with it (GIT-31).
+    git_install: Option<git_install::GitInstall>,
     /// The Services section's reads of the picked host (SKL-35).
     marketplace_services: crate::model::marketplace::HostedServicesView,
     /// The connect dialog of a hosted service, if open.
@@ -749,6 +763,7 @@ impl Shell {
             vault_dialog: None,
             vault_remove: None,
             request_notice: None,
+            secret_focus: HashMap::new(),
             marketplace,
             marketplace_search,
             _marketplace_search_changes: marketplace_search_changes,
@@ -758,6 +773,7 @@ impl Shell {
             marketplace_rollback: None,
             marketplace_run_log: None,
             marketplace_review: None,
+            git_install: None,
             marketplace_services: crate::model::marketplace::HostedServicesView::default(),
             marketplace_service_dialog: None,
             marketplace_service_error: None,
@@ -982,6 +998,7 @@ impl Render for Shell {
             &theme,
         )
         .track_focus(self.zones.get(Zone::TitleBar));
+        self.rail.sync_rings(self.model.snapshot().usage.len(), cx);
         let rail = rail::rail(&self.model, &self.rail, cx).track_focus(self.zones.get(Zone::Rail));
         let resize_grabs = resize_edges::resize_grabs(window);
         self.refresh_folder(cx);
@@ -1065,7 +1082,10 @@ impl Render for Shell {
             },
             git: {
                 let state = self.store.read(cx).state();
-                crate::model::git_availability::git_row(state.service_git.as_ref())
+                crate::model::git_availability::git_row_for(
+                    state.tools.as_ref(),
+                    state.service_git.as_ref(),
+                )
             },
             request_notice: self.request_notice.clone(),
             config: self.store.read(cx).state().config.clone(),
@@ -1336,6 +1356,7 @@ impl Render for Shell {
             settings_remove_dialog::remove_dialog_view(dialog, &shell, connected, cx)
         });
         let marketplace_dialog = marketplace::dialog(self, &shell, cx);
+        let git_install_dialog = git_install::dialog(self, &shell, cx);
         let bring_back_dialog = bring_back::dialog(self, &shell, cx);
         let delegate_dialog = delegate::dialog(self, &shell, cx);
         let close_dialog = close_confirm::dialog(self, &shell, cx);
@@ -1351,6 +1372,24 @@ impl Render for Shell {
             .text_color(theme.palette.text.primary)
             .text_body()
             .track_focus(&self.focus)
+            // Tab moves focus after the focused widget had the key, so a dialog, sheet, menu or
+            // terminal that handles Tab keeps it. A key binding would run before them.
+            .on_key_down(|event: &KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if event.keystroke.key != "tab"
+                    || modifiers.control
+                    || modifiers.alt
+                    || modifiers.platform
+                {
+                    return;
+                }
+                cx.stop_propagation();
+                if modifiers.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            })
             // Escape closes the palette first, then an overlay region. The palette's own
             // Escape binding loses to this one, so the palette is handled here. With nothing
             // of the shell open it propagates, so a focused Search field clears.
@@ -1422,6 +1461,7 @@ impl Render for Shell {
             .when_some(vault_dialog, |el, dialog| el.child(dialog))
             .when_some(vault_remove, |el, dialog| el.child(dialog))
             .when_some(marketplace_dialog, |el, dialog| el.child(dialog))
+            .when_some(git_install_dialog, |el, dialog| el.child(dialog))
             .when_some(bring_back_dialog, |el, dialog| el.child(dialog))
             .when_some(delegate_dialog, |el, dialog| el.child(dialog))
             .when_some(stop_terminal, |el, dialog| el.child(dialog))

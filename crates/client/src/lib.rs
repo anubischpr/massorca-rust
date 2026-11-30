@@ -22,6 +22,7 @@ mod hosts;
 mod identity_mismatch;
 #[cfg(feature = "local")]
 mod options;
+mod orchestration_calls;
 mod pump;
 mod reconnect;
 mod remote;

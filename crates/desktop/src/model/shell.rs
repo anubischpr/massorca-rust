@@ -130,8 +130,12 @@ pub enum UsageStatus {
     NotReported,
     /// The usage cannot be had.
     Unavailable,
-    /// The reading failed; the last value stays.
-    Failed { last: Option<u8> },
+    /// The account has no usable sign-in: track only, named "Claude signed out", and the popover asks it to sign in.
+    SignedOut,
+    /// The reading failed and the service dropped the last values (ACC-15): the error row alone, and a danger dot.
+    Failed,
+    /// The service does not report usage (`usage/1`), so it needs a newer MassOrca.
+    NeedsNewerService,
 }
 
 impl UsageStatus {
@@ -142,12 +146,9 @@ impl UsageStatus {
             Self::Loading => None,
             Self::NotReported => Some("Usage not reported".into()),
             Self::Unavailable => Some("Usage unavailable".into()),
-            Self::Failed {
-                last: Some(percent),
-            } => Some(format!(
-                "Usage could not be read. Last value {percent} percent"
-            )),
-            Self::Failed { last: None } => Some("Usage could not be read".into()),
+            Self::SignedOut => Some("Signed out".into()),
+            Self::Failed => Some("Usage could not be read".into()),
+            Self::NeedsNewerService => Some("Usage unavailable".into()),
         }
     }
 }
@@ -161,6 +162,55 @@ pub struct UsageModel {
     pub status: UsageStatus,
     /// Time until the window resets, such as "2 days". Empty when the provider does not say.
     pub resets_in: String,
+    /// The account's label, such as "work"; empty for a ring that is not an account.
+    pub label: String,
+    /// The account the ring reads, which a refresh names; `None` for a ring that is not an account.
+    pub account: Option<UsageAccount>,
+    /// The limit windows the account reports, in the order the service gives them.
+    pub windows: Vec<UsageWindowLine>,
+    /// How long ago the account was read, such as "3 min ago"; empty when it was never read.
+    pub read_text: String,
+    /// Why the last read failed; the ring then holds no numbers.
+    pub error: Option<String>,
+}
+
+/// The account a usage ring reads, by agent kind and account id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageAccount {
+    pub kind: String,
+    pub account: String,
+}
+
+/// One limit window of an account, as the usage popover lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageWindowLine {
+    /// The window's name, such as "5-hour window" or "Weekly window".
+    pub title: String,
+    /// What the window holds: "62 % used", "1.2 M tokens", or "Not reported".
+    pub value: String,
+    /// When the window resets, such as "Resets in 2 h 10 min"; empty when unknown.
+    pub resets: String,
+    /// The percentage the vendor recorded, unclamped (above 100 is over the limit); `None` when unknown.
+    pub percent: Option<f32>,
+    /// The vendor reports the limit as reached in this window.
+    pub limited: bool,
+}
+
+impl UsageModel {
+    /// A ring with its status and no account details, which the sample data and the placeholders use.
+    pub fn new(agent: Agent, slot: u8, status: UsageStatus, resets_in: String) -> Self {
+        Self {
+            agent,
+            slot,
+            status,
+            resets_in,
+            label: String::new(),
+            account: None,
+            windows: Vec::new(),
+            read_text: String::new(),
+            error: None,
+        }
+    }
 }
 
 /// The Status bar items (D-SH-05). Memory and ports are `None` when no source reports them: their
@@ -433,12 +483,12 @@ mod tests {
             Some("Usage unavailable")
         );
         assert_eq!(
-            UsageStatus::Failed { last: Some(62) }.headline().as_deref(),
-            Some("Usage could not be read. Last value 62 percent")
+            UsageStatus::Failed.headline().as_deref(),
+            Some("Usage could not be read")
         );
         assert_eq!(
-            UsageStatus::Failed { last: None }.headline().as_deref(),
-            Some("Usage could not be read")
+            UsageStatus::NeedsNewerService.headline().as_deref(),
+            Some("Usage unavailable")
         );
     }
 }

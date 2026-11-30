@@ -14,6 +14,7 @@ mod memory;
 mod memory_menu;
 mod new_project;
 mod project;
+mod room_mentions;
 mod routine_confirm;
 mod routine_form;
 mod routine_form_page;
@@ -70,14 +71,13 @@ fn team_pill(
     cx: &mut App,
 ) -> impl IntoElement {
     let theme = *cx.theme();
-    let focus = row_focus(window, cx, "team-pill".to_owned());
+    let focus = row_focus(window, cx, "team-pill".to_owned()).tab_stop(true);
     let (press, key) = (shell.clone(), shell.clone());
     let palette = theme.palette;
     div()
         .id("team-pill")
         .debug_selector(|| "team-pill".to_owned())
         .track_focus(&focus)
-        .tab_stop(true)
         .focus_ring(&theme)
         .role(Role::Button)
         .aria_label(format!("Team: {name}. Switch team"))

@@ -7,6 +7,8 @@ use super::types::{MarketplaceItem, MarketplaceSnapshot};
 pub struct RowOffers {
     /// Updates a host program MassOrca installed (decision 0151).
     pub update: bool,
+    /// Reinstalls a host program MassOrca installed, when the service offers it (decision 0155).
+    pub reinstall: bool,
     /// Rolls back to the version an update replaced, when the service keeps it.
     pub rollback: bool,
     /// Shows the package's run log.
@@ -15,17 +17,19 @@ pub struct RowOffers {
     pub remove: bool,
 }
 
-/// The offers of one installed item. `updatable` is the program update check for it; `connected` is whether a
-/// service answers, since only a service can change the packages it lists.
+/// The offers of one installed item. `updatable` and `reinstallable` are its program update and reinstall checks;
+/// `connected` is whether a service answers, since only a service can change the packages it lists.
 pub fn row_offers(
     item: &MarketplaceItem,
     snapshot: &MarketplaceSnapshot,
     updatable: bool,
+    reinstallable: bool,
     connected: bool,
 ) -> RowOffers {
     let package = item.extension.is_some();
     RowOffers {
         update: updatable,
+        reinstall: reinstallable,
         rollback: package && snapshot.rollback_offered && item.previous_version.is_some(),
         log: package && snapshot.log_offered,
         remove: package || !connected,
@@ -55,17 +59,18 @@ mod tests {
     fn a_package_offers_only_what_the_service_can_do() {
         let mut item = installed_package();
         item.previous_version = Some("0.9.0".to_owned());
-        let offers = row_offers(&item, &snapshot(true, true), false, true);
+        let offers = row_offers(&item, &snapshot(true, true), false, false, true);
         assert_eq!(
             offers,
             RowOffers {
                 update: false,
+                reinstall: false,
                 rollback: true,
                 log: true,
                 remove: true,
             }
         );
-        let plain = row_offers(&item, &snapshot(false, false), false, true);
+        let plain = row_offers(&item, &snapshot(false, false), false, false, true);
         assert!(!plain.rollback && !plain.log && plain.remove);
     }
 
@@ -74,7 +79,7 @@ mod tests {
         let mut item = installed_package();
         item.extension = None;
         item.previous_version = Some("0.9.0".to_owned());
-        let offers = row_offers(&item, &snapshot(true, true), false, true);
+        let offers = row_offers(&item, &snapshot(true, true), false, false, true);
         assert_eq!(offers, RowOffers::default());
     }
 
@@ -82,13 +87,20 @@ mod tests {
     fn a_sample_item_stays_removable_while_nothing_is_connected() {
         let mut item = installed_package();
         item.extension = None;
-        let offers = row_offers(&item, &snapshot(true, true), false, false);
+        let offers = row_offers(&item, &snapshot(true, true), false, false, false);
         assert!(offers.remove);
     }
 
     #[test]
     fn update_follows_the_program_update_check() {
         let item = installed_package();
-        assert!(row_offers(&item, &MarketplaceSnapshot::default(), true, true).update);
+        assert!(row_offers(&item, &MarketplaceSnapshot::default(), true, false, true).update);
+    }
+
+    #[test]
+    fn reinstall_follows_the_reinstall_check() {
+        let item = installed_package();
+        assert!(row_offers(&item, &MarketplaceSnapshot::default(), false, true, true).reinstall);
+        assert!(!row_offers(&item, &MarketplaceSnapshot::default(), false, false, true).reinstall);
     }
 }

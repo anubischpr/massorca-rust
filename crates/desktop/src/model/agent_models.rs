@@ -2,7 +2,11 @@
 //! accepts every level of its kind when it names none, and none when it names an empty list. Free of GPUI, so the rules
 //! test without a window.
 
-use massorca_protocol::methods::agents::{AgentKind, KindEffortLevel};
+use std::collections::BTreeMap;
+
+use massorca_protocol::methods::agents::{
+    AgentKind, AgentModels, KindEffortLevel, KindModelChoice, ModelListingError, ModelSource,
+};
 
 /// One reasoning level of a declared model: the id `agent.start` takes and the name the picker shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,12 +123,57 @@ pub fn preselected_model(kinds: &[AgentKind]) -> Option<String> {
         .map(|model| model.id)
 }
 
+/// The reason a kind's model listing failed, as the picker shows it under the kind's rows (decision 0166).
+pub fn listing_reason(error: &ModelListingError) -> String {
+    format!("Could not list models: {}", error.message)
+}
+
+/// The reasons of the kinds whose model listing failed, by kind id. A listing that answered has none.
+pub fn listing_reasons(listings: &BTreeMap<String, AgentModels>) -> BTreeMap<String, String> {
+    listings
+        .iter()
+        .filter_map(|(kind, listing)| {
+            listing
+                .error
+                .as_ref()
+                .map(|error| (kind.clone(), listing_reason(error)))
+        })
+        .collect()
+}
+
+/// The kind with the models its vendor CLI lists (`agent.models`, decision 0166) appended to its choices, in listed order.
+/// The declared models come first, so the picker shows them as the featured set and folds the listed ones under
+/// "More models". A listed model the declaration names is not repeated, and a listed model is never the default. A kind
+/// that declares no model option, or has no listing, is returned as it is.
+pub fn with_listed_models(kind: &AgentKind, listing: Option<&AgentModels>) -> AgentKind {
+    let mut kind = kind.clone();
+    if let (Some(model), Some(listing)) = (kind.model.as_mut(), listing) {
+        for listed in listing
+            .models
+            .iter()
+            .filter(|listed| listed.source == ModelSource::Discovered)
+        {
+            if model.choices.iter().any(|choice| choice.id == listed.id) {
+                continue;
+            }
+            model.choices.push(KindModelChoice {
+                id: listed.id.clone(),
+                label: listed.label.clone(),
+                default: false,
+                efforts: listed.efforts.clone(),
+                fast: false,
+            });
+        }
+    }
+    kind
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::service::fixtures::agent_kind;
     use massorca_protocol::methods::agents::{
-        KindEffort, KindModel, KindModelChoice, PackageState,
+        AgentModel, KindEffort, KindModel, KindModelChoice, PackageState,
     };
 
     fn choice(id: &str, label: &str, default: bool, efforts: Option<&[&str]>) -> KindModelChoice {
@@ -268,5 +317,99 @@ mod tests {
         assert_eq!(preselected_model(&[claude()]).as_deref(), Some("sonnet"));
         let plain = agent_kind("codex", "Codex", PackageState::Enabled);
         assert_eq!(preselected_model(&[plain]), None);
+    }
+
+    fn listed(id: &str, source: ModelSource, efforts: Option<&[&str]>) -> AgentModel {
+        AgentModel {
+            id: id.into(),
+            label: format!("{id} label"),
+            default: true,
+            efforts: efforts.map(|list| list.iter().map(|id| (*id).to_owned()).collect()),
+            source,
+        }
+    }
+
+    fn listing(models: Vec<AgentModel>) -> AgentModels {
+        AgentModels {
+            models,
+            fetched_at_ms: Some(1),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_listed_model_follows_the_declared_ones_and_is_never_the_default() {
+        let listing = listing(vec![
+            listed("opus", ModelSource::Declared, None),
+            listed(
+                "claude-next",
+                ModelSource::Discovered,
+                Some(&["low", "max"]),
+            ),
+        ]);
+        let kind = with_listed_models(&claude(), Some(&listing));
+        let choices = kind.model.expect("claude declares models").choices;
+        let ids: Vec<&str> = choices.iter().map(|choice| choice.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["opus", "sonnet", "haiku", "claude-next"],
+            "the listed model follows the declared ones"
+        );
+        assert!(!choices[3].default, "a listed model is never the default");
+        assert_eq!(
+            choices[3].efforts,
+            Some(vec!["low".to_owned(), "max".to_owned()]),
+            "a listed model keeps the levels its listing gives it"
+        );
+    }
+
+    #[test]
+    fn a_listed_model_the_declaration_names_is_not_repeated() {
+        let listing = listing(vec![listed("sonnet", ModelSource::Discovered, None)]);
+        let kind = with_listed_models(&claude(), Some(&listing));
+        assert_eq!(kind.model.map(|model| model.choices.len()), Some(3));
+    }
+
+    #[test]
+    fn a_failed_listing_gives_its_reason_and_a_listing_that_answered_gives_none() {
+        use massorca_protocol::methods::agents::{ModelListingError, ModelListingFailure};
+        let failed = AgentModels {
+            models: Vec::new(),
+            fetched_at_ms: None,
+            error: Some(ModelListingError {
+                code: ModelListingFailure::NotSignedIn,
+                message: "the account is not signed in".to_owned(),
+            }),
+        };
+        let listings = BTreeMap::from([
+            ("claude".to_owned(), failed),
+            (
+                "codex".to_owned(),
+                listing(vec![listed("gpt", ModelSource::Declared, None)]),
+            ),
+        ]);
+        let reasons = listing_reasons(&listings);
+        assert_eq!(
+            reasons.get("claude").map(String::as_str),
+            Some("Could not list models: the account is not signed in"),
+        );
+        assert!(
+            !reasons.contains_key("codex"),
+            "a listing that answered gives no reason"
+        );
+    }
+
+    #[test]
+    fn a_listing_of_declared_models_or_a_kind_without_models_changes_nothing() {
+        let listing = listing(vec![listed("opus", ModelSource::Declared, None)]);
+        assert_eq!(with_listed_models(&claude(), Some(&listing)), claude());
+        let plain = agent_kind("codex", "Codex", PackageState::Enabled);
+        let listed_plain = listing_for_plain();
+        assert_eq!(with_listed_models(&plain, Some(&listed_plain)), plain);
+        assert_eq!(with_listed_models(&claude(), None), claude());
+    }
+
+    fn listing_for_plain() -> AgentModels {
+        listing(vec![listed("gpt-x", ModelSource::Discovered, None)])
     }
 }

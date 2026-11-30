@@ -1,0 +1,211 @@
+//! Element tests of the usage ring and its popover on the rail: a ring per account with a reading and nothing to turn on, no
+//! ring for a host with usage off or without an account, the popover opened by hover after its delay, pinned by a click,
+//! and closed once the pointer leaves a hover-opened one. A scripted handle stands in for the service, so no window opens.
+
+use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
+use massorca_protocol::methods::usage::{
+    AccountUsage, UsageList, UsageState, UsageWindow, WindowKind,
+};
+use massorca_ui::tokens::{DURATION_BASE, DURATION_TOOLTIP_DELAY};
+
+use super::service_tests::{Rig, click, draw, rig};
+use crate::model::usage::now_ms;
+use crate::service::StoreUpdate;
+
+const HOUR: i64 = 3_600_000;
+
+/// An account whose 5-hour window is at `percent`, read a minute ago.
+fn reading(kind: &str, id: &str, label: &str, percent: f64) -> AccountUsage {
+    let mut account = AccountUsage::pending(kind, id, label);
+    account.state = UsageState::Ok;
+    account.fetched_at_ms = Some(now_ms() - 60_000);
+    account.windows = vec![UsageWindow {
+        window_minutes: Some(300),
+        used_percent: Some(percent),
+        resets_at_ms: Some(now_ms() + 2 * HOUR),
+        ..UsageWindow::new(WindowKind::Session)
+    }];
+    account
+}
+
+/// The service offers usage (or not), and holds `usage` for this computer when it is given.
+fn offer_usage(rig: &Rig, cx: &mut VisualTestContext, offered: bool, usage: Option<UsageList>) {
+    rig.updates
+        .send(StoreUpdate::UsageOffered(offered))
+        .expect("the store listens");
+    if let Some(usage) = usage {
+        rig.updates
+            .send(StoreUpdate::UsageResync(usage))
+            .expect("the store listens");
+    }
+    cx.run_until_parked();
+    draw(cx);
+}
+
+/// Clicks the first ring, which pins its popover open, and draws it so its rows are in the frame.
+fn open_first_popover(cx: &mut VisualTestContext) {
+    click(cx, "rail-usage-0");
+    draw(cx);
+}
+
+/// Moves the pointer onto the first ring and draws the window, so the hover handlers see it.
+fn hover_first_ring(cx: &mut VisualTestContext) {
+    let bounds = cx
+        .debug_bounds("rail-usage-0")
+        .expect("the first ring is drawn");
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+    draw(cx);
+}
+
+/// Moves the pointer to the empty middle of the window, off the rail and the popover.
+fn leave_rail(cx: &mut VisualTestContext) {
+    cx.simulate_mouse_move(point(px(700.), px(400.)), None, Modifiers::none());
+    draw(cx);
+}
+
+#[gpui::test]
+fn the_rail_shows_every_account_without_any_setting_to_turn_on(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let usage = UsageList::on(vec![
+        reading("claude", "a-1", "work", 62.0),
+        reading("codex", "a-2", "home", 35.0),
+    ]);
+    offer_usage(&rig, cx, true, Some(usage));
+    assert!(
+        cx.debug_bounds("rail-usage-0").is_some(),
+        "the first account has a ring"
+    );
+    assert!(
+        cx.debug_bounds("rail-usage-1").is_some(),
+        "the second account has a ring"
+    );
+    assert!(
+        cx.debug_bounds("rail-usage-2").is_none(),
+        "no ring without an account"
+    );
+}
+
+#[gpui::test]
+fn the_popover_lists_each_window_of_an_account_and_has_no_switch(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    offer_usage(
+        &rig,
+        cx,
+        true,
+        Some(UsageList::on(vec![reading("claude", "a-1", "work", 62.0)])),
+    );
+    open_first_popover(cx);
+    assert!(
+        cx.debug_bounds("usage-window-0-0").is_some(),
+        "the 5-hour window is listed"
+    );
+    assert!(
+        cx.debug_bounds("usage-switch").is_none(),
+        "usage has no switch to turn it off"
+    );
+}
+
+#[gpui::test]
+fn a_host_with_usage_off_or_no_account_shows_no_ring(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    offer_usage(&rig, cx, true, Some(UsageList::off()));
+    assert!(
+        cx.debug_bounds("rail-usage-0").is_none(),
+        "an older host with usage off shows no ring"
+    );
+    offer_usage(&rig, cx, true, Some(UsageList::on(Vec::new())));
+    assert!(
+        cx.debug_bounds("rail-usage-0").is_none(),
+        "a host with no agent account shows no ring"
+    );
+}
+
+#[gpui::test]
+fn a_service_without_usage_says_it_needs_a_newer_build(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    offer_usage(&rig, cx, false, None);
+    assert!(
+        cx.debug_bounds("rail-usage-0").is_some(),
+        "the ring says so"
+    );
+    open_first_popover(cx);
+    assert!(
+        cx.debug_bounds("usage-headline").is_some(),
+        "the sentence shows in the popover"
+    );
+}
+
+#[gpui::test]
+fn hovering_a_ring_opens_its_popover_after_the_tooltip_delay(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    offer_usage(
+        &rig,
+        cx,
+        true,
+        Some(UsageList::on(vec![reading("claude", "a-1", "work", 62.0)])),
+    );
+    hover_first_ring(cx);
+    assert!(
+        cx.debug_bounds("usage-window-0-0").is_none(),
+        "the popover waits for the tooltip delay"
+    );
+    cx.executor().advance_clock(DURATION_TOOLTIP_DELAY);
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("usage-window-0-0").is_some(),
+        "the popover opens after the delay"
+    );
+}
+
+#[gpui::test]
+fn a_hover_opened_popover_closes_once_the_pointer_has_left_the_ring(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    offer_usage(
+        &rig,
+        cx,
+        true,
+        Some(UsageList::on(vec![reading("claude", "a-1", "work", 62.0)])),
+    );
+    hover_first_ring(cx);
+    cx.executor().advance_clock(DURATION_TOOLTIP_DELAY);
+    cx.run_until_parked();
+    draw(cx);
+    leave_rail(cx);
+    cx.executor().advance_clock(DURATION_BASE);
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("usage-window-0-0").is_none(),
+        "the popover closes once the pointer has left the ring and the popover"
+    );
+}
+
+#[gpui::test]
+fn a_click_pins_the_popover_open_and_a_second_click_closes_it(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    offer_usage(
+        &rig,
+        cx,
+        true,
+        Some(UsageList::on(vec![reading("claude", "a-1", "work", 62.0)])),
+    );
+    open_first_popover(cx);
+    assert!(
+        cx.debug_bounds("usage-window-0-0").is_some(),
+        "a click opens the popover"
+    );
+    leave_rail(cx);
+    cx.executor().advance_clock(DURATION_BASE);
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("usage-window-0-0").is_some(),
+        "a pinned popover stays open when the pointer leaves"
+    );
+    click(cx, "rail-usage-0");
+    assert!(
+        cx.debug_bounds("usage-window-0-0").is_none(),
+        "a second click closes it"
+    );
+}

@@ -14,9 +14,23 @@ use crate::team::TeamCommand;
 use crate::terminal::TerminalCommand;
 use crate::usage::UsageArgs;
 
+/// `--version` after the program name: the version and the protocol range, which a self-update checks (decision 0132).
+pub fn version_text() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        massorca_protocol::methods::self_update::version_text(
+            env!("CARGO_PKG_VERSION"),
+            massorca_protocol::ProtocolRange {
+                min: massorca_protocol::MIN_PROTOCOL_VERSION,
+                max: massorca_protocol::PROTOCOL_VERSION,
+            },
+        )
+    })
+}
+
 /// Runs and controls the MassOrca service and reads and changes its settings.
 #[derive(Debug, Parser)]
-#[command(name = "massorca", version, arg_required_else_help = true)]
+#[command(name = "massorca", version = version_text(), arg_required_else_help = true)]
 pub struct Cli {
     /// Profile to use. Each profile has its own service and data.
     #[arg(long, global = true, value_name = "NAME", env = "MASSORCA_PROFILE")]
@@ -112,8 +126,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: ServerCommand,
     },
-    /// Shows each agent account's usage and limits, read on the host that runs the agents. Works with --host. Off until
-    /// the setting usage.enabled is on.
+    /// Shows each agent account's usage and limits, read on the host that runs the agents. Works with --host.
     Usage(UsageArgs),
     /// Lists, checks, removes and discovers the hosts this client paired with, and installs new ones over SSH.
     Host {
@@ -151,6 +164,11 @@ pub enum Commands {
     Task {
         #[command(subcommand)]
         command: TaskCommand,
+    },
+    /// Creates and binds orchestration Runs and their tasks for coordinator agents (decision 0190); apart from `task`.
+    Orchestration {
+        #[command(subcommand)]
+        command: crate::orchestration::OrchestrationCommand,
     },
     /// Creates, edits, lists, shows, removes, enables and disables scheduled automations (decision 0123).
     Automations {
@@ -317,7 +335,8 @@ pub enum ProjectCommand {
         #[arg(long, conflicts_with = "base")]
         clear: bool,
     },
-    /// Changes a project's icon: `--icon` sets it, `--clear-icon` removes it so the project shows the default one.
+    /// Changes a project's icon: `--icon` sets it, `--clear-icon` removes it so the project shows the default one, and
+    /// `--refresh-icon` detects it again.
     Update {
         /// Project id, name or path.
         project: String,
@@ -325,13 +344,16 @@ pub enum ProjectCommand {
         #[arg(
             long,
             value_name = "ICON",
-            conflicts_with = "clear_icon",
-            required_unless_present = "clear_icon"
+            conflicts_with_all = ["clear_icon", "refresh_icon"],
+            required_unless_present_any = ["clear_icon", "refresh_icon"]
         )]
         icon: Option<String>,
         /// Removes the icon, so the project shows the default one.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "refresh_icon")]
         clear_icon: bool,
+        /// Detects the icon again: the repository's files, then its GitHub owner's avatar. An icon the owner set is kept.
+        #[arg(long)]
+        refresh_icon: bool,
     },
     /// Turns a folder project into a git project: `git init` and an empty first commit in its folder. Its folder workspaces stay.
     InitGit {
@@ -385,7 +407,7 @@ pub struct ProjectAddArgs {
 pub enum WorkspaceCommand {
     /// Creates a worktree on a new branch (git project), or registers a folder (folder project). With `--in-place`,
     /// registers the project's own checkout instead (decision 0112).
-    Create(WorkspaceCreateArgs),
+    Create(Box<WorkspaceCreateArgs>),
     /// Lists every workspace, or only those of one project.
     List(WorkspaceListArgs),
     /// Shows one workspace, selected by id, name or path.
@@ -502,6 +524,31 @@ pub struct WorkspaceCreateArgs {
     /// `--existing-branch`, `--refresh-base`, `--path`, `--unique` or `--name-generated`.
     #[arg(long)]
     pub in_place: bool,
+    /// Starts this agent kind in the new workspace in the same call, once it exists. A start that fails keeps the
+    /// workspace and is reported; the options below need it (decision 0175).
+    #[arg(long, value_name = "KIND")]
+    pub agent: Option<String>,
+    /// The first prompt of `--agent`, at most 8 KiB.
+    #[arg(long, value_name = "TEXT", requires = "agent")]
+    pub prompt: Option<String>,
+    /// Starts `--agent` as a structured chat (`agent.chat.start`) instead of in a terminal.
+    #[arg(long, requires = "agent")]
+    pub chat: bool,
+    /// The account `--agent` uses, instead of the project's choice or the kind's active account.
+    #[arg(long, value_name = "ACCOUNT", requires = "agent")]
+    pub account: Option<String>,
+    /// The model `--agent` runs, passed to the kind's model flag.
+    #[arg(long, value_name = "MODEL", requires = "agent")]
+    pub model: Option<String>,
+    /// The permission mode of `--agent`, one the kind lists in `agent kinds`; the kind's default otherwise.
+    #[arg(long, value_name = "MODE", requires = "agent")]
+    pub mode: Option<String>,
+    /// The reasoning effort of `--agent`, passed to the kind's effort flag.
+    #[arg(long, value_name = "EFFORT", requires = "agent")]
+    pub effort: Option<String>,
+    /// Fast mode for `--agent`: passed to the settings the kind declares for it.
+    #[arg(long, requires = "agent")]
+    pub fast: bool,
 }
 
 #[derive(Debug, Args)]
@@ -654,9 +701,15 @@ pub enum HostCommand {
     Discover,
     /// Installs or upgrades massorca on a Linux host over SSH, then pairs with it.
     AddSsh(HostAddSshArgs),
+    /// Updates a paired host's service over its connection: shows the current version and the one to install, asks
+    /// for confirmation, uploads the binary, and waits for the restarted service. Needs host-admin on the host.
+    Update(HostUpdateArgs),
     /// Sets how a paired host is dialed: through ssh (`ssh -W`), for a host only a bastion reaches, or directly.
     /// Makes no connection.
     Route(HostRouteArgs),
+    /// Shows the `ssh` program that SSH routes and installs run, and where it came from: `MASSORCA_SSH`, a fixed
+    /// OpenSSH location or `PATH`. Spawns nothing and reads no ssh configuration.
+    SshInfo,
     /// Shows the memory of the service and of its terminals, read on the host that runs them. Works with --host.
     Memory,
     /// Shows the TCP ports that the processes of each live terminal listen on, read on the host that runs them, with the
@@ -702,6 +755,33 @@ pub struct HostRemoveArgs {
     /// SSH destination of the host to uninstall, as ssh takes it: [user@]host.
     #[arg(long, value_name = "TARGET", requires = "uninstall")]
     pub ssh: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct HostUpdateArgs {
+    /// Host name.
+    pub name: String,
+    /// massorca binary to install. Defaults to this massorca itself; any other file needs --sha256.
+    #[arg(long, value_name = "PATH", conflicts_with = "rollback")]
+    pub binary: Option<PathBuf>,
+    /// The binary's SHA-256, as its release publishes it. Required with --binary.
+    #[arg(long, value_name = "HEX", requires = "binary")]
+    pub sha256: Option<String>,
+    /// The version the binary reports, when it cannot run on this computer (built for another system).
+    #[arg(long, value_name = "VERSION", conflicts_with = "rollback")]
+    pub expect_version: Option<String>,
+    /// Accepts a version older than the host's.
+    #[arg(long, conflicts_with = "rollback")]
+    pub allow_downgrade: bool,
+    /// Reinstalls the version the host already runs.
+    #[arg(long, conflicts_with = "rollback")]
+    pub force: bool,
+    /// Puts back the binary the last update replaced.
+    #[arg(long)]
+    pub rollback: bool,
+    /// Confirms without asking. Required when the command does not run at a terminal.
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Args)]

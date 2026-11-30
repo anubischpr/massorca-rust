@@ -11,12 +11,18 @@ import { radiusTokens, spacingTokens, typeTokens } from '../theme/tokens.generat
 export function BottomSheet({
   visible,
   title,
+  caption,
+  closeLabel,
   onClose,
   children,
   footer,
 }: {
   readonly visible: boolean;
   readonly title: string;
+  /** A line under the title, such as the workspace the sheet is about. */
+  readonly caption?: string;
+  /** Names a close button beside the title, for sheets whose artboard draws one; the scrim and back still close it. */
+  readonly closeLabel?: string;
   readonly onClose: () => void;
   readonly children: ReactNode;
   readonly footer?: ReactNode;
@@ -28,9 +34,23 @@ export function BottomSheet({
         <Pressable accessible={false} onPress={onClose} style={[StyleSheet.absoluteFill, { backgroundColor: palette.scrim }]} />
         <View accessibilityViewIsModal style={[styles.sheet, { backgroundColor: palette['surface.overlay'] }]}>
           <View style={[styles.handle, { backgroundColor: palette['border.strong'] }]} />
-          <Text accessibilityRole="header" style={[styles.title, { color: palette['text.primary'] }]}>
-            {title}
-          </Text>
+          <View style={styles.header}>
+            <View style={styles.titles}>
+              <Text accessibilityRole="header" style={[styles.title, { color: palette['text.primary'] }]}>
+                {title}
+              </Text>
+              {caption !== undefined && (
+                <Text numberOfLines={1} style={[styles.caption, { color: palette['text.tertiary'] }]}>
+                  {caption}
+                </Text>
+              )}
+            </View>
+            {closeLabel !== undefined && (
+              <Pressable accessibilityRole="button" accessibilityLabel={closeLabel} onPress={onClose} style={styles.close}>
+                <Text style={[styles.closeText, { color: palette['text.secondary'] }]}>{'×'}</Text>
+              </Pressable>
+            )}
+          </View>
           <View style={styles.body}>{children}</View>
           {footer !== undefined && <View style={styles.footer}>{footer}</View>}
         </View>
@@ -64,6 +84,29 @@ const styles = StyleSheet.create({
     fontSize: typeTokens['a-title'].size,
     lineHeight: typeTokens['a-title'].lineHeight,
     fontWeight: '600',
+  },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacingTokens['space.2'],
+  },
+  titles: {
+    flex: 1,
+    gap: spacingTokens['space.1'],
+  },
+  caption: {
+    fontSize: typeTokens['a-caption'].size,
+    lineHeight: typeTokens['a-caption'].lineHeight,
+  },
+  close: {
+    width: 48,
+    height: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  closeText: {
+    fontSize: typeTokens['a-title'].size,
+    lineHeight: typeTokens['a-title'].lineHeight,
   },
   body: {
     gap: spacingTokens['space.2'],

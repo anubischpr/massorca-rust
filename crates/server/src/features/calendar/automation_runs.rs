@@ -91,6 +91,7 @@ mod tests {
             base_branch: None,
             created_at: 1,
             updated_at: 1,
+            ..AutomationRow::default()
         };
         store.insert_automation(&automation).unwrap();
         for (state, at) in [
