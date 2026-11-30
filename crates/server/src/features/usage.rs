@@ -1,7 +1,10 @@
 //! `usage.list` and `usage.refresh` (capability `usage/1`, decision 0154): each agent account's usage, read on this host
-//! from its local logs into one cache that a refresher fills. No setting gates it (owner ruling of 2026-11-28); the cost
-//! stays bounded instead: the cache, one read a minute per account, a doubling backoff after a failed read, and no read
-//! at all of an account that is signed out. Reads never fetch.
+//! into one cache that a refresher fills. A signed-in account of a kind with an official usage endpoint is read there
+//! first, with its own credential lent by `Agents::with_account_credential` (decision 0176, amendment of 2026-11-29);
+//! when that read fails, the last good endpoint reading is kept within its limit, else the account's local logs are
+//! read instead and the answer says `error`. No setting gates it (owner ruling of 2026-11-28); the cost stays bounded
+//! instead: the cache, one read a minute per account, a doubling backoff after a failed read, and no read at all of an
+//! account that is signed out. `usage.list` never fetches.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -12,7 +15,8 @@ use massorca_core_agents::usage;
 use massorca_core_store::{AgentAccountRow, now_ms};
 use massorca_protocol::methods::events::{ChangeEvent, TOPIC_ACCOUNTS_CHANGED};
 use massorca_protocol::methods::usage::{
-    self as wire, AccountUsage, TOPIC_USAGE_CHANGED, UsageList, UsageParams, UsageState,
+    self as wire, AccountUsage, ExtraUsage, TOPIC_USAGE_CHANGED, UsageList, UsageParams,
+    UsageSource, UsageState, UsageWindow,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 use tokio::sync::Notify;
@@ -25,6 +29,9 @@ use crate::permission::Permission;
 use crate::registry::RegistrationHandle;
 use crate::shutdown::ShutdownSignal;
 use crate::store_blocking;
+
+mod claude_api;
+mod official;
 
 /// How often an account is read when its last read worked.
 const INTERVAL_MS: i64 = 60_000;
@@ -54,6 +61,52 @@ pub(crate) struct UsageBook {
 struct Entry {
     usage: AccountUsage,
     failures: u32,
+}
+
+/// One read of an account: the windows a reader found, with the fields only a vendor endpoint reports.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Reading {
+    source: UsageSource,
+    windows: Vec<UsageWindow>,
+    observed_at_ms: Option<i64>,
+    plan: Option<String>,
+    reset_credits_available: Option<u32>,
+    extra_usage: Option<ExtraUsage>,
+}
+
+impl From<usage::UsageReading> for Reading {
+    fn from(reading: usage::UsageReading) -> Self {
+        Self {
+            source: reading.source,
+            windows: reading.windows,
+            observed_at_ms: reading.observed_at_ms,
+            ..Self::default()
+        }
+    }
+}
+
+/// What one fetch of an account found.
+#[derive(Debug)]
+enum Outcome {
+    /// A read that worked: from the vendor endpoint, or from the logs of a kind with no endpoint. `None` is a read
+    /// that found no records.
+    Read(Option<Reading>),
+    /// A read that failed, with a short reason that never holds a credential, a path or file contents.
+    Failed(String),
+    /// The vendor endpoint failed with `reason`; `logs` is the local-log read that stands in for it.
+    EndpointFailed {
+        reason: String,
+        logs: Result<Option<Reading>, String>,
+    },
+}
+
+impl From<Result<Option<Reading>, String>> for Outcome {
+    fn from(result: Result<Option<Reading>, String>) -> Self {
+        match result {
+            Ok(reading) => Self::Read(reading),
+            Err(error) => Self::Failed(error),
+        }
+    }
 }
 
 impl UsageBook {
@@ -174,12 +227,7 @@ impl UsageBook {
     }
 
     /// Stores a fetch's outcome; returns whether anything a reader shows changed.
-    fn record(
-        &self,
-        row: &AgentAccountRow,
-        outcome: Result<Option<usage::UsageReading>, String>,
-        now: i64,
-    ) -> bool {
+    fn record(&self, row: &AgentAccountRow, outcome: impl Into<Outcome>, now: i64) -> bool {
         let key = (row.kind.clone(), row.id.clone());
         let mut entries = self.entries();
         let entry = entries.entry(key).or_insert_with(|| Entry {
@@ -190,27 +238,24 @@ impl UsageBook {
         let usage = &mut entry.usage;
         usage.label.clone_from(&row.label);
         usage.fetched_at_ms = Some(now);
-        match outcome {
-            Ok(reading) => {
+        match outcome.into() {
+            Outcome::Read(reading) => {
                 usage.state = if reading.is_some() {
                     UsageState::Ok
                 } else {
                     UsageState::NoData
                 };
-                let reading = reading.unwrap_or(usage::UsageReading {
+                let reading = reading.unwrap_or(Reading {
                     source: usage.source,
-                    windows: Vec::new(),
-                    observed_at_ms: None,
+                    ..Reading::default()
                 });
-                usage.source = reading.source;
-                usage.windows = reading.windows;
-                usage.observed_at_ms = reading.observed_at_ms;
+                show(usage, reading);
                 // Only an ok reading sets when its windows were read; a read with no records has no windows to date.
                 usage.windows_read_at_ms = (usage.state == UsageState::Ok).then_some(now);
                 usage.error = None;
                 entry.failures = 0;
             }
-            Err(error) => {
+            Outcome::Failed(error) => {
                 // The last good windows stay while they are within their ACC-15 limit, as of when they were read.
                 usage.state = UsageState::Error;
                 usage.error = Some(error);
@@ -219,10 +264,43 @@ impl UsageBook {
                 }
                 entry.failures = entry.failures.saturating_add(1);
             }
+            Outcome::EndpointFailed { reason, logs } => {
+                usage.state = UsageState::Error;
+                usage.error = Some(reason);
+                // The last good endpoint reading stays within its limit; past it, or without one, the logs stand in.
+                let kept = usage.source == UsageSource::OfficialApi
+                    && !usage.windows.is_empty()
+                    && !expired(usage, now);
+                if !kept {
+                    match logs {
+                        Ok(Some(reading)) => {
+                            show(usage, reading);
+                            usage.windows_read_at_ms = (!usage.windows.is_empty()).then_some(now);
+                        }
+                        Ok(None) => {
+                            drop_reading(usage);
+                            usage.source = UsageSource::LocalLogs;
+                        }
+                        Err(_) if expired(usage, now) => drop_reading(usage),
+                        Err(_) => {}
+                    }
+                }
+                entry.failures = entry.failures.saturating_add(1);
+            }
         }
         entry.usage.next_fetch_at_ms = Some(now + wait_ms(entry.failures));
         before != shown(&entry.usage)
     }
+}
+
+/// Puts `reading` in `usage`: its source, windows and the fields that come with them.
+fn show(usage: &mut AccountUsage, reading: Reading) {
+    usage.source = reading.source;
+    usage.windows = reading.windows;
+    usage.observed_at_ms = reading.observed_at_ms;
+    usage.plan = reading.plan;
+    usage.reset_credits_available = reading.reset_credits_available;
+    usage.extra_usage = reading.extra_usage;
 }
 
 /// Whether the account's vendor sign-in is missing, so its usage is never read: it needs a sign-in or was never set up.
@@ -370,18 +448,32 @@ async fn fetch(state: &AppState, row: &AgentAccountRow, gap: i64) {
     }
     let home = valid_account_home(state.profile.dir(), &row.kind, &row.id);
     let kind = row.kind.clone();
+    let account = row.id.clone();
+    let agents = state.agents.clone();
     let work = state.activity.enter();
     let outcome = tokio::task::spawn_blocking(move || {
         let _work = work;
         let Some(home) = home else {
-            return Err("the account id is not valid".to_owned());
+            return Outcome::Failed("the account id is not valid".to_owned());
         };
         // The error names its kind only: never a path or file contents.
-        usage::read(&kind, &home, now_ms())
-            .map_err(|error| format!("the account's logs could not be read: {}", error.kind()))
+        let logs = || {
+            usage::read(&kind, &home, now_ms())
+                .map(|reading| reading.map(Reading::from))
+                .map_err(|error| format!("the account's logs could not be read: {}", error.kind()))
+        };
+        // The vendor endpoint first, for a kind that has one; its failure falls back to the logs.
+        match official::read(&agents, &kind, &account) {
+            None => Outcome::from(logs()),
+            Some(Ok(reading)) => Outcome::Read(Some(reading)),
+            Some(Err(reason)) => Outcome::EndpointFailed {
+                reason,
+                logs: logs(),
+            },
+        }
     })
     .await
-    .unwrap_or_else(|_| Err("the usage read did not finish".to_owned()));
+    .unwrap_or_else(|_| Outcome::Failed("the usage read did not finish".to_owned()));
     if state.usage.record(row, outcome, now_ms()) {
         publish(state, format!("{}/{}", row.kind, row.id));
     }
@@ -448,12 +540,12 @@ async fn sweep(state: &AppState) {
 mod tests {
     use std::collections::HashSet;
 
-    use massorca_core_agents::usage::UsageReading;
     use massorca_core_store::AgentAccountRow;
     use massorca_protocol::methods::usage::{UsageSource, UsageState, UsageWindow, WindowKind};
 
     use super::{
-        INTERVAL_MS, KEPT_LIMITED_MS, KEPT_MS, MAX_BACKOFF_MS, MIN_GAP_MS, UsageBook, wait_ms,
+        INTERVAL_MS, KEPT_LIMITED_MS, KEPT_MS, MAX_BACKOFF_MS, MIN_GAP_MS, Reading, UsageBook,
+        wait_ms,
     };
 
     const MINUTE: i64 = 60_000;
@@ -482,19 +574,24 @@ mod tests {
     }
 
     /// A successful read of one 5-hour window at `used` percent, marked as limit reached when `limited`.
-    fn read(used: f64, limited: bool) -> Result<Option<UsageReading>, String> {
-        Ok(Some(UsageReading {
-            source: UsageSource::LocalLogs,
+    fn read(used: f64, limited: bool) -> Result<Option<Reading>, String> {
+        Ok(Some(reading(UsageSource::LocalLogs, used, limited)))
+    }
+
+    fn reading(source: UsageSource, used: f64, limited: bool) -> Reading {
+        Reading {
+            source,
             windows: vec![UsageWindow {
                 used_percent: Some(used),
                 limited,
                 ..UsageWindow::new(WindowKind::Session)
             }],
             observed_at_ms: Some(READ_AT),
-        }))
+            ..Reading::default()
+        }
     }
 
-    fn failure() -> Result<Option<UsageReading>, String> {
+    fn failure() -> Result<Option<Reading>, String> {
         Err(LOGS_FAILED.to_owned())
     }
 

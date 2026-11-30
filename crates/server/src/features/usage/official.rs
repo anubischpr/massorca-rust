@@ -1,0 +1,154 @@
+//! The vendor's official usage endpoint (decision 0154, amendment of 2026-11-29): one GET with the account's own
+//! credential, lent by `Agents::with_account_credential` (decision 0176) to the request to its checked URL only.
+//!
+//! The request is ureq over rustls with no proxy (proxy variables are never read), no redirect followed (a 3xx is a
+//! failure), a 10 s limit and an answer of at most 1 MiB. A failure is a short fixed reason: never the token, the
+//! account id, the answer's body or the error text of the HTTP client. Nothing here logs.
+
+use std::io::Read;
+use std::time::Duration;
+
+use massorca_core_agents::Agents;
+use massorca_core_agents::account_credential::{Credential, CredentialAccessError};
+use massorca_core_agents::vendor_endpoint::{self, CheckedUrl};
+use ureq::Agent;
+use zeroize::Zeroizing;
+
+use super::{Reading, claude_api};
+
+/// How long one request may take, from connecting to the last byte of the answer.
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// The largest answer read; a longer one is a failure.
+const BODY_LIMIT: u64 = 1024 * 1024;
+
+/// A request header: its name, and a value zeroed when it is dropped, since it may hold the token.
+type Header = (&'static str, Zeroizing<String>);
+
+/// A kind's usage endpoint: the path on its official origin, its request headers and the reading of its answer.
+struct Endpoint {
+    path: &'static str,
+    headers: fn(&Credential) -> Vec<Header>,
+    parse: fn(&[u8]) -> Result<Reading, String>,
+}
+
+fn endpoint(kind: &str) -> Option<Endpoint> {
+    match kind {
+        "claude" => Some(Endpoint {
+            path: "/api/oauth/usage",
+            headers: claude_api::headers,
+            parse: claude_api::parse,
+        }),
+        _ => None,
+    }
+}
+
+/// `Authorization: Bearer <token>`.
+pub(super) fn bearer(credential: &Credential) -> Header {
+    let mut value = Zeroizing::new(String::from("Bearer "));
+    value.push_str(credential.token().expose());
+    ("Authorization", value)
+}
+
+/// Reads `account`'s usage from its vendor's official endpoint. `None` when its kind has no endpoint this build may
+/// reach (in a build with test hooks, a kind with no fake origin), so the logs are read as before.
+pub(super) fn read(agents: &Agents, kind: &str, account: &str) -> Option<Result<Reading, String>> {
+    let endpoint = endpoint(kind)?;
+    let origin = vendor_endpoint::reachable_origin(kind)?;
+    let url = format!("{origin}{}", endpoint.path);
+    let answer = agents.with_account_credential(kind, account, &url, |checked, credential| {
+        get(checked, &(endpoint.headers)(credential))
+    });
+    Some(match answer {
+        Ok(Ok(body)) => (endpoint.parse)(&body),
+        Ok(Err(reason)) => Err(reason),
+        Err(error) => Err(credential_reason(&error).to_owned()),
+    })
+}
+
+/// Why the credential was not lent, in words that name no value, path or account.
+fn credential_reason(error: &CredentialAccessError) -> &'static str {
+    match error {
+        CredentialAccessError::Endpoint(_) => "the vendor's usage endpoint was refused",
+        CredentialAccessError::TokenUnsupported { .. } => {
+            "this kind's credential holds no known access token"
+        }
+        CredentialAccessError::TokenMissing { .. } => {
+            "the account's credential holds no usable access token"
+        }
+        CredentialAccessError::AccountIdInvalid { .. } => {
+            "the account's credential holds an unusable account id"
+        }
+        CredentialAccessError::Refused(_) => "the account's credential could not be read",
+    }
+}
+
+/// One GET of `url` with `headers`: the answer's body on a 2xx, a short reason otherwise. Refuses before any network
+/// when `url` is not reachable from this build.
+pub(super) fn get(url: &CheckedUrl, headers: &[Header]) -> Result<Vec<u8>, String> {
+    if !url.reachable() {
+        return Err("the vendor's usage endpoint is not reachable from this build".to_owned());
+    }
+    let config = Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .http_status_as_error(false)
+        .timeout_global(Some(TIMEOUT))
+        .build();
+    let agent = Agent::new_with_config(config);
+    let mut request = agent.get(url.as_str());
+    for (name, value) in headers {
+        request = request.header(*name, value.as_str());
+    }
+    // The client's error text is not kept: only that the endpoint could not be reached.
+    let mut response = request
+        .call()
+        .map_err(|_| "the vendor's usage endpoint could not be reached".to_owned())?;
+    let status = response.status().as_u16();
+    match status {
+        200..=299 => {}
+        300..=399 => {
+            return Err(format!(
+                "the vendor's usage endpoint answered with a redirect (HTTP {status}), which is not followed"
+            ));
+        }
+        429 => return Err("the vendor's usage endpoint is rate limiting (HTTP 429)".to_owned()),
+        _ => {
+            return Err(format!(
+                "the vendor's usage endpoint answered HTTP {status}"
+            ));
+        }
+    }
+    let mut body = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(BODY_LIMIT + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| "the vendor's usage answer could not be read".to_owned())?;
+    if body.len() as u64 > BODY_LIMIT {
+        return Err("the vendor's usage answer is over 1 MiB".to_owned());
+    }
+    Ok(body)
+}
+
+/// The answer's JSON object, or the reason it is not one; the reason never repeats the body.
+pub(super) fn object(body: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    match serde_json::from_slice(body) {
+        Ok(serde_json::Value::Object(object)) => Ok(object),
+        _ => Err(NOT_EXPECTED.to_owned()),
+    }
+}
+
+/// The reason given for an answer that is not the shape the vendor documents.
+pub(super) const NOT_EXPECTED: &str = "the vendor's usage answer is not in the expected shape";
+
+/// A time in epoch milliseconds from a vendor number: above 1e10 it is milliseconds, otherwise seconds.
+pub(super) fn epoch_ms(value: f64) -> Option<i64> {
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    let ms = if value > 1e10 { value } else { value * 1000.0 };
+    // Within what an i64 holds exactly enough for a date; anything larger is not a time.
+    (ms < 9e15).then(|| ms.round() as i64)
+}
