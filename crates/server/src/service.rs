@@ -46,6 +46,8 @@ pub use crate::features::self_update::SelfUpdateOptions;
 use crate::instance_lock;
 use crate::kind_packages::{ExtensionKindPackages, prepare_builtin_agents};
 use crate::network::{self, NetworkConfig};
+use crate::owner_avatar::AvatarTransport;
+use crate::owner_avatar_http::UreqAvatarTransport;
 use crate::readiness::Readiness;
 use crate::service_json;
 use crate::shutdown::{self, ShutdownHandle};
@@ -244,12 +246,51 @@ impl Service {
         .await
     }
 
+    /// As `start`, with the transport that fetches GitHub owners' avatars instead of the HTTP one (tests use a fake).
+    pub async fn start_with_avatar(
+        config: ServiceConfig,
+        avatar: Arc<dyn AvatarTransport>,
+    ) -> Result<RunningService, ServiceError> {
+        let (vault, discovery) = (VaultOptions::from_env(), DiscoveryOptions::from_env());
+        Self::start_inner_with_avatar(
+            config,
+            NetworkConfig::default(),
+            vault,
+            discovery,
+            None,
+            Some(avatar),
+            SelfUpdateOptions::from_env(),
+        )
+        .await
+    }
+
     async fn start_inner(
         config: ServiceConfig,
         network: NetworkConfig,
         vault_options: VaultOptions,
         discovery_options: DiscoveryOptions,
         checked: Option<RootAccess>,
+        self_update: SelfUpdateOptions,
+    ) -> Result<RunningService, ServiceError> {
+        Self::start_inner_with_avatar(
+            config,
+            network,
+            vault_options,
+            discovery_options,
+            checked,
+            None,
+            self_update,
+        )
+        .await
+    }
+
+    async fn start_inner_with_avatar(
+        config: ServiceConfig,
+        network: NetworkConfig,
+        vault_options: VaultOptions,
+        discovery_options: DiscoveryOptions,
+        checked: Option<RootAccess>,
+        avatar: Option<Arc<dyn AvatarTransport>>,
         self_update: SelfUpdateOptions,
     ) -> Result<RunningService, ServiceError> {
         let mut timings = StartTimings::new();
@@ -329,6 +370,10 @@ impl Service {
             vendor_env: Some(massorca_core_agents::VendorEnv::process()),
             // The host's search path, the one the extension install check uses (decision 0164).
             vendor_search: massorca_core_agents::VendorSearch::host(),
+            // Each kind's standing launch settings, sealed in the vault (decision 0174).
+            kind_settings: Some(massorca_core_agents::KindSettingsStore::new(
+                crate::features::agent_settings::VaultSettings(Arc::clone(&vault)),
+            )),
         });
         // A package whose kind a live or resumable session uses is not removed, disabled or updated away (decision 0062).
         let guarded = agents.clone();
@@ -403,6 +448,7 @@ impl Service {
             workspaces,
             git,
             vault,
+            avatar: avatar.unwrap_or_else(|| Arc::new(UreqAvatarTransport)),
             terminals: terminals.clone(),
             agents,
             extensions,

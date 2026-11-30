@@ -67,6 +67,19 @@ pub enum AccountsCommand {
         /// Agent kind, for example claude; every kind that declares login files when absent.
         kind: Option<String>,
     },
+    /// Imports the Electron app's agent accounts (decision 0156). Without `--apply` it only previews: each account, its
+    /// subscription, whether it can be imported and why not. The Electron folder is only read, never changed.
+    ImportElectron {
+        /// The Electron app's user-data folder, for example C:/Users/me/AppData/Roaming/orca.
+        #[arg(long, value_name = "DIR")]
+        from: PathBuf,
+        /// The Electron profile id; the app's active profile when absent.
+        #[arg(long, value_name = "ID")]
+        profile: Option<String>,
+        /// Imports what the preview lists as importable.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Makes an account the kind's active one, or the account a project uses with `--project`.
     Activate {
         /// Agent kind, for example claude.
@@ -147,6 +160,14 @@ pub async fn execute(
                 .agent_accounts_import_candidates(kind.as_deref())
                 .await?;
             output.success(&candidates, &candidates_lines(&candidates));
+        }
+        AccountsCommand::ImportElectron {
+            from,
+            profile,
+            apply,
+        } => {
+            let from = cwd_path::absolute(&from)?;
+            crate::agent_accounts_electron::execute(client, output, from, profile, apply).await?;
         }
         AccountsCommand::Activate {
             kind,
@@ -350,7 +371,7 @@ fn added_lines(added: &AccountsAdded) -> Vec<String> {
     lines
 }
 
-fn summary_lines(summary: &AccountSummary) -> Vec<String> {
+pub(crate) fn summary_lines(summary: &AccountSummary) -> Vec<String> {
     let identity = summary
         .identity
         .as_deref()
@@ -404,7 +425,7 @@ fn removed_line(removed: &AccountsRemoved) -> String {
 
 /// Text as the terminal shows it: control characters removed, so a label or identity cannot move the cursor or clear the
 /// screen. Labels are at most 256 characters, and identities are checked by the service the same way.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     text.chars()
         .filter(|character| !character.is_control())
         .collect()

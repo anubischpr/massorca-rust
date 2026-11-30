@@ -1,5 +1,6 @@
 //! The handshake: the welcome a client receives, and how the service refuses a handshake it cannot accept.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use massorca_protocol::{ErrorBody, Message};
@@ -24,84 +25,31 @@ async fn welcome_offers_the_registered_capabilities() {
     assert_eq!(welcome.protocol, PROTOCOL_VERSION);
     assert_eq!(welcome.server.name, SERVER_NAME);
     assert_eq!(welcome.server.version, SERVER_VERSION);
-    assert_eq!(
-        welcome.capabilities,
-        [
-            capabilities::AGENT_ARCHIVE,
-            capabilities::AGENT_CHAT,
-            capabilities::AGENT_FAST,
-            capabilities::AGENT_FORK,
-            capabilities::AGENT_IMPORT_DETECT,
-            capabilities::AGENT_MODELS,
-            capabilities::AGENT_MODES,
-            capabilities::AGENT_NO_PROJECT,
-            capabilities::AGENT_OPTIONS_LIVE,
-            capabilities::AGENT_OPTIONS,
-            capabilities::AGENT_PROMPT_ATTACHMENTS,
-            capabilities::AGENT_QUEUE,
-            capabilities::AGENT_RELEASE,
-            capabilities::AGENT_SEEN,
-            capabilities::AGENT_TITLE,
-            capabilities::AGENTS,
-            capabilities::AUTOMATION_DESTINATIONS,
-            capabilities::AUTOMATION_RUNS,
-            capabilities::AUTOMATIONS,
-            capabilities::BINARY_FRAMES,
-            capabilities::CALENDAR,
-            capabilities::COMMANDS,
-            capabilities::CONFIG,
-            capabilities::DEVICES,
-            capabilities::EVENTS,
-            capabilities::EXTENSION_POINTS,
-            capabilities::EXTENSIONS_LOG,
-            capabilities::EXTENSIONS_PROGRAMS,
-            capabilities::EXTENSIONS_ROLLBACK,
-            capabilities::EXTENSIONS,
-            capabilities::GIT_PROJECT_BRANCHES,
-            capabilities::GIT_REBASE_BASE,
-            capabilities::GIT_REMOTE_IDENTITY,
-            capabilities::GIT,
-            capabilities::HOST,
-            capabilities::NETWORK,
-            capabilities::PAIRING_ADDRESS,
-            capabilities::PAIRING_CANCEL,
-            capabilities::PORT_FORWARD,
-            capabilities::PROJECT_ICON_COLOR,
-            capabilities::PROJECT_INIT_GIT,
-            capabilities::PROJECT_UPDATE,
-            capabilities::PROJECTS,
-            capabilities::SCRIPT_TRUST,
-            capabilities::SECRETS,
-            capabilities::SELF_UPDATE,
-            capabilities::SERVICE_TOOLS,
-            capabilities::SERVICE,
-            capabilities::SERVICES,
-            capabilities::SKILLS_PLACE,
-            capabilities::SKILLS_PLACE_SCOPES,
-            capabilities::SKILLS,
-            capabilities::TEAM_DELEGATE,
-            capabilities::TEAM_MESSAGES,
-            capabilities::TEAM_ROOM,
-            capabilities::TEAM_ROOM_CARDS,
-            capabilities::TEAM_ROOM_REPLIES,
-            capabilities::TEAM_ROOM_ROUTING,
-            capabilities::TEAMS,
-            capabilities::TERMINAL_WAIT,
-            capabilities::TERMINALS,
-            capabilities::USAGE,
-            capabilities::WORKSPACE_CHECK,
-            capabilities::WORKSPACE_CURRENT,
-            capabilities::WORKSPACE_IN_PLACE,
-            capabilities::WORKSPACE_RENAME,
-            capabilities::WORKSPACE_STOP_RUNS,
-            capabilities::WORKSPACE_UNIQUE_NAME,
-            capabilities::WORKSPACE_UPDATE,
-            capabilities::WORKSPACES,
-        ]
-    );
+    assert_eq!(welcome.capabilities, expected_capabilities());
     assert!(!welcome.connection_id.is_empty());
     assert!(client.has_capability(capabilities::SERVICE));
     stop(running).await;
+}
+
+/// The capabilities a fresh service offers, in the welcome's order: the union of `expected_capabilities/*.txt`, one
+/// file per feature with one capability per line, so a new feature adds its own file.
+fn expected_capabilities() -> Vec<String> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/service/expected_capabilities");
+    let mut listed: BTreeMap<String, String> = BTreeMap::new();
+    for file in std::fs::read_dir(&dir).expect("the expected capabilities are listed") {
+        let path = file.expect("a listed file").path();
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let text = std::fs::read_to_string(&path).expect("the file reads");
+        for capability in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            if let Some(other) = listed.insert(capability.to_owned(), name.clone()) {
+                panic!("{capability} is listed in both {other} and {name}");
+            }
+        }
+    }
+    listed.into_keys().collect()
 }
 
 #[tokio::test]

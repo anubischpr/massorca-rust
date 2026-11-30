@@ -153,6 +153,7 @@ fn bridge_for(home: &Path) -> (ServiceBridge, ServiceHandle, UnboundedReceiver<S
 
 fn create_params(project: &str, name: &str) -> WorkspaceCreateParams {
     WorkspaceCreateParams {
+        startup_agent: None,
         in_place: false,
         project: project.to_owned(),
         name: name.to_owned(),
@@ -531,6 +532,7 @@ async fn a_rename_by_another_client_reaches_the_store_through_the_workspace_even
 /// Every `WorkspaceCreateParams` field at its usual value; tests override the fields they vary.
 fn base_workspace_create_params() -> massorca_protocol::methods::workspaces::WorkspaceCreateParams {
     massorca_protocol::methods::workspaces::WorkspaceCreateParams {
+        startup_agent: None,
         project: String::new(),
         name: "main".to_owned(),
         branch: None,

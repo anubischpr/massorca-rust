@@ -1,5 +1,7 @@
 //! Paired devices and pairing offers (`devices/1`) and the network state (`network/1`), decision 0041.
 
+pub(super) mod commands;
+
 use std::time::{Duration, Instant};
 
 use massorca_core_store::{DeviceRow, now_ms};

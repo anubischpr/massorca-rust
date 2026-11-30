@@ -13,7 +13,7 @@ use super::shell::{Agent, UsageAccount, UsageModel, UsageStatus, UsageWindowLine
 const USAGE_SLOTS: usize = 6;
 
 /// The rail's usage rings: one per agent account, with no setting to turn on. Nothing shows before the store is loaded, or
-/// for a host whose usage is off or that has no account; a placeholder ring shows while the service's answer is not known
+/// for an older host whose usage is off or a host that has no account; a placeholder ring shows while the service's answer is not known
 /// or when it cannot report usage.
 pub fn rings(
     loaded: bool,
@@ -53,6 +53,8 @@ pub fn status_of(account: &AccountUsage) -> UsageStatus {
         }
         UsageState::NoData => UsageStatus::NotReported,
         UsageState::Error => UsageStatus::Failed,
+        // A signed-out account is never read, so it shows as signed out, not as unavailable.
+        UsageState::SignedOut => UsageStatus::SignedOut,
         UsageState::Unknown => UsageStatus::Unavailable,
     }
 }
@@ -63,6 +65,7 @@ pub fn window_line(window: &UsageWindow, now_ms: i64) -> UsageWindowLine {
         WindowKind::Session if window.window_minutes == Some(300) => "5-hour window".to_owned(),
         WindowKind::Session => "Session window".to_owned(),
         WindowKind::Weekly => "Weekly window".to_owned(),
+        WindowKind::Monthly => "Monthly window".to_owned(),
         WindowKind::Unknown => "Limit window".to_owned(),
     };
     let percent = window
@@ -145,12 +148,14 @@ pub fn now_ms() -> i64 {
     i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// The order of a reading's windows in the popover and the ring: the 5-hour session, then the weekly, then the rest (A102).
+/// The order of a reading's windows in the popover and the ring: the 5-hour session, the weekly, the monthly, then the rest
+/// (A102).
 fn window_rank(kind: WindowKind) -> u8 {
     match kind {
         WindowKind::Session => 0,
         WindowKind::Weekly => 1,
-        WindowKind::Unknown => 2,
+        WindowKind::Monthly => 2,
+        WindowKind::Unknown => 3,
     }
 }
 
@@ -158,9 +163,7 @@ fn window_rank(kind: WindowKind) -> u8 {
 /// unknown, never zero. Named windows are not skipped yet: the protocol has no name field until part 2b.
 fn percent_of(account: &AccountUsage) -> Option<u8> {
     let used = |kind: WindowKind| {
-        account
-            .windows
-            .iter()
+        own_windows(account)
             .find(|window| window.window == kind)
             .and_then(|window| window.used_percent)
     };
@@ -168,18 +171,20 @@ fn percent_of(account: &AccountUsage) -> Option<u8> {
     percent.is_finite().then(|| percent.max(0.0).round() as u8)
 }
 
-/// One account's ring, with its windows and times, in the order the service lists the accounts.
-fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
-    let drawn = account
+/// The account's own windows: a named window (a model's or a pool's) has no label in this popover yet, so it is not drawn
+/// and does not set the ring.
+fn own_windows(account: &AccountUsage) -> impl Iterator<Item = &UsageWindow> {
+    account
         .windows
         .iter()
+        .filter(|window| window.name.is_none())
+}
+
+/// One account's ring, with its windows and times, in the order the service lists the accounts.
+fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
+    let drawn = own_windows(account)
         .find(|window| window.window == WindowKind::Session)
-        .or_else(|| {
-            account
-                .windows
-                .iter()
-                .find(|window| window.window == WindowKind::Weekly)
-        });
+        .or_else(|| own_windows(account).find(|window| window.window == WindowKind::Weekly));
     let resets_in = drawn
         .and_then(|window| window.resets_at_ms)
         .filter(|at| *at > now_ms)
@@ -196,7 +201,7 @@ fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
         kind: account.kind.clone(),
         account: account.account.clone(),
     });
-    let mut windows: Vec<&UsageWindow> = account.windows.iter().collect();
+    let mut windows: Vec<&UsageWindow> = own_windows(account).collect();
     windows.sort_by_key(|window| window_rank(window.window));
     ring.windows = windows
         .into_iter()
@@ -308,6 +313,8 @@ mod tests {
         assert_eq!(status_of(&codex), UsageStatus::Failed);
         let unknown = account("codex", "a-3", UsageState::Unknown);
         assert_eq!(status_of(&unknown), UsageStatus::Unavailable);
+        let signed_out = account("claude", "a-4", UsageState::SignedOut);
+        assert_eq!(status_of(&signed_out), UsageStatus::SignedOut);
     }
 
     #[test]

@@ -227,6 +227,7 @@ pub fn create_params(
 ) -> WorkspaceCreateParams {
     let typed = non_empty(&details.name);
     let mut params = WorkspaceCreateParams {
+        startup_agent: None,
         in_place: details.in_place,
         project: project.to_owned(),
         name: typed.unwrap_or_else(|| {

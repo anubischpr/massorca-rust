@@ -68,7 +68,7 @@ appId: dev.massorca.app
     visible: ".*marker6.*"
     timeout: 60000
 # Screen 7: the e2e-agent workspace has a session, so its row opens that session (M-SE-02), read only: the pill counts one
-# session, and the shell's prompt shows on its terminal with no input. The pill opens the Sessions sheet (M-SE-03), which
+# session, and the line the session prints every few seconds shows on its terminal with no input. The pill opens the Sessions sheet (M-SE-03), which
 # lists the session and draws Resume an earlier session and New session disabled.
 - back
 - back
@@ -77,8 +77,8 @@ appId: dev.massorca.app
     visible: "Session 1 of 1.*"
     timeout: 60000
 - extendedWaitUntil:
-    visible: '.*\$.*'
-    timeout: 120000
+    visible: ".*e2e-session-alive.*"
+    timeout: 60000
 - assertNotVisible:
     id: "terminal-input"
 - tapOn:

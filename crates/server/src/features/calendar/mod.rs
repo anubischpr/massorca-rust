@@ -1,6 +1,8 @@
 //! `calendar.occurrences` (capability `calendar/1`, decision 0124): the runs of routines and automations in one window,
 //! and the done routine runs in it. Read-only, as the routine and automation lists are.
 
+pub(super) mod commands;
+
 mod automation_runs;
 mod routine_runs;
 mod window;

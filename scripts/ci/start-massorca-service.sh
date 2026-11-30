@@ -2,7 +2,7 @@
 # Starts the massorca service on the runner for the Android emulator flow (decision 0080, task A11). It listens on
 # localhost:7347, which the emulator reaches at 10.0.2.2, and holds the folder project, its workspace and one terminal
 # in that workspace, which the flow opens, and a team with one bot and one monthly routine, which the Routines screen lists,
-# and a second folder workspace with one agent session, which the Sessions view lists.
+# and a second folder workspace with one agent session, which the Sessions view lists, and a third with one idle shell.
 # Later steps read the paths and the CLI location from the job environment.
 set -euo pipefail
 
@@ -54,14 +54,38 @@ printf 'MASSORCA_E2E_TERMINAL=%s\n' "$terminal_id" >> "$GITHUB_ENV"
 agent_dir="$root/e2e-agent"
 mkdir -p "$agent_dir" "$home/profiles/$PROFILE/agents/kinds"
 cat > "$home/profiles/$PROFILE/agents/kinds/e2e-shell.json" <<'JSON'
-{"id":"e2e-shell","name":"E2E shell","icon":"bot","program":["sh"],"prompt":{"mode":"argv"},"status":{"mechanism":"env-command","events":{"stop":"done"}}}
+{"id":"e2e-shell","name":"E2E shell","icon":"bot","program":["sh"],"args":["-c","while :; do echo e2e-session-alive; sleep 3; done"],"prompt":{"mode":"argv"},"status":{"mechanism":"env-command","events":{"stop":"done"}}}
 JSON
 agent_project_id="$("$bin" --json project add "$agent_dir" --folder --name e2e-agent | jq -r '.result.id')"
 test -n "$agent_project_id"
 agent_workspace_id="$("$bin" --json workspace create "$agent_project_id" e2e-agent | jq -r '.result.id')"
 test -n "$agent_workspace_id"
-session_id="$("$bin" --json agent start e2e-shell --workspace e2e-agent --title e2e-session | jq -r '.result.id')"
+session="$("$bin" --json agent start e2e-shell --workspace e2e-agent --title e2e-session)"
+session_id="$(jq -r '.result.id' <<<"$session")"
 test -n "$session_id"
+session_terminal="$(jq -r '.result.terminal_id // empty' <<<"$session")"
+test -n "$session_terminal"
+# The session prints a line every few seconds, so the phone's read-only view gets live output and does not hang on its
+# one snapshot. Its first line is on the host's screen before the flow starts.
+for _ in $(seq 1 30); do
+  if "$bin" --json terminal screen "$session_terminal" | jq -e '.result.lines | any(test("e2e-session-alive"))' >/dev/null; then
+    break
+  fi
+  sleep 1
+done
+"$bin" --json terminal screen "$session_terminal" | jq -e '.result.lines | any(test("e2e-session-alive"))' >/dev/null
+# A failed flow keeps the server's text of this session's terminal too.
+printf 'MASSORCA_E2E_SESSION_TERMINAL=%s\n' "$session_terminal" >> "$GITHUB_ENV"
+# A third folder with one idle sh terminal, which the evidence flow attaches to after the main flow passes.
+idle_dir="$root/e2e-idle"
+mkdir -p "$idle_dir"
+idle_project_id="$("$bin" --json project add "$idle_dir" --folder --name e2e-idle | jq -r '.result.id')"
+test -n "$idle_project_id"
+idle_workspace_id="$("$bin" --json workspace create "$idle_project_id" e2e-idle | jq -r '.result.id')"
+test -n "$idle_workspace_id"
+idle_terminal="$("$bin" --json terminal create "$idle_workspace_id" --shell /bin/sh | jq -r '.result.id')"
+test -n "$idle_terminal"
+printf 'MASSORCA_E2E_IDLE_TERMINAL=%s\n' "$idle_terminal" >> "$GITHUB_ENV"
 # The routine is due on the 28th at 23:59 UTC, so no run starts while the flow is on screen.
 team_id="$("$bin" --json team create e2e-team | jq -r '.result.id')"
 test -n "$team_id"

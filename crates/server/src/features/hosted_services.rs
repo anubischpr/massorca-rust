@@ -2,6 +2,8 @@
 //! DevOps and Gitea keep a token, a base URL and an email in the vault, write-only; Linear and Jira are status-only rows.
 //! No reply, error or log carries a token.
 
+pub(super) mod commands;
+
 use std::sync::Arc;
 
 use massorca_core_vault::{SecretValue, ServiceConnection, Vault, VaultError};

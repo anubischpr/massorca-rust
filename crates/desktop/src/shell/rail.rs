@@ -291,11 +291,12 @@ fn rail_button(
     let selector = slot.id.to_string();
     let label = slot.label.clone();
     let name = slot.name.clone();
+    // The Tab stop lives on the handle: a tracked handle ignores the element's tab_stop.
+    let focus = slot.handle.clone().tab_stop(slot.tab_stop);
     let mut item = div()
         .id(slot.id.clone())
         .group("rail-item")
-        .track_focus(slot.handle)
-        .tab_stop(slot.tab_stop)
+        .track_focus(&focus)
         .focus_ring(theme)
         .relative()
         .flex()

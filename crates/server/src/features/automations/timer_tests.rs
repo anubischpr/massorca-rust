@@ -51,6 +51,8 @@ fn store_with(next_run_at: i64, with_project: bool) -> (Store, String) {
         destination_workspace_id: None,
         destination_path: None,
         base_branch: None,
+        extra_args: None,
+        reuse_session: false,
         created_at: 1,
         updated_at: 1,
     };
@@ -167,4 +169,44 @@ fn a_disabled_automation_is_never_claimed() {
 
     assert!(check(&store, DUE).is_empty());
     assert!(runs(&store, &id).is_empty());
+}
+
+#[test]
+fn an_automation_that_becomes_an_orphan_after_it_was_read_is_never_claimed() {
+    let (store, id) = store_with(DUE, true);
+    let mut launched = Vec::new();
+    // The owner changes between the due read and the claim, as another writer could make it.
+    tick(
+        &store,
+        DUE,
+        &mut |automation| {
+            store
+                .set_automation_owner(
+                    &automation.id,
+                    &massorca_core_store::OwnerHost::Ssh {
+                        target: "build-box".to_owned(),
+                        generation: None,
+                    },
+                )
+                .unwrap();
+            None
+        },
+        &mut |_automation, run| {
+            launched.push(run.clone());
+            None
+        },
+    )
+    .unwrap();
+
+    assert!(launched.is_empty());
+    assert!(runs(&store, &id).is_empty());
+    assert_eq!(
+        store.get_automation(&id).unwrap().unwrap().next_run_at,
+        Some(DUE),
+        "the schedule did not move"
+    );
+    assert!(
+        check(&store, DUE).is_empty(),
+        "a later check skips the orphan"
+    );
 }
