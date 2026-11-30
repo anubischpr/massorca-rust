@@ -35,6 +35,9 @@ const ENTER_TRAVEL: f32 = SPACE_1;
 /// Runs when the popover is dismissed (Escape, its close button or a click outside).
 pub(crate) type DismissHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// Runs with whether the pointer is over the panel (A102).
+type PanelHoverHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
 /// What the popover is for. The variant decides whether opening moves focus (handoff 2.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PopoverVariant {
@@ -88,6 +91,8 @@ pub enum PopoverPlacement {
     #[default]
     Below,
     Above,
+    /// Beside the trigger, to its right, with the top edges aligned (A102).
+    Right,
 }
 
 impl PopoverPlacement {
@@ -97,6 +102,15 @@ impl PopoverPlacement {
         match self {
             Self::Below => (Anchor::BottomLeft, Anchor::TopLeft, ANCHOR_GAP),
             Self::Above => (Anchor::TopLeft, Anchor::BottomLeft, -ANCHOR_GAP),
+            Self::Right => (Anchor::TopRight, Anchor::TopLeft, ANCHOR_GAP),
+        }
+    }
+
+    /// The offset that moves the panel by `gap` away from the trigger, along the placement's axis.
+    pub(crate) fn offset(self, gap: f32) -> (f32, f32) {
+        match self {
+            Self::Right => (gap, 0.),
+            Self::Below | Self::Above => (0., gap),
         }
     }
 }
@@ -195,6 +209,7 @@ pub struct Popover {
     trigger_focus: Option<FocusHandle>,
     initial_focus: Option<FocusHandle>,
     on_dismiss: Option<DismissHandler>,
+    on_panel_hover: Option<PanelHoverHandler>,
 }
 
 impl fmt::Debug for Popover {
@@ -226,6 +241,7 @@ impl Popover {
             trigger_focus: None,
             initial_focus: None,
             on_dismiss: None,
+            on_panel_hover: None,
         }
     }
 
@@ -289,6 +305,15 @@ impl Popover {
         self.on_dismiss = Some(Rc::new(listener));
         self
     }
+
+    /// Runs when the pointer enters or leaves the panel, so a popover opened by hover stays open over itself (A102).
+    pub fn on_panel_hover(
+        mut self,
+        listener: impl Fn(bool, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_panel_hover = Some(Rc::new(listener));
+        self
+    }
 }
 
 impl RenderOnce for Popover {
@@ -328,6 +353,7 @@ impl RenderOnce for Popover {
             .gap(px(SPACE_2))
             .p(px(SPACE_3))
             .debug_selector(|| "popover-panel".into())
+            .id((self.id.clone(), "panel"))
             .occlude()
             .on_mouse_down_out(move |event, window, cx| {
                 let on_trigger = outside.get().is_some_and(|b| b.contains(&event.position));
@@ -335,6 +361,10 @@ impl RenderOnce for Popover {
                     on_dismiss(window, cx);
                 }
             });
+        if let Some(listener) = self.on_panel_hover.clone() {
+            panel =
+                panel.on_hover(move |hovered: &bool, window, cx| listener(*hovered, window, cx));
+        }
         if let Some(title) = self.title {
             let close = escape.clone();
             panel = panel.child(
@@ -373,11 +403,13 @@ impl RenderOnce for Popover {
         }
 
         let (trigger_corner, panel_corner, gap) = self.placement.attachment();
+        let (offset_x, offset_y) = self.placement.offset(gap);
         let layer = match bounds.get() {
             Some(target) => anchored()
                 .attach(target, trigger_corner)
                 .anchor(panel_corner)
-                .offset(point(px(0.), px(gap))),
+                .offset(point(px(offset_x), px(offset_y)))
+                .snap_to_window_with_margin(px(SPACE_2)),
             // The trigger has not been painted yet: sit in place for this one frame.
             None => {
                 window.request_animation_frame();
@@ -424,7 +456,7 @@ pub(crate) fn overlay_surface(
 /// The popover panel's frame: it carries the dialog role and the title around the fading panel.
 fn popover_frame(
     id: impl Into<ElementId>,
-    panel: Div,
+    panel: Stateful<Div>,
     name: Option<SharedString>,
     cx: &App,
 ) -> Stateful<Div> {
@@ -434,7 +466,11 @@ fn popover_frame(
 
 /// Fades a panel in and moves it up by 4 px over `duration.base` (`ease.enter`). Reduced
 /// motion shows it at once.
-pub(crate) fn fade_in(id: impl Into<ElementId>, panel: Div, cx: &App) -> AnyElement {
+pub(crate) fn fade_in(
+    id: impl Into<ElementId>,
+    panel: impl IntoElement + Styled + 'static,
+    cx: &App,
+) -> AnyElement {
     if cx.reduce_motion() {
         return panel.into_any_element();
     }
@@ -608,7 +644,12 @@ mod a11y_tests {
     #[gpui::test]
     fn a_popover_panel_is_a_dialog_named_by_its_title(cx: &mut TestAppContext) {
         let node = root(cx, |_, cx| {
-            reported(popover_frame("filters", div(), Some("Filters".into()), cx))
+            reported(popover_frame(
+                "filters",
+                div().id("panel"),
+                Some("Filters".into()),
+                cx,
+            ))
         })
         .expect("the panel is reported");
         assert_eq!(node.role(), Role::Dialog);
