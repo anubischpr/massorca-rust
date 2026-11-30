@@ -4,7 +4,7 @@
 
 A 32 px circular meter that shows one agent provider's usage, with the provider's mark inside it. On desktop it sits in the Activity rail and opens a usage popover. On Android it sits on the host card as a read-only meter.
 
-Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104, A106 (2026-11-29).
+Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104, A106 (2026-11-29), A116 (2026-11-30).
 
 ## Anatomy
 
@@ -98,6 +98,22 @@ What each agent reports (pv96 usage readers, `src/shared/rate-limit-types.ts`), 
 | OpenCode Go | 5-hour, weekly, monthly, extra usage |
 | Grok | 5-hour, weekly, monthly |
 | ZCode | 5-hour, weekly, monthly, plan |
+| Gentle Shell | one monthly window per model from its gateway, with the most used model as the headline (A116) |
+
+## Gentle Shell usage (A116, 2026-11-30)
+
+Gentle Shell reports usage through the gateway its API key belongs to. The gateway gives a monthly token allowance per model: one named window per model, with a percentage and a reset date. It also names the most used model as the headline.
+
+- Ring: the mark is the shared AgentIcon for Gentle Shell, the rose, at 16 px in its own colours. It is never tinted and never called or drawn as Pi. The arc uses the slot colour the core assigns in order of first use (`usage.ring.1` to `usage.ring.6`), like every provider; Gentle Shell gets no fixed colour and no new token. The arc shows the headline model's window, so warning and limit follow that window.
+- Ring name: "Gentle Shell usage, GLM-4.6: 18 percent left, resets December 1".
+- Popover title: "Gentle Shell usage". There is no plan name unless the gateway reports one.
+- Windows: one block per model, labelled "Monthly, <model name>" with the model name exactly as the gateway reports it, following the per-model pattern "Weekly, Fable". The headline model comes first, then the others in the gateway's order. At most 4 bars are shown; the rest are counted ("2 more on the usage page"). Each block follows A102 and A106: what is left ("18% left"), a bar that drains, and the warning and limit colours.
+- Reset line: when the reset is more than six days away, it reads as a date: "Resets Dec 1" (the short month and day in the app's locale). This applies to every provider's monthly window, not only Gentle Shell.
+- No key configured: Gentle Shell has no gateway key on the host, so there is nothing to read. This is not an error. No ring shows in the rail, and the usage page (D-AC-06) lists Gentle Shell with "Usage is not reported for Gentle Shell on This computer." in `body-sm` `text.secondary`, with no action.
+- Key refused: the gateway refuses the key. The ring is track only, with no dot, and its name is "Gentle Shell usage: key refused". The popover shows "The gateway refused the API key, so usage can't be read." in `body-sm` `text.secondary`, with no bars. A refused key is a successful check, so the footer shows "Checked 1 min ago". Refresh usage is shown and enabled, because the person may fix the key outside MassOrca. The footer link stays "Open usage page", not "Open accounts": MassOrca keeps no account for Gentle Shell (A115). There is no Refreshing sign-in state (A114), because an API key cannot be refreshed.
+- Error, Loading, Disconnected host and Over the limit follow the shared rules above.
+
+Artboard: `sh-usage-popover`, cases "Gentle Shell: monthly allowance per model" and "Gentle Shell: key refused".
 
 ## Behaviour
 
