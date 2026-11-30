@@ -63,3 +63,34 @@ fn the_full_table_caps_the_panel_at_480_px_and_its_body_scrolls(cx: &mut TestApp
         "the pinned Settings link stays inside the capped panel"
     );
 }
+
+#[gpui::test]
+fn the_shortcut_key_opens_the_list_and_a_second_press_closes_it(cx: &mut TestAppContext) {
+    let (_rig, cx) = rig(cx, &[("p1", "alpha")]);
+    cx.update(|window, _| window.activate_window());
+    // Mod+/ works on every platform; Ctrl+Shift+/ also works off macOS, for use from a terminal (A108).
+    let keys: &[&str] = if cfg!(target_os = "macos") {
+        &["cmd-/"]
+    } else {
+        &["ctrl-/", "ctrl-shift-/"]
+    };
+    for key in keys {
+        draw(cx);
+        assert!(
+            cx.debug_bounds("popover-panel").is_none(),
+            "the list starts closed"
+        );
+        cx.simulate_keystrokes(key);
+        draw(cx);
+        assert!(
+            cx.debug_bounds("popover-panel").is_some(),
+            "{key} opens the list"
+        );
+        cx.simulate_keystrokes(key);
+        draw(cx);
+        assert!(
+            cx.debug_bounds("popover-panel").is_none(),
+            "{key} closes the list again"
+        );
+    }
+}
