@@ -111,7 +111,8 @@ Gentle Shell reports usage through the gateway its API key belongs to. The gatew
 - Reset line: when the reset is more than six days away, it reads as a date: "Resets Dec 1" (the short month and day in the app's locale). This applies to every provider's monthly window, not only Gentle Shell.
 - No key configured: Gentle Shell has no gateway key on the host, so there is nothing to read. This is not an error. No ring shows in the rail, and the usage page (D-AC-06) lists Gentle Shell with "Usage is not reported for Gentle Shell on This computer." in `body-sm` `text.secondary`, with no action.
 - Key refused: the gateway refuses the key. The ring is track only, with no dot, and its name is "Gentle Shell usage: key refused". The popover shows "The gateway refused the API key, so usage can't be read." in `body-sm` `text.secondary`, with no bars. A refused key is a successful check, so the footer shows "Checked 1 min ago". Refresh usage is shown and enabled, because the person may fix the key outside MassOrca. The footer link stays "Open usage page", not "Open accounts": MassOrca keeps no account for Gentle Shell (A115). There is no Refreshing sign-in state (A114), because an API key cannot be refreshed.
-- Error, Loading, Disconnected host and Over the limit follow the shared rules above.
+- Whole reads only: when any metered model cannot be read, the whole read has failed. The popover never shows some models while hiding a broken one: it is the Error state (A103), with the last good values while they are within the cache limit, and the error row after them. A model with no allowance is not metered, so it is not listed and not counted in "2 more on the usage page". When no model has an allowance, it is the Not reported state.
+- Loading, Disconnected host and Over the limit follow the shared rules above.
 
 Artboard: `sh-usage-popover`, cases "Gentle Shell: monthly allowance per model" and "Gentle Shell: key refused".
 
