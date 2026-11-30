@@ -168,10 +168,11 @@ impl Agents {
         };
         let credential_decl = decl.credentials.clone().ok_or_else(unsupported)?;
         self.account_of(kind, account)?;
-        // Held until this returns, whatever happens: the account is busy for the whole run.
-        let _mark = self.begin_usage_refresh(account)?;
-        let (home, work_dir, before) = {
+        // Taken under the homes gate, which a launch holds until its run is registered, so a launch either shows as a
+        // live run here or sees the mark; held until this returns, whatever happens: the account is busy for the whole run.
+        let (_mark, home, work_dir, before) = {
             let _gate = credentials::lock_homes();
+            let mark = self.begin_usage_refresh(account)?;
             let home = credentials::usable_account_home(self.profile_dir(), kind, account)?
                 .ok_or_else(|| {
                     AgentError::new(
@@ -181,7 +182,7 @@ impl Agents {
                 })?;
             let work_dir = prepare_work_dir(decl, &home)?;
             let before = self.credential_fingerprint(kind, account);
-            (home, work_dir, before)
+            (mark, home, work_dir, before)
         };
         // While the CLI runs, only the file's size and time are looked at: opening it to read could make the CLI's own
         // write fail on Windows. The file is read, through the usual checks, once the CLI is stopped.
