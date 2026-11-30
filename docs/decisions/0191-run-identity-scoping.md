@@ -81,10 +81,10 @@ Option B, a run as another OS user or in a sandbox, is not built. It is an owner
     owner's own shell. A lib test lists every core method at `workspace` permission or above and fails when one is
     neither scoped, refused nor open with a stated reason.
   - Handlers, where the place is read from a record or work starts later with the owner's handle: automations by
-    their project; `task.start`, `done`, `reopen`, `rm`, `stop` and `update` allow a Board task when its team folder is
-    the run's own workspace, its linked project is the run's project, or the run is itself the session of a task of
-    the same team (a coordinator bot managing its board, tasks that never started included), before anything changes;
-    routines
+    their project; `task.start` by the task's place alone, before its worktree or the team's folder is made: its
+    linked project must be the run's project, or else its team folder the run's own workspace; `task.done`, `reopen`,
+    `rm`, `stop` and `update` by that place, or by team membership when the run is itself the session of a task of
+    the same team (a coordinator bot managing its board, tasks that never started included); routines
     (`add`, `update`, `resume`, `run`) and a person's line in `team.room_post`, which the router or timer acts on later,
     by every place the team uses; `team.delegate` stays in the run's own team and session, since a child filed in
     another team runs in that team's folder; orchestration binds only a terminal in scope.
@@ -127,13 +127,20 @@ Named gaps, each a follow-up row:
   change those of any team or Run. Nothing they hold starts work without passing the checks above.
 - G-a (fixed, 2026-11-30) The run guard failed open on a missing or unresolved place and read only the first place
   key, so a raw client could name its own session on another method. It now fails closed and checks every key.
+- G-e Accepted for now: a run in project P can update, stop or remove another team's tasks linked to P, which
+  follows "the project is the scope". Whether a team's Board should be closed to runs of other teams is an owner
+  decision in `docs/design/pending-owner-review.md`.
+- G-f (follow-up PR next) A bot can stop a teammate's run outside its scope through team membership; in that PR
+  `task.stop` follows the place rule.
+- G-g (follow-up PR next) `task.show` on a task that never started, and `task.list --project`, are refused for a
+  run; they are fixed in the same PR.
 - G-d What a run's lists show. With no place named, these reads return the same as for the owner:
   `agent.list` every session of every project, `workspace.list` every workspace with the unregistered worktrees,
   `project.list` every listed project, `task.list` the tasks of the team named, any team, `team.show` any team,
   `secret.status` the vault's protection, state and count, and `secret.list` the names (never values) in the scope
   named, any scope. `secret.requests` alone is narrowed: a run sees its own requests, never a value. So `agent.list`,
   `workspace.list`, `project.list`, `task.list` and `team.show` show a run items outside its scope; they are not
-  filtered, and this is a known gap.
+  filtered, and this is a known gap. The follow-up after the next one filters each list by the run's scope.
 - G-b (follow-up PR next) `agent.start --env` values are not checked for a run.
 - G-c (follow-up PR next) `team.bot_update` and `team.project_add` are open to a run.
 
