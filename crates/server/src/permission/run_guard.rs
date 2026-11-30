@@ -21,15 +21,17 @@ pub(crate) enum RunGuard {
     Refused,
     /// Touches no workspace, session or terminal of another scope; the text says why.
     Open(&'static str),
+    /// Its place is read from a record or the agents core, so its handler checks the run's scope; the text says where.
+    Handler(&'static str),
 }
 
 /// Writes into a terminal: a run may write only into an agent run's terminal in its scope, never the owner's own shell.
 const TERMINAL_WRITES: &[&str] = &["terminal.input", "terminal.attach"];
 
 /// The run guard of a core method; `None` for one nobody classified (the test lists them). An unlisted method, such as an
-/// extension's, is scoped by its params.
+/// extension's, is scoped by its params, and refused for a run when it names no place.
 pub(crate) fn run_guard(method: &str) -> Option<RunGuard> {
-    use RunGuard::{Open, Refused, Scoped};
+    use RunGuard::{Handler, Open, Refused, Scoped};
     Some(match method {
         // Host-wide vault and device operations (decision 0191, D3 amended). `secret.request` stays open: decision 0071
         // binds it to the run's own token and quota.
@@ -41,6 +43,9 @@ pub(crate) fn run_guard(method: &str) -> Option<RunGuard> {
         "secret.request" => Open("bound to the run's own token and quota (decision 0071)"),
         method if SCOPED.contains(&method) => Scoped,
         method => {
+            if let Some((_, where_)) = HANDLER.iter().find(|(name, _)| *name == method) {
+                return Some(Handler(where_));
+            }
             return OPEN
                 .iter()
                 .find(|(name, _)| *name == method)
@@ -56,7 +61,6 @@ const SCOPED: &[&str] = &[
     "agent.bring_back",
     "agent.chat.approval.answer",
     "agent.chat.interrupt",
-    "agent.chat.start",
     "agent.delegate",
     "agent.forget",
     "agent.fork",
@@ -76,13 +80,6 @@ const SCOPED: &[&str] = &[
     "agent.set_options",
     "agent.start",
     "agent.stop",
-    // Automations, by the project of the automation their handler reads.
-    "automation.create",
-    "automation.disable",
-    "automation.enable",
-    "automation.rm",
-    "automation.run_now",
-    "automation.update",
     // Git, by `workspace`.
     "git.abort",
     "git.branch_create",
@@ -98,32 +95,23 @@ const SCOPED: &[&str] = &[
     "git.stage",
     "git.unstage",
     // Orchestration bindings, by `terminal`.
-    "orchestration.run_create",
     "orchestration.run_use",
     // Projects, by `project`.
     "project.init_git",
     "project.remove",
     "project.set_base",
     "project.update",
-    // Skills placed into a workspace, by `workspace`.
+    // Skills placed into a workspace, by `workspace_id`; a global placement names none and is refused.
     "skills.place",
     "skills.unplace",
     // Board tasks, by the task's session; a start also by the task's place.
     "task.done",
     "task.reopen",
     "task.rm",
-    "task.start",
     "task.stop",
     "task.update",
-    // Teams work that starts tasks now or later, checked by its handler against the team's places.
-    "team.create",
+    // Teams delegation, by the run's own `session`.
     "team.delegate",
-    "team.room_post",
-    "team.routine_add",
-    "team.routine_resume",
-    "team.routine_run",
-    "team.routine_update",
-    "team.update",
     // Terminals, by `terminal` or `workspace`; writes only into an agent run's terminal.
     "terminal.attach",
     "terminal.close",
@@ -137,6 +125,74 @@ const SCOPED: &[&str] = &[
     "workspace.rename",
     "workspace.stop_runs",
     "workspace.update",
+];
+
+/// Methods whose handler or the agents core checks the run's scope, with where.
+const HANDLER: &[(&str, &str)] = &[
+    (
+        "agent.chat.start",
+        "the agents core checks the workspace of the chat's start",
+    ),
+    (
+        "automation.create",
+        "the handler checks the automation's project",
+    ),
+    (
+        "automation.disable",
+        "the handler checks the automation's project",
+    ),
+    (
+        "automation.enable",
+        "the handler checks the automation's project",
+    ),
+    (
+        "automation.rm",
+        "the handler checks the automation's project",
+    ),
+    (
+        "automation.run_now",
+        "the handler checks the automation's project",
+    ),
+    (
+        "automation.update",
+        "the handler checks the automation's old and new project",
+    ),
+    (
+        "orchestration.run_create",
+        "the handler checks the terminal it binds, when it names one",
+    ),
+    (
+        "task.start",
+        "the handler checks the task's linked project or team folder",
+    ),
+    (
+        "team.create",
+        "a team record; the handler refuses full access",
+    ),
+    (
+        "team.room_post",
+        "the handler checks every place the team uses for a person's line",
+    ),
+    (
+        "team.routine_add",
+        "the handler checks every place the team uses",
+    ),
+    (
+        "team.routine_resume",
+        "the handler checks every place the team uses",
+    ),
+    (
+        "team.routine_run",
+        "the handler checks every place the team uses",
+    ),
+    (
+        "team.routine_update",
+        "the handler checks every place the team uses",
+    ),
+    (
+        "team.update",
+        "a team record; the handler refuses full access",
+    ),
 ];
 
 /// Methods that act on the whole host, beyond any project: settings, extensions, accounts, the service itself.
@@ -250,7 +306,8 @@ const OPEN: &[(&str, &str)] = &[
     ("team.routine_rm", "removing a routine starts nothing"),
 ];
 
-/// The place a request names, read from its params in this order.
+/// A place a request names, by the key its params give it under.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Place {
     Session(String),
     Task(String),
@@ -259,40 +316,42 @@ enum Place {
     Project(String),
 }
 
-fn place_of(params: &Value) -> Option<Place> {
-    let text = |key: &str| {
-        params
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty())
-            .map(str::to_owned)
-    };
-    if let Some(session) = text("session")
-        .or_else(|| text("parent"))
-        .or_else(|| text("child"))
-    {
-        return Some(Place::Session(session));
-    }
-    if let Some(task) = text("task") {
-        return Some(Place::Task(task));
-    }
-    if let Some(terminal) = text("terminal") {
-        return Some(Place::Terminal(terminal));
-    }
-    if let Some(workspace) = text("workspace") {
-        return Some(Place::Workspace(workspace));
-    }
-    text("project").map(Place::Project)
+/// The params keys that name a place, with the kind of place each names.
+const PLACE_KEYS: &[(&str, fn(String) -> Place)] = &[
+    ("session", Place::Session),
+    ("parent", Place::Session),
+    ("child", Place::Session),
+    ("task", Place::Task),
+    ("terminal", Place::Terminal),
+    ("workspace", Place::Workspace),
+    ("workspace_id", Place::Workspace),
+    ("project", Place::Project),
+];
+
+/// Every place a request names, one per key it sends (decision 0191): a caller cannot hide a second place behind its own
+/// session.
+fn places_of(params: &Value) -> Vec<Place> {
+    PLACE_KEYS
+        .iter()
+        .filter_map(|(key, place)| {
+            params
+                .get(*key)
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| place(text.to_owned()))
+        })
+        .collect()
 }
 
-/// Where a place lies: its workspace and project, and for a terminal whether an agent run started it. `None` when it
-/// does not resolve; the handler then reports what is missing.
+/// Where a place lies: its workspace and project, and for a terminal whether an agent run started it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Located {
     workspace: Option<String>,
     project: Option<String>,
     agent_terminal: bool,
 }
 
+/// Where `place` lies on this host; `None` when it does not resolve.
 fn locate(state: &AppState, place: &Place) -> Option<Located> {
     let project_of = |workspace: &str| {
         state
@@ -302,24 +361,23 @@ fn locate(state: &AppState, place: &Place) -> Option<Located> {
             .flatten()
             .map(|row| row.project_id)
     };
+    let in_workspace = |workspace: String, agent_terminal: bool| Located {
+        project: project_of(&workspace),
+        workspace: Some(workspace),
+        agent_terminal,
+    };
     match place {
-        Place::Session(selector) => {
-            let workspace = state.agents.show(selector).ok()?.workspace_id;
-            Some(Located {
-                project: project_of(&workspace),
-                workspace: Some(workspace),
-                agent_terminal: false,
-            })
-        }
-        // A Board task is where its session runs; one that never ran has no place yet, and task.start checks it.
+        Place::Session(selector) => Some(in_workspace(
+            state.agents.show(selector).ok()?.workspace_id,
+            false,
+        )),
+        // A Board task is where its session runs; one that never ran has no place yet.
         Place::Task(id) => {
             let session = state.store.get_task(id).ok()??.session_id?;
-            let workspace = state.agents.show(&session).ok()?.workspace_id;
-            Some(Located {
-                project: project_of(&workspace),
-                workspace: Some(workspace),
-                agent_terminal: false,
-            })
+            Some(in_workspace(
+                state.agents.show(&session).ok()?.workspace_id,
+                false,
+            ))
         }
         Place::Terminal(id) => {
             let workspace = state.terminals.get(id).ok()?.workspace_id;
@@ -328,11 +386,7 @@ fn locate(state: &AppState, place: &Place) -> Option<Located> {
                     .iter()
                     .any(|session| session.terminal_id.as_deref() == Some(id.as_str()))
             });
-            Some(Located {
-                project: project_of(&workspace),
-                workspace: Some(workspace),
-                agent_terminal,
-            })
+            Some(in_workspace(workspace, agent_terminal))
         }
         Place::Workspace(selector) => {
             let workspace = state.workspaces.show_workspace(selector).ok()?;
@@ -350,51 +404,92 @@ fn locate(state: &AppState, place: &Place) -> Option<Located> {
     }
 }
 
-/// The run guard (decision 0191): for an agent run's request, refuses a host-wide vault or device operation, and a
-/// request whose params name a place outside the run's scope. Other principals pass untouched.
+/// The run guard (decision 0191): for an agent run's request, refuses a host-wide operation, and a request whose params
+/// name a place outside the run's scope. Other principals pass untouched.
 pub(crate) async fn guard_run(
     principal: &Principal,
     state: &Arc<AppState>,
     method: &str,
     params: &Value,
 ) -> Result<(), ErrorBody> {
+    if principal.run().is_none() {
+        return Ok(());
+    }
+    let (principal, state, method, params) = (
+        principal.clone(),
+        Arc::clone(state),
+        method.to_owned(),
+        params.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        guard_with(&principal, &method, &params, |place| locate(&state, place))
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(ErrorBody::new(
+            codes::INTERNAL,
+            "checking the run's scope failed",
+        ))
+    })
+}
+
+/// [`guard_run`] with the places found by `locate`. For a scoped method a run's request must name a place, every place
+/// it names must resolve, and each must lie in its scope; a write into a terminal must reach an agent run's terminal.
+fn guard_with(
+    principal: &Principal,
+    method: &str,
+    params: &Value,
+    locate: impl Fn(&Place) -> Option<Located>,
+) -> Result<(), ErrorBody> {
     let Some(run) = principal.run() else {
         return Ok(());
     };
     match run_guard(method) {
         Some(RunGuard::Refused) => return Err(refused_for_run(run, method)),
-        Some(RunGuard::Open(_)) => return Ok(()),
+        Some(RunGuard::Open(_) | RunGuard::Handler(_)) => return Ok(()),
         Some(RunGuard::Scoped) | None => {}
     }
-    let Some(place) = place_of(params) else {
-        return Ok(());
-    };
-    let located = {
-        let state = Arc::clone(state);
-        tokio::task::spawn_blocking(move || locate(&state, &place))
-            .await
-            .map_err(|_| ErrorBody::new(codes::INTERNAL, "checking the run's scope failed"))?
-    };
-    let Some(located) = located else {
-        return Ok(());
-    };
-    require_run_scope(
-        principal,
-        method,
-        located.workspace.as_deref(),
-        located.project.as_deref(),
-    )?;
-    if TERMINAL_WRITES.contains(&method) && !located.agent_terminal {
-        return Err(ErrorBody::new(
-            codes::PERMISSION_RUN_SCOPE,
-            format!(
-                "{method} from agent run {} may write only into an agent run's terminal in its scope, not into a \
-                 shell terminal of the owner; start an agent with agent.start or agent.delegate and prompt it instead",
-                run.session
-            ),
-        ));
+    let places = places_of(params);
+    if places.is_empty() {
+        return Err(no_place(run, method));
+    }
+    for place in &places {
+        let Some(located) = locate(place) else {
+            return Err(no_place(run, method));
+        };
+        require_run_scope(
+            principal,
+            method,
+            located.workspace.as_deref(),
+            located.project.as_deref(),
+        )?;
+        if TERMINAL_WRITES.contains(&method)
+            && matches!(place, Place::Terminal(_))
+            && !located.agent_terminal
+        {
+            return Err(ErrorBody::new(
+                codes::PERMISSION_RUN_SCOPE,
+                format!(
+                    "{method} from agent run {} may write only into an agent run's terminal in its scope, not into a \
+                     shell terminal of the owner; start an agent with agent.start or agent.delegate and prompt it instead",
+                    run.session
+                ),
+            ));
+        }
     }
     Ok(())
+}
+
+/// A run's request that names no place, or one that does not resolve, fails closed (decision 0191).
+fn no_place(run: &RunIdentity, method: &str) -> ErrorBody {
+    ErrorBody::new(
+        codes::PERMISSION_RUN_SCOPE,
+        format!(
+            "{method} from agent run {} must name a session, task, terminal, workspace or project that exists in its \
+             scope (workspace {}, project {}); name one of those, or ask the owner to do this from their own client",
+            run.session, run.workspace, run.project
+        ),
+    )
 }
 
 fn refused_for_run(run: &RunIdentity, method: &str) -> ErrorBody {
@@ -415,33 +510,192 @@ mod tests {
     use crate::permission::Permission;
     use crate::permission::tests::run_principal;
 
-    #[test]
-    fn a_request_names_its_place_by_session_terminal_workspace_then_project() {
-        let place = |params: Value| match place_of(&params) {
-            Some(Place::Session(id)) => format!("session {id}"),
-            Some(Place::Task(id)) => format!("task {id}"),
-            Some(Place::Terminal(id)) => format!("terminal {id}"),
-            Some(Place::Workspace(id)) => format!("workspace {id}"),
-            Some(Place::Project(id)) => format!("project {id}"),
-            None => "none".to_owned(),
+    /// A fake host: workspaces `ws-1` (the run's own) and `ws-9` in `proj-1`, `ws-2` in `proj-2`; session `own` runs in
+    /// `ws-1` and `other` in `ws-2`; terminal `agent-term` is an agent run's in `ws-9`, `shell` the owner's in `ws-1`,
+    /// and `far-shell` the owner's in `ws-2`.
+    fn host(place: &Place) -> Option<Located> {
+        let at = |workspace: &str, project: &str, agent_terminal: bool| Located {
+            workspace: Some(workspace.to_owned()),
+            project: Some(project.to_owned()),
+            agent_terminal,
         };
+        match place {
+            Place::Session(id) if id == "own" => Some(at("ws-1", "proj-1", false)),
+            Place::Session(id) if id == "other" => Some(at("ws-2", "proj-2", false)),
+            Place::Terminal(id) if id == "agent-term" => Some(at("ws-9", "proj-1", true)),
+            Place::Terminal(id) if id == "shell" => Some(at("ws-1", "proj-1", false)),
+            Place::Terminal(id) if id == "far-shell" => Some(at("ws-2", "proj-2", false)),
+            Place::Workspace(id) if id == "ws-1" || id == "ws-9" => Some(at(id, "proj-1", false)),
+            Place::Workspace(id) if id == "ws-2" => Some(at("ws-2", "proj-2", false)),
+            Place::Project(id) if id == "proj-1" || id == "proj-2" => Some(Located {
+                workspace: None,
+                project: Some(id.clone()),
+                agent_terminal: false,
+            }),
+            _ => None,
+        }
+    }
+
+    fn guard(method: &str, params: Value) -> Result<(), ErrorBody> {
+        guard_with(&run_principal(), method, &params, host)
+    }
+
+    fn refused(method: &str, params: Value) -> ErrorBody {
+        guard(method, params).expect_err("refused")
+    }
+
+    #[test]
+    fn a_request_names_every_place_it_sends() {
+        let params = serde_json::json!({
+            "session": "s", "child": "c", "task": "t", "terminal": "r", "workspace": "w", "workspace_id": "i",
+            "project": "p", "team": "not a place", "workspace_name": 1
+        });
         assert_eq!(
-            place(serde_json::json!({ "session": "s", "workspace": "w" })),
-            "session s"
+            places_of(&params),
+            [
+                Place::Session("s".to_owned()),
+                Place::Session("c".to_owned()),
+                Place::Task("t".to_owned()),
+                Place::Terminal("r".to_owned()),
+                Place::Workspace("w".to_owned()),
+                Place::Workspace("i".to_owned()),
+                Place::Project("p".to_owned()),
+            ]
         );
-        assert_eq!(place(serde_json::json!({ "parent": "p" })), "session p");
-        assert_eq!(place(serde_json::json!({ "child": "c" })), "session c");
+        assert!(places_of(&serde_json::json!({ "workspace": " " })).is_empty());
+    }
+
+    #[test]
+    fn a_place_outside_the_run_scope_is_refused_through_locate() {
+        assert!(
+            guard(
+                "terminal.create",
+                serde_json::json!({ "workspace": "ws-9" })
+            )
+            .is_ok()
+        );
+        let error = refused(
+            "terminal.create",
+            serde_json::json!({ "workspace": "ws-2" }),
+        );
+        assert_eq!(error.code, codes::PERMISSION_RUN_SCOPE);
+        assert!(error.message.contains("proj-2"), "{}", error.message);
+        // The owner is never checked.
+        assert!(
+            guard_with(
+                &Principal::Owner,
+                "terminal.create",
+                &serde_json::json!({ "workspace": "ws-2" }),
+                host
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_run_prompts_and_removes_only_in_its_scope() {
+        assert!(
+            guard(
+                "agent.prompt",
+                serde_json::json!({ "session": "own", "text": "go" })
+            )
+            .is_ok()
+        );
         assert_eq!(
-            place(serde_json::json!({ "terminal": "t", "workspace": "w" })),
-            "terminal t"
+            refused(
+                "agent.prompt",
+                serde_json::json!({ "session": "other", "text": "go" })
+            )
+            .code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+        assert!(
+            guard(
+                "workspace.remove",
+                serde_json::json!({ "workspace": "ws-9" })
+            )
+            .is_ok()
         );
         assert_eq!(
-            place(serde_json::json!({ "workspace": "w", "project": "p" })),
-            "workspace w"
+            refused(
+                "workspace.remove",
+                serde_json::json!({ "workspace": "ws-2" })
+            )
+            .code,
+            codes::PERMISSION_RUN_SCOPE
         );
-        assert_eq!(place(serde_json::json!({ "project": "p" })), "project p");
-        assert_eq!(place(serde_json::json!({ "workspace": " " })), "none");
-        assert_eq!(place(serde_json::json!({})), "none");
+    }
+
+    #[test]
+    fn a_run_writes_only_into_an_agent_terminal_in_its_scope() {
+        for method in ["terminal.input", "terminal.attach"] {
+            assert!(
+                guard(method, serde_json::json!({ "terminal": "agent-term" })).is_ok(),
+                "{method}"
+            );
+            let shell = refused(method, serde_json::json!({ "terminal": "shell" }));
+            assert_eq!(shell.code, codes::PERMISSION_RUN_SCOPE, "{method}");
+            assert!(
+                shell.message.contains("shell terminal of the owner"),
+                "{}",
+                shell.message
+            );
+            assert!(
+                guard(method, serde_json::json!({ "terminal": "far-shell" })).is_err(),
+                "{method}"
+            );
+        }
+        // Other terminal calls in scope may reach a shell; out of scope they may not.
+        assert!(guard("terminal.kill", serde_json::json!({ "terminal": "shell" })).is_ok());
+        assert!(
+            guard(
+                "terminal.kill",
+                serde_json::json!({ "terminal": "far-shell" })
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_missing_or_unresolved_place_fails_closed() {
+        let missing = refused("agent.start", serde_json::json!({ "kind": "claude" }));
+        assert_eq!(missing.code, codes::PERMISSION_RUN_SCOPE);
+        assert!(missing.message.contains("must name"), "{}", missing.message);
+        assert_eq!(
+            refused(
+                "workspace.remove",
+                serde_json::json!({ "workspace": "gone" })
+            )
+            .code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+        // An extension's method is refused too when it names no place.
+        assert!(guard("ext.tool.run", serde_json::json!({})).is_err());
+        // A method its handler checks, and an open one, need no place here.
+        assert!(
+            guard(
+                "automation.run_now",
+                serde_json::json!({ "automation": "nightly" })
+            )
+            .is_ok()
+        );
+        assert!(guard("task.create", serde_json::json!({ "team": "builders" })).is_ok());
+    }
+
+    #[test]
+    fn every_place_a_request_sends_is_checked_not_only_the_first() {
+        let error = refused(
+            "agent.prompt",
+            serde_json::json!({ "session": "own", "workspace": "ws-2", "text": "go" }),
+        );
+        assert_eq!(error.code, codes::PERMISSION_RUN_SCOPE);
+        assert!(
+            guard(
+                "agent.prompt",
+                serde_json::json!({ "session": "own", "workspace": "ws-9" })
+            )
+            .is_ok()
+        );
     }
 
     #[test]
