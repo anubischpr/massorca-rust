@@ -39,6 +39,11 @@ Status: accepted, 2026-11-25.
   the kind's choices no longer list, or an effort its levels or that model no longer list, is left out. The run notes it
   (see the run's notes below), and the stored options are rewritten to what the run used, so the record never shows an option the run
   does not use. A fork applies the same rule to its copy; the source keeps its record.
+- *Amended 2026-11-30:* the kind's declared choices no longer decide a stored model. A resume or a fork passes the
+  stored model again when the kind's `model` flag accepts it, the check `agent.start` makes. A model the vendor lists
+  and the declaration does not name (`agent models` shows it as listed) therefore starts, and resumes and forks on
+  the model it started with. A model the flag refuses is left out, with the run's note, as before. The effort rule is
+  unchanged: an effort is kept when the kind accepts it with the kept model.
 - `branch` is the session's workspace's branch now; absent for a plain folder.
 - `preview` is at most 200 characters (`MAX_PREVIEW_CHARS`) on one line: for a chat session the newest
   `user_message` or `assistant_message` with text in its journal, for a terminal session its `result`.

@@ -1158,12 +1158,10 @@ impl KindDecl {
     }
 
     /// Whether the kind still takes `model`, a model a session stored (decision 0168): its `model` flag accepts the value,
-    /// and, when the kind lists choices, one of them has that id. A resume or a fork passes it again only then.
+    /// as `agent.start` requires. The declared choices do not decide it: `agent.start` also takes a model the vendor lists
+    /// and the declaration does not name, so a resume or a fork passes that model again (decision 0168, amended 2026-11-30).
     pub(crate) fn takes_model(&self, model: &str) -> bool {
         self.option_args(Some(model), None).is_ok()
-            && self.model.as_ref().is_some_and(|decl| {
-                decl.choices.is_empty() || decl.choices.iter().any(|choice| choice.id == model)
-            })
     }
 
     /// The declared choice `id` of the `model` option.
@@ -2962,6 +2960,25 @@ mod tests {
                 .expect("a model the declaration does not list"),
             ["--model", "unlisted", "--effort", "low"]
         );
+    }
+
+    #[test]
+    fn a_stored_model_is_taken_again_when_its_flag_takes_it_though_the_choices_do_not_name_it() {
+        let kind = options_kind(
+            serde_json::json!({ "flag": "--model", "choices": [{ "id": "big", "label": "Big" }] }),
+            serde_json::json!({ "flag": "--effort" }),
+        );
+        assert!(kind.takes_model("big"), "a declared choice is taken");
+        assert!(
+            kind.takes_model("unlisted"),
+            "a model the flag takes is taken, as agent.start takes it"
+        );
+        assert!(
+            !kind.takes_model("bad value!"),
+            "a value the flag refuses is not taken"
+        );
+        let plain = parse(minimal());
+        assert!(!plain.takes_model("big"), "a kind with no model flag takes none");
     }
 
     #[test]
