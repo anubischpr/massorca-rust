@@ -49,7 +49,7 @@ fn has_git_part(root: &Path, location: &Path) -> bool {
 
 /// The path with its verbatim prefix replaced by the ordinary spelling: `\\?\C:\x` becomes `C:\x`, and
 /// `\\?\UNC\server\share` becomes `\\server\share`.
-fn strip_verbatim(path: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim(path: &Path) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path.to_path_buf();
     };
