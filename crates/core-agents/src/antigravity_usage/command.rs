@@ -3,30 +3,24 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Characters a shell would read in a program path. None is ever run through a shell, so a path with one is refused.
-const REFUSED_CHARACTERS: &str = "\"'|&;<>$`()";
-
-/// Whether `text` is non-empty and holds no whitespace and no shell character.
-fn is_plain(text: &str) -> bool {
-    let shell = |c: char| c.is_whitespace() || REFUSED_CHARACTERS.contains(c);
-    !text.is_empty() && !text.contains(shell)
-}
-
-/// A program path the caller resolved to a plain executable: no whitespace and none of the shell characters.
+/// A program the caller resolved from the kind's declared program on this host: the absolute path of an existing
+/// regular file. It runs without a shell, so no spelling of the path is refused (decision 0158).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyProgram(PathBuf);
 
-/// A program path that is not a plain executable, so it is never run.
+/// A path that is not the absolute path of an existing regular file, so it is never run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("the agy program path is not a plain executable path")]
+#[error("the agy program is not an absolute path to an existing file")]
 pub struct RefusedProgram;
 
 impl AgyProgram {
-    /// Accepts `path` when it is UTF-8 and holds no whitespace and none of the shell characters.
+    /// Accepts `path` when it is absolute and names an existing regular file.
     pub fn new(path: &Path) -> Result<Self, RefusedProgram> {
-        match path.to_str() {
-            Some(text) if is_plain(text) => Ok(Self(path.to_path_buf())),
-            _ => Err(RefusedProgram),
+        let is_file = std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file());
+        if path.is_absolute() && is_file {
+            Ok(Self(path.to_path_buf()))
+        } else {
+            Err(RefusedProgram)
         }
     }
 
@@ -59,37 +53,35 @@ pub(crate) const OUTPUT_LIMIT: u64 = 512 * 1024;
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
-    fn a_plain_path_is_accepted() {
-        assert!(AgyProgram::new(Path::new("/usr/local/bin/agy")).is_ok());
-        assert!(AgyProgram::new(Path::new("C:/tools/agy/agy.exe")).is_ok());
+    fn an_absolute_file_is_accepted_whatever_its_spelling() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let folder = dir.path().join("Program Files (x86)");
+        fs::create_dir_all(&folder).expect("create the folder");
+        let file = folder.join("agy & friends.exe");
+        fs::write(&file, b"").expect("write the file");
+        let program = AgyProgram::new(&file).expect("an absolute file");
+        assert_eq!(program.path(), file.as_path());
     }
 
     #[test]
-    fn a_path_a_shell_would_read_is_refused() {
-        for path in [
-            "",
-            "agy --version",
-            "agy\tx",
-            "agy|tee",
-            "agy&",
-            "agy;x",
-            "agy<in",
-            "agy>out",
-            "$HOME/agy",
-            "agy`x`",
-            "agy(1)",
-            "agy'x",
-            "agy\"x",
-        ] {
-            assert_eq!(
-                AgyProgram::new(Path::new(path)),
-                Err(RefusedProgram),
-                "{path:?}"
-            );
-        }
+    fn a_relative_path_is_refused() {
+        assert_eq!(AgyProgram::new(Path::new("agy")), Err(RefusedProgram));
+        assert_eq!(AgyProgram::new(Path::new("bin/agy")), Err(RefusedProgram));
+    }
+
+    #[test]
+    fn a_folder_or_a_missing_file_is_refused() {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        assert_eq!(AgyProgram::new(dir.path()), Err(RefusedProgram));
+        assert_eq!(
+            AgyProgram::new(&dir.path().join("agy-missing")),
+            Err(RefusedProgram)
+        );
     }
 
     #[test]

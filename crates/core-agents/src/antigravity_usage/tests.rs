@@ -98,8 +98,10 @@ fn own(argv: &[&str]) -> Vec<String> {
     argv.iter().map(|arg| (*arg).to_owned()).collect()
 }
 
+/// The test executable as the program: an existing absolute file, which the scripted runs never start.
 fn program() -> AgyProgram {
-    AgyProgram::new(Path::new("agy")).expect("a plain program path")
+    AgyProgram::new(&std::env::current_exe().expect("the test executable"))
+        .expect("an absolute program file")
 }
 
 fn latch_in(dir: &TempDir) -> PathBuf {
@@ -403,11 +405,14 @@ fn a_child_past_its_time_limit_is_stopped_there() {
 }
 
 #[test]
-fn the_public_read_of_a_missing_program_is_not_installed() {
+fn a_program_removed_after_it_was_resolved_is_not_installed() {
     let dir = tempfile::tempdir().expect("a temporary folder");
-    let missing = AgyProgram::new(Path::new("massorca-no-such-agy-binary")).expect("a plain name");
+    let file = dir.path().join("agy");
+    fs::write(&file, b"").expect("write the program");
+    let program = AgyProgram::new(&file).expect("an existing file");
+    fs::remove_file(&file).expect("remove the program");
     assert_eq!(
-        read_usage(&missing, &latch_in(&dir)),
+        read_usage(&program, &latch_in(&dir)),
         UsageOutcome::NotInstalled
     );
 }
