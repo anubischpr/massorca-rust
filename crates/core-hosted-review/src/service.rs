@@ -71,49 +71,49 @@ impl HostedReviews {
         self
     }
 
-    /// Whether the host's `gh` and `glab` are installed and signed in, run in `dir` (decision 0188). Read-only: it never
-    /// signs in, never reads a token, and keeps no token text. `first` puts that provider's row first. The rows are
-    /// kept for the status lifetime, for every caller on this host.
-    pub fn provider_status(
-        &self,
-        dir: &Path,
-        first: Option<Provider>,
-    ) -> HostedReviewProviderStatusList {
-        let now = Instant::now();
-        let kept = self
-            .status_cache()
+    /// Whether the host's `gh` and `glab` are installed and signed in (decision 0188). Read-only: it never signs in,
+    /// never reads a token, and keeps no token text. The tools run side by side in the neutral temporary folder, never a
+    /// workspace. `first` puts that provider's row first. The rows are kept for the status lifetime, for every caller on
+    /// this host; one refresh runs at a time, and callers that arrive during it wait for its rows.
+    pub fn provider_status(&self, first: Option<Provider>) -> HostedReviewProviderStatusList {
+        let mut kept = self.status_cache();
+        let fresh = kept
             .as_ref()
-            .filter(|(stored, _)| now.duration_since(*stored) < self.status_ttl)
+            .filter(|(stored, _)| stored.elapsed() < self.status_ttl)
             .map(|(_, rows)| rows.clone());
-        let mut providers = match kept {
+        let mut providers = match fresh {
             Some(rows) => rows,
             None => {
-                let rows = vec![
-                    sign_in::status(
-                        Tool {
-                            provider: Provider::Github,
-                            name: "gh",
-                            program: &self.gh,
-                        },
-                        dir,
-                    ),
-                    sign_in::status(
-                        Tool {
-                            provider: Provider::Gitlab,
-                            name: "glab",
-                            program: &self.glab,
-                        },
-                        dir,
-                    ),
-                ];
-                *self.status_cache() = Some((now, rows.clone()));
+                let rows = self.read_status();
+                *kept = Some((Instant::now(), rows.clone()));
                 rows
             }
         };
+        drop(kept);
         if let Some(first) = first {
             providers.sort_by_key(|row| row.provider != first);
         }
         HostedReviewProviderStatusList { providers }
+    }
+
+    /// Runs `gh` and `glab` at the same time and returns their rows, GitHub first.
+    fn read_status(&self) -> Vec<HostedReviewProviderStatus> {
+        let gh = Tool {
+            provider: Provider::Github,
+            name: "gh",
+            program: &self.gh,
+        };
+        let glab = Tool {
+            provider: Provider::Gitlab,
+            name: "glab",
+            program: &self.glab,
+        };
+        std::thread::scope(|scope| {
+            let gitlab = scope.spawn(move || sign_in::status(glab));
+            let github = sign_in::status(gh);
+            let gitlab = gitlab.join().unwrap_or_else(|_| sign_in::panicked(glab));
+            vec![github, gitlab]
+        })
     }
 
     /// The provider of the primary remote of the repository at `dir`.

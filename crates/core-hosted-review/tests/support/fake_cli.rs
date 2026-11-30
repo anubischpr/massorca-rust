@@ -1,6 +1,6 @@
 //! The stand-in provider tool shared by `fake-gh` and `fake-glab`. It records its call, the names of the variables it
-//! sees and the body file of a create, then answers from scenario files in `.git/<folder>` of the directory it runs
-//! in: `<kind>.out` (stdout), `<kind>.stderr` (also printed to stderr), `<kind>.fail` with `<kind>.err` (exit 1 and
+//! sees and the body file of a create, then answers from scenario files (see [`run`] for where they are):
+//! `<kind>.out` (stdout), `<kind>.stderr` (also printed to stderr), `<kind>.fail` with `<kind>.err` (exit 1 and
 //! stderr), or `<kind>.auth` (exit 4, not logged in). `kind` is `list`, `create`, `auth` (`auth status`), `version`
 //! (`--version`) or `other`.
 
@@ -8,13 +8,24 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-/// Runs the stand-in, reading its scenario from `.git/<folder>`.
+/// Runs the stand-in. Its scenario is `<folder>-scenario` next to its own binary when a test copied it there (the
+/// status tests, whose commands run in a neutral folder with a cleared environment), otherwise `.git/<folder>` of the
+/// directory it runs in (the review tests).
 pub fn run(folder: &str) {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let dir = std::env::current_dir()
-        .unwrap_or_default()
-        .join(".git")
-        .join(folder);
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.parent()
+                .map(|parent| parent.join(format!("{folder}-scenario")))
+        })
+        .filter(|dir| dir.is_dir());
+    let dir = beside.unwrap_or_else(|| {
+        std::env::current_dir()
+            .unwrap_or_default()
+            .join(".git")
+            .join(folder)
+    });
     let kind = match (
         args.first().map(String::as_str),
         args.get(1).map(String::as_str),
@@ -30,6 +41,9 @@ pub fn run(folder: &str) {
         &format!("{kind} {}\n", args.join(" ")),
     );
     record_variable_names(&dir);
+    if let Ok(cwd) = std::env::current_dir() {
+        let _ = fs::write(dir.join("cwd.log"), cwd.to_string_lossy().as_bytes());
+    }
     if kind == "create" {
         copy_body_file(&dir, &args);
     }

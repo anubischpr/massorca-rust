@@ -11,10 +11,10 @@ use massorca_protocol::methods::hosted_review::{
     HostedReviewAccount, HostedReviewProgram, HostedReviewProviderStatus, HostedReviewSignedIn,
 };
 
-use crate::command::{self, Run};
-use crate::error::ReviewError;
+use crate::command::{self, Run, StatusFailure};
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+/// Per command; a settings screen waits for at most two of them, since `gh` and `glab` run side by side.
+const TIMEOUT: Duration = Duration::from_secs(10);
 /// The only arguments this module ever passes.
 pub(crate) const VERSION_ARGS: [&str; 1] = ["--version"];
 pub(crate) const STATUS_ARGS: [&str; 2] = ["auth", "status"];
@@ -50,17 +50,15 @@ pub(crate) struct Tool<'a> {
     pub(crate) program: &'a Path,
 }
 
-/// The tool's status, run in `dir`.
-pub(crate) fn status(tool: Tool<'_>, dir: &Path) -> HostedReviewProviderStatus {
-    let version = match command::run(tool.program, dir, &VERSION_ARGS, TIMEOUT) {
+/// The tool's status, run in the neutral temporary folder with the status environment of decision 0188.
+pub(crate) fn status(tool: Tool<'_>) -> HostedReviewProviderStatus {
+    let version = match command::run_status(tool.program, &VERSION_ARGS, TIMEOUT) {
         Ok(run) => version_of(&run),
-        Err(ReviewError::CliMissing) => return missing(tool),
-        Err(_) => return unanswered(tool, HostedReviewProgram::Unknown, None),
+        Err(failure) => return failed(tool, failure, HostedReviewProgram::Unknown, None),
     };
-    let run = match command::run(tool.program, dir, &STATUS_ARGS, TIMEOUT) {
+    let run = match command::run_status(tool.program, &STATUS_ARGS, TIMEOUT) {
         Ok(run) => run,
-        Err(ReviewError::CliMissing) => return missing(tool),
-        Err(_) => return unanswered(tool, HostedReviewProgram::Found, version),
+        Err(failure) => return failed(tool, failure, HostedReviewProgram::Found, version),
     };
     let report = parse(&run.stdout, &run.stderr);
     let signed_in = report.signed_in();
@@ -88,18 +86,38 @@ fn missing(tool: Tool<'_>) -> HostedReviewProviderStatus {
     }
 }
 
-fn unanswered(
+/// The row of a status read whose thread failed; nothing is known about the tool.
+pub(crate) fn panicked(tool: Tool<'_>) -> HostedReviewProviderStatus {
+    HostedReviewProviderStatus {
+        provider: tool.provider,
+        program: HostedReviewProgram::Unknown,
+        version: None,
+        signed_in: HostedReviewSignedIn::Unknown,
+        accounts: Vec::new(),
+        diagnostic: format!("{} status could not be read", tool.name),
+        unparsed_lines: None,
+    }
+}
+
+/// The row of a command that gave no output to read: missing, not started, or not answering.
+fn failed(
     tool: Tool<'_>,
+    failure: StatusFailure,
     program: HostedReviewProgram,
     version: Option<String>,
 ) -> HostedReviewProviderStatus {
+    let diagnostic = match failure {
+        StatusFailure::Missing => return missing(tool),
+        StatusFailure::NotStarted => format!("{} could not be started on this host", tool.name),
+        StatusFailure::Unanswered => format!("{} did not answer in time", tool.name),
+    };
     HostedReviewProviderStatus {
         provider: tool.provider,
         program,
         version,
         signed_in: HostedReviewSignedIn::Unknown,
         accounts: Vec::new(),
-        diagnostic: format!("{} did not answer in time", tool.name),
+        diagnostic,
         unparsed_lines: None,
     }
 }
@@ -317,21 +335,36 @@ fn unmarked(line: &str) -> &str {
     }
 }
 
-/// The line without terminal colour sequences (`ESC [ ... letter`).
+/// The line without terminal sequences: colour (`ESC [ ... letter`) and operating-system commands such as hyperlinks
+/// (`ESC ] ... BEL` or `ESC ] ... ESC \`), so a hyperlink's target never reaches the parser.
 fn without_escapes(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars();
+    let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            if chars.next() == Some('[') {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
                 for end in chars.by_ref() {
                     if end.is_ascii_alphabetic() {
                         break;
                     }
                 }
             }
-        } else {
-            out.push(c);
+            Some(']') => {
+                while let Some(end) = chars.next() {
+                    if end == '\u{7}' {
+                        break;
+                    }
+                    if end == '\u{1b}' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     out
@@ -426,6 +459,25 @@ mod tests {
             "",
         );
         assert_eq!(coloured.signed_in(), HostedReviewSignedIn::Yes);
+    }
+
+    #[test]
+    fn hyperlink_sequences_are_stripped_in_both_terminator_forms() {
+        let bel = parse(
+            "github.com\n  - Logged in to \u{1b}]8;;https://github.com/octo-user\u{7}github.com\u{1b}]8;;\u{7} account octo-user (keyring)\n",
+            "",
+        );
+        assert_eq!(bel.accounts[0].host, "github.com");
+        assert_eq!(bel.accounts[0].account.as_deref(), Some("octo-user"));
+        assert_eq!(bel.unparsed, 0, "{bel:?}");
+
+        let st = parse(
+            "\u{1b}]8;;https://gitlab.com\u{1b}\\gitlab.com\u{1b}]8;;\u{1b}\\\n  - Logged in to gitlab.com as octo-user\n",
+            "",
+        );
+        assert_eq!(st.accounts[0].host, "gitlab.com");
+        assert_eq!(st.unparsed, 0, "{st:?}");
+        assert!(!format!("{st:?}").contains("https"));
     }
 
     #[test]

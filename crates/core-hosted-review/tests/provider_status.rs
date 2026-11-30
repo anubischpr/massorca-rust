@@ -1,6 +1,6 @@
 //! The provider sign-in status (decision 0188) against fake `gh` and `glab` programs (`tests/support/fake_cli.rs`) in
-//! throwaway folders. The real tools, the network and the owner's login are never reached; each fake answers from files
-//! under `.git/fake-gh` or `.git/fake-glab` of the folder it runs in and records its calls there.
+//! throwaway folders. The real tools, the network and the owner's login are never reached; each test copies the fakes
+//! into its own folder, where they answer from files and record their calls.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,16 +17,29 @@ const FRAGMENT: &str = "gho_FAKEFRAGMENT";
 const GH_SIGNED_IN: &str = "github.com\n  \u{2713} Logged in to github.com account octo-user (keyring)\n  - Active account: true\n  - Git operations protocol: https\n  - Token: gho_FAKEFRAGMENT****\n  - Token scopes: 'read:org', 'repo'\n";
 const GLAB_SIGNED_IN: &str = "gitlab.com\n  \u{2713} Logged in to gitlab.com as octo-user (/placeholder/glab-cli/config.yml)\n  \u{2713} Token: glpat-FAKEFRAGMENT\n";
 
-/// A throwaway folder the fakes run in; it stands in for the host's working folder and home.
+/// A throwaway folder holding this test's copies of the fakes and their scenarios; it stands in for the host. The
+/// status commands run in the neutral temporary folder with a cleared environment, so each fake finds its scenario as
+/// `<name>-scenario` beside its own copy.
 struct Host {
     dir: tempfile::TempDir,
 }
 
+/// The fakes as cargo built them.
+fn built(tool: &str) -> &'static Path {
+    Path::new(match tool {
+        "fake-gh" => env!("CARGO_BIN_EXE_fake-gh"),
+        _ => env!("CARGO_BIN_EXE_fake-glab"),
+    })
+}
+
 impl Host {
     fn new() -> Self {
-        let dir = tempfile::tempdir().expect("a fake home");
-        for folder in ["fake-gh", "fake-glab"] {
-            fs::create_dir_all(dir.path().join(".git").join(folder)).expect("a scenario folder");
+        let dir = tempfile::tempdir().expect("a fake host folder");
+        for tool in ["fake-gh", "fake-glab"] {
+            let folder = dir.path().join(tool);
+            fs::create_dir_all(folder.join(format!("{tool}-scenario"))).expect("a scenario folder");
+            let name = built(tool).file_name().expect("the fake's file name");
+            fs::copy(built(tool), folder.join(name)).expect("copy the fake");
         }
         Self { dir }
     }
@@ -35,37 +48,45 @@ impl Host {
         self.dir.path()
     }
 
+    fn program(&self, tool: &str) -> PathBuf {
+        let name = built(tool).file_name().expect("the fake's file name");
+        self.path().join(tool).join(name)
+    }
+
+    fn gh(&self) -> PathBuf {
+        self.program("fake-gh")
+    }
+
+    fn glab(&self) -> PathBuf {
+        self.program("fake-glab")
+    }
+
     fn answer(&self, tool: &str, file: &str, contents: &str) {
         fs::write(self.scenario(tool).join(file), contents).expect("write an answer");
     }
 
     fn scenario(&self, tool: &str) -> PathBuf {
-        self.path().join(".git").join(tool)
+        self.path().join(tool).join(format!("{tool}-scenario"))
+    }
+
+    fn read(&self, tool: &str, file: &str) -> String {
+        fs::read_to_string(self.scenario(tool).join(file)).unwrap_or_default()
     }
 
     fn calls(&self, tool: &str) -> Vec<String> {
-        fs::read_to_string(self.scenario(tool).join("calls.log"))
-            .unwrap_or_default()
+        self.read(tool, "calls.log")
             .lines()
             .map(str::to_owned)
             .collect()
     }
 
     fn variable_names(&self, tool: &str) -> String {
-        fs::read_to_string(self.scenario(tool).join("env.log")).unwrap_or_default()
+        self.read(tool, "env.log")
     }
 
     fn missing_program(&self) -> PathBuf {
         self.path().join("no-such-tool")
     }
-}
-
-fn fake_gh() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_fake-gh"))
-}
-
-fn fake_glab() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_fake-glab"))
 }
 
 fn service(gh: PathBuf, glab: PathBuf) -> HostedReviews {
@@ -91,7 +112,7 @@ fn a_signed_in_gh_reports_its_version_account_and_scopes() {
     host.answer("fake-gh", "version.out", "gh version 2.40.0 (2023-12-07)\n");
     host.answer("fake-gh", "auth.out", GH_SIGNED_IN);
 
-    let list = service(fake_gh(), host.missing_program()).provider_status(host.path(), None);
+    let list = service(host.gh(), host.missing_program()).provider_status(None);
 
     let github = row(&list, Provider::Github);
     assert_eq!(github.program, HostedReviewProgram::Found);
@@ -123,7 +144,7 @@ fn a_signed_out_gh_says_how_to_sign_in() {
         "You are not logged into any GitHub hosts. To log in, run: gh auth login\n",
     );
 
-    let list = service(fake_gh(), host.missing_program()).provider_status(host.path(), None);
+    let list = service(host.gh(), host.missing_program()).provider_status(None);
 
     let github = row(&list, Provider::Github);
     assert_eq!(github.program, HostedReviewProgram::Found);
@@ -139,8 +160,7 @@ fn a_signed_out_gh_says_how_to_sign_in() {
 fn a_missing_gh_is_missing_and_says_so() {
     let host = Host::new();
 
-    let list =
-        service(host.missing_program(), host.missing_program()).provider_status(host.path(), None);
+    let list = service(host.missing_program(), host.missing_program()).provider_status(None);
 
     let github = row(&list, Provider::Github);
     assert_eq!(github.program, HostedReviewProgram::Missing);
@@ -159,7 +179,7 @@ fn a_present_glab_reports_its_sign_in_from_stderr() {
     host.answer("fake-glab", "version.out", "glab 1.36.0 (2024-01-01)\n");
     host.answer("fake-glab", "auth.stderr", GLAB_SIGNED_IN);
 
-    let list = service(host.missing_program(), fake_glab()).provider_status(host.path(), None);
+    let list = service(host.missing_program(), host.glab()).provider_status(None);
 
     let gitlab = row(&list, Provider::Gitlab);
     assert_eq!(gitlab.program, HostedReviewProgram::Found);
@@ -181,7 +201,7 @@ fn token_lines_and_login_file_paths_never_leave_the_host() {
     host.answer("fake-glab", "version.out", "glab 1.36.0\n");
     host.answer("fake-glab", "auth.stderr", GLAB_SIGNED_IN);
 
-    let list = service(fake_gh(), fake_glab()).provider_status(host.path(), None);
+    let list = service(host.gh(), host.glab()).provider_status(None);
 
     let text = wire(&list);
     for secret in [
@@ -205,7 +225,7 @@ fn only_version_and_auth_status_are_run_never_a_login_or_a_token_command() {
     host.answer("fake-gh", "auth.out", GH_SIGNED_IN);
     host.answer("fake-glab", "auth.stderr", GLAB_SIGNED_IN);
 
-    service(fake_gh(), fake_glab()).provider_status(host.path(), None);
+    service(host.gh(), host.glab()).provider_status(None);
 
     for tool in ["fake-gh", "fake-glab"] {
         assert_eq!(
@@ -222,7 +242,7 @@ fn the_token_variables_are_not_passed_and_prompts_are_off() {
     host.answer("fake-gh", "auth.out", GH_SIGNED_IN);
     host.answer("fake-glab", "auth.stderr", GLAB_SIGNED_IN);
 
-    service(fake_gh(), fake_glab()).provider_status(host.path(), None);
+    service(host.gh(), host.glab()).provider_status(None);
 
     for tool in ["fake-gh", "fake-glab"] {
         let names = host.variable_names(tool);
@@ -241,6 +261,12 @@ fn the_token_variables_are_not_passed_and_prompts_are_off() {
             );
         }
         assert!(names.lines().any(|name| name == "NO_PROMPT"), "{names}");
+        assert!(names.lines().any(|name| name == "NO_COLOR"), "{names}");
+        // The test process has cargo's variables; none is on the allowlist, so none may reach the tool.
+        assert!(
+            !names.lines().any(|name| name.starts_with("CARGO")),
+            "an inherited variable outside the allowlist reached {tool}: {names}"
+        );
         assert!(
             names.lines().any(|name| name == "GH_PROMPT_DISABLED"),
             "{names}"
@@ -257,7 +283,7 @@ fn output_of_an_unknown_shape_is_unknown_with_a_line_count_and_no_text() {
         "Brand new layout\nsecond line here\n",
     );
 
-    let list = service(fake_gh(), host.missing_program()).provider_status(host.path(), None);
+    let list = service(host.gh(), host.missing_program()).provider_status(None);
 
     let github = row(&list, Provider::Github);
     assert_eq!(github.signed_in, HostedReviewSignedIn::Unknown);
@@ -274,13 +300,13 @@ fn output_of_an_unknown_shape_is_unknown_with_a_line_count_and_no_text() {
 fn the_status_is_kept_for_its_lifetime_and_a_zero_lifetime_asks_every_time() {
     let host = Host::new();
     host.answer("fake-gh", "auth.out", GH_SIGNED_IN);
-    let kept = HostedReviews::new(fake_gh()).with_glab(host.missing_program());
-    kept.provider_status(host.path(), None);
-    kept.provider_status(host.path(), None);
+    let kept = HostedReviews::new(host.gh()).with_glab(host.missing_program());
+    kept.provider_status(None);
+    kept.provider_status(None);
     assert_eq!(host.calls("fake-gh").len(), 2, "one version and one status");
 
-    let fresh = service(fake_gh(), host.missing_program());
-    fresh.provider_status(host.path(), None);
+    let fresh = service(host.gh(), host.missing_program());
+    fresh.provider_status(None);
     assert_eq!(host.calls("fake-gh").len(), 4);
 }
 
@@ -289,11 +315,11 @@ fn the_workspace_provider_comes_first() {
     let host = Host::new();
     let service = HostedReviews::new(host.missing_program()).with_glab(host.missing_program());
 
-    let list = service.provider_status(host.path(), Some(Provider::Gitlab));
+    let list = service.provider_status(Some(Provider::Gitlab));
     assert_eq!(list.providers[0].provider, Provider::Gitlab);
     assert_eq!(list.providers[1].provider, Provider::Github);
 
-    let list = service.provider_status(host.path(), Some(Provider::Github));
+    let list = service.provider_status(Some(Provider::Github));
     assert_eq!(list.providers[0].provider, Provider::Github);
 }
 
@@ -307,5 +333,52 @@ fn the_fake_glab_is_built_only_with_the_test_support_feature() {
     assert!(
         glab.contains("required-features = [\"test-support\"]"),
         "the fake glab must not ship in a normal build"
+    );
+}
+
+#[test]
+fn the_tools_run_in_the_neutral_temporary_folder() {
+    let host = Host::new();
+    host.answer("fake-gh", "auth.out", GH_SIGNED_IN);
+
+    service(host.gh(), host.missing_program()).provider_status(None);
+
+    let ran_in = PathBuf::from(host.read("fake-gh", "cwd.log"));
+    let temp = std::env::temp_dir();
+    assert_eq!(
+        fs::canonicalize(&ran_in).expect("the folder it ran in"),
+        fs::canonicalize(&temp).expect("the temporary folder")
+    );
+}
+
+#[test]
+fn a_program_that_cannot_start_says_so_and_not_that_it_timed_out() {
+    let host = Host::new();
+    // The file exists but is not a program: not executable on Unix, not a valid image on Windows.
+    let not_a_program = host.path().join("not-a-program.exe");
+    fs::write(&not_a_program, "plain text").expect("write the file");
+    let list = service(not_a_program, host.missing_program()).provider_status(None);
+
+    let github = row(&list, Provider::Github);
+    assert_eq!(github.signed_in, HostedReviewSignedIn::Unknown);
+    assert_eq!(github.diagnostic, "gh could not be started on this host");
+}
+
+#[test]
+fn concurrent_callers_share_one_refresh() {
+    let host = Host::new();
+    host.answer("fake-gh", "auth.out", GH_SIGNED_IN);
+    let service = HostedReviews::new(host.gh()).with_glab(host.missing_program());
+
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| service.provider_status(None));
+        }
+    });
+
+    assert_eq!(
+        host.calls("fake-gh"),
+        ["version --version", "auth auth status"],
+        "one refresh for every caller"
     );
 }
