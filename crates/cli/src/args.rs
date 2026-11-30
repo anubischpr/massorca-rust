@@ -145,7 +145,8 @@ pub enum Commands {
         #[command(subcommand)]
         command: crate::git::GitCommand,
     },
-    /// Shows the pull or merge request of a workspace's branch, creates one, and says whether one can be created (decision 0186).
+    /// Shows the pull or merge request of a workspace's branch, creates one, says whether one can be created (decision
+    /// 0186), and shows whether the host's gh and glab are signed in (decision 0188).
     Review {
         #[command(subcommand)]
         command: crate::review::ReviewCommand,
