@@ -272,7 +272,7 @@ const HANDLER: &[(&str, &str)] = &[
     ),
     (
         "task.stop",
-        "the handler checks where the task runs, as task.start (require_task_place_in_scope)",
+        "the handler checks where the task's session runs, else where the task runs (require_task_run_in_scope)",
     ),
     (
         "task.update",

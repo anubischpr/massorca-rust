@@ -188,6 +188,29 @@ pub(crate) fn require_task_place_in_scope(
     require_board_place_in_scope(principal, method, &place)
 }
 
+/// Refuses an agent run stopping `task` outside its scope (decision 0191, G-f): where its session runs, `running_in`,
+/// as the run guard locates a started task, else where the task would run ([`require_task_place_in_scope`]). A link
+/// repointed after the start does not move the run.
+pub(crate) fn require_task_run_in_scope(
+    store: &Store,
+    principal: &Principal,
+    method: &str,
+    task: &TaskRow,
+    running_in: Option<&str>,
+) -> Result<(), ErrorBody> {
+    let Some(workspace) = running_in else {
+        return require_task_place_in_scope(store, principal, method, task);
+    };
+    if principal.run().is_none() {
+        return Ok(());
+    }
+    let project = store
+        .get_workspace(workspace)
+        .map_err(store_error)?
+        .map(|row| row.project_id);
+    require_run_scope(principal, method, Some(workspace), project.as_deref())
+}
+
 /// Refuses an agent run Board work at `place` outside its scope (decision 0191). Other principals pass.
 pub(crate) fn require_board_place_in_scope(
     principal: &Principal,
@@ -460,5 +483,33 @@ mod scope_tests {
         assert!(stop(&in_app, &in_linked).is_ok());
         assert!(stop(&in_app, &in_its_folder).is_err());
         assert!(stop(&Principal::Owner, &in_linked).is_ok());
+    }
+
+    /// `task.stop` reads where the task's session runs, so a link repointed after the start neither hides the run from a
+    /// run of its project nor hands it to a run of the new one; with no session it reads the task's place (G-f, N1).
+    #[test]
+    fn a_run_stops_a_task_where_its_session_runs() {
+        let store = board();
+        project(&store, "other");
+        workspace(&store, "other-wt", "other");
+        let started = task(&store, "a", Some("linked"), Some("worker"));
+        let mut linked = store.get_team_project("linked").unwrap().unwrap();
+        linked.source_project_id = Some("other".to_owned());
+        assert!(store.update_team_project(&linked).unwrap());
+        let in_app = run("app-run", "app-wt", "app", false);
+        let in_other = run("other-run", "other-wt", "other", false);
+        let stop = |principal: &Principal, running_in: Option<&str>| {
+            require_task_run_in_scope(&store, principal, "task.stop", &started, running_in)
+        };
+
+        assert!(stop(&in_app, Some("app-wt")).is_ok());
+        assert_eq!(
+            stop(&in_other, Some("app-wt")).unwrap_err().code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+        // With no session found, the task's place decides: now project other.
+        assert!(stop(&in_other, None).is_ok());
+        assert!(stop(&in_app, None).is_err());
+        assert!(stop(&Principal::Owner, Some("app-wt")).is_ok());
     }
 }
