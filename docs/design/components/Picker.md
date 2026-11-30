@@ -8,17 +8,20 @@ Inventory IDs: X-PK-01 (both platforms). Absorbs D-WS-14 base ref and parent pic
 
 ## Anatomy
 
-- Trigger: a field-shaped button, as Select (height `size.control.default`, `surface.sunken`, `border.strong`, radius `radius.md`). Shows the current value; placeholder names the choice ("Choose a branch").
+- Trigger: a borderless button in the placement bar (Composer.md: icon, label, chevron), or in forms a field-shaped button, as Select (height `size.control.default`, `surface.sunken`, `border.strong`, radius `radius.md`). Shows the current value; placeholder names the choice ("Choose a branch").
 - Panel: on desktop an anchored Popover (`surface.overlay`, `border.default`, `radius.lg`, `shadow.e2`, width `layout.picker.width`, 320 px); on Android a Sheet.
 - Search: SearchField at the top of the panel, focused on open.
 - Body: a list of rows (ListRow, compact). Groups have an overline header (for example RECENT, ALL BRANCHES). Folder mode shows breadcrumbs in `mono-sm` and a parent row ".." at the top.
 - Footer (optional): one ghost button for an action outside the list, for example "Browse folders" or "Create branch" with the typed name.
+- None row (optional, A112): a fixed first row for choosing nothing, such as "No project" (folder icon struck through) or "No parent". It shows above the groups with no group header, followed by a `border.subtle` divider; it stays while the query is empty or matches its label, and it takes the check when nothing is chosen.
+- Row note (optional, A112): one line in `caption` `text.tertiary` after the row title, truncated first: a path ("~/code/massorca-rust", middle-truncated), a state ("default", "current", "in use by 2 sessions") or a disabled row's reason ("Not on this host"). A disabled row keeps its note readable and names its reason in the tooltip too.
+- Footer actions (A112): the footer holds at most two ghost buttons, the browse action first: "Browse folders…" switches the same panel to folder mode in place (breadcrumbs, ".." row), and Escape or the breadcrumb root goes back to the list. A second action adds an item: "Add a project…" (opens the Add project dialog), "Create branch "{name}"".
 
 ## Variants and sizes
 
 | Variant | Use |
 |---|---|
-| list | branches, base refs, accounts, parent workspaces |
+| list | hosts, projects, worktrees, branches, base refs, accounts, parent workspaces (A112: the placement bar and every form use this, not a Menu or a Select) |
 | folder | remote or local folder browser (D-HO-09, folder selection) |
 | create-capable | list plus "Create branch "name"" as the first row when no match exists |
 
@@ -66,7 +69,8 @@ Panel width `layout.picker.width` (320 px) on desktop, the trigger's width if la
 
 ## Copy
 
-- Trigger placeholder names the choice: "Choose a base branch", "Choose a parent workspace".
+- Trigger placeholder names the choice: "Choose a base branch", "Choose a parent workspace", "Choose a project".
+- None rows: "No project", "No parent", "No base branch". Footer actions: "Browse folders…", "Add a project…", "Create branch "{name}"".
 - Create row: "Create branch "{name}"".
 - Empty folder: "This folder is empty". Empty list: "No branches match "{query}"".
 - Error: "Could not load branches. Retry" with Retry as the action.

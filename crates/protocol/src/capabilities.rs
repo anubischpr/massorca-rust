@@ -101,6 +101,10 @@ pub const GIT_PROJECT_BRANCHES: &str = "git-project-branches/1";
 pub const GIT_REMOTE_IDENTITY: &str = "git-remote-identity/1";
 /// `git.rebase_base`: rebasing a worktree's branch onto its base branch (decision 0181).
 pub const GIT_REBASE_BASE: &str = "git-rebase-base/1";
+/// The hosted review methods (`hosted_review.*`): a branch's pull or merge request, creating one, and whether one can be created (decision 0186).
+pub const HOSTED_REVIEW: &str = "hosted-review/1";
+/// `hosted_review.provider_status`: the sign-in status of the host's `gh` and `glab`, read-only (decision 0188).
+pub const HOSTED_REVIEW_STATUS: &str = "hosted-review-status/1";
 /// The secret vault (`secret.*`, decision 0071).
 pub const SECRETS: &str = "secrets/1";
 /// Bot Teams methods (`team.*`, `task.*`) and the `team.changed` and `task.changed` topics (decision 0072).
@@ -152,6 +156,8 @@ pub const HOST: &str = "host/1";
 pub const SELF_UPDATE: &str = "self-update/1";
 /// Port forwards to loopback ports on the host (`host.forward*`, decision 0131): needs `binary-frames/1` too.
 pub const PORT_FORWARD: &str = "port-forward/1";
+/// A workspace's files, read-only and held inside its root (`file.list`, `file.read`, decision 0136).
+pub const FILES: &str = "files/1";
 /// The command table: `commands.describe`, which lists every command with its method, permission and parameters.
 pub const COMMANDS: &str = "commands/1";
 /// Scheduled automation definitions (`automation.*`, decision 0123). Not offered by a service that predates them.
@@ -168,6 +174,9 @@ pub const AUTOMATION_LAUNCH: &str = "automation-launch/1";
 /// Automation owners (AUTO-08): `owner` on each automation, `orphan_count` on the list, and `expected_owner` on
 /// `automation.update` and `automation.run_now`, refused with a typed conflict when it is not the owner now.
 pub const AUTOMATION_OWNERS: &str = "automation-owners/1";
+/// `expected_owner` on `automation.enable`, `automation.disable` and `automation.rm`, checked inside the write, and no
+/// enable of an orphan (AUTO-08). A host with only `automation-owners/1` ignores the field.
+pub const AUTOMATION_OWNER_FENCE: &str = "automation-owner-fence/1";
 /// Messages between the bots of a delegation (`team.message_send`, `team.message_reply`, `team.inbox`, decision 0129).
 pub const TEAM_MESSAGES: &str = "team-messages/1";
 /// Orchestration Runs and their tasks (`orchestration.*`, CLI-12, decision 0190), apart from the Bot Teams Board. A CLI
