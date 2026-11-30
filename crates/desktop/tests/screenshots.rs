@@ -327,7 +327,9 @@ fn hist02_fixture_screenshots() -> anyhow::Result<()> {
 
 /// Hovers the sample session row under the unreachable host, so its tooltip is up (A101).
 fn hist02_tooltip(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
-    hover(cx, window, UNREACHABLE_SESSION_ROW)
+    hover(cx, window, UNREACHABLE_SESSION_ROW)?;
+    cx.advance_clock(massorca_ui::tokens::DURATION_TOOLTIP_DELAY);
+    support::draw(cx, window)
 }
 
 /// Opens the Project sidebar on its Sessions tab, then draws it (D-AG-22).
