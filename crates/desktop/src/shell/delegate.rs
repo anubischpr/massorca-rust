@@ -4,15 +4,18 @@
 //! with the child it already made. A refusal keeps the form and its input, shows its reason, and leaves Delegate on.
 
 use gpui::{
-    AnyElement, App, Context, Entity, Focusable, Subscription, WeakEntity, Window, div, prelude::*,
-    px,
+    AnyElement, App, Context, Entity, Focusable, SharedString, Subscription, WeakEntity, Window,
+    div, prelude::*, px,
 };
 use massorca_protocol::methods::agents::AgentDelegated;
 use massorca_ui::components::dialog::{Dialog, DialogWidth};
 use massorca_ui::components::kbd::Kbd;
+use massorca_ui::components::model_picker::{
+    AgentAvailability, AgentOption, Choice, ModelList, ModelPicker, ModelPickerEvent,
+    PickerState as AgentPickerState,
+};
 use massorca_ui::components::picker::{PickerEvent, PickerItem, PickerState, PickerView};
 use massorca_ui::components::popover::OverlayLayer;
-use massorca_ui::components::select::{SelectEvent, SelectView};
 use massorca_ui::components::switch::Switch;
 use massorca_ui::components::text_editing::text_area::{TextArea, TextAreaEvent, TextAreaKey};
 use massorca_ui::components::text_field::{TextField, TextFieldEvent};
@@ -24,11 +27,18 @@ use massorca_ui::{ActiveTheme, TextStyled};
 
 use super::Shell;
 use crate::model::agent_delegate::{
-    DelegateDraft, NO_KIND, PlacementNotice, SessionDelegation, delegate_params, delegation_of,
-    form_notice, new_request_id, same_workspace_offered, starting_kind,
+    DelegateDraft, PlacementNotice, SessionDelegation, delegate_params, delegation_of, form_notice,
+    new_request_id, same_workspace_offered, starting_kind,
 };
 use crate::model::agent_kinds::{KindChoice, session_kind_choices};
+use crate::model::agent_sessions::agent_of_kind;
 use crate::service::Refusal;
+use crate::shell::rail::agent_kind;
+
+/// The unset choice the Agent field offers: the child runs on the agent's default model, which the form sends.
+const DEFAULT_MODEL: &str = "Default model";
+/// The Agent field's tooltip: the agent the child starts on.
+const FIELD_TOOLTIP: &str = "The agent the child starts on";
 
 /// The delegate form on screen: its fields, the agents it offers, and what its last submit got.
 #[derive(Debug)]
@@ -40,7 +50,8 @@ pub(super) struct DelegateForm {
     pub(super) title: Entity<TextField>,
     /// The agents the form offers: the ones turned on and detected here, in the order the service lists them.
     pub(super) kinds: Vec<KindChoice>,
-    kind_select: Entity<SelectView>,
+    /// The Agent field: the shared model picker, which names the agent alone (see [`agent_picker`]).
+    picker: Entity<ModelPicker>,
     /// The index into `kinds` of the agent the child starts on: the parent's, or the one the person picked.
     pub(super) kind: Option<usize>,
     /// The delegation the session declares, or `None` while no session declares one.
@@ -171,18 +182,21 @@ impl Shell {
             cx,
         );
         let starting = starting_kind(&kinds, &parent_kind);
-        let kind_select = cx.new(|cx| {
-            SelectView::new(kinds.iter().map(|kind| kind.name.clone()), cx)
-                .label("Agent")
-                .selected(starting)
-                .empty_text(NO_KIND)
+        let picker_state = agent_picker(&kinds, starting);
+        let picker = cx.new(|cx| {
+            ModelPicker::new(picker_state, cx)
+                .field_style()
                 .layer(OverlayLayer::Dialog)
         });
-        let kind_events = cx.subscribe_in(
-            &kind_select,
+        let picker_events = cx.subscribe_in(
+            &picker,
             window,
-            |shell, _, event: &SelectEvent, _, cx| match event {
-                SelectEvent::Changed(index) => shell.set_delegate_kind(*index, cx),
+            |shell, picker, event: &ModelPickerEvent, _, cx| {
+                let ModelPickerEvent::Changed(_) = event;
+                let index = picker.read(cx).state().current_agent();
+                if let Some(index) = index {
+                    shell.set_delegate_kind(index, cx);
+                }
             },
         );
         let placement = cx.new(|cx| {
@@ -216,7 +230,7 @@ impl Shell {
             name,
             title,
             kinds,
-            kind_select,
+            picker,
             kind: starting,
             delegation,
             read_only: false,
@@ -230,7 +244,7 @@ impl Shell {
                 prompt_events,
                 name_events,
                 title_events,
-                kind_events,
+                picker_events,
                 placement_events,
             ],
         });
@@ -396,7 +410,7 @@ fn form_view(form: &DelegateForm, weak: &WeakEntity<Shell>, cx: &App) -> AnyElem
         .gap(px(SPACE_3))
         .children(form.notice().map(|notice| notice_view(&notice, cx)))
         .child(prompt_view(form, cx))
-        .child(form.kind_select.clone())
+        .child(agent_field(form, cx))
         .child(form.name.clone())
         .child(form.title.clone())
         .children(placement)
@@ -469,6 +483,57 @@ fn notice_view(notice: &PlacementNotice, cx: &App) -> AnyElement {
         .text_color(p.text.secondary)
         .child(notice.text.clone())
         .into_any_element()
+}
+
+/// The Agent field: its label over the shared model picker's field trigger, as the Add bot form draws its picker.
+fn agent_field(form: &DelegateForm, cx: &App) -> AnyElement {
+    let p = cx.theme().palette;
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1))
+        .child(
+            div()
+                .text_style(TYPE_LABEL)
+                .text_color(p.text.secondary)
+                .child("Agent"),
+        )
+        .child(form.picker.clone())
+        .into_any_element()
+}
+
+/// The picker the Agent field opens. It names the agent alone, since `agent.delegate` takes no model yet: each agent
+/// offers its default model, and the chosen agent is what the form sends. The form starts on the parent's agent.
+fn agent_picker(kinds: &[KindChoice], starting: Option<usize>) -> AgentPickerState {
+    let agents: Vec<AgentOption> = kinds
+        .iter()
+        .map(|choice| AgentOption {
+            kind: agent_kind(agent_of_kind(&choice.id)),
+            availability: AgentAvailability::Ready,
+            list: ModelList::Loaded,
+            models: Vec::new(),
+            brand: None,
+            listing_reason: None,
+        })
+        .collect();
+    let mut state = AgentPickerState::new(
+        agents,
+        Choice {
+            model: SharedString::default(),
+            effort: None,
+            fast: false,
+        },
+    )
+    .with_unset(DEFAULT_MODEL.into())
+    .without_fast()
+    .with_tooltip(FIELD_TOOLTIP.into());
+    if kinds.is_empty() {
+        state.set_no_agents_installed(true);
+    }
+    if let Some(index) = starting {
+        state.choose_unset(index);
+    }
+    state
 }
 
 /// The prompt: its label, the multi-line editor in a field outline, and how to add a line and send.

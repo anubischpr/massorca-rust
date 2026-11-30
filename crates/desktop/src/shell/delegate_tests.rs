@@ -7,6 +7,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{AgentDelegated, AgentSession, PackageState};
 use massorca_ui::components::picker::PickerEvent;
+use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::text_field::TextField;
 
 use super::delegate::DelegateForm;
@@ -306,6 +307,61 @@ fn choosing_this_worktree_in_the_placement_picker_sends_the_pick(cx: &mut TestAp
         (params.same_workspace, params.read_only, params.name),
         (true, false, None)
     );
+}
+
+#[gpui::test]
+fn the_agent_field_starts_on_the_parents_agent_on_its_default_model(cx: &mut TestAppContext) {
+    let (rig, cx) = with_running_session(cx);
+    open_form(&rig, cx);
+    let picker = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .delegate
+            .as_ref()
+            .expect("the form is open")
+            .picker
+            .clone()
+    });
+    picker.read_with(cx, |picker, _| {
+        let state = picker.state();
+        assert!(
+            state.is_unset(),
+            "no model is chosen, so the default one runs"
+        );
+        assert_eq!(state.current_agent(), Some(0), "the parent's agent starts");
+    });
+}
+
+#[gpui::test]
+fn the_agent_field_opens_the_picker_on_the_dialog_layer_and_sends_the_chosen_agent(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = with_running_session(cx);
+    open_form(&rig, cx);
+    type_prompt(&rig, cx, "Fix the parser");
+    click(cx, "model-picker-trigger");
+    draw(cx);
+    let picker = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .delegate
+            .as_ref()
+            .expect("the form is open")
+            .picker
+            .clone()
+    });
+    assert_eq!(
+        picker.read_with(cx, |picker, _| (picker.is_open(), picker.overlay_layer())),
+        (true, OverlayLayer::Dialog)
+    );
+    click(cx, "rail-codex");
+    draw(cx);
+    click(cx, "model-picker-unset");
+    draw(cx);
+    click(cx, "dialog-action");
+
+    let Some(Command::Delegate { params, .. }) = rig.script.next() else {
+        panic!("an agent.delegate call was expected");
+    };
+    assert_eq!(params.kind.as_deref(), Some("codex"));
 }
 
 #[gpui::test]
