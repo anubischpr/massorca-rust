@@ -1,10 +1,9 @@
-//! The orchestration command table: Runs, their tasks, request receipts and reset (CLI-12, decision 0190). The retired
+//! The orchestration commands: Runs, their tasks, request receipts and reset (CLI-12, decision 0190). The retired
 //! `coordinator-start` and `coordinator-stop` make no request, so they have no descriptor.
 
 use serde_json::{Value, json};
 
-use super::CommandDescriptor;
-use super::core_table::{command, no_args};
+use crate::commands::{CommandDescriptor, command, no_args};
 
 const STATUSES: [&str; 6] = [
     "pending",
@@ -19,7 +18,7 @@ fn object(required: &[&str], properties: Value) -> Value {
     json!({ "type": "object", "required": required, "properties": properties })
 }
 
-pub(super) fn orchestration_commands() -> Vec<CommandDescriptor> {
+pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
     let text = json!({ "type": "string" });
     vec![
         command(

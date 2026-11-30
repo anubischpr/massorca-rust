@@ -5,6 +5,8 @@
 //! the fence of a run or an edit (AUTO-08) are under capability `automation-owners/1`; the fence of an enable, a
 //! disable or a removal under `automation-owner-fence/1`.
 
+pub(super) mod commands;
+
 mod calls;
 mod completion;
 mod definition;

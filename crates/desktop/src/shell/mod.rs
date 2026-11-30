@@ -56,7 +56,7 @@ mod teams;
 mod title_bar;
 mod tooltip;
 mod transcript_rows;
-mod usage_sidebar;
+mod usage_popover;
 mod work_panel;
 mod workspace_dialog_views;
 mod workspace_dialogs;
