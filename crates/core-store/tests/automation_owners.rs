@@ -295,3 +295,164 @@ fn an_edit_with_a_revision_is_written_only_while_the_revision_holds() {
         "Renamed"
     );
 }
+
+#[test]
+fn an_owned_write_is_refused_on_an_orphan_even_at_its_revision() {
+    let store = Store::open_in_memory().unwrap();
+    let row = automation(None, "Morning PRs");
+    store.insert_automation(&row).unwrap();
+    store
+        .set_automation_owner(&row.id, &ssh("build-box", None))
+        .unwrap();
+    let revision = store.automation_owner(&row.id).unwrap().unwrap().revision;
+    let disabled = AutomationRow {
+        enabled: false,
+        ..row.clone()
+    };
+    assert!(
+        !store
+            .update_automation_definition_owned_at(&row, revision)
+            .unwrap(),
+        "an orphan is never written as owned"
+    );
+    assert!(
+        store
+            .update_automation_definition_at_revision(&disabled, revision)
+            .unwrap(),
+        "a write that needs only the revision still goes through"
+    );
+    store
+        .set_automation_owner(&row.id, &OwnerHost::ThisHost)
+        .unwrap();
+    let owned = store.automation_owner(&row.id).unwrap().unwrap().revision;
+    assert!(
+        !store
+            .update_automation_definition_owned_at(&row, revision)
+            .unwrap()
+    );
+    assert!(
+        store
+            .update_automation_definition_owned_at(&row, owned)
+            .unwrap()
+    );
+    assert!(store.get_automation(&row.id).unwrap().unwrap().enabled);
+}
+
+#[test]
+fn a_delete_with_a_revision_removes_only_while_the_revision_holds() {
+    let store = Store::open_in_memory().unwrap();
+    let row = automation(None, "Morning PRs");
+    store.insert_automation(&row).unwrap();
+    assert!(!store.delete_automation_at_revision(&row.id, 2).unwrap());
+    assert!(store.get_automation(&row.id).unwrap().is_some());
+    assert!(store.delete_automation_at_revision(&row.id, 1).unwrap());
+    assert!(store.get_automation(&row.id).unwrap().is_none());
+    assert!(store.automation_owner(&row.id).unwrap().is_none());
+}
+
+#[test]
+fn a_claim_at_a_revision_holds_only_while_the_revision_does() {
+    let store = Store::open_in_memory().unwrap();
+    let row = automation(None, "Morning PRs");
+    store.insert_automation(&row).unwrap();
+    let run = || massorca_core_store::AutomationRunRow {
+        id: new_id(),
+        automation_id: row.id.clone(),
+        trigger: "schedule".to_owned(),
+        scheduled_for: 1_000,
+        occurrences: 1,
+        state: "dispatching".to_owned(),
+        created_at: 1_000,
+        ..Default::default()
+    };
+    assert!(
+        !store
+            .claim_automation_runs_at_revision(&row.id, 1_000, Some(2_000), None, &mut [run()], 2)
+            .unwrap(),
+        "stale revision"
+    );
+    assert_eq!(
+        store.get_automation(&row.id).unwrap().unwrap().next_run_at,
+        Some(1_000)
+    );
+    assert!(
+        store
+            .claim_automation_runs_at_revision(&row.id, 1_000, Some(2_000), None, &mut [run()], 1)
+            .unwrap()
+    );
+    assert_eq!(
+        store.list_automation_runs(&row.id, 10, None).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn a_run_claim_at_a_revision_records_no_intent_once_the_owner_moved() {
+    let store = Store::open_in_memory().unwrap();
+    let row = automation(None, "Morning PRs");
+    store.insert_automation(&row).unwrap();
+    let mut run = massorca_core_store::AutomationRunRow {
+        id: new_id(),
+        automation_id: row.id.clone(),
+        trigger: "manual".to_owned(),
+        scheduled_for: 1_000,
+        occurrences: 1,
+        state: "dispatching".to_owned(),
+        created_at: 1_000,
+        ..Default::default()
+    };
+    store.insert_automation_run(&mut run, None).unwrap();
+    store
+        .set_automation_owner(&row.id, &ssh("build-box", None))
+        .unwrap();
+    store
+        .set_automation_owner(&row.id, &OwnerHost::ThisHost)
+        .unwrap();
+
+    assert!(
+        !store
+            .claim_automation_run_at_revision(&run.id, None, "w1", None, Some("s0"), 1)
+            .unwrap(),
+        "the owner moved from revision 1"
+    );
+    let stored = store.get_automation_run(&run.id).unwrap().unwrap();
+    assert_eq!(stored.workspace_id, None, "no intent was recorded");
+    assert_eq!(stored.fallback_from_session, None);
+    assert!(
+        store
+            .claim_automation_run_at_revision(&run.id, None, "w1", None, None, 3)
+            .unwrap()
+    );
+}
+
+#[test]
+fn a_failed_run_keeps_the_workspace_it_was_placed_in() {
+    let store = Store::open_in_memory().unwrap();
+    let row = automation(None, "Morning PRs");
+    store.insert_automation(&row).unwrap();
+    let mut run = massorca_core_store::AutomationRunRow {
+        id: new_id(),
+        automation_id: row.id.clone(),
+        trigger: "manual".to_owned(),
+        scheduled_for: 1_000,
+        occurrences: 1,
+        state: "dispatching".to_owned(),
+        created_at: 1_000,
+        ..Default::default()
+    };
+    store.insert_automation_run(&mut run, None).unwrap();
+    assert!(
+        store
+            .fail_automation_run_in(
+                &run.id,
+                "automation.owner_changed",
+                "moved",
+                Some("ws-9"),
+                2_000
+            )
+            .unwrap()
+    );
+    let stored = store.get_automation_run(&run.id).unwrap().unwrap();
+    assert_eq!(stored.state, "dispatch_failed");
+    assert_eq!(stored.workspace_id.as_deref(), Some("ws-9"));
+}

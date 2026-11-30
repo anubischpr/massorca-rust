@@ -2,7 +2,7 @@
 
 Status: proposal for the owner to validate, 2026-11-12 (written overnight, without questions to the owner).
 
-This is the short list to read first. It lists only the features proposed for the first version: **190 of 542**, one line each, grouped by domain. Everything else is "later" or "drop" in the [README summary table](README.md#summary-table), with a reason per row. The inventory describes **pv96** (commit `d3c6311a531`, `custom/integration` plus 852 unmerged commits).
+This is the short list to read first. It lists only the features proposed for the first version: **190 of 545**, one line each, grouped by domain. Everything else is "later" or "drop" in the [README summary table](README.md#summary-table), with a reason per row. The inventory describes **pv96** (commit `d3c6311a531`, `custom/integration` plus 852 unmerged commits).
 
 How to read a line: **ID** feature name: what the user gets. `size` (S = days, M = 1-2 weeks, L = several weeks, XL = months). *(owner direction)* means the owner's design decisions put it here; *(pv96)* means the pv96 delta added or changed it. The full description is in the domain document named in each heading.
 
@@ -231,7 +231,7 @@ The three XL items are the structured chat platform (AG-15), the Claude chat ada
 
 - **PLAT-01** Installable builds per OS: Installs Orca from a Windows setup, a macOS disk image or zip, or a Linux AppImage, deb or rpm. `L`
 - **PLAT-07** Single instance and profile lock: A second launch focuses the running window, and only one local core runs per profile. `S`
-- **PLAT-08** Startup preflight and tool detection: Shows whether git, forge CLIs, shells and agent CLIs are installed before work starts. `M`
+- **PLAT-08** Startup preflight and tool detection: Shows whether git, the GitHub and GitLab CLIs (installed and signed in), shells and agent CLIs are installed before work starts. `M`
 - **PLAT-10** Main window lifecycle and close confirmation: Closing asks before discarding unsaved files or running sessions, and the core keeps running; the window has no title bar and its controls sit on the session bar. `M` *(pv96)*
 - **PLAT-14** Safe quit and durable state writes: Quit finishes within a bound, and state files survive a power loss. `M`
 - **PLAT-18** Local trace log and redaction: Redacted local log files for debugging, with nothing sent anywhere. `S`
