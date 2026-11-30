@@ -36,6 +36,7 @@ pub mod project;
 pub mod project_icon;
 pub mod qr;
 pub mod readiness;
+pub mod review;
 pub mod secret;
 pub mod secret_input;
 pub mod server_status;
