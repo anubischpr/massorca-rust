@@ -7,6 +7,7 @@ use clap::{ArgAction, Args, Parser, Subcommand};
 
 use crate::agent::AgentCommand;
 use crate::extension::ExtensionCommand;
+use crate::history::{HistoryListArgs, HistoryShowArgs};
 use crate::marketplace::MarketplaceCommand;
 use crate::skills::SkillCommand;
 use crate::task::TaskCommand;
@@ -128,6 +129,12 @@ pub enum Commands {
     },
     /// Shows each agent account's usage and limits, read on the host that runs the agents. Works with --host.
     Usage(UsageArgs),
+    /// Lists the Claude Code and Codex conversations this host kept, or shows one page of a conversation's messages.
+    /// Read-only; works with --host.
+    History {
+        #[command(subcommand)]
+        command: HistoryCommand,
+    },
     /// Lists, checks, removes and discovers the hosts this client paired with, and installs new ones over SSH.
     Host {
         #[command(subcommand)]
@@ -199,6 +206,15 @@ pub enum Commands {
         #[command(subcommand)]
         command: MarketplaceCommand,
     },
+}
+
+/// `massorca history`: the conversations the local agents kept (decision 0157).
+#[derive(Debug, Subcommand)]
+pub enum HistoryCommand {
+    /// Lists the Claude Code and Codex conversations this host kept, newest first.
+    List(HistoryListArgs),
+    /// Shows one page of a conversation's messages, by the id `history list` prints.
+    Show(HistoryShowArgs),
 }
 
 #[derive(Debug, Subcommand)]
