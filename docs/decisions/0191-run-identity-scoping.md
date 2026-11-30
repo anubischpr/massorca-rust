@@ -182,6 +182,10 @@ Named gaps, each a follow-up row:
   next credential or config variable nobody listed passes. A run's `--env` should instead move to an allowlist of the
   variables a kind declares it needs. That is proposed as the next security PR after the live-run test; it is not
   started.
+- G-i (open) `team.update` checks only the `access` field and `team.create` is open, so a run can rename any team and
+  create one under the old name. An owner's `@team:Name` line then files its Todo task in the run's team, where the
+  run reads it. It starts nothing, so it is an information leak, not an out-of-scope start. The fix is to check a
+  run's team rename with `require_team_in_scope`.
 - G-c (fixed, 2026-11-30) `team.bot_add`, `team.bot_rm`, `team.bot_update`, `team.project_add` and
   `team.project_update` were open to a run, so a run could add a bot of its choosing to any team, or repoint its team
   project's `source_project` to another project and then `team.delegate`, which made the child's worktree there
