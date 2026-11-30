@@ -1,6 +1,6 @@
 //! `massorca automations` and owners end to end (AUTO-08): `show` names the owner and its token, `list` names the
-//! orphans with their reasons, and `run` and `edit` take `--expect-owner`, refused with a typed conflict when it is not
-//! the owner now. The orphan is seeded in the store: registering SSH targets from a client belongs to AUTO-09.
+//! orphans with their reasons, and `run`, `edit`, `enable`, `disable` and `remove` take `--expect-owner`, refused with a
+//! typed conflict when it is not the owner now; an orphan is never enabled. The orphan is seeded in the store: registering SSH targets from a client belongs to AUTO-09.
 
 mod harness;
 
@@ -201,4 +201,61 @@ fn list_names_an_orphan_with_its_reason_and_run_refuses_it() {
         error_code(&sandbox, &["automations", "run", &id, "--now"]),
         "automation.ssh_target_removed"
     );
+}
+
+#[test]
+fn enable_disable_and_remove_take_the_owner_seen_and_an_orphan_is_never_enabled() {
+    let sandbox = Sandbox::new();
+    let created = automation(&sandbox);
+    let id = created["id"].as_str().expect("an id").to_owned();
+    let token = token_of(&created);
+    let stale = token.replace("/this_host/1", "/this_host/9");
+
+    for verb in ["disable", "remove"] {
+        assert_eq!(
+            error_code(
+                &sandbox,
+                &["automations", verb, &id, "--expect-owner", &stale]
+            ),
+            "automation.owner_changed"
+        );
+    }
+    let disabled = sandbox.json_ok(
+        "default",
+        &["automations", "disable", &id, "--expect-owner", &token],
+    );
+    assert_eq!(disabled["enabled"], false);
+    assert_eq!(
+        error_code(
+            &sandbox,
+            &["automations", "enable", &id, "--expect-owner", &stale]
+        ),
+        "automation.owner_changed"
+    );
+    let enabled = sandbox.json_ok(
+        "default",
+        &["automations", "enable", &id, "--expect-owner", &token],
+    );
+    assert_eq!(enabled["enabled"], true);
+
+    let store =
+        Store::open(sandbox.profile_dir("default").join("store.sqlite3")).expect("the store");
+    store
+        .set_automation_owner(
+            &id,
+            &OwnerHost::Ssh {
+                target: "build-box".to_owned(),
+                generation: None,
+            },
+        )
+        .unwrap();
+    sandbox.json_ok("default", &["automations", "disable", &id]);
+    assert_eq!(
+        error_code(&sandbox, &["automations", "enable", &id]),
+        "automation.ssh_target_removed"
+    );
+    let shown = sandbox.json_ok("default", &["automations", "show", &id]);
+    assert_eq!(shown["enabled"], false, "the refused enable wrote nothing");
+    let removed = sandbox.json_ok("default", &["automations", "remove", &id]);
+    assert_eq!(removed["id"], id.as_str());
 }

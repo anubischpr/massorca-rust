@@ -11,6 +11,7 @@ mod host_programs;
 mod install;
 mod item;
 mod kind_packages;
+mod logos;
 mod program_reinstall;
 mod program_reinstall_refusals;
 mod program_update;

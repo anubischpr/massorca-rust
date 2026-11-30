@@ -18,6 +18,8 @@ massorca-profile = { path = "crates/profile" }
 massorca-core-store = { path = "crates/core-store" }
 massorca-core-vault = { path = "crates/core-vault" }
 massorca-core-git = { path = "crates/core-git" }
+massorca-core-hosted-review = { path = "crates/core-hosted-review" }
+massorca-core-files = { path = "crates/core-files" }
 massorca-core-tools = { path = "crates/core-tools" }
 massorca-core-terminal = { path = "crates/core-terminal" }
 massorca-core-watch = { path = "crates/core-watch" }

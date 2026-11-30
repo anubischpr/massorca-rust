@@ -112,7 +112,7 @@ non-fast-forward pull or an overwrite refusal only in text.
   submodule actions: absent in the inventory.
 - `--no-verify` and signing options. Hooks always run.
 - Provider behaviour (pull requests, forks, web links): a later phase, outside
-  `git/1`.
+  `git/1`. Pull request state and creation are decided in 0186, which supersedes this deferral for those operations.
 
 ## Consequences
 
