@@ -7,7 +7,7 @@ use massorca_core_agents::RunIdentity;
 use massorca_protocol::{ErrorBody, codes};
 use serde_json::Value;
 
-use super::{Principal, require_run_scope};
+use super::{Permission, Principal, require_run_scope};
 use crate::context::AppState;
 
 /// How the run guard treats a method called by an agent run (decision 0191). Every core method at `workspace` permission
@@ -41,7 +41,7 @@ pub(crate) fn run_guard(method: &str) -> Option<RunGuard> {
         method if method.starts_with("device.") || method.starts_with("pairing.") => Refused,
         method if HOST_WIDE.contains(&method) => Refused,
         "secret.request" => Open("bound to the run's own token and quota (decision 0071)"),
-        method if SCOPED.contains(&method) => Scoped,
+        method if SCOPED.contains(&method) || READS.contains(&method) => Scoped,
         method => {
             if let Some((_, where_)) = HANDLER.iter().find(|(name, _)| *name == method) {
                 return Some(Handler(where_));
@@ -104,12 +104,6 @@ const SCOPED: &[&str] = &[
     // Skills placed into a workspace, by `workspace_id`; a global placement names none and is refused.
     "skills.place",
     "skills.unplace",
-    // Board tasks, by the task's session; a start also by the task's place.
-    "task.done",
-    "task.reopen",
-    "task.rm",
-    "task.stop",
-    "task.update",
     // Teams delegation, by the run's own `session`.
     "team.delegate",
     // Terminals, by `terminal` or `workspace`; writes only into an agent run's terminal.
@@ -125,6 +119,97 @@ const SCOPED: &[&str] = &[
     "workspace.rename",
     "workspace.stop_runs",
     "workspace.update",
+];
+
+/// Read methods: they pass for a run when they name no place, and are scoped by every place they name. What the
+/// lists show a run is in decision 0191.
+const READS: &[&str] = &[
+    "agent.accounts.import_candidates",
+    "agent.accounts.list",
+    "agent.archive",
+    "agent.chat.history",
+    "agent.chat.subscribe",
+    "agent.credentials.show",
+    "agent.forget_preview",
+    "agent.kinds",
+    "agent.list",
+    "agent.queue.list",
+    "agent.show",
+    "agent.tree",
+    "agent.watch",
+    "automation.list",
+    "automation.runs",
+    "automation.show",
+    "calendar.occurrences",
+    "commands.describe",
+    "config.get",
+    "config.list",
+    "events.subscribe",
+    "extensions.asset",
+    "extensions.catalogue",
+    "extensions.get",
+    "extensions.inspect",
+    "extensions.list",
+    "extensions.log",
+    "extensions.points",
+    "extensions.program_reinstall_review",
+    "extensions.program_update_review",
+    "git.branches",
+    "git.diff",
+    "git.diff_file",
+    "git.file_content",
+    "git.log",
+    "git.remotes",
+    "git.status",
+    "git.watch",
+    "host.forwards",
+    "host.memory",
+    "host.ports",
+    "marketplace.service.status",
+    "network.status",
+    "orchestration.request_show",
+    "orchestration.run_current",
+    "orchestration.run_list",
+    "orchestration.run_show",
+    "orchestration.task_list",
+    "project.inspect",
+    "project.list",
+    "project.scripts",
+    "project.show",
+    "secret.list",
+    "secret.requests",
+    "secret.status",
+    "service.info",
+    "service.tools",
+    "skills.bundled.list",
+    "skills.discover",
+    "skills.managed",
+    "skills.place-preview",
+    "task.list",
+    "task.show",
+    "team.board",
+    "team.bot_list",
+    "team.delegation_list",
+    "team.delegation_tree",
+    "team.list",
+    "team.memory_list",
+    "team.project_list",
+    "team.project_show",
+    "team.room_list",
+    "team.room_mentions",
+    "team.room_resolve",
+    "team.routine_list",
+    "team.routine_runs",
+    "team.show",
+    "terminal.list",
+    "terminal.show",
+    "terminal.wait",
+    "usage.list",
+    "usage.refresh",
+    "workspace.check",
+    "workspace.current",
+    "workspace.list",
+    "workspace.show",
 ];
 
 /// Methods whose handler or the agents core checks the run's scope, with where.
@@ -162,8 +247,28 @@ const HANDLER: &[(&str, &str)] = &[
         "the handler checks the terminal it binds, when it names one",
     ),
     (
+        "task.done",
+        "the handler checks the task's team and project (require_task_in_scope)",
+    ),
+    (
+        "task.reopen",
+        "the handler checks the task's team and project (require_task_in_scope)",
+    ),
+    (
+        "task.rm",
+        "the handler checks the task's team and project (require_task_in_scope)",
+    ),
+    (
         "task.start",
-        "the handler checks the task's linked project or team folder",
+        "the handler checks the task's team and project (require_task_in_scope)",
+    ),
+    (
+        "task.stop",
+        "the handler checks the task's team and project (require_task_in_scope)",
+    ),
+    (
+        "task.update",
+        "the handler checks the task's team and project (require_task_in_scope)",
     ),
     (
         "team.create",
@@ -410,6 +515,7 @@ pub(crate) async fn guard_run(
     principal: &Principal,
     state: &Arc<AppState>,
     method: &str,
+    permission: Permission,
     params: &Value,
 ) -> Result<(), ErrorBody> {
     if principal.run().is_none() {
@@ -422,7 +528,9 @@ pub(crate) async fn guard_run(
         params.clone(),
     );
     tokio::task::spawn_blocking(move || {
-        guard_with(&principal, &method, &params, |place| locate(&state, place))
+        guard_with(&principal, &method, permission, &params, |place| {
+            locate(&state, place)
+        })
     })
     .await
     .unwrap_or_else(|_| {
@@ -438,6 +546,7 @@ pub(crate) async fn guard_run(
 fn guard_with(
     principal: &Principal,
     method: &str,
+    permission: Permission,
     params: &Value,
     locate: impl Fn(&Place) -> Option<Located>,
 ) -> Result<(), ErrorBody> {
@@ -451,6 +560,10 @@ fn guard_with(
     }
     let places = places_of(params);
     if places.is_empty() {
+        // A read that names no place, such as a list, passes; a scoped method fails closed (G-a).
+        if permission == Permission::Read {
+            return Ok(());
+        }
         return Err(no_place(run, method));
     }
     for place in &places {
@@ -537,7 +650,13 @@ mod tests {
     }
 
     fn guard(method: &str, params: Value) -> Result<(), ErrorBody> {
-        guard_with(&run_principal(), method, &params, host)
+        guard_with(
+            &run_principal(),
+            method,
+            Permission::Workspace,
+            &params,
+            host,
+        )
     }
 
     fn refused(method: &str, params: Value) -> ErrorBody {
@@ -585,6 +704,7 @@ mod tests {
             guard_with(
                 &Principal::Owner,
                 "terminal.create",
+                Permission::Workspace,
                 &serde_json::json!({ "workspace": "ws-2" }),
                 host
             )
@@ -682,6 +802,43 @@ mod tests {
         assert!(guard("task.create", serde_json::json!({ "team": "builders" })).is_ok());
     }
 
+    /// A run's reads pass when they name no place, and are scoped when they do (decision 0191): its lists keep working.
+    #[test]
+    fn a_run_reads_lists_and_its_reads_naming_a_place_are_scoped() {
+        let read = |method: &str, params: Value| {
+            guard_with(&run_principal(), method, Permission::Read, &params, host)
+        };
+        for (method, params) in [
+            ("agent.list", serde_json::json!({})),
+            ("workspace.list", serde_json::json!({})),
+            ("project.list", serde_json::json!({})),
+            ("task.list", serde_json::json!({ "team": "builders" })),
+            ("team.show", serde_json::json!({ "team": "builders" })),
+            ("secret.status", serde_json::json!({})),
+            ("secret.list", serde_json::json!({ "scope": "project:app" })),
+            ("secret.requests", serde_json::json!({ "all": true })),
+        ] {
+            assert!(read(method, params).is_ok(), "{method}");
+        }
+        assert!(read("agent.list", serde_json::json!({ "workspace": "ws-9" })).is_ok());
+        assert_eq!(
+            read("agent.list", serde_json::json!({ "workspace": "ws-2" }))
+                .unwrap_err()
+                .code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+        assert!(
+            read(
+                "terminal.show",
+                serde_json::json!({ "terminal": "far-shell" })
+            )
+            .is_err()
+        );
+        assert!(read("workspace.show", serde_json::json!({ "workspace": "gone" })).is_err());
+        // A scoped method that names no place still fails closed (G-a).
+        assert!(guard("workspace.remove", serde_json::json!({})).is_err());
+    }
+
     #[test]
     fn every_place_a_request_sends_is_checked_not_only_the_first() {
         let error = refused(
@@ -726,10 +883,10 @@ mod tests {
         );
     }
 
-    /// Every core method a run could use to change something is classified: scoped by its params, refused, or open with
-    /// a reason. A new creator that nobody classified fails here.
+    /// Every core method, reads included, is classified: scoped by its params, checked by its handler, refused, or open
+    /// with a reason. A new method that nobody classified fails here, so none is refused or left open by accident.
     #[test]
-    fn every_core_method_at_workspace_permission_or_above_has_a_run_guard() {
+    fn every_core_method_has_a_run_guard() {
         let registries = crate::context::Registries::default();
         let _handles = crate::features::register_core(&registries).expect("the core registers");
         let unclassified: Vec<String> = registries
@@ -737,7 +894,6 @@ mod tests {
             .methods()
             .into_iter()
             .filter(|info| info.owner == crate::owner::Owner::Core)
-            .filter(|info| info.permission != Permission::Read)
             .filter(|info| run_guard(&info.method).is_none())
             .map(|info| info.method)
             .collect();

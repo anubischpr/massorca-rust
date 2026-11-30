@@ -65,7 +65,15 @@ pub(crate) async fn run(session: Arc<Session>, id: u64, method: String, params: 
         return reply(&session, id, Err(error)).await;
     }
     // An agent run acts only in its scope (decision 0191); every request of a run passes here.
-    if let Err(error) = guard_run(&ctx.principal, &ctx.state, &method, &params).await {
+    if let Err(error) = guard_run(
+        &ctx.principal,
+        &ctx.state,
+        &method,
+        entry.value.permission,
+        &params,
+    )
+    .await
+    {
         return reply(&session, id, Err(error)).await;
     }
 
