@@ -119,3 +119,49 @@ time they were read, but only within the ACC-15 cache limit. The Decision's cach
   that are gone. Signing out removes the account through the same path.
 - **Wire.** `windows_read_at_ms` (optional, absent when unset) is the only new field. `windows` is empty unless `state`
   is `ok`, or `error` with kept windows. `fetched_at_ms` stays the last attempt.
+
+## Amendment 2026-11-29: the official endpoint is the first source
+
+The follow-up listed under Remaining is built. A signed-in `claude` or `codex` account is read from its vendor's
+official usage endpoint first, with its own credential; the local logs stay as the fallback. No method, command or
+capability is added.
+
+- **Where it runs.** The server's usage feature, on the same fetch slot as the log read, so the cache, the one-minute
+  interval, the doubling backoff, the 5-second refresh gap and the signed-out skip apply unchanged. The endpoint read is
+  not a `usage::UsageSource` in core-agents: it needs `Agents::with_account_credential` (decision 0176) and its own
+  failure rule. The request runs on a blocking thread.
+- **Requests.**
+  - Claude: `GET https://api.anthropic.com/api/oauth/usage` with `Authorization: Bearer <token>`,
+    `anthropic-beta: oauth-2025-04-20` and `User-Agent: claude-code/2.1.0`.
+  - Codex: `GET https://chatgpt.com/backend-api/wham/usage` with `Authorization: Bearer <token>`,
+    `ChatGPT-Account-Id` only when the credential has an account id, and `User-Agent: codex-cli`.
+  - No other host. ureq with no proxy (proxy variables are never read), no redirect followed, a 10-second limit and an
+    answer of at most 1 MiB.
+- **Mapping.**
+  - Claude: `five_hour` is the unnamed session window (300 minutes) and `seven_day` the unnamed weekly one (10080
+    minutes). The weekly window named `Fable` comes from a `limits[]` item of kind `weekly_scoped` for the Fable model,
+    else `fable_weekly`, `fable_seven_day` or `seven_day_fable`. The percent is `utilization`, else `used_percentage`.
+    `resets_at` is ISO or epoch (above 1e10 milliseconds, else seconds). Extra usage is `spend` (`used`, `limit` or
+    `cap.money`, `balance`), else the legacy `extra_usage` (`monthly_limit`, `used_credits`). An answer with none of
+    these windows is refused as a failure, so it never replaces a kept reading.
+  - Codex: `plan_type` is required and is the `plan`; a plan over 64 characters is dropped. `rate_limit.primary_window`
+    and `secondary_window` are classed by `ceil(limit_window_seconds / 60)`: within a minute of 300 is the session, of
+    10080 the week. A window of any other length, or without one, is dropped and not shown.
+    `rate_limit_reset_credits.available_count` is `reset_credits_available`.
+  - A percent is never clamped, and 100 or more marks the window `limited`. A window the vendor gave without a percent
+    has `used_percent` absent.
+- **Wire.** `source` gains `official_api`. An older client reads it as `unknown`.
+- **The failure rule.** A failed endpoint read is a network error, a non-2xx answer, a 3xx, a 429, an answer that is not
+  the documented shape, or a credential that could not be lent (missing, unreadable, without a token).
+  - If the last good endpoint reading is still within its A103 limit, it is kept, with `state: error` and `error` set.
+  - Otherwise the local logs are read and shown with `source: local_logs`, `state: error` and `error` set.
+  - Either way the failure counts toward the backoff.
+  - `error` is a short fixed reason. It never holds the token, the account id, the answer's body or the HTTP client's
+    error text.
+  - For the popover: `error` set means the read failed. `ok` with `used_percent` absent means the vendor did not report
+    a percent.
+- **Test builds.** In a build with core-agents test hooks, only a kind pointed at a fake loopback origin is ever sent
+  anywhere; any other kind reads its logs as before. No test reaches a real vendor host, though the refresher runs in
+  every service test.
+- **Consequence.** Claude windows now show a percent when the endpoint answers. A `Retry-After` on a 429 is not read
+  yet: the 429 backs off as any other failure.
