@@ -87,9 +87,9 @@ Option B, a run as another OS user or in a sandbox, is not built. It is an owner
     the start does not move the check; `task.done`, `reopen`, `rm` and `update` by the task's place, or by team
     membership when the run is itself the session of a task of the same team (a coordinator bot managing its board,
     tasks that never started included); routines (`add`, `update`, `resume`, `run`), a person's line in
-    `team.room_post`, `team.bot_add`, `team.bot_rm`, and `team.bot_update` when it changes the bot's job, kind,
-    model, effort, lead or skills, which the router, the timer or a later start acts on, by every place the team
-    uses (a rename alone changes no place and is not checked); `team.project_add` and `team.project_update` by where
+    `team.room_post`, `team.bot_add`, `team.bot_rm` and `team.bot_update` (its name included, since the room starts a
+    bot by name, so swapping two bots' names would start one in place of the other), which the router, the timer or
+    a later start acts on, by every place the team uses; `team.project_add` and `team.project_update` by where
     the project runs (its linked Workspaces project, else the team folder), before and after the change; membership
     alone never passes any of these; `team.delegate` stays in the
     run's own team and session, since a child filed in another team runs in that team's folder, and a writing child's
@@ -116,7 +116,8 @@ Option B, a run as another OS user or in a sandbox, is not built. It is an owner
   `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, temp folders, loaders, trust stores, proxies, every `*_BASE_URL`), the
   `MASSORCA_` and `XDG_` prefixes; the `_KEY`, `_KEY_ID`, `_TOKEN`, `_TOKEN_FILE`, `_SECRET`, `_PASSWORD`,
   `_CREDENTIALS`, `_PROFILE`, `HOME` (so `GNUPGHOME` too), `_CONFIG_DIR`, `_CONFIG_FILE`, `_BASE_URL`, `_API_URL`,
-  `_ENDPOINT`, `_HOST` and `_PROXY` suffixes; `KUBECONFIG`, `DOCKER_CONFIG` and `ZDOTDIR`; and every variable a
+  `_ENDPOINT`, `_HOST` and `_PROXY` suffixes; `KUBECONFIG`, `DOCKER_CONFIG`, `ZDOTDIR` and `CLOUDSDK_CONFIG`; and every
+  variable a
   declared kind names: its credential home (`credentials.home_env`), the
   vendor override of each credential source, the variables it strips for a profile home or an account sign-in, its
   transcript folder variable and its inherited session markers. The names come from every declared kind, not only the
@@ -177,6 +178,10 @@ Named gaps, each a follow-up row:
   prefixes, suffixes and names, and every variable the declared kinds name. It is deliberately broad: a run asks the
   owner for anything else. `terminal.create --env` is not checked: a shell
   a run opens in its scope is not an agent run (G3).
+- G-h (open) The refused env names of G-b grew one review finding at a time, which is the shape of a denylist: the
+  next credential or config variable nobody listed passes. A run's `--env` should instead move to an allowlist of the
+  variables a kind declares it needs. That is proposed as the next security PR after the live-run test; it is not
+  started.
 - G-c (fixed, 2026-11-30) `team.bot_add`, `team.bot_rm`, `team.bot_update`, `team.project_add` and
   `team.project_update` were open to a run, so a run could add a bot of its choosing to any team, or repoint its team
   project's `source_project` to another project and then `team.delegate`, which made the child's worktree there
