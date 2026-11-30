@@ -3743,6 +3743,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "massorca-core-hosted-review"
+version = "0.1.0"
+dependencies = [
+ "massorca-core-git",
+ "massorca-core-hosted-review",
+ "massorca-process",
+ "massorca-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "massorca-core-remote"
 version = "0.1.0"
 dependencies = [
@@ -3978,6 +3992,7 @@ dependencies = [
  "massorca-core-extensions",
  "massorca-core-files",
  "massorca-core-git",
+ "massorca-core-hosted-review",
  "massorca-core-remote",
  "massorca-core-schedule",
  "massorca-core-store",
