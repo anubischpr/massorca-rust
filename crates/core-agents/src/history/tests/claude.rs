@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use massorca_protocol::methods::history::Role;
 use serde_json::json;
 
 use super::{SESSION, T0, T1, T2, home, millis, reply, user, write_lines};
@@ -13,6 +14,13 @@ fn project_log(root: &Path, folder: &str) -> PathBuf {
     root.join("projects")
         .join(folder)
         .join(format!("{SESSION}.jsonl"))
+}
+
+fn texts(messages: &[massorca_protocol::methods::history::Message]) -> Vec<String> {
+    messages
+        .iter()
+        .map(|message| message.text.clone())
+        .collect()
 }
 
 #[test]
@@ -77,12 +85,17 @@ fn claude_counts_prompts_and_replies_but_not_meta_sidechain_or_tool_lines() {
     // A line a log still being written can end in is not JSON and is skipped.
     let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
     writeln!(file, "{{\"type\":\"user\"").unwrap();
+    let homes = [home("claude", "default", root.path())];
 
-    let listed = history::list(&[home("claude", "default", root.path())], None);
+    let listed = history::list(&homes, None);
 
     let conversation = &listed.conversations[0];
     assert_eq!(conversation.message_count, 2);
     assert_eq!(conversation.title.as_deref(), Some("first prompt"));
+    let shown = history::show(&homes, &conversation.id, 0, 10).unwrap();
+    assert_eq!(texts(&shown.messages), ["first prompt", "answer"]);
+    assert_eq!(shown.messages[0].role, Role::User);
+    assert_eq!(shown.messages[1].role, Role::Assistant);
 }
 
 #[test]
@@ -132,6 +145,72 @@ fn the_title_is_the_first_line_of_the_first_prompt_cut_short() {
     let title = listed.conversations[0].title.clone().unwrap();
     assert!(title.chars().count() <= 120, "{title}");
     assert!(title.starts_with("aaaa") && !title.contains('\n'));
+}
+
+#[test]
+fn show_reads_one_page_at_a_time_and_says_where_the_next_begins() {
+    let root = tempfile::tempdir().unwrap();
+    let lines: Vec<_> = (0..5)
+        .flat_map(|i| {
+            [
+                user(T0, &format!("q{i}"), "/w"),
+                reply(T1, &format!("a{i}")),
+            ]
+        })
+        .collect();
+    write_lines(&project_log(root.path(), "-w"), &lines);
+    let homes = [home("claude", "default", root.path())];
+    let id = format!("claude/default/{SESSION}");
+
+    let first = history::show(&homes, &id, 0, 3).unwrap();
+    assert_eq!(texts(&first.messages), ["q0", "a0", "q1"]);
+    assert_eq!(first.total_messages, 10);
+    assert_eq!(first.next_offset, Some(3));
+    assert!(first.complete);
+
+    let rest = history::show(&homes, &id, 3, 50).unwrap();
+    assert_eq!(
+        texts(&rest.messages),
+        ["a1", "q2", "a2", "q3", "a3", "q4", "a4"]
+    );
+    assert_eq!(rest.next_offset, None);
+
+    let past = history::show(&homes, &id, 99, 10).unwrap();
+    assert!(past.messages.is_empty());
+    assert_eq!(past.next_offset, None);
+}
+
+#[test]
+fn show_cuts_a_long_message_to_the_message_bound_on_a_character_boundary() {
+    let root = tempfile::tempdir().unwrap();
+    let long = "é".repeat(20_000);
+    write_lines(&project_log(root.path(), "-w"), &[user(T0, &long, "/w")]);
+    let homes = [home("claude", "default", root.path())];
+
+    let shown = history::show(&homes, &format!("claude/default/{SESSION}"), 0, 10).unwrap();
+
+    let message = &shown.messages[0];
+    assert!(message.truncated);
+    assert!(message.text.len() <= history::MAX_MESSAGE_BYTES);
+    assert!(message.text.chars().all(|c| c == 'é'));
+}
+
+#[test]
+fn show_of_an_unknown_or_malformed_id_is_none() {
+    let root = tempfile::tempdir().unwrap();
+    write_lines(&project_log(root.path(), "-w"), &[user(T0, "x", "/w")]);
+    let homes = [home("claude", "default", root.path())];
+    for id in [
+        "claude/default/missing",
+        "claude/default/../../etc",
+        "codex/default/SESSION",
+        "claude/other/SESSION",
+        "claude/default",
+        "claude//x",
+        "",
+    ] {
+        assert!(history::show(&homes, id, 0, 10).is_none(), "{id}");
+    }
 }
 
 #[test]

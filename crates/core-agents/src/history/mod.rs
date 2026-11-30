@@ -9,17 +9,26 @@ use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use massorca_protocol::methods::history::{Conversation, HistoryList, Role};
+use massorca_protocol::methods::history::{Conversation, HistoryList, HistoryShow, Message, Role};
 use serde_json::Value;
 
 use crate::log_files::{ScanEnd, scan_within, walk};
 
+/// Messages a page returns when it does not say how many, and at most.
+pub const DEFAULT_PAGE: usize = 50;
+pub const MAX_PAGE: usize = 200;
+/// Bytes of one message's text in a page; a longer message is cut on a character boundary.
+pub(crate) const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+/// Bytes of message text a page returns at most; a page ends before the message that would pass it.
+const MAX_PAGE_BYTES: usize = 512 * 1024;
 /// Characters of a title.
 const MAX_TITLE_CHARS: usize = 120;
 /// Conversation logs listed per call, newest first, across every folder read.
 pub(crate) const MAX_LISTED_FILES: usize = 1_000;
 /// Bytes of log read per call; a listing counts every conversation's messages within it.
 pub(crate) const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
+/// Longest session part of a conversation id.
+const MAX_SESSION_BYTES: usize = 255;
 
 /// One folder that may hold a kind's conversation logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +61,8 @@ pub struct Line {
     pub turn: Option<Turn>,
 }
 
-/// One agent kind's log format (decision 0157): where its logs sit and what one line says. Listing and the bounds are
-/// shared; a new agent adds a reader and lists it in `readers`.
+/// One agent kind's log format (decision 0157): where its logs sit and what one line says. Listing, paging and the bounds
+/// are shared; a new agent adds a reader and lists it in `readers`.
 pub trait HistoryReader: Send + Sync {
     /// The agent kind, such as `claude`.
     fn kind(&self) -> &'static str;
@@ -76,6 +85,18 @@ pub fn reader(kind: &str) -> Option<&'static dyn HistoryReader> {
         .find(|reader| reader.kind() == kind)
 }
 
+/// Splits a conversation id into its kind, its home label and its session. `None` for a malformed id.
+pub fn parse_id(id: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = id.split('/');
+    let (kind, home, session) = (parts.next()?, parts.next()?, parts.next()?);
+    let well_formed = parts.next().is_none()
+        && [kind, home, session].iter().all(|part| !part.is_empty())
+        && session.len() <= MAX_SESSION_BYTES
+        && !session.contains(['\\', ':'])
+        && !session.chars().any(char::is_control);
+    well_formed.then_some((kind, home, session))
+}
+
 /// Every conversation in the logs of `homes` (of `kind` when given), newest first, within the default bounds.
 pub fn list(homes: &[HistoryHome], kind: Option<&str>) -> HistoryList {
     list_within(homes, kind, Limits::DEFAULT)
@@ -94,7 +115,7 @@ pub(crate) fn list_within(
         let Some(reader) = reader(&log.kind) else {
             continue;
         };
-        let read = read_log(reader, &log.path, &mut budget);
+        let read = read_log(reader, &log.path, Page::NONE, &mut budget);
         match read.end {
             ScanEnd::Complete => {}
             ScanEnd::OutOfBudget => {
@@ -113,6 +134,47 @@ pub(crate) fn list_within(
         conversations,
         truncated,
     }
+}
+
+/// One page of the messages of the conversation `id`, within the default bounds; `None` when no such conversation.
+pub fn show(homes: &[HistoryHome], id: &str, offset: u64, limit: usize) -> Option<HistoryShow> {
+    show_within(homes, id, offset, limit, Limits::DEFAULT)
+}
+
+/// `show` within `limits`.
+pub(crate) fn show_within(
+    homes: &[HistoryHome],
+    id: &str,
+    offset: u64,
+    limit: usize,
+    limits: Limits,
+) -> Option<HistoryShow> {
+    let (kind, label, session) = parse_id(id)?;
+    let (found, _) = find(homes, Some(kind), limits.files);
+    let log = found
+        .into_iter()
+        .find(|log| log.label == label && log.session == session)?;
+    let reader = reader(kind)?;
+    let mut budget = limits.bytes;
+    let page = Page {
+        offset,
+        limit: limit.clamp(1, MAX_PAGE),
+    };
+    let read = read_log(reader, &log.path, page, &mut budget);
+    if read.end == ScanEnd::Unavailable {
+        return None;
+    }
+    let complete = read.end == ScanEnd::Complete;
+    let next = offset + u64::try_from(read.messages.len()).unwrap_or(u64::MAX);
+    let more = next < read.summary.count || !complete;
+    let next_offset = (!read.messages.is_empty() && more).then_some(next);
+    Some(HistoryShow {
+        conversation: conversation(&log, &read.summary),
+        messages: read.messages,
+        total_messages: read.summary.count,
+        next_offset,
+        complete,
+    })
 }
 
 /// The bounds of one call. The service uses `DEFAULT`; tests use smaller ones.
@@ -173,9 +235,24 @@ fn find(homes: &[HistoryHome], kind: Option<&str>, max_files: usize) -> (Vec<Fou
     (found, truncated)
 }
 
+/// The messages a read collects: `limit` of them from `offset`. `NONE` collects none, for a listing.
+#[derive(Clone, Copy)]
+struct Page {
+    offset: u64,
+    limit: usize,
+}
+
+impl Page {
+    const NONE: Self = Self {
+        offset: 0,
+        limit: 0,
+    };
+}
+
 /// What one read of a conversation's log found.
 struct Read {
     summary: Summary,
+    messages: Vec<Message>,
     end: ScanEnd,
 }
 
@@ -190,9 +267,11 @@ struct Summary {
     count: u64,
 }
 
-/// Reads one conversation's log in one pass, within the bytes `budget` has left.
-fn read_log(reader: &dyn HistoryReader, path: &Path, budget: &mut u64) -> Read {
+/// Reads one conversation's log in one pass: its summary, and the messages of `page`.
+fn read_log(reader: &dyn HistoryReader, path: &Path, page: Page, budget: &mut u64) -> Read {
     let mut summary = Summary::default();
+    let mut messages = Vec::new();
+    let mut page_bytes = 0;
     let end = scan_within(path, "", budget, |value| {
         let line = reader.read_line(&value);
         if let Some(at) = line.at_ms {
@@ -208,12 +287,29 @@ fn read_log(reader: &dyn HistoryReader, path: &Path, budget: &mut u64) -> Read {
         let Some(turn) = line.turn else {
             return;
         };
+        let index = summary.count;
         summary.count += 1;
         if summary.prompt_title.is_none() && turn.role == Role::User {
             summary.prompt_title = Some(one_line(&turn.text));
         }
+        let wanted =
+            index >= page.offset && messages.len() < page.limit && page_bytes < MAX_PAGE_BYTES;
+        if wanted {
+            let (text, truncated) = cut(&turn.text, MAX_MESSAGE_BYTES);
+            page_bytes += text.len();
+            messages.push(Message {
+                role: turn.role,
+                text,
+                at_ms: line.at_ms,
+                truncated,
+            });
+        }
     });
-    Read { summary, end }
+    Read {
+        summary,
+        messages,
+        end,
+    }
 }
 
 fn conversation(log: &Found, summary: &Summary) -> Conversation {
@@ -240,6 +336,18 @@ fn one_line(text: &str) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or_default();
     line.chars().take(MAX_TITLE_CHARS).collect()
+}
+
+/// `text` cut to at most `max_bytes` on a character boundary, and whether it was cut.
+fn cut(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false);
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_owned(), true)
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
-//! The bounds of a listing: files, bytes and line size. Each call's budget is passed in, so the tests stay small.
+//! The bounds of a listing and of a page: files, bytes and line size. Each call's budget is passed in, so the tests stay
+//! small.
 
 use std::fs;
 use std::path::Path;
@@ -105,4 +106,38 @@ fn an_oversized_line_is_skipped_and_the_rest_of_the_conversation_still_counts() 
     assert_eq!(listed.conversations.len(), 1);
     assert_eq!(listed.conversations[0].message_count, 1);
     assert_eq!(listed.conversations[0].title, None);
+}
+
+#[test]
+fn show_says_when_a_byte_budget_stopped_the_count() {
+    let root = tempfile::tempdir().unwrap();
+    let lines = [
+        user(T0, "q0", "/w"),
+        reply(T1, "a0"),
+        user(T0, "q1", "/w"),
+        reply(T1, "a1"),
+    ];
+    write_lines(&log_of(root.path(), SESSION), &lines);
+    let first_two: u64 = lines[..2]
+        .iter()
+        .map(|line| format!("{line}\n").len() as u64)
+        .sum();
+    let homes = [home("claude", "default", root.path())];
+
+    let shown = history::show_within(
+        &homes,
+        &format!("claude/default/{SESSION}"),
+        0,
+        10,
+        Limits {
+            files: 100,
+            bytes: first_two,
+        },
+    )
+    .unwrap();
+
+    assert!(!shown.complete);
+    assert_eq!(shown.total_messages, 2);
+    assert_eq!(shown.messages.len(), 2);
+    assert_eq!(shown.next_offset, Some(2));
 }

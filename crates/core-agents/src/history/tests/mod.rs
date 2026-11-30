@@ -10,6 +10,7 @@ use super::HistoryHome;
 
 mod bounds;
 mod claude;
+mod homes;
 
 pub(super) const SESSION: &str = "0195c0de-0000-7000-8000-0000000000a1";
 pub(super) const T0: &str = "2026-11-27T10:00:00Z";
