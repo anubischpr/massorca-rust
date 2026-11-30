@@ -4,6 +4,7 @@
 //! kind's log format; a kind without one has no history.
 
 mod claude;
+mod codex;
 
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use massorca_protocol::methods::history::{Conversation, HistoryList, HistoryShow
 use serde_json::Value;
 
 use crate::log_files::{ScanEnd, scan_within, walk};
+use crate::paths;
 
 /// Messages a page returns when it does not say how many, and at most.
 pub const DEFAULT_PAGE: usize = 50;
@@ -39,6 +41,31 @@ pub struct HistoryHome {
     pub label: String,
     /// The vendor config folder. Never shown in an answer.
     pub path: PathBuf,
+}
+
+/// The vendor folders a CLI uses when nothing else is set, from the user's folder and the overrides the vendor reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsualHomes {
+    /// The user's home folder; the vendor folders sit below it.
+    pub user_home: Option<PathBuf>,
+    /// `CLAUDE_CONFIG_DIR`, when set to an absolute path.
+    pub claude_config_dir: Option<PathBuf>,
+    /// `CODEX_HOME`, when set to an absolute path.
+    pub codex_home: Option<PathBuf>,
+}
+
+impl UsualHomes {
+    /// The vendor folder `kind` keeps its logs in, when it has one.
+    pub fn for_kind(&self, kind: &str) -> Option<PathBuf> {
+        let (override_dir, folder) = match kind {
+            claude::KIND => (&self.claude_config_dir, ".claude"),
+            codex::KIND => (&self.codex_home, ".codex"),
+            _ => return None,
+        };
+        override_dir
+            .clone()
+            .or_else(|| self.user_home.as_ref().map(|home| home.join(folder)))
+    }
 }
 
 /// One message of a conversation: its author and its text.
@@ -74,7 +101,7 @@ pub trait HistoryReader: Send + Sync {
 
 /// The readers, in the order the listing shows them.
 pub fn readers() -> &'static [&'static dyn HistoryReader] {
-    &[&claude::ClaudeHistory]
+    &[&claude::ClaudeHistory, &codex::CodexHistory]
 }
 
 /// The reader of `kind`, when it has one.
@@ -83,6 +110,40 @@ pub fn reader(kind: &str) -> Option<&'static dyn HistoryReader> {
         .iter()
         .copied()
         .find(|reader| reader.kind() == kind)
+}
+
+/// The folders that may hold `kind`'s conversation logs, in the order they are listed: the usual folder, the kind's
+/// credential home when it exists, then each account's folder. A folder listed twice is listed once.
+pub fn homes(
+    usual: &UsualHomes,
+    profile_dir: &Path,
+    kind: &str,
+    accounts: &[&str],
+) -> Vec<HistoryHome> {
+    let candidates = [
+        ("default".to_owned(), usual.for_kind(kind)),
+        ("profile".to_owned(), paths::valid_home(profile_dir, kind)),
+    ]
+    .into_iter()
+    .chain(accounts.iter().map(|account| {
+        (
+            (*account).to_owned(),
+            paths::valid_account_home(profile_dir, kind, account),
+        )
+    }));
+    let mut homes: Vec<HistoryHome> = Vec::new();
+    for (label, path) in candidates {
+        let Some(path) = path else { continue };
+        if homes.iter().any(|home| home.path == path) {
+            continue;
+        }
+        homes.push(HistoryHome {
+            kind: kind.to_owned(),
+            label,
+            path,
+        });
+    }
+    homes
 }
 
 /// Splits a conversation id into its kind, its home label and its session. `None` for a malformed id.

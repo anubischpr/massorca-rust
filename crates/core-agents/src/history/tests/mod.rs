@@ -10,6 +10,7 @@ use super::HistoryHome;
 
 mod bounds;
 mod claude;
+mod codex;
 mod homes;
 
 pub(super) const SESSION: &str = "0195c0de-0000-7000-8000-0000000000a1";
