@@ -24,7 +24,7 @@ use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::features::workspace_domain::{for_mutation, publish};
 use crate::owner::Owner;
-use crate::permission::Permission;
+use crate::permission::{Permission, Principal};
 use crate::registry::RegistrationHandle;
 
 use super::task::{new_task_row, view_of};
@@ -76,6 +76,7 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 }
 
 async fn delegate(ctx: RequestCtx, params: TeamDelegateParams) -> Result<TeamDelegated, ErrorBody> {
+    delegates_as_itself(&ctx.principal, params.session.as_deref())?;
     let workspaces = for_mutation(&ctx).await?;
     let (changes, result) = blocking(&ctx, move |store, agents| {
         let mut changes = Changes::default();
@@ -87,6 +88,22 @@ async fn delegate(ctx: RequestCtx, params: TeamDelegateParams) -> Result<TeamDel
     let delegated = result?;
     publish(&ctx, TOPIC_TASK_CHANGED, &delegated.task.id);
     Ok(delegated)
+}
+
+/// A bot's run on its own connection delegates as itself (decision 0191). The child keeps the parent's project or gets
+/// none, and starts without the vault, so nothing else is scoped here; the owner's client may name any run.
+fn delegates_as_itself(principal: &Principal, session: Option<&str>) -> Result<(), ErrorBody> {
+    match principal.run() {
+        Some(run) if session != Some(&*run.session) => Err(ErrorBody::new(
+            codes::PERMISSION_RUN_SCOPE,
+            format!(
+                "team.delegate from agent run {own} may delegate only as that run; pass session {own} with its own \
+                 run token, as `massorca team delegate` does from inside the run",
+                own = run.session
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 async fn list(ctx: RequestCtx, params: TeamRef) -> Result<DelegationList, ErrorBody> {
@@ -520,6 +537,22 @@ pub(super) fn read_only_workspace(
 mod tests {
     use super::*;
     use massorca_core_store::{TaskOrigin, new_id};
+
+    #[test]
+    fn a_bot_run_delegates_through_teams_as_itself() {
+        let run = crate::permission::tests::run_principal();
+        assert!(delegates_as_itself(&run, Some("run-1")).is_ok());
+        let refused = delegates_as_itself(&run, Some("run-2")).unwrap_err();
+        assert_eq!(refused.code, codes::PERMISSION_RUN_SCOPE);
+        assert!(
+            refused.message.contains("session run-1"),
+            "{}",
+            refused.message
+        );
+        assert!(delegates_as_itself(&run, None).is_err());
+        // The owner's client and an older CLI are not a run.
+        assert!(delegates_as_itself(&Principal::Owner, Some("run-2")).is_ok());
+    }
 
     fn bot(name: &str, job: &str) -> BotRow {
         BotRow {

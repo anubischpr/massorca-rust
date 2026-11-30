@@ -24,7 +24,7 @@ use crate::error::ServiceError;
 use crate::features::NoParams;
 use crate::features::teams::{blocking, invalid, optional_text, store_error};
 use crate::owner::Owner;
-use crate::permission::Permission;
+use crate::permission::{Permission, Principal, require_run_scope};
 use crate::registry::RegistrationHandle;
 
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
@@ -92,18 +92,41 @@ fn capped(text: String, max: usize, what: &str) -> Result<String, ErrorBody> {
     Ok(text)
 }
 
-/// A terminal the host knows, live or exited; a coordinator binds the terminal it runs in.
-fn known_terminal(ctx: &RequestCtx, terminal: Option<String>) -> Result<Option<String>, ErrorBody> {
+/// A terminal the host knows, live or exited; a coordinator binds the terminal it runs in. An agent run binds only a
+/// terminal of its own project (decision 0191).
+fn known_terminal(
+    ctx: &RequestCtx,
+    terminal: Option<String>,
+    method: &str,
+) -> Result<Option<String>, ErrorBody> {
     let Some(terminal) = optional_text(terminal) else {
         return Ok(None);
     };
-    if ctx.state.terminals.get(&terminal).is_err() {
+    let Ok(info) = ctx.state.terminals.get(&terminal) else {
         return Err(ErrorBody::new(
             codes::ORCHESTRATION_TERMINAL_UNKNOWN,
             format!("no terminal `{terminal}` on this host"),
         ));
+    };
+    if ctx.principal.run().is_some() {
+        let project = ctx
+            .state
+            .store
+            .get_workspace(&info.workspace_id)
+            .map_err(store_error)?
+            .map(|workspace| workspace.project_id);
+        binding_scope(&ctx.principal, method, project.as_deref())?;
     }
     Ok(Some(terminal))
+}
+
+/// Whether `principal` may bind a terminal of `project` to a Run: an agent run only one of its own project.
+fn binding_scope(
+    principal: &Principal,
+    method: &str,
+    project: Option<&str>,
+) -> Result<(), ErrorBody> {
+    require_run_scope(principal, method, project)
 }
 
 /// The SHA-256 of a mutation's parameters in a fixed form, so a reused id with other parameters is told apart.
@@ -313,7 +336,7 @@ async fn run_create(ctx: RequestCtx, params: RunCreateParams) -> Result<RunMutat
     if let Some(repeated) = first {
         return Ok(repeated);
     }
-    let terminal = known_terminal(&ctx, params.terminal)?;
+    let terminal = known_terminal(&ctx, params.terminal, method)?;
     blocking(&ctx, move |store, _agents| {
         let now = now_ms();
         let run = OrchestrationRunRow {
@@ -348,7 +371,7 @@ async fn run_use(ctx: RequestCtx, params: RunUseParams) -> Result<RunMutation, E
     if let Some(repeated) = first {
         return Ok(repeated);
     }
-    let terminal = known_terminal(&ctx, Some(terminal))?.unwrap_or_default();
+    let terminal = known_terminal(&ctx, Some(terminal), method)?.unwrap_or_default();
     blocking(&ctx, move |store, _agents| {
         let change = OrchestrationChange::UseRun {
             run_id: params.run,
@@ -533,4 +556,25 @@ async fn reset(ctx: RequestCtx, params: ResetParams) -> Result<ResetResult, Erro
         })
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::permission::tests::run_principal;
+
+    #[test]
+    fn a_coordinator_run_binds_only_terminals_of_its_own_project() {
+        let run = run_principal();
+        for method in [orchestration::RUN_CREATE, orchestration::RUN_USE] {
+            assert!(
+                binding_scope(&run, method, Some("proj-1")).is_ok(),
+                "{method}"
+            );
+            let refused = binding_scope(&run, method, Some("proj-2")).unwrap_err();
+            assert_eq!(refused.code, codes::PERMISSION_RUN_SCOPE);
+            assert!(refused.message.starts_with(method), "{}", refused.message);
+            assert!(binding_scope(&Principal::Owner, method, Some("proj-2")).is_ok());
+        }
+    }
 }

@@ -31,7 +31,7 @@ use crate::error::ServiceError;
 use crate::features::workspace_domain::{blocking, for_mutation, publish, shared};
 use crate::features::{workspace_archive, workspace_setup, workspace_startup_agent};
 use crate::owner::Owner;
-use crate::permission::Permission;
+use crate::permission::{Permission, Principal, require_run_scope};
 use crate::registry::RegistrationHandle;
 
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
@@ -143,6 +143,14 @@ async fn create(ctx: RequestCtx, params: WorkspaceCreateParams) -> Result<Worksp
             ),
         ));
     }
+    // An agent run creates worktrees and sibling workspaces only in its own project (decision 0191).
+    if ctx.principal.run().is_some() {
+        let domain = shared(&ctx);
+        let selector = params.project.clone();
+        let project =
+            blocking(move || domain.show_project(&selector).map(|shown| shown.id)).await?;
+        create_scope(&ctx.principal, &project)?;
+    }
     let no_setup = params.no_setup;
     // A request that the agent start would refuse creates nothing (decision 0175).
     if let Some(agent) = &params.startup_agent {
@@ -167,6 +175,11 @@ async fn create(ctx: RequestCtx, params: WorkspaceCreateParams) -> Result<Worksp
         );
     }
     Ok(workspace)
+}
+
+/// Whether `principal` may create a workspace in `project`: an agent run only in its own (decision 0191).
+fn create_scope(principal: &Principal, project: &str) -> Result<(), ErrorBody> {
+    require_run_scope(principal, workspaces::CREATE, Some(project))
 }
 
 async fn list(ctx: RequestCtx, params: WorkspaceListParams) -> Result<WorkspaceList, ErrorBody> {
@@ -530,4 +543,27 @@ async fn rename(ctx: RequestCtx, params: WorkspaceRenameParams) -> Result<Worksp
 async fn check(ctx: RequestCtx, params: WorkspaceRef) -> Result<WorkspaceCheck, ErrorBody> {
     let domain = shared(&ctx);
     blocking(move || domain.check_workspace(&params.workspace)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use massorca_protocol::codes;
+
+    use super::create_scope;
+    use crate::permission::Principal;
+    use crate::permission::tests::run_principal;
+
+    #[test]
+    fn a_run_creates_workspaces_only_in_its_own_project() {
+        // A coordinator still makes worktrees and sibling workspaces of its project.
+        assert!(create_scope(&run_principal(), "proj-1").is_ok());
+        let refused = create_scope(&run_principal(), "proj-2").unwrap_err();
+        assert_eq!(refused.code, codes::PERMISSION_RUN_SCOPE);
+        assert!(
+            refused.message.starts_with("workspace.create"),
+            "{}",
+            refused.message
+        );
+        assert!(create_scope(&Principal::Owner, "proj-2").is_ok());
+    }
 }

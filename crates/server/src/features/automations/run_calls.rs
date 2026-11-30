@@ -4,7 +4,7 @@
 
 use massorca_core_store::{now_ms, run_state};
 use massorca_protocol::methods::automations::{
-    AutomationRun, AutomationRunList, AutomationRunNowParams, AutomationRunsParams,
+    self, AutomationRun, AutomationRunList, AutomationRunNowParams, AutomationRunsParams,
     DEFAULT_RUNS_LIMIT, MAX_RUNS_LIMIT,
 };
 use massorca_protocol::methods::events::{ChangeEvent, TOPIC_WORKSPACE_CREATED};
@@ -14,6 +14,7 @@ use super::destination::refusal;
 use super::launch::dispatch;
 use super::launch_options::session_refusal;
 use super::ownership::{fence_run, lost_fence};
+use super::run_scope;
 use super::runs::{TRIGGER_MANUAL, placed_run, prune, publish, run_view};
 use super::selectors::automation;
 use crate::context::RequestCtx;
@@ -25,8 +26,10 @@ pub(super) async fn run_now(
     params: AutomationRunNowParams,
 ) -> Result<AutomationRun, ErrorBody> {
     let workspaces = for_mutation(&ctx).await?;
+    let principal = ctx.principal.clone();
     let (run, made) = blocking(&ctx, move |store, agents| {
         let row = automation(store, &params.automation)?;
+        run_scope(&principal, automations::RUN_NOW, row.project_id.as_deref())?;
         // An orphan or a stale owner is refused before anything is recorded (AUTO-08).
         let revision = fence_run(store, &row.id, params.expected_owner.as_ref())?;
         let seen = super::ownership::ownership(store, &row.id)?.map(|ownership| ownership.owner);
