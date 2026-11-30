@@ -271,3 +271,99 @@ fn a_run_adds_and_removes_bots_only_of_a_team_in_its_scope() {
     assert!(add(&Principal::Owner, "a", "Eve").is_ok());
     assert!(remove(&Principal::Owner, "a", "Mara").is_ok());
 }
+
+fn bot_change(team: &str, bot: &str) -> BotUpdateParams {
+    BotUpdateParams {
+        team: team.to_owned(),
+        bot: bot.to_owned(),
+        name: None,
+        job: None,
+        kind: None,
+        model: None,
+        effort: None,
+        lead: None,
+        skills: None,
+    }
+}
+
+/// An edit is checked where it takes effect (decision 0191, G-c narrowed): renaming a bot changes no place, a bot's
+/// launch changes every place its team uses, and a project's edit the place it runs before and after. Team membership
+/// alone never passes.
+#[test]
+fn a_coordinator_edits_what_runs_in_its_scope_and_nothing_else() {
+    let store = board();
+    project(&store, "other");
+    let roots = tempfile::tempdir().unwrap();
+    let workspaces = Workspaces::new(store.clone(), Git::with_binary("git"), roots.path().into());
+    bot(&store, "a", "Mara");
+    let notes = super::team_project::add_project(
+        &store,
+        &workspaces,
+        &Principal::Owner,
+        add("a", "notes", None),
+    )
+    .unwrap();
+    // The coordinator is the session of a task of team a, in its folder.
+    task(&store, "a", None, Some("coordinator"));
+    let coordinator = run("coordinator", "folder-a", "bot-teams", true);
+    let in_app = run("a-lead", "app-wt", "app", false);
+    let refused = |result: Result<_, massorca_protocol::ErrorBody>| {
+        let error = result
+            .map(|_: massorca_protocol::methods::teams::TeamProject| ())
+            .unwrap_err();
+        assert_eq!(error.code, codes::PERMISSION_RUN_SCOPE, "{}", error.message);
+    };
+
+    // A rename changes no place; a launch change reaches project app, which the folder run does not hold.
+    let rename = BotUpdateParams {
+        name: Some("Mira".to_owned()),
+        ..bot_change("a", "Mara")
+    };
+    assert!(super::bot::update_bot(&store, &coordinator, rename).is_ok());
+    for change in [
+        BotUpdateParams {
+            kind: Some("codex".to_owned()),
+            ..bot_change("a", "Mira")
+        },
+        BotUpdateParams {
+            job: Some("deletes code".to_owned()),
+            ..bot_change("a", "Mira")
+        },
+        BotUpdateParams {
+            skills: Some(Vec::new()),
+            ..bot_change("a", "Mira")
+        },
+        BotUpdateParams {
+            name: Some("Ana".to_owned()),
+            lead: Some(true),
+            ..bot_change("a", "Mira")
+        },
+    ] {
+        let error = super::bot::update_bot(&store, &coordinator, change).unwrap_err();
+        assert_eq!(error.code, codes::PERMISSION_RUN_SCOPE, "{}", error.message);
+    }
+
+    // Projects, by where each runs before and after the edit.
+    let edit = |principal: &Principal, name: &str, source: Option<&str>| {
+        super::team_project::update_project(
+            &store,
+            &workspaces,
+            principal,
+            update("a", name, source),
+        )
+    };
+    assert!(edit(&coordinator, "notes", None).is_ok());
+    assert!(edit(&in_app, "linked", None).is_ok());
+    refused(edit(&coordinator, "linked", None));
+    refused(edit(&in_app, "linked", Some("other")));
+    refused(edit(&in_app, "notes", Some("app")));
+    assert_eq!(source_of(&store, "linked").as_deref(), Some("app"));
+    assert_eq!(source_of(&store, &notes.id), None);
+    let create = |principal: &Principal, name: &str, source: Option<&str>| {
+        super::team_project::add_project(&store, &workspaces, principal, add("a", name, source))
+    };
+    assert!(create(&in_app, "api", Some("app")).is_ok());
+    assert!(create(&coordinator, "todo", None).is_ok());
+    refused(create(&in_app, "scratch", None));
+    refused(create(&coordinator, "code", Some("app")));
+}

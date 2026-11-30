@@ -34,6 +34,15 @@ pub(crate) fn board_place(
             .and_then(|project| project.source_project_id),
         None => None,
     };
+    linked_place(store, team_id, source)
+}
+
+/// Where work of team `team_id` runs in a project linked to `source`, or in no linked project.
+pub(crate) fn linked_place(
+    store: &Store,
+    team_id: &str,
+    source: Option<String>,
+) -> Result<BoardPlace, StoreError> {
     Ok(match source {
         Some(source) => BoardPlace::Linked(source),
         None => BoardPlace::Folder(store.team_workspace(team_id)?),

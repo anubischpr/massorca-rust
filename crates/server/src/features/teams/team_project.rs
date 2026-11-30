@@ -14,7 +14,7 @@ use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::features::workspace_domain::{publish, shared};
 use crate::owner::Owner;
-use crate::permission::{Permission, Principal, require_run_scope};
+use crate::permission::{Permission, Principal, linked_place};
 use crate::registry::RegistrationHandle;
 
 use super::{blocking, invalid, non_blank, optional_text, selectors, store_error};
@@ -126,8 +126,8 @@ async fn remove(
     Ok(project)
 }
 
-/// Adds a project to a team. A team starts work in each of its projects later, so an agent run adds one only to a team
-/// in its scope, and links it only to a Workspaces project in its scope (decision 0191, G-c).
+/// Adds a project to a team. The team starts its tasks later where the project runs (its linked Workspaces project,
+/// else the team's folder), so an agent run adds one only where that place is in its scope (decision 0191, G-c).
 pub(super) fn add_project(
     store: &Store,
     workspaces: &Workspaces,
@@ -135,10 +135,15 @@ pub(super) fn add_project(
     params: TeamProjectAddParams,
 ) -> Result<TeamProject, ErrorBody> {
     let team = selectors::team(store, &params.team)?;
-    super::require_team_in_scope(store, principal, teams::PROJECT_ADD, &team)?;
     let code_source = code_source_name(&team, params.code_source)?;
     let source_project_id = source_project_id(workspaces, &team, params.source_project)?;
-    link_in_scope(principal, teams::PROJECT_ADD, source_project_id.as_deref())?;
+    runs_in_scope(
+        store,
+        principal,
+        teams::PROJECT_ADD,
+        &team.id,
+        source_project_id.clone(),
+    )?;
     one_code_source(source_project_id.as_deref(), code_source.as_deref())?;
     let row = TeamProjectRow {
         id: new_id(),
@@ -154,7 +159,8 @@ pub(super) fn add_project(
     Ok(project_view(&row, &workspace_projects(workspaces)?))
 }
 
-/// Changes a team's project, under the rule of [`add_project`]: a run cannot repoint it to a project outside its scope.
+/// Changes a team's project, under the rule of [`add_project`] where it runs both before and after the change: a run
+/// cannot edit a project that runs outside its scope, nor repoint one there.
 pub(super) fn update_project(
     store: &Store,
     workspaces: &Workspaces,
@@ -162,8 +168,14 @@ pub(super) fn update_project(
     params: TeamProjectUpdateParams,
 ) -> Result<TeamProject, ErrorBody> {
     let team = selectors::team(store, &params.team)?;
-    super::require_team_in_scope(store, principal, teams::PROJECT_UPDATE, &team)?;
     let mut row = selectors::team_project(store, &team, &params.project)?;
+    runs_in_scope(
+        store,
+        principal,
+        teams::PROJECT_UPDATE,
+        &team.id,
+        row.source_project_id.clone(),
+    )?;
     if let Some(name) = params.name {
         row.name = non_blank(&name, "the project name")?;
     }
@@ -176,10 +188,12 @@ pub(super) fn update_project(
     let code_given = params.source_project.is_some() || params.code_source.is_some();
     if let Some(source) = params.source_project {
         row.source_project_id = source_project_id(workspaces, &team, Some(source))?;
-        link_in_scope(
+        runs_in_scope(
+            store,
             principal,
             teams::PROJECT_UPDATE,
-            row.source_project_id.as_deref(),
+            &team.id,
+            row.source_project_id.clone(),
         )?;
     }
     if params.code_source.is_some() {
@@ -272,17 +286,20 @@ fn source_project_id(
     }
 }
 
-/// Refuses an agent run linking a team project to a Workspaces project outside its scope (decision 0191, G-c): the team
-/// would start its tasks there later. Other principals pass.
-fn link_in_scope(
+/// Refuses an agent run a team project of `team_id` linked to `source` (or to none) that runs outside its scope
+/// (decision 0191, G-c). Other principals pass.
+fn runs_in_scope(
+    store: &Store,
     principal: &Principal,
     method: &str,
-    source: Option<&str>,
+    team_id: &str,
+    source: Option<String>,
 ) -> Result<(), ErrorBody> {
-    match source {
-        Some(source) => require_run_scope(principal, method, None, Some(source)),
-        None => Ok(()),
+    if principal.run().is_none() {
+        return Ok(());
     }
+    let place = linked_place(store, team_id, source).map_err(store_error)?;
+    super::require_board_place_in_scope(principal, method, &place)
 }
 
 /// A project has one code source: a linked Workspaces project or a new folder with git, never both (decision 0126).

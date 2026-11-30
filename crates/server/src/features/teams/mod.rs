@@ -39,7 +39,7 @@ use massorca_protocol::{ErrorBody, capabilities, codes};
 use crate::context::{AppState, Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::owner::Owner;
-use crate::permission::{Principal, board_place, require_run_scope};
+use crate::permission::{BoardPlace, Principal, board_place, require_run_scope};
 use crate::registry::RegistrationHandle;
 
 pub(crate) use task_outcome::follow_task_outcomes;
@@ -180,17 +180,22 @@ pub(crate) fn require_task_place_in_scope(
     method: &str,
     task: &TaskRow,
 ) -> Result<(), ErrorBody> {
-    let Some(run) = principal.run() else {
+    if principal.run().is_none() {
         return Ok(());
-    };
+    }
     let place =
         board_place(store, &task.team_id, task.project_id.as_deref()).map_err(store_error)?;
+    require_board_place_in_scope(principal, method, &place)
+}
+
+/// Refuses an agent run Board work at `place` outside its scope (decision 0191). Other principals pass.
+pub(crate) fn require_board_place_in_scope(
+    principal: &Principal,
+    method: &str,
+    place: &BoardPlace,
+) -> Result<(), ErrorBody> {
     let (workspace, project) = place.scope();
-    if run.permits(workspace, project) {
-        Ok(())
-    } else {
-        Err(ErrorBody::from(run.refusal(method, project)))
-    }
+    require_run_scope(principal, method, workspace, project)
 }
 
 /// [`require_task_in_scope`] for the task `selector` names.

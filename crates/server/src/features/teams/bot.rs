@@ -137,7 +137,16 @@ pub(super) fn update_bot(
     params: BotUpdateParams,
 ) -> Result<Bot, ErrorBody> {
     let team = selectors::team(store, &params.team)?;
-    super::require_team_in_scope(store, principal, teams::BOT_UPDATE, &team)?;
+    // A rename changes no place; what the bot runs as or does changes every place its team uses (decision 0191, G-c).
+    let launch = params.job.is_some()
+        || params.kind.is_some()
+        || params.model.is_some()
+        || params.effort.is_some()
+        || params.lead.is_some()
+        || params.skills.is_some();
+    if launch {
+        super::require_team_in_scope(store, principal, teams::BOT_UPDATE, &team)?;
+    }
     let mut row = selectors::bot(store, &team, &params.bot)?;
     let skills = params.skills.map(skill_names).transpose()?;
     if let Some(name) = params.name {
