@@ -90,6 +90,21 @@ enum Call {
     Start(StartCall),
 }
 
+#[gpui::test]
+fn the_home_composer_has_no_key_hint_row(cx: &mut TestAppContext) {
+    let (rig, cx) = home_rig(cx);
+    let _composer = home_composer(&rig, cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("start-key-hints").is_none(),
+        "no key hint row sits under the home composer"
+    );
+    assert!(
+        cx.debug_bounds("start-key-hint-Enter").is_none(),
+        "no Enter hint either"
+    );
+}
+
 fn next_call(script: &mut Script) -> Option<Call> {
     while let Some(command) = script.next() {
         match command {
@@ -187,23 +202,6 @@ fn the_title_names_the_chosen_project_and_the_name_opens_its_menu(cx: &mut TestA
     assert!(
         rig.shell
             .read_with(cx, |shell, _| shell.dialogs.menu.is_some())
-    );
-}
-
-#[gpui::test]
-fn the_home_key_hints_start_at_the_composer_left_edge_not_centred(cx: &mut TestAppContext) {
-    let (_rig, cx) = home_rig(cx);
-    draw(cx);
-    let column = cx
-        .debug_bounds("home-start-column")
-        .expect("the page column is drawn");
-    let enter = cx
-        .debug_bounds("start-key-hint-Enter")
-        .expect("the Enter hint is drawn");
-    let offset = f32::from(enter.origin.x) - f32::from(column.origin.x);
-    assert!(
-        offset <= 1.0,
-        "the Enter hint starts {offset} px inside the column, not at its left edge"
     );
 }
 

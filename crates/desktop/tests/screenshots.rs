@@ -69,6 +69,8 @@ const AUTOMATIONS_ROW: (f32, f32) = (127.0, 174.0);
 const WORKSPACE_ROW: (f32, f32) = (150.0, 334.0);
 const UNREACHABLE_SESSION_ROW: (f32, f32) = (200.0, 574.0);
 const STATUS_HOSTS: (f32, f32) = (1357.0, 888.0);
+/// The Status bar's Keyboard shortcuts item, at its right end (A108).
+const SHORTCUT_ITEM: (f32, f32) = (1418.0, 888.0);
 const SESSION_SUMMARY_TOGGLE: (f32, f32) = (1220.0, 18.0);
 const WORK_PANEL_TOGGLE: (f32, f32) = (1252.0, 18.0);
 const PROJECT_SIDEBAR_TOGGLE: (f32, f32) = (1284.0, 18.0);
@@ -342,6 +344,11 @@ fn quick_open(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::R
 
 fn usage_popover(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
     click(cx, window, USAGE_RING)
+}
+
+/// Clicks the Status bar's Keyboard shortcuts item, which opens its list above the bar (A108).
+fn shortcut_list(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
+    click(cx, window, SHORTCUT_ITEM)
 }
 
 /// The clock the fixture shots read usage at, so their check and reset times are the same on every run.
@@ -672,6 +679,37 @@ fn usage_fixture_screenshots() -> anyhow::Result<()> {
             support::write_png(&mut cx, window, &path)?;
             cx.update_window(window, |_, window, _| window.remove_window())?;
         }
+    }
+    Ok(())
+}
+
+/// The Keyboard shortcuts popover above the Status bar's item, in both themes (A108). Run with
+/// `-- --ignored --exact shortcut_list_screenshots`; no service is needed.
+#[test]
+#[ignore = "writes PNG screenshots; run with -- --ignored"]
+fn shortcut_list_screenshots() -> anyhow::Result<()> {
+    let Some((mut cx, _platform)) = support::headless_context(Arc::new(Assets)) else {
+        return Ok(());
+    };
+    cx.update(|app| massorca_ui::init(Appearance::Dark, app))?;
+    cx.update(shell::bind_keys);
+    support::assert_geist_loaded(&cx)?;
+    let dir = support::output_dir()?;
+    // The sample shell with the list opened by its item: no service is ever reached.
+    let home = TempDir::new()?;
+    let shot = Shot {
+        name: "shortcut-list",
+        width: WIDTH,
+        data: Data::Sample,
+        reach: shortcut_list,
+    };
+    for (theme, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
+        cx.update(|app| Theme::set(appearance, app));
+        let window = open(&mut cx, &shot, home.path())?;
+        (shot.reach)(&mut cx, window)?;
+        let path = dir.join(format!("shell-{theme}-{}.png", shot.name));
+        support::write_png(&mut cx, window, &path)?;
+        cx.update_window(window, |_, window, _| window.remove_window())?;
     }
     Ok(())
 }

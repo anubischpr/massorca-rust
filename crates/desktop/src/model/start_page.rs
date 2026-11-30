@@ -125,14 +125,6 @@ fn version_and_range(chat: &KindChat) -> Option<(&str, &str)> {
 pub const TERMINAL_NOTE: &str =
     "The agent runs in its own terminal. Some features are limited there.";
 
-/// The key hints under the composer, each key with what it does (D-AG-01).
-pub const KEY_HINTS: [(&str, &str); 4] = [
-    ("Enter", "send"),
-    ("Shift+Enter", "new line"),
-    ("@", "mention files"),
-    ("/", "commands"),
-];
-
 /// One workspace as the start page shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceStart {
@@ -403,13 +395,11 @@ mod tests {
     }
 
     #[test]
-    fn the_composer_keeps_the_session_placeholder_and_its_key_hints() {
+    fn the_composer_keeps_the_session_placeholder() {
         assert_eq!(
             COMPOSER_PLACEHOLDER,
             "Ask anything, @ to mention files, / for commands"
         );
-        let keys: Vec<&str> = KEY_HINTS.iter().map(|(key, _)| *key).collect();
-        assert_eq!(keys, ["Enter", "Shift+Enter", "@", "/"]);
     }
 
     #[test]

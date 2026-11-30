@@ -193,7 +193,7 @@ fn text_area_rows() -> Vec<KeyEntry> {
         row("Cut", crate::cmd_or_ctrl!("x"), key_binding_route!(text_area::CutSelection)),
         row("Paste", crate::cmd_or_ctrl!("v"), key_binding_route!(text_area::PasteText)),
         row("Send", KeyForms::same("enter"), key_binding_route!(text_area::Submit)),
-        row("Send with the modifier", crate::cmd_or_ctrl!("enter"), key_binding_route!(text_area::SubmitWithModifier)),
+        row("Send from any line", crate::cmd_or_ctrl!("enter"), key_binding_route!(text_area::SubmitWithModifier)),
         row("New line", KeyForms::same("shift-enter"), key_binding_route!(text_area::InsertNewline)),
         row("Cancel", KeyForms::same("escape"), key_binding_route!(text_area::Cancel)),
         // Shared editing shortcuts, macOS form first, then the other platforms' form.

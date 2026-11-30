@@ -415,6 +415,15 @@ fn keys_in(group: KeyGroup, action: &str, mac: bool) -> Vec<&'static str> {
 }
 
 #[test]
+fn the_modifier_send_row_reads_send_from_any_line() {
+    assert!(
+        entries()
+            .iter()
+            .any(|entry| entry.label == "Send from any line")
+    );
+}
+
+#[test]
 fn mac_bindings_match_the_widgets_bindings_before_the_table() {
     assert_eq!(binding_rows(&entries(), true), MAC_BINDINGS);
 }

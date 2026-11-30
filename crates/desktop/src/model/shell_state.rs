@@ -60,6 +60,8 @@ pub struct ShellModel {
     /// The usage ring under the pointer, and whether the pointer is over the open popover (A102).
     usage_hover: Option<usize>,
     usage_panel_hover: bool,
+    /// Whether the Keyboard shortcuts popover is open (A108).
+    shortcut_list: bool,
     /// The usage refreshes the service has not answered yet, by the account each ring reads (`None` for a ring that is not one).
     usage_refreshing: Vec<UsageParams>,
     /// The Status bar items this window hides.
@@ -98,6 +100,7 @@ impl ShellModel {
             usage_pinned: false,
             usage_hover: None,
             usage_panel_hover: false,
+            shortcut_list: false,
             usage_refreshing: Vec::new(),
             status_items: StatusItemVisibility::default(),
             recent: RecentActions::default(),
@@ -529,6 +532,21 @@ impl ShellModel {
     /// Shows a hidden Status bar item or hides a shown one, as the visibility menu does.
     pub fn toggle_status_item(&mut self, item: StatusItem) {
         self.status_items.toggle(item);
+    }
+
+    /// Whether the Keyboard shortcuts popover is open (A108).
+    pub fn shortcut_list_open(&self) -> bool {
+        self.shortcut_list
+    }
+
+    /// Opens the Keyboard shortcuts popover, or closes it when it is open: `Mod+/` and the status item (A108).
+    pub fn toggle_shortcut_list(&mut self) {
+        self.shortcut_list = !self.shortcut_list;
+    }
+
+    /// Closes the Keyboard shortcuts popover, returning whether it was open.
+    pub fn close_shortcut_list(&mut self) -> bool {
+        std::mem::replace(&mut self.shortcut_list, false)
     }
 
     /// The ring whose usage popover is open, if it still exists in the snapshot.

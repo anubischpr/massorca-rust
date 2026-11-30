@@ -17,6 +17,7 @@ actions!(
         ToggleCommandPalette,
         OpenQuickOpen,
         OpenSettings,
+        ToggleShortcutList,
         PaletteUp,
         PaletteDown
     ]

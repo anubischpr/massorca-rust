@@ -24,9 +24,7 @@ use massorca_ui::tokens::{
 use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled, Theme};
 
 use super::Shell;
-use super::start_page::{
-    key_hints, profile_banner, project_title_link, refuse_send, starting_line,
-};
+use super::start_page::{profile_banner, project_title_link, refuse_send, starting_line};
 use super::start_placement::{host_pill, off_pill, pill, pill_focus, placement_card};
 use super::workspace_dialogs::{MenuTarget, ProjectMenuChoice, project_menu};
 use crate::model::home_start::{
@@ -274,7 +272,6 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
                     .child(TERMINAL_NOTE),
             )
         })
-        .child(key_hints(&theme))
         .when_some(frame.starting.clone(), |column, status| {
             column.child(starting_line(status, &theme))
         });
