@@ -142,7 +142,7 @@ Named gaps, each a follow-up row:
   `workspace.list`, `project.list`, `task.list` and `team.show` show a run items outside its scope; they are not
   filtered, and this is a known gap. The follow-up after the next one filters each list by the run's scope.
 - G-b (follow-up PR next) `agent.start --env` values are not checked for a run.
-- G-c (follow-up PR next) `team.bot_update` and `team.project_add` are open to a run.
+- G-c (follow-up PR next) `team.bot_update`, `team.project_add` and `team.project_update` are open to a run. A run can repoint its team project's `source_project` to another project and then `team.delegate`, which creates the child's worktree there before the core refuses the spawn. The follow-up checks the child's place before `start_task` in `team_delegate.rs` and keeps `source_project` inside the run's scope.
 
 ## Consequences
 
