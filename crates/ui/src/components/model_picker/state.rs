@@ -85,6 +85,7 @@ pub struct PickerState {
     query: String,
     expanded: bool,
     highlight: usize,
+    unset_highlighted: bool,
     no_agents_installed: bool,
     fast_reason: Option<SharedString>,
     /// The label of the choice that leaves model and effort to the owner; `None` offers no such choice.
@@ -113,6 +114,7 @@ impl PickerState {
             query: String::new(),
             expanded: false,
             highlight: 0,
+            unset_highlighted: false,
             no_agents_installed: false,
             fast_reason: None,
             unset: None,
@@ -354,11 +356,43 @@ impl PickerState {
     }
 
     pub fn highlighted_row(&self) -> Option<RowRef> {
+        if self.unset_highlighted {
+            return None;
+        }
         self.rows().get(self.highlight).copied()
     }
 
-    /// Moves the highlight by `delta` rows, stopping at the first and the last.
+    /// The agent whose unset row the list shows above its models, if any.
+    pub fn unset_row_agent(&self) -> Option<usize> {
+        match self.view {
+            PickerView::Agent(agent) if self.unset.is_some() && self.query.is_empty() => {
+                Some(agent)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the highlight is on the unset row, which sits above the first model.
+    pub fn unset_highlighted(&self) -> bool {
+        self.unset_highlighted
+    }
+
+    /// Moves the highlight by `delta` rows, stopping at the first and the last. The unset row,
+    /// when shown, sits above the first model; Mod+n and favourites never count it.
     pub fn move_highlight(&mut self, delta: isize) {
+        let has_unset = self.unset_row_agent().is_some();
+        if self.unset_highlighted {
+            if delta > 0 {
+                self.unset_highlighted = false;
+                self.highlight = 0;
+                self.move_highlight(delta - 1);
+            }
+            return;
+        }
+        if has_unset && delta < 0 && (self.highlight as isize + delta) < 0 {
+            self.unset_highlighted = true;
+            return;
+        }
         let last = self.rows().len().saturating_sub(1);
         self.highlight = (self.highlight as isize + delta).clamp(0, last as isize) as usize;
     }
@@ -367,11 +401,13 @@ impl PickerState {
         self.view = view;
         self.expanded = false;
         self.highlight = 0;
+        self.unset_highlighted = false;
     }
 
     pub fn set_query(&mut self, query: &str) {
         self.query = query.to_owned();
         self.highlight = 0;
+        self.unset_highlighted = false;
     }
 
     pub fn expand(&mut self) {
@@ -407,7 +443,10 @@ impl PickerState {
             effort,
             fast: self.choice.fast && model.fast,
         };
-        self.agent = Some(row.agent);
+        // Without an unset choice the agent follows the model only, as before.
+        if self.unset.is_some() {
+            self.agent = Some(row.agent);
+        }
         true
     }
 
@@ -773,6 +812,46 @@ mod tests {
         assert_eq!(state.chip_labels().0, "gpt-old (not offered)");
         state.select_model(state.locate("gpt").unwrap());
         assert_eq!(state.chip_labels().0, "GPT-5 Codex");
+    }
+
+    #[test]
+    fn up_from_the_first_model_reaches_the_unset_row_and_down_leaves_it() {
+        let mut state = unset_on(0);
+        state.move_highlight(-1);
+        assert!(state.unset_highlighted());
+        assert_eq!(state.highlighted_row(), None);
+        state.move_highlight(-1);
+        assert!(state.unset_highlighted(), "the unset row is the top");
+        state.move_highlight(1);
+        assert!(!state.unset_highlighted());
+        assert_eq!(state.highlighted_row(), state.locate("opus"));
+    }
+
+    #[test]
+    fn without_unset_up_stops_on_the_first_model() {
+        let mut state = sample();
+        state.move_highlight(-1);
+        assert!(!state.unset_highlighted());
+        assert_eq!(state.highlight(), 0);
+    }
+
+    #[test]
+    fn without_unset_a_vanished_model_shows_the_first_agent_as_before() {
+        let mut state = sample();
+        state.select_model(state.locate("gpt").unwrap());
+        let agents: Vec<AgentOption> = state.agents()[..1].to_vec();
+        let state = PickerState::new(agents, state.choice().clone());
+        assert_eq!(state.current_agent(), None);
+        assert_eq!(state.current_kind(), AgentKind::Claude);
+    }
+
+    #[test]
+    fn without_unset_choosing_a_model_names_no_agent_of_its_own() {
+        let mut state = sample();
+        state.select_model(state.locate("gpt").unwrap());
+        state.choice.model = "gone".into();
+        assert_eq!(state.current_agent(), None);
+        assert_eq!(state.current_kind(), AgentKind::Claude);
     }
 
     #[test]

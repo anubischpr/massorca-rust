@@ -431,6 +431,9 @@ impl ModelPicker {
             .text_style(if current { TYPE_BODY_STRONG } else { TYPE_BODY })
             .text_color(p.text.secondary)
             .hover(move |s| s.bg(p.fill.hover_overlay))
+            .when(self.state.unset_highlighted(), |row| {
+                row.bg(p.fill.selected_overlay)
+            })
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_unset(agent, cx)))
             .child(
                 div()

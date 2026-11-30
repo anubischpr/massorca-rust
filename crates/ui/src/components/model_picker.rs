@@ -146,7 +146,11 @@ impl ModelPicker {
                     cx.notify();
                 }
                 TextFieldEvent::Submitted => {
-                    if let Some(row) = this.state.highlighted_row() {
+                    if this.state.unset_highlighted()
+                        && let Some(agent) = this.state.unset_row_agent()
+                    {
+                        this.choose_unset(agent, cx);
+                    } else if let Some(row) = this.state.highlighted_row() {
                         this.choose_row(row, cx);
                     }
                     cx.notify();
@@ -684,6 +688,32 @@ mod tests {
         assert_eq!(
             choices.borrow().last().map(|choice| choice.model.clone()),
             Some(gpui::SharedString::default())
+        );
+    }
+
+    #[gpui::test]
+    fn up_and_enter_choose_the_unset_row_and_down_leaves_it(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::components::text_field::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let (picker, cx) = cx.add_window_view(|_, cx| {
+            ModelPicker::new(sample().with_unset("Picked from the job".into()), cx)
+        });
+        let choices = record_choices(&picker, cx);
+        open_and_draw(&picker, cx);
+        cx.simulate_keystrokes("up");
+        assert!(picker.read_with(cx, |picker, _| picker.state().unset_highlighted()));
+        cx.simulate_keystrokes("down");
+        assert!(!picker.read_with(cx, |picker, _| picker.state().unset_highlighted()));
+        cx.simulate_keystrokes("up enter");
+        assert_eq!(
+            choices.borrow().last().map(|choice| choice.model.clone()),
+            Some(gpui::SharedString::default())
+        );
+        assert_eq!(
+            picker.read_with(cx, |picker, _| picker.state().current_agent()),
+            Some(0)
         );
     }
 
