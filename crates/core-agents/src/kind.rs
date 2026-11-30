@@ -119,6 +119,10 @@ pub struct UsageRefreshDecl {
     pub timeout_ms: u64,
     #[serde(default)]
     pub terminal: bool,
+    /// Text the terminal shows once the CLI waits for input, any one of them: until one shows, nothing is written to it.
+    /// Compared without whitespace or escape sequences. Required with `terminal`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ready: Vec<String>,
 }
 
 /// The structured dialects MassOrca speaks, by the name a kind's `chat.adapter` gives.
@@ -946,6 +950,14 @@ impl KindDecl {
         }
         if refresh.start_delay_ms >= refresh.timeout_ms {
             problems.push("usage_refresh.start_delay_ms must be below timeout_ms".to_owned());
+        }
+        if refresh.terminal
+            && (refresh.ready.is_empty() || refresh.ready.iter().any(|text| text.trim().is_empty()))
+        {
+            problems.push(
+                "usage_refresh.ready must hold one or more non-blank strings with terminal"
+                    .to_owned(),
+            );
         }
     }
 
@@ -3828,7 +3840,7 @@ mod usage_refresh_tests {
                 .unwrap()
                 .problems()
         };
-        let good = json!({ "input": ["/usage\r"], "timeout_ms": 25_000, "start_delay_ms": 2_000, "terminal": true });
+        let good = json!({ "input": ["/usage\r"], "timeout_ms": 25_000, "start_delay_ms": 2_000, "terminal": true, "ready": ["? for shortcuts"] });
         assert!(problems(good.clone(), true).is_empty());
         assert_eq!(problems(good, false), ["usage_refresh needs credentials"]);
         for (bad, problem) in [
@@ -3851,6 +3863,14 @@ mod usage_refresh_tests {
             (
                 json!({ "input": ["/usage"], "timeout_ms": 5_000, "start_delay_ms": 5_000 }),
                 "usage_refresh.start_delay_ms",
+            ),
+            (
+                json!({ "input": ["/usage"], "timeout_ms": 5_000, "terminal": true }),
+                "usage_refresh.ready",
+            ),
+            (
+                json!({ "input": ["/usage"], "timeout_ms": 5_000, "terminal": true, "ready": [" "] }),
+                "usage_refresh.ready",
             ),
         ] {
             let found = problems(bad.clone(), true);
