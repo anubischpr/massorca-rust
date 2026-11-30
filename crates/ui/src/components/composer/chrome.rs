@@ -752,6 +752,8 @@ pub(super) fn error_row(
                         .min_w_0()
                         .debug_selector(|| "composer-error-text".into())
                         .line_clamp(3)
+                        // line_clamp alone cuts the text with no ellipsis.
+                        .text_ellipsis()
                         .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
                         .tooltip(tooltip_view(Tooltip::new(full.clone())))
                         .child(full.clone()),
