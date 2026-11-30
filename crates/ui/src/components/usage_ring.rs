@@ -176,6 +176,11 @@ pub fn usage_name(
     }
 }
 
+/// The name of a tokens-only ring: its counts stand in for the limit, which is not reported (A106).
+pub fn tokens_only_name(agent: &str, tokens: &str) -> String {
+    format!("{agent} usage: {tokens}, limit not reported")
+}
+
 /// The arc of a ring: where it starts and how far it sweeps, in degrees from 12 o'clock, and
 /// its colour.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -315,6 +320,7 @@ pub struct UsageRing {
     slot: UsageSlot,
     resets_in: Option<SharedString>,
     host_age: Option<SharedString>,
+    tokens: Option<SharedString>,
 }
 
 impl UsageRing {
@@ -325,6 +331,7 @@ impl UsageRing {
             slot: UsageSlot::default(),
             resets_in: None,
             host_age: None,
+            tokens: None,
         }
     }
 
@@ -345,6 +352,12 @@ impl UsageRing {
         self.host_age = Some(age.into());
         self
     }
+
+    /// Sets the token counts a tokens-only ring names, such as "297k tokens this week".
+    pub fn tokens(mut self, tokens: impl Into<SharedString>) -> Self {
+        self.tokens = Some(tokens.into());
+        self
+    }
 }
 
 impl RenderOnce for UsageRing {
@@ -358,12 +371,17 @@ impl RenderOnce for UsageRing {
         let spin_start = if loading { spin_angle_now() } else { 0.0 };
         let arc = arc_for(self.reading, dimmed, self.slot, &palette, spin_start);
         let track = Hsla::from(palette.usage.ring_track);
-        let name = SharedString::from(usage_name(
-            self.agent.label(),
-            self.reading,
-            self.resets_in.as_deref(),
-            self.host_age.as_deref(),
-        ));
+        let name = SharedString::from(match (self.reading, self.tokens.as_deref()) {
+            (UsageReading::TokensOnly, Some(tokens)) => {
+                tokens_only_name(self.agent.label(), tokens)
+            }
+            _ => usage_name(
+                self.agent.label(),
+                self.reading,
+                self.resets_in.as_deref(),
+                self.host_age.as_deref(),
+            ),
+        });
         let value = match self.reading {
             UsageReading::Percent(percent) => Some(f64::from(clamp_percent(percent))),
             _ => None,
@@ -708,6 +726,18 @@ mod tests {
         assert_close(left, 21.0);
         assert_close(top, 5.0);
     }
+
+    #[test]
+    fn a_tokens_only_name_carries_its_counts_and_that_the_limit_is_not_reported() {
+        assert_eq!(
+            tokens_only_name("Claude", "297k tokens this week"),
+            "Claude usage: 297k tokens this week, limit not reported"
+        );
+        assert_eq!(
+            usage_name("Claude", UsageReading::TokensOnly, None, None),
+            "Claude usage: limit not reported"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -738,5 +768,19 @@ mod a11y_tests {
         })
         .expect("reported");
         assert_eq!(node.numeric_value(), None);
+    }
+
+    #[gpui::test]
+    fn a_tokens_only_ring_is_named_with_its_counts(cx: &mut TestAppContext) {
+        let node = root(cx, |window, cx| {
+            reported(
+                UsageRing::new(AgentKind::Claude, UsageReading::TokensOnly)
+                    .tokens("297k tokens this week")
+                    .render(window, cx),
+            )
+        })
+        .expect("reported");
+        let expected = "Claude usage: 297k tokens this week, limit not reported";
+        assert!(node.label().is_some_and(|label| label == expected));
     }
 }

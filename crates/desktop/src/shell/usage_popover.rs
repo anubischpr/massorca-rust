@@ -15,7 +15,8 @@ use massorca_ui::components::popover::{Popover, PopoverPlacement, PopoverVariant
 use massorca_ui::components::skeleton::{LineWidth, Skeleton};
 use massorca_ui::components::tooltip::TooltipTrigger;
 use massorca_ui::components::usage_ring::{
-    UsageReading, UsageRing, UsageSlot, arc_color, usage_bar, usage_level, usage_name,
+    UsageReading, UsageRing, UsageSlot, arc_color, tokens_only_name, usage_bar, usage_level,
+    usage_name,
 };
 use massorca_ui::icon::{Icon, IconSize};
 use massorca_ui::style::FocusRing;
@@ -87,8 +88,14 @@ pub(super) fn usage_ring(
     let kind = super::rail::agent_kind(usage.agent);
     let reading = usage_reading(usage.status);
     let resets = (!usage.resets_in.is_empty()).then_some(usage.resets_in.as_str());
-    let name = usage_name(kind.label(), reading, resets, None);
+    let name = match (reading, usage.ring_tokens.as_deref()) {
+        (UsageReading::TokensOnly, Some(tokens)) => tokens_only_name(kind.label(), tokens),
+        _ => usage_name(kind.label(), reading, resets, None),
+    };
     let mut ring = UsageRing::new(kind, reading);
+    if let Some(tokens) = usage.ring_tokens.as_deref() {
+        ring = ring.tokens(tokens.to_owned());
+    }
     if let Some(resets) = resets {
         ring = ring.resets_in(resets.to_owned());
     }
@@ -363,6 +370,9 @@ fn window_block(
     if !line.resets.is_empty() {
         block = block.child(caption(line.resets.clone(), theme));
     }
+    if counts_only_tokens(line) {
+        block = block.role(Role::Group).aria_label(tokens_block_name(line));
+    }
     block.into_any_element()
 }
 
@@ -470,9 +480,19 @@ fn error_text(showing_last: bool) -> &'static str {
     }
 }
 
+/// Whether a window counts tokens and no percentage: its value is not "Not reported" (A106).
+fn counts_only_tokens(line: &UsageWindowLine) -> bool {
+    line.left.is_none() && line.value != crate::model::shell::WINDOW_NOT_REPORTED
+}
+
+/// The accessible name of a tokens-only window: its title, its counts, and that its limit is not reported (A106).
+fn tokens_block_name(line: &UsageWindowLine) -> String {
+    format!("{} {}, limit not reported", line.title, line.value)
+}
+
 /// Whether every window in the list counts tokens only, so the popover says that limits were not reported (A106).
 fn all_token_only(lines: &[UsageWindowLine]) -> bool {
-    !lines.is_empty() && lines.iter().all(|line| line.left.is_none())
+    !lines.is_empty() && lines.iter().all(counts_only_tokens)
 }
 
 /// Two skeleton windows while the reading is pending: a 96 px label line, a full-width bar and a 120 px reset line each, as a real window has (A103).
@@ -870,6 +890,33 @@ mod tests {
         assert_eq!(
             usage_reading(UsageStatus::TokensOnly),
             UsageReading::TokensOnly
+        );
+    }
+
+    #[test]
+    fn a_window_that_reports_nothing_does_not_make_the_list_token_only() {
+        let nothing = UsageWindowLine {
+            title: "Weekly window".into(),
+            value: "Not reported".into(),
+            resets: String::new(),
+            left: None,
+            reached: false,
+        };
+        assert!(!all_token_only(&[nothing]));
+    }
+
+    #[test]
+    fn a_tokens_only_block_is_named_with_its_counts_and_that_its_limit_is_not_reported() {
+        let weekly = UsageWindowLine {
+            title: "Weekly window".into(),
+            value: "297k tokens".into(),
+            resets: String::new(),
+            left: None,
+            reached: false,
+        };
+        assert_eq!(
+            tokens_block_name(&weekly),
+            "Weekly window 297k tokens, limit not reported"
         );
     }
 }

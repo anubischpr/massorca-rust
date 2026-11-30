@@ -124,7 +124,7 @@ pub struct ProjectGroup {
 pub enum UsageStatus {
     /// The percentage left in the window that draws the ring, 0 to 100 (A106).
     Percent(u8),
-    /// Windows came back with token counts and no percentage (A106).
+    /// The account's own limit is not reported, though windows came back: track only, with no dot (A106).
     TokensOnly,
     /// Asked for and not back yet.
     Loading,
@@ -179,6 +179,8 @@ pub struct UsageModel {
     pub windows: Vec<UsageWindowLine>,
     /// How long ago the account was read, such as "3 min ago"; empty when it was never read.
     pub read_text: String,
+    /// The counts a tokens-only ring names, such as "297k tokens this week"; `None` when no window counts tokens (A106).
+    pub ring_tokens: Option<String>,
     /// Why the last read failed; the ring then holds no numbers.
     pub error: Option<String>,
 }
@@ -189,6 +191,9 @@ pub struct UsageAccount {
     pub kind: String,
     pub account: String,
 }
+
+/// The value of a window that reports neither a percentage nor a token count.
+pub const WINDOW_NOT_REPORTED: &str = "Not reported";
 
 /// One limit window of an account, as the usage popover lists it.
 #[derive(Clone, Debug, PartialEq)]
@@ -228,6 +233,7 @@ impl UsageModel {
             plan: None,
             reset_credits: None,
             extra: None,
+            ring_tokens: None,
             windows: Vec::new(),
             read_text: String::new(),
             error: None,

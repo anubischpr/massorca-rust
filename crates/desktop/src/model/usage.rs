@@ -61,14 +61,15 @@ pub fn status_of(account: &AccountUsage) -> UsageStatus {
     }
 }
 
-/// A reading with windows: the ring's percentage left, else token counts only, else not reported.
+/// A reading with windows: the ring's percentage left; else, when the account's own limit is not reported, the track only
+/// (A106); else not reported, when the service returned no window at all.
 fn reading_status(account: &AccountUsage) -> UsageStatus {
     if let Some(left) = ring_window(account).and_then(window_left) {
         UsageStatus::Percent(left)
-    } else if account.windows.iter().any(|window| window.tokens.is_some()) {
-        UsageStatus::TokensOnly
-    } else {
+    } else if account.windows.is_empty() {
         UsageStatus::NotReported
+    } else {
+        UsageStatus::TokensOnly
     }
 }
 
@@ -79,7 +80,7 @@ pub fn window_line(window: &UsageWindow, now_ms: i64) -> UsageWindowLine {
         (Some(0), _) => "Limit reached".to_owned(),
         (Some(left), _) => format!("{left}% left"),
         (None, Some(tokens)) => tokens_text(tokens),
-        (None, None) => "Not reported".to_owned(),
+        (None, None) => super::shell::WINDOW_NOT_REPORTED.to_owned(),
     };
     let resets = match window.resets_at_ms {
         Some(at) if at > now_ms => resets_text(at, now_ms),
@@ -198,7 +199,7 @@ fn window_order(window: &UsageWindow) -> u8 {
 }
 
 /// The window a ring reads: the account's own 5-hour, weekly or monthly window with a reading, in that order. A named window
-/// draws the ring only when no own window has a reading (A102).
+/// never sets the ring (A102).
 fn ring_window(account: &AccountUsage) -> Option<&UsageWindow> {
     [WindowKind::Session, WindowKind::Weekly, WindowKind::Monthly]
         .into_iter()
@@ -206,15 +207,9 @@ fn ring_window(account: &AccountUsage) -> Option<&UsageWindow> {
             own_windows(account)
                 .find(|window| window.window == kind && window_left(window).is_some())
         })
-        .or_else(|| {
-            account
-                .windows
-                .iter()
-                .find(|window| window_left(window).is_some())
-        })
 }
 
-/// The account's own windows: a named window (a model's or a pool's) does not set the ring while one of these has a reading.
+/// The account's own windows: a named window (a model's or a pool's) never sets the ring.
 fn own_windows(account: &AccountUsage) -> impl Iterator<Item = &UsageWindow> {
     account
         .windows
@@ -253,6 +248,7 @@ fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
         .map(plan_text);
     ring.reset_credits = account.reset_credits_available;
     ring.extra = account.extra_usage.as_ref().and_then(extra_of);
+    ring.ring_tokens = ring_token_counts(account);
     ring.read_text = read_at(account)
         .map(|at| ago_text(now_ms - at))
         .unwrap_or_default();
@@ -270,6 +266,29 @@ fn read_at(account: &AccountUsage) -> Option<i64> {
         UsageState::Ok | UsageState::NoData => account.fetched_at_ms,
         _ => None,
     })
+}
+
+/// The windows that count tokens, each with its count.
+fn counted_windows(account: &AccountUsage) -> impl Iterator<Item = (&UsageWindow, u64)> {
+    account
+        .windows
+        .iter()
+        .filter_map(|window| window.tokens.map(|tokens| (window, tokens)))
+}
+
+/// The counts a tokens-only ring names, such as "297k tokens this week": the weekly window's when it counts tokens, else
+/// the first window's, with its period (A106).
+fn ring_token_counts(account: &AccountUsage) -> Option<String> {
+    let (window, tokens) = counted_windows(account)
+        .find(|(window, _)| window.window == WindowKind::Weekly)
+        .or_else(|| counted_windows(account).next())?;
+    let period = match window.window {
+        WindowKind::Session => " this session",
+        WindowKind::Weekly => " this week",
+        WindowKind::Monthly => " this month",
+        WindowKind::Unknown => "",
+    };
+    Some(format!("{}{period}", tokens_text(tokens)))
 }
 
 /// A ring that is not an account: the state of usage on this computer.
@@ -423,14 +442,16 @@ mod tests {
     }
 
     #[test]
-    fn a_window_with_only_tokens_is_tokens_only_and_one_with_nothing_is_not_reported() {
+    fn a_window_with_no_own_limit_is_track_only_and_no_window_at_all_is_not_reported() {
         let mut claude = account("claude", "a-1", UsageState::Ok);
         claude.windows = vec![session(None, Some(120_000))];
         assert_eq!(status_of(&claude), UsageStatus::TokensOnly);
         claude.windows = vec![session(None, None)];
-        assert_eq!(status_of(&claude), UsageStatus::NotReported);
+        assert_eq!(status_of(&claude), UsageStatus::TokensOnly);
         claude.windows = vec![session(Some(0.0), Some(5))];
         assert_eq!(status_of(&claude), UsageStatus::Percent(100));
+        claude.windows.clear();
+        assert_eq!(status_of(&claude), UsageStatus::NotReported);
     }
 
     #[test]
@@ -540,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn a_named_window_does_not_draw_the_ring_while_an_own_window_has_a_reading() {
+    fn a_named_window_never_sets_the_ring_so_named_buckets_alone_leave_it_track_only() {
         let mut claude = account("claude", "a-1", UsageState::Ok);
         claude.windows = vec![
             UsageWindow {
@@ -555,7 +576,8 @@ mod tests {
             name: Some("Gemini 2.5 Pro".into()),
             ..weekly(Some(40.0))
         }];
-        assert_eq!(status_of(&gemini), UsageStatus::Percent(60));
+        assert_eq!(status_of(&gemini), UsageStatus::TokensOnly);
+        assert_eq!(ring(&gemini, 0, NOW).windows.len(), 1);
     }
 
     #[test]
@@ -661,6 +683,25 @@ mod tests {
         claude.windows_read_at_ms = None;
         claude.windows.clear();
         assert_eq!(ring(&claude, 0, NOW).read_text, "");
+    }
+
+    #[test]
+    fn a_tokens_only_ring_names_the_weekly_counts_and_a_session_count_says_this_session() {
+        let mut claude = account("claude", "a-1", UsageState::Ok);
+        claude.windows = vec![
+            session(None, Some(0)),
+            UsageWindow {
+                tokens: Some(297_000),
+                ..UsageWindow::new(WindowKind::Weekly)
+            },
+        ];
+        let model = ring(&claude, 0, NOW);
+        assert_eq!(model.status, UsageStatus::TokensOnly);
+        assert_eq!(model.ring_tokens.as_deref(), Some("297k tokens this week"));
+        let mut session_only = account("claude", "a-2", UsageState::Ok);
+        session_only.windows = vec![session(None, Some(0))];
+        let session_model = ring(&session_only, 0, NOW);
+        assert_eq!(session_model.ring_tokens.as_deref(), Some("0 tokens this session"));
     }
 
     #[test]
