@@ -437,7 +437,7 @@ enum Place {
 /// Board reads whose `project` names a project of the `team` they name, not a Workspaces project (decision 0191, G-g).
 const TEAM_PROJECT_KEYED: &[&str] = &["task.list", "team.board", "team.project_show"];
 
-/// Makes the place a params key names from its text.
+/// Builds a place from a params value.
 type PlaceOf = fn(String) -> Place;
 
 /// The params keys that name a place, with the kind of place each names.
