@@ -17,6 +17,7 @@ pub mod electron_import;
 pub mod event;
 pub mod fast_mode;
 mod folder_trust;
+pub mod history;
 pub mod instructions;
 pub mod kind;
 pub mod kind_settings;
