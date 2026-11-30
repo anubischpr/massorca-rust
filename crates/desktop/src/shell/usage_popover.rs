@@ -1,0 +1,448 @@
+//! The usage ring of the Activity rail and its popover (D-SH-15, A102). Hovering a ring opens its popover after the tooltip
+//! delay, a click or a key pins it open, and the body draws each reported window as a bar in the states of UsageRing.md.
+
+use std::time::Duration;
+
+use gpui::{
+    AnyElement, App, FocusHandle, IntoElement, KeyDownEvent, ParentElement, Role, SharedString,
+    Styled, WeakEntity, div, prelude::*, px,
+};
+use massorca_ui::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
+use massorca_ui::components::popover::{Popover, PopoverPlacement, PopoverVariant, PopoverWidth};
+use massorca_ui::components::skeleton::{LineWidth, Skeleton};
+use massorca_ui::components::usage_ring::{
+    UsageReading, UsageRing, UsageSlot, arc_color, usage_bar, usage_level, usage_name,
+};
+use massorca_ui::icon::{Icon, IconSize};
+use massorca_ui::style::FocusRing;
+use massorca_ui::tokens::{
+    DURATION_BASE, DURATION_TOOLTIP_DELAY, Palette, RADIUS_MD, SIZE_RAIL_BUTTON, SPACE_1, SPACE_2,
+    SPACE_3, TYPE_BODY_SM, TYPE_BODY_STRONG, TYPE_CAPTION,
+};
+use massorca_ui::{IconName, TextStyled, Theme};
+
+use super::{Shell, change};
+use crate::model::shell::{UsageModel, UsageStatus, UsageWindowLine};
+use crate::model::shell_state::ShellModel;
+
+/// The most bars a popover draws; the rest are counted on one line (A102).
+const MAX_BARS: usize = 4;
+
+/// Whether a ring's popover is open, and how: opened by hover (it closes when the pointer leaves both the ring and the
+/// popover), or pinned by a click or a key (it stays until a second click, a click outside or Escape).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UsagePopoverState {
+    Closed,
+    Hover,
+    Pinned,
+}
+
+/// The state of the ring's popover as the shell holds it.
+pub(super) fn usage_popover_state(model: &ShellModel, position: usize) -> UsagePopoverState {
+    if model.usage_popover() != Some(position) {
+        UsagePopoverState::Closed
+    } else if model.usage_pinned() {
+        UsagePopoverState::Pinned
+    } else {
+        UsagePopoverState::Hover
+    }
+}
+
+/// Where a ring's focus lives: the ring itself, the link at the foot of its popover, and whether the ring holds the tab stop.
+pub(super) struct RingFocus<'a> {
+    pub(super) ring: &'a FocusHandle,
+    pub(super) link: &'a FocusHandle,
+    pub(super) tab_stop: bool,
+}
+
+/// One provider's usage ring, in a focusable 36 px item (D-SH-15, A102). Hovering it opens its popover after the tooltip
+/// delay without moving focus; a click, Enter or Space pins the popover open. Escape closes it and returns focus to the
+/// ring, a click outside closes it, and Tab out of the popover closes it.
+pub(super) fn usage_ring(
+    usage: &UsageModel,
+    position: usize,
+    popover: UsagePopoverState,
+    focus: RingFocus<'_>,
+    shell: &WeakEntity<Shell>,
+    theme: &Theme,
+) -> AnyElement {
+    let kind = super::rail::agent_kind(usage.agent);
+    let reading = usage_reading(usage.status);
+    let resets = (!usage.resets_in.is_empty()).then_some(usage.resets_in.as_str());
+    let name = usage_name(kind.label(), reading, resets, None);
+    let mut ring = UsageRing::new(kind, reading);
+    if let Some(resets) = resets {
+        ring = ring.resets_in(resets.to_owned());
+    }
+    if let Some(slot) = UsageSlot::new(usage.slot) {
+        ring = ring.slot(slot);
+    }
+    let press = shell.clone();
+    let key_press = shell.clone();
+    let hover = shell.clone();
+    let hover_later = shell.clone();
+    let link = focus.link.clone();
+    // A tracked handle ignores the element's own tab_stop, so the stop is set on the handle (main's rail does the same).
+    let ring_focus = focus.ring.clone().tab_stop(focus.tab_stop);
+    let mut trigger = div()
+        .id(SharedString::from(format!("rail-usage-{position}")))
+        .debug_selector(move || format!("rail-usage-{position}"))
+        .group("rail-item")
+        .track_focus(&ring_focus)
+        .focus_ring(theme)
+        .role(Role::Button)
+        .aria_label(name)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(SIZE_RAIL_BUTTON))
+        .rounded(px(RADIUS_MD))
+        .cursor_pointer()
+        .on_hover(move |hovered: &bool, _, cx| {
+            let hovered = *hovered;
+            change(&hover, cx, move |shell| {
+                shell.model.hover_usage_ring(position, hovered)
+            });
+            let later = hover_later.clone();
+            if hovered {
+                after_delay(later, DURATION_TOOLTIP_DELAY, cx, move |shell| {
+                    shell.model.usage_hover_opens(position)
+                });
+            } else {
+                after_delay(later, DURATION_BASE, cx, move |shell| {
+                    shell.model.usage_hover_closes(position)
+                });
+            }
+        })
+        .on_click(move |_, _, cx| {
+            change(&press, cx, move |shell| {
+                shell.model.toggle_usage_popover(position)
+            });
+        })
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                change(&key_press, cx, move |shell| {
+                    shell.model.pin_usage_popover(position)
+                });
+                let link = link.clone();
+                window.on_next_frame(move |window, cx| window.focus(&link, cx));
+                cx.stop_propagation();
+            }
+        })
+        .child(ring);
+    trigger = if popover == UsagePopoverState::Pinned {
+        trigger.bg(theme.palette.fill.selected_frame)
+    } else {
+        trigger
+            .hover(|style| style.bg(theme.palette.fill.hover_frame))
+            .active(|style| style.bg(theme.palette.fill.pressed_frame))
+    };
+    let dismiss = shell.clone();
+    let panel = shell.clone();
+    let panel_later = shell.clone();
+    Popover::new(("usage-popover", position), trigger)
+        .open(popover != UsagePopoverState::Closed)
+        .variant(PopoverVariant::Info)
+        .width(PopoverWidth::Small)
+        .placement(PopoverPlacement::Right)
+        .trigger_focus(focus.ring.clone())
+        .on_dismiss(move |_, cx| change(&dismiss, cx, |shell| shell.model.close_usage_popover()))
+        .on_panel_hover(move |hovered, _, cx| {
+            change(&panel, cx, move |shell| {
+                shell.model.hover_usage_panel(hovered)
+            });
+            if !hovered {
+                let later = panel_later.clone();
+                after_delay(later, DURATION_BASE, cx, move |shell| {
+                    shell.model.usage_hover_closes(position)
+                });
+            }
+        })
+        .child(usage_popover_body(
+            usage, position, shell, focus.link, theme,
+        ))
+        .into_any_element()
+}
+
+/// Applies `apply` to the shell after `delay`, and repaints it when `apply` changed the popover (A102's open and close
+/// delays).
+fn after_delay(
+    shell: WeakEntity<Shell>,
+    delay: Duration,
+    cx: &mut App,
+    apply: impl FnOnce(&mut Shell) -> bool + 'static,
+) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(delay).await;
+        let _ = shell.update(cx, |shell, cx| {
+            if apply(shell) {
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+/// The popover's content, top to bottom (A102, A103): the header, then the state's body (bars, text, placeholders or the
+/// error row), then the footer. Only what the service reports is drawn.
+fn usage_popover_body(
+    usage: &UsageModel,
+    position: usize,
+    shell: &WeakEntity<Shell>,
+    link: &FocusHandle,
+    theme: &Theme,
+) -> impl IntoElement {
+    let kind = super::rail::agent_kind(usage.agent);
+    let palette = theme.palette;
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_3))
+        .child(popover_header(kind, theme));
+    body = match usage.status {
+        UsageStatus::Loading => body.child(loading_blocks()),
+        UsageStatus::NotReported => body.child(usage_text(
+            format!(
+                "Usage not reported. {} did not return any usage window for this account.",
+                kind.label()
+            ),
+            theme,
+        )),
+        UsageStatus::Unavailable | UsageStatus::NeedsNewerService => {
+            body.child(usage_text("Usage unavailable".to_owned(), theme))
+        }
+        UsageStatus::SignedOut => body.child(usage_text(
+            format!(
+                "Signed out. Sign in to {} on This PC to see usage.",
+                kind.label()
+            ),
+            theme,
+        )),
+        UsageStatus::Failed => body.child(error_row(theme)),
+        UsageStatus::Percent(_) => body.children(windows_section(usage, position, &palette, theme)),
+    };
+    // A successful read, even an empty one, shows its age; loading, unavailable and a dropped error do not (A103).
+    let checked = match usage.status {
+        UsageStatus::Percent(_) | UsageStatus::NotReported => {
+            (!usage.read_text.is_empty()).then(|| format!("Checked {}", usage.read_text))
+        }
+        UsageStatus::Loading
+        | UsageStatus::Unavailable
+        | UsageStatus::NeedsNewerService
+        | UsageStatus::SignedOut
+        | UsageStatus::Failed => None,
+    };
+    // Signed out sends the person to the accounts page instead of the usage page (A102).
+    let link_label = if usage.status == UsageStatus::SignedOut {
+        "Open accounts"
+    } else {
+        "Open usage page"
+    };
+    body.child(popover_footer(
+        checked, link_label, position, link, shell, theme,
+    ))
+}
+
+/// The window blocks in the order A102 gives, at most `MAX_BARS` of them with a bar. The rest are counted on one line.
+fn windows_section(
+    usage: &UsageModel,
+    position: usize,
+    palette: &Palette,
+    theme: &Theme,
+) -> Vec<AnyElement> {
+    let slot = UsageSlot::new(usage.slot).unwrap_or_default();
+    let mut blocks: Vec<AnyElement> = usage
+        .windows
+        .iter()
+        .take(MAX_BARS)
+        .enumerate()
+        .map(|(index, line)| window_block(line, position, index, slot, palette, theme))
+        .collect();
+    let more = usage.windows.len().saturating_sub(MAX_BARS);
+    if more > 0 {
+        blocks.push(caption(format!("{more} more on the usage page"), theme).into_any_element());
+    }
+    blocks
+}
+
+/// One window (A102): its label and percentage, the bar, and the reset time, `space.1` apart.
+fn window_block(
+    line: &UsageWindowLine,
+    position: usize,
+    index: usize,
+    slot: UsageSlot,
+    palette: &Palette,
+    theme: &Theme,
+) -> AnyElement {
+    let mut top = div()
+        .h(px(20.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_2))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_style(TYPE_BODY_SM)
+                .text_color(theme.palette.text.secondary)
+                .child(line.title.clone()),
+        );
+    let mut block = div()
+        .id(SharedString::from(format!(
+            "usage-window-{position}-{index}"
+        )))
+        .debug_selector(move || format!("usage-window-{position}-{index}"))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1));
+    if let Some(percent) = line.percent {
+        top = top.child(
+            div()
+                .flex_none()
+                .text_style(TYPE_BODY_STRONG)
+                .tabular_figures()
+                .text_color(theme.palette.text.primary)
+                .child(format!("{}%", percent.round() as u64)),
+        );
+        let fill = arc_color(usage_level(percent), slot, palette);
+        block = block.child(top).child(usage_bar(percent, fill, palette));
+    } else {
+        block = block.child(top);
+    }
+    if !line.resets.is_empty() {
+        block = block.child(caption(line.resets.clone(), theme));
+    }
+    block.into_any_element()
+}
+
+/// Two skeleton windows while the reading is pending: a label line, a bar and a reset line each, as a real window has (A103).
+fn loading_blocks() -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_3))
+        .children((0..2).map(|_| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_1))
+                .child(Skeleton::line(LineWidth::Partial))
+                .child(Skeleton::line(LineWidth::Full))
+                .child(Skeleton::line(LineWidth::Partial))
+        }))
+        .into_any_element()
+}
+
+/// The header, one row of 20 px: the agent's mark at 16 px and the title "{agent} usage" (A102). The plan is not on the
+/// wire yet, so it is not drawn.
+fn popover_header(kind: AgentKind, theme: &Theme) -> impl IntoElement {
+    div()
+        .h(px(20.))
+        .flex()
+        .items_center()
+        .gap(px(SPACE_2))
+        .child(AgentIcon::new(kind).size(AgentIconSize::Small))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_style(TYPE_BODY_STRONG)
+                .text_color(theme.palette.text.primary)
+                .child(format!("{} usage", kind.label())),
+        )
+}
+
+/// The error row (A102): an octagon-alert glyph at 12 px and the caveat, in the danger text colour.
+fn error_row(theme: &Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(SPACE_1))
+        .text_style(TYPE_BODY_SM)
+        .text_color(theme.palette.status.danger_fg)
+        .child(
+            Icon::new(IconName::OctagonAlert)
+                .size(IconSize::XSmall)
+                .color(theme.palette.status.danger_fg),
+        )
+        .child(div().flex_1().min_w_0().child("Could not read usage."))
+}
+
+/// The footer (A102): the age of the reading, or the last known state, at the start, and the link at the trailing edge.
+/// The link can take focus, and Tab out of it closes the popover.
+fn popover_footer(
+    checked: Option<String>,
+    link_label: &'static str,
+    position: usize,
+    link: &FocusHandle,
+    shell: &WeakEntity<Shell>,
+    theme: &Theme,
+) -> impl IntoElement {
+    let leave = shell.clone();
+    let link_focus = link.clone().tab_stop(true);
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_2))
+        .pt(px(SPACE_2))
+        .border_t_1()
+        .border_color(theme.palette.border.subtle)
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_style(TYPE_CAPTION)
+                .text_color(theme.palette.text.tertiary)
+                .child(checked.unwrap_or_default()),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("usage-link-{position}")))
+                .debug_selector(|| "usage-link".to_owned())
+                .track_focus(&link_focus)
+                .flex_none()
+                .text_style(TYPE_BODY_SM)
+                .text_color(theme.palette.accent.fg)
+                .cursor_pointer()
+                .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "tab" {
+                        change(&leave, cx, |shell| shell.model.close_usage_popover());
+                    }
+                })
+                .child(link_label),
+        )
+}
+
+/// A line of body text in `body-sm` `text.secondary`.
+fn usage_text(text: String, theme: &Theme) -> impl IntoElement {
+    div()
+        .id("usage-headline")
+        .debug_selector(|| "usage-headline".to_owned())
+        .text_style(TYPE_BODY_SM)
+        .text_color(theme.palette.text.secondary)
+        .child(text)
+}
+
+/// A caption in `caption` `text.tertiary`.
+fn caption(text: String, theme: &Theme) -> impl IntoElement {
+    div()
+        .text_style(TYPE_CAPTION)
+        .text_color(theme.palette.text.tertiary)
+        .child(text)
+}
+
+/// The ring's reading for the status: a percentage draws its arc; the others draw none.
+fn usage_reading(status: UsageStatus) -> UsageReading {
+    match status {
+        UsageStatus::Percent(percent) => UsageReading::Percent(f32::from(percent)),
+        UsageStatus::Loading => UsageReading::Loading,
+        UsageStatus::NotReported => UsageReading::NotReported,
+        UsageStatus::Unavailable | UsageStatus::NeedsNewerService => UsageReading::Unavailable,
+        UsageStatus::SignedOut => UsageReading::SignedOut,
+        UsageStatus::Failed => UsageReading::Failed { last: None },
+    }
+}
