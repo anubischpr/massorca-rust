@@ -115,12 +115,13 @@ This domain covers how the desktop app is built, installed, updated, started, wi
 
 ### PLAT-08 Startup preflight and tool detection
 
-- **What the user sees.** At startup and when the source picker or settings ask, Orca reports whether git, the GitHub CLI (installed and authenticated), GitLab CLI, Bitbucket, Azure DevOps, Gitea, shells and known agent CLIs (including TUI agents) are installed and reachable. The result is a single preflight status object.
+- **What the user sees.** At startup and when the source picker or settings ask, Orca reports whether git, the GitHub CLI and the GitLab CLI (each installed and authenticated, through `gh auth status` and `glab auth status`), shells and known agent CLIs (including TUI agents) are installed and reachable. The result is a single preflight status object.
 - **Rules.** GUI-launched processes miss PATH entries that shell profiles add. Orca probes the profile-loading login shell once on POSIX and merges the persisted Windows PATH on Windows, so user-local tools are found. WSL distributions and SSH remote hosts are probed with the same commands, and WSL results are cached and pruned. If the profile lock is held or startup preflight fails, a dialog explains the failure.
 - **Exchange.** The renderer asks for the preflight status and gets the full status object. A failed shell hydration is returned as a typed reason, not thrown.
 - **Persists.** In-memory detection results; WSL preflight cache.
 - **Depends on.** PLAT-07; terminals (Phase 2) and agents (Phase 4) by name.
 - **Status.** First version. Size M. Git and at least one agent CLI must be found before any work starts. Forge sign-in checks can wait.
+- **Correction (2026-11-30).** Verified in pv96 `d3c6311a531`: `src/main/preflight/agent-detection.ts` probes only git, gh and glab as programs. Bitbucket, Azure DevOps and Gitea are never probed as programs; their sign-in status comes from their web APIs with a stored token, and is now PLAT-31.
 
 ### PLAT-09 Profile storage compatibility guard
 
@@ -293,6 +294,14 @@ This domain covers how the desktop app is built, installed, updated, started, wi
 - **Depends on.** SET-10 (remembered view), SET-11 (shortcuts), SET-30 (theme toggle), TERM-02 (terminal tabs), BRW-02 (browser tabs), ACC-09 and ACC-10 (usage rings); bot teams and calendar (names only).
 - **Status.** First version. Size M. The approved simplified desktop is the first desktop surface. The detailed design lives in `docs/design/`, which this inventory does not restate.
 - Owner direction for the new product (2026-11-12, `docs/design/screen-inventory.md` and `pending-owner-review.md` items 12 to 14, decided on the owner's behalf and pending review): the Title bar stays as a band of the frame and carries what pv96 moved into its session bar; pv96's removal of the title bar is not followed. In Workspaces mode, Automations and Prototypes are entries at the top of the Sidebar, not the rail. Tasks, Calendar, Marketplace, Settings, Automations and the Bot Teams pages open as full pages over the canvas, and diffs open as Work panel file tabs. The mode switch first returns to the current mode's home, then switches mode.
+
+### PLAT-31 Hosted forge sign-in status
+
+- **What the user sees.** Settings and the source picker show whether Bitbucket, Azure DevOps and Gitea are signed in.
+- **Rules.** No program is probed. Each provider's status is read from its web API with the token the user stored for it (`getBitbucketAuthStatus`, `getAzureDevOpsAuthStatus` and `getGiteaAuthStatus` in `src/main/{bitbucket,azure-devops,gitea}/client.ts`). A missing or rejected token shows as not signed in.
+- **Persists.** The stored provider tokens (SET-04).
+- **Depends on.** PLAT-08; SET-04.
+- **Status.** Later. Size S. Split from PLAT-08 on 2026-11-30. Before it is built, the owner decides how forge tokens are stored and sent.
 
 ## Observations for the owner
 

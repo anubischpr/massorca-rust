@@ -152,6 +152,26 @@ still runs it, and each automation now also names the one host it runs on.
   (`<host-id>/this_host/<revision>`, `<host-id>/ssh/<target>/<generation>/<revision>` or `<host-id>/unknown/<revision>`,
   with `%` and `/` inside the host id and target written `%25` and `%2F`). `automations list` ends with
   the orphan count and each orphan's reason when there are orphans. `run` and `edit` take `--expect-owner <TOKEN>`.
+- A9 Enable, disable and remove. `automation.enable`, `automation.disable` and `automation.rm` take the same optional
+  `expected_owner`, refused as in A6 with `automation.owner_changed` or `automation.ssh_target_removed`; their params
+  (`AutomationFencedRef`) decode an older client's plain selector, which is checked against the owner now. The check is
+  part of the write: a disable writes, and a remove deletes, only while the owner is at the revision its fence saw, and an
+  enable only while it is also owned. An orphan is never enabled, so it never shows enabled without being able to run: it
+  is refused with the code `run_now` gives it (A5). Disabling or removing an orphan stays allowed, so a person can clean
+  up. The CLI's `enable`, `disable` and `remove` take `--expect-owner <TOKEN>`. Capability `automation-owner-fence/1`:
+  a host with only `automation-owners/1` ignores the field, so the CLI refuses `--expect-owner` on these three against
+  a host that does not offer it, and sends the plain selector without a token. An automation without an owner row can
+  still be disabled or removed by a request that echoes no owner, as before AUTO-08, since it never runs; one that echoes
+  an owner is refused with `automation.fencing_required`, and an enable is always refused.
+- A10 Fenced start. A recorded run starts its agent only while the automation is still owned at the revision it was
+  recorded at: `run_now`'s fence revision, or the revision the timer's claim now also requires. The dispatch checks it
+  before a workspace is made, and the run's intent (the session it reuses or starts after, and its workspace) is
+  recorded only while the owner is at that revision and owned: the check is part of that write. A run that fails the
+  check starts and prompts nothing and is failed with `automation.owner_changed`, or the code its orphan reason maps to
+  (A5). A workspace placed for it, made or found, stays recorded on the failed run, and one it made is announced as
+  after a start: removing work is riskier than showing it. A gap remains between that write and the agent's start or
+  prompt, since starting an agent is not part of a store write. The dispatch lock only serializes dispatches: SSH target
+  registry changes and owner writes do not take it.
 
 Not in this amendment:
 
@@ -160,5 +180,5 @@ Not in this amendment:
 - A pairing revision on the authority: pairing is recorded per device by the client, and the service cannot see it.
 - Persisted host filters: no client stores one yet. The owner keeps the stable target id apart from its generation,
   so a filter can name the id alone.
-- Fencing on enable, disable and remove, an adopt command for an ambiguous or changed-generation owner, the desktop
+- An adopt command for an ambiguous or changed-generation owner, the desktop
   orphan bucket, and hiding orphans from the calendar.
