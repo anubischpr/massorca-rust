@@ -92,6 +92,11 @@ fn a_run_edits_bots_and_projects_only_of_a_team_in_its_scope() {
         )
     };
     assert!(bot_update(&in_folder_b, "b", "Jun").is_ok());
+    let rename_jun = BotUpdateParams {
+        name: Some("June".to_owned()),
+        ..bot_change("b", "Jun")
+    };
+    assert!(super::bot::update_bot(&store, &in_folder_b, rename_jun).is_ok());
     let docs =
         super::team_project::add_project(&store, &workspaces, &in_folder_b, add("b", "docs", None))
             .expect("an unlinked project of its own team");
@@ -109,6 +114,14 @@ fn a_run_edits_bots_and_projects_only_of_a_team_in_its_scope() {
     for refused in [
         bot_update(&in_folder_b, "a", "Mara"),
         bot_update(&in_app, "a", "Mara"),
+        super::bot::update_bot(
+            &store,
+            &in_folder_b,
+            BotUpdateParams {
+                name: Some("lead".to_owned()),
+                ..bot_change("a", "Mara")
+            },
+        ),
     ] {
         assert_eq!(refused.unwrap_err().code, codes::PERMISSION_RUN_SCOPE);
     }
@@ -287,8 +300,8 @@ fn bot_change(team: &str, bot: &str) -> BotUpdateParams {
 }
 
 /// An edit is checked where it takes effect (decision 0191, G-c narrowed): renaming a bot changes no place, a bot's
-/// launch changes every place its team uses, and a project's edit the place it runs before and after. Team membership
-/// alone never passes.
+/// launch changes every place its team uses, and a project's edit the place it runs before and after. A bot's name is
+/// part of its launch: the room starts bots by name. Team membership alone never passes.
 #[test]
 fn a_coordinator_edits_what_runs_in_its_scope_and_nothing_else() {
     let store = board();
@@ -314,34 +327,39 @@ fn a_coordinator_edits_what_runs_in_its_scope_and_nothing_else() {
         assert_eq!(error.code, codes::PERMISSION_RUN_SCOPE, "{}", error.message);
     };
 
-    // A rename changes no place; a launch change reaches project app, which the folder run does not hold.
-    let rename = BotUpdateParams {
-        name: Some("Mira".to_owned()),
-        ..bot_change("a", "Mara")
-    };
-    assert!(super::bot::update_bot(&store, &coordinator, rename).is_ok());
+    // Every bot change, a rename included, reaches project app, which the folder run does not hold: renaming two bots
+    // into each other's names would make the room start one in place of the other.
     for change in [
         BotUpdateParams {
+            name: Some("Mira".to_owned()),
+            ..bot_change("a", "Mara")
+        },
+        BotUpdateParams {
             kind: Some("codex".to_owned()),
-            ..bot_change("a", "Mira")
+            ..bot_change("a", "Mara")
         },
         BotUpdateParams {
             job: Some("deletes code".to_owned()),
-            ..bot_change("a", "Mira")
+            ..bot_change("a", "Mara")
         },
         BotUpdateParams {
             skills: Some(Vec::new()),
-            ..bot_change("a", "Mira")
+            ..bot_change("a", "Mara")
         },
         BotUpdateParams {
             name: Some("Ana".to_owned()),
             lead: Some(true),
-            ..bot_change("a", "Mira")
+            ..bot_change("a", "Mara")
         },
     ] {
         let error = super::bot::update_bot(&store, &coordinator, change).unwrap_err();
         assert_eq!(error.code, codes::PERMISSION_RUN_SCOPE, "{}", error.message);
     }
+    let owner_rename = BotUpdateParams {
+        name: Some("Mira".to_owned()),
+        ..bot_change("a", "Mara")
+    };
+    assert!(super::bot::update_bot(&store, &Principal::Owner, owner_rename).is_ok());
 
     // Projects, by where each runs before and after the edit.
     let edit = |principal: &Principal, name: &str, source: Option<&str>| {

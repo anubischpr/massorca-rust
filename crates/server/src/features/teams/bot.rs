@@ -137,8 +137,10 @@ pub(super) fn update_bot(
     params: BotUpdateParams,
 ) -> Result<Bot, ErrorBody> {
     let team = selectors::team(store, &params.team)?;
-    // A rename changes no place; what the bot runs as or does changes every place its team uses (decision 0191, G-c).
-    let launch = params.job.is_some()
+    // What the bot is called, runs as or does changes every place its team uses: the room starts a bot by its name
+    // (decision 0191, G-c).
+    let launch = params.name.is_some()
+        || params.job.is_some()
         || params.kind.is_some()
         || params.model.is_some()
         || params.effort.is_some()
