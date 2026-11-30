@@ -51,12 +51,13 @@ pub struct AccountUse {
 }
 
 /// The accounts a service call is working on, under the busy lock: sign-ins still open (account to its terminal), accounts
-/// being decided (empty: taken before a terminal exists, while a decision runs, or for an import), and accounts being
-/// removed.
+/// being decided (empty: taken before a terminal exists, while a decision runs, or for an import), accounts being
+/// removed, and accounts whose CLI runs a delegated usage refresh (decision 0056, amendment of 2026-11-30).
 #[derive(Debug, Default)]
 pub(crate) struct AccountBusy {
     pub(crate) pending: HashMap<String, String>,
     pub(crate) removing: HashSet<String>,
+    pub(crate) refreshing: HashSet<String>,
 }
 
 /// What a decision did with a new account its check reports signed in (decisions 0059 and 0098).
@@ -84,6 +85,19 @@ impl Drop for RemovalMark {
     }
 }
 
+/// Marks an account as running a delegated usage refresh until dropped (decision 0056, amendment of 2026-11-30): no
+/// removal, sign-in again, decision or session launch takes it meanwhile, since the refresh's CLI writes its files.
+pub(crate) struct RefreshMark {
+    agents: Agents,
+    account: String,
+}
+
+impl Drop for RefreshMark {
+    fn drop(&mut self) {
+        self.agents.account_busy().refreshing.remove(&self.account);
+    }
+}
+
 /// Marks an account as being decided until dropped (decision 0059): no check, activation, removal or other decision of it
 /// runs meanwhile. The mark is dropped once the outcome is stored, or the account is signed out and deleted.
 pub(crate) struct DecisionMark {
@@ -107,6 +121,9 @@ fn account_not_found(kind: &str, account: &str) -> AgentError {
         format!("no account {account} of agent kind {kind}"),
     )
 }
+
+/// Why an account is busy while its delegated usage refresh runs.
+const REFRESHING: &str = "refreshing its sign-in for usage, for up to half a minute";
 
 fn busy(account: &str, why: &str) -> AgentError {
     AgentError::new(
@@ -428,9 +445,36 @@ impl Agents {
             if self.used_by_live_run(account) {
                 return Err(busy(account, "in use by a live session"));
             }
+            if busy_set.refreshing.contains(account) {
+                return Err(busy(account, REFRESHING));
+            }
             busy_set.removing.insert(account.to_owned());
         }
         Ok(RemovalMark {
+            agents: self.clone(),
+            account: account.to_owned(),
+        })
+    }
+
+    /// Marks `account` as running a delegated usage refresh (decision 0056, amendment of 2026-11-30), under the busy lock,
+    /// until the returned guard drops. Refused with `agent.busy` while it is being removed, signing in or decided, already
+    /// refreshing, or used by a live run, whose CLI rotates the credential itself.
+    pub(crate) fn begin_usage_refresh(&self, account: &str) -> Result<RefreshMark, AgentError> {
+        let mut busy_set = self.account_busy();
+        if busy_set.removing.contains(account) {
+            return Err(busy(account, "being removed"));
+        }
+        if let Some(mark) = busy_set.pending.get(account) {
+            return Err(pending_busy(account, mark));
+        }
+        if busy_set.refreshing.contains(account) {
+            return Err(busy(account, REFRESHING));
+        }
+        if self.used_by_live_run(account) {
+            return Err(busy(account, "in use by a live session"));
+        }
+        busy_set.refreshing.insert(account.to_owned());
+        Ok(RefreshMark {
             agents: self.clone(),
             account: account.to_owned(),
         })
@@ -466,6 +510,9 @@ impl Agents {
         }
         if self.used_by_live_run(account) {
             return Err(busy(account, "in use by a live session"));
+        }
+        if busy_set.refreshing.contains(account) {
+            return Err(busy(account, REFRESHING));
         }
         if self.store_pending(account)? {
             return Err(undecided(account));
@@ -676,6 +723,9 @@ impl Agents {
             }
             if let Some(mark) = busy_set.pending.get(account) {
                 return Err(pending_busy(account, mark));
+            }
+            if busy_set.refreshing.contains(account) {
+                return Err(busy(account, REFRESHING));
             }
             busy_set.pending.insert(account.to_owned(), String::new());
         }
@@ -982,8 +1032,15 @@ impl Agents {
             }
             return Ok(AccountUse::default());
         };
-        if self.account_busy().removing.contains(&account) {
-            return Err(busy(&account, "being removed"));
+        {
+            let busy_set = self.account_busy();
+            if busy_set.removing.contains(&account) {
+                return Err(busy(&account, "being removed"));
+            }
+            // A session would rotate the same credential the refresh's CLI is rotating: refused, as for a removal.
+            if busy_set.refreshing.contains(&account) {
+                return Err(busy(&account, REFRESHING));
+            }
         }
         let home = credentials::usable_account_home(self.profile_dir(), kind, &account)?
             .ok_or_else(|| {
@@ -1555,6 +1612,7 @@ impl Agents {
         let busy_set = self.account_busy();
         busy_set.removing.contains(account)
             || busy_set.pending.contains_key(account)
+            || busy_set.refreshing.contains(account)
             || self.used_by_live_run(account)
     }
 

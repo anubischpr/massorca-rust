@@ -269,15 +269,15 @@ fn usage_ring(_: &mut Window, cx: &mut App) -> AnyElement {
         .child(UsageRing::new(AgentKind::Claude, UsageReading::Percent(62.0)).resets_in("2 days"))
         .child(UsageRing::new(
             AgentKind::Claude,
-            UsageReading::Percent(84.0),
+            UsageReading::Percent(16.0),
         ))
         .child(UsageRing::new(
             AgentKind::Claude,
-            UsageReading::Percent(97.0),
+            UsageReading::Percent(3.0),
         ))
         .child(UsageRing::new(
             AgentKind::Claude,
-            UsageReading::Percent(120.0),
+            UsageReading::Percent(0.0),
         ));
     let states = div()
         .flex()
@@ -287,6 +287,7 @@ fn usage_ring(_: &mut Window, cx: &mut App) -> AnyElement {
         .child(UsageRing::new(AgentKind::Cursor, UsageReading::Loading))
         .child(UsageRing::new(AgentKind::Cursor, UsageReading::NotReported))
         .child(UsageRing::new(AgentKind::Cursor, UsageReading::Unavailable))
+        .child(UsageRing::new(AgentKind::Cursor, UsageReading::TokensOnly))
         .child(UsageRing::new(
             AgentKind::Claude,
             UsageReading::Failed { last: Some(62.0) },
@@ -301,7 +302,7 @@ fn usage_ring(_: &mut Window, cx: &mut App) -> AnyElement {
         .gap(px(SPACE_4))
         .child(variant("Provider slots 1 to 6", slots, cx))
         .child(variant(
-            "Warn from 80 percent, limit from 95",
+            "Warn from 20 percent left, limit from 5",
             thresholds,
             cx,
         ))

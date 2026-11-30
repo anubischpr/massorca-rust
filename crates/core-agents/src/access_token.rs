@@ -1,5 +1,6 @@
 //! The access token inside a kind's credential file (decision 0176), and Codex's account id (amendment A1): the only
-//! parts of the file that leave this crate.
+//! parts of the file that leave this crate. The token's expiry is read here too (decision 0056, amendment of 2026-11-30),
+//! and leaves only as a time.
 //!
 //! The file is parsed in place: each value comes back borrowed from the zeroed read buffer, so no copy of the file, its
 //! refresh token or any other field is made. Only each value is then copied, once, into a zeroed string. A value that
@@ -23,6 +24,16 @@ const ACCOUNT_ID_PATHS: &[(&str, [&str; 2])] = &[
     // Codex's `auth.json`: `{ "tokens": { "account_id": ... } }`, sent as the `ChatGPT-Account-Id` header.
     ("codex", ["tokens", "account_id"]),
 ];
+
+/// Where a kind's credential file keeps when its access token expires, in epoch milliseconds.
+const EXPIRY_PATHS: &[(&str, [&str; 2])] = &[
+    // Claude Code's `.credentials.json`: `{ "claudeAiOauth": { "expiresAt": 1767225600000 } }`.
+    ("claude", ["claudeAiOauth", "expiresAt"]),
+];
+
+/// The kinds whose access token is a JWT that carries its own expiry, `exp` in epoch seconds. Codex's `auth.json` keeps
+/// no expiry beside its token, only `last_refresh`, which says when it was refreshed, not when it ends.
+const JWT_EXPIRY_KINDS: &[&str] = &["codex"];
 
 /// The path of `kind`'s access token in its credential file; `None` when this crate knows none.
 pub(crate) fn token_path(kind: &str) -> Option<[&'static str; 2]> {
@@ -50,7 +61,7 @@ pub(crate) struct Unusable;
 /// the value is anything but a plain non-empty string (one with escapes included).
 pub(crate) fn find_optional<'t>(text: &'t str, path: &[&str]) -> Result<Option<&'t str>, Unusable> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
-    let found = Path(path)
+    let found = Path(path, Token)
         .deserialize(&mut deserializer)
         .map_err(|_| Unusable)?;
     deserializer.end().map_err(|_| Unusable)?;
@@ -64,21 +75,93 @@ pub(crate) fn find_optional<'t>(text: &'t str, path: &[&str]) -> Result<Option<&
 /// one JSON object, a key on the path is missing or repeated, or the value is not a plain non-empty string.
 pub(crate) fn find_token<'t>(text: &'t str, path: &[&str]) -> Option<&'t str> {
     let mut deserializer = serde_json::Deserializer::from_str(text);
-    let found = Path(path).deserialize(&mut deserializer).ok()??;
+    let found = Path(path, Token).deserialize(&mut deserializer).ok()??;
     deserializer.end().ok()?;
     (!found.is_empty()).then_some(found)
 }
 
-/// Walks one key of the path, or reads the token when none is left.
-struct Path<'p>(&'p [&'p str]);
+/// When the access token of `kind` expires, in epoch milliseconds: from `text`, the credential file, for a kind that
+/// keeps it there, or from the token itself for a kind whose token is a JWT ([`jwt_expiry_ms`]). `None` when the kind
+/// keeps none, or it is missing or odd: the token is then sent, and the vendor's answer decides.
+pub(crate) fn expiry_ms(kind: &str, text: &str, token: &str) -> Option<i64> {
+    if JWT_EXPIRY_KINDS.contains(&kind) {
+        return jwt_expiry_ms(token);
+    }
+    let path = path_of(EXPIRY_PATHS, kind)?;
+    find_number(text, &path).and_then(epoch_ms)
+}
 
-impl<'de> DeserializeSeed<'de> for Path<'_> {
-    type Value = Option<&'de str>;
+/// The number at `path` in the JSON object `text`; `None` when it is missing, null or not a number, or the text is not
+/// one JSON object with each key on the path once.
+fn find_number(text: &str, path: &[&str]) -> Option<f64> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let found = Path(path, Number).deserialize(&mut deserializer).ok()??;
+    deserializer.end().ok()?;
+    Some(found)
+}
+
+/// The `exp` claim of a JWT, in epoch milliseconds, read without verifying the token: it only says when to stop sending
+/// it. The decoded claims are zeroed when dropped, and nothing else of them is kept.
+fn jwt_expiry_ms(token: &str) -> Option<i64> {
+    let mut parts = token.split('.');
+    let (_header, payload, _signature) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let claims = zeroize::Zeroizing::new(base64url_decode(payload)?);
+    let text = std::str::from_utf8(&claims).ok()?;
+    find_number(text, &["exp"]).and_then(|seconds| epoch_ms(seconds * 1000.0))
+}
+
+/// A whole number of epoch milliseconds, for a finite non-negative time an `i64` holds exactly.
+#[allow(clippy::cast_possible_truncation)]
+fn epoch_ms(value: f64) -> Option<i64> {
+    (value.is_finite() && (0.0..9e15).contains(&value)).then(|| value.round() as i64)
+}
+
+/// Unpadded base64url, as a JWT uses it; `None` for any other character or a length no encoding gives.
+fn base64url_decode(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len() * 3 / 4);
+    let mut bits: u32 = 0;
+    let mut count = 0;
+    for byte in text.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push(u8::try_from(bits >> count).ok()?);
+            bits &= (1 << count) - 1;
+        }
+    }
+    // A leftover of 6 bits is a length no encoding gives; 0, 2 or 4 bits end a whole or an unpadded tail.
+    (count < 6).then_some(bytes)
+}
+
+/// Walks one key of the path, or reads its value with the leaf visitor when none is left.
+struct Path<'p, V>(&'p [&'p str], V);
+
+impl<'de, V: Visitor<'de> + Copy> DeserializeSeed<'de> for Path<'_, V>
+where
+    V::Value: Default,
+{
+    type Value = V::Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         match self.0.split_first() {
-            None => deserializer.deserialize_any(Token),
-            Some((name, rest)) => deserializer.deserialize_any(Object { name, rest }),
+            None => deserializer.deserialize_any(self.1),
+            Some((name, rest)) => deserializer.deserialize_any(Object {
+                name,
+                rest,
+                leaf: self.1,
+            }),
         }
     }
 }
@@ -89,6 +172,7 @@ fn string_refused<E: de::Error>() -> E {
 }
 
 /// The token itself: a string borrowed from the input.
+#[derive(Clone, Copy)]
 struct Token;
 
 impl<'de> Visitor<'de> for Token {
@@ -117,32 +201,78 @@ impl<'de> Visitor<'de> for Token {
     }
 }
 
-/// An object on the path: the value of `name`, walked with `rest`; every other value is skipped unread.
-struct Object<'p> {
-    name: &'p str,
-    rest: &'p [&'p str],
+/// A number, integer or not, as `f64`. A string is refused, as [`Token`] refuses what it does not take.
+#[derive(Clone, Copy)]
+struct Number;
+
+impl<'de> Visitor<'de> for Number {
+    type Value = Option<f64>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a number")
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Some(value as f64))
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(Some(value as f64))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(Some(value))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, _value: &'de str) -> Result<Self::Value, E> {
+        Err(string_refused())
+    }
+
+    fn visit_str<E: de::Error>(self, _value: &str) -> Result<Self::Value, E> {
+        Err(string_refused())
+    }
+
+    fn visit_string<E: de::Error>(self, _value: String) -> Result<Self::Value, E> {
+        Err(string_refused())
+    }
 }
 
-impl<'de> Visitor<'de> for Object<'_> {
-    type Value = Option<&'de str>;
+/// An object on the path: the value of `name`, walked with `rest`; every other value is skipped unread.
+struct Object<'p, V> {
+    name: &'p str,
+    rest: &'p [&'p str],
+    leaf: V,
+}
+
+impl<'de, V: Visitor<'de> + Copy> Visitor<'de> for Object<'_, V>
+where
+    V::Value: Default,
+{
+    type Value = V::Value;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("an object")
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-        let mut found: Option<Option<&'de str>> = None;
+        let mut found: Option<V::Value> = None;
         while let Some(key) = map.next_key::<&str>()? {
             if key == self.name {
                 if found.is_some() {
                     return Err(de::Error::custom("a key is repeated"));
                 }
-                found = Some(map.next_value_seed(Path(self.rest))?);
+                found = Some(map.next_value_seed(Path(self.rest, self.leaf))?);
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
         }
-        Ok(found.flatten())
+        Ok(found.unwrap_or_default())
     }
 
     fn visit_borrowed_str<E: de::Error>(self, _value: &'de str) -> Result<Self::Value, E> {
@@ -164,11 +294,76 @@ mod tests {
 
     const CLAUDE: [&str; 2] = ["claudeAiOauth", "accessToken"];
 
+    /// A JWT whose claims are `claims`, with a fake header and signature.
+    fn jwt(claims: &str) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut encoded = String::new();
+        for chunk in claims.as_bytes().chunks(3) {
+            let mut block = [0_u8; 3];
+            block[..chunk.len()].copy_from_slice(chunk);
+            let bits =
+                (u32::from(block[0]) << 16) | (u32::from(block[1]) << 8) | u32::from(block[2]);
+            for index in 0..=chunk.len() {
+                encoded.push(char::from(
+                    ALPHABET[((bits >> (18 - 6 * index)) & 63) as usize],
+                ));
+            }
+        }
+        format!("fake-header.{encoded}.fake-signature")
+    }
+
     #[test]
     fn each_vendor_kind_has_a_token_path_and_others_have_none() {
         assert_eq!(token_path("claude"), Some(CLAUDE));
         assert_eq!(token_path("codex"), Some(["tokens", "access_token"]));
         assert_eq!(token_path("gentle-shell"), None);
+    }
+
+    #[test]
+    fn claude_keeps_its_expiry_in_milliseconds_beside_the_token() {
+        let text = r#"{"claudeAiOauth":{"accessToken":"fake-access","refreshToken":"fake-refresh","expiresAt":1767225600000}}"#;
+        assert_eq!(
+            expiry_ms("claude", text, "fake-access"),
+            Some(1_767_225_600_000)
+        );
+        for odd in [
+            r#"{"claudeAiOauth":{"accessToken":"fake-access"}}"#,
+            r#"{"claudeAiOauth":{"accessToken":"fake-access","expiresAt":null}}"#,
+            r#"{"claudeAiOauth":{"accessToken":"fake-access","expiresAt":"1767225600000"}}"#,
+            r#"{"claudeAiOauth":{"accessToken":"fake-access","expiresAt":-5}}"#,
+            r#"{"claudeAiOauth":{"expiresAt":1,"expiresAt":2}}"#,
+            "not json",
+        ] {
+            assert_eq!(expiry_ms("claude", odd, "fake-access"), None, "{odd}");
+        }
+        assert_eq!(expiry_ms("gentle-shell", text, "fake-access"), None);
+    }
+
+    #[test]
+    fn codex_reads_the_exp_claim_of_its_jwt_in_seconds() {
+        let file = r#"{"tokens":{"access_token":"x"},"last_refresh":"2026-01-01T00:00:00Z"}"#;
+        for claims in [
+            r#"{"exp":1767225600,"email":"someone@example.test"}"#,
+            r#"{"sub":"x","exp":1767225600}"#,
+            r#"{"exp":1767225600.0}"#,
+        ] {
+            assert_eq!(
+                expiry_ms("codex", file, &jwt(claims)),
+                Some(1_767_225_600_000),
+                "{claims}"
+            );
+        }
+        for token in [
+            jwt(r#"{"email":"someone@example.test"}"#),
+            jwt(r#"{"exp":"1767225600"}"#),
+            jwt("not json"),
+            "fake-codex-access".to_owned(),
+            "a.b*c.d".to_owned(),
+            "a.b.c.d".to_owned(),
+            "a.A.c".to_owned(),
+        ] {
+            assert_eq!(expiry_ms("codex", file, &token), None, "{token}");
+        }
     }
 
     #[test]

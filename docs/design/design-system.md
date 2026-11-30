@@ -22,7 +22,29 @@ Contents: 1 Principles, 2 Colour, 3 Typography, 4 Spacing, sizing, radius, eleva
 4. **Native-buildable.** Everything is drawn by a GPU toolkit with no browser: solid fills, rounded rectangles, 1 px borders, vector icons, text, and box shadows with offset, blur, spread and colour. There is no backdrop blur, no CSS blend modes, no `color-mix`, no gradients in the core. Every hover, selected and pressed fill is a precomputed solid colour. The same token names exist on Android.
 5. **Status is never colour alone.** Every state that matters (agent running, waiting for you, error, unreachable, diff added or removed, success, danger) carries a shape, a glyph or a word besides its colour. Contrast floors (4.5:1 text, 3:1 icons, borders and focus) apply to every theme, including themes written by users; the app rejects a theme that misses them.
 6. **Honest state.** The host that executes work owns its status. A disconnected host shows its last known state with its age, dimmed, in the `agent.unreachable` style. Silence never looks like "stopped". Nothing says "saved" or "deleted" before it is true.
-7. **Motion explains, then gets out of the way.** Animation shows where something came from or went (a card inserted, a region collapsed, a mode switched). It is short, never decorative, and every animation has an instant replacement when reduced motion is on.
+8. **One component per operation (A109, owner 2026-11-29).** An operation that is already solved somewhere is done with the same component everywhere, with the same look, words and keys. A form never brings its own Select for something a shared control already chooses. The single component for each recurring operation:
+
+   | Operation | Component |
+   |---|---|
+   | Agent, model and effort | Model picker (X-AG-02): the trigger chip in composers, the field trigger in forms (ModelPicker.md) |
+   | Permission or access mode | The composer's access chip and its Menu of the agent's access modes (Composer.md). It is the only place a session's mode is set: no session header, toolbar or panel draws a second "Mode" select (A112). A form that sets a default mode uses the same Menu from a field trigger |
+   | Host, project, worktree, folder and branch | Picker (X-PK-01, A112) everywhere: the placement bar buttons are Picker triggers (borderless), forms use the Picker field trigger. Its None row, row notes and footer actions cover "No project", paths and "Browse folders…" |
+   | Account | Picker (X-PK-01), account list |
+   | Base ref, parent workspace | Picker (X-PK-01) |
+   | Row actions | Menu (context variant, Menu.md), opened from the row's "More actions" IconButton, right-click, Shift+F10 or the Menu key; never a hand-built popover (A112) |
+   | Nothing to show yet | EmptyState (page, section or inline size, A112); never hand-written empty text |
+   | Group a project, move it between groups | The project row's Menu, Move to group submenu ("No group", the groups, "New group…"), or drag onto a group row (A113). A workspace or session never moves to another project |
+   | Group colour | The group row's Menu, Colour submenu with swatch dots (A113); no colour picker |
+   | Rename a row (group, workspace, session) | Inline TextField in the row, from F2 or Rename (A113) |
+   | Reorder groups and projects | Drag with an insertion line, or Move up and Move down in the row's Menu (A113) |
+   | Mentions | The composer mention menu and inline chips (X-CH-09, A107) |
+   | Confirm, destructive confirm | Dialog (X-DLG-01) with the caller's title, body text, optional option checkbox and loss list (A112); never a dialog built for one flow |
+   | Install and permission review | PermissionReview (D-EX-02) |
+   | Keys and commands reference | ShortcutList (A108) |
+
+   A new screen that needs one of these uses the listed component; a need it does not cover changes that component for everyone, never a local copy.
+9. **Every item shows its own icon (A110, owner 2026-11-29).** A tool, agent, skill, provider, project or extension is drawn with its own mark (Git, GitHub CLI, Node.js, each agent, each provider). The kind icon (a generic terminal, package, puzzle or folder glyph) is only the fallback for an item that declares none. Marks come from the item's package (`listing.logo` in the manifest for extensions and bundled packages; AgentIcon for agents); a design never draws a generic glyph where the item has a mark.
+10. **Motion explains, then gets out of the way.** Animation shows where something came from or went (a card inserted, a region collapsed, a mode switched). It is short, never decorative, and every animation has an instant replacement when reduced motion is on.
 
 ---
 
@@ -292,6 +314,17 @@ The Activity rail shows one ring per agent provider. The ring colour belongs to 
 | `usage.ring.warn` | `#f2bd4a` | `#8a5700` | Arc colour once usage is at or above 80 percent, with a warning dot on the icon. |
 | `usage.ring.limit` | `#ff7b7b` | `#b42323` | Arc colour once usage is at or above 95 percent, with a limit mark on the icon. |
 
+Project group colours (A113). Used only on a project group's `folders` icon and its swatch dot in the Colour submenu; never on text, row fills or states.
+
+| Token | Dark | Light | Use |
+|---|---|---|---|
+| `group.color.blue` | `#5b9cf5` | `#2a63c4` | Project group colour "Blue". |
+| `group.color.teal` | `#3fb8b0` | `#137a74` | Project group colour "Teal". |
+| `group.color.green` | `#6cbf5e` | `#2f7d27` | Project group colour "Green". |
+| `group.color.amber` | `#e0a83a` | `#8f5f00` | Project group colour "Amber". |
+| `group.color.rose` | `#ee6f9d` | `#bb2f66` | Project group colour "Rose". |
+| `group.color.violet` | `#a78bf5` | `#6a4bd0` | Project group colour "Violet". |
+
 Ring anatomy: `size.usage.ring` (32 px), stroke 2 px, track `usage.ring.track`, arc from 12 o'clock clockwise, provider icon 16 px centred. At 80 percent usage the arc becomes `usage.ring.warn` and a warning dot (`size.indicator.dot`, 6 px) shows at the icon's top right; at 95 percent it becomes `usage.ring.limit` with a limit dot of the same size. The accessible name carries the numbers: "Claude usage 62 percent, resets in 2 days".
 
 ### 2.12.1 Banner palette (Ruling R-IB1, 2026-11-25)
@@ -403,6 +436,12 @@ All ratios use WCAG 2 relative luminance, computed from the token values above. 
 | `usage.ring.5` on `surface.frame` | 11.4 | 4.0 | 3:1 | pass |
 | `usage.ring.warn` on `surface.frame` | 10.0 | 5.3 | 3:1 | pass |
 | `usage.ring.limit` on `surface.frame` | 6.9 | 5.7 | 3:1 | pass |
+| `group.color.blue` on `surface.frame` | 6.2 | 4.9 | 3:1 | pass |
+| `group.color.teal` on `surface.frame` | 7.1 | 4.5 | 3:1 | pass |
+| `group.color.green` on `surface.frame` | 7.6 | 4.4 | 3:1 | pass |
+| `group.color.amber` on `surface.frame` | 8.1 | 4.8 | 3:1 | pass |
+| `group.color.rose` on `surface.frame` | 6.1 | 4.9 | 3:1 | pass |
+| `group.color.violet` on `surface.frame` | 6.3 | 5.1 | 3:1 | pass |
 | `status.danger.on` on `status.danger.hover` | 4.7 | 6.5 | 4.5:1 | pass |
 | `status.danger.on` on `status.danger.pressed` | 6.2 | 7.8 | 4.5:1 | pass |
 | `agent.done` on `surface.frame` | 9.0 | 5.6 | 4.5:1 | pass |
@@ -600,6 +639,18 @@ Depth is shown with surface level, a border and, for floating layers, a drop sha
 Shadow values are `offset-x offset-y blur spread colour`. They map one to one to a GPUI box shadow (offset, blur radius, spread radius, colour; confirm the blur convention in the pinned GPUI version). On Android, map e1 to elevation 1 dp, e2 to 6 dp, e3 to 12 dp and use the surface-level difference in dark; Android draws its own shadow colour. In dark, the lighter surface and the border do most of the work; shadows are a secondary cue.
 
 ### 4.6 Iconography
+
+Item marks before kind icons: principle 9 (A110). The glyph rules below are for interface icons, not for the marks of tools, agents, providers, skills, projects and extensions.
+
+Marks in use (A111):
+
+| Item | Mark | Source | Drawn |
+|---|---|---|---|
+| MassOrca app (title bar, start page, about) | the pink rose | `crates/ui/assets/brand/massorca-logo.svg` (A26) | full colour |
+| Bundled `massorca` skill (Marketplace card, skills lists) | the same rose outline, single ink | `crates/ui/assets/brand/massorca-logo.svg` with its fill replaced by `currentColor`, shipped as the skill's `listing.logo` | `text.primary`, so it never reads as Gentle Shell |
+| Gentle Shell (agent) | its full-colour rose | the Gentle Shell agent package (AgentIcon) | full colour, as supplied |
+| GitHub, GitLab, Linear, Jira (Services rows, task sources, provider sections) | each service's own logo | the provider package's `listing.logo`, an SVG from the service's published brand assets | single ink in `text.primary` at 16 px, as the review glyphs; never recoloured to the service's brand colour |
+| A self-hosted or custom service with no mark (a plain server URL) | the kind icon `server` | Lucide | `text.secondary`, the fallback of principle 9 |
 
 - **One set: Lucide** (ISC licence), 24 by 24 grid, outline only, round caps and joins. Icons are bundled as SVG; GPUI draws them as SVG paths, React Native through `react-native-svg`. No second icon set, no emoji as icons, no filled variants. Exceptions: agent and provider brand marks (supplied as assets, see below) and the status glyphs in 2.7 and 2.8 (drawn from Lucide shapes plus the spinner arc).
 - **Sizes**: 12 (chevrons and glyphs inside badges), 16 (default in controls, rows, tabs), 20 (rail, composer, Android rows), 24 (empty states, Android toolbar, page headers).
@@ -806,6 +857,7 @@ Fixed widths and heights of overlays and panels. Values are logical pixels (dp o
 | V9 | Every `syntax.*` on `surface.sunken` and `surface.canvas` | 4.5:1 |
 | V10 | `usage.ring.1` to `6`, `warn`, `limit` on `surface.frame` | 3:1 |
 | V11 | Frame against Canvas; each hover, selected, pressed fill against its surface | 1.05:1; selected against hover 1.04:1 |
+| V12 | `group.color.*` on `surface.frame` and on `fill.selected.frame` | 3:1 |
 | V12 | Status hue ranges (6.1); font scale, radius scale and density inside their ranges; the mono family must be monospaced | pass or reject |
 
 The validator runs when a theme is loaded, when an extension contributes one, and in the theme editor as the user changes a colour. Derived fills (`fill.*`, `accent.subtle.*`) may be omitted from a theme; the app derives them with the documented blend percentages and then validates them. If a theme gives them, they are validated as given.

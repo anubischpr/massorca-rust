@@ -12,9 +12,9 @@ use std::rc::Rc;
 use gpui::accesskit::Orientation;
 use gpui::{
     App, BoxShadow, ClickEvent, ElementId, FocusHandle, Hsla, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, RenderOnce,
-    Role, SharedString, StatefulInteractiveElement, Styled, Window, actions, canvas, div, point,
-    px, relative,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, RenderOnce, Role,
+    SharedString, StatefulInteractiveElement, Styled, Window, actions, canvas, div, point, px,
+    relative,
 };
 
 pub use brand::{AgentBrand, BrandColours, brand_colours, name_colour};
@@ -25,6 +25,7 @@ use track_paint::TrackPaint;
 pub(super) use track_paint::{painted_halo_rings, painted_thumb};
 
 use crate::components::popover::TriggerBounds;
+use crate::key_table::{self, KeyGroup};
 use crate::theme::{ActiveTheme, TextStyled, box_shadows};
 use crate::tokens::Color;
 use crate::tokens::{RADIUS_FULL, SIZE_REASONING_SLIDER_TRACK, TYPE_BODY, TYPE_BODY_STRONG};
@@ -40,17 +41,7 @@ actions!(
 /// Binds the slider's keys in its own key context: Up and Right raise, Down and Left lower, Home and
 /// Page Down go to the bottom level, End and Page Up to the top one.
 pub fn bind_keys(cx: &mut App) {
-    let context = Some(KEY_CONTEXT);
-    cx.bind_keys([
-        KeyBinding::new("up", RaiseLevel, context),
-        KeyBinding::new("right", RaiseLevel, context),
-        KeyBinding::new("down", LowerLevel, context),
-        KeyBinding::new("left", LowerLevel, context),
-        KeyBinding::new("home", FirstLevel, context),
-        KeyBinding::new("pagedown", FirstLevel, context),
-        KeyBinding::new("end", LastLevel, context),
-        KeyBinding::new("pageup", LastLevel, context),
-    ]);
+    key_table::bind_group(cx, KeyGroup::ReasoningSlider);
 }
 
 /// Reports the level the user picked: its index in the model's levels.
