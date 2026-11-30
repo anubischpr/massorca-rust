@@ -299,7 +299,7 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   kind that declares neither refuses the option with `agent.option_unsupported`. An `--effort`
   that the kind's levels do not list, or that the named model does not accept, fails with
   `request.invalid_params` naming the allowed ids. A resumed run gets the model and effort of the
-  start again when the kind still takes them (decision 0168); one it no longer takes is left out, and the run's `notes` say
+  start again when the kind still takes them (decision 0168, amended 2026-11-30: a model its flag takes is kept even when its declared choices do not name it); one it no longer takes is left out, and the run's `notes` say
   so. The session shows the model and effort its latest run used, as `model:` and `effort:`, with `branch:` and a
   one-line `preview:` of its result.
 - `agent start` runs the kind's program directly in a new terminal of the workspace (no
@@ -386,7 +386,7 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   0055). Inside an agent run `--from` defaults to the run's own session, and the run's
   `MASSORCA_AGENT_TOKEN` always goes with the call, whatever session `--from` names; a token
   that is not the parent run's fails with `agent.hook_refused`, so a child cannot delegate as
-  its parent. The kind is the parent's unless `--kind` names another. A writing
+  its parent. The kind is the parent's unless `--kind` names another. `--model`, `--effort` and `--fast` set the child's model, effort and fast mode, checked against that kind as `agent start` checks them before any child workspace exists, so a refused value creates no child; a client refuses them when the service does not offer `agent-delegate-options/1` (decision 0055, amended 2026-11-30). A writing
   child gets a new workspace in the parent's project, named `--name` or `<parent
   workspace>-<n>` with the first free `n`, on a branch of that name based on the parent
   workspace's branch; it starts from that branch's last commit, so uncommitted changes in the
