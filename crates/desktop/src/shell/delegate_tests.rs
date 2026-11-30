@@ -13,6 +13,9 @@ use massorca_ui::components::text_field::TextField;
 use super::delegate::DelegateForm;
 use super::service_tests::{Rig, click, draw, rig};
 use crate::model::agent_delegate::{PROMPT_REQUIRED, SessionDelegation, WritingChild};
+use crate::model::canvas::Canvas;
+use crate::model::marketplace::ItemKind;
+use crate::model::navigation::{MarketplacePage, Page};
 use crate::service::fixtures::{agent, agent_kind};
 use crate::service::{Command, Refusal, StoreUpdate};
 
@@ -362,6 +365,34 @@ fn the_agent_field_opens_the_picker_on_the_dialog_layer_and_sends_the_chosen_age
         panic!("an agent.delegate call was expected");
     };
     assert_eq!(params.kind.as_deref(), Some("codex"));
+}
+
+#[gpui::test]
+fn the_zero_agent_marketplace_link_opens_the_agents_marketplace(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    rig.updates
+        .send(StoreUpdate::AgentKindsResync(vec![agent_kind(
+            "claude",
+            "Claude",
+            PackageState::Disabled,
+        )]))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![agent("s", "w1", 10)]))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    open_form(&rig, cx);
+    click(cx, "model-picker-trigger");
+    draw(cx);
+    click(cx, "model-picker-marketplace");
+    draw(cx);
+    assert_eq!(
+        rig.shell.read_with(cx, |shell, _| shell.model.canvas()),
+        Canvas::Page(Page::Marketplace(MarketplacePage::Category(
+            ItemKind::Agent
+        )))
+    );
 }
 
 #[gpui::test]
