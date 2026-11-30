@@ -1,5 +1,5 @@
 # REM-23 spike: can a hosted macOS runner reach itself over SSH, as MassOrca's bootstrap would reach a macOS host?
-# It proves only the runner side (Remote Login, a key login, the launchd user domain); no MassOrca binary is built yet.
+# It proves only the runner side (Remote Login, a key login, launchd from an SSH session); no MassOrca binary is built yet.
 # The key is generated in the job and discarded; nothing of anyone's own keys, agent or ssh config is used.
 name: macOS SSH spike
 
@@ -19,6 +19,10 @@ concurrency:
   group: macos-ssh-spike-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   self-ssh:
     name: macOS reaches itself over SSH
@@ -33,18 +37,28 @@ jobs:
 
       - name: Enable Remote Login
         run: |
-          # systemsetup needs Full Disk Access on recent macOS, so launchctl goes first; both outcomes are recorded.
-          if sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist; then
-            echo "launchctl load: ok" | tee -a "$GITHUB_STEP_SUMMARY"
+          note() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          if nc -z localhost 22; then
+            note "Remote Login: already on"
+          elif sudo launchctl enable system/com.openssh.sshd &&
+            sudo launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist; then
+            note "Remote Login: launchctl enable + bootstrap"
+          elif sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist; then
+            note "Remote Login: legacy launchctl load"
+          elif sudo systemsetup -setremotelogin on; then
+            note "Remote Login: systemsetup"
           else
-            echo "launchctl load: failed" | tee -a "$GITHUB_STEP_SUMMARY"
-            sudo systemsetup -setremotelogin on && echo "systemsetup: ok" | tee -a "$GITHUB_STEP_SUMMARY"
+            note "Remote Login: every way failed"
+            echo "::error::Remote Login could not be turned on"
+            exit 1
           fi
           for _ in $(seq 1 30); do
-            nc -z localhost 22 && break
+            nc -z localhost 22 && exit 0
             sleep 1
           done
-          nc -z localhost 22
+          note "Remote Login: sshd never listened on port 22"
+          echo "::error::sshd did not listen on localhost:22"
+          exit 1
 
       - name: Throwaway key
         run: |
@@ -59,32 +73,46 @@ jobs:
       - name: ssh localhost
         run: |
           run_ssh() {
-            ssh -i "$SPIKE_DIR/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            ssh -F /dev/null -i "$SPIKE_DIR/key" -o IdentitiesOnly=yes -o BatchMode=yes \
               -o UserKnownHostsFile="$SPIKE_DIR/known_hosts" -o StrictHostKeyChecking=accept-new \
               localhost "$@"
           }
-          {
-            echo "uname -sm over ssh: $(run_ssh uname -sm)"
-            echo "macOS over ssh: $(run_ssh sw_vers -productVersion)"
-            echo "login shell over ssh: $(run_ssh 'echo $SHELL')"
-            # The launchd domain a LaunchAgent would be bootstrapped into from an SSH session.
-            if run_ssh 'launchctl print user/$(id -u) >/dev/null'; then
-              echo "launchd user/\$UID domain over ssh: reachable"
+          note() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          if ! machine="$(run_ssh uname -sm)"; then
+            echo "::error::key login to localhost failed"
+            exit 1
+          fi
+          note "uname -sm over ssh: $machine"
+          note "macOS over ssh: $(run_ssh sw_vers -productVersion)"
+          note "login shell over ssh: $(run_ssh 'echo $SHELL')"
+          note "launchctl managername over ssh: $(run_ssh 'launchctl managername' || echo failed)"
+          # A real write: what a LaunchAgent install needs, not only a read of the domain.
+          run_ssh 'mkdir -p ~/Library/LaunchAgents && touch ~/Library/LaunchAgents/.massorca-spike && rm ~/Library/LaunchAgents/.massorca-spike' &&
+            note "write to ~/Library/LaunchAgents over ssh: ok" ||
+            note "write to ~/Library/LaunchAgents over ssh: failed"
+          plist="$SPIKE_DIR/dev.massorca.spike.plist"
+          cat > "$plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>Label</key><string>dev.massorca.spike</string>
+            <key>ProgramArguments</key><array><string>/bin/sleep</string><string>60</string></array>
+          </dict></plist>
+          PLIST
+          for domain in gui user; do
+            if run_ssh "launchctl bootstrap $domain/\$(id -u) '$plist'"; then
+              note "launchctl bootstrap $domain/\$UID over ssh: ok"
+              run_ssh "launchctl bootout $domain/\$(id -u)/dev.massorca.spike" || true
             else
-              echo "launchd user/\$UID domain over ssh: not reachable"
+              note "launchctl bootstrap $domain/\$UID over ssh: failed"
             fi
-            if run_ssh 'launchctl print gui/$(id -u) >/dev/null 2>&1'; then
-              echo "launchd gui/\$UID domain over ssh: reachable"
-            else
-              echo "launchd gui/\$UID domain over ssh: not reachable"
-            fi
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: Discard the key
         if: always()
         run: |
           if [ -f ~/.ssh/authorized_keys ]; then
-            grep -v ' massorca-spike$' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.spike || true
+            grep -v ' massorca-spike$' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.spike || [ $? -eq 1 ]
             mv ~/.ssh/authorized_keys.spike ~/.ssh/authorized_keys
           fi
           if [ -n "${SPIKE_DIR:-}" ]; then
