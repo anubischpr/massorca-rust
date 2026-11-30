@@ -49,6 +49,22 @@ pub fn temp_home() -> TempHome {
     TempHome { _temp: temp, path }
 }
 
+/// Points `MASSORCA_GH` and `MASSORCA_GLAB` at absolute paths that do not exist, once, before any service of this
+/// binary reads them (decision 0188), so no service test can run the host's real `gh` or `glab`.
+#[allow(unsafe_code)]
+fn no_real_provider_tools() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let missing = std::env::temp_dir().join("massorca-service-tests-no-provider-tool");
+        // SAFETY: runs once, before the first in-process service starts and reads these variables. Other test threads
+        // may run then, but they read the environment only through std, which serialises access with its own lock.
+        unsafe {
+            std::env::set_var("MASSORCA_GH", missing.join("gh"));
+            std::env::set_var("MASSORCA_GLAB", missing.join("glab"));
+        }
+    });
+}
+
 /// The profile `name` under `home`, resolved without reading the process environment.
 pub fn profile(home: &Path, name: &str) -> Profile {
     Profile::resolve_with(Some(home.to_path_buf()), Some(name.to_owned()), |_| None)
@@ -56,6 +72,7 @@ pub fn profile(home: &Path, name: &str) -> Profile {
 }
 
 pub fn service_config(home: &Path, name: &str) -> ServiceConfig {
+    no_real_provider_tools();
     ServiceConfig {
         profile: profile(home, name),
         server_name: SERVER_NAME.to_owned(),

@@ -27,13 +27,23 @@ newer peer can add values; unknown enum values read as `unknown`.
 
 ### How it is read
 
-- On the execution host, through the runner of 0186: `gh --version`, `gh auth status`, `glab --version` and
-  `glab auth status`, argv only, stdin closed, a 20 second deadline per command, bounded output.
-- The same environment scrubbing as 0186, extended for `glab`: `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, `OAUTH_TOKEN`,
-  `GITLAB_HOST`, `GL_HOST`, `GITLAB_API_HOST`, `GITLAB_URI` and `DEBUG` are removed too, and `NO_PROMPT=1` is set.
-  `GLAB_CONFIG_DIR` and `GH_CONFIG_DIR` stay, because each tool needs them to find the user's login.
+- On the execution host, with the deadline and bounded output of the runner of 0186: `gh --version`,
+  `gh auth status`, `glab --version` and `glab auth status`, argv only, stdin closed, a 10 second deadline per
+  command. `gh` and `glab` run side by side.
+- Always in the neutral temporary folder, never a workspace folder, so no repository configuration or local
+  `.glab-cli` file can redirect the tools.
+- From an empty environment. Only these are passed back when the host has them: `PATH`, `PATHEXT`, `HOME`,
+  `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `XDG_CONFIG_HOME`, `GH_CONFIG_DIR`, `GLAB_CONFIG_DIR`, `SystemRoot`,
+  `SYSTEMDRIVE`, `WINDIR`, `ComSpec`, `TEMP`, `TMP`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` (both cases),
+  `SSL_CERT_FILE` and `SSL_CERT_DIR`. Then `NO_COLOR=1`, `GLAB_CHECK_UPDATE=false`, `GLAB_SEND_TELEMETRY=false`,
+  `GH_PROMPT_DISABLED=1`, `NO_PROMPT=1` and `GH_NO_UPDATE_NOTIFIER=1` are set. So no token variable (`GH_TOKEN`,
+  `GITLAB_TOKEN`, `CI_JOB_TOKEN`), CI auto-login (`GLAB_ENABLE_CI_AUTOLOGIN`), HTTP debug output or forced colour
+  reaches them. The review commands of 0186 keep their own environment; their removal list gains the same names.
 - `MASSORCA_GLAB` names the `glab` program only when it is an absolute path, like `MASSORCA_GH`.
-- A program that cannot start because it is not there is `missing`; one that overruns its deadline is `unknown`.
+- A program that is not there is `missing`; one that is there but cannot be started says so; one that overruns its
+  deadline is `unknown` with "did not answer in time".
+- With `workspace`, an unknown workspace is refused. A folder workspace, a missing directory or a remote git cannot
+  read leaves the default order.
 
 ### Token safety
 
@@ -41,14 +51,21 @@ newer peer can add values; unknown enum values read as `unknown`.
 - The output is parsed line by line, from stdout and stderr together (some versions print status on stderr). Only
   these are kept: a host name and an account name, each limited to a plain character set; the active flag; and token
   scopes, each limited to a plain character set. Every other line that mentions a token, such as `Token: gho_****`, is
-  dropped before anything else reads it. Unrecognised lines are counted, never copied.
+  dropped before anything else reads it. Unrecognised lines are counted, never copied. Terminal sequences are removed
+  first: colour (`ESC [`) and operating-system commands such as hyperlinks (`ESC ]` ending in `BEL` or `ESC \`).
 - The diagnostic is written by MassOrca, never copied from the tool. Nothing is logged or stored apart from the short
   in-memory cache below.
 
 ### Caching
 
 One answer per host (the service process) is kept for 60 seconds, so a settings screen asking on every paint spawns
-nothing new. Nothing polls.
+nothing new. One refresh runs at a time; callers that arrive during it wait for its rows. Nothing polls.
+
+### Permission
+
+Read permission is deliberate: the status is what a paired device needs to show the connection row, and it holds no
+secret. Accepted: the host names a tool reports are visible to every paired device with read permission, so the name
+of a self-hosted GitLab (or GitHub Enterprise) host the user signed in to is visible to them.
 
 ### CLI
 

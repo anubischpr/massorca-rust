@@ -89,29 +89,28 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
     ])
 }
 
-/// The sign-in status of this host's `gh` and `glab` (decision 0188). With a workspace, its provider comes first and
-/// the tools run in its directory; otherwise they run in the temporary folder.
+/// The sign-in status of this host's `gh` and `glab` (decision 0188). The tools always run in the neutral temporary
+/// folder. With a git workspace, its primary remote's provider comes first; an unknown workspace is refused, and a
+/// folder workspace, a missing directory or a git failure only leaves the default order.
 async fn provider_status(
     ctx: RequestCtx,
     params: HostedReviewProviderStatusParams,
 ) -> Result<HostedReviewProviderStatusList, ErrorBody> {
     let repository = match params.workspace {
-        Some(workspace) => Some(repository(&ctx, workspace).await?),
+        Some(workspace) => match repository(&ctx, workspace).await {
+            Ok(repository) => Some(repository),
+            Err(error) if error.code == codes::WORKSPACE_NOT_FOUND => return Err(error),
+            Err(_) => None,
+        },
         None => None,
     };
     blocking(move || {
-        let (dir, first) = match &repository {
-            Some(repository) => (
-                repository.dir.clone(),
-                Some(
-                    REVIEWS
-                        .workspace_provider(&repository.git, &repository.dir)
-                        .map_err(review_error)?,
-                ),
-            ),
-            None => (std::env::temp_dir(), None),
-        };
-        Ok(REVIEWS.provider_status(&dir, first))
+        let first = repository.and_then(|repository| {
+            REVIEWS
+                .workspace_provider(&repository.git, &repository.dir)
+                .ok()
+        });
+        Ok(REVIEWS.provider_status(first))
     })
     .await
 }

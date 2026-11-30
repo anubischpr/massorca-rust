@@ -561,7 +561,8 @@ The service runs on the host the workspace is on, so an SSH host uses its own `g
 
 The provider's tool is not given a token. `GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN` and the other token variables are
 removed from its environment, so a host that logs in with one of them must run `gh auth login` or `glab auth login`
-on that host. `review providers` reruns the tools at most once a minute per host (decision 0188); `MASSORCA_GLAB`
+on that host. `review providers` runs the tools in the temporary folder with only a short list of system, login-folder
+and proxy variables, and at most once a minute per host (decision 0188); `MASSORCA_GLAB`
 names the `glab` program when it is an absolute path, like `MASSORCA_GH`.
 
 ### Orchestration
