@@ -150,6 +150,7 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "extension.update",
             "file.cat",
             "file.ls",
+            "file.search",
             "git.abort",
             "git.commit",
             "git.branch-create",

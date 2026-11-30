@@ -1,10 +1,11 @@
-//! `massorca file ls|cat`: a workspace's files, read-only and held inside its root (decision 0136). Works with --host.
+//! `massorca file ls|cat|search`: a workspace's files, read-only and held inside its root (decisions 0136, 0185). Works
+//! with --host.
 
 use clap::{Args, Subcommand};
 use massorca_client::Client;
 use massorca_protocol::methods::files::{
-    FileEntry, FileKind, FileList, FileListParams, FileRead, FileReadParams, MAX_RANGE_BYTES,
-    MAX_READ_BYTES,
+    FileEntry, FileKind, FileList, FileListParams, FileRead, FileReadParams, FileSearch,
+    FileSearchParams, MAX_RANGE_BYTES, MAX_READ_BYTES,
 };
 
 use crate::connect::connect;
@@ -20,6 +21,9 @@ pub enum FileCommand {
     /// Prints a workspace file. A whole file is read up to 4 MiB; `--offset` and `--length` read a range of at
     /// most 256 KiB.
     Cat(CatArgs),
+    /// Finds files and folders whose name or path holds QUERY, without case, best first. Skips git directories,
+    /// `node_modules`, `target` and other build folders, and never follows links.
+    Search(SearchArgs),
 }
 
 /// The workspace whose files are read.
@@ -55,6 +59,17 @@ pub struct CatArgs {
     pub length: Option<u32>,
 }
 
+#[derive(Debug, Args)]
+pub struct SearchArgs {
+    /// Text to find in names and workspace-relative paths.
+    pub query: String,
+    #[command(flatten)]
+    pub workspace: WorkspaceFlag,
+    /// Most matches returned (default 20, at most 200).
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
+}
+
 /// Runs one `file` subcommand against the service `target` names.
 pub async fn execute(
     target: &Target,
@@ -67,6 +82,7 @@ pub async fn execute(
     match command {
         FileCommand::Ls(args) => run_ls(&client, rules, args, output).await,
         FileCommand::Cat(args) => run_cat(&client, rules, args, output).await,
+        FileCommand::Search(args) => run_search(&client, rules, args, output).await,
     }
 }
 
@@ -103,6 +119,45 @@ async fn run_cat(
         .await?;
     output.success(&read, &[cat_text(&read)]);
     Ok(())
+}
+
+async fn run_search(
+    client: &Client,
+    rules: PathRules,
+    args: SearchArgs,
+    output: Output,
+) -> Result<(), CliError> {
+    let found = client
+        .file_search(&FileSearchParams {
+            workspace: rules.selector(&args.workspace.workspace)?,
+            query: args.query,
+            limit: args.limit,
+        })
+        .await?;
+    output.success(&found, &search_lines(&found));
+    Ok(())
+}
+
+/// One path per match, a folder's with a trailing `/`, and a note when the answer was cut.
+pub fn search_lines(found: &FileSearch) -> Vec<String> {
+    let mut lines: Vec<String> = found
+        .matches
+        .iter()
+        .map(|found| match found.kind {
+            FileKind::Dir => format!("{}/", found.path),
+            _ => found.path.clone(),
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push("(no matches)".to_owned());
+    }
+    if found.truncated {
+        lines.push(format!(
+            "(showing the best {}; more may match, refine the query or raise --limit)",
+            found.matches.len()
+        ));
+    }
+    lines
 }
 
 /// One line per entry: its kind, a file's size, and its name, a directory's with a trailing `/`.
