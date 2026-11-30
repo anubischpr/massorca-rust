@@ -52,6 +52,7 @@ pub mod settings_sections;
 pub mod setup;
 pub mod shell;
 pub mod shell_state;
+pub mod shortcut_list;
 pub mod sidebar;
 pub mod source_control;
 pub mod source_control_diff;
