@@ -332,9 +332,12 @@ fn hist02_tooltip(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyho
     support::draw(cx, window)
 }
 
-/// Opens the Project sidebar on its Sessions tab, then draws it (D-AG-22).
+/// Opens the Project sidebar with its palette command, then selects its Sessions tab and draws it (D-AG-22).
+/// The toolbar toggle's pixel spot is the title bar's drag area, which the test platform cannot run.
 fn hist02_sessions_tab(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
-    click(cx, window, PROJECT_SIDEBAR_TOGGLE)?;
+    press(cx, window, PALETTE_KEY)?;
+    type_text(cx, window, "project sidebar")?;
+    press(cx, window, "enter")?;
     let Some(shell_window) = window.downcast::<Shell>() else {
         anyhow::bail!("the window is not the shell");
     };
