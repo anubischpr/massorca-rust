@@ -90,9 +90,10 @@ fn write_fixtures(user_home: &Path, profile_dir: &Path) {
 async fn history_lists_the_user_folders_and_the_account_folders_without_setup() {
     let home = temp_home();
     let user = tempfile::tempdir().unwrap();
+    let running = start_with_discovery(home.path(), "default", discovery(user.path())).await;
+    // After the start, which creates the profile and its store.
     insert_account(home.path());
     write_fixtures(user.path(), profile(home.path(), "default").dir());
-    let running = start_with_discovery(home.path(), "default", discovery(user.path())).await;
     let client = connect(home.path(), "default").await;
 
     let listed = client
