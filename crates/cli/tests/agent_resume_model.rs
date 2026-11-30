@@ -129,7 +129,7 @@ fn a_resume_passes_the_model_the_session_started_with_though_the_kind_does_not_d
 
     let resumed = sandbox.json_ok("default", &["agent", "resume", &session]);
     assert_eq!(resumed["model"], "small", "{resumed}");
-    wait_for_line(&sandbox, &terminal_of(&resumed), "model small");
+    wait_for_line(&sandbox, &terminal_of(&resumed), "fake-agent: model small");
 }
 
 #[test]
@@ -139,5 +139,5 @@ fn a_fork_passes_the_model_its_source_started_with_though_the_kind_does_not_decl
 
     let forked = sandbox.json_ok("default", &["agent", "fork", &session]);
     assert_eq!(forked["model"], "small", "{forked}");
-    wait_for_line(&sandbox, &terminal_of(&forked), "model small");
+    wait_for_line(&sandbox, &terminal_of(&forked), "fake-agent: model small");
 }

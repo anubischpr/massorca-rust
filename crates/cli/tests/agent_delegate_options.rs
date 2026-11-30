@@ -183,9 +183,15 @@ fn a_delegate_starts_the_child_with_the_model_effort_and_fast_mode_of_its_own_ki
     assert_eq!(child["model"], "big", "{child}");
     assert_eq!(child["effort"], "low", "{child}");
     let terminal = terminal_of(&child);
-    let shown = wait_for_line(&sandbox, &terminal, "model big");
-    assert!(shown.iter().any(|line| line == "effort low"), "{shown:?}");
-    assert!(shown.iter().any(|line| line == "fast mode on"), "{shown:?}");
+    let shown = wait_for_line(&sandbox, &terminal, "fake-agent: model big");
+    assert!(
+        shown.iter().any(|line| line == "fake-agent: effort low"),
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().any(|line| line == "fake-agent: fast mode on"),
+        "{shown:?}"
+    );
 }
 
 #[test]
@@ -194,12 +200,23 @@ fn a_delegate_without_options_starts_the_child_with_no_model_effort_or_fast_mode
     let parent = start_parent(&sandbox);
     let child = delegate(&sandbox, &parent, &["--kind", "fake-tuned"]);
     let terminal = terminal_of(&child);
-    until(&sandbox, &id_of(&child), "idle");
+    // The prompt ends the child's first turn with its `done` line, after the startup lines it must not show.
+    wait_for_line(&sandbox, &terminal, "fake-agent: done check the options");
     let shown = screen(&sandbox, &terminal);
     assert!(
-        shown.iter().all(|line| {
-            !line.starts_with("model ") && !line.starts_with("effort ") && line != "fast mode on"
-        }),
+        !shown
+            .iter()
+            .any(|line| line.starts_with("fake-agent: model ")),
+        "{shown:?}"
+    );
+    assert!(
+        !shown
+            .iter()
+            .any(|line| line.starts_with("fake-agent: effort ")),
+        "{shown:?}"
+    );
+    assert!(
+        !shown.iter().any(|line| line == "fake-agent: fast mode on"),
         "{shown:?}"
     );
     assert!(
