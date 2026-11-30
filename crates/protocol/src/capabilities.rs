@@ -141,6 +141,9 @@ pub const EXTENSION_POINTS: &str = "extension-points/1";
 /// Usage and limits of each agent account, read on the host that runs the agent (`usage.list`, `usage.refresh` and the
 /// `usage.changed` topic, decision 0154).
 pub const USAGE: &str = "usage/1";
+/// Local conversation history of Claude Code and Codex, read from their session logs (`history.list`, `history.show`,
+/// decision 0157).
+pub const HISTORY: &str = "history/1";
 /// The run log of a package (`extensions.log`).
 pub const EXTENSIONS_LOG: &str = "extensions-log/1";
 /// Skill discovery (`skills.discover`, SKL-01): the skills agent tools and registered folders keep on this host.

@@ -244,6 +244,9 @@ pub const SECRET_REQUEST_NOT_FOUND: &str = "secret.request_not_found";
 /// The request is no longer pending.
 pub const SECRET_REQUEST_RESOLVED: &str = "secret.request_resolved";
 
+/// No conversation with that id is in the logs this host reads (decision 0157).
+pub const HISTORY_NOT_FOUND: &str = "history.not_found";
+
 pub const AGENT_NOT_FOUND: &str = "agent.not_found";
 pub const AGENT_KIND_NOT_FOUND: &str = "agent.kind_not_found";
 /// The kind's package is available or disabled, not enabled (decision 0059); the data names the kind, the package and its

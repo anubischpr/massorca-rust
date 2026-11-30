@@ -205,6 +205,7 @@ const ERROR_CODES: &[(&str, &str)] = &[
     ),
     (codes::AUTOMATION_ZONE_INVALID, "automation.zone_invalid"),
     (codes::EXTENSION_PREFIX, "extension."),
+    (codes::HISTORY_NOT_FOUND, "history.not_found"),
 ];
 
 #[test]
@@ -262,4 +263,5 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::TEAM_ROOM_ROUTING, "team-room/4");
     assert_eq!(capabilities::AUTOMATIONS, "automations/1");
     assert_eq!(capabilities::USAGE, "usage/1");
+    assert_eq!(capabilities::HISTORY, "history/1");
 }
