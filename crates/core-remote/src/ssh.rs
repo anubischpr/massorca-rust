@@ -109,15 +109,16 @@ impl SystemSsh {
 
 impl RemoteShell for SystemSsh {
     fn run(&self, command: &str, stdin: Option<&[u8]>) -> Result<RemoteOutput, SshError> {
-        let mut ssh_command = massorca_process::command(&self.program);
-        ssh_command.args(self.arguments(command));
-        let stderr_to = match self.mode {
-            SshMode::Batch => StderrTo::Capture,
+        // An interactive ssh shares this console on Windows: a hidden one of its own would swallow its prompts.
+        let (mut ssh_command, stderr_to) = match self.mode {
+            SshMode::Batch => (massorca_process::command(&self.program), StderrTo::Capture),
             SshMode::Interactive => {
+                let mut ssh_command = massorca_process::command_sharing_console(&self.program);
                 interactive_prompt_wiring(&mut ssh_command);
-                StderrTo::Inherit
+                (ssh_command, StderrTo::Terminal)
             }
         };
+        ssh_command.args(self.arguments(command));
         let captured =
             process::run_captured_with(ssh_command, stdin, COMMAND_TIMEOUT, stderr_to).map_err(
                 |err| match err {

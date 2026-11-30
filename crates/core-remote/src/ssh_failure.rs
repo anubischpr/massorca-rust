@@ -10,11 +10,15 @@ use crate::ssh::SshError;
 /// OpenSSH exits with 255 when its own connection or authentication fails.
 const SSH_OWN_FAILURE: i32 = 255;
 
-/// Why a batch ssh could not log in; serialised as `host_key_unknown`, `security_key`, `kerberos` or `login_refused`.
+/// Why a batch ssh could not log in; serialised as `host_key_changed`, `host_key_unknown`, `security_key`, `kerberos`
+/// or `login_refused`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SshAuthFailure {
-    /// `Host key verification failed.`: the host's key is not in known_hosts, and batch mode cannot ask.
+    /// `REMOTE HOST IDENTIFICATION HAS CHANGED!`: the key differs from the one in known_hosts, which can mean someone
+    /// is intercepting the connection. Never something to accept from MassOrca.
+    HostKeyChanged,
+    /// `Host key verification failed.` alone: the host's key is not in known_hosts, and batch mode cannot ask.
     HostKeyUnknown,
     /// A FIDO2 key (`sk-ecdsa`, `sk-ed25519`) was tried and needs a touch or PIN, or was not plugged in.
     SecurityKey,
@@ -25,9 +29,14 @@ pub enum SshAuthFailure {
 }
 
 impl SshAuthFailure {
-    /// What to do about it, without the target: callers add the command that runs ssh interactively.
+    /// What to do about it. A changed key gets no way around the check: its owner must confirm the new key first.
     pub fn hint(self) -> &'static str {
         match self {
+            Self::HostKeyChanged => {
+                "the host's key has changed since ssh last saw it, which can mean someone is intercepting the \
+                 connection; confirm the new key's fingerprint with the host's owner by another channel before you \
+                 change known_hosts, and do not retry until then"
+            }
             Self::HostKeyUnknown => {
                 "ssh does not know this host's key, and a batch ssh cannot ask to accept it; check the key and add it \
                  to known_hosts, or run `massorca host add-ssh <target> --interactive` in a terminal to accept it there"
@@ -48,6 +57,12 @@ impl SshAuthFailure {
     }
 }
 
+/// What OpenSSH prints when a known host's key changed; it comes before its `Host key verification failed.` line.
+const CHANGED_KEY_WORDS: [&str; 3] = [
+    "remote host identification has changed",
+    "has changed and you have requested strict checking",
+    "possible dns spoofing detected",
+];
 /// What OpenSSH prints about a FIDO2 key: its `-SK` key types and names, the touch notice, a missing device, a PIN.
 const SECURITY_KEY_WORDS: [&str; 8] = [
     "-sk ",
@@ -69,11 +84,14 @@ const REFUSED_WORDS: [&str; 3] = [
 ];
 
 /// The failure OpenSSH's stderr describes, if it is one of the login failures above. Checked in the order of the
-/// enum, so a security key wins over the `Permission denied` line that follows it.
+/// enum, so a changed key wins over the `Host key verification failed.` line that follows it, and a security key over
+/// its `Permission denied` line.
 pub fn classify(stderr: &str) -> Option<SshAuthFailure> {
     let text = stderr.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
-    if text.contains("host key verification failed") {
+    if has(&CHANGED_KEY_WORDS) {
+        Some(SshAuthFailure::HostKeyChanged)
+    } else if text.contains("host key verification failed") {
         Some(SshAuthFailure::HostKeyUnknown)
     } else if has(&SECURITY_KEY_WORDS) {
         Some(SshAuthFailure::SecurityKey)
@@ -118,6 +136,38 @@ mod tests {
             classify("Host key verification failed."),
             Some(SshAuthFailure::HostKeyUnknown)
         );
+    }
+
+    /// The warning OpenSSH prints for a known host whose key changed, then its verification failure.
+    const CHANGED_KEY: &str = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+        @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+        @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+        IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!\n\
+        Host key for vps.example.ts.net has changed and you have requested strict checking.\n\
+        Host key verification failed.";
+
+    #[test]
+    fn a_changed_host_key_is_its_own_failure_not_an_unknown_one() {
+        assert_eq!(classify(CHANGED_KEY), Some(SshAuthFailure::HostKeyChanged));
+        for stderr in [
+            "Host key for vps.example.ts.net has changed and you have requested strict checking.\nHost key verification failed.",
+            "@    WARNING: POSSIBLE DNS SPOOFING DETECTED!          @\nHost key verification failed.",
+        ] {
+            assert_eq!(
+                classify(stderr),
+                Some(SshAuthFailure::HostKeyChanged),
+                "{stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_host_key_hint_never_offers_to_accept_the_key() {
+        let hint = SshAuthFailure::HostKeyChanged.hint();
+        assert!(hint.contains("owner"), "{hint}");
+        assert!(hint.contains("known_hosts"), "{hint}");
+        assert!(!hint.contains("--interactive"), "{hint}");
+        assert!(!hint.contains("accept"), "{hint}");
     }
 
     #[test]
@@ -192,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn every_hint_names_what_to_run() {
+    fn every_other_hint_names_what_to_run() {
         for (failure, needle) in [
             (SshAuthFailure::HostKeyUnknown, "known_hosts"),
             (SshAuthFailure::SecurityKey, "security key"),
@@ -208,6 +258,7 @@ mod tests {
     #[test]
     fn failures_serialise_as_stable_names() {
         let names: Vec<String> = [
+            SshAuthFailure::HostKeyChanged,
             SshAuthFailure::HostKeyUnknown,
             SshAuthFailure::SecurityKey,
             SshAuthFailure::Kerberos,
@@ -219,6 +270,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "\"host_key_changed\"",
                 "\"host_key_unknown\"",
                 "\"security_key\"",
                 "\"kerberos\"",

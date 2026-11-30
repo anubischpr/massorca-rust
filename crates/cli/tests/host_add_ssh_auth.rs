@@ -177,6 +177,21 @@ fn each_batch_login_failure_has_its_own_code_and_names_the_interactive_run() {
 }
 
 #[test]
+fn a_changed_host_key_is_its_own_code_and_never_suggests_accepting_it() {
+    let fixture = Throwaway::new();
+    let outcome = fixture.add_ssh("changedkey@ssh-host.example", &[]).code(4);
+    let document = single_document(&outcome);
+    assert_eq!(
+        document["error"]["code"], "ssh.host_key_changed",
+        "{document}"
+    );
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("owner"), "{message}");
+    assert!(!message.contains("--interactive"), "{message}");
+    assert!(has_batch_mode(&fixture.runs()[0]));
+}
+
+#[test]
 fn a_failure_that_is_not_a_login_is_still_host_unreachable() {
     let fixture = Throwaway::new();
     let outcome = fixture.add_ssh("deploy@ssh-host.example", &[]).code(4);

@@ -154,6 +154,7 @@ impl From<OfferError> for CliError {
 /// The code of a login a batch ssh could not finish (decision 0137).
 fn auth_code(failure: SshAuthFailure) -> &'static str {
     match failure {
+        SshAuthFailure::HostKeyChanged => codes::SSH_HOST_KEY_CHANGED,
         SshAuthFailure::HostKeyUnknown => codes::SSH_HOST_KEY_UNKNOWN,
         SshAuthFailure::SecurityKey => codes::SSH_SECURITY_KEY_REQUIRED,
         SshAuthFailure::Kerberos => codes::SSH_KERBEROS_FAILED,
@@ -247,6 +248,22 @@ mod tests {
             assert!(error.message.contains("--interactive"), "{}", error.message);
             assert!(error.message.contains(stderr), "{}", error.message);
         }
+    }
+
+    #[test]
+    fn a_changed_host_key_gets_its_own_code_and_no_interactive_way_around() {
+        let error = ssh_failed(
+            255,
+            "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nHost key verification failed.",
+        );
+        assert_eq!(error.code, "ssh.host_key_changed");
+        assert_eq!(error.exit_code, exit::UNAVAILABLE);
+        assert!(error.message.contains("owner"), "{}", error.message);
+        assert!(
+            !error.message.contains("--interactive"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]

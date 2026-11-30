@@ -35,9 +35,17 @@ In interactive mode ssh's stderr is inherited, so OpenSSH's own
 `Confirm user presence for key ...` notice and its prompts reach the
 terminal. OpenSSH reads a PIN, a password, a passphrase or a host key answer
 from the terminal itself (`/dev/tty`, or the console on Windows), not from
-stdin, so stdin can still carry the uploaded binary. On Windows the child
-inherits the CLI's console, and `CREATE_NO_WINDOW` does not take it away. Each
-install step is one ssh run (about six), and each one may ask again: there is
+stdin, so stdin can still carry the uploaded binary.
+
+**The Windows console flag.** Every other child MassOrca starts carries
+`CREATE_NO_WINDOW`, which gives it a hidden console of its own. Win32-OpenSSH
+would then write its prompts to that hidden console and wait there. So an
+interactive ssh, and only that, is built with
+`massorca_process::command_sharing_console`, which sets no creation flag: the
+child shares the CLI's console. Batch ssh and every other spawn keep
+`CREATE_NO_WINDOW`; a test in `massorca-process` pins that default. Started
+from a process with no console, such as the desktop, an interactive ssh would
+get a visible console window; only the CLI runs it. Each install step is one ssh run (about six), and each one may ask again: there is
 no connection reuse, because Windows OpenSSH has no ControlMaster.
 
 **Background calls stay batch.** The route dial (0133), `host remove
@@ -58,16 +66,24 @@ order:
 
 | Failure | OpenSSH printed | CLI code |
 | --- | --- | --- |
-| `HostKeyUnknown` | `Host key verification failed` | `ssh.host_key_unknown` |
+| `HostKeyChanged` | `REMOTE HOST IDENTIFICATION HAS CHANGED`, `Host key for ... has changed and you have requested strict checking`, or `POSSIBLE DNS SPOOFING DETECTED` | `ssh.host_key_changed` |
+| `HostKeyUnknown` | `Host key verification failed` alone | `ssh.host_key_unknown` |
 | `SecurityKey` | an `-SK` key type, `sk-ecdsa` or `sk-ssh-ed25519`, `user presence`, `device not found`, or a PIN | `ssh.security_key_required` |
 | `Kerberos` | a `Permission denied (...)` list of `gssapi-*` methods only, or a GSS or Kerberos failure line | `ssh.kerberos_failed` |
 | `LoginRefused` | any other `Permission denied`, `sign_and_send_pubkey`, or `Too many authentication failures` | `ssh.login_refused` |
 
 Anything else, such as a refused connection or an unknown host name, stays
-`host.unreachable`. All four codes exit 4, as `host.unreachable` did. The
+`host.unreachable`. All five codes exit 4, as `host.unreachable` did. The
 message starts with what to do, then quotes ssh: for example `this host needs a
 security key touch or PIN, which a batch ssh cannot ask for; run massorca host
 add-ssh <target> --interactive in a terminal, or load the key into ssh-agent`.
+
+A changed host key is checked first, because OpenSSH follows its warning with
+the same `Host key verification failed.` line as an unknown key. It can mean
+someone is intercepting the connection, so its message only says to confirm the
+new key's fingerprint with the host's owner by another channel before changing
+known_hosts. It never suggests `--interactive` or accepting the key, and
+OpenSSH refuses a changed key in interactive mode too.
 `SshError` keeps its variants, and `SshError::auth_failure` gives the
 classification, so no existing match breaks. The desktop's own code table still
 maps these failures to `host.unreachable`; moving it onto `auth_failure` is
@@ -103,11 +119,22 @@ Proven by the tests:
   `PreferredAuthentications`, any `GSSAPI*` option, `PubkeyAuthentication`,
   `PasswordAuthentication`, `IdentitiesOnly` or `SecurityKeyProvider`.
 - **Error mapping:** each stderr wording above maps to its failure and CLI
-  code, with exit 4 and a message naming `--interactive`. Network failures and
-  non-255 exits stay unclassified (`host.unreachable`).
+  code, with exit 4 and a message naming `--interactive`, except a changed host
+  key, whose message names the host's owner and never `--interactive`. Network
+  failures and non-255 exits stay unclassified (`host.unreachable`).
 - **Interactive versus batch selection:** `host add-ssh` runs batch without the
-  flag and interactive with `--interactive`; the route dial and
-  `host remove --uninstall` keep batch.
+  flag and interactive with `--interactive`
+  (`crates/cli/tests/host_add_ssh_auth.rs`). The route dial keeps batch:
+  `a_host_with_an_ssh_route_is_dialed_through_ssh_and_its_key_is_still_checked`
+  in `crates/cli/tests/host_route.rs` asserts `BatchMode=yes` on the fake's
+  argv, and `a_stdio_forward_is_batch_mode_then_the_route_options_then_the_forward_and_the_destination`
+  in `crates/core-remote/src/ssh.rs` pins the forward's options.
+  `host remove --uninstall` builds its ssh with `SystemSsh::new`, which is
+  batch, but no test runs that command against the fake.
+- **Windows console flag:** the `massorca-process` unit test pins that every
+  child gets `CREATE_NO_WINDOW` and that only `command_sharing_console` omits
+  it. Which constructor an interactive ssh uses is read from the code, not
+  tested.
 - **TTY and askpass wiring:** in interactive mode the fake's stderr (the touch
   notice) reaches the CLI's own stderr, not the error; a captured run's stderr
   is empty; the user's `SSH_ASKPASS` reaches ssh unchanged.
@@ -119,8 +146,9 @@ Not proven, because it needs real hardware, a real KDC or a real OpenSSH:
 - A real GSSAPI ticket exchange with a KDC, and that OpenSSH's GSSAPI works
   under `BatchMode=yes` with a valid ticket.
 - That real OpenSSH (Linux, macOS, or Windows OpenSSH) reads a password,
-  passphrase or host key answer from the terminal while its stdin is a pipe,
-  and that the Windows console is inherited as described.
+  passphrase or host key answer from the terminal while its stdin is a pipe.
+- On real Windows: that Win32-OpenSSH, started without `CREATE_NO_WINDOW`,
+  shares the CLI's console and shows its prompts there.
 - That the stderr wordings match every OpenSSH version; they were taken from
   OpenSSH's source messages, not captured from each release.
 
@@ -146,6 +174,8 @@ realm.
 
 - A batch login failure now has its own code instead of `host.unreachable`.
   Scripts that matched `host.unreachable` for a refused login see one of the
-  four `ssh.*` codes; the exit code (4) is unchanged.
+  five `ssh.*` codes; the exit code (4) is unchanged.
+- `massorca-process` has one console-sharing constructor; every other spawn
+  keeps `CREATE_NO_WINDOW`.
 - `host ssh-info --json` has two more fields.
 - An interactive install may ask once per step.

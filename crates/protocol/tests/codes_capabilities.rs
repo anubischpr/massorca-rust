@@ -55,6 +55,7 @@ const ERROR_CODES: &[(&str, &str)] = &[
     ),
     (codes::GIT_AUTH_REQUIRED, "git.auth_required"),
     (codes::GIT_HOST_KEY_UNKNOWN, "git.host_key_unknown"),
+    (codes::SSH_HOST_KEY_CHANGED, "ssh.host_key_changed"),
     (codes::SSH_HOST_KEY_UNKNOWN, "ssh.host_key_unknown"),
     (codes::SSH_SECURITY_KEY_REQUIRED, "ssh.security_key_required"),
     (codes::SSH_KERBEROS_FAILED, "ssh.kerberos_failed"),

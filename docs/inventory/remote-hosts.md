@@ -227,9 +227,13 @@ These rules recur across the features. They are the ones the owner's plan calls 
     there. Each step is one ssh run and may ask again (decision 0137).
   - No mode names an authentication method, so the user's config decides between keys, security
     keys, GSSAPI and passwords; GSSAPI with an existing Kerberos ticket works in batch mode.
-  - A batch login failure has its own code (exit 4): `ssh.host_key_unknown`,
-    `ssh.security_key_required`, `ssh.kerberos_failed` or `ssh.login_refused`. The message says
-    what to do (`--interactive`, `kinit`, ssh-agent) and quotes ssh. Other failures stay
+  - A batch login failure has its own code (exit 4): `ssh.host_key_changed`,
+    `ssh.host_key_unknown`, `ssh.security_key_required`, `ssh.kerberos_failed` or
+    `ssh.login_refused`. The message says what to do (`--interactive`, `kinit`, ssh-agent) and
+    quotes ssh. A changed host key only says to confirm the new key with the host's owner first;
+    it never offers `--interactive`.
+  - On Windows an interactive ssh shares the CLI's console (no `CREATE_NO_WINDOW`), so its
+    prompts are not lost in a hidden console. Other failures stay
     `host.unreachable`. The desktop still reports these as `host.unreachable`.
   - Tested against a fake ssh only; a real key touch and a real Kerberos exchange are not proven
     (decision 0137).

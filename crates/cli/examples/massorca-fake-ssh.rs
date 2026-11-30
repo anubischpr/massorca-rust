@@ -11,6 +11,7 @@
 //!   - `krb@`: a host that offers only GSSAPI, with no Kerberos ticket here.
 //!   - `pw@`: a host that wants a password a batch ssh cannot ask for.
 //!   - `newkey@`: a host whose key is not in known_hosts, under batch mode.
+//!   - `changedkey@`: a known host whose key changed, which ssh refuses in either mode.
 //!   - anyone else: `no -W forward`, exit 255.
 //! - The only remote command it answers is `uname -sm`, with `Darwin arm64`.
 
@@ -83,6 +84,16 @@ fn remote_command(args: &[String]) -> ExitCode {
             "{target}: Permission denied (publickey,password,keyboard-interactive)."
         )),
         (Some("newkey"), true) => refused("Host key verification failed."),
+        (Some("changedkey"), _) => {
+            say("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
+            say("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @");
+            say("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@");
+            say("IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!");
+            say(&format!(
+                "Host key for {target} has changed and you have requested strict checking."
+            ));
+            refused("Host key verification failed.")
+        }
         _ => refused("fake ssh: no -W forward"),
     }
 }

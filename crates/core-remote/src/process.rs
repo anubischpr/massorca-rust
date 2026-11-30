@@ -31,13 +31,15 @@ pub(crate) enum CaptureError {
     TimedOut,
 }
 
-/// Where a child's stderr goes.
+/// Where a child's stderr goes, and with it, on Windows, its console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StderrTo {
-    /// Read into `Captured::stderr`.
+    /// Read into `Captured::stderr`. The child gets a hidden console of its own (`CREATE_NO_WINDOW`).
     Capture,
-    /// This process's own stderr, so the child writes straight to the terminal; `Captured::stderr` stays empty.
-    Inherit,
+    /// This process's own stderr, so the child writes straight to the terminal; `Captured::stderr` stays empty. The
+    /// command must come from `massorca_process::command_sharing_console`, so on Windows the child also shares this
+    /// process's console and its prompts reach the user.
+    Terminal,
 }
 
 /// Runs `command` with `stdin` (null when `None`), captures both outputs and kills the child
@@ -50,14 +52,17 @@ pub(crate) fn run_captured(
     run_captured_with(command, stdin, timeout, StderrTo::Capture)
 }
 
-/// `run_captured`, with stderr sent where `stderr_to` says. A child that inherits a console keeps using it on Windows.
+/// `run_captured`, with stderr sent where `stderr_to` says. `CREATE_NO_WINDOW` gives a Windows child a hidden console
+/// of its own, so it is set only when the child does not talk to the terminal.
 pub(crate) fn run_captured_with(
     mut command: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
     stderr_to: StderrTo,
 ) -> Result<Captured, CaptureError> {
-    hide_window(&mut command);
+    if stderr_to == StderrTo::Capture {
+        hide_window(&mut command);
+    }
     command
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -67,7 +72,7 @@ pub(crate) fn run_captured_with(
         .stdout(Stdio::piped())
         .stderr(match stderr_to {
             StderrTo::Capture => Stdio::piped(),
-            StderrTo::Inherit => Stdio::inherit(),
+            StderrTo::Terminal => Stdio::inherit(),
         });
     let mut child = command.spawn().map_err(CaptureError::Spawn)?;
     if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
@@ -241,7 +246,7 @@ mod tests {
             shell("echo to-the-terminal >&2; echo out; exit 4"),
             None,
             Duration::from_secs(30),
-            StderrTo::Inherit,
+            StderrTo::Terminal,
         )
         .expect("sh finishes");
         assert_eq!(captured.status.code(), Some(4));
