@@ -1,13 +1,18 @@
-//! The walk behind `file.search` (decision 0185): breadth first from the root, each folder reached by locating its
-//! spelled path and opening it with `ContainedRoot::open_dir`, then listed from that pinned handle. A folder that fails
-//! the checks is skipped with its contents; links are matched by name and never descended into.
+//! The walk behind `file.search` (decision 0185): breadth first from the root, each folder opened in place from its
+//! spelled path with `ContainedRoot::open_dir_in_place`, then listed from that pinned handle up to the entries left in
+//! the budget. A folder that fails the checks, or now leads elsewhere, is skipped with its contents; links and other
+//! reparse points are matched by name and never descended into.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use massorca_core_files::{ContainedRoot, PinnedDir, Spelling, spell};
 use massorca_protocol::methods::files::{FileKind, FileMatch, FileSearch};
 
 use super::kind_of;
+
+/// How long one search may walk; checked between folders.
+pub(super) const SEARCH_TIME: Duration = Duration::from_secs(2);
 
 /// Folders neither searched nor returned, by name without ASCII case.
 const SKIPPED_FOLDERS: [&str; 9] = [
@@ -80,13 +85,14 @@ struct Walk<'a> {
     ranked: Vec<Ranked>,
 }
 
-/// Searches below `top`, the root `root` already opened and checked.
+/// Searches below `top`, the root `root` already opened and checked, until `deadline` passes between two folders.
 pub(super) fn run(
     root: &ContainedRoot,
     top: PinnedDir,
     query: &Query,
     limit: usize,
     budget: Budget,
+    deadline: Instant,
 ) -> FileSearch {
     let mut walk = Walk {
         query,
@@ -103,7 +109,11 @@ pub(super) fn run(
         if walk.exhausted {
             break;
         }
-        let Some(pinned) = open_contained(root, &path) else {
+        if Instant::now() >= deadline {
+            walk.cut = true;
+            break;
+        }
+        let Some(pinned) = open_in_place(root, &path) else {
             continue;
         };
         walk.keep(path.clone(), false, FileKind::Dir);
@@ -117,10 +127,9 @@ pub(super) fn run(
 }
 
 /// The folder at `spelled`, opened only if it passes the containment and git-directory checks before and after the
-/// open (decision 0136), so a link or junction swapped in since it was listed cannot lead the walk outside.
-fn open_contained(root: &ContainedRoot, spelled: &str) -> Option<PinnedDir> {
-    let located = root.locate(spelled).ok()??;
-    root.open_dir(&[], &located).ok()
+/// open (decision 0136) and is still the folder at that path, not a link or junction swapped in since it was listed.
+fn open_in_place(root: &ContainedRoot, spelled: &str) -> Option<PinnedDir> {
+    root.open_dir_in_place(spelled).ok().flatten()
 }
 
 impl Walk<'_> {
@@ -132,16 +141,16 @@ impl Walk<'_> {
         depth: usize,
         queue: &mut VecDeque<(String, usize)>,
     ) {
-        let Ok(items) = pinned.items() else {
+        let left = self.budget.entries.saturating_sub(self.visited);
+        let Ok(listed) = pinned.items_up_to(left) else {
             return;
         };
-        for item in items {
-            if self.visited >= self.budget.entries {
-                self.exhausted = true;
-                self.cut = true;
-                return;
-            }
-            self.visited += 1;
+        if listed.more {
+            self.exhausted = true;
+            self.cut = true;
+        }
+        self.visited += listed.items.len();
+        for item in listed.items {
             let lossy = item.name.to_str().is_none();
             let name = item.name.to_string_lossy();
             // Kept only when the name spells back to itself, so the path names this entry for `file.read`; this
@@ -154,8 +163,13 @@ impl Walk<'_> {
             } else {
                 format!("{parent}/{name}")
             };
-            match kind_of(pinned.describe(&item)) {
+            let details = pinned.describe(&item);
+            match kind_of(details) {
                 FileKind::Dir if lossy || is_skipped(&path) => {}
+                // A placeholder such as a cloud file's is a reparse point listed as a folder: matched, not descended.
+                FileKind::Dir if details.is_some_and(|details| details.reparse_point) => {
+                    self.keep(path, false, FileKind::Dir);
+                }
                 FileKind::Dir => queue.push_back((path, depth + 1)),
                 kind => self.keep(path, lossy, kind),
             }
@@ -201,17 +215,81 @@ fn is_skipped(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
     use massorca_core_files::ContainedRoot;
     use massorca_protocol::methods::files::FileSearch;
 
     use super::{Budget, Query, run};
 
-    fn search(dir: &Path, query: &str, budget: Budget) -> FileSearch {
+    /// A deadline no test reaches.
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(3_600)
+    }
+
+    fn search_until(dir: &Path, query: &str, budget: Budget, deadline: Instant) -> FileSearch {
         let root = ContainedRoot::new(dir).expect("root").refusing_git_dirs();
         let located = root.locate("").expect("locate").expect("exists");
         let top = root.open_dir(&[], &located).expect("open root");
-        run(&root, top, &Query::new(query).expect("query"), 100, budget)
+        run(
+            &root,
+            top,
+            &Query::new(query).expect("query"),
+            100,
+            budget,
+            deadline,
+        )
+    }
+
+    fn search(dir: &Path, query: &str, budget: Budget) -> FileSearch {
+        search_until(dir, query, budget, far())
+    }
+
+    #[test]
+    fn a_passed_deadline_stops_before_the_next_folder_and_says_so() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(dir.path().join("sub")).expect("create dir");
+        std::fs::write(dir.path().join("sub").join("hit.txt"), "x").expect("write");
+        std::fs::write(dir.path().join("hit.md"), "x").expect("write");
+
+        let stopped = search_until(dir.path(), "hit", Budget::DEFAULT, Instant::now());
+        assert_eq!(paths(&stopped), ["hit.md"]);
+        assert!(stopped.truncated);
+        let whole = search(dir.path(), "hit", Budget::DEFAULT);
+        assert_eq!(paths(&whole), ["hit.md", "sub/hit.txt"]);
+        assert!(!whole.truncated);
+    }
+
+    /// A link inside the workspace, to a folder that is itself searched: matched once by name, never descended, so
+    /// nothing is found twice through it.
+    #[test]
+    fn a_link_to_a_folder_inside_is_matched_and_never_descended() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("create dir");
+        std::fs::write(real.join("hit.txt"), "x").expect("write");
+        let link = dir.path().join("hitlink");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        #[cfg(windows)]
+        {
+            let output = massorca_process::command("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .output()
+                .expect("run mklink");
+            assert!(output.status.success(), "mklink /J failed");
+        }
+
+        let found = search(dir.path(), "hit", Budget::DEFAULT);
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).expect("remove the junction, not its target");
+        assert_eq!(paths(&found), ["hitlink", "real/hit.txt"]);
+        assert_eq!(
+            found.matches[0].kind,
+            massorca_protocol::methods::files::FileKind::Symlink
+        );
     }
 
     fn paths(found: &FileSearch) -> Vec<&str> {

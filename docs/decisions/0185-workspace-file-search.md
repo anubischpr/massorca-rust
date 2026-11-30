@@ -28,10 +28,12 @@ the menu needs the files of the whole workspace that match what the user types.
   to the query, then a name starting with it, then a name holding it, then a
   relative path holding it; ties by shorter path, then byte order.
 - Bounds, in `file.list`'s style: the limit is 20 by default and at most 200; a
-  larger one is clamped, as `file.list` clamps. The walk visits at most 20 000
-  entries and folders 32 levels deep; past either it stops and the answer is
-  `truncated`. There is no time budget, so results stay deterministic for a
-  given tree.
+  larger one is clamped, as `file.list` clamps. The walk reads at most 20 000
+  entries, folders 32 levels deep, and for 2 seconds; past any of these it stops
+  and the answer is `truncated`. A folder is read only up to the entries left in
+  the budget, so one huge folder costs no more than the cap. The time limit is
+  checked between folders, so on a slow disk the same tree can answer with fewer
+  matches; the entry and depth limits alone are deterministic.
 - Skipped folders, neither searched nor returned: git directories (below), and
   `node_modules`, `target`, `dist`, `build`, `.venv`, `venv`, `__pycache__`,
   `.next` and `.cache` by name, without ASCII case. Other hidden entries are
@@ -50,15 +52,18 @@ The checks are 0136's, through `massorca-core-files` (0103 for the shared ones):
    git directories, `locate`, then `open_dir`, checked again on the opened
    handle. A failure there is the error of the request.
 2. Each folder is listed from its own pinned handle. A subfolder is descended
-   into only by spelling its workspace-relative path again, locating it, and
-   opening it with `open_dir`, so each descent is checked before and after the
-   open; a walk never joins names onto a host path it checked earlier. A folder
-   that fails the checks, such as one swapped for a link or junction out, or a
-   git directory by git's own test (`.bare`), is skipped with its contents, and
-   is not returned.
+   into only by spelling its workspace-relative path again and opening it with
+   `ContainedRoot::open_dir_in_place`: `open_dir`'s checks before and after the
+   open, and both the resolved location and the opened handle's must be the root
+   joined with that path. A walk never joins names onto a host path it checked
+   earlier. A folder that fails, such as one swapped for a link or junction out,
+   or to another folder inside, or a git directory by git's own test (`.bare`),
+   is skipped with its contents, and is not returned.
 3. Entries are described through the pinned handle without following links. A
    link or junction is returned as `symlink` when its name matches and is never
-   descended into, whether it points inside or out.
+   descended into, whether it points inside or out. On Windows any other reparse
+   point listed as a folder, such as a cloud file placeholder, is matched as a
+   folder and never descended into either.
 4. An entry is kept only when its name spells back to itself under the portable
    spelling, so every returned path names that entry for `file.read`: a `.git`
    name in any case, a name with a backslash, or one Windows would trim or treat

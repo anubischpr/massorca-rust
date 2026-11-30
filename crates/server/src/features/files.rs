@@ -143,6 +143,7 @@ async fn search(ctx: RequestCtx, params: FileSearchParams) -> Result<FileSearch,
         .clamp(1, MAX_SEARCH_LIMIT) as usize;
     let dir = workspace_dir(&ctx, params.workspace).await?;
     on_pool(move || {
+        let deadline = std::time::Instant::now() + search::SEARCH_TIME;
         let (root, located) = locate(&dir, "", "")?;
         let top = root
             .open_dir(&[], &located)
@@ -153,6 +154,7 @@ async fn search(ctx: RequestCtx, params: FileSearchParams) -> Result<FileSearch,
             &query,
             limit,
             search::Budget::DEFAULT,
+            deadline,
         ))
     })
     .await

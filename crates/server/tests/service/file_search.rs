@@ -201,6 +201,12 @@ async fn a_link_is_a_match_but_never_followed_inside_or_out() {
     unlink_directory(&inside);
 
     let found = found.expect("search");
+    // `inside` leads to `docs`, which is searched once by its own path: the link inside is never descended.
+    assert!(
+        !paths(&found).iter().any(|path| path.starts_with("inside/")),
+        "{:?}",
+        paths(&found)
+    );
     assert_eq!(paths(&found), ["mainlink", "docs/main_guide.md"]);
     assert_eq!(found.matches[0].kind, FileKind::Symlink);
     assert_eq!(paths(&secret.expect("search")), Vec::<&str>::new());
