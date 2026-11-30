@@ -3707,6 +3707,7 @@ dependencies = [
  "massorca-ext-package",
  "massorca-process",
  "massorca-profile",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "sha2 0.11.1",
