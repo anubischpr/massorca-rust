@@ -6,11 +6,13 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::process::{self, CaptureError};
+use crate::process::{self, CaptureError, StderrTo};
 use crate::ssh_program::resolve_ssh;
 
 /// One remote command may run this long before its ssh process is stopped.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
+/// The stderr of a failed interactive ssh: it went to the terminal, so the error points there.
+const INTERACTIVE_STDERR: &str = "ssh printed its reason above";
 /// OpenSSH exits with 255 when its own connection or authentication fails.
 const SSH_OWN_FAILURE: i32 = 255;
 
@@ -28,12 +30,34 @@ pub struct RemoteOutput {
     pub stderr: Vec<u8>,
 }
 
-/// A host reached with the system `ssh` in batch mode, so the user's config, agent and host-key policy apply.
+/// How an ssh run may reach the user (decision 0137).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SshMode {
+    /// `BatchMode=yes`: ssh never asks and fails at once; its stderr is captured for the error.
+    #[default]
+    Batch,
+    /// No `BatchMode`: ssh's stderr is this process's, so a touch notice or prompt reaches the terminal, and ssh reads
+    /// the answer from the terminal itself, not from the piped stdin.
+    Interactive,
+}
+
+/// The options a mode puts before the caller's own. Neither names an authentication method, so the user's config
+/// decides between keys, security keys, GSSAPI and passwords.
+pub fn mode_options(mode: SshMode) -> &'static [&'static str] {
+    match mode {
+        SshMode::Batch => &["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"],
+        SshMode::Interactive => &["-o", "ConnectTimeout=15"],
+    }
+}
+
+/// A host reached with the system `ssh`, so the user's config, agent and host-key policy apply. Batch mode unless
+/// `with_mode` says otherwise.
 #[derive(Debug)]
 pub struct SystemSsh {
     destination: String,
     extra_args: Vec<String>,
     program: PathBuf,
+    mode: SshMode,
 }
 
 /// Why a remote command could not complete.
@@ -62,13 +86,21 @@ impl SystemSsh {
             destination: destination.to_owned(),
             extra_args,
             program,
+            mode: SshMode::Batch,
         })
     }
 
-    /// Batch mode, the caller's options, then `--`. It must come before the destination:
+    /// The same host, run in `mode`.
+    #[must_use]
+    pub fn with_mode(mut self, mode: SshMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// The mode's options, the caller's options, then `--`. It must come before the destination:
     /// POSIX getopt stops at the first operand, so a later `--` would reach the remote shell.
     fn arguments<'a>(&'a self, command: &'a str) -> Vec<&'a str> {
-        let mut args = vec!["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"];
+        let mut args = mode_options(self.mode).to_vec();
         args.extend(self.extra_args.iter().map(String::as_str));
         args.extend(["--", self.destination.as_str(), command]);
         args
@@ -79,18 +111,27 @@ impl RemoteShell for SystemSsh {
     fn run(&self, command: &str, stdin: Option<&[u8]>) -> Result<RemoteOutput, SshError> {
         let mut ssh_command = massorca_process::command(&self.program);
         ssh_command.args(self.arguments(command));
-        let captured = process::run_captured(ssh_command, stdin, COMMAND_TIMEOUT).map_err(
-            |err| match err {
-                CaptureError::Spawn(err) | CaptureError::Wait(err) => SshError::Spawn(err),
-                CaptureError::TimedOut => SshError::TimedOut(COMMAND_TIMEOUT),
-            },
-        )?;
+        let stderr_to = match self.mode {
+            SshMode::Batch => StderrTo::Capture,
+            SshMode::Interactive => {
+                interactive_prompt_wiring(&mut ssh_command);
+                StderrTo::Inherit
+            }
+        };
+        let captured =
+            process::run_captured_with(ssh_command, stdin, COMMAND_TIMEOUT, stderr_to).map_err(
+                |err| match err {
+                    CaptureError::Spawn(err) | CaptureError::Wait(err) => SshError::Spawn(err),
+                    CaptureError::TimedOut => SshError::TimedOut(COMMAND_TIMEOUT),
+                },
+            )?;
         let status = captured.status.code().unwrap_or(-1);
         if status == SSH_OWN_FAILURE {
-            return Err(SshError::Failed {
-                status,
-                stderr: process::excerpt(&captured.stderr),
-            });
+            let stderr = match self.mode {
+                SshMode::Batch => process::excerpt(&captured.stderr),
+                SshMode::Interactive => INTERACTIVE_STDERR.to_owned(),
+            };
+            return Err(SshError::Failed { status, stderr });
         }
         Ok(RemoteOutput {
             status,
@@ -98,6 +139,13 @@ impl RemoteShell for SystemSsh {
             stderr: captured.stderr,
         })
     }
+}
+
+/// The one seam where an interactive ssh's prompts are wired (decision 0137). Today it changes nothing: the user's own
+/// `SSH_ASKPASS` and `SSH_ASKPASS_REQUIRE`, if any, pass through, and OpenSSH asks on the terminal. A later askpass
+/// program MassOrca owns (REM-03) is set here; no secret is ever put on argv or into the environment.
+fn interactive_prompt_wiring(command: &mut std::process::Command) {
+    let _ = command;
 }
 
 /// The arguments of `ssh -W <forward> <destination>`, OpenSSH's stdio forward, which a client dials a paired host
@@ -111,9 +159,10 @@ pub fn stdio_forward_arguments(
     check_destination(destination)?;
     check_forward(forward)?;
     check_route_options(extra_args)?;
-    let mut args: Vec<String> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
-        .map(str::to_owned)
-        .to_vec();
+    let mut args: Vec<String> = mode_options(SshMode::Batch)
+        .iter()
+        .map(|option| (*option).to_owned())
+        .collect();
     args.extend(extra_args.iter().cloned());
     args.extend([
         "-W".to_owned(),
@@ -232,6 +281,7 @@ mod tests {
             destination: "deploy@203.0.113.7".to_owned(),
             extra_args: vec!["-p".to_owned(), "2222".to_owned()],
             program: PathBuf::from("ssh"),
+            mode: SshMode::Batch,
         };
         assert_eq!(
             ssh.arguments("uname -sm"),
@@ -247,6 +297,54 @@ mod tests {
                 "uname -sm",
             ]
         );
+    }
+
+    #[test]
+    fn interactive_mode_drops_batch_mode_and_keeps_the_timeout_and_the_options() {
+        let ssh = SystemSsh {
+            destination: "deploy@203.0.113.7".to_owned(),
+            extra_args: vec!["-p".to_owned(), "2222".to_owned()],
+            program: PathBuf::from("ssh"),
+            mode: SshMode::Batch,
+        }
+        .with_mode(SshMode::Interactive);
+        assert_eq!(
+            ssh.arguments("uname -sm"),
+            [
+                "-o",
+                "ConnectTimeout=15",
+                "-p",
+                "2222",
+                "--",
+                "deploy@203.0.113.7",
+                "uname -sm",
+            ]
+        );
+    }
+
+    #[test]
+    fn no_mode_names_an_authentication_method_so_gssapi_and_security_keys_stay_the_configs() {
+        let forward = stdio_forward_arguments("vps", &[], "127.0.0.1:7347").expect("a route");
+        let lists = [
+            mode_options(SshMode::Batch).to_vec(),
+            mode_options(SshMode::Interactive).to_vec(),
+            forward.iter().map(String::as_str).collect(),
+        ];
+        for args in lists {
+            for arg in &args {
+                let lower = arg.to_ascii_lowercase();
+                for refused in [
+                    "preferredauthentications",
+                    "gssapi",
+                    "pubkeyauthentication",
+                    "passwordauthentication",
+                    "securitykeyprovider",
+                    "identitiesonly",
+                ] {
+                    assert!(!lower.contains(refused), "{arg} in {args:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -366,7 +464,28 @@ cat
                 destination: "vps".to_owned(),
                 extra_args: Vec::new(),
                 program: fake_ssh(dir),
+                mode: SshMode::Batch,
             }
+        }
+
+        #[test]
+        fn an_interactive_failure_points_at_the_terminal_instead_of_capturing_stderr() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let ssh = ssh_with(dir.path()).with_mode(SshMode::Interactive);
+            match ssh.run("FAIL255 now", None) {
+                Err(SshError::Failed { status, stderr }) => {
+                    assert_eq!(status, 255);
+                    assert_eq!(stderr, INTERACTIVE_STDERR);
+                }
+                other => panic!("expected an ssh failure, got {other:?}"),
+            }
+            let output = ssh.run("cat > file", Some(b"x")).expect("the fake ssh runs");
+            assert!(
+                output.stdout.starts_with(b"args: [-o] [ConnectTimeout=15] [--] [vps]"),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(output.stderr.is_empty(), "stderr is the terminal's");
         }
 
         #[test]

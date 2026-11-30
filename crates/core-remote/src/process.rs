@@ -31,12 +31,31 @@ pub(crate) enum CaptureError {
     TimedOut,
 }
 
+/// Where a child's stderr goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StderrTo {
+    /// Read into `Captured::stderr`.
+    Capture,
+    /// This process's own stderr, so the child writes straight to the terminal; `Captured::stderr` stays empty.
+    Inherit,
+}
+
 /// Runs `command` with `stdin` (null when `None`), captures both outputs and kills the child
 /// if it is still running at `timeout`. Opens no console window on Windows.
 pub(crate) fn run_captured(
+    command: Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Captured, CaptureError> {
+    run_captured_with(command, stdin, timeout, StderrTo::Capture)
+}
+
+/// `run_captured`, with stderr sent where `stderr_to` says. A child that inherits a console keeps using it on Windows.
+pub(crate) fn run_captured_with(
     mut command: Command,
     stdin: Option<&[u8]>,
     timeout: Duration,
+    stderr_to: StderrTo,
 ) -> Result<Captured, CaptureError> {
     hide_window(&mut command);
     command
@@ -46,7 +65,10 @@ pub(crate) fn run_captured(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(match stderr_to {
+            StderrTo::Capture => Stdio::piped(),
+            StderrTo::Inherit => Stdio::inherit(),
+        });
     let mut child = command.spawn().map_err(CaptureError::Spawn)?;
     if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
         let input = input.to_vec();
@@ -210,6 +232,21 @@ mod tests {
         assert_eq!(captured.status.code(), Some(4));
         assert_eq!(captured.stderr, b"oops\n");
         assert!(captured.stdout.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_inherited_stderr_is_not_captured_and_the_exit_code_still_comes_back() {
+        let captured = run_captured_with(
+            shell("echo to-the-terminal >&2; echo out; exit 4"),
+            None,
+            Duration::from_secs(30),
+            StderrTo::Inherit,
+        )
+        .expect("sh finishes");
+        assert_eq!(captured.status.code(), Some(4));
+        assert_eq!(captured.stdout, b"out\n");
+        assert!(captured.stderr.is_empty());
     }
 
     #[cfg(unix)]

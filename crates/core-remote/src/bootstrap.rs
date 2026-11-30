@@ -8,7 +8,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::process::excerpt;
-use crate::ssh::{RemoteOutput, RemoteShell, SshError, SystemSsh};
+use crate::ssh::{RemoteOutput, RemoteShell, SshError, SshMode, SystemSsh};
 
 /// Install directory on the host unless the plan says otherwise.
 pub const DEFAULT_REMOTE_DIR: &str = "~/.massorca";
@@ -244,7 +244,18 @@ pub fn install_over_ssh(
     plan: &BootstrapPlan,
     progress: &mut dyn FnMut(&str),
 ) -> Result<BootstrapReport, BootstrapError> {
-    let shell = SystemSsh::new(target, ssh_args)?;
+    install_over_ssh_in(SshMode::Batch, target, ssh_args, plan, progress)
+}
+
+/// `install_over_ssh` in `mode`: `Interactive` lets every ssh step of the install ask on the terminal (decision 0137).
+pub fn install_over_ssh_in(
+    mode: SshMode,
+    target: &str,
+    ssh_args: Vec<String>,
+    plan: &BootstrapPlan,
+    progress: &mut dyn FnMut(&str),
+) -> Result<BootstrapReport, BootstrapError> {
+    let shell = SystemSsh::new(target, ssh_args)?.with_mode(mode);
     bootstrap(&shell, plan, progress)
 }
 
