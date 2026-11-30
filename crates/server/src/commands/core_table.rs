@@ -297,6 +297,10 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
                     "icon": {
                         "type": ["object", "null"],
                         "description": "A Lucide icon, an emoji or an image; null clears the icon and an absent field keeps it"
+                    },
+                    "refresh_icon": {
+                        "type": "boolean",
+                        "description": "Detects the icon again from the repository's files, then its GitHub owner's avatar; an icon the owner set is kept"
                     }
                 }
             }),
@@ -344,7 +348,21 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
                     "existing_branch": { "type": "boolean" },
                     "refresh_base": { "type": "boolean" },
                     "path": { "type": "string" },
-                    "request_id": { "type": "string" }
+                    "request_id": { "type": "string" },
+                    "startup_agent": {
+                        "type": "object",
+                        "required": ["kind"],
+                        "properties": {
+                            "kind": { "type": "string" },
+                            "prompt": { "type": "string" },
+                            "chat": { "type": "boolean" },
+                            "account": { "type": "string" },
+                            "model": { "type": "string" },
+                            "permission_mode": { "type": "string" },
+                            "effort": { "type": "string" },
+                            "fast": { "type": "boolean" }
+                        }
+                    }
                 }
             }),
         ),
@@ -637,11 +655,13 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
                     "kind": { "type": "string" },
                     "prompt": { "type": "string" },
                     "args": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "read_only": { "type": "boolean" },
                     "title": { "type": "string" },
                     "request_id": { "type": "string" },
                     "model": { "type": "string" },
-                    "effort": { "type": "string" }
+                    "effort": { "type": "string" },
+                    "account": { "type": "string" }
                 }
             }),
         ),
@@ -1044,6 +1064,34 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
             selector("kind"),
         ),
         command(
+            "agent.settings.show",
+            "Show an agent kind's standing program, arguments and environment names",
+            "agent.settings.get",
+            selector("kind"),
+        ),
+        command(
+            "agent.settings.set",
+            "Set an agent kind's standing program, arguments or environment, used by every run of the kind",
+            "agent.settings.set",
+            json!({
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "program": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "remove_env": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        ),
+        command(
+            "agent.settings.clear",
+            "Remove an agent kind's standing launch settings",
+            "agent.settings.clear",
+            selector("kind"),
+        ),
+        command(
             "agent.accounts.list",
             "List an agent kind's accounts and their states",
             "agent.accounts.list",
@@ -1086,6 +1134,32 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
                     "kind": { "type": "string" },
                     "from": { "type": "string" },
                     "label": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.import-electron",
+            "Preview importing the Electron app's agent accounts",
+            "agent.accounts.electron_preview",
+            json!({
+                "type": "object",
+                "required": ["from"],
+                "properties": {
+                    "from": { "type": "string" },
+                    "profile": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "agent.accounts.import-electron-apply",
+            "Import the Electron app's agent accounts",
+            "agent.accounts.electron_import",
+            json!({
+                "type": "object",
+                "required": ["from"],
+                "properties": {
+                    "from": { "type": "string" },
+                    "profile": { "type": "string" }
                 }
             }),
         ),

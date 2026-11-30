@@ -30,6 +30,8 @@ pub mod codes {
     pub const UP_TO_DATE: &str = "extension.up_to_date";
     pub const NO_PREVIOUS_VERSION: &str = "extension.no_previous_version";
     pub const PROGRAM_UPDATE_REFUSED: &str = "extension.program_update_refused";
+    pub const PROGRAM_REINSTALL_REFUSED: &str = "extension.program_reinstall_refused";
+    pub const PROGRAM_REINSTALL_FAILED: &str = "extension.program_reinstall_failed";
 }
 
 /// What a remove guard or cleanup returns when it refuses or fails, such as `agent.busy`.
@@ -133,6 +135,19 @@ pub enum Error {
         program: String,
         reason: String,
     },
+    #[error("{program} of {id} is not reinstalled: {reason}")]
+    ProgramReinstallRefused {
+        id: String,
+        program: String,
+        reason: String,
+    },
+    #[error("{program} of {id} is not reinstalled: the {step} step failed: {message}")]
+    ProgramReinstallFailed {
+        id: String,
+        program: String,
+        step: String,
+        message: String,
+    },
     #[error("removal refused by {owner}: {}", .error.message)]
     Refused { owner: String, error: HookError },
     #[error("{0} is not a file the listing names")]
@@ -178,6 +193,8 @@ impl Error {
             Self::InstallerFailed { .. } => codes::INSTALLER_FAILED,
             Self::VerifyFailed { .. } => codes::VERIFY_FAILED,
             Self::ProgramUpdateRefused { .. } => codes::PROGRAM_UPDATE_REFUSED,
+            Self::ProgramReinstallRefused { .. } => codes::PROGRAM_REINSTALL_REFUSED,
+            Self::ProgramReinstallFailed { .. } => codes::PROGRAM_REINSTALL_FAILED,
             Self::Refused { error, .. } => &error.code,
             Self::AssetNotListed(_) => codes::ASSET_NOT_LISTED,
             Self::AssetTooLarge { .. } => codes::ASSET_TOO_LARGE,

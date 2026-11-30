@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use massorca_protocol::methods::config::ConfigList;
 use massorca_protocol::methods::skill_placement as placement;
 use massorca_protocol::methods::{
-    config, events, extension_points, extensions, hosted_services, projects, service, skills,
-    workspaces,
+    agents, config, events, extension_points, extensions, hosted_services, orchestration, projects,
+    service, skills, workspaces,
 };
 use massorca_protocol::{ErrorBody, PROTOCOL_VERSION, capabilities, codes};
 use massorca_server::{
@@ -76,6 +76,9 @@ const AGENT_METHODS: &[&str] = &[
     "agent.credentials.import",
     "agent.credentials.show",
     "agent.credentials.remove",
+    "agent.settings.get",
+    "agent.settings.set",
+    "agent.settings.clear",
 ];
 
 /// The Bot Teams methods this build registers (capability `teams/1`).
@@ -144,9 +147,35 @@ const OWN_CAPABILITY_METHODS: &[(&str, &str, Permission)] = &[
         Permission::HostAdmin,
     ),
     (
+        extensions::PROGRAM_REINSTALL_REVIEW,
+        capabilities::EXTENSIONS_REINSTALL,
+        Permission::Read,
+    ),
+    (
+        extensions::PROGRAM_REINSTALL,
+        capabilities::EXTENSIONS_REINSTALL,
+        Permission::HostAdmin,
+    ),
+    (
         extension_points::POINTS,
         capabilities::EXTENSION_POINTS,
         Permission::Read,
+    ),
+    // A kind's standing launch settings choose what every run of it executes (decision 0174).
+    (
+        agents::SETTINGS_GET,
+        capabilities::AGENT_SETTINGS,
+        Permission::HostAdmin,
+    ),
+    (
+        agents::SETTINGS_SET,
+        capabilities::AGENT_SETTINGS,
+        Permission::HostAdmin,
+    ),
+    (
+        agents::SETTINGS_CLEAR,
+        capabilities::AGENT_SETTINGS,
+        Permission::HostAdmin,
     ),
 ];
 
@@ -186,6 +215,20 @@ const SERVICE_METHODS: [(&str, Permission); 3] = [
     (hosted_services::STATUS, Permission::Read),
     (hosted_services::CONNECT, Permission::HostAdmin),
     (hosted_services::DISCONNECT, Permission::HostAdmin),
+];
+
+/// The orchestration methods (capability `orchestration/1`, decision 0190): every mutation needs `workspace`.
+const ORCHESTRATION_METHODS: [(&str, Permission); 10] = [
+    (orchestration::RUN_CREATE, Permission::Workspace),
+    (orchestration::RUN_USE, Permission::Workspace),
+    (orchestration::RUN_CURRENT, Permission::Read),
+    (orchestration::RUN_LIST, Permission::Read),
+    (orchestration::RUN_SHOW, Permission::Read),
+    (orchestration::TASK_CREATE, Permission::Workspace),
+    (orchestration::TASK_LIST, Permission::Read),
+    (orchestration::TASK_UPDATE, Permission::Workspace),
+    (orchestration::REQUEST_SHOW, Permission::Read),
+    (orchestration::RESET, Permission::Workspace),
 ];
 
 /// The CLI command paths the command table must offer (every subcommand except `service run` and `ext`).
@@ -230,6 +273,16 @@ const CLI_COMMAND_IDS: &[&str] = &[
     "secret.reset-key",
     "agent-context",
     "usage",
+    "orchestration.run-create",
+    "orchestration.run-use",
+    "orchestration.run-current",
+    "orchestration.run-list",
+    "orchestration.run-show",
+    "orchestration.task-create",
+    "orchestration.task-list",
+    "orchestration.task-update",
+    "orchestration.request-show",
+    "orchestration.reset",
 ];
 
 #[tokio::test]
@@ -403,6 +456,16 @@ async fn core_methods_named_extension_are_not_under_the_reserved_prefix() {
         assert_eq!(info.capability, capabilities::SERVICES, "{method}");
         assert_eq!(info.permission, permission, "{method}");
     }
+    for (method, permission) in ORCHESTRATION_METHODS {
+        let info = methods
+            .methods()
+            .into_iter()
+            .find(|info| info.method == method)
+            .unwrap_or_else(|| panic!("{method} is registered"));
+        assert_eq!(info.owner, Owner::Core, "{method}");
+        assert_eq!(info.capability, capabilities::ORCHESTRATION, "{method}");
+        assert_eq!(info.permission, permission, "{method}");
+    }
     stop(running).await;
 }
 
@@ -455,6 +518,7 @@ async fn every_core_method_has_a_command_descriptor() {
         .chain(EXTENSION_METHODS.iter().map(|(method, _)| method))
         .chain(SKILL_METHODS.iter().map(|(method, _, _)| method))
         .chain(SERVICE_METHODS.iter().map(|(method, _)| method))
+        .chain(ORCHESTRATION_METHODS.iter().map(|(method, _)| method))
     {
         assert!(
             commands.iter().any(|command| command.method == *method),

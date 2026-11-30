@@ -62,6 +62,7 @@ fn a_missed_run_uses_the_documented_names_and_omits_absent_options() {
         started_at_ms: None,
         ended_at_ms: Some(110),
         created_at_ms: 105,
+        fallback_from_session: None,
     };
     let value = serde_json::to_value(&run).unwrap();
     assert_eq!(

@@ -13,7 +13,7 @@ use super::shell::{Agent, UsageAccount, UsageModel, UsageStatus, UsageWindowLine
 const USAGE_SLOTS: usize = 6;
 
 /// The rail's usage rings: one per agent account, with no setting to turn on. Nothing shows before the store is loaded, or
-/// for a host whose usage is off or that has no account; a placeholder ring shows while the service's answer is not known
+/// for an older host whose usage is off or a host that has no account; a placeholder ring shows while the service's answer is not known
 /// or when it cannot report usage.
 pub fn rings(
     loaded: bool,
@@ -53,7 +53,8 @@ pub fn status_of(account: &AccountUsage) -> UsageStatus {
         }
         UsageState::NoData => UsageStatus::NotReported,
         UsageState::Error => UsageStatus::Failed { last: None },
-        UsageState::Unknown => UsageStatus::Unavailable,
+        // A signed-out account is never read, so its usage cannot be had until it signs in again.
+        UsageState::SignedOut | UsageState::Unknown => UsageStatus::Unavailable,
     }
 }
 
@@ -63,6 +64,7 @@ pub fn window_line(window: &UsageWindow, now_ms: i64) -> UsageWindowLine {
         WindowKind::Session if window.window_minutes == Some(300) => "5-hour".to_owned(),
         WindowKind::Session => "Session".to_owned(),
         WindowKind::Weekly => "Weekly".to_owned(),
+        WindowKind::Monthly => "Monthly".to_owned(),
         WindowKind::Unknown => "Limit".to_owned(),
     };
     let value = match (window.used_percent, window.tokens) {
@@ -274,6 +276,8 @@ mod tests {
         assert_eq!(status_of(&codex), UsageStatus::Failed { last: None });
         let unknown = account("codex", "a-3", UsageState::Unknown);
         assert_eq!(status_of(&unknown), UsageStatus::Unavailable);
+        let signed_out = account("claude", "a-4", UsageState::SignedOut);
+        assert_eq!(status_of(&signed_out), UsageStatus::Unavailable);
     }
 
     #[test]

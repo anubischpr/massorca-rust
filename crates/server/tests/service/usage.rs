@@ -1,4 +1,5 @@
-//! `usage.list` and `usage.refresh` (decision 0154) on a throwaway profile, from fake logs in the accounts' folders.
+//! `usage.list` and `usage.refresh` (decision 0154, owner ruling of 2026-11-28) on a throwaway profile, from fake logs in
+//! the accounts' folders. No setting gates them; a signed-out account is never read, and a failed read backs off.
 
 use std::fs;
 use std::path::Path;
@@ -6,16 +7,16 @@ use std::path::Path;
 use massorca_client::{Client, Subscription};
 use massorca_core_agents::paths::valid_account_home;
 use massorca_core_store::{AgentAccountRow, Store};
+use massorca_protocol::codes;
 use massorca_protocol::methods::config;
 use massorca_protocol::methods::events::ChangeEvent;
 use massorca_protocol::methods::usage::{
-    self, Collection, SETTING_ENABLED, TOPIC_USAGE_CHANGED, UsageList, UsageParams, UsageState,
-    WindowKind,
+    self, Collection, TOPIC_USAGE_CHANGED, UsageList, UsageParams, UsageState, WindowKind,
 };
 use serde_json::json;
 use tokio::time::timeout;
 
-use super::common::{REPLY_WAIT, connect, profile, start, stop, temp_home};
+use super::common::{REPLY_WAIT, connect, profile, remote_code, start, stop, temp_home};
 
 const CLAUDE: &str = "0195c0de-0000-7000-8000-0000000000c1";
 const CODEX: &str = "0195c0de-0000-7000-8000-0000000000c2";
@@ -23,6 +24,10 @@ const OTHER: &str = "0195c0de-0000-7000-8000-0000000000c3";
 const MINUTE_MS: i64 = 60_000;
 
 fn insert_account(home: &Path, kind: &str, id: &str, created_at: i64) {
+    insert_account_in(home, kind, id, created_at, "signed_in");
+}
+
+fn insert_account_in(home: &Path, kind: &str, id: &str, created_at: i64, state: &str) {
     let store = Store::open(profile(home, "default").store_path()).unwrap();
     store
         .insert_agent_account(&AgentAccountRow {
@@ -31,7 +36,7 @@ fn insert_account(home: &Path, kind: &str, id: &str, created_at: i64) {
             label: format!("{kind} work"),
             created_at,
             identity: None,
-            state: "signed_in".to_owned(),
+            state: state.to_owned(),
             origin: "import".to_owned(),
         })
         .unwrap();
@@ -80,16 +85,6 @@ fn write_fixtures(home: &Path) {
     );
 }
 
-async fn set_enabled(client: &Client, on: bool) {
-    let _: serde_json::Value = client
-        .call(
-            config::SET,
-            &json!({ "owner": "core", "key": SETTING_ENABLED, "value": on }),
-        )
-        .await
-        .unwrap();
-}
-
 async fn call(client: &Client, method: &str, params: &UsageParams) -> UsageList {
     client.call(method, params).await.unwrap()
 }
@@ -109,17 +104,25 @@ async fn changed(events: &mut Subscription, id: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn usage_is_off_by_default_and_an_account_without_logs_has_no_data() {
+async fn usage_is_on_with_no_setting_and_an_account_without_logs_has_no_data() {
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
-    insert_account(home.path(), "claude", CLAUDE, 1);
 
     for method in [usage::LIST, usage::REFRESH] {
         let answer = call(&client, method, &UsageParams::default()).await;
-        assert_eq!(answer, UsageList::off(), "{method}");
+        assert_eq!(answer, UsageList::on(Vec::new()), "{method}");
     }
-    set_enabled(&client, true).await;
+    // The old switch is gone: setting it is refused as an unknown key.
+    let set = client
+        .call::<_, serde_json::Value>(
+            config::SET,
+            &json!({ "owner": "core", "key": "usage.enabled", "value": true }),
+        )
+        .await;
+    let refused = set.expect_err("usage.enabled is no longer a setting");
+    assert_eq!(remote_code(&refused), codes::CONFIG_UNKNOWN_KEY);
+    insert_account(home.path(), "claude", CLAUDE, 1);
     let answer = call(&client, usage::REFRESH, &UsageParams::default()).await;
     assert_eq!(answer.accounts[0].state, UsageState::NoData);
     assert!(answer.accounts[0].windows.is_empty());
@@ -136,7 +139,6 @@ async fn readings_come_from_the_logs_are_cached_and_announced() {
     insert_account(home.path(), "codex", CODEX, 2);
     insert_account(home.path(), "gentle-shell", OTHER, 3);
     write_fixtures(home.path());
-    set_enabled(&client, true).await;
 
     let refreshed = call(&client, usage::REFRESH, &UsageParams::default()).await;
     changed(&mut events, &format!("claude/{CLAUDE}")).await;
@@ -166,20 +168,86 @@ async fn readings_come_from_the_logs_are_cached_and_announced() {
     let again = call(&client, usage::REFRESH, &only_claude).await;
     assert_eq!(again.accounts[0].fetched_at_ms, Some(fetched), "no refetch");
 
-    let missing = json!({ "account": "no-such-account" });
-    assert!(
-        client
-            .call::<_, UsageList>(usage::LIST, &missing)
-            .await
-            .is_err()
-    );
+    stop(running).await;
+}
 
-    // Turning usage off drops what was kept and announces it.
-    set_enabled(&client, false).await;
-    changed(&mut events, &format!("codex/{CODEX}")).await;
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_the_host_does_not_know_is_refused() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    insert_account(home.path(), "claude", CLAUDE, 1);
+    let unknown = "0195c0de-0000-7000-8000-0000000000ff";
+    for params in [
+        json!({ "account": unknown }),
+        json!({ "kind": "claude", "account": unknown }),
+        json!({ "kind": "codex", "account": CLAUDE }),
+    ] {
+        for method in [usage::LIST, usage::REFRESH] {
+            let error = client
+                .call::<_, UsageList>(method, &params)
+                .await
+                .expect_err("an unknown account is refused");
+            assert_eq!(
+                remote_code(&error),
+                codes::REQUEST_INVALID_PARAMS,
+                "{method} {params}"
+            );
+        }
+    }
+    stop(running).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_out_account_is_never_read() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    insert_account_in(home.path(), "claude", CLAUDE, 1, "needs_sign_in");
+    insert_account_in(home.path(), "codex", CODEX, 2, "not_set_up");
+    // Its logs are there, so a read would find figures.
+    write_fixtures(home.path());
+
+    for method in [usage::REFRESH, usage::LIST, usage::REFRESH] {
+        let answer = call(&client, method, &UsageParams::default()).await;
+        assert_eq!(answer.collection, Collection::On);
+        assert_eq!(answer.accounts.len(), 2, "{method}");
+        for account in &answer.accounts {
+            assert_eq!(account.state, UsageState::SignedOut, "{method} {account:?}");
+            assert!(account.windows.is_empty(), "{account:?}");
+            assert_eq!(account.fetched_at_ms, None, "never read: {account:?}");
+            assert_eq!(account.next_fetch_at_ms, None, "nothing due: {account:?}");
+        }
+    }
+    stop(running).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_backs_off_and_a_refresh_keeps_to_it() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    // An id that is not an account id makes the read fail without touching any folder.
+    insert_account(home.path(), "claude", "not-an-account-id", 1);
+
+    let failed = call(&client, usage::REFRESH, &UsageParams::default()).await;
+    let account = &failed.accounts[0];
+    assert_eq!(account.state, UsageState::Error, "{account:?}");
+    assert!(account.error.is_some());
+    let fetched = account.fetched_at_ms.expect("a fetch time");
+    let next = account.next_fetch_at_ms.expect("a next fetch");
     assert_eq!(
-        call(&client, usage::LIST, &UsageParams::default()).await,
-        UsageList::off()
+        next - fetched,
+        2 * MINUTE_MS,
+        "one failure doubles the minute"
+    );
+    // Wait past the 5 s refresh gap, so only the backoff can hold the next refresh back.
+    tokio::time::sleep(std::time::Duration::from_millis(5_500)).await;
+    let again = call(&client, usage::REFRESH, &UsageParams::default()).await;
+    assert_eq!(
+        again.accounts[0].fetched_at_ms,
+        Some(fetched),
+        "no read inside the backoff, even past the refresh gap"
     );
     stop(running).await;
 }

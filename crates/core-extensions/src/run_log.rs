@@ -26,6 +26,8 @@ pub enum RunAction {
     Update,
     Rollback,
     Remove,
+    /// A host program was uninstalled and installed again with its vendor commands; the package did not change (0155).
+    Reinstall,
 }
 
 /// How a run ended. A run that failed after its vendor command ran is `failed`.

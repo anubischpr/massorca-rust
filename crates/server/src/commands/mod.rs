@@ -6,6 +6,7 @@ mod core_table;
 mod extension_table;
 mod git_table;
 mod hosted_service_table;
+mod orchestration_table;
 mod secret_table;
 mod skill_table;
 mod team_table;
@@ -24,7 +25,7 @@ pub struct CommandDescriptor {
     pub args_schema: Value,
 }
 
-/// Every core command: the Phase 1 table, then the git, secret, Bot Teams, extension, skill and hosted-service commands.
+/// Every core command: the Phase 1 table, then the git, secret, Bot Teams, extension, skill, hosted-service and orchestration commands.
 pub fn core_commands() -> Vec<CommandDescriptor> {
     let mut commands = core_table::core_commands();
     commands.extend(git_table::git_commands());
@@ -35,6 +36,7 @@ pub fn core_commands() -> Vec<CommandDescriptor> {
     commands.extend(extension_table::extension_commands());
     commands.extend(skill_table::skill_commands());
     commands.extend(hosted_service_table::hosted_service_commands());
+    commands.extend(orchestration_table::orchestration_commands());
     commands
 }
 

@@ -1075,6 +1075,9 @@ impl Link {
         self.emit(StoreUpdate::AutomationDestinationsOffered(
             client.has_capability(massorca_protocol::capabilities::AUTOMATION_DESTINATIONS),
         ));
+        self.emit(StoreUpdate::AutomationLaunchOffered(client.has_capability(
+            massorca_protocol::capabilities::AUTOMATION_LAUNCH,
+        )));
         self.emit(StoreUpdate::AgentOptionsOffered(
             client.has_capability(massorca_protocol::capabilities::AGENT_OPTIONS),
         ));
@@ -1116,6 +1119,9 @@ impl Link {
         ));
         self.emit(StoreUpdate::ProgramUpdateOffered(client.has_capability(
             massorca_protocol::capabilities::EXTENSIONS_PROGRAMS,
+        )));
+        self.emit(StoreUpdate::ProgramReinstallOffered(client.has_capability(
+            massorca_protocol::capabilities::EXTENSIONS_REINSTALL,
         )));
         // Usage is read from the service's cache, which never fetches (decision 0154). A failed read is left for the next
         // change to answer, so it never fails the connect.

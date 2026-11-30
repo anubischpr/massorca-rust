@@ -84,7 +84,12 @@ where
 
 /// Publishes one change event. Called only after the change is committed.
 pub(crate) fn publish(ctx: &RequestCtx, topic: &str, id: &str) {
-    ctx.state.events.publish(ChangeEvent {
+    publish_in(&ctx.state, topic, id);
+}
+
+/// [`publish`] for a change made from the service state rather than a request, such as a background icon fill.
+pub(crate) fn publish_in(state: &AppState, topic: &str, id: &str) {
+    state.events.publish(ChangeEvent {
         topic: topic.to_owned(),
         id: id.to_owned(),
     });

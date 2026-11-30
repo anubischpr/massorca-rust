@@ -77,6 +77,7 @@ async fn create(client: &Client, project: &str, name: &str, no_setup: bool) -> W
         .call(
             workspaces::CREATE,
             &WorkspaceCreateParams {
+                startup_agent: None,
                 in_place: false,
                 project: project.to_owned(),
                 name: name.to_owned(),
@@ -300,6 +301,7 @@ async fn a_shebang_script_on_windows_runs_through_git_bash_with_posix_paths() {
 
 fn params(project: &str, name: &str) -> WorkspaceCreateParams {
     WorkspaceCreateParams {
+        startup_agent: None,
         in_place: false,
         project: project.to_owned(),
         name: name.to_owned(),
