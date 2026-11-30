@@ -1375,7 +1375,10 @@ fn base_workspace_create_params() -> massorca_protocol::methods::workspaces::Wor
 
 /// Every `WorkspaceListParams` field at its usual value; tests override the fields they vary.
 fn base_workspace_list_params() -> massorca_protocol::methods::workspaces::WorkspaceListParams {
-    massorca_protocol::methods::workspaces::WorkspaceListParams { project: None }
+    massorca_protocol::methods::workspaces::WorkspaceListParams {
+        project: None,
+        include_archived: false,
+    }
 }
 
 /// Every `ProjectAddParams` field at its usual value; tests override the fields they vary.
