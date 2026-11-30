@@ -590,12 +590,12 @@ impl RenderOnce for ExtensionCard {
                 |_, cx| cx.focus_handle(),
             )
             .read(cx)
-            .clone();
+            .clone()
+            .tab_stop(true);
         let name = div()
             .id((id.clone(), "name"))
             .debug_selector(|| "name".into())
             .track_focus(&name_focus)
-            .tab_stop(true)
             .focus_ring(&theme)
             .cursor_pointer()
             .min_w_0()

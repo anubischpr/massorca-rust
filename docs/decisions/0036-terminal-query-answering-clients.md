@@ -68,3 +68,23 @@ a client from an emulator that is slow to reply, so it has to wait on both.
   attached, until another client attaches or it detaches. That is intended: an
   emulator is expected to answer.
 - No timers, and no state beyond one flag per attachment.
+
+## Capability replies (TERM-15)
+
+The service answers these queries when no declared emulator is attached. They
+follow the colour rule: they are never held, so a program is not stalled on
+them. An attached emulator answers them itself, and the service repeats none.
+
+- `ESC [ c` and `ESC [ 0 c` (primary device attributes): `ESC [ ? 62 ; 22 c`,
+  a VT220 with ANSI colour. This is the VT220-with-colour form the feature was
+  specified with. It was not compared against a live emulator when chosen.
+- `ESC [ > c` and `ESC [ > 0 c` (secondary device attributes):
+  `ESC [ > 0 ; Pv ; 0 c`, where `Pv` is major * 10000 + minor * 100 + patch of
+  the crate version (0.1.0 gives 100).
+- `ESC [ > q` and `ESC [ > 0 q` (XTVERSION):
+  `DCS > | MassOrca <crate version> ST`, with `ST` as `ESC \`.
+- `ESC [ 5 n` (device status): `ESC [ 0 n`.
+- `ESC [ ? Ps $ p` (DECRQM) for the modes the screen follows, namely 1, 6, 7,
+  25, 47, 1049 and 2004: `ESC [ ? Ps ; 1 $ y` when set, `ESC [ ? Ps ; 2 $ y`
+  when reset. Modes 47 and 1049 share the alternate-screen state.
+- Any other `ESC [ ? Ps $ p`: `ESC [ ? Ps ; 0 $ y`, not recognised.

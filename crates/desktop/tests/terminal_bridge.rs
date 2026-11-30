@@ -172,6 +172,7 @@ fn shell() -> ShellSpec {
 
 fn workspace_params(project: &str) -> WorkspaceCreateParams {
     WorkspaceCreateParams {
+        startup_agent: None,
         in_place: false,
         project: project.to_owned(),
         name: "terminal".to_owned(),
@@ -525,6 +526,7 @@ async fn the_work_panel_strip_follows_the_store_and_closing_asks_by_status() {
 /// Every `WorkspaceCreateParams` field at its usual value; tests override the fields they vary.
 fn base_workspace_create_params() -> massorca_protocol::methods::workspaces::WorkspaceCreateParams {
     massorca_protocol::methods::workspaces::WorkspaceCreateParams {
+        startup_agent: None,
         project: String::new(),
         name: "main".to_owned(),
         branch: None,

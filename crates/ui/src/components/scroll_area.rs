@@ -338,7 +338,11 @@ impl RenderOnce for ScrollArea {
             )
         };
         let handle = self.handle.clone().unwrap_or(own_handle);
-        let focus = self.focus.clone().unwrap_or(own_focus);
+        let focus = self
+            .focus
+            .clone()
+            .unwrap_or(own_focus)
+            .tab_stop(self.focusable);
         let previewed = self.preview;
         let shown = shown || previewed == Some(ScrollPreview::Thumbs);
         // Thumbs take the pointer only while visible, so a hidden one never covers content.
@@ -351,7 +355,6 @@ impl RenderOnce for ScrollArea {
             .size_full()
             .track_scroll(&handle)
             .track_focus(&focus)
-            .tab_stop(self.focusable)
             .border_2()
             .border_color(if previewed == Some(ScrollPreview::Focus) {
                 p.border.focus
@@ -682,7 +685,6 @@ mod element_tests {
                     div()
                         .id("other-control")
                         .track_focus(&self.other)
-                        .tab_stop(true)
                         .size(px(10.)),
                 )
         }
@@ -702,7 +704,7 @@ mod element_tests {
         let handle = ScrollHandle::new();
         let (view, cx) = cx.add_window_view(|_, cx| Harness {
             area: cx.focus_handle(),
-            other: cx.focus_handle(),
+            other: cx.focus_handle().tab_stop(true),
             handle: handle.clone(),
             preview,
         });

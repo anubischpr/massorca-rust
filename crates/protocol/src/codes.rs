@@ -57,6 +57,8 @@ pub const WORKSPACE_MAIN_WORKTREE: &str = "workspace.main_worktree";
 /// Delegated children run in workspaces of their own under this one; removal needs `with_children` (decision 0110).
 /// `data.children` names them.
 pub const WORKSPACE_HAS_CHILDREN: &str = "workspace.has_children";
+/// `workspace.create` names a request id under a prefix the service keeps for itself, such as `task.worktree:`.
+pub const WORKSPACE_REQUEST_ID_RESERVED: &str = "workspace.request_id_reserved";
 /// Skill placement (SKL-02): a folder for the skill already holds one MassOrca did not place.
 pub const SKILL_NAME_TAKEN: &str = "skill.name_taken";
 /// Skill placement (SKL-02): the skill changed since MassOrca placed it; remove the placed copies first.
@@ -448,6 +450,29 @@ pub const AUTOMATION_PATH_CHANGED: &str = "automation.path_changed";
 pub const AUTOMATION_DESTINATION_INVALID: &str = "automation.destination_invalid";
 /// A new worktree per run names a base branch that is not a commit of its project's repository (decision 0127).
 pub const AUTOMATION_BASE_BRANCH_UNKNOWN: &str = "automation.base_branch_unknown";
+/// An automation's extra arguments are refused: a kind without them, an argument outside the safe subset, or a value the
+/// subset does not take (AUTO-06).
+pub const AUTOMATION_EXTRA_ARGS_INVALID: &str = "automation.extra_args_invalid";
+/// Session reuse is refused: its destination is not an existing workspace, or it is combined with extra arguments (AUTO-06).
+pub const AUTOMATION_REUSE_INVALID: &str = "automation.reuse_invalid";
+/// A run did not start because the session it would reuse has ended (AUTO-06).
+pub const AUTOMATION_SESSION_GONE: &str = "automation.session_gone";
+/// The owner a client echoed on a run or an edit is not the automation's owner now: another host, or a newer revision
+/// (AUTO-08). Read the automation again before retrying.
+pub const AUTOMATION_OWNER_CHANGED: &str = "automation.owner_changed";
+/// The SSH target an automation's owner names is not registered (AUTO-08); the automation is an orphan.
+pub const AUTOMATION_SSH_TARGET_REMOVED: &str = "automation.ssh_target_removed";
+/// The automation's owner must be adopted again before it runs: its SSH target was registered again since the owner
+/// was captured, or its owner fields contradict each other (AUTO-08).
+pub const AUTOMATION_FENCING_REQUIRED: &str = "automation.fencing_required";
+/// Orphan reason: the SSH target was registered again under the same id after the owner was captured (AUTO-08).
+pub const AUTOMATION_SSH_GENERATION_CHANGED: &str = "automation.ssh_generation_changed";
+/// Orphan reason: the automation's project lives on another host than its owner (AUTO-08).
+pub const AUTOMATION_WORKSPACE_SPANS_HOSTS: &str = "automation.workspace_spans_hosts";
+/// Orphan reason: the automation's owner is an SSH target, where this service cannot run anything yet (AUTO-08, AUTO-09).
+pub const AUTOMATION_SSH_RUNS_UNAVAILABLE: &str = "automation.ssh_runs_unavailable";
+/// Orphan reason: the automation's owner fields contradict each other (AUTO-08).
+pub const AUTOMATION_OWNER_AMBIGUOUS: &str = "automation.owner_ambiguous";
 /// A room line mentions a bot, team, project or file the room does not know (AUTO-13); `data` names the mention and its
 /// kind.
 pub const TEAM_ROOM_MENTION_UNKNOWN: &str = "team.room_mention_unknown";
@@ -465,3 +490,15 @@ pub const TEAM_MESSAGE_NOT_YOUR_CHILD: &str = "team.message_not_your_child";
 pub const TEAM_MESSAGE_ALREADY_SETTLED: &str = "team.message_already_settled";
 /// A reply to, or a `reply_to` naming, a message that is not in the caller's conversations.
 pub const TEAM_MESSAGE_UNKNOWN: &str = "team.message_unknown";
+/// No orchestration Run has the id given (decision 0190).
+pub const ORCHESTRATION_RUN_NOT_FOUND: &str = "orchestration.run_not_found";
+/// No task of an orchestration Run has the id given (decision 0190).
+pub const ORCHESTRATION_TASK_NOT_FOUND: &str = "orchestration.task_not_found";
+/// The terminal named is bound to no orchestration Run, or no Run was named and no terminal either (decision 0190).
+pub const ORCHESTRATION_NOT_BOUND: &str = "orchestration.not_bound";
+/// The terminal named is not one the host knows, so it cannot be bound to a Run (decision 0190).
+pub const ORCHESTRATION_TERMINAL_UNKNOWN: &str = "orchestration.terminal_unknown";
+/// A request id an earlier orchestration mutation of another method used (decision 0190); `data` names that method.
+pub const ORCHESTRATION_REQUEST_REUSED: &str = "orchestration.request_reused";
+/// The host does not offer `orchestration/1`, so a CLI sent no orchestration mutation and nothing changed (CLI-03).
+pub const ORCHESTRATION_MIGRATION_REQUIRED: &str = "orchestration.migration_required";

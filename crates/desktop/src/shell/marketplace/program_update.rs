@@ -49,6 +49,8 @@ impl Shell {
             error: None,
             program: Some(program.clone()),
             update: None,
+            reinstall: None,
+            reinstalling: false,
         });
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -64,11 +66,9 @@ impl Shell {
         result: Result<ProgramUpdateReview, Refusal>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(dialog) = self
-            .marketplace_review
-            .as_mut()
-            .filter(|dialog| dialog.item == Some(item) && dialog.program.is_some())
-        {
+        if let Some(dialog) = self.marketplace_review.as_mut().filter(|dialog| {
+            dialog.item == Some(item) && dialog.program.is_some() && !dialog.reinstalling
+        }) {
             match result {
                 Ok(review) => dialog.update = Some(review),
                 Err(refusal) => {
@@ -119,20 +119,17 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let open = |shell: &Shell| {
-            shell
-                .marketplace_review
-                .as_ref()
-                .is_some_and(|dialog| dialog.item == Some(item) && dialog.program.is_some())
+            shell.marketplace_review.as_ref().is_some_and(|dialog| {
+                dialog.item == Some(item) && dialog.program.is_some() && !dialog.reinstalling
+            })
         };
         match result {
             Ok(_) if open(self) => self.marketplace_review = None,
             Ok(_) => {}
             Err(refusal) => {
-                if let Some(dialog) = self
-                    .marketplace_review
-                    .as_mut()
-                    .filter(|dialog| dialog.item == Some(item) && dialog.program.is_some())
-                {
+                if let Some(dialog) = self.marketplace_review.as_mut().filter(|dialog| {
+                    dialog.item == Some(item) && dialog.program.is_some() && !dialog.reinstalling
+                }) {
                     dialog.sending = false;
                     dialog.error =
                         Some(extension_refusal_text(refusal.code(), &refusal.sentence()));

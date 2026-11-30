@@ -947,20 +947,29 @@ impl Agents {
         self.notify_account(kind, account, AccountState::Unknown);
     }
 
-    /// The account a run of `kind` in `project` uses, and its home (decision 0059): the project's choice, else the active
-    /// account, else none. The home is taken only when it is a plain directory (0056). The caller holds `lock_homes`, so
-    /// the home cannot be swapped before the run is registered. An account being removed is refused.
+    /// The account a run of `kind` in `project` uses, and its home (decision 0059): the start's own `named` account when it
+    /// names one (decision 0175), else the project's choice, else the active account, else none. A named account must be
+    /// an account of the kind, or it is refused with `agent.account_not_found`. The home is taken only when it is a plain
+    /// directory (0056). The caller holds `lock_homes`, so the home cannot be swapped before the run is registered. An
+    /// account being removed is refused.
     pub(crate) fn resolve_home(
         &self,
         gate: &MutexGuard<'_, ()>,
         decl: &KindDecl,
         project: &str,
+        named: Option<&str>,
     ) -> Result<AccountUse, AgentError> {
         let kind = decl.id.as_str();
         self.migrate_legacy(gate, kind)?;
-        let chosen = match self.store().get_agent_account_choice(kind, project)? {
-            Some(account) => Some(account),
-            None => self.store().get_active_agent_account(kind)?,
+        let chosen = match named {
+            Some(account) => match self.store().get_agent_account(account)? {
+                Some(row) if row.kind == kind => Some(row.id),
+                _ => return Err(account_not_found(kind, account)),
+            },
+            None => match self.store().get_agent_account_choice(kind, project)? {
+                Some(account) => Some(account),
+                None => self.store().get_active_agent_account(kind)?,
+            },
         };
         let Some(account) = chosen else {
             // A kind that had an account, and has none now, is not sent back to the vendor's usual home: its login may be
@@ -1646,6 +1655,45 @@ pub(crate) mod tests {
             agents.store().list_agent_accounts("claude").unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn a_named_account_of_the_kind_is_the_one_a_run_uses_and_another_kinds_is_refused() {
+        let (agents, _, profile) = service();
+        let account = account_row(state_name(AccountState::SignedIn), ORIGIN_IMPORT);
+        agents.store().insert_agent_account(&account).unwrap();
+        let home = {
+            let _gate = credentials::lock_homes();
+            credentials::create_account_home(profile.path(), "fake", &account.id).unwrap()
+        };
+        let mut other = account_row(state_name(AccountState::SignedIn), ORIGIN_IMPORT);
+        other.kind = "claude".to_owned();
+        agents.store().insert_agent_account(&other).unwrap();
+        let decl: KindDecl = serde_json::from_value(serde_json::json!({
+            "id": "fake",
+            "name": "Fake",
+            "program": ["fake"]
+        }))
+        .unwrap();
+
+        let gate = credentials::lock_homes();
+        let used = agents
+            .resolve_home(&gate, &decl, "a-project", Some(&account.id))
+            .expect("the named account of the kind is used");
+        assert_eq!(used.account.as_deref(), Some(account.id.as_str()));
+        assert_eq!(used.home.as_deref(), Some(home.as_path()));
+
+        for named in [other.id.as_str(), "no-such-account"] {
+            let refused = agents
+                .resolve_home(&gate, &decl, "a-project", Some(named))
+                .expect_err("an account the kind does not have is refused");
+            assert_eq!(
+                refused.code,
+                codes::AGENT_ACCOUNT_NOT_FOUND,
+                "{}",
+                refused.message
+            );
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 mod agent_chat;
 mod agent_redaction;
+pub(crate) mod agent_settings;
 mod agents;
 mod automations;
 mod calendar;
@@ -20,6 +21,7 @@ mod git;
 mod glab_login;
 mod host;
 mod hosted_services;
+mod orchestration;
 mod port_urls;
 mod projects;
 mod script_trust;
@@ -28,6 +30,7 @@ mod secret_refusals;
 mod secrets;
 pub(crate) mod self_update;
 mod service;
+mod skill_bundled;
 mod skill_placement;
 pub(crate) mod skills;
 mod teams;
@@ -38,6 +41,7 @@ mod usage;
 mod workspace_archive;
 mod workspace_domain;
 mod workspace_setup;
+mod workspace_startup_agent;
 mod workspaces;
 
 pub(crate) use automations::follow_automations;
@@ -83,16 +87,19 @@ pub(crate) fn register_core(
     handles.extend(terminal_attach::register(registries)?);
     handles.extend(agents::register(registries)?);
     handles.extend(agent_chat::register(registries)?);
+    handles.extend(agent_settings::register(registries)?);
     handles.extend(extensions::register(registries)?);
     handles.extend(extension_points::register(registries)?);
     handles.extend(skills::register(registries)?);
     handles.extend(skill_placement::register(registries)?);
+    handles.extend(skill_bundled::register(registries)?);
     handles.extend(hosted_services::register(registries)?);
     handles.extend(git::register(registries)?);
     handles.extend(secrets::register(registries)?);
     handles.extend(teams::register(registries)?);
     handles.extend(automations::register(registries)?);
     handles.extend(calendar::register(registries)?);
+    handles.extend(orchestration::register(registries)?);
     handles.extend(command_schema::register(registries)?);
     handles.extend(crate::commands::register_core(&registries.commands)?);
     Ok(handles)

@@ -82,6 +82,7 @@ pub enum StoreUpdate {
     /// Whether the service offers import source detection (`agent-import-detect/1`), read on each connect.
     AgentImportDetectOffered(bool),
     AutomationDestinationsOffered(bool),
+    AutomationLaunchOffered(bool),
     /// Whether the service offers a model and an effort on `agent.start` (`agent-options/1`), read on each connect.
     AgentOptionsOffered(bool),
     /// Whether the service offers chat sessions (`agent-chat/1`), read on each connect.
@@ -114,6 +115,8 @@ pub enum StoreUpdate {
     AgentArchiveOffered(bool),
     /// Whether the service offers host program updates (`extensions-programs/1`, decision 0151).
     ProgramUpdateOffered(bool),
+    /// Whether the service offers host program reinstalls (`extensions-reinstall/1`, decision 0155).
+    ProgramReinstallOffered(bool),
     /// Each agent kind's chat support as `agent.kinds` lists it, by kind id, after a connect. Replaces what was held.
     AgentKindChatResync(BTreeMap<String, KindChat>),
     /// What the git watch and the git calls learned about one workspace.
@@ -339,6 +342,8 @@ pub struct StoreState {
     pub placement: Option<PlacementAnswer>,
     /// The newest answer that lists the skills MassOrca placed on This computer.
     pub managed: Option<PlacementAnswer>,
+    /// The newest answer that lists the MassOrca skills this build ships, with their state on This computer (SKL-04).
+    pub bundled: Option<PlacementAnswer>,
     /// Each kind's accounts as last listed, by kind id (decision 0059). Ids, labels and states only.
     pub accounts: BTreeMap<String, Result<Vec<AccountSummary>, Refusal>>,
     /// Each session's prompt queue, head first, by session id (decision 0084); a session with none is absent. `None`
@@ -352,6 +357,8 @@ pub struct StoreState {
     pub agent_import_detect: bool,
     /// Whether the service offers automation destinations (`automation-destinations/1`); without it none is sent.
     pub automation_destinations: bool,
+    /// Whether the service offers launch options (`automation-launch/1`): extra arguments and session reuse.
+    pub automation_launch: bool,
     /// Whether the service offers `model` and `effort` on `agent.start` (`agent-options/1`); without it neither is sent.
     pub agent_options: bool,
     /// Whether the service offers chat sessions (`agent-chat/1`); without it every start page opens on Terminal.
@@ -387,6 +394,8 @@ pub struct StoreState {
     pub agent_archive: bool,
     /// Whether the service offers `extensions-programs/1`; without it no tool shows Update.
     pub program_update: bool,
+    /// Whether the service offers `extensions-reinstall/1`; without it no installed program shows Reinstall.
+    pub program_reinstall: bool,
     /// Each agent kind's chat support by kind id (decision 0101, D10); a kind absent from it cannot chat.
     pub agent_kind_chat: BTreeMap<String, KindChat>,
     /// The transcript of each followed chat session, by session id (decision 0101).
@@ -434,12 +443,14 @@ impl Default for StoreState {
             skills: BTreeMap::new(),
             placement: None,
             managed: None,
+            bundled: None,
             accounts: BTreeMap::new(),
             agent_queues: None,
             agent_seen: false,
             agent_no_project: false,
             agent_import_detect: false,
             automation_destinations: false,
+            automation_launch: false,
             agent_options: false,
             agent_chat: false,
             agent_fast: false,
@@ -456,6 +467,7 @@ impl Default for StoreState {
             project_edits: false,
             agent_archive: false,
             program_update: false,
+            program_reinstall: false,
             agent_kind_chat: BTreeMap::new(),
             chat: BTreeMap::new(),
             chat_refused: BTreeMap::new(),
@@ -582,6 +594,7 @@ impl StoreState {
             StoreUpdate::AutomationDestinationsOffered(offered) => {
                 self.automation_destinations = offered;
             }
+            StoreUpdate::AutomationLaunchOffered(offered) => self.automation_launch = offered,
             StoreUpdate::AgentOptionsOffered(offered) => self.agent_options = offered,
             StoreUpdate::AgentChatOffered(offered) => self.agent_chat = offered,
             StoreUpdate::AgentFastOffered(offered) => self.agent_fast = offered,
@@ -600,6 +613,7 @@ impl StoreState {
             StoreUpdate::ProjectEditsOffered(offered) => self.project_edits = offered,
             StoreUpdate::AgentArchiveOffered(offered) => self.agent_archive = offered,
             StoreUpdate::ProgramUpdateOffered(offered) => self.program_update = offered,
+            StoreUpdate::ProgramReinstallOffered(offered) => self.program_reinstall = offered,
             StoreUpdate::AgentKindChatResync(chats) => self.agent_kind_chat = chats,
             StoreUpdate::Chat { session, event } => {
                 self.chat_refused.remove(&session);
@@ -731,10 +745,11 @@ impl StoreState {
         self.host_listings.insert(read.host.clone(), read);
     }
 
-    /// Keeps the newest placement answer of each slot: a list of placed skills, or any other placement answer.
+    /// Keeps the newest placement answer of each slot: a list of placed or bundled skills, or any other placement answer.
     fn apply_placement(&mut self, answer: PlacementAnswer) {
         let slot = match answer.outcome {
             PlacementOutcome::Managed(_) => &mut self.managed,
+            PlacementOutcome::Bundled(_) => &mut self.bundled,
             _ => &mut self.placement,
         };
         if slot
@@ -948,6 +963,7 @@ pub(crate) mod fixtures {
 
     pub fn workspace(id: &str, project_id: &str, name: &str, created: i64) -> Workspace {
         Workspace {
+            startup_agent: None,
             in_place: false,
             id: id.into(),
             project_id: project_id.into(),
@@ -1258,6 +1274,7 @@ pub(crate) mod fixtures {
     /// Every `AgentStartParams` field at its usual value; tests override the fields they vary.
     pub fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartParams {
         massorca_protocol::methods::agents::AgentStartParams {
+            account: None,
             workspace: None,
             kind: "claude".to_owned(),
             prompt: None,
@@ -1337,6 +1354,7 @@ pub(crate) mod fixtures {
     pub fn base_workspace_create_params()
     -> massorca_protocol::methods::workspaces::WorkspaceCreateParams {
         massorca_protocol::methods::workspaces::WorkspaceCreateParams {
+            startup_agent: None,
             project: "p1".to_owned(),
             name: String::new(),
             branch: None,
@@ -1862,6 +1880,17 @@ pub(crate) mod fixtures {
             owner: None,
             exists: false,
             skipped_reason: None,
+        }
+    }
+
+    /// Every `BundledSkill` field at its usual value; tests override the fields they vary.
+    pub fn base_bundled_skill() -> massorca_protocol::methods::skill_bundled::BundledSkill {
+        massorca_protocol::methods::skill_bundled::BundledSkill {
+            name: String::new(),
+            description: String::new(),
+            version: String::new(),
+            state: massorca_protocol::methods::skill_bundled::BundledSkillState::NotPlaced,
+            agents: Vec::new(),
         }
     }
 
@@ -2747,5 +2776,20 @@ mod tests {
         state.apply(answer(3, PlacementOutcome::Managed(Vec::new())), now);
         assert_eq!(state.placement.as_ref().map(|held| held.request), Some(2));
         assert_eq!(state.managed.as_ref().map(|held| held.request), Some(3));
+    }
+
+    #[test]
+    fn a_bundled_list_answer_keeps_its_own_newest_slot() {
+        use crate::service::{PlacementAnswer, PlacementOutcome};
+        let now = Instant::now();
+        let mut state = StoreState::default();
+        let answer =
+            |request, outcome| StoreUpdate::SkillPlacement(PlacementAnswer { request, outcome });
+        state.apply(answer(4, PlacementOutcome::Bundled(Vec::new())), now);
+        state.apply(answer(3, PlacementOutcome::Bundled(Vec::new())), now);
+        state.apply(answer(5, PlacementOutcome::Managed(Vec::new())), now);
+        assert_eq!(state.bundled.as_ref().map(|held| held.request), Some(4));
+        assert_eq!(state.managed.as_ref().map(|held| held.request), Some(5));
+        assert!(state.placement.is_none());
     }
 }

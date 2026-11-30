@@ -1,5 +1,7 @@
 //! `usage.list` and `usage.refresh` (capability `usage/1`, decision 0154): each agent account's usage, read on this host
-//! from its local logs into one cache that a refresher fills while `usage.enabled` is on. Reads never fetch.
+//! from its local logs into one cache that a refresher fills. No setting gates it (owner ruling of 2026-11-28); the cost
+//! stays bounded instead: the cache, one read a minute per account, a doubling backoff after a failed read, and no read
+//! at all of an account that is signed out. Reads never fetch.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -8,12 +10,9 @@ use std::time::Duration;
 use massorca_core_agents::paths::valid_account_home;
 use massorca_core_agents::usage;
 use massorca_core_store::{AgentAccountRow, now_ms};
-use massorca_protocol::methods::events::{
-    ChangeEvent, TOPIC_ACCOUNTS_CHANGED, TOPIC_CONFIG_CHANGED,
-};
+use massorca_protocol::methods::events::{ChangeEvent, TOPIC_ACCOUNTS_CHANGED};
 use massorca_protocol::methods::usage::{
-    self as wire, AccountUsage, SETTING_ENABLED, TOPIC_USAGE_CHANGED, UsageList, UsageParams,
-    UsageState,
+    self as wire, AccountUsage, TOPIC_USAGE_CHANGED, UsageList, UsageParams, UsageState,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 use tokio::sync::Notify;
@@ -47,7 +46,7 @@ type Key = (String, String);
 pub(crate) struct UsageBook {
     entries: Mutex<BTreeMap<Key, Entry>>,
     gates: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
-    /// Wakes the refresher early: an account was seen for the first time, or the setting changed.
+    /// Wakes the refresher early: an account was seen for the first time.
     wake: Notify,
 }
 
@@ -72,12 +71,19 @@ impl UsageBook {
         Arc::clone(gates.entry(key.clone()).or_default())
     }
 
-    /// The cached reading of `row`, or a pending one that the refresher is woken to read. A kept reading past its limit
-    /// is answered without its windows, even before the refresher drops it.
+    /// The cached reading of `row`, or a pending one that the refresher is woken to read. A signed-out account answers
+    /// `signed_out` and is never read. A kept reading past its limit is answered without its windows, even before the
+    /// refresher drops it.
     fn snapshot(&self, row: &AgentAccountRow, now: i64) -> AccountUsage {
         let key = (row.kind.clone(), row.id.clone());
+        if signed_out(row) {
+            self.sign_out(row);
+            return self.entries()[&key].usage.clone();
+        }
         let mut entries = self.entries();
-        if let Some(entry) = entries.get_mut(&key) {
+        if let Some(entry) = entries.get_mut(&key)
+            && entry.usage.state != UsageState::SignedOut
+        {
             entry.usage.label.clone_from(&row.label);
             let mut answer = entry.usage.clone();
             if expired(&answer, now) {
@@ -96,6 +102,20 @@ impl UsageBook {
         drop(entries);
         self.wake.notify_one();
         pending
+    }
+
+    /// Marks `row` signed out: its figures are dropped and nothing is due. Returns whether a reader sees a change.
+    fn sign_out(&self, row: &AgentAccountRow) -> bool {
+        let key = (row.kind.clone(), row.id.clone());
+        let mut entries = self.entries();
+        let before = entries.get(&key).map(|entry| shown(&entry.usage));
+        let usage = AccountUsage {
+            state: UsageState::SignedOut,
+            ..AccountUsage::pending(&row.kind, &row.id, &row.label)
+        };
+        let changed = before.as_ref() != Some(&shown(&usage));
+        entries.insert(key, Entry { usage, failures: 0 });
+        changed
     }
 
     /// Drops every reading whose account is not in `keep`, returning the dropped event ids.
@@ -138,11 +158,19 @@ impl UsageBook {
         })
     }
 
-    fn fetched_within(&self, key: &Key, now: i64, gap: i64) -> bool {
-        self.entries()
-            .get(key)
-            .and_then(|entry| entry.usage.fetched_at_ms)
-            .is_some_and(|at| now - at < gap)
+    /// Whether a fetch of `key` at `now` is skipped: another ran within `gap`, or the last read failed and its backoff has
+    /// not run out. A signed-in account whose entry still says `signed_out` is never skipped.
+    fn skips_fetch(&self, key: &Key, now: i64, gap: i64) -> bool {
+        self.entries().get(key).is_some_and(|entry| {
+            let usage = &entry.usage;
+            if usage.state == UsageState::SignedOut {
+                return false;
+            }
+            let recent = usage.fetched_at_ms.is_some_and(|at| now - at < gap);
+            let backing_off =
+                entry.failures > 0 && usage.next_fetch_at_ms.is_some_and(|next| now < next);
+            recent || backing_off
+        })
     }
 
     /// Stores a fetch's outcome; returns whether anything a reader shows changed.
@@ -195,6 +223,11 @@ impl UsageBook {
         entry.usage.next_fetch_at_ms = Some(now + wait_ms(entry.failures));
         before != shown(&entry.usage)
     }
+}
+
+/// Whether the account's vendor sign-in is missing, so its usage is never read: it needs a sign-in or was never set up.
+fn signed_out(row: &AgentAccountRow) -> bool {
+    matches!(row.state.as_str(), "needs_sign_in" | "not_set_up")
 }
 
 /// The wait before the next fetch after `failures` failures in a row.
@@ -264,10 +297,8 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
     ])
 }
 
+/// Every answer says `collection: "on"`: the field stays for old clients, but a host no longer turns usage off.
 async fn list(state: &AppState, params: &UsageParams) -> Result<UsageList, ErrorBody> {
-    if !enabled(state).await? {
-        return Ok(UsageList::off());
-    }
     let rows = selected(state, params).await?;
     let now = now_ms();
     Ok(UsageList::on(
@@ -278,22 +309,10 @@ async fn list(state: &AppState, params: &UsageParams) -> Result<UsageList, Error
 }
 
 async fn refresh(state: &AppState, params: &UsageParams) -> Result<UsageList, ErrorBody> {
-    if !enabled(state).await? {
-        return Ok(UsageList::off());
-    }
     for row in selected(state, params).await? {
         fetch(state, &row, MIN_GAP_MS).await;
     }
     list(state, params).await
-}
-
-/// Whether the `usage.enabled` setting is on.
-async fn enabled(state: &AppState) -> Result<bool, ErrorBody> {
-    let stored = store_blocking::run(state, |store| {
-        store.get_setting(Owner::Core.to_string().as_str(), SETTING_ENABLED)
-    })
-    .await?;
-    Ok(stored.is_some_and(|json| json.trim() == "true"))
 }
 
 /// The accounts of kinds with a usage reader, filtered by `params`; an account asked for by id must exist.
@@ -333,16 +352,20 @@ async fn accounts(state: &AppState) -> Result<Vec<AgentAccountRow>, ErrorBody> {
     Ok(rows)
 }
 
-/// Reads `row`'s usage unless another fetch of it ran within `gap`, and announces a change. One fetch per account at a
-/// time: a caller that waited for another's fetch finds it within the gap and answers the cache.
+/// Reads `row`'s usage unless it is signed out, another fetch of it ran within `gap` or a failed read's backoff has not
+/// run out, and announces a change. One fetch per account at a time: a caller that waited for another's fetch finds it
+/// within the gap and answers the cache.
 async fn fetch(state: &AppState, row: &AgentAccountRow, gap: i64) {
+    if signed_out(row) {
+        if state.usage.sign_out(row) {
+            publish(state, format!("{}/{}", row.kind, row.id));
+        }
+        return;
+    }
     let key = (row.kind.clone(), row.id.clone());
     let gate = state.usage.gate(&key);
     let _held = gate.lock().await;
-    if state.usage.fetched_within(&key, now_ms(), gap) {
-        return;
-    }
-    if !enabled(state).await.unwrap_or(false) {
+    if state.usage.skips_fetch(&key, now_ms(), gap) {
         return;
     }
     let home = valid_account_home(state.profile.dir(), &row.kind, &row.id);
@@ -359,10 +382,6 @@ async fn fetch(state: &AppState, row: &AgentAccountRow, gap: i64) {
     })
     .await
     .unwrap_or_else(|_| Err("the usage read did not finish".to_owned()));
-    // Checked again, so a reading taken while the switch was turned off is not kept.
-    if !enabled(state).await.unwrap_or(false) {
-        return;
-    }
     if state.usage.record(row, outcome, now_ms()) {
         publish(state, format!("{}/{}", row.kind, row.id));
     }
@@ -375,52 +394,37 @@ fn publish(state: &AppState, id: String) {
     });
 }
 
-/// The refresher: while usage is on, fetches each account when it is due, one at a time; while it is off, keeps nothing.
-/// Wakes on its tick, on a newly seen account, on a change of the setting and, while on, on a change of the accounts,
-/// which drops a removed account's reading at once; while off, only on a change of the setting.
+/// The refresher: fetches each account when it is due, one at a time, and keeps nothing of an account that is gone.
+/// Wakes on its tick, on a newly seen account and on a change of the accounts, which drops a removed account's reading
+/// at once.
 pub(crate) async fn follow_usage(state: Arc<AppState>, mut signal: ShutdownSignal) {
     let mut events = state.events.subscribe();
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let setting_id = format!("{}/{SETTING_ENABLED}", Owner::Core);
-    let mut on = true;
     loop {
         tokio::select! {
             biased;
             () = signal.wait() => return,
-            _ = ticks.tick() => if !on { continue },
-            () = state.usage.wake.notified() => if !on { continue },
+            _ = ticks.tick() => {}
+            () = state.usage.wake.notified() => {}
             event = events.next() => match event {
-                Some(event) if event.topic == TOPIC_CONFIG_CHANGED && event.id == setting_id => {}
-                Some(event) if on && event.topic == TOPIC_ACCOUNTS_CHANGED => {}
+                Some(event) if event.topic == TOPIC_ACCOUNTS_CHANGED => {}
                 Some(_) => continue,
                 None => return,
             },
         }
-        on = sweep(&state).await;
+        sweep(&state).await;
     }
 }
 
-/// One pass of the refresher. Returns whether usage is on; a setting or list that cannot be read counts as on, so the
-/// next tick tries again.
-async fn sweep(state: &AppState) -> bool {
-    let on = match enabled(state).await {
-        Ok(on) => on,
+/// One pass of the refresher. A list that cannot be read is tried again on the next tick.
+async fn sweep(state: &AppState) {
+    let rows = match accounts(state).await {
+        Ok(rows) => rows,
         Err(error) => {
-            tracing::warn!(code = %error.code, "the usage setting could not be read: {}", error.message);
-            return true;
+            tracing::warn!(code = %error.code, "the accounts could not be listed for usage: {}", error.message);
+            return;
         }
-    };
-    let rows = if on {
-        match accounts(state).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::warn!(code = %error.code, "the accounts could not be listed for usage: {}", error.message);
-                return true;
-            }
-        }
-    } else {
-        Vec::new()
     };
     let keep: HashSet<Key> = rows
         .iter()
@@ -434,11 +438,10 @@ async fn sweep(state: &AppState) -> bool {
     }
     for row in &rows {
         let key = (row.kind.clone(), row.id.clone());
-        if state.usage.due(&key, now_ms()) {
+        if signed_out(row) || state.usage.due(&key, now_ms()) {
             fetch(state, row, 0).await;
         }
     }
-    on
 }
 
 #[cfg(test)]
@@ -449,21 +452,31 @@ mod tests {
     use massorca_core_store::AgentAccountRow;
     use massorca_protocol::methods::usage::{UsageSource, UsageState, UsageWindow, WindowKind};
 
-    use super::{INTERVAL_MS, KEPT_LIMITED_MS, KEPT_MS, MAX_BACKOFF_MS, UsageBook, wait_ms};
+    use super::{
+        INTERVAL_MS, KEPT_LIMITED_MS, KEPT_MS, MAX_BACKOFF_MS, MIN_GAP_MS, UsageBook, wait_ms,
+    };
 
     const MINUTE: i64 = 60_000;
     const HOUR: i64 = 60 * MINUTE;
     const READ_AT: i64 = 1_000_000_000;
     const LOGS_FAILED: &str = "the account's logs could not be read: permission denied";
+    const ACCOUNT: &str = "0195c0de-0000-7000-8000-0000000000d1";
 
     fn account() -> AgentAccountRow {
         AgentAccountRow {
             id: "a-1".to_owned(),
+            ..row("signed_in")
+        }
+    }
+
+    fn row(state: &str) -> AgentAccountRow {
+        AgentAccountRow {
+            id: ACCOUNT.to_owned(),
             kind: "claude".to_owned(),
             label: "work".to_owned(),
             created_at: 1,
             identity: None,
-            state: "signed_in".to_owned(),
+            state: state.to_owned(),
             origin: "import".to_owned(),
         }
     }
@@ -483,6 +496,63 @@ mod tests {
 
     fn failure() -> Result<Option<UsageReading>, String> {
         Err(LOGS_FAILED.to_owned())
+    }
+
+    fn key() -> (String, String) {
+        ("claude".to_owned(), ACCOUNT.to_owned())
+    }
+
+    #[test]
+    fn a_failed_read_is_not_retried_before_its_backoff_runs_out() {
+        let book = UsageBook::default();
+        let now = 1_000_000;
+        book.record(&row("signed_in"), Err("fake failure".to_owned()), now);
+        let wait = wait_ms(1);
+        assert_eq!(wait, 2 * INTERVAL_MS);
+        // Past the refresh gap, but inside the backoff: neither the refresher nor a refresh reads again.
+        let inside = now + wait - 1;
+        assert!(inside - now > MIN_GAP_MS);
+        assert!(!book.due(&key(), inside));
+        assert!(book.skips_fetch(&key(), inside, MIN_GAP_MS));
+        assert!(book.due(&key(), now + wait));
+        assert!(!book.skips_fetch(&key(), now + wait, MIN_GAP_MS));
+        // A second failure doubles the wait.
+        book.record(
+            &row("signed_in"),
+            Err("fake failure".to_owned()),
+            now + wait,
+        );
+        assert!(!book.due(&key(), now + wait + 2 * INTERVAL_MS));
+        assert!(book.due(&key(), now + wait + wait_ms(2)));
+    }
+
+    #[test]
+    fn a_working_read_is_skipped_only_within_the_gap() {
+        let book = UsageBook::default();
+        book.record(&row("signed_in"), Ok(None), 1_000);
+        assert!(book.skips_fetch(&key(), 1_000 + MIN_GAP_MS - 1, MIN_GAP_MS));
+        assert!(!book.skips_fetch(&key(), 1_000 + MIN_GAP_MS, MIN_GAP_MS));
+        assert!(!book.due(&key(), 1_000 + INTERVAL_MS - 1));
+    }
+
+    #[test]
+    fn a_signed_out_account_answers_signed_out_and_comes_back_pending_once_signed_in() {
+        let book = UsageBook::default();
+        book.record(&row("signed_in"), Err("fake failure".to_owned()), 1_000);
+        for state in ["needs_sign_in", "not_set_up"] {
+            let shown = book.snapshot(&row(state), 1_001);
+            assert_eq!(shown.state, UsageState::SignedOut, "{state}");
+            assert!(shown.windows.is_empty() && shown.error.is_none());
+            assert_eq!(shown.fetched_at_ms, None);
+            assert_eq!(shown.next_fetch_at_ms, None);
+        }
+        assert!(
+            !book.sign_out(&row("needs_sign_in")),
+            "no change the second time"
+        );
+        let back = book.snapshot(&row("signed_in"), 1_001);
+        assert_eq!(back.state, UsageState::Pending);
+        assert!(!book.skips_fetch(&key(), 1_001, MIN_GAP_MS));
     }
 
     #[test]
