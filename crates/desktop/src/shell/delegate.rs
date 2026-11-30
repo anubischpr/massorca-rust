@@ -11,8 +11,8 @@ use massorca_protocol::methods::agents::AgentDelegated;
 use massorca_ui::components::dialog::{Dialog, DialogWidth};
 use massorca_ui::components::kbd::Kbd;
 use massorca_ui::components::model_picker::{
-    AgentAvailability, AgentOption, Choice, ModelList, ModelPicker, ModelPickerEvent,
-    PickerState as AgentPickerState,
+    AgentAvailability, AgentOption, Choice, ModelList, ModelPicker, ModelPickerAction,
+    ModelPickerEvent, PickerState as AgentPickerState,
 };
 use massorca_ui::components::picker::{PickerEvent, PickerItem, PickerState, PickerView};
 use massorca_ui::components::popover::OverlayLayer;
@@ -32,6 +32,8 @@ use crate::model::agent_delegate::{
 };
 use crate::model::agent_kinds::{KindChoice, session_kind_choices};
 use crate::model::agent_sessions::agent_of_kind;
+use crate::model::marketplace::ItemKind;
+use crate::model::navigation::MarketplacePage;
 use crate::service::Refusal;
 use crate::shell::rail::agent_kind;
 
@@ -199,6 +201,17 @@ impl Shell {
                 }
             },
         );
+        // The zero-agent state's link opens the agents' Marketplace, as the start page's composer does.
+        let marketplace_events = cx.subscribe_in(
+            &picker,
+            window,
+            |shell, _, action: &ModelPickerAction, _, cx| match action {
+                ModelPickerAction::OpenMarketplace => {
+                    shell.open_marketplace(MarketplacePage::Category(ItemKind::Agent), cx)
+                }
+                ModelPickerAction::RefreshModels(_) => {}
+            },
+        );
         let placement = cx.new(|cx| {
             PickerView::new(
                 "delegate-placement",
@@ -245,6 +258,7 @@ impl Shell {
                 name_events,
                 title_events,
                 picker_events,
+                marketplace_events,
                 placement_events,
             ],
         });
