@@ -153,6 +153,108 @@ fn calls(counter: &Path) -> usize {
     fs::read_to_string(counter).map_or(0, |text| text.lines().count())
 }
 
+/// The codex kind the listing test declares: the declaration's model families and effort levels, the fake agent as its
+/// program, and the app-server listing format (decision 0166, amendment). It takes its own id, since the built-in `codex`
+/// package owns that id and a profile kind may not reuse it.
+fn codex_kind_json() -> String {
+    json!({
+        "id": "codex-listing",
+        "name": "Codex listing",
+        "icon": "bot",
+        "program": [env!("CARGO_BIN_EXE_massorca-fake-agent")],
+        "prompt": { "mode": "argv" },
+        "status": { "mechanism": "none" },
+        "credentials": { "home_env": "FAKE_AGENT_HOME", "files": ["token.json"] },
+        "accounts": {
+            "login": ["login"],
+            "logout": ["logout"],
+            "check": {
+                "args": ["whoami"],
+                "signed_in_exit": 0,
+                "identity_pattern": "signed in as (\\S+)"
+            }
+        },
+        "model": {
+            "args": ["-m", "{value}"],
+            "choices": [
+                { "id": "gpt-6.2-astra", "label": "GPT-6.2 Astra" },
+                { "id": "gpt-6.2-sol", "label": "GPT-6.2 Sol" },
+                { "id": "gpt-6.1-terra", "label": "GPT-6.1 Terra" },
+                { "id": "gpt-6-luna", "label": "GPT-6 Luna" }
+            ],
+            "discover": { "args": ["app-server"], "format": "codex-app-server" }
+        },
+        "effort": {
+            "args": ["-c", "model_reasoning_effort={value}"],
+            "levels": [
+                { "id": "minimal", "label": "Minimal" },
+                { "id": "low", "label": "Low" },
+                { "id": "medium", "label": "Medium" },
+                { "id": "high", "label": "High" },
+                { "id": "xhigh", "label": "Extra high" },
+                { "id": "max", "label": "Max" },
+                { "id": "ultra", "label": "Ultra" }
+            ],
+            "default": "medium"
+        }
+    })
+    .to_string()
+}
+
+/// Declares the codex kind in the sandbox's profile.
+fn declare_codex(sandbox: &Sandbox) {
+    let dir = sandbox.profile_dir("default").join("agents").join("kinds");
+    sandbox.prepare_profile("default");
+    fs::create_dir_all(&dir).expect("create the kinds directory");
+    fs::write(dir.join("codex-listing.json"), codex_kind_json()).expect("write the codex kind");
+}
+
+/// The `model/list` reply the fake app-server answers with: a fixture written from the documented shape.
+fn codex_models_fixture() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex-model-list.json")
+}
+
+#[test]
+fn agent_models_codex_lists_the_app_server_models_with_the_newest_of_each_family_first() {
+    let sandbox = Sandbox::new();
+    declare_codex(&sandbox);
+    let fixture = codex_models_fixture();
+    let _service = start_service(&sandbox, &[("FAKE_CODEX_MODELS", path_text(&fixture))]);
+    import(&sandbox, "codex-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "codex-listing", "alpha");
+
+    let models = models_of(&sandbox, "codex-listing", &alpha, &[]);
+    assert_eq!(
+        ids(&models),
+        [
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+            "gpt-6.3-sol-preview",
+            "gpt-6.2-sol-2026-11-01",
+            "gpt-5.5",
+            "gpt-7-nova",
+        ],
+        "the newest stable model of each declared family leads, a hidden model is not listed, a preview or a dated snapshot never leads a stable one, and an unknown family follows: {models}"
+    );
+    assert_eq!(models["models"][0]["source"], "declared", "{models}");
+    assert_eq!(models["models"][4]["source"], "discovered", "{models}");
+    assert_eq!(
+        models["models"][6]["efforts"],
+        json!(["medium"]),
+        "a listed level the kind does not declare is not offered: {models}"
+    );
+    assert!(
+        models["models"]
+            .as_array()
+            .expect("a models array")
+            .iter()
+            .all(|model| model.get("default").is_none()),
+        "a listing's isDefault does not make a default: {models}"
+    );
+}
+
 #[test]
 fn the_declared_models_come_first_and_the_listed_ones_follow_for_the_account() {
     let sandbox = Sandbox::new();

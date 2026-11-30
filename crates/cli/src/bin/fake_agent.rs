@@ -125,6 +125,9 @@ const CODEX_RESUME_SCRIPT_ENV: &str = "FAKE_CODEX_RESUME_SCRIPT";
 const CODEX_STDIN_LOG_ENV: &str = "FAKE_CODEX_STDIN_LOG";
 /// A file the `app-server` mode appends its arguments to, as one JSON array per run.
 const CODEX_ARGS_LOG_ENV: &str = "FAKE_CODEX_ARGS_LOG";
+/// A file holding the `result` the app-server mode answers `model/list` with (decision 0166, amendment); without it the
+/// answer lists no models.
+const CODEX_MODELS_ENV: &str = "FAKE_CODEX_MODELS";
 /// The id of the thread a `thread/start` opens; `thr-fake` when unset.
 const CODEX_THREAD_ENV: &str = "FAKE_CODEX_THREAD";
 
@@ -1289,6 +1292,7 @@ impl FakeCodex {
                 serde_json::json!({ "turn": { "id": format!("turn-{}", self.turns), "status": "inProgress" } })
             }
             Some("turn/interrupt") => serde_json::json!({}),
+            Some("model/list") => codex_model_list(),
             _ => return,
         };
         if !id.is_null() {
@@ -1301,6 +1305,15 @@ impl FakeCodex {
         step.replace("$THREAD", &self.thread)
             .replace("$TURN", &format!("turn-{}", self.turns))
     }
+}
+
+/// The `result` of `model/list`: the document in the file [`CODEX_MODELS_ENV`] names, or an empty list when it names none or
+/// the file cannot be read.
+fn codex_model_list() -> Value {
+    env::var_os(CODEX_MODELS_ENV)
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| serde_json::json!({ "data": [], "nextCursor": null }))
 }
 
 /// Whether a line of standard input is what an `app-server` script's `await` waits for: a message with that method, or

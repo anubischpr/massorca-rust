@@ -1,0 +1,114 @@
+{
+  "note": "Not an official sample: written from the documented model/list reply shape for the model listing tests.",
+  "data": [
+    {
+      "id": "gpt-6.2-astra",
+      "model": "gpt-6.2-astra",
+      "displayName": "GPT-6.2 Astra",
+      "description": "A listed model",
+      "hidden": false,
+      "defaultReasoningEffort": "medium",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "low", "description": "Quick" },
+        { "reasoningEffort": "medium", "description": "Balanced" },
+        { "reasoningEffort": "high", "description": "Deep" }
+      ],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "model": "gpt-6.2-sol",
+      "displayName": "GPT-6.2 Sol",
+      "description": "A listed model",
+      "hidden": false,
+      "defaultReasoningEffort": "medium",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "low", "description": "Quick" },
+        { "reasoningEffort": "high", "description": "Deep" }
+      ],
+      "isDefault": true
+    },
+    {
+      "id": "gpt-6.3-sol-preview",
+      "model": "gpt-6.3-sol-preview",
+      "displayName": "GPT-6.3 Sol Preview",
+      "description": "A preview model",
+      "hidden": false,
+      "defaultReasoningEffort": "medium",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "medium", "description": "Balanced" }
+      ],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-6.2-sol-2026-11-01",
+      "model": "gpt-6.2-sol-2026-11-01",
+      "displayName": "GPT-6.2 Sol (2026-11-01)",
+      "description": "A dated snapshot",
+      "hidden": false,
+      "defaultReasoningEffort": "medium",
+      "supportedReasoningEfforts": [],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-6.1-terra",
+      "model": "gpt-6.1-terra",
+      "displayName": "GPT-6.1 Terra",
+      "description": "A listed model",
+      "hidden": false,
+      "defaultReasoningEffort": "medium",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "medium", "description": "Balanced" }
+      ],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-6-luna",
+      "model": "gpt-6-luna",
+      "displayName": "GPT-6 Luna",
+      "description": "A listed model",
+      "hidden": false,
+      "defaultReasoningEffort": "high",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "high", "description": "Deep" }
+      ],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-6.3-luna-retired",
+      "model": "gpt-6.3-luna-retired",
+      "displayName": "GPT-6.3 Luna (hidden)",
+      "description": "A hidden model",
+      "hidden": true,
+      "defaultReasoningEffort": "high",
+      "supportedReasoningEfforts": [],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-5.5",
+      "model": "gpt-5.5",
+      "displayName": "GPT-5.5",
+      "description": "An older model",
+      "hidden": false,
+      "defaultReasoningEffort": "medium",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "none", "description": "No reasoning" },
+        { "reasoningEffort": "medium", "description": "Balanced" }
+      ],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-7-nova",
+      "model": "gpt-7-nova",
+      "displayName": "GPT-7 Nova",
+      "description": "A model of a family the declaration does not name",
+      "hidden": false,
+      "defaultReasoningEffort": "medium",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "medium", "description": "Balanced" }
+      ],
+      "isDefault": false
+    }
+  ],
+  "nextCursor": null
+}
