@@ -2,13 +2,14 @@
 //! as that run; what it starts, opens or changes must lie in the run's scope: its project, or only its own workspace when
 //! that project is a container shared by unrelated work (the conversations project, the Bot teams folder project).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use massorca_protocol::codes;
 use massorca_protocol::methods::workspaces::Workspace;
 use serde_json::json;
 
-use crate::kind::KindDecl;
+use crate::kind::{KindDecl, PermissionModeDecl};
 use crate::sessions::{AgentError, Agents};
 
 /// The live run a connection proved with its token (decision 0191).
@@ -195,6 +196,88 @@ impl Agents {
         } else {
             Err(run.refusal("resuming a session", project.as_deref()))
         }
+    }
+}
+
+/// Bypass flags a vendor CLI takes besides the ones a kind declares as its modes: Codex reads `--yolo` as its full-access
+/// flag. A run may never pass them either.
+const KNOWN_BYPASS_FLAGS: &[&str] = &[
+    "--dangerously-skip-permissions",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--yolo",
+];
+
+impl Agents {
+    /// Refuses a run's own launch arguments that pick a permission mode around `permission_mode` (decision 0191, 0083
+    /// R1): any flag of any mode the kind declares, any flag of a bypass mode another kind declares, and the vendors'
+    /// known bypass flags. Matched by flag name, so `--flag=value` counts too. The owner passes.
+    pub(crate) fn check_caller_args(&self, kind: &str, args: &[String]) -> Result<(), AgentError> {
+        let Some(run) = self.caller() else {
+            return Ok(());
+        };
+        if args.is_empty() {
+            return Ok(());
+        }
+        let catalog = crate::catalog::Catalog::load(self.kind_packages(), self.profile_dir());
+        let own = catalog
+            .find(kind)
+            .and_then(crate::catalog::CatalogEntry::valid);
+        let others = catalog
+            .entries
+            .iter()
+            .filter_map(crate::catalog::CatalogEntry::valid);
+        refuse_mode_args(run, &mode_flags(own, others), args)
+    }
+}
+
+/// The flag part of an argument: `--flag` of `--flag=value`.
+fn flag_name(arg: &str) -> &str {
+    arg.split_once('=').map_or(arg, |(flag, _)| flag)
+}
+
+/// Every flag of `own`'s modes, every flag of the bypass modes of `all`, and [`KNOWN_BYPASS_FLAGS`].
+fn mode_flags<'a>(
+    own: Option<&'a KindDecl>,
+    all: impl Iterator<Item = &'a KindDecl>,
+) -> BTreeSet<String> {
+    let mut flags: BTreeSet<String> = KNOWN_BYPASS_FLAGS
+        .iter()
+        .map(|flag| (*flag).to_owned())
+        .collect();
+    let mut add = |mode: &PermissionModeDecl| {
+        for arg in mode.args.iter().filter(|arg| arg.starts_with('-')) {
+            flags.insert(flag_name(arg).to_owned());
+        }
+    };
+    if let Some(own) = own {
+        own.permission_modes.iter().for_each(&mut add);
+    }
+    for decl in all {
+        decl.permission_modes
+            .iter()
+            .filter(|mode| mode.bypass)
+            .for_each(&mut add);
+    }
+    flags
+}
+
+fn refuse_mode_args(
+    run: &RunIdentity,
+    flags: &BTreeSet<String>,
+    args: &[String],
+) -> Result<(), AgentError> {
+    match args.iter().find(|arg| flags.contains(flag_name(arg))) {
+        Some(arg) => Err(AgentError::new(
+            codes::AGENT_MODE_UNAVAILABLE,
+            format!(
+                "agent run {} cannot pass {} in its arguments: it picks a permission mode, and a bypass mode is the \
+                 person's choice; leave it out and name a non-bypass mode with permission_mode, or ask the owner to \
+                 start it from their own client",
+                run.session,
+                flag_name(arg)
+            ),
+        )),
+        None => Ok(()),
     }
 }
 

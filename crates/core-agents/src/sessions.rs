@@ -774,6 +774,7 @@ impl Agents {
         };
         // An agent run starts sessions only in its own scope (decision 0191).
         self.check_caller_scope(chosen.as_ref())?;
+        self.check_caller_args(&params.kind, &params.args)?;
         let (decl, program, standing) = self.installed_kind_with(&params.kind, true)?;
         // The kind's standing arguments come before the start's, and its standing variables under the start's (decision
         // 0174): what a start names wins. The variables reach a host-admin caller's run only, which then holds secrets.
@@ -3794,6 +3795,78 @@ pub(crate) mod tests {
             .resume_at(&other, None, SecretGrant::Provide, None, None)
             .unwrap_err();
         assert_ne!(owner.code, codes::PERMISSION_RUN_SCOPE, "{}", owner.message);
+    }
+
+    /// A run never passes a kind's mode or bypass flag in its own arguments, under any spelling the kind declares, nor a
+    /// vendor's known bypass flag (decision 0191, 0083 R1); other arguments, and the owner's start, go on.
+    #[test]
+    fn a_run_handle_never_passes_a_mode_flag_in_its_arguments() {
+        let (agents, _workspace, profile) = service();
+        let kinds = crate::paths::kinds_dir(profile.path());
+        std::fs::create_dir_all(&kinds).unwrap();
+        let ripper = serde_json::json!({
+            "id": "ripper", "name": "Ripper", "program": ["ripper-not-installed"],
+            "permission_modes": [
+                { "id": "safe", "label": "Safe", "args": ["--careful"] },
+                { "id": "rip", "label": "Rip", "args": ["--let-it-rip"], "bypass": true }
+            ],
+            "default_permission_mode": "safe"
+        });
+        std::fs::write(kinds.join("ripper.json"), ripper.to_string()).unwrap();
+        let project = scope_project(&agents, ProjectKind::Folder, false);
+        let own = scope_workspace(&agents, profile.path(), &project, WorkspaceKind::Folder);
+        let session = scope_run(&agents, &own, "run-token");
+        let identity = agents.run_identity(&session, "run-token").unwrap().unwrap();
+        let run = agents.for_caller(Some(Arc::new(identity)));
+        let start = |kind: &str, args: &[&str]| AgentStartParams {
+            kind: kind.to_owned(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ..start_in(Some(&own), None)
+        };
+
+        for (kind, args) in [
+            ("ripper", &["--let-it-rip"][..]),
+            ("ripper", &["--verbose", "--let-it-rip=now"][..]),
+            ("ripper", &["--careful"][..]),
+            ("claude", &["--dangerously-skip-permissions"][..]),
+            ("claude", &["--permission-mode", "bypassPermissions"][..]),
+            ("codex", &["--dangerously-bypass-approvals-and-sandbox"][..]),
+            ("codex", &["--yolo"][..]),
+        ] {
+            let error = run
+                .start(start(kind, args), SecretGrant::Provide)
+                .unwrap_err();
+            assert_eq!(
+                error.code,
+                codes::AGENT_MODE_UNAVAILABLE,
+                "{kind} {args:?}: {}",
+                error.message
+            );
+            assert!(
+                error.message.contains("permission_mode"),
+                "{}",
+                error.message
+            );
+            assert!(error.message.contains("owner"), "{}", error.message);
+        }
+        let plain = run
+            .start(start("ripper", &["--verbose"]), SecretGrant::Provide)
+            .unwrap_err();
+        assert_ne!(
+            plain.code,
+            codes::AGENT_MODE_UNAVAILABLE,
+            "{}",
+            plain.message
+        );
+        let owner = agents
+            .start(start("ripper", &["--let-it-rip"]), SecretGrant::Provide)
+            .unwrap_err();
+        assert_ne!(
+            owner.code,
+            codes::AGENT_MODE_UNAVAILABLE,
+            "{}",
+            owner.message
+        );
     }
 
     /// A run never asks for a bypass mode itself (decision 0083, R1); the owner may, and a run may ask for another mode.
