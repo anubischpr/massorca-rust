@@ -130,14 +130,20 @@ supersedes that exclusion.
 - **Models.** A hidden model is not listed. A model is named by its `model` value, the one `-m` takes; its `id` stands in
   when `model` is empty. A reasoning level it lists is offered when the kind declares it. A level the kind does not declare
   is not offered, because a run that names it is refused (decision 0094). `isDefault` is not read: the declaration keeps
-  the default, and the codex declaration names none. Only the first page is read: `nextCursor` is not followed, since the
-  request's cursor parameter is not verified.
+  the default, and the codex declaration names none. Accepted for now: only the first page is read, and `nextCursor` is
+  not followed, since the request's cursor parameter is not verified.
 - **Declared families.** The codex declaration names four families at the ids the public model documentation gives
   (https://learn.chatgpt.com/docs/models): GPT-6.2 Astra (`gpt-6.2-astra`), GPT-6.2 Sol (`gpt-6.2-sol`), GPT-6.1 Terra
   (`gpt-6.1-terra`) and GPT-6 Luna (`gpt-6-luna`). None of these ids, and no per-model effort list, is confirmed by a real
   listing. Sol and Terra keep the levels the earlier declaration gave their families (up to ultra); Luna keeps up to max,
   which the documentation confirms as its ceiling; Astra names no levels, so it takes every level of the kind. The
   declaration names no default model, as before.
+- **Declared rows the listing names.** Where the codex listing names a declared model, the levels and label it gives
+  replace the declaration's for that row. The listing's rows carry `replaces_declared`, which only the app-server's rows set.
+  The declaration's levels apply where the listing does not name the model, or names it with no
+  `supportedReasoningEfforts`; its label applies where the listing does not name the model. `agent.kinds` takes the same
+  labels and levels from the last listing. A Claude or agy listing does not replace the declaration: a Claude row keeps its
+  declared label unless the listing resolves its id to a versioned one, as the versioned-label amendment sets out.
 - **Featured rows.** `agent.models` lists the featured rows first, so the picker shows them before "More models". For each
   family the declaration names, in the declaration's order, the row that ranks highest comes first. A stable id ranks
   above a preview or a dated snapshot: `<vendor>-<version>-<family>` (`gpt-6.2-sol`), `<vendor>-<family>-<numbers>`
@@ -148,11 +154,13 @@ supersedes that exclusion.
   the rule, since each alias is its family's current model, so the rule keeps them first, as before.
 - **Desktop.** The picker takes the service's order for a kind's choices. It still shows the first four rows before "More
   models", which matches the four families each built-in kind with a listing declares.
-- **Not in this version.** A `featured` flag on the wire: the order carries the rule, and the protocol crate was outside
-  this change. The CLI prints the rows in that order and does not mark the featured ones. A resumed or forked session checks
-  its stored model against the declared choices only (decision 0168), so a session started on a listed model that is not
-  declared is dropped on resume with a note; Claude's listed models already behave so. Whether resume should also accept
-  the kind's last listing is open.
+- **Accepted for now.** The featured rows are conveyed by order only, with no `featured` flag on the wire, and the CLI prints
+  the rows in that order without marking the featured ones. A resumed or forked session checks its stored model against the
+  declared choices only (decision 0168), so a session started on a listed model that the declaration does not name is
+  dropped on resume, with a note; Claude's listed models already behave so. The planned resume and fork follow-up stays in
+  place whether or not a session's model came from a listing. Only the first page of the listing is read.
+- **Not in this version.** A `featured` flag on the wire, which would need the protocol crate in scope, and following
+  `nextCursor`, which needs its cursor parameter verified.
 - **Unconfirmed.** The codex ids, the per-model efforts, the reply's shape, whether the real app-server answers the
   handshake as documented, and the `model/list` request's parameters. None has been run against the real CLI. The tests
   use the fake agent and a fixture written from the documented shape (`crates/cli/tests/fixtures/codex-model-list.json`,

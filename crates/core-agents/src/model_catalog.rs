@@ -61,6 +61,9 @@ pub struct Listed {
     /// The model the vendor says the id runs now, such as `claude-opus-5-5` for the alias `opus`; `None` when the listing
     /// names none (decision 0166, amendment).
     pub resolved: Option<String>,
+    /// Whether the listing's levels and label replace the declared choice's for the same id (decision 0166, amendment). The
+    /// app-server names each model's levels and label, so its rows do; a Claude or agy row leaves the declaration as it is.
+    pub replaces_declared: bool,
 }
 
 /// Reads a listing's output in its format. Only models whose id is a valid option value are kept, once each; anything
@@ -93,6 +96,7 @@ fn lines_rows(stdout: &str) -> Vec<Listed> {
                 label: clean_label(label, id),
                 efforts: None,
                 resolved: None,
+                replaces_declared: false,
             })
         })
         .collect()
@@ -157,6 +161,7 @@ fn claude_row(entry: &serde_json::Value) -> Option<Listed> {
         label: clean_label(entry["displayName"].as_str().unwrap_or(""), id),
         efforts,
         resolved: resolved.map(str::to_owned),
+        replaces_declared: false,
     })
 }
 
@@ -201,17 +206,30 @@ pub fn versioned_label(resolved: &str) -> Option<String> {
     Some(format!("{first}{} {}", chars.as_str(), version.join(".")))
 }
 
-/// The label a declared choice shows: the versioned label of the model the listing resolves its id to; else the listing
-/// row's own label when it reads as the declared family and a version; else the declared label (decision 0166, amendment).
+/// The label a declared choice shows. A listing that replaces the declaration for its id gives its own label (decision 0166,
+/// amendment). Otherwise: the versioned label of the model the listing resolves its id to; else the listing row's own label
+/// when it reads as the declared family and a version; else the declared label.
 fn declared_label(id: &str, label: &str, listed: &[Listed]) -> String {
     let Some(item) = listed.iter().find(|item| item.id == id) else {
         return label.to_owned();
     };
+    if item.replaces_declared {
+        return item.label.clone();
+    }
     item.resolved
         .as_deref()
         .and_then(versioned_label)
         .or_else(|| display_version(label, &item.label))
         .unwrap_or_else(|| label.to_owned())
+}
+
+/// The levels a listing that replaces the declaration gives its model, when it names any (decision 0166, amendment). A listing
+/// that names none leaves the declared levels as they are.
+fn replacing_levels(id: &str, listed: &[Listed]) -> Option<Vec<String>> {
+    listed
+        .iter()
+        .find(|item| item.id == id && item.replaces_declared)
+        .and_then(|item| item.efforts.clone())
 }
 
 /// The listing row's own label when it is the declared family word and a plain dotted version, such as `Fable 5.2` for
@@ -225,10 +243,14 @@ fn display_version(family: &str, display: &str) -> Option<String> {
         .then(|| display.to_owned())
 }
 
-/// Gives `agent.kinds`' model choices the versioned labels of a listing (decision 0166, amendment); only labels change.
+/// Gives `agent.kinds`' model choices the labels a listing gives them, and the levels of a listing that replaces the
+/// declaration (decision 0166, amendment). Nothing else changes.
 pub fn version_choices(choices: &mut [KindModelChoice], listed: &[Listed]) {
     for choice in choices {
         choice.label = declared_label(&choice.id, &choice.label, listed);
+        if let Some(levels) = replacing_levels(&choice.id, listed) {
+            choice.efforts = Some(levels);
+        }
     }
 }
 
@@ -347,9 +369,9 @@ fn featured_rows(models: &[AgentModel], declared: &[ModelChoiceDecl]) -> Vec<usi
 }
 
 /// The declared models and the listed ones the declaration does not name, the featured rows first (decision 0166,
-/// amendment), then the rest in order. A declared model keeps its default
-/// and its efforts, and its label unless the listing resolves its id to a versioned one; a listed model is never the
-/// default and keeps the vendor's own label.
+/// amendment), then the rest in order. A declared model keeps its default. Its levels and label are the listing's where a
+/// listing that replaces the declaration names its id, and otherwise the declaration's, with the label a versioned id gives
+/// (decision 0166, amendment). A listed model is never the default and keeps the vendor's own label.
 pub fn merge(declared: &[ModelChoiceDecl], listed: &[Listed]) -> Vec<AgentModel> {
     let mut models: Vec<AgentModel> = declared
         .iter()
@@ -357,7 +379,7 @@ pub fn merge(declared: &[ModelChoiceDecl], listed: &[Listed]) -> Vec<AgentModel>
             id: choice.id.clone(),
             label: declared_label(&choice.id, &choice.label, listed),
             default: choice.default,
-            efforts: choice.efforts.clone(),
+            efforts: replacing_levels(&choice.id, listed).or_else(|| choice.efforts.clone()),
             source: ModelSource::Declared,
         })
         .collect();
@@ -1169,6 +1191,7 @@ mod tests {
             label: id.to_owned(),
             efforts: None,
             resolved: None,
+            replaces_declared: false,
         }]
     }
 
@@ -1203,12 +1226,14 @@ mod tests {
                     label: "Gemini 4 Argon (High)".to_owned(),
                     efforts: None,
                     resolved: None,
+                    replaces_declared: false,
                 },
                 Listed {
                     id: "claude-x".to_owned(),
                     label: "claude-x".to_owned(),
                     efforts: None,
                     resolved: None,
+                    replaces_declared: false,
                 },
             ]
         );
@@ -1236,12 +1261,14 @@ mod tests {
                     label: "Opus".to_owned(),
                     efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
                     resolved: Some("claude-opus-5-5".to_owned()),
+                    replaces_declared: false,
                 },
                 Listed {
                     id: "haiku".to_owned(),
                     label: "Haiku".to_owned(),
                     efforts: Some(Vec::new()),
                     resolved: None,
+                    replaces_declared: false,
                 },
             ],
             "the default row, the disabled row and the bracketed id (not a valid option value) are skipped; a blank              resolved model is none"
@@ -1309,18 +1336,21 @@ mod tests {
                 label: "Opus".to_owned(),
                 efforts: None,
                 resolved: Some("claude-opus-5-5".to_owned()),
+                replaces_declared: false,
             },
             Listed {
                 id: "haiku".to_owned(),
                 label: "Haiku".to_owned(),
                 efforts: None,
                 resolved: Some("claude-haiku-current".to_owned()),
+                replaces_declared: false,
             },
             Listed {
                 id: "claude-opus-4-1".to_owned(),
                 label: "Opus 4.1 (legacy)".to_owned(),
                 efforts: None,
                 resolved: Some("claude-opus-4-1".to_owned()),
+                replaces_declared: false,
             },
         ];
         let labels: Vec<String> = merge(&declared, &listed)
@@ -1402,6 +1432,7 @@ mod tests {
             label: "Opus".to_owned(),
             efforts: None,
             resolved: Some("claude-opus-5-5".to_owned()),
+            replaces_declared: false,
         }];
         version_choices(&mut choices, &listed);
         let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
@@ -1418,6 +1449,7 @@ mod tests {
             label: id.to_owned(),
             efforts: None,
             resolved: None,
+            replaces_declared: false,
         }
     }
 
@@ -1495,6 +1527,93 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_that_replaces_the_declaration_gives_a_declared_model_its_levels_and_label() {
+        let declared = [choice(
+            "gpt-6.2-sol",
+            "GPT-6.2 Sol",
+            false,
+            Some(&["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]),
+        )];
+        let listed = vec![Listed {
+            id: "gpt-6.2-sol".to_owned(),
+            label: "GPT-6.2 Sol (listed)".to_owned(),
+            efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
+            resolved: None,
+            replaces_declared: true,
+        }];
+        let models = merge(&declared, &listed);
+        assert_eq!(models[0].label, "GPT-6.2 Sol (listed)");
+        assert_eq!(
+            models[0].efforts,
+            Some(vec!["low".to_owned(), "high".to_owned()]),
+            "the levels the listing names replace the declared ones for that model"
+        );
+        assert_eq!(models[0].source, ModelSource::Declared);
+    }
+
+    #[test]
+    fn the_kinds_choices_take_the_levels_and_label_of_a_listing_that_replaces_them() {
+        let mut choices = vec![KindModelChoice {
+            id: "gpt-6.2-sol".to_owned(),
+            label: "GPT-6.2 Sol".to_owned(),
+            default: false,
+            efforts: Some(vec!["minimal".to_owned(), "ultra".to_owned()]),
+            fast: false,
+        }];
+        let listed = vec![Listed {
+            id: "gpt-6.2-sol".to_owned(),
+            label: "GPT-6.2 Sol (listed)".to_owned(),
+            efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
+            resolved: None,
+            replaces_declared: true,
+        }];
+        version_choices(&mut choices, &listed);
+        assert_eq!(choices[0].label, "GPT-6.2 Sol (listed)");
+        assert_eq!(
+            choices[0].efforts,
+            Some(vec!["low".to_owned(), "high".to_owned()])
+        );
+    }
+
+    #[test]
+    fn declared_values_stand_where_the_listing_does_not_replace_them() {
+        let declared = [choice("sonnet", "Sonnet", true, Some(&["low", "high"]))];
+        let declared_levels = Some(vec!["low".to_owned(), "high".to_owned()]);
+        // A listing that does not replace the declaration (Claude's) keeps the declared label and levels.
+        let not_replacing = vec![Listed {
+            id: "sonnet".to_owned(),
+            label: "Default (recommended)".to_owned(),
+            efforts: Some(vec!["max".to_owned()]),
+            resolved: None,
+            replaces_declared: false,
+        }];
+        let models = merge(&declared, &not_replacing);
+        assert_eq!(models[0].label, "Sonnet");
+        assert_eq!(models[0].efforts, declared_levels);
+        // A replacing listing that names no levels for the model leaves the declared levels in place.
+        let no_levels = vec![Listed {
+            id: "sonnet".to_owned(),
+            label: "Sonnet (listed)".to_owned(),
+            efforts: None,
+            resolved: None,
+            replaces_declared: true,
+        }];
+        let models = merge(&declared, &no_levels);
+        assert_eq!(models[0].efforts, declared_levels);
+        // A listing that names other models only leaves the declared model as it is.
+        let other = vec![Listed {
+            id: "haiku".to_owned(),
+            label: "Haiku".to_owned(),
+            efforts: Some(vec!["max".to_owned()]),
+            resolved: None,
+            replaces_declared: true,
+        }];
+        let models = merge(&declared, &other);
+        assert_eq!(models[0].label, "Sonnet");
+        assert_eq!(models[0].efforts, declared_levels);
+    }
+
+    #[test]
     fn a_listed_effort_the_kind_does_not_declare_is_not_offered() {
         let codex = KindDecl::from_json(include_str!("../kinds/codex.json")).expect("codex parses");
         let listed = vec![Listed {
@@ -1502,6 +1621,7 @@ mod tests {
             label: "GPT-6.3 Sol".to_owned(),
             efforts: Some(vec!["none".to_owned(), "low".to_owned(), "high".to_owned()]),
             resolved: None,
+            replaces_declared: false,
         }];
         let kept = within_declared_levels(listed, &codex);
         assert_eq!(
@@ -1524,12 +1644,14 @@ mod tests {
                 label: "Sonnet (listed)".to_owned(),
                 efforts: Some(vec!["high".to_owned()]),
                 resolved: None,
+                replaces_declared: false,
             },
             Listed {
                 id: "opus-new".to_owned(),
                 label: "Opus New".to_owned(),
                 efforts: None,
                 resolved: None,
+                replaces_declared: false,
             },
         ];
         let models = merge(&declared, &listed);

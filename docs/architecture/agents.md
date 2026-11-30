@@ -221,7 +221,8 @@ directory that does not exist has no kinds.
 
 `agent.models { kind, account?, refresh? }` (capability `agent-models/1`) lists the models a kind's picker offers for an
 account. It merges the kind's declared `model.choices` (`source: declared`, never dropped, with the featured rows first: the newest model of each declared family, decision 0166, amendment)
-with the models the kind's vendor CLI lists for the account (`source: discovered`, in listed order after the featured rows, never the default). It
+with the models the kind's vendor CLI lists for the account (`source: discovered`, in listed order after the featured rows, never the default). A declared model that the codex listing names takes that listing's levels and label (decision 0166,
+amendment). It
 returns `fetched_at_ms` when a listing succeeded, and `error` (`cli_missing`, `not_signed_in`, `timed_out`, `failed` or
 `no_models`) when the latest listing failed. The declared models come back either way.
 

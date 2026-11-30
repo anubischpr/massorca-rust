@@ -178,9 +178,9 @@ fn codex_kind_json() -> String {
             "args": ["-m", "{value}"],
             "choices": [
                 { "id": "gpt-6.2-astra", "label": "GPT-6.2 Astra" },
-                { "id": "gpt-6.2-sol", "label": "GPT-6.2 Sol" },
-                { "id": "gpt-6.1-terra", "label": "GPT-6.1 Terra" },
-                { "id": "gpt-6-luna", "label": "GPT-6 Luna" }
+                { "id": "gpt-6.2-sol", "label": "GPT-6.2 Sol", "efforts": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] },
+                { "id": "gpt-6.1-terra", "label": "GPT-6.1 Terra", "efforts": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] },
+                { "id": "gpt-6-luna", "label": "GPT-6 Luna", "efforts": ["minimal", "low", "medium", "high", "xhigh", "max"] }
             ],
             "discover": { "args": ["app-server"], "format": "codex-app-server" }
         },
@@ -237,6 +237,20 @@ fn agent_models_codex_lists_the_app_server_models_with_the_newest_of_each_family
             "gpt-7-nova",
         ],
         "the newest stable model of each declared family leads, a hidden model is not listed, a preview or a dated snapshot never leads a stable one, and an unknown family follows: {models}"
+    );
+    assert_eq!(
+        models["models"][0]["efforts"],
+        json!(["low", "medium", "high"]),
+        "the levels the listing names replace the declared ones, and this model names none: {models}"
+    );
+    assert_eq!(
+        models["models"][1]["label"], "GPT-6.2 Sol (listed)",
+        "the label the listing names replaces the declared one: {models}"
+    );
+    assert_eq!(
+        models["models"][1]["efforts"],
+        json!(["low", "high"]),
+        "the levels the listing names replace the declared ones: {models}"
     );
     assert_eq!(models["models"][0]["source"], "declared", "{models}");
     assert_eq!(models["models"][4]["source"], "discovered", "{models}");

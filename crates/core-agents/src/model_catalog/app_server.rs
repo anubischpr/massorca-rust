@@ -212,6 +212,7 @@ fn codex_row(entry: &Value) -> Option<Listed> {
         label: clean_label(entry["displayName"].as_str().unwrap_or(""), id),
         efforts,
         resolved: None,
+        replaces_declared: true,
     })
 }
 
@@ -369,18 +370,21 @@ mod tests {
                     label: "GPT-6.2 Sol".to_owned(),
                     efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
                     resolved: None,
+                    replaces_declared: true,
                 },
                 Listed {
                     id: "gpt-6-luna".to_owned(),
                     label: "gpt-6-luna".to_owned(),
                     efforts: Some(Vec::new()),
                     resolved: None,
+                    replaces_declared: true,
                 },
                 Listed {
                     id: "gpt-6.1-terra".to_owned(),
                     label: "GPT-6.1 Terra".to_owned(),
                     efforts: None,
                     resolved: None,
+                    replaces_declared: true,
                 },
             ]
         );

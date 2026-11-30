@@ -18,7 +18,7 @@
     {
       "id": "gpt-6.2-sol",
       "model": "gpt-6.2-sol",
-      "displayName": "GPT-6.2 Sol",
+      "displayName": "GPT-6.2 Sol (listed)",
       "description": "A listed model",
       "hidden": false,
       "defaultReasoningEffort": "medium",
