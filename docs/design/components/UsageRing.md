@@ -4,7 +4,7 @@
 
 A 32 px circular meter that shows one agent provider's usage, with the provider's mark inside it. On desktop it sits in the Activity rail and opens a usage popover. On Android it sits on the host card as a read-only meter.
 
-Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104, A106 (2026-11-29), A114, A116 (2026-11-30).
+Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104, A106 (2026-11-29), A114, A116, A118 (2026-11-30).
 
 ## Anatomy
 
@@ -118,6 +118,20 @@ Gentle Shell reports usage through the gateway its API key belongs to. The gatew
 - Loading, Disconnected host and Over the limit follow the shared rules above.
 
 Artboard: `sh-usage-popover`, cases "Gentle Shell: monthly allowance per model" and "Gentle Shell: key refused".
+
+## Antigravity usage (A118, 2026-11-30)
+
+Antigravity's credential lives in the OS keyring, so MassOrca reads usage by running Antigravity's own usage command on the host, and shows what it returns. MassOrca has no step that refreshes Antigravity's sign-in, so the Refreshing sign-in state (A114) does not apply.
+
+- Ring: the shared AgentIcon for Antigravity at 16 px in its own colours, never tinted. The arc uses the slot the core assigns by first use, with no fixed colour and no new token.
+- Popover title: "Antigravity usage". The windows are "5-hour window", "Weekly window", then the named buckets in the order the command returns them, labelled with their names. At most 4 bars show and the rest are counted. Each block shows what is left and a bar that drains (A102, A106). A reset more than six days away reads as a date (A116).
+- Reading: the first read is the Loading state (placeholder blocks, A103); later reads are the Refreshing state of A104 (values stay, the button is busy, "Checking…"). No copy promises a time. Refresh usage runs the command again.
+- Antigravity not installed on the host: not an error. No ring shows, and the usage page (D-AC-06) says "Antigravity is not installed on This computer, so usage is not reported." in `body-sm` `text.secondary`, with no action.
+- Version too old: older versions can only report usage by spending the person's allowance, and MassOrca never does that. The ring is track only, with no dot, and its name is "Antigravity usage: update Antigravity to read usage". The popover shows "This version of Antigravity can't report usage. Update Antigravity to read it." in `body-sm` `text.secondary`, with no bars and no update button. The check succeeded, so the footer shows "Checked 1 min ago"; Refresh usage stays enabled, for after the update; the link is "Open usage page".
+- Signed out: the shared Signed out state, with "Signed out. Sign in to Antigravity on This computer to see usage." Until Antigravity accounts are built, the footer link is "Open usage page", not "Open accounts", and Refresh usage stays shown and enabled, because the person signs in outside MassOrca. Once accounts are built, it follows the shared Signed out row.
+- Error, Disconnected host, Warning and Over the limit follow the shared rules above.
+
+Artboard: `sh-usage-popover`, cases "Antigravity: 5-hour, weekly and a named bucket" and "Antigravity: version too old".
 
 ## Behaviour
 
