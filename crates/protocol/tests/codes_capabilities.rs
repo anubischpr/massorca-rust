@@ -231,6 +231,7 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::GIT_REBASE_BASE, "git-rebase-base/1");
     assert_eq!(capabilities::HOSTED_REVIEW, "hosted-review/1");
     assert_eq!(capabilities::HOSTED_REVIEW_STATUS, "hosted-review-status/1");
+    assert_eq!(capabilities::HOSTED_REVIEW_PACING, "hosted-review-pacing/1");
     assert_eq!(capabilities::EVENTS, "events/1");
     assert_eq!(capabilities::CONFIG, "config/1");
     assert_eq!(capabilities::TERMINALS, "terminals/1");

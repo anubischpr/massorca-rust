@@ -11,8 +11,8 @@ use massorca_protocol::methods::hosted_review::{
     HostedReview, HostedReviewBlockedReason, HostedReviewChecks, HostedReviewCreateParams,
     HostedReviewCreated, HostedReviewCreationEligibility, HostedReviewForBranch,
     HostedReviewLookup, HostedReviewProgram, HostedReviewProviderStatusList,
-    HostedReviewProviderStatusParams, HostedReviewSignedIn, HostedReviewState,
-    HostedReviewWorkspaceParams,
+    HostedReviewProviderStatusParams, HostedReviewSignedIn, HostedReviewStale,
+    HostedReviewStaleReason, HostedReviewState, HostedReviewWorkspaceParams,
 };
 
 use crate::connect::connect;
@@ -189,7 +189,11 @@ fn body_text(body: Option<String>, body_file: Option<PathBuf>) -> Result<String,
 /// Text form of a branch's review: the provider's name, then the review or the reason there is none.
 fn show_lines(answer: &HostedReviewForBranch) -> Vec<String> {
     match answer {
-        HostedReviewForBranch::Review { provider, review } => {
+        HostedReviewForBranch::Review {
+            provider,
+            review,
+            stale,
+        } => {
             let mut lines = vec![format!("{}  {}", review_label(review), review.title)];
             lines.push(format!(
                 "state {}  checks {}",
@@ -198,16 +202,40 @@ fn show_lines(answer: &HostedReviewForBranch) -> Vec<String> {
             ));
             lines.push(review.url.clone());
             lines.push(format!("provider {}", provider_name(*provider)));
+            lines.extend(stale.as_ref().map(stale_line));
             lines
         }
-        HostedReviewForBranch::NoReview { provider } => vec![format!(
-            "no pull or merge request for this branch on {}",
-            provider_name(*provider)
-        )],
+        HostedReviewForBranch::NoReview { provider, stale } => {
+            let mut lines = vec![format!(
+                "no pull or merge request for this branch on {}",
+                provider_name(*provider)
+            )];
+            lines.extend(stale.as_ref().map(stale_line));
+            lines
+        }
         HostedReviewForBranch::Unsupported { provider } => vec![format!(
             "the {} provider is not supported yet",
             provider_name(*provider)
         )],
+    }
+}
+
+/// The line under a last known answer: why the provider was not asked, and when it is asked again (decision 0189).
+fn stale_line(stale: &HostedReviewStale) -> String {
+    let reason = match stale.reason {
+        HostedReviewStaleReason::RateLimited => "the provider's rate limit is reached",
+        HostedReviewStaleReason::Unavailable => "the provider could not answer",
+        HostedReviewStaleReason::Unknown => "the provider was not asked",
+    };
+    match stale.retry_at {
+        Some(retry_at) => format!(
+            "last known answer (unix time {}): {reason}; asking again after unix time {retry_at}",
+            stale.answered_at
+        ),
+        None => format!(
+            "last known answer (unix time {}): {reason}",
+            stale.answered_at
+        ),
     }
 }
 

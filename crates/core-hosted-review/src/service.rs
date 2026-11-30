@@ -142,15 +142,22 @@ impl HostedReviews {
                 let kind = provider.provider();
                 let Some(current) = git.branches(dir)?.into_iter().find(|branch| branch.current)
                 else {
-                    return Ok(HostedReviewForBranch::NoReview { provider: kind });
+                    return Ok(HostedReviewForBranch::NoReview {
+                        provider: kind,
+                        stale: None,
+                    });
                 };
                 let review = self.lookup(&*provider, dir, &repo, &current.name, &current.commit)?;
                 Ok(match review {
                     Some(review) => HostedReviewForBranch::Review {
                         provider: kind,
                         review,
+                        stale: None,
                     },
-                    None => HostedReviewForBranch::NoReview { provider: kind },
+                    None => HostedReviewForBranch::NoReview {
+                        provider: kind,
+                        stale: None,
+                    },
                 })
             }
         }
