@@ -28,6 +28,13 @@ MassOrca now records a session's folder as trusted at session start, but only in
 |---|---|---|---|
 | T1 | **A: write trust only into MassOrca account homes.** The owner's own `~/.claude.json`, `~/.codex/config.toml` and Antigravity's `~/.gemini/antigravity-cli/settings.json` are never edited. | **B: also edit the owner's real vendor home**, with the same limits: only the exact folder, only at session start, additive and idempotent, a store that does not parse left untouched, atomic write. | Sessions without an account, and Antigravity sessions, stop asking to trust the folder. MassOrca then edits the owner's own data outside the project, including a file the vendor CLI may be writing at the same moment. Antigravity also needs its folder spelling confirmed, since its documentation names only the `trustedWorkspaces` key. |
 
+### AG-12 cases under T1
+
+Two cases still prompt for folder trust. Both stay untrusted under option A. The list says what option B would edit, under the limits of the T1 row above.
+
+- **Sessions with no MassOrca account** (Claude or Codex). Option A, today: nothing is written, the session notes "Folder not trusted for <agent>: no MassOrca account home", and the vendor may ask. Option B edits the person's own vendor home. For Claude, it is `<home>/.claude.json`, setting `projects["<folder>"].hasTrustDialogAccepted` to `true` and keeping every other key. For Codex, it is `<home>/.codex/config.toml`, adding `[projects."<folder>"]` with `trust_level = "trusted"` and keeping the rest of the file as written.
+- **Antigravity sessions.** Option A, today: nothing is written, with the same note. Option B adds the session's exact folder to the `trustedWorkspaces` entry of `<home>/.gemini/antigravity-cli/settings.json`. No vendor document confirms that entry's format or how it spells a folder. The inventory (`docs/inventory/agents.md`) describes one exact-folder entry per worktree, but that is not a vendor source.
+
 ## Smaller decisions (confirm in one pass)
 
 Navigation and pages
