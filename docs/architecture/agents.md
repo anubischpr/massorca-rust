@@ -1450,6 +1450,34 @@ A kind may declare a non-interactive form that names a chat from its first promp
 - Open: Claude's print mode may keep its own transcript under the account home. `--no-session-persistence` would stop
   that, but it is not declared because it cannot be checked here without running the real CLI.
 
+## Delegated usage refresh (decision 0056, amendment of 2026-11-30)
+
+A kind may declare how its CLI refreshes an expired sign-in for usage:
+
+```json
+"usage_refresh": { "args": [], "input": ["/usage\r"], "start_delay_ms": 2000, "timeout_ms": 25000, "terminal": true }
+```
+
+- `Agents::refresh_usage_credential(kind, account)` (`usage_refresh.rs`) runs `program` with `args` in the account's own
+  home, which is also its working folder, with the kind's home variable set to it and the stripped variables of an
+  account command (`account_strip_names`). It writes each `input` string once `start_delay_ms` passed, and stops the
+  whole process tree when the credential file's size or time changes, when the CLI exits, or at `timeout_ms` (1000 to
+  60000), through a guard that runs on every path out. While it runs only the file's metadata is looked at: opening it
+  could make the CLI's own write fail on Windows. Then the file is read through the usual checks and the answer is
+  `Rotated` or `Unchanged`.
+- `terminal: true` runs it in a hidden pseudo-terminal (`core-terminal::pty::spawn`): not one of the service's
+  terminals, so no client lists it, and its output is read only to answer a cursor position query, never kept or
+  logged. Otherwise its standard input is a pipe and its output goes nowhere (`massorca_process`, in a process tree).
+- Refused before anything starts: a kind without `usage_refresh` or `credentials`, a program that cannot run, an
+  unknown account, an unusable home, and an account that is signing in or being removed (`agent.busy`).
+- `Agents::account_in_live_session(account)` is the live runs' own test, the one a removal refuses on.
+- The server's usage feature decides when it runs (`features/usage/recovery.rs`): only with no live session, at most
+  once per token, under the usual backoff.
+- Claude declares `/usage` in a pseudo-terminal, as pv96 does. Codex declares its app-server over a pipe with
+  `initialize`, `initialized` and `account/rateLimits/read`, as pv96's rate-limit probe sends them. Neither was run
+  against the real CLI here. Open: a first start in a folder Claude Code does not trust yet may show its trust prompt
+  before `/usage`; the refresh at start does not depend on the prompt.
+
 ## Follow-ups
 
 - Agent sessions (runs) keep the vendor credential variables; whether they strip `accounts.strip_env` is open (decision 0059, amendment 2026-11-22).

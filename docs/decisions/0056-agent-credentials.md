@@ -52,8 +52,10 @@ single use, so a login copied to two places will fail in one of them.
   **`credentials remove <kind>`** deletes the home.
 - **Import copies, it does not move.** The single-use refresh token rule
   means the person should stop using the source login after importing;
-  the command's text output says so. MassOrca does not check or refresh a
-  login in Phase 4; the first agent run shows whether it works.
+  the command's text output says so. MassOrca never refreshes a token
+  itself. *Amended 2026-11-30:* an expired sign-in is refreshed for usage
+  by the account's own CLI (see the amendment below); otherwise the first
+  agent run shows whether a login works.
 - **No credential ever in test data.** Tests use the fake agent with a fake
   token file; the real import of the owner's credentials is done by hand by
   the orchestrator, outside any test.
@@ -75,3 +77,48 @@ single use, so a login copied to two places will fail in one of them.
   the hook token before M3 uses real credentials.
 - Antigravity has no declared home or files yet; its credentials stay in its
   usual place until they are traced.
+
+## Amendment 2026-11-30: delegated refresh for usage
+
+The usage reader (0154) must keep working without the owner's intervention
+when an account's access token expires, as it did in pv96. MassOrca still
+never refreshes a token itself: POSTing the refresh token stays rejected,
+and 0176 stands (the refresh token never leaves core-agents).
+
+- **Expiry first.** The token's expiry is read beside it in core-agents
+  (`claudeAiOauth.expiresAt` in milliseconds for `claude`; the `exp` claim
+  of the access token's JWT, read without verifying it, for `codex`) and
+  leaves only as a time. An expired token is not sent. A missing expiry is
+  unknown, and the token is sent: the vendor's answer decides.
+- **A live session refreshes it.** When the token expired, or the endpoint
+  answered HTTP 401, and a live session of the account runs, its CLI
+  rotates the credential itself. Usage waits: state `refreshing`, the last
+  good windows kept as an error keeps them (A103), and it reads again on
+  its next cycle.
+- **Otherwise, the account's own CLI.** With no live session, the kind's
+  declared `usage_refresh` runs once: its program, hidden (a pseudo-terminal
+  no client lists, or a pipe), in the account's own MassOrca home with the
+  kind's home variable set to it, never the person's own vendor folders,
+  with the stripped variables of an account command. It is handed the
+  vendor's usage command (`/usage` for Claude Code; the app-server's
+  `account/rateLimits/read` for Codex), never a login, and stopped, its
+  whole process tree, when the credential file changes, when it exits, or at
+  its time limit (25 s), whatever happens. The credential is then read again
+  and the endpoint asked once more.
+- **At most once per token.** The service keeps, in memory and per account,
+  a keyed hash of the token it ran for (`Fingerprint`, its keys random per
+  run of the service) and of a token the endpoint refused; a refused or
+  expired token is never sent again and never earns a second run. A good
+  read clears both. A run that cannot start is an `error` under the usual
+  backoff.
+- **Signed out only after a completed run.** When a run completed and the
+  endpoint still refuses the sign-in, usage reads `signed_out`, so the
+  popover offers a sign-in. A 401 or 403 from the usage endpoint never
+  changes `agent_accounts.state`: the account's state stays the account
+  check's (0059).
+- **Cost.** One short start of the vendor CLI per expired token. `/usage` is
+  a local slash command of Claude Code that shows the plan's limits; it
+  sends no prompt, so no model turn runs (pv96 parses the panel it draws).
+  Codex's app-server answers `account/rateLimits/read` from the backend, no
+  turn either. Neither claim was checked against the real CLIs here: tests
+  use a fake vendor command only.
