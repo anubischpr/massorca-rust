@@ -8,19 +8,20 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use massorca_protocol::capabilities;
-use massorca_protocol::methods::forwards::ForwardParams;
+use massorca_protocol::methods::forwards::{ForwardParams, MAX_CONNECTIONS_PER_FORWARD};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::client::Client;
 use crate::error::ClientError;
-use crate::forward_calls::{ForwardEnd, ForwardHandle, carry_connections};
+use crate::forward_calls::{ForwardEnd, ForwardHandle};
 use crate::host_link::{LiveHost, LiveState};
 use crate::identity_mismatch::IDENTITY_MISMATCH_CODE;
-use crate::saved_forward::SavedForward;
+use crate::saved_forward::{SavedForward, SavedForwards};
 
 /// The state of one saved forward, as a restore reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +30,8 @@ pub enum ForwardState {
     Active,
     /// Another program holds the local port, so nothing is open. The forward stays saved.
     PortInUse,
-    /// The forward could not open, or ended with a reason. It stays saved and opens again at the next connection.
+    /// The forward could not open, ended with a reason, or its saved entry is refused. It stays saved and opens again at
+    /// the next connection.
     Failed { code: String, message: String },
     /// The host is not connected, so nothing is open. It opens when the host connects.
     Waiting { reason: String },
@@ -37,22 +39,23 @@ pub enum ForwardState {
     Stopped,
 }
 
-/// One saved forward's state, as a restore reports it.
+/// One state change of a restore. `forward` is `None` for a report about the saved list as a whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardReport {
     pub host: String,
-    pub forward: SavedForward,
+    pub forward: Option<SavedForward>,
     pub state: ForwardState,
 }
 
 /// Keeps the saved forwards of the host `link` connects to open until `stop` resolves. `load` is read at each connection,
-/// so forwards saved or removed meanwhile apply from then. Each state change goes to `report`. Returns an error only when
-/// the link ends for good, such as a refused device or a changed host key.
+/// so forwards saved or removed meanwhile apply from then. A read that fails after the first keeps the list the restore
+/// had and is reported once; only the first read is fatal. Each state change goes to `report`. Returns an error only when
+/// the link ends for good, such as a refused device or a changed host key, or when the first read fails.
 pub async fn restore_saved_forwards(
     link: &LiveHost,
     host: &str,
-    load: impl FnMut() -> Result<Vec<SavedForward>, ClientError>,
-    report: impl FnMut(&ForwardReport),
+    mut load: impl FnMut() -> Result<SavedForwards, ClientError>,
+    mut report: impl FnMut(&ForwardReport),
     stop: impl Future<Output = ()>,
 ) -> Result<(), Arc<ClientError>> {
     let mut stop = pin!(stop);
@@ -63,32 +66,59 @@ pub async fn restore_saved_forwards(
     loop {
         let next = tokio::select! {
             () = &mut stop => None,
-            connected = connection(link, host, &mut states, &saved, &mut report) => Some(connected),
+            connected = connection(link, host, &mut states, &saved.valid, &mut report) => Some(connected),
         };
         let client = match next {
             None => {
-                report_all(host, &saved, &mut report, &ForwardState::Stopped);
+                report_all(host, &saved.valid, &mut report, &ForwardState::Stopped);
                 return Ok(());
             }
             Some(connected) => connected?,
         };
         generation += 1;
-        saved = load().map_err(Arc::new)?;
+        match load() {
+            Ok(fresh) => saved = fresh,
+            Err(error) => report_host(
+                host,
+                ForwardState::Failed {
+                    code: "forward.saved_unreadable".to_owned(),
+                    message: error.to_string(),
+                },
+                &mut report,
+            ),
+        }
+        for refused in &saved.refused {
+            let state = ForwardState::Failed {
+                code: "forward.invalid".to_owned(),
+                message: refused.reason.clone(),
+            };
+            report_one(host, refused.forward, state, &mut report);
+        }
         let mut open: BTreeMap<u16, Open> = BTreeMap::new();
-        for forward in &saved {
-            match open_forward(&client, host, *forward, generation, &ended_sender).await {
-                Ok(opened) => {
+        for forward in &saved.valid {
+            // A stop while a forward waits for the host to answer cancels the open, which frees its local port.
+            let opening = tokio::select! {
+                () = &mut stop => None,
+                opened = open_forward(&client, host, *forward, generation, &ended_sender) => Some(opened),
+            };
+            match opening {
+                None => {
+                    close_all(&mut open).await;
+                    report_all(host, &saved.valid, &mut report, &ForwardState::Stopped);
+                    return Ok(());
+                }
+                Some(Ok(opened)) => {
                     open.insert(forward.local, opened);
                     report_one(host, *forward, ForwardState::Active, &mut report);
                 }
-                Err(state) => report_one(host, *forward, state, &mut report),
+                Some(Err(state)) => report_one(host, *forward, state, &mut report),
             }
         }
         loop {
             tokio::select! {
                 () = &mut stop => {
                     close_all(&mut open).await;
-                    report_all(host, &saved, &mut report, &ForwardState::Stopped);
+                    report_all(host, &saved.valid, &mut report, &ForwardState::Stopped);
                     return Ok(());
                 }
                 () = client.closed() => break,
@@ -100,7 +130,7 @@ pub async fn restore_saved_forwards(
                     if let Some(opened) = open.remove(&local) {
                         opened.close().await;
                     }
-                    if let Some(forward) = saved.iter().find(|forward| forward.local == local).copied() {
+                    if let Some(forward) = saved.valid.iter().find(|forward| forward.local == local).copied() {
                         report_one(host, forward, ForwardState::Failed { code, message }, &mut report);
                     }
                 }
@@ -108,7 +138,12 @@ pub async fn restore_saved_forwards(
         }
         close_all(&mut open).await;
         let reason = format!("the connection to {host} ended");
-        report_all(host, &saved, &mut report, &ForwardState::Waiting { reason });
+        report_all(
+            host,
+            &saved.valid,
+            &mut report,
+            &ForwardState::Waiting { reason },
+        );
     }
 }
 
@@ -258,6 +293,31 @@ async fn watch_forward(
     });
 }
 
+/// Carries each connection accepted on `listener` through forward `id`, until the task is aborted. Past
+/// `MAX_CONNECTIONS_PER_FORWARD` at a time a connection is closed at once (decision 0131 D8).
+fn carry_connections(client: Client, id: String, listener: TcpListener) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS_PER_FORWARD));
+        loop {
+            let Ok((socket, _peer)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            // A connection past the limit is dropped here, which closes it.
+            let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+                continue;
+            };
+            let _ = socket.set_nodelay(true);
+            let client = client.clone();
+            let id = id.clone();
+            tokio::spawn(async move {
+                let _slot = slot;
+                let _ = client.forward_tunnel(&id, socket).await;
+            });
+        }
+    })
+}
+
 async fn close_all(open: &mut BTreeMap<u16, Open>) {
     for (_, forward) in std::mem::take(open) {
         forward.close().await;
@@ -272,7 +332,15 @@ fn report_one(
 ) {
     report(&ForwardReport {
         host: host.to_owned(),
-        forward,
+        forward: Some(forward),
+        state,
+    });
+}
+
+fn report_host(host: &str, state: ForwardState, report: &mut impl FnMut(&ForwardReport)) {
+    report(&ForwardReport {
+        host: host.to_owned(),
+        forward: None,
         state,
     });
 }

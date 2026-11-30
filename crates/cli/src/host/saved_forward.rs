@@ -37,12 +37,15 @@ struct Removed<'a> {
     local: u16,
 }
 
-/// One state change of a restore: `state` is `active`, `port_in_use`, `failed`, `waiting` or `stopped`.
+/// One state change of a restore: `state` is `active`, `port_in_use`, `failed`, `waiting` or `stopped`. `local` and
+/// `remote` are absent for a report about the saved list as a whole.
 #[derive(Debug, Serialize)]
 struct Restored<'a> {
     host: &'a str,
-    local: u16,
-    remote: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote: Option<u16>,
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<String>,
@@ -151,7 +154,8 @@ fn remove(hosts: &Hosts, args: &HostSavedForwardRmArgs, output: Output) -> Resul
 /// Keeps the saved forwards of host `name` open until Ctrl+C, printing each state change.
 async fn restore(hosts: &Hosts, name: &str, output: Output) -> Result<(), CliError> {
     hosts.get(name)?;
-    if hosts.saved_forwards(name)?.valid.is_empty() {
+    let saved = hosts.saved_forwards(name)?;
+    if saved.valid.is_empty() && saved.refused.is_empty() {
         let line = format!("no forwards saved for {name}; nothing to restore");
         output.success(
             &Listed {
@@ -172,7 +176,7 @@ async fn restore(hosts: &Hosts, name: &str, output: Output) -> Result<(), CliErr
     restore_saved_forwards(
         &link,
         name,
-        || hosts.saved_forwards(name).map(|saved| saved.valid),
+        || hosts.saved_forwards(name),
         |report| print_state(report, output),
         interrupted,
     )
@@ -194,26 +198,34 @@ fn print_state(report: &ForwardReport, output: Output) {
         ForwardState::Waiting { reason } => ("waiting", None, Some(reason.clone())),
         ForwardState::Stopped => ("stopped", None, None),
     };
-    let target = format!(
-        "127.0.0.1:{} -> port {} on {}",
-        report.forward.local, report.forward.remote, report.host
-    );
+    let target = match report.forward {
+        Some(forward) => format!(
+            "127.0.0.1:{} -> port {} on {}",
+            forward.local, forward.remote, report.host
+        ),
+        None => format!("the saved forwards of {}", report.host),
+    };
     let line = match &report.state {
         ForwardState::Active => format!("active: {target}"),
         ForwardState::PortInUse => format!(
             "port_in_use: {target}: another program holds the local port; the forward stays saved"
         ),
-        ForwardState::Failed { code, message } => format!(
-            "failed: {target}: {code}: {message}; the forward stays saved and opens at the next connection"
-        ),
+        ForwardState::Failed { code, message } => match report.forward {
+            Some(_) => format!(
+                "failed: {target}: {code}: {message}; the forward stays saved and opens at the next connection"
+            ),
+            None => format!(
+                "failed: {target}: {code}: {message}; the restore keeps the forwards it has"
+            ),
+        },
         ForwardState::Waiting { reason } => format!("waiting: {target}: {reason}"),
         ForwardState::Stopped => format!("stopped: {target}"),
     };
     output.success(
         &Restored {
             host: &report.host,
-            local: report.forward.local,
-            remote: report.forward.remote,
+            local: report.forward.map(|forward| forward.local),
+            remote: report.forward.map(|forward| forward.remote),
             state,
             code,
             message,

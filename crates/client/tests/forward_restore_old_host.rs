@@ -9,7 +9,7 @@ use interprocess::local_socket::ListenerOptions;
 use interprocess::local_socket::traits::tokio::Listener as _;
 use massorca_client::{
     Backoff, Client, ClientError, Connect, ConnectOptions, ForwardState, LiveHost, SavedForward,
-    restore_saved_forwards,
+    SavedForwards, restore_saved_forwards,
 };
 use massorca_profile::{Profile, ensure_dir, local_socket_name};
 use massorca_protocol::{
@@ -111,7 +111,12 @@ async fn an_old_host_reports_each_saved_forward_as_missing_the_capability_and_bi
         restore_saved_forwards(
             &link,
             "old",
-            move || Ok(vec![saved]),
+            move || {
+                Ok(SavedForwards {
+                    valid: vec![saved],
+                    refused: Vec::new(),
+                })
+            },
             move |report| {
                 let _ = reports_sender.send(report.clone());
             },
@@ -134,7 +139,7 @@ async fn an_old_host_reports_each_saved_forward_as_missing_the_capability_and_bi
     .expect("a failure is reported");
 
     assert_eq!(failed.host, "old");
-    assert_eq!(failed.forward, saved);
+    assert_eq!(failed.forward, Some(saved));
     assert!(
         matches!(&failed.state, ForwardState::Failed { code, .. } if code == "service.capability_missing"),
         "{failed:?}"

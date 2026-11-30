@@ -1,53 +1,20 @@
 //! Port forwards (decision 0131): opening a forward on the host, carrying local connections through it, and listing and
 //! stopping forwards. Every call is refused before anything is sent when the host does not offer `port-forward/1`.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use massorca_net::{SpliceLimits, SpliceReport, splice};
 use massorca_protocol::capabilities;
 use massorca_protocol::methods::forwards::{
     self, ForwardConnectParams, ForwardEvent, ForwardInfo, ForwardList, ForwardParams,
-    ForwardStopParams, ForwardStopped, IDLE_TIMEOUT_SECS, MAX_CHUNK, MAX_CONNECTIONS_PER_FORWARD,
-    WINDOW_CHUNKS,
+    ForwardStopParams, ForwardStopped, IDLE_TIMEOUT_SECS, MAX_CHUNK, WINDOW_CHUNKS,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc};
-use tokio::task::JoinHandle;
+use tokio::sync::mpsc;
 
 use crate::client::Client;
 use crate::error::ClientError;
 use crate::subscription::{StreamItem, Subscription};
-
-/// Carries each connection accepted on `listener` through forward `id`, until the task is aborted. Past
-/// `MAX_CONNECTIONS_PER_FORWARD` at a time a connection is closed at once (decision 0131 D8).
-pub(crate) fn carry_connections(
-    client: Client,
-    id: String,
-    listener: TcpListener,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS_PER_FORWARD));
-        loop {
-            let Ok((socket, _peer)) = listener.accept().await else {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            };
-            // A connection past the limit is dropped here, which closes it.
-            let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
-                continue;
-            };
-            let _ = socket.set_nodelay(true);
-            let client = client.clone();
-            let id = id.clone();
-            tokio::spawn(async move {
-                let _slot = slot;
-                let _ = client.forward_tunnel(&id, socket).await;
-            });
-        }
-    })
-}
 
 /// Chunks of one tunnel queued between the splice and the connection: a window of data and its acknowledgements fit.
 const TUNNEL_QUEUE: usize = 2 * WINDOW_CHUNKS as usize + 8;

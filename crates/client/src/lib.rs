@@ -11,6 +11,7 @@ mod device_name;
 mod error;
 mod extension_calls;
 mod forward_calls;
+#[cfg(feature = "local")]
 mod forward_restore;
 mod git_calls;
 mod handshake;
@@ -26,6 +27,7 @@ mod orchestration_calls;
 mod pump;
 mod reconnect;
 mod remote;
+#[cfg(feature = "local")]
 mod saved_forward;
 mod secret_calls;
 mod skill_calls;
@@ -47,6 +49,7 @@ pub use error::ClientError;
 #[cfg(feature = "local")]
 pub use error::profile_refusal;
 pub use forward_calls::{ForwardEnd, ForwardHandle};
+#[cfg(feature = "local")]
 pub use forward_restore::{ForwardReport, ForwardState, restore_saved_forwards};
 pub use handshake::Welcome;
 pub use host_link::{HostDial, LiveHost, LiveState, LiveWatch};
@@ -61,7 +64,8 @@ pub use reconnect::{
     AttachStep, Backoff, Connect, Link, RECONNECT_MAX, RECONNECT_RESET_AFTER, RECONNECT_START,
     Reopen, Resilient, ResilientAttach, ResilientSubscription, is_transient, jittered,
 };
-pub use saved_forward::{SavedForward, SavedForwardError};
+#[cfg(feature = "local")]
+pub use saved_forward::{RefusedForward, SavedForward, SavedForwardError, SavedForwards};
 pub use subscription::{StreamItem, Subscription};
 pub use terminal_attach::{AttachUpdate, TerminalAttachment};
 pub use transport::{FrameIo, FrameQueues};

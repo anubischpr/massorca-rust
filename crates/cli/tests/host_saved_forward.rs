@@ -171,6 +171,21 @@ impl Restore {
             }
         }
     }
+
+    /// The next report that `matches` accepts, or a panic when none comes in time.
+    fn wait_until(&self, what: &str, matches: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let report = self
+                .reports
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no report of {what}"));
+            if matches(&report) {
+                return report;
+            }
+        }
+    }
 }
 
 /// Sends `text` to local port `local` and expects the same bytes back: the forward carried them to the echo server.
@@ -260,6 +275,36 @@ fn restore_reports_a_port_in_use_and_keeps_the_forward_saved() {
     restore.wait_for(local, "port_in_use");
     assert_eq!(pair.saved()["forwards"][0]["local"], local);
     drop(held);
+}
+
+#[test]
+fn restore_keeps_its_forwards_when_the_saved_file_cannot_be_read_again() {
+    let (pair, mut service) = Pair::start();
+    let remote = echo_server();
+    let local = free_port();
+    pair.add(local, remote);
+    let restore = Restore::start(&pair.client, "srv");
+    restore.wait_for(local, "active");
+    assert_echoes(local);
+
+    let saved_file = pair
+        .client
+        .profile_dir("client")
+        .join("hosts")
+        .join("srv")
+        .join("forwards.json");
+    std::fs::write(&saved_file, b"not a saved forwards file").expect("the file is overwritten");
+    service.kill_now();
+    restore.wait_for(local, "waiting");
+    let _service = spawn_server(&pair.server, &pair.listen);
+
+    let unreadable = restore.wait_until("an unreadable saved list", |report| {
+        report["code"] == "forward.saved_unreadable"
+    });
+    assert_eq!(unreadable["state"], "failed");
+    assert!(unreadable.get("local").is_none(), "{unreadable}");
+    restore.wait_for(local, "active");
+    assert_echoes(local);
 }
 
 #[test]
