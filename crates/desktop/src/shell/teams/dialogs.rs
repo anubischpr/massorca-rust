@@ -2254,6 +2254,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_agent_field_opens_on_the_dialog_layer_and_a_new_bot_sends_its_agent_and_model(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        connect(
+            &rig,
+            vec![claude_options(), codex_options()],
+            team("t1", "Desarrollo"),
+            cx,
+        );
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_add_bot(TeamId(1), window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+        let name = bot_form(&rig.shell, cx, |form| form.name.clone());
+        name.update_in(cx, |field, window, cx| field.set_text("Ada", window, cx));
+        click(cx, "model-picker-trigger");
+        draw(cx);
+        let picker = bot_form(&rig.shell, cx, |form| form.picker.clone());
+        assert_eq!(
+            picker.read_with(cx, |picker, _| (picker.is_open(), picker.overlay_layer())),
+            (true, OverlayLayer::Dialog)
+        );
+        click(cx, "rail-codex");
+        draw(cx);
+        click(cx, "model-row-0");
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
+        cx.run_until_parked();
+        let Some(Command::Team(TeamCommand::AddBot { params, .. })) = next_call(&mut rig) else {
+            panic!("the bot goes to the service");
+        };
+        assert_eq!(
+            (params.kind.as_str(), params.model.as_deref()),
+            ("codex", Some("gpt"))
+        );
+    }
+
+    #[gpui::test]
     fn a_new_bot_sends_no_model_or_effort_while_the_picker_is_untouched(cx: &mut TestAppContext) {
         let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
         connect(&rig, vec![claude_options()], team("t1", "Desarrollo"), cx);
