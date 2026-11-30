@@ -427,8 +427,11 @@ enum Place {
     Project(String),
 }
 
+/// Builds a place from a params value.
+type PlaceOf = fn(String) -> Place;
+
 /// The params keys that name a place, with the kind of place each names.
-const PLACE_KEYS: &[(&str, fn(String) -> Place)] = &[
+const PLACE_KEYS: &[(&str, PlaceOf)] = &[
     ("session", Place::Session),
     ("parent", Place::Session),
     ("child", Place::Session),
