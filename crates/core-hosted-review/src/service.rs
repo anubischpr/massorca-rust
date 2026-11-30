@@ -11,22 +11,32 @@ use massorca_protocol::methods::git::remotes::Provider;
 use massorca_protocol::methods::hosted_review::{
     HostedReview, HostedReviewBlockedReason, HostedReviewCreateParams, HostedReviewCreated,
     HostedReviewCreationEligibility, HostedReviewForBranch, HostedReviewLookup,
+    HostedReviewProviderStatus, HostedReviewProviderStatusList,
 };
 
 use crate::cache::{LookupCache, Slot};
 use crate::error::ReviewError;
 use crate::github::GitHub;
 use crate::provider::{CreateRequest, ReviewProvider, Target};
+use crate::sign_in::{self, Tool};
 
 /// How long a branch's answer is reused: long enough that a panel asking on every repaint asks `gh` once.
 const DEFAULT_TTL: Duration = Duration::from_secs(45);
+/// How long the provider sign-in status is reused, so a settings screen does not spawn the tools repeatedly (0188).
+const DEFAULT_STATUS_TTL: Duration = Duration::from_secs(60);
 
-/// The hosted review service. It holds the `gh` program to run and the recent answers; it holds no token.
+/// The provider sign-in rows and when they were read.
+type KeptStatus = (Instant, Vec<HostedReviewProviderStatus>);
+
+/// The hosted review service. It holds the `gh` and `glab` programs to run and the recent answers; it holds no token.
 #[derive(Debug)]
 pub struct HostedReviews {
     gh: PathBuf,
+    glab: PathBuf,
     ttl: Duration,
+    status_ttl: Duration,
     cache: Mutex<LookupCache>,
+    status_cache: Mutex<Option<KeptStatus>>,
 }
 
 impl HostedReviews {
@@ -39,9 +49,85 @@ impl HostedReviews {
     pub fn with_ttl(gh: impl Into<PathBuf>, ttl: Duration) -> Self {
         Self {
             gh: gh.into(),
+            glab: PathBuf::from("glab"),
             ttl,
+            status_ttl: DEFAULT_STATUS_TTL,
             cache: Mutex::new(LookupCache::default()),
+            status_cache: Mutex::new(None),
         }
+    }
+
+    /// Runs `glab` at `glab` instead of `glab` on the PATH.
+    #[must_use]
+    pub fn with_glab(mut self, glab: impl Into<PathBuf>) -> Self {
+        self.glab = glab.into();
+        self
+    }
+
+    /// Keeps the provider sign-in status for `ttl`; zero asks the tools every time.
+    #[must_use]
+    pub fn with_status_ttl(mut self, ttl: Duration) -> Self {
+        self.status_ttl = ttl;
+        self
+    }
+
+    /// Whether the host's `gh` and `glab` are installed and signed in, run in `dir` (decision 0188). Read-only: it never
+    /// signs in, never reads a token, and keeps no token text. `first` puts that provider's row first. The rows are
+    /// kept for the status lifetime, for every caller on this host.
+    pub fn provider_status(
+        &self,
+        dir: &Path,
+        first: Option<Provider>,
+    ) -> HostedReviewProviderStatusList {
+        let now = Instant::now();
+        let kept = self
+            .status_cache()
+            .as_ref()
+            .filter(|(stored, _)| now.duration_since(*stored) < self.status_ttl)
+            .map(|(_, rows)| rows.clone());
+        let mut providers = match kept {
+            Some(rows) => rows,
+            None => {
+                let rows = vec![
+                    sign_in::status(
+                        Tool {
+                            provider: Provider::Github,
+                            name: "gh",
+                            program: &self.gh,
+                        },
+                        dir,
+                    ),
+                    sign_in::status(
+                        Tool {
+                            provider: Provider::Gitlab,
+                            name: "glab",
+                            program: &self.glab,
+                        },
+                        dir,
+                    ),
+                ];
+                *self.status_cache() = Some((now, rows.clone()));
+                rows
+            }
+        };
+        if let Some(first) = first {
+            providers.sort_by_key(|row| row.provider != first);
+        }
+        HostedReviewProviderStatusList { providers }
+    }
+
+    /// The provider of the primary remote of the repository at `dir`.
+    ///
+    /// # Errors
+    /// Git could not read the repository's remotes.
+    pub fn workspace_provider(&self, git: &Git, dir: &Path) -> Result<Provider, ReviewError> {
+        Ok(Remote::resolve(git, dir)?.provider)
+    }
+
+    fn status_cache(&self) -> MutexGuard<'_, Option<KeptStatus>> {
+        self.status_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The review of the branch checked out in `dir`. An unsupported provider is an answer, not an error.
