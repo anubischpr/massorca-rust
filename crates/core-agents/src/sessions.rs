@@ -394,6 +394,14 @@ impl WeakAgents {
     }
 }
 
+/// The live run a connection proved with its token (decision 0191).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunIdentity {
+    pub session: String,
+    pub workspace: String,
+    pub project: String,
+}
+
 /// A run whose exit the service has not seen yet.
 pub(crate) struct LiveRun {
     token: String,
@@ -1455,6 +1463,29 @@ impl Agents {
         lock(&self.inner.status)
             .get(session)
             .is_some_and(|run| tokens_match(&run.token, token))
+    }
+
+    /// Who a connection that carries `session` and `token` acts as (decision 0191): that run, with its workspace and the
+    /// workspace's project. `None` unless `token` is the run token of a live run of `session`.
+    pub fn run_identity(
+        &self,
+        session: &str,
+        token: &str,
+    ) -> Result<Option<RunIdentity>, AgentError> {
+        if !self.run_token_matches(session, token) {
+            return Ok(None);
+        }
+        let Some(row) = self.store().get_agent_session(session)? else {
+            return Ok(None);
+        };
+        let Some(workspace) = self.store().get_workspace(&row.workspace_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(RunIdentity {
+            session: row.id,
+            workspace: workspace.id,
+            project: workspace.project_id,
+        }))
     }
 
     /// Applies one hook report (0053). An unknown session, a run that has ended, or a wrong token is refused with
@@ -3555,6 +3586,75 @@ pub(crate) mod tests {
             live["late"].pending_switch.is_none(),
             "a held mode switch expires with the prompt"
         );
+    }
+
+    /// A run's token proves its session, its workspace and that workspace's project (decision 0191); anything else
+    /// proves nothing.
+    #[test]
+    fn a_live_run_token_names_the_run_its_workspace_and_its_project() {
+        let (agents, workspace_id, _profile) = service();
+        let session = AgentSessionRow {
+            id: new_id(),
+            kind: "fake".to_owned(),
+            workspace_id: workspace_id.clone(),
+            parent_id: None,
+            title: None,
+            read_only: false,
+            agent_ref: None,
+            terminal_id: Some(new_id()),
+            request_id: None,
+            created_at: now_ms(),
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+        };
+        agents.store().insert_agent_session(&session).unwrap();
+        let project = agents
+            .store()
+            .get_workspace(&workspace_id)
+            .unwrap()
+            .expect("the workspace")
+            .project_id;
+        assert_eq!(agents.run_identity(&session.id, "run-token").unwrap(), None);
+        lock(&agents.inner.status).insert(
+            session.id.clone(),
+            LiveRun {
+                token: "run-token".to_owned(),
+                rules: HookRules::default(),
+                prompt: PromptRules {
+                    mention: None,
+                    has_status: true,
+                    paste: PasteMode::Plain,
+                    submit: "\r".to_owned(),
+                },
+                pending: None,
+                pending_switch: None,
+                typed_since_report: false,
+                settle_until: None,
+                switching: false,
+                delivering: false,
+                finished: false,
+                account: None,
+            },
+        );
+
+        assert_eq!(
+            agents.run_identity(&session.id, "run-token").unwrap(),
+            Some(RunIdentity {
+                session: session.id.clone(),
+                workspace: workspace_id,
+                project,
+            })
+        );
+        assert_eq!(agents.run_identity(&session.id, "run-tokem").unwrap(), None);
+        assert_eq!(agents.run_identity(&session.id, "").unwrap(), None);
+        assert_eq!(agents.run_identity("another", "run-token").unwrap(), None);
     }
 
     /// A first input the exit sweep drops is noted on its run, where a session view reads it (decision 0168).
