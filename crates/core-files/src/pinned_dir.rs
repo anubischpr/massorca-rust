@@ -189,7 +189,7 @@ mod platform {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FULL_DIR_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileFullDirectoryInfo, GetFileInformationByHandleEx,
+        FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
     };
 
     use super::{CappedItems, DirItem, EntryDetails, EntryKind};
@@ -212,12 +212,14 @@ mod platform {
         let bytes = buffer.len() * size_of::<u64>();
         let capacity = u32::try_from(bytes).unwrap_or(u32::MAX);
         let mut items = Vec::new();
+        // The handle keeps its place between listings, so each listing starts again from the top.
+        let mut class = FileFullDirectoryRestartInfo;
         loop {
             // SAFETY: the handle belongs to `handle`, and `buffer` holds `capacity` writable, 8-aligned bytes.
             let read = unsafe {
                 GetFileInformationByHandleEx(
                     handle.as_raw_handle(),
-                    FileFullDirectoryInfo,
+                    class,
                     buffer.as_mut_ptr().cast(),
                     capacity,
                 )
@@ -229,6 +231,7 @@ mod platform {
                 }
                 return Err(error);
             }
+            class = FileFullDirectoryInfo;
             parse(&buffer, bytes, &mut items);
             if items.len() > max {
                 items.truncate(max);
