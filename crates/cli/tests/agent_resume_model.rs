@@ -41,7 +41,10 @@ fn sandbox() -> Sandbox {
     let notes = sandbox.home().join("notes");
     std::fs::create_dir_all(&notes).expect("create folder");
     let notes_text = notes.to_string_lossy().into_owned();
-    sandbox.json_ok("default", &["project", "add", notes_text.as_str(), "--folder"]);
+    sandbox.json_ok(
+        "default",
+        &["project", "add", notes_text.as_str(), "--folder"],
+    );
     sandbox.json_ok("default", &["workspace", "create", "notes", "main"]);
     sandbox
 }

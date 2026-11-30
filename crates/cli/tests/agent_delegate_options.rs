@@ -185,10 +185,7 @@ fn a_delegate_starts_the_child_with_the_model_effort_and_fast_mode_of_its_own_ki
     let terminal = terminal_of(&child);
     let shown = wait_for_line(&sandbox, &terminal, "model big");
     assert!(shown.iter().any(|line| line == "effort low"), "{shown:?}");
-    assert!(
-        shown.iter().any(|line| line == "fast mode on"),
-        "{shown:?}"
-    );
+    assert!(shown.iter().any(|line| line == "fast mode on"), "{shown:?}");
 }
 
 #[test]

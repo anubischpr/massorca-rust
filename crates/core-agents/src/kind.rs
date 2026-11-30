@@ -2978,7 +2978,10 @@ mod tests {
             "a value the flag refuses is not taken"
         );
         let plain = parse(minimal());
-        assert!(!plain.takes_model("big"), "a kind with no model flag takes none");
+        assert!(
+            !plain.takes_model("big"),
+            "a kind with no model flag takes none"
+        );
     }
 
     #[test]
