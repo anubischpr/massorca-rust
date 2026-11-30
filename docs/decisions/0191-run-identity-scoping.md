@@ -71,8 +71,10 @@ Option B, a run as another OS user or in a sandbox, is not built. It is an owner
     start, chat start, delegation, fork, task start, routine run and room delivery passes, and `resume_at` check the
     workspace before anything is made. A start with no workspace makes a new conversation, which is outside every
     scope.
-  - The run guard in dispatch. Every request of a run is checked by the place its params name (`session`, `parent`,
-    `child`, `task`, `terminal`, `workspace` or `project`). It refuses the host-wide methods of D3. It lets a run
+  - The run guard in dispatch. Every request of a run is checked by every place its params name (`session`,
+    `parent`, `child`, `task`, `terminal`, `workspace`, `workspace_id` or `project`), not only the first. A scoped
+    method whose request names no place, or a place that does not resolve, fails closed; so does an extension's
+    method that names none. It refuses the host-wide methods of D3. It lets a run
     write into a terminal (`terminal.input`, `terminal.attach`) only when an agent run started that terminal, never the
     owner's own shell. A lib test lists every core method at `workspace` permission or above and fails when one is
     neither scoped, refused nor open with a stated reason.
@@ -88,7 +90,10 @@ Option B, a run as another OS user or in a sandbox, is not built. It is an owner
   host-admin: `SecretGrant::Withhold` for every start, resume, fork, delegation, chat start, task start or routine made
   by a Run principal. A run never asks for a bypass permission mode (decision 0083, R1, as delegation already refuses
   it): not on `agent.start`, `resume`, `fork`, `set_mode`, `agent.chat.start` or a startup agent, and never
-  `team.create` or `team.update` with full access. A mode the service derives from the owner's own settings, such as a
+  `team.create` or `team.update` with full access. Nor around `permission_mode`: a run's own launch arguments may
+  not carry any flag of its kind's declared modes, any flag of a bypass mode any kind declares, or a vendor's known
+  bypass flag (`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, `--yolo`), matched by
+  flag name, so `--flag=value` counts too. A mode the service derives from the owner's own settings, such as a
   full-access team the owner made, is not the run's request and stays.
 - D7 Delegate token. `agent.delegate` over a run's connection must carry the parent run's token
   (`agent.delegate_token_required` otherwise); core-agents then checks that it is the parent's (decision
@@ -115,6 +120,10 @@ Named gaps, each a follow-up row:
   agent run's terminal is recorded. Its own shell stays its own.
 - G4 Records. Bot Teams records (bots, memory, team projects) and orchestration Runs have no workspace; a run may
   change those of any team or Run. Nothing they hold starts work without passing the checks above.
+- G-a (fixed, 2026-11-30) The run guard failed open on a missing or unresolved place and read only the first place
+  key, so a raw client could name its own session on another method. It now fails closed and checks every key.
+- G-b (follow-up PR next) `agent.start --env` values are not checked for a run.
+- G-c (follow-up PR next) `team.bot_update` and `team.project_add` are open to a run.
 
 ## Consequences
 
