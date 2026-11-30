@@ -341,6 +341,7 @@ fn the_agent_field_opens_the_picker_on_the_dialog_layer_and_sends_the_chosen_age
     let (mut rig, cx) = with_running_session(cx);
     open_form(&rig, cx);
     type_prompt(&rig, cx, "Fix the parser");
+    declare(&rig, cx, writing(WritingChild::OwnWorktree));
     click(cx, "model-picker-trigger");
     draw(cx);
     let picker = rig.shell.read_with(cx, |shell, _| {
