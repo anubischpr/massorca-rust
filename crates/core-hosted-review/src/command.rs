@@ -27,23 +27,39 @@ impl Run {
     }
 }
 
-/// The command for `args` in `dir`. The tokens and the variables that redirect `gh` (its host, its repository, its debug
-/// output) are removed from its environment, so the host's own login answers and nothing points it elsewhere; prompts and
-/// update checks are off. `GH_CONFIG_DIR` stays, because `gh` needs it to find the user's login.
+/// The variables removed from every provider command: the tokens of `gh` and `glab`, and the variables that redirect
+/// them (host, repository, debug output). Decisions 0186 and 0188.
+pub(crate) const REMOVED_VARIABLES: [&str; 15] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GH_HOST",
+    "GH_REPO",
+    "GH_DEBUG",
+    "GITLAB_TOKEN",
+    "GITLAB_ACCESS_TOKEN",
+    "OAUTH_TOKEN",
+    "GITLAB_HOST",
+    "GL_HOST",
+    "GITLAB_API_HOST",
+    "GITLAB_URI",
+    "DEBUG",
+];
+
+/// The command for `args` in `dir`. The tokens and the variables that redirect the tool are removed from its
+/// environment, so the host's own login answers and nothing points it elsewhere; prompts and update checks are off.
+/// `GH_CONFIG_DIR` and `GLAB_CONFIG_DIR` stay, because the tools need them to find the user's login.
 pub(crate) fn command(program: &Path, dir: &Path, args: &[&str]) -> Command {
     let mut command = massorca_process::command(program);
+    command.args(args).current_dir(dir);
+    for name in REMOVED_VARIABLES {
+        command.env_remove(name);
+    }
     command
-        .args(args)
-        .current_dir(dir)
-        .env_remove("GH_TOKEN")
-        .env_remove("GITHUB_TOKEN")
-        .env_remove("GH_ENTERPRISE_TOKEN")
-        .env_remove("GITHUB_ENTERPRISE_TOKEN")
-        .env_remove("GH_HOST")
-        .env_remove("GH_REPO")
-        .env_remove("GH_DEBUG")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_PROMPT", "1")
         .stdin(Stdio::null());
     command
 }
@@ -145,6 +161,11 @@ mod tests {
             "GH_HOST",
             "GH_REPO",
             "GH_DEBUG",
+            "GITLAB_TOKEN",
+            "GITLAB_ACCESS_TOKEN",
+            "OAUTH_TOKEN",
+            "GITLAB_HOST",
+            "GL_HOST",
         ] {
             assert!(
                 envs.iter()
