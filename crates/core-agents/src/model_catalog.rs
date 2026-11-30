@@ -634,6 +634,25 @@ fn evict_oldest(entries: &mut HashMap<ListingKey, Entry>) {
     }
 }
 
+/// The listed rows with only the effort levels the kind declares. A run that names a level the kind does not declare is
+/// refused (decision 0094), so such a level is not offered (decision 0166, amendment). A kind that declares no levels keeps
+/// every level a listing gives.
+fn within_declared_levels(mut listed: Vec<Listed>, decl: &KindDecl) -> Vec<Listed> {
+    let Some(effort) = decl
+        .effort
+        .as_ref()
+        .filter(|effort| !effort.levels.is_empty())
+    else {
+        return listed;
+    };
+    for row in &mut listed {
+        if let Some(levels) = row.efforts.as_mut() {
+            levels.retain(|level| effort.levels.iter().any(|declared| declared.id == *level));
+        }
+    }
+    listed
+}
+
 /// The result of `agent.models` for a kind: the merged models, the time of the listing they come from, and the latest
 /// failure. `entry` is `None` when nothing has been listed for the account yet.
 pub fn view(declared: &[ModelChoiceDecl], entry: Option<&Entry>) -> AgentModels {
@@ -886,7 +905,7 @@ impl Agents {
             self.listing_timeout(),
         )
         .and_then(|stdout| {
-            let listed = parse_listing(discover.format, &stdout);
+            let listed = within_declared_levels(parse_listing(discover.format, &stdout), decl);
             if listed.is_empty() {
                 Err(listing_error(
                     ModelListingFailure::NoModels,
@@ -1268,6 +1287,23 @@ mod tests {
         assert!(
             choices[0].fast && choices[1].default,
             "only the label changes"
+        );
+    }
+
+    #[test]
+    fn a_listed_effort_the_kind_does_not_declare_is_not_offered() {
+        let codex = KindDecl::from_json(include_str!("../kinds/codex.json")).expect("codex parses");
+        let listed = vec![Listed {
+            id: "gpt-6.3-sol".to_owned(),
+            label: "GPT-6.3 Sol".to_owned(),
+            efforts: Some(vec!["none".to_owned(), "low".to_owned(), "high".to_owned()]),
+            resolved: None,
+        }];
+        let kept = within_declared_levels(listed, &codex);
+        assert_eq!(
+            kept[0].efforts,
+            Some(vec!["low".to_owned(), "high".to_owned()]),
+            "a level a run would be refused for is not offered"
         );
     }
 

@@ -3653,6 +3653,32 @@ pub(crate) mod tests {
         );
     }
 
+    /// A codex session's stored model is passed again only while the declaration names it (decision 0168): a model the
+    /// declared families no longer include is left out with a note, and the effort it had is still passed.
+    #[test]
+    fn a_resume_of_a_codex_session_drops_a_model_the_declaration_no_longer_lists() {
+        let decl = KindDecl::from_json(include_str!("../kinds/codex.json")).expect("codex parses");
+        let origin = |model: &str| SessionOrigin {
+            model: Some(model.to_owned()),
+            effort: Some("high".to_owned()),
+            forked_from: None,
+        };
+        let kept = kept_options(&decl, &origin("gpt-6.2-sol"));
+        assert_eq!(kept.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(
+            kept.args,
+            ["-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=high"]
+        );
+        let retired = kept_options(&decl, &origin("gpt-5.6-sol"));
+        assert_eq!(retired.model, None);
+        assert_eq!(retired.effort.as_deref(), Some("high"));
+        assert_eq!(retired.args, ["-c", "model_reasoning_effort=high"]);
+        assert_eq!(
+            retired.notes,
+            ["The model gpt-5.6-sol is no longer accepted by Codex, so this run did not use it."]
+        );
+    }
+
     /// A fork's learned ref is dropped when it is its source's, so a fork never binds to the source's transcript; any
     /// other ref is kept, and so is any ref of a session that is no fork (decision 0168).
     #[test]

@@ -3087,10 +3087,7 @@ mod tests {
         assert_eq!(discover.args, ["models"]);
         assert_eq!(discover.stdin, None);
 
-        for text in [
-            include_str!("../kinds/codex.json"),
-            include_str!("../kinds/gentle-shell.json"),
-        ] {
+        for text in [include_str!("../kinds/gentle-shell.json")] {
             let kind = KindDecl::from_json(text).expect("parses");
             assert!(
                 kind.model
@@ -3098,6 +3095,36 @@ mod tests {
                     .is_none_or(|model| model.discover.is_none())
             );
         }
+    }
+
+    #[test]
+    fn codex_lists_its_models_from_the_app_server_and_declares_the_families_it_features() {
+        let codex = KindDecl::from_json(include_str!("../kinds/codex.json")).expect("codex parses");
+        let discover = codex
+            .model
+            .as_ref()
+            .and_then(|model| model.discover.as_ref())
+            .expect("codex lists its models");
+        assert_eq!(discover.format, ListingFormat::CodexAppServer);
+        assert_eq!(discover.args, ["app-server"]);
+        assert_eq!(discover.stdin, None);
+        let ids: Vec<&str> = codex
+            .model
+            .as_ref()
+            .expect("codex takes a model")
+            .choices
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "gpt-6.2-astra",
+                "gpt-6.2-sol",
+                "gpt-6.1-terra",
+                "gpt-6-luna"
+            ]
+        );
     }
 
     #[test]
@@ -3149,11 +3176,14 @@ mod tests {
                 .and_then(|efforts| efforts.last())
                 .cloned()
         };
-        assert_eq!(ceiling("gpt-5.6-sol").as_deref(), Some("ultra"));
-        assert_eq!(ceiling("gpt-5.6-terra").as_deref(), Some("ultra"));
-        assert_eq!(ceiling("gpt-5.6-luna").as_deref(), Some("max"));
-        assert_eq!(ceiling("gpt-5.5").as_deref(), Some("xhigh"));
-        assert_eq!(ceiling("gpt-5.2-codex").as_deref(), Some("xhigh"));
+        assert_eq!(ceiling("gpt-6.2-sol").as_deref(), Some("ultra"));
+        assert_eq!(ceiling("gpt-6.1-terra").as_deref(), Some("ultra"));
+        assert_eq!(ceiling("gpt-6-luna").as_deref(), Some("max"));
+        assert_eq!(
+            ceiling("gpt-6.2-astra"),
+            None,
+            "astra names no levels, so it takes every level of the kind"
+        );
         assert_eq!(
             codex
                 .effort
@@ -3161,13 +3191,13 @@ mod tests {
                 .and_then(|effort| effort.default.as_deref()),
             Some("medium")
         );
-        let (code, _) = refusal(codex.option_args(Some("gpt-5.5"), Some("ultra")));
+        let (code, _) = refusal(codex.option_args(Some("gpt-6-luna"), Some("ultra")));
         assert_eq!(code, codes::REQUEST_INVALID_PARAMS);
         assert_eq!(
             codex
-                .option_args(Some("gpt-5.6-sol"), Some("ultra"))
+                .option_args(Some("gpt-6.2-sol"), Some("ultra"))
                 .expect("sol goes up to ultra"),
-            ["-m", "gpt-5.6-sol", "-c", "model_reasoning_effort=ultra"]
+            ["-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=ultra"]
         );
 
         let antigravity = KindDecl::from_json(include_str!("../kinds/antigravity.json"))
