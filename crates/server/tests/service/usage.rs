@@ -8,6 +8,7 @@ use massorca_client::{Client, Subscription};
 use massorca_core_agents::paths::valid_account_home;
 use massorca_core_store::{AgentAccountRow, Store};
 use massorca_protocol::codes;
+use massorca_protocol::methods::agents::{self, AccountsRemoveParams};
 use massorca_protocol::methods::config;
 use massorca_protocol::methods::events::ChangeEvent;
 use massorca_protocol::methods::usage::{
@@ -248,6 +249,56 @@ async fn a_failed_read_backs_off_and_a_refresh_keeps_to_it() {
         again.accounts[0].fetched_at_ms,
         Some(fetched),
         "no read inside the backoff, even past the refresh gap"
+    );
+    stop(running).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ok_reading_says_when_its_windows_were_read() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    insert_account(home.path(), "claude", CLAUDE, 1);
+    write_fixtures(home.path());
+
+    let refreshed = call(&client, usage::REFRESH, &UsageParams::default()).await;
+    let claude = &refreshed.accounts[0];
+    assert_eq!(claude.state, UsageState::Ok, "{claude:?}");
+    assert!(claude.windows_read_at_ms.is_some(), "{claude:?}");
+    assert_eq!(claude.windows_read_at_ms, claude.fetched_at_ms);
+    stop(running).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_an_account_drops_its_reading_and_the_service_says_so() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let mut events = client.subscribe_events().await.unwrap();
+    insert_account(home.path(), "claude", CLAUDE, 1);
+    write_fixtures(home.path());
+    call(&client, usage::REFRESH, &UsageParams::default()).await;
+    changed(&mut events, &format!("claude/{CLAUDE}")).await;
+
+    let removal = AccountsRemoveParams {
+        kind: "claude".to_owned(),
+        account: CLAUDE.to_owned(),
+    };
+    let _: serde_json::Value = client
+        .call(agents::ACCOUNTS_REMOVE, &removal)
+        .await
+        .unwrap();
+    // The removal wakes the refresher, which drops the account's reading and announces the drop.
+    changed(&mut events, &format!("claude/{CLAUDE}")).await;
+    let claude_only = UsageParams {
+        kind: Some("claude".to_owned()),
+        ..UsageParams::default()
+    };
+    assert!(
+        call(&client, usage::LIST, &claude_only)
+            .await
+            .accounts
+            .is_empty()
     );
     stop(running).await;
 }
