@@ -150,6 +150,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: crate::review::ReviewCommand,
     },
+    /// Lists and reads the files of a workspace, held inside its root. Works with --host.
+    File {
+        #[command(subcommand)]
+        command: crate::file::FileCommand,
+    },
     /// Stores secrets for agents and lists them by name. Values are never printed.
     Secret {
         #[command(subcommand)]
