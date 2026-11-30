@@ -10,17 +10,16 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Div, Element, ElementId,
     ElementInputHandler, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
-    InteractiveElement, IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ShapedLine,
-    SharedString, StatefulInteractiveElement, Style, Styled, Subscription, TextAlign, TextRun,
-    UnderlineStyle, Window, actions, div, fill, point, px, relative, size,
+    InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ShapedLine, SharedString,
+    StatefulInteractiveElement, Style, Styled, Subscription, TextAlign, TextRun, UnderlineStyle,
+    Window, actions, div, fill, point, px, relative, size,
 };
 
 use crate::a11y;
 use crate::components::button::ButtonSize;
 use crate::components::icon_button::IconButton;
 use crate::components::text_editing::input::{self, InputHost, impl_input_handler};
-use crate::components::text_editing::keymap::{self, EditShortcut};
 use crate::components::text_editing::masking::{masked_offset, masked_text, text_offset};
 use crate::components::text_editing::undo_history::{EditKind, Snapshot, UndoHistory};
 use crate::components::text_editing::{
@@ -28,6 +27,7 @@ use crate::components::text_editing::{
     SelectWordRight, Undo,
 };
 use crate::icon::{Icon, IconName, IconSize};
+use crate::key_table::{self, KeyGroup};
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{
     Color, Palette, RADIUS_MD, RADIUS_SM, SIZE_CONTROL_COMFORTABLE, SIZE_CONTROL_DEFAULT,
@@ -628,60 +628,12 @@ actions!(
     ]
 );
 
-const KEY_CONTEXT: &str = "TextField";
+pub(crate) const KEY_CONTEXT: &str = "TextField";
 const FIELD_GROUP: &str = "text-field";
 
 /// Binds the text field keys under its key context; apps call this once at startup.
 pub fn bind_keys(cx: &mut App) {
-    let context = Some(KEY_CONTEXT);
-    // `KeyBinding::new` cannot resolve `secondary-`, so Mod is spelled out per OS.
-    let [select_all, copy, cut, paste] = if cfg!(target_os = "macos") {
-        ["cmd-a", "cmd-c", "cmd-x", "cmd-v"]
-    } else {
-        ["ctrl-a", "ctrl-c", "ctrl-x", "ctrl-v"]
-    };
-    let mut bindings = vec![
-        KeyBinding::new("backspace", Backspace, context),
-        KeyBinding::new("delete", Delete, context),
-        KeyBinding::new("left", MoveLeft, context),
-        KeyBinding::new("right", MoveRight, context),
-        KeyBinding::new("shift-left", SelectLeft, context),
-        KeyBinding::new("shift-right", SelectRight, context),
-        KeyBinding::new("home", MoveHome, context),
-        KeyBinding::new("end", MoveEnd, context),
-        KeyBinding::new("shift-home", SelectHome, context),
-        KeyBinding::new("shift-end", SelectEnd, context),
-        KeyBinding::new(select_all, SelectAll, context),
-        KeyBinding::new(copy, CopySelection, context),
-        KeyBinding::new(cut, CutSelection, context),
-        KeyBinding::new(paste, PasteText, context),
-        KeyBinding::new("enter", Submit, context),
-    ];
-    bindings.extend(keymap::shortcuts(cfg!(target_os = "macos")).iter().map(
-        |&(keys, shortcut)| match shortcut {
-            EditShortcut::Undo => KeyBinding::new(keys, Undo, context),
-            EditShortcut::Redo => KeyBinding::new(keys, Redo, context),
-            EditShortcut::WordLeft => KeyBinding::new(keys, MoveWordLeft, context),
-            EditShortcut::WordRight => KeyBinding::new(keys, MoveWordRight, context),
-            EditShortcut::SelectWordLeft => KeyBinding::new(keys, SelectWordLeft, context),
-            EditShortcut::SelectWordRight => KeyBinding::new(keys, SelectWordRight, context),
-            EditShortcut::DeleteWordBackward => KeyBinding::new(keys, DeleteWordBackward, context),
-            EditShortcut::DeleteWordForward => KeyBinding::new(keys, DeleteWordForward, context),
-            EditShortcut::LineStart | EditShortcut::DocumentStart => {
-                KeyBinding::new(keys, MoveHome, context)
-            }
-            EditShortcut::LineEnd | EditShortcut::DocumentEnd => {
-                KeyBinding::new(keys, MoveEnd, context)
-            }
-            EditShortcut::SelectLineStart | EditShortcut::SelectDocumentStart => {
-                KeyBinding::new(keys, SelectHome, context)
-            }
-            EditShortcut::SelectLineEnd | EditShortcut::SelectDocumentEnd => {
-                KeyBinding::new(keys, SelectEnd, context)
-            }
-        },
-    ));
-    cx.bind_keys(bindings);
+    key_table::bind_group(cx, KeyGroup::TextField);
 }
 
 /// What a [`TextField`] emits; subscribe with `cx.subscribe`.
@@ -1798,7 +1750,7 @@ fn is_extend(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::text_editing::keymap::{REDO_KEYS, UNDO_KEYS, platform_keys};
+    use crate::key_table::{REDO_KEYS, UNDO_KEYS, platform_keys};
     use gpui::{EntityInputHandler, Modifiers, TestAppContext, VisualTestContext};
     use std::{cell::RefCell, rc::Rc};
 
