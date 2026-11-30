@@ -111,7 +111,7 @@ Message blocks, in order of use:
 - **Delegation** block (X-DL-01): header "Delegation, 2 child bots"; the lead as the first row, then one row per child with a left rule, its status dot and word, the agent icon (14 px, name as tooltip and accessible label; A17), the part it owns, and the elapsed time.
 - **Routine created** card: repeat glyph, overline "Routine created", title, meta with the schedule, the host and the next run, and "View routine" (repeat glyph).
 
-Composer: the session Composer body (A33, A34), 720 px column, 12 px corners, light shadow: placeholder "Ask anything, @ to mention files, / for commands"; bottom row +, the access chip "Workspace write", the lead-bot selector (Mara's character, "Mara", lead) in place of the model picker, microphone and a round Send.
+Composer: the session Composer body (A33, A34), 720 px column, 12 px corners, light shadow: placeholder "Ask anything, @ to mention, / for commands"; bottom row +, the access chip "Workspace write", the lead-bot selector (Mara's character, "Mara", lead) in place of the model picker, microphone and a round Send.
 
 **Content.** The example conversation shows: "We need magic link sign-in for oppm. Keep the admin password login as it is." Mara answers that it is a composite requirement, delegates the API part to Bruno and the copy part to Iris, and later schedules "Check staging sign-up errors" every Monday at 09:00 on VPS.
 
