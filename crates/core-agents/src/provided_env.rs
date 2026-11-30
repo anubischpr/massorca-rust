@@ -161,21 +161,34 @@ pub fn refused_run_env_name<'a>(
 /// Prefixes an agent run may never set in its own start's env (decision 0191, G-b): the run's identity and the XDG homes.
 const RUN_REFUSED_PREFIXES: &[&str] = &[RESERVED_PREFIX, "XDG_"];
 
-/// Suffixes an agent run may never set: credentials, homes, config folders and vendor endpoints of any vendor.
+/// Suffixes an agent run may never set: credentials, keys, profiles, homes, config, endpoints and hosts of any vendor.
+/// Deliberately broad (decision 0191, G-b): a run that needs one asks the owner to start it.
 const RUN_REFUSED_SUFFIXES: &[&str] = &[
-    "_API_KEY",
+    "_KEY",
+    "_KEY_ID",
     "_TOKEN",
     "_TOKEN_FILE",
-    "_HOME",
+    "_SECRET",
+    "_PASSWORD",
+    "_CREDENTIALS",
+    "_PROFILE",
+    "HOME",
     "_CONFIG_DIR",
+    "_CONFIG_FILE",
     "_BASE_URL",
+    "_API_URL",
+    "_ENDPOINT",
+    "_HOST",
     "_PROXY",
 ];
 
+/// Exact names an agent run may never set that no prefix or suffix above covers: tool config and shell startup folders.
+const RUN_REFUSED_NAMES: &[&str] = &["KUBECONFIG", "DOCKER_CONFIG", "ZDOTDIR"];
+
 /// Whether an agent run may not set `name` in its own start's env (decision 0191, G-b): it would redirect a home, a
 /// credential, a vendor endpoint or config, or name the run itself. That is every name the vault refuses
-/// ([`is_dangerous_env_name`]), the fixed prefixes and suffixes above, and every variable a kind declares (`declared`,
-/// from [`kind_env_names`]). Names compare without case.
+/// ([`is_dangerous_env_name`]), the fixed prefixes, suffixes and names above, and every variable a kind declares
+/// (`declared`, from [`kind_env_names`]). Names compare without case.
 #[must_use]
 pub fn run_refuses_env_name<'a>(name: &str, declared: impl IntoIterator<Item = &'a str>) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -186,6 +199,7 @@ pub fn run_refuses_env_name<'a>(name: &str, declared: impl IntoIterator<Item = &
         || RUN_REFUSED_SUFFIXES
             .iter()
             .any(|suffix| upper.ends_with(suffix))
+        || RUN_REFUSED_NAMES.contains(&upper.as_str())
         || declared
             .into_iter()
             .any(|declared| declared.eq_ignore_ascii_case(name))
