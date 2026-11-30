@@ -279,6 +279,14 @@ const HANDLER: &[(&str, &str)] = &[
         "the handler checks the task's team and project (require_task_in_scope)",
     ),
     (
+        "team.bot_add",
+        "the handler checks every place the team uses (require_team_in_scope)",
+    ),
+    (
+        "team.bot_rm",
+        "the handler checks every place the team uses (require_team_in_scope)",
+    ),
+    (
         "team.bot_update",
         "the handler checks every place the team uses (require_team_in_scope)",
     ),
@@ -387,14 +395,6 @@ const OPEN: &[(&str, &str)] = &[
     (
         "task.create",
         "a Board record; it starts nothing until task.start",
-    ),
-    (
-        "team.bot_add",
-        "a team record; its bot starts only through task.start, routines or the room",
-    ),
-    (
-        "team.bot_rm",
-        "a team record; its bot starts only through task.start, routines or the room",
     ),
     (
         "team.inbox",
@@ -941,6 +941,8 @@ mod tests {
     #[test]
     fn team_records_that_start_work_later_are_checked_by_their_handlers() {
         for method in [
+            "team.bot_add",
+            "team.bot_rm",
             "team.bot_update",
             "team.project_add",
             "team.project_update",

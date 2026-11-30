@@ -5,11 +5,12 @@ use massorca_core_store::{BotRow, Store, TaskRow, now_ms};
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::codes;
 use massorca_protocol::methods::teams::{
-    BotUpdateParams, TeamDelegateParams, TeamProjectAddParams, TeamProjectUpdateParams,
+    BotAddParams, BotRemoveParams, BotUpdateParams, TeamDelegateParams, TeamProjectAddParams,
+    TeamProjectUpdateParams,
 };
 
 use super::scope_tests::{board, project, run, task};
-use super::task_start::run_scope_tests::{git, repo};
+use super::task_start::run_scope_tests::{agents_over, git, repo};
 use crate::permission::Principal;
 
 fn bot(store: &Store, team: &str, name: &str) -> BotRow {
@@ -212,4 +213,61 @@ fn a_run_delegates_no_child_into_a_project_outside_its_scope() {
     assert_eq!(child.project_id.as_deref(), Some("linked"));
     assert!(!picked);
     assert_eq!(tasks(&store).len(), before, "planning stores nothing");
+}
+
+/// A run adds and removes bots only of a team in its scope: the team starts a bot later in every place it uses
+/// (decision 0191, B1). The owner adds and removes any.
+#[test]
+fn a_run_adds_and_removes_bots_only_of_a_team_in_its_scope() {
+    let store = board();
+    let roots = tempfile::tempdir().unwrap();
+    let agents = agents_over(&store, roots.path());
+    bot(&store, "a", "Mara");
+    let in_folder_b = run("b-lead", "folder-b", "bot-teams", true);
+    let add = |principal: &Principal, team: &str, name: &str| {
+        super::bot::add_bot(
+            &store,
+            principal,
+            BotAddParams {
+                team: team.to_owned(),
+                name: name.to_owned(),
+                job: "writes code".to_owned(),
+                kind: "claude".to_owned(),
+                model: None,
+                effort: None,
+                lead: true,
+                skills: Vec::new(),
+            },
+        )
+    };
+    let remove = |principal: &Principal, team: &str, name: &str| {
+        super::bot::remove_bot(
+            &store,
+            &agents,
+            principal,
+            BotRemoveParams {
+                team: team.to_owned(),
+                bot: name.to_owned(),
+                unassign: false,
+            },
+        )
+    };
+
+    // Team b's folder is the run's own: it adds and removes there.
+    assert!(add(&in_folder_b, "b", "Jun").is_ok());
+    assert!(remove(&in_folder_b, "b", "Jun").is_ok());
+    // Team a runs in its folder and in project app, neither the run's.
+    let added = add(&in_folder_b, "a", "Eve").unwrap_err();
+    assert_eq!(added.code, codes::PERMISSION_RUN_SCOPE, "{}", added.message);
+    let removed = remove(&in_folder_b, "a", "Mara").unwrap_err();
+    assert_eq!(
+        removed.code,
+        codes::PERMISSION_RUN_SCOPE,
+        "{}",
+        removed.message
+    );
+    assert_eq!(store.list_bots("a").unwrap().len(), 1);
+    // The owner is unaffected.
+    assert!(add(&Principal::Owner, "a", "Eve").is_ok());
+    assert!(remove(&Principal::Owner, "a", "Mara").is_ok());
 }

@@ -69,7 +69,11 @@ async fn list(ctx: RequestCtx, params: TeamRef) -> Result<BotList, ErrorBody> {
 }
 
 async fn add(ctx: RequestCtx, params: BotAddParams) -> Result<Bot, ErrorBody> {
-    let bot = blocking(&ctx, move |store, _agents| add_bot(store, params)).await?;
+    let principal = ctx.principal.clone();
+    let bot = blocking(&ctx, move |store, _agents| {
+        add_bot(store, &principal, params)
+    })
+    .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &bot.team_id);
     Ok(bot)
 }
@@ -86,8 +90,11 @@ async fn update(ctx: RequestCtx, params: BotUpdateParams) -> Result<Bot, ErrorBo
 
 /// Removes a bot. The tasks it was linked to keep no bot, and each one is published as changed.
 async fn remove(ctx: RequestCtx, params: BotRemoveParams) -> Result<Bot, ErrorBody> {
-    let (bot, tasks) =
-        blocking(&ctx, move |store, agents| remove_bot(store, agents, params)).await?;
+    let principal = ctx.principal.clone();
+    let (bot, tasks) = blocking(&ctx, move |store, agents| {
+        remove_bot(store, agents, &principal, params)
+    })
+    .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &bot.team_id);
     for id in &tasks {
         publish(&ctx, TOPIC_TASK_CHANGED, id);
@@ -95,8 +102,15 @@ async fn remove(ctx: RequestCtx, params: BotRemoveParams) -> Result<Bot, ErrorBo
     Ok(bot)
 }
 
-fn add_bot(store: &Store, params: BotAddParams) -> Result<Bot, ErrorBody> {
+/// Adds a bot. Its team starts it later in every place it uses, so an agent run adds one only to a team in its scope
+/// (decision 0191, B1).
+pub(super) fn add_bot(
+    store: &Store,
+    principal: &Principal,
+    params: BotAddParams,
+) -> Result<Bot, ErrorBody> {
     let team = selectors::team(store, &params.team)?;
+    super::require_team_in_scope(store, principal, teams::BOT_ADD, &team)?;
     let skills = skill_names(params.skills)?;
     let row = BotRow {
         id: new_id(),
@@ -163,12 +177,15 @@ pub(super) fn update_bot(
 }
 
 /// Refused while the bot owns open tasks, unless `unassign` is given. Returns the bot and the ids of its linked tasks.
-fn remove_bot(
+/// An agent run removes a bot only of a team in its scope, as it adds one (decision 0191, B1).
+pub(super) fn remove_bot(
     store: &Store,
     agents: &Agents,
+    principal: &Principal,
     params: BotRemoveParams,
 ) -> Result<(Bot, Vec<String>), ErrorBody> {
     let team = selectors::team(store, &params.team)?;
+    super::require_team_in_scope(store, principal, teams::BOT_REMOVE, &team)?;
     let row = selectors::bot(store, &team, &params.bot)?;
     let skills = store.bot_skills(&row.id).map_err(store_error)?;
     let linked = store.list_tasks_of_bot(&row.id).map_err(store_error)?;
