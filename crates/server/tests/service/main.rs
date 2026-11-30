@@ -49,6 +49,7 @@ mod project_avatar;
 mod projects;
 mod reconnect;
 mod registries;
+mod run_identity;
 mod secrets;
 mod secrets_hardening;
 mod self_update;
