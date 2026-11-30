@@ -1,0 +1,4 @@
+devices/1
+network/1
+pairing-address/1
+pairing-cancel/1

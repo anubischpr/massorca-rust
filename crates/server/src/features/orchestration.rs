@@ -2,6 +2,8 @@
 //! coordinator terminals bound to them, and the request receipts that resolve a lost mutation response. Apart from the
 //! Bot Teams Board (`task.*`, decision 0072): no Board row is read or written here.
 
+pub(super) mod commands;
+
 use massorca_core_store::{
     OrchestrationChange, OrchestrationOutcome, OrchestrationRequestRow, OrchestrationResetScope,
     OrchestrationRunRow, OrchestrationTaskRow, Store, new_id, now_ms,

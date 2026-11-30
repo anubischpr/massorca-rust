@@ -130,8 +130,10 @@ pub enum UsageStatus {
     NotReported,
     /// The usage cannot be had.
     Unavailable,
-    /// The reading failed; the last value stays.
-    Failed { last: Option<u8> },
+    /// The account has no usable sign-in: track only, named "Claude signed out", and the popover asks it to sign in.
+    SignedOut,
+    /// The reading failed and the service dropped the last values (ACC-15): the error row alone, and a danger dot.
+    Failed,
     /// The service does not report usage (`usage/1`), so it needs a newer MassOrca.
     NeedsNewerService,
 }
@@ -144,13 +146,9 @@ impl UsageStatus {
             Self::Loading => None,
             Self::NotReported => Some("Usage not reported".into()),
             Self::Unavailable => Some("Usage unavailable".into()),
-            Self::Failed {
-                last: Some(percent),
-            } => Some(format!(
-                "Usage could not be read. Last value {percent} percent"
-            )),
-            Self::Failed { last: None } => Some("Usage could not be read".into()),
-            Self::NeedsNewerService => Some("Needs a newer MassOrca".into()),
+            Self::SignedOut => Some("Signed out".into()),
+            Self::Failed => Some("Usage could not be read".into()),
+            Self::NeedsNewerService => Some("Usage unavailable".into()),
         }
     }
 }
@@ -184,14 +182,16 @@ pub struct UsageAccount {
 }
 
 /// One limit window of an account, as the usage popover lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UsageWindowLine {
-    /// The window's name, such as "5-hour" or "Weekly".
+    /// The window's name, such as "5-hour window" or "Weekly window".
     pub title: String,
     /// What the window holds: "62 % used", "1.2 M tokens", or "Not reported".
     pub value: String,
-    /// When the window resets, such as "resets in 2 h"; empty when unknown.
+    /// When the window resets, such as "Resets in 2 h 10 min"; empty when unknown.
     pub resets: String,
+    /// The percentage the vendor recorded, unclamped (above 100 is over the limit); `None` when unknown.
+    pub percent: Option<f32>,
     /// The vendor reports the limit as reached in this window.
     pub limited: bool,
 }
@@ -483,12 +483,12 @@ mod tests {
             Some("Usage unavailable")
         );
         assert_eq!(
-            UsageStatus::Failed { last: Some(62) }.headline().as_deref(),
-            Some("Usage could not be read. Last value 62 percent")
+            UsageStatus::Failed.headline().as_deref(),
+            Some("Usage could not be read")
         );
         assert_eq!(
-            UsageStatus::Failed { last: None }.headline().as_deref(),
-            Some("Usage could not be read")
+            UsageStatus::NeedsNewerService.headline().as_deref(),
+            Some("Usage unavailable")
         );
     }
 }

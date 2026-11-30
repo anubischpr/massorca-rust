@@ -3,6 +3,8 @@
 //! scope, as a secret does. The rules live in `core-agents`; the values are sealed in the vault, and a reader gets the
 //! variable names only. Params that carry values are decoded with redacted errors, and no value is ever logged.
 
+pub(super) mod commands;
+
 use std::sync::Arc;
 
 use massorca_core_agents::{ProviderError, SettingsVault};
