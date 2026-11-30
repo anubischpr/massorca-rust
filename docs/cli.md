@@ -72,6 +72,8 @@ machine.
 | `git rebase-base -w WORKSPACE [--refresh]` | Rebases the workspace's branch onto its base: the branch's recorded base, else the project's, else the repository default, as `workspace create` resolves them. `--refresh` fetches that base's remote-tracking branch first, and a failed fetch refuses the rebase. Prints `rebased; HEAD is ...`, `already up to date`, or the paths of a conflict. A conflict aborts the rebase, leaves the worktree as it was, and exits 1 with `git.conflicts`. Refused with `workspace.dirty` (local changes), `git.detached_head`, `workspace.busy` (a merge or rebase in progress, or a removal), `git.not_a_repository` (a folder), and `workspace.main_worktree` (the main checkout or an in-place workspace). Capability `git-rebase-base/1`, decision 0181. |
 | `git patch <PATH> -w WORKSPACE [--staged \| --head \| --from REV [--to REV]] [--original-path PATH] [--max-bytes N]` | Shows one file's patch for the chosen comparison; by default the unstaged changes. For a submodule it shows the pointer instead of a text patch: the commits the parent records on each side as `Subproject commit OLD..NEW`, and whether the submodule's working tree is dirty when that is known (not for `--staged` or a range). |
 | `git show-file <PATH> -w WORKSPACE [--index \| --rev REV] [--out FILE]` | Shows one file's bytes: the working tree file, or with `--index` its index entry, or with `--rev REV` the file at that revision. Prints its size and, for a previewable image, its type, such as `image/png`; a file over 4 MiB, or a side with no file, is said so. `--out FILE` writes the decoded bytes, and refuses with `git.no_bytes` when there are none (decision 0103). |
+| `file ls [PATH] -w WORKSPACE [--limit N]` | Lists a directory of a git worktree or folder workspace, the root by default, sorted by name: kind, a file's size, and the name, a directory's with a trailing `/`. Entries named `.git` are left out and links are listed, not followed. At most 1000 entries by default (`--limit`, up to 10000); more are said so. Works with --host. Capability `files/1`, decision 0136. |
+| `file cat <PATH> -w WORKSPACE [--offset N] [--length N]` | Prints a workspace file. A whole read stops at 4 MiB: a larger file prints its size and is not read. `--offset` and `--length` read a range of at most 256 KiB. Bytes with a NUL are binary and print a summary; `--json` carries the bytes as `content_base64` and the `binary` flag. A path that is absolute, a drive, UNC or `~` spelling, climbs with `..`, or resolves through a link or junction outside the workspace is refused with `file.outside_workspace`; a `.git` part or a git directory of any name with `file.git_folder`. A service without `files/1` is refused with `service.capability_missing` before anything is sent. Works with --host; decision 0136. |
 | `terminal create <WORKSPACE> [--shell PROGRAM [--arg ARG]...] [--cwd DIR] [--cols N --rows N] [--env KEY=VALUE]... [--title TITLE]` | Starts the default shell, or `--shell` program, in a workspace. Prints the terminal. |
 | `terminal list [--workspace WORKSPACE]` | Lists live and exited terminals, or those of one workspace. |
 | `terminal show <TERMINAL>` | Shows one terminal: id, state, shell, cwd, size and, once exited, how it ended. `path source` names where its PATH came from: `registry` (the machine and user PATH read when it started, see Terminals) or `inherited` (the service's own PATH). An agent run's terminal also shows `git credential guard: on`: git inside it never waits for a credential prompt. |
@@ -547,6 +549,25 @@ The runs of routines and automations in a window of days, on the shared schedule
 Upcoming runs start at the time of the call. A paused routine and a disabled automation have no upcoming runs.
 A host that does not offer `calendar/1` says it is too
 old for the calendar.
+
+### Reviews
+
+The pull or merge request of a workspace's branch, and creating one (decision 0186). The provider is the primary
+remote's host: GitHub (`github.com`) through the host's `gh`, and every other host answers that it is unsupported yet.
+The service runs on the host the workspace is on, so an SSH host uses its own `gh` and login.
+
+| Command | What it does |
+|---|---|
+| `review show [-w <WORKSPACE>]` | Shows the review of the branch: number, title, state (`open`, `draft`, `merged`, `closed`), checks (`failing`, `pending`, `passing`, `none`) and link. Says when the branch has none. |
+| `review can-create [-w <WORKSPACE>]` | Says whether a review can be created now, and what blocks it: detached HEAD, the base branch itself, local changes, no upstream, behind or ahead of the upstream, a base missing on the remote, an existing review, or the provider's tool missing or not logged in. |
+| `review create [-w <WORKSPACE>] --base <BRANCH> --title <TITLE> [--body <TEXT> \| --body-file <FILE>] [--draft]` | Creates the review of the branch into `--base`. `--body-file -` reads the body from standard input. A refusal says why and shows the existing review when there is one. |
+| `review providers [-w <WORKSPACE>]` | Shows, one line per provider, whether the host's `gh` and `glab` are installed (with their version) and signed in, the accounts and hosts they report, and what to do next, such as ``not signed in: run `gh auth login` on this host``. Read-only: it never signs in and never shows a token. With `-w`, that workspace's provider comes first. `--json` prints each provider's `program`, `version`, `signed_in`, `accounts` (with `scopes` when the tool prints them), `diagnostic` and `unparsed_lines`. Works with `--host`. A host too old for `hosted-review-status/1` is refused with `service.capability_missing`. |
+
+The provider's tool is not given a token. `GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN` and the other token variables are
+removed from its environment, so a host that logs in with one of them must run `gh auth login` or `glab auth login`
+on that host. `review providers` runs the tools in the temporary folder with only a short list of system, login-folder
+and proxy variables, and at most once a minute per host (decision 0188); `MASSORCA_GLAB`
+names the `glab` program when it is an absolute path, like `MASSORCA_GH`.
 
 ### Orchestration
 

@@ -1,5 +1,7 @@
 //! `usage.list` and `usage.refresh` (decision 0154, owner ruling of 2026-11-28) on a throwaway profile, from fake logs in
-//! the accounts' folders. No setting gates them; a signed-out account is never read, and a failed read backs off.
+//! the accounts' folders. No setting gates them; a signed-out account is never read, and a failed read backs off. Every
+//! test here holds [`serial`]: the official endpoint tests point `claude` and `codex` at fake origins, which would send
+//! these accounts to them.
 
 use std::fs;
 use std::path::Path;
@@ -19,8 +21,10 @@ use tokio::time::timeout;
 
 use super::common::{REPLY_WAIT, connect, profile, remote_code, start, stop, temp_home};
 
-const CLAUDE: &str = "0195c0de-0000-7000-8000-0000000000c1";
-const CODEX: &str = "0195c0de-0000-7000-8000-0000000000c2";
+pub(super) use super::usage_official::serial;
+
+pub(super) const CLAUDE: &str = "0195c0de-0000-7000-8000-0000000000c1";
+pub(super) const CODEX: &str = "0195c0de-0000-7000-8000-0000000000c2";
 const OTHER: &str = "0195c0de-0000-7000-8000-0000000000c3";
 const MINUTE_MS: i64 = 60_000;
 
@@ -28,7 +32,7 @@ fn insert_account(home: &Path, kind: &str, id: &str, created_at: i64) {
     insert_account_in(home, kind, id, created_at, "signed_in");
 }
 
-fn insert_account_in(home: &Path, kind: &str, id: &str, created_at: i64, state: &str) {
+pub(super) fn insert_account_in(home: &Path, kind: &str, id: &str, created_at: i64, state: &str) {
     let store = Store::open(profile(home, "default").store_path()).unwrap();
     store
         .insert_agent_account(&AgentAccountRow {
@@ -58,7 +62,7 @@ fn write_log(path: &Path, lines: &[serde_json::Value]) {
 }
 
 /// Fake logs: one Claude reply of 150 tokens ten minutes ago, and one Codex record at 40% of its 5-hour limit.
-fn write_fixtures(home: &Path) {
+pub(super) fn write_fixtures(home: &Path) {
     let profile_dir = profile(home, "default").dir().to_path_buf();
     let claude = valid_account_home(&profile_dir, "claude", CLAUDE).unwrap();
     write_log(
@@ -86,7 +90,7 @@ fn write_fixtures(home: &Path) {
     );
 }
 
-async fn call(client: &Client, method: &str, params: &UsageParams) -> UsageList {
+pub(super) async fn call(client: &Client, method: &str, params: &UsageParams) -> UsageList {
     client.call(method, params).await.unwrap()
 }
 
@@ -106,6 +110,7 @@ async fn changed(events: &mut Subscription, id: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn usage_is_on_with_no_setting_and_an_account_without_logs_has_no_data() {
+    let _serial = serial().await;
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
@@ -132,14 +137,17 @@ async fn usage_is_on_with_no_setting_and_an_account_without_logs_has_no_data() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn readings_come_from_the_logs_are_cached_and_announced() {
+    let _serial = serial().await;
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
     let mut events = client.subscribe_events().await.unwrap();
+    // The logs come first: the refresher's first sweep can land at any moment, and an account it sees before its log is
+    // there is cached as no data until the next fetch is due.
+    write_fixtures(home.path());
     insert_account(home.path(), "claude", CLAUDE, 1);
     insert_account(home.path(), "codex", CODEX, 2);
     insert_account(home.path(), "gentle-shell", OTHER, 3);
-    write_fixtures(home.path());
 
     let refreshed = call(&client, usage::REFRESH, &UsageParams::default()).await;
     changed(&mut events, &format!("claude/{CLAUDE}")).await;
@@ -174,6 +182,7 @@ async fn readings_come_from_the_logs_are_cached_and_announced() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_account_the_host_does_not_know_is_refused() {
+    let _serial = serial().await;
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
@@ -201,6 +210,7 @@ async fn an_account_the_host_does_not_know_is_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signed_out_account_is_never_read() {
+    let _serial = serial().await;
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
@@ -225,6 +235,7 @@ async fn a_signed_out_account_is_never_read() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_read_backs_off_and_a_refresh_keeps_to_it() {
+    let _serial = serial().await;
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
@@ -255,11 +266,12 @@ async fn a_failed_read_backs_off_and_a_refresh_keeps_to_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ok_reading_says_when_its_windows_were_read() {
+    let _serial = serial().await;
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
-    insert_account(home.path(), "claude", CLAUDE, 1);
     write_fixtures(home.path());
+    insert_account(home.path(), "claude", CLAUDE, 1);
 
     let refreshed = call(&client, usage::REFRESH, &UsageParams::default()).await;
     let claude = &refreshed.accounts[0];
@@ -271,12 +283,13 @@ async fn an_ok_reading_says_when_its_windows_were_read() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn removing_an_account_drops_its_reading_and_the_service_says_so() {
+    let _serial = serial().await;
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
     let mut events = client.subscribe_events().await.unwrap();
-    insert_account(home.path(), "claude", CLAUDE, 1);
     write_fixtures(home.path());
+    insert_account(home.path(), "claude", CLAUDE, 1);
     call(&client, usage::REFRESH, &UsageParams::default()).await;
     changed(&mut events, &format!("claude/{CLAUDE}")).await;
 

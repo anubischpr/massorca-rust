@@ -262,7 +262,9 @@ returns `fetched_at_ms` when a listing succeeded, and `error` (`cli_missing`, `n
 
 `Agents::with_account_credential(kind, account, url, |checked, credential| ...)` checks `url`, then lends one
 account's access token (from the kind's first required credential file) to a closure in a `Credential`, beside the
-`CheckedUrl`, and returns only the closure's value. No wire method exposes it; the usage feature calls it in process.
+`CheckedUrl`, and returns only the closure's value. No wire method exposes it. Its one production caller is the
+server's usage feature, which reads a signed-in `claude` or `codex` account's official usage endpoint with it before
+the local logs (0154 and 0176, amendments of 2026-11-29).
 
 - Gate: none. Usage is always on for every active agent account (owner ruling of 2026-11-28, 0176 amendment); the
   usage feature bounds the cost with its cache, a one-minute interval, a doubling backoff after errors and no query for
@@ -271,7 +273,11 @@ account's access token (from the kind's first required credential file) to a clo
   reaches the store or the home. `official_origin` is `https://api.anthropic.com` for `claude`, `https://chatgpt.com`
   for `codex`, none otherwise, from code only: never standing kind settings, `*_BASE_URL` or proxy variables. The
   request must not follow redirects or use a proxy. Tests may point a kind at a loopback origin through
-  `vendor_endpoint::test_hooks` (`cfg(test)` or the `test-hooks` feature only).
+  `vendor_endpoint::test_hooks` (`cfg(test)` or the `test-hooks` feature only). In such a build
+  `vendor_endpoint::reachable_origin` and `CheckedUrl::reachable` give only an overridden origin, so a kind with no
+  override is never sent anywhere and no test reaches a real vendor host.
+- Request (usage feature): ureq with `.proxy(None)`, `max_redirects(0)`, `http_status_as_error(false)`, a 10 s limit
+  and a 1 MiB answer; a 3xx, a 429 or any non-2xx is a failure whose reason never holds the token or the body.
 - Checks: those of showing credentials and launch, through the same functions: a known kind, an account row of that
   kind, `usable_account_home` (no link from `<profile>/agents` to the home). The chain is then held (pinned on
   Windows) while the file, a regular file opened without following a link, at most 1 MiB, UTF-8, is read exactly.
@@ -1127,7 +1133,28 @@ breach.
   written through. A state file that cannot be repaired (not a JSON object, over its cap, a link) is left as it is;
   the check reports `needs_sign_in` and a launch is refused with `agent.credentials_invalid` naming the file, so the
   check and the session never disagree. Existing accounts are repaired this way without a new import.
-- Only `claude` declares a rule. Folder trust prompts are out of scope.
+- Only `claude` declares a rule. Folder trust at a session's start is in the next section.
+
+## Folder trust at session start (decision 0099, amended 2026-11-28)
+
+`core-agents::folder_trust`, called by `Agents::start_session_as` under `credentials::lock_homes`, after the run's account
+home is resolved and before the program starts. On an account home of a kind whose `credentials.home_env` is
+`CLAUDE_CONFIG_DIR` (Claude Code: `projects["<folder>"].hasTrustDialogAccepted` in `.claude.json`) or `CODEX_HOME` (Codex:
+`[projects."<folder>"]` with `trust_level = "trusted"` in `config.toml`), the session's exact workspace folder is recorded
+as trusted in that store. Forks and delegated children are included; a resume writes nothing. The session notes
+`Folder trusted for <kind name>`, or `Folder not trusted for <kind name>: <reason>`, and starts anyway. A store that is a
+link, over 64 MiB, does not parse, changed while it was read, or marks the folder otherwise is left as it is.
+
+Two kinds of session stay untrusted. Trusting them needs the owner's decision T1 (`docs/design/pending-owner-review.md`):
+
+- A session with no account. `resolve_home` gives no home to a kind that has never had an account, so the run keeps the
+  vendor's usual home, which is the person's own. Its note is `Folder not trusted for <kind name>: no MassOrca account home`.
+- Every Antigravity session. `kinds/antigravity.json` declares neither `credentials` nor `accounts`, so no account home can
+  exist: an import refuses a kind with no declared files. The store is selected in code by kind id
+  (`folder_trust::Store::of`) and is never written. It is `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json`,
+  the person's own file.
+
+Writing either store would edit the owner's own vendor files, which the ruling of 2026-11-29 forbids under option A of T1.
 
 ## Accounts (decision 0059)
 
