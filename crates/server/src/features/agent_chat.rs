@@ -6,6 +6,8 @@
 //! The methods are registered under `agent-chat/1`, which the service offers now that it serves every one of them
 //! (D11).
 
+pub(super) mod commands;
+
 use massorca_core_agents::{AgentError, Agents, Change, ChatOpened};
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{AgentSession, AgentSessionRef};

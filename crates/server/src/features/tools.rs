@@ -1,6 +1,8 @@
 //! `service.tools` (capability `service-tools/1`, decision 0116): the developer tools on this service's host. Detection runs
 //! where the service runs, never on the client, and its answer is kept until a request asks for a refresh.
 
+pub(super) mod commands;
+
 use std::sync::Arc;
 use std::time::Duration;
 

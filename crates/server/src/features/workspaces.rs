@@ -5,6 +5,8 @@
 //! archive script in the worktree first (decision 0095). With `with_children`, the workspaces of delegated children are
 //! removed first, each the same way (decision 0110).
 
+pub(super) mod commands;
+
 use std::sync::Arc;
 
 use massorca_protocol::methods::events::{
