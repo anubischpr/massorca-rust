@@ -1,4 +1,5 @@
-//! `massorca review ...`: the pull or merge request of a workspace's branch, its checks, and creating one (decision 0186).
+//! `massorca review ...`: the pull or merge request of a workspace's branch, its checks, and creating one (decision 0186),
+//! and the sign-in status of the host's provider tools (decision 0188).
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -9,7 +10,9 @@ use massorca_protocol::methods::git::remotes::Provider;
 use massorca_protocol::methods::hosted_review::{
     HostedReview, HostedReviewBlockedReason, HostedReviewChecks, HostedReviewCreateParams,
     HostedReviewCreated, HostedReviewCreationEligibility, HostedReviewForBranch,
-    HostedReviewLookup, HostedReviewState, HostedReviewWorkspaceParams,
+    HostedReviewLookup, HostedReviewProgram, HostedReviewProviderStatusList,
+    HostedReviewProviderStatusParams, HostedReviewSignedIn, HostedReviewState,
+    HostedReviewWorkspaceParams,
 };
 
 use crate::connect::connect;
@@ -26,6 +29,16 @@ pub enum ReviewCommand {
     Create(CreateArgs),
     /// Shows whether a pull or merge request can be created from the workspace's branch, and what blocks it.
     CanCreate(WorkspaceArgs),
+    /// Shows whether this host's gh and glab are installed and signed in, one line per provider. Read-only: it never
+    /// signs in. With --workspace, that workspace's provider comes first. Works with --host.
+    Providers(ProvidersArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProvidersArgs {
+    /// Workspace id, name or path whose provider is listed first.
+    #[arg(short = 'w', long = "workspace")]
+    pub workspace: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -69,7 +82,59 @@ pub async fn execute(
         ReviewCommand::Show(args) => show(&client, args, output).await,
         ReviewCommand::Create(args) => create(&client, args, output).await,
         ReviewCommand::CanCreate(args) => can_create(&client, args, output).await,
+        ReviewCommand::Providers(args) => providers(&client, args, output).await,
     }
+}
+
+async fn providers(client: &Client, args: ProvidersArgs, output: Output) -> Result<(), CliError> {
+    let params = HostedReviewProviderStatusParams {
+        workspace: args
+            .workspace
+            .as_deref()
+            .map(cwd_path::selector)
+            .transpose()?,
+    };
+    let list = client.hosted_review_provider_status(&params).await?;
+    output.success(&list, &provider_lines(&list));
+    Ok(())
+}
+
+/// One line per provider: its name, whether it is signed in, the tool and its version, the accounts, the diagnostic.
+fn provider_lines(list: &HostedReviewProviderStatusList) -> Vec<String> {
+    list.providers
+        .iter()
+        .map(|row| {
+            let tool = match row.provider {
+                Provider::Gitlab => "glab",
+                _ => "gh",
+            };
+            let program = match (row.program, &row.version) {
+                (HostedReviewProgram::Found, Some(version)) => format!("{tool} {version}"),
+                (HostedReviewProgram::Found, None) => format!("{tool} found"),
+                (HostedReviewProgram::Missing, _) => format!("{tool} missing"),
+                (HostedReviewProgram::Unknown, _) => format!("{tool} unknown"),
+            };
+            let signed_in = match row.signed_in {
+                HostedReviewSignedIn::Yes => "signed in",
+                HostedReviewSignedIn::No => "not signed in",
+                HostedReviewSignedIn::Unknown => "sign-in unknown",
+            };
+            let accounts: Vec<String> = row
+                .accounts
+                .iter()
+                .map(|account| match &account.account {
+                    Some(name) => format!("{name}@{}", account.host),
+                    None => account.host.clone(),
+                })
+                .collect();
+            let mut line = format!("{}  {signed_in}  {program}", provider_name(row.provider));
+            if !accounts.is_empty() {
+                line.push_str(&format!("  {}", accounts.join(", ")));
+            }
+            line.push_str(&format!("  - {}", row.diagnostic));
+            line
+        })
+        .collect()
 }
 
 async fn show(client: &Client, args: WorkspaceArgs, output: Output) -> Result<(), CliError> {

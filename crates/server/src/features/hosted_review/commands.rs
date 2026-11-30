@@ -1,4 +1,5 @@
-//! The hosted review commands (decision 0186): one per `hosted-review/1` method. Ids are the CLI paths.
+//! The hosted review commands (decisions 0186 and 0188): one per `hosted-review/1` and `hosted-review-status/1` method.
+//! Ids are the CLI paths.
 
 use serde_json::{Value, json};
 
@@ -33,6 +34,15 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             "Show whether a pull or merge request can be created from a workspace's branch",
             "hosted_review.creation_eligibility",
             workspace_args(json!({})),
+        ),
+        command(
+            "review.providers",
+            "Show whether this host's gh and glab are installed and signed in",
+            "hosted_review.provider_status",
+            json!({
+                "type": "object",
+                "properties": { "workspace": { "type": "string" } }
+            }),
         ),
     ]
 }
