@@ -21,6 +21,9 @@ use massorca_protocol::methods::chat;
 use massorca_protocol::methods::commands::{self, CommandTable};
 use massorca_protocol::methods::config::{self, ConfigKey, ConfigList, ConfigSet, ConfigValue};
 use massorca_protocol::methods::events;
+use massorca_protocol::methods::history::{
+    self, HistoryList, HistoryListParams, HistoryShow, HistoryShowParams,
+};
 use massorca_protocol::methods::host::{self, HostMemory, HostPorts};
 use massorca_protocol::methods::projects::{
     self, Project, ProjectAddParams, ProjectList, ProjectRef,
@@ -121,6 +124,33 @@ impl Client {
             usage::REFRESH,
         )?;
         self.call(usage::REFRESH, params).await
+    }
+
+    /// `history.list`: the Claude Code and Codex conversations this host kept, newest first (capability `history/1`,
+    /// decision 0157). Refused before anything is sent to a service that does not offer the capability.
+    pub async fn history_list(
+        &self,
+        params: &HistoryListParams,
+    ) -> Result<HistoryList, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::HISTORY),
+            capabilities::HISTORY,
+            history::LIST,
+        )?;
+        self.call(history::LIST, params).await
+    }
+
+    /// `history.show`: one page of a conversation's messages (capability `history/1`, decision 0157).
+    pub async fn history_show(
+        &self,
+        params: &HistoryShowParams,
+    ) -> Result<HistoryShow, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::HISTORY),
+            capabilities::HISTORY,
+            history::SHOW,
+        )?;
+        self.call(history::SHOW, params).await
     }
 
     /// `events.subscribe`: the change events the service publishes.
