@@ -55,6 +55,7 @@ Inventory IDs: D-AG-03 (Conversation composer), D-AG-01 (start page composer), M
 
 - **Send keys.** Enter sends (or queues while the agent is busy; while the host cannot be reached, Send is disabled and the message stays in the composer, never queued); Shift+Enter inserts a new line. `Mod+Enter` also sends. A setting "Enter inserts a new line" swaps them so that only `Mod+Enter` sends. While an IME composition is active, Enter never sends.
 - **Stop.** The Stop button stops the run. With the text area empty and an agent running, Escape shows a hint "Press Escape again to stop" for 3 seconds; a second press stops. This avoids accidental interrupts.
+- **No key hint row (A108, owner 2026-11-29).** No composer shows a row of key hints under it: not the start page, not a session. Nothing replaces it inside the composer; the placeholder already names `@` and `/`. The keys are listed in the Keyboard shortcuts popover, opened from the status bar or with `Mod+/` (ShortcutList.md).
 - **Mentions and commands.** `@` opens the mention menu (X-CH-09, A107): agents, files and sessions (Conference room: bots, teams and files); a pick becomes an inline chip with its icon. See "Mention menu and mention chips". `/` at the start of a line opens the command menu. Menus are Popovers anchored to the caret; Up and Down choose, Enter accepts, Escape closes.
 - **History.** Up in an empty Composer restores the last sent message; Down moves forward.
 - **Attachments.** Paste (images and files), drag and drop, the `+` menu. Files over the size limit are refused with an inline line, not a toast. Dropped files from a remote host path are referenced, not uploaded, when the session runs on that host.
@@ -82,6 +83,7 @@ Typing `@` opens a menu of things the message can point at. A pick becomes a chi
 | Conference room, Tasks (Bot Teams) | Bots, Teams, Files |
 
 - Agents: the agent kinds that can run on the composer's host with a usable sign-in, in the Model picker's order. All of them with an empty query.
+- What ships first: Agents and Sessions (and Bots and Teams in the Conference room) come from lists the host already has; Sessions are filtered on the client, because the session list has no search. Files appears only when the host gains a workspace file list or search method; until then the section is absent, never an empty or disabled section.
 - Files: files of the composer's workspace (session) or of the project and worktree chosen in the placement bar (start page). With an empty query: files open in the Work panel, then recently changed files; at most 5. While the file list loads, two Skeleton rows.
 - Sessions: sessions of the same project, newest activity first, without the current session; at most 5.
 - Bots and Teams: as before (Conference room spec). Each shows at most 5.
@@ -118,7 +120,7 @@ Typing `@` opens a menu of things the message can point at. A pick becomes a chi
 
 **Accessibility.** The menu is a listbox named "Mention" with one group per section, named by its header; the text area points to it with `aria-activedescendant` while it is open. A chip is read as its name and kind: "Claude, agent", "Composer.md, file", "Fix the build, session". Accepting announces "Mentioned Claude".
 
-**What a mention does.** The design fixes the menu and the chip. What the core sends for a chip, and what an agent mention asks of that agent, are the core's (open point below).
+**What a mention sends.** A file chip becomes an attachment, which the agent kind's template writes as `@path`. An agent chip and a session chip are sent as readable text in the message, "@antigravity" or "@Fix the build", so the receiving agent can act on it; a mention starts nothing by itself. The chip's tooltip says so: agent "Antigravity, agent. Sent as @antigravity in your message; it does not start a session.", session "Fix the build, session. Sent as @Fix the build in your message."; a file chip's tooltip is its path. The owner's example reads as written: "use @antigravity in a child session to explore the file list" asks the receiving agent to do that.
 
 ## GPUI notes
 
@@ -157,7 +159,7 @@ Typing `@` opens a menu of things the message can point at. A pick becomes a chi
 Token gaps: none. The text area limits are `size.composer.min-height` and `size.composer.max-height`; the Send button diameter is `size.control.default`.
 
 Open points:
-- Mentions (A107): what the core sends for a chip (a reference with the item's id, or text), and what an agent mention asks of that agent (a question to another agent, or a delegation), are not decided. The design draws only the menu and the chip.
+- Mentions (A107): an agent or session chip is readable text for now. If the core later gives a mention a meaning of its own (a delegation, a reference with the item's id), the chip and its tooltip change; the menu does not.
 - Escape twice to stop is a proposal; the owner has not set an interrupt key.
 - Large pastes (over 2,000 characters) could become an attachment chip; not designed.
 - Resolved (consistency pass, 2026-11-13): access is its own chip in the bottom row (A33), not only inside the Model picker; the "Chat | Terminal" switch survives in the bottom row of composers with placement (A30, A32).
