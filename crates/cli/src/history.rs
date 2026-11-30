@@ -197,8 +197,9 @@ mod tests {
         };
         let lines = show_lines(&shown);
         assert_eq!(lines[0], "untitled (claude/default/s1, 5 messages)");
-        assert_eq!(lines[2], "first");
-        assert_eq!(lines[3], "second");
+        assert_eq!(lines[2], "user");
+        assert_eq!(lines[3], "first");
+        assert_eq!(lines[4], "second");
         assert_eq!(
             lines.last().unwrap(),
             "more messages: massorca history show claude/default/s1 --offset 1"
