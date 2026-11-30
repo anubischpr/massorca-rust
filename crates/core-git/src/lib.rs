@@ -13,8 +13,6 @@ mod config;
 mod diff;
 mod error;
 mod file_content;
-#[cfg(windows)]
-mod file_handle_path;
 mod git;
 mod index;
 mod info_exclude;
