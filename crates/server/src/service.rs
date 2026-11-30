@@ -130,6 +130,13 @@ pub(crate) struct HistoryOptions {
     pub(crate) codex_home: Option<PathBuf>,
 }
 
+/// The folders a start reads on the user's behalf: skill discovery's and the history readers'.
+#[derive(Debug, Clone, Default)]
+struct HomeOptions {
+    discovery: DiscoveryOptions,
+    history: HistoryOptions,
+}
+
 impl HistoryOptions {
     /// `codex_home` from `CODEX_HOME`.
     #[must_use]
@@ -163,8 +170,10 @@ impl Service {
             config,
             NetworkConfig::default(),
             vault_options,
-            discovery,
-            HistoryOptions::from_env(),
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::from_env(),
+            },
             None,
             self_update,
         )
@@ -190,8 +199,10 @@ impl Service {
             config,
             network,
             vault,
-            discovery,
-            HistoryOptions::default(),
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::default(),
+            },
             None,
             SelfUpdateOptions::from_env(),
         )
@@ -208,8 +219,10 @@ impl Service {
             config,
             NetworkConfig::default(),
             vault,
-            discovery,
-            HistoryOptions::from_env(),
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::from_env(),
+            },
             None,
             self_update,
         )
@@ -226,8 +239,7 @@ impl Service {
             config,
             network,
             vault,
-            DiscoveryOptions::default(),
-            HistoryOptions::default(),
+            HomeOptions::default(),
             None,
             SelfUpdateOptions::from_env(),
         )
@@ -244,8 +256,10 @@ impl Service {
             config,
             network,
             vault,
-            discovery,
-            HistoryOptions::from_env(),
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::from_env(),
+            },
             None,
             SelfUpdateOptions::from_env(),
         )
@@ -265,8 +279,10 @@ impl Service {
             config,
             network,
             vault,
-            discovery,
-            HistoryOptions::from_env(),
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::from_env(),
+            },
             Some(checked),
             SelfUpdateOptions::from_env(),
         )
@@ -283,8 +299,10 @@ impl Service {
             config,
             NetworkConfig::default(),
             vault,
-            discovery,
-            HistoryOptions::from_env(),
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::from_env(),
+            },
             None,
             Some(avatar),
             SelfUpdateOptions::from_env(),
@@ -296,8 +314,7 @@ impl Service {
         config: ServiceConfig,
         network: NetworkConfig,
         vault_options: VaultOptions,
-        discovery_options: DiscoveryOptions,
-        history_options: HistoryOptions,
+        homes: HomeOptions,
         checked: Option<RootAccess>,
         self_update: SelfUpdateOptions,
     ) -> Result<RunningService, ServiceError> {
@@ -305,8 +322,7 @@ impl Service {
             config,
             network,
             vault_options,
-            discovery_options,
-            history_options,
+            homes,
             checked,
             None,
             self_update,
@@ -318,13 +334,16 @@ impl Service {
         config: ServiceConfig,
         network: NetworkConfig,
         vault_options: VaultOptions,
-        discovery_options: DiscoveryOptions,
-        history_options: HistoryOptions,
+        homes: HomeOptions,
         checked: Option<RootAccess>,
         avatar: Option<Arc<dyn AvatarTransport>>,
         self_update: SelfUpdateOptions,
     ) -> Result<RunningService, ServiceError> {
         let mut timings = StartTimings::new();
+        let HomeOptions {
+            discovery: discovery_options,
+            history: history_options,
+        } = homes;
         let ServiceConfig {
             profile,
             server_name,
