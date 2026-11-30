@@ -16,3 +16,9 @@ mod teams;
 
 #[path = "run_scope_live/automations.rs"]
 mod automations;
+
+#[path = "run_scope_live/orchestration.rs"]
+mod orchestration;
+
+#[path = "run_scope_live/mentions.rs"]
+mod mentions;
