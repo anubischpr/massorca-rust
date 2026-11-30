@@ -6,6 +6,7 @@
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{AgentDelegated, AgentSession, PackageState};
+use massorca_ui::components::picker::PickerEvent;
 use massorca_ui::components::text_field::TextField;
 
 use super::delegate::DelegateForm;
@@ -268,6 +269,34 @@ fn a_picked_current_worktree_is_sent_without_a_name(cx: &mut TestAppContext) {
     type_into(&rig, cx, |form| &form.name, "docs");
     rig.shell
         .update(cx, |shell, cx| shell.set_delegate_same_workspace(true, cx));
+    click(cx, "dialog-action");
+
+    let Some(Command::Delegate { params, .. }) = rig.script.next() else {
+        panic!("an agent.delegate call was expected");
+    };
+    assert_eq!(
+        (params.same_workspace, params.read_only, params.name),
+        (true, false, None)
+    );
+}
+
+#[gpui::test]
+fn choosing_this_worktree_in_the_placement_picker_sends_the_pick(cx: &mut TestAppContext) {
+    let (mut rig, cx) = with_running_session(cx);
+    open_form(&rig, cx);
+    declare(&rig, cx, writing(WritingChild::OwnWorktree));
+    type_prompt(&rig, cx, "Fix the parser");
+    let placement = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .delegate
+            .as_ref()
+            .expect("the form is open")
+            .placement
+            .clone()
+    });
+    placement.update(cx, |_, cx| {
+        cx.emit(PickerEvent::Chosen("current-worktree".into()))
+    });
     click(cx, "dialog-action");
 
     let Some(Command::Delegate { params, .. }) = rig.script.next() else {
