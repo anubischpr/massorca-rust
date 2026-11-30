@@ -57,7 +57,7 @@ actions!(
     ]
 );
 
-const KEY_CONTEXT: &str = "TextArea";
+pub(crate) const KEY_CONTEXT: &str = "TextArea";
 
 /// Binds the text area keys under its key context; apps call this once at startup.
 pub fn bind_keys(cx: &mut App) {

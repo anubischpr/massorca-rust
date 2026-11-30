@@ -628,7 +628,7 @@ actions!(
     ]
 );
 
-const KEY_CONTEXT: &str = "TextField";
+pub(crate) const KEY_CONTEXT: &str = "TextField";
 const FIELD_GROUP: &str = "text-field";
 
 /// Binds the text field keys under its key context; apps call this once at startup.

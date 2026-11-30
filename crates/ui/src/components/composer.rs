@@ -33,7 +33,7 @@ use self::policy::{
 
 actions!(composer, [OpenModelPicker]);
 
-const KEY_CONTEXT: &str = "Composer";
+pub(crate) const KEY_CONTEXT: &str = "Composer";
 const PLACEHOLDER: &str = "Ask anything, @ to mention files, / for commands";
 const HINT_DURATION: Duration = Duration::from_secs(3);
 

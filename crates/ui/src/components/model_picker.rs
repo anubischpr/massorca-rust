@@ -6,7 +6,7 @@
 pub mod state;
 
 mod columns;
-mod reasoning_slider;
+pub(crate) mod reasoning_slider;
 
 pub use reasoning_slider::AgentBrand;
 pub use state::{
@@ -50,7 +50,7 @@ actions!(
     ]
 );
 
-const KEY_CONTEXT: &str = "ModelPicker";
+pub(crate) const KEY_CONTEXT: &str = "ModelPicker";
 /// Shown in the chip and the popover while no agent is installed.
 const NO_AGENTS: &str = "No agents installed";
 
