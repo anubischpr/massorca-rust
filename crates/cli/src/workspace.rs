@@ -53,7 +53,7 @@ pub async fn execute(
                         .as_deref()
                         .map(|text| paths.selector(text))
                         .transpose()?,
-                    include_archived: false,
+                    include_archived: args.archived,
                 })
                 .await?;
             let mut lines = if list.workspaces.is_empty() {
@@ -67,6 +67,42 @@ pub async fn execute(
                     .map(workspace_text::unregistered_line),
             );
             output.success(&list, &lines);
+        }
+        WorkspaceCommand::Archive { workspace } => {
+            let archived = client
+                .workspace_archive(&WorkspaceRef {
+                    workspace: paths.selector(&workspace)?,
+                })
+                .await?;
+            let line = workspace_text::workspace_line(&archived, "archived");
+            output.success(&archived, &[line]);
+        }
+        WorkspaceCommand::Unarchive { workspace } => {
+            let unarchived = client
+                .workspace_unarchive(&WorkspaceRef {
+                    workspace: paths.selector(&workspace)?,
+                })
+                .await?;
+            let line = workspace_text::workspace_line(&unarchived, "unarchived");
+            output.success(&unarchived, &[line]);
+        }
+        WorkspaceCommand::Pin { workspace } => {
+            let pinned = client
+                .workspace_pin(&WorkspaceRef {
+                    workspace: paths.selector(&workspace)?,
+                })
+                .await?;
+            let line = workspace_text::workspace_line(&pinned, "pinned");
+            output.success(&pinned, &[line]);
+        }
+        WorkspaceCommand::Unpin { workspace } => {
+            let unpinned = client
+                .workspace_unpin(&WorkspaceRef {
+                    workspace: paths.selector(&workspace)?,
+                })
+                .await?;
+            let line = workspace_text::workspace_line(&unpinned, "unpinned");
+            output.success(&unpinned, &[line]);
         }
         WorkspaceCommand::Show { workspace } => {
             let workspace = paths.selector(&workspace)?;
