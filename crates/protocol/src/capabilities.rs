@@ -103,6 +103,8 @@ pub const GIT_REMOTE_IDENTITY: &str = "git-remote-identity/1";
 pub const GIT_REBASE_BASE: &str = "git-rebase-base/1";
 /// The hosted review methods (`hosted_review.*`): a branch's pull or merge request, creating one, and whether one can be created (decision 0186).
 pub const HOSTED_REVIEW: &str = "hosted-review/1";
+/// `hosted_review.provider_status`: the sign-in status of the host's `gh` and `glab`, read-only (decision 0188).
+pub const HOSTED_REVIEW_STATUS: &str = "hosted-review-status/1";
 /// The secret vault (`secret.*`, decision 0071).
 pub const SECRETS: &str = "secrets/1";
 /// Bot Teams methods (`team.*`, `task.*`) and the `team.changed` and `task.changed` topics (decision 0072).
