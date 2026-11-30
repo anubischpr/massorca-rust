@@ -74,12 +74,17 @@ Option B, a run as another OS user or in a sandbox, is not built. It is an owner
   - The run guard in dispatch. Every request of a run is checked by every place its params name (`session`,
     `parent`, `child`, `task`, `terminal`, `workspace`, `workspace_id` or `project`), not only the first. A scoped
     method whose request names no place, or a place that does not resolve, fails closed; so does an extension's
-    method that names none. It refuses the host-wide methods of D3. It lets a run
+    method that names none. A read (`read` permission) that names no place passes, so a run's lists keep working;
+    a read that names one is scoped like any other request. Every core method, reads included, is classified, and a
+    lib test fails on one that is not. It refuses the host-wide methods of D3. It lets a run
     write into a terminal (`terminal.input`, `terminal.attach`) only when an agent run started that terminal, never the
     owner's own shell. A lib test lists every core method at `workspace` permission or above and fails when one is
     neither scoped, refused nor open with a stated reason.
   - Handlers, where the place is read from a record or work starts later with the owner's handle: automations by
-    their project; `task.start` by the task's linked project or team folder, before its worktree is made; routines
+    their project; `task.start`, `done`, `reopen`, `rm`, `stop` and `update` allow a Board task when its team folder is
+    the run's own workspace, its linked project is the run's project, or the run is itself the session of a task of
+    the same team (a coordinator bot managing its board, tasks that never started included), before anything changes;
+    routines
     (`add`, `update`, `resume`, `run`) and a person's line in `team.room_post`, which the router or timer acts on later,
     by every place the team uses; `team.delegate` stays in the run's own team and session, since a child filed in
     another team runs in that team's folder; orchestration binds only a terminal in scope.
@@ -90,10 +95,10 @@ Option B, a run as another OS user or in a sandbox, is not built. It is an owner
   host-admin: `SecretGrant::Withhold` for every start, resume, fork, delegation, chat start, task start or routine made
   by a Run principal. A run never asks for a bypass permission mode (decision 0083, R1, as delegation already refuses
   it): not on `agent.start`, `resume`, `fork`, `set_mode`, `agent.chat.start` or a startup agent, and never
-  `team.create` or `team.update` with full access. Nor around `permission_mode`: a run's own launch arguments may
-  not carry any flag of its kind's declared modes, any flag of a bypass mode any kind declares, or a vendor's known
-  bypass flag (`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, `--yolo`), matched by
-  flag name, so `--flag=value` counts too. A mode the service derives from the owner's own settings, such as a
+  `team.create` or `team.update` with full access. Nor around `permission_mode`: a run passes no launch arguments of
+  its own at all (`AgentStartParams.args`, what follows `--`), since any of them could pick a model, an effort or a
+  mode. It chooses those through the typed `--model`, `--effort` and `--permission-mode` (`permission_mode`), which
+  are checked; the refusal (`request.invalid_params`) says so. The owner's arguments are unchanged. A mode the service derives from the owner's own settings, such as a
   full-access team the owner made, is not the run's request and stays.
 - D7 Delegate token. `agent.delegate` over a run's connection must carry the parent run's token
   (`agent.delegate_token_required` otherwise); core-agents then checks that it is the parent's (decision
@@ -122,6 +127,13 @@ Named gaps, each a follow-up row:
   change those of any team or Run. Nothing they hold starts work without passing the checks above.
 - G-a (fixed, 2026-11-30) The run guard failed open on a missing or unresolved place and read only the first place
   key, so a raw client could name its own session on another method. It now fails closed and checks every key.
+- G-d What a run's lists show. With no place named, these reads return the same as for the owner:
+  `agent.list` every session of every project, `workspace.list` every workspace with the unregistered worktrees,
+  `project.list` every listed project, `task.list` the tasks of the team named, any team, `team.show` any team,
+  `secret.status` the vault's protection, state and count, and `secret.list` the names (never values) in the scope
+  named, any scope. `secret.requests` alone is narrowed: a run sees its own requests, never a value. So `agent.list`,
+  `workspace.list`, `project.list`, `task.list` and `team.show` show a run items outside its scope; they are not
+  filtered, and this is a known gap.
 - G-b (follow-up PR next) `agent.start --env` values are not checked for a run.
 - G-c (follow-up PR next) `team.bot_update` and `team.project_add` are open to a run.
 
