@@ -7,13 +7,13 @@ Status: measured 2026-11-30 on commit `10e8bb9aa` (`origin/main`), against the 5
 | | Features | Done % | Done or in review % | Weighted % | Done incl. built replacements % |
 |---|---|---|---|---|---|
 | Whole inventory | 545 | 25.9% | 25.9% | 39.4% | 29.2% |
-| [First version](first-version.md) | 190 | 62.0% | 62.0% | 77.5% | 65.2% |
+| [First version](first-version.md) | 192 | 61.3% | 61.3% | 76.6% | 64.6% |
 
 Percentages exclude features marked `changed` or `dropped` from the denominator. **Weighted %** counts `done` as 1 and `partial` as 0.5. **Done or in review %** adds features held only in an open pull request. **Done incl. built replacements %** also counts as done the `changed` features whose replacement design is built on `main` (23 overall, 16 in the first version; detected from the row note, which says "built" and not "not built" or "in review").
 
 Reading these numbers: the reviewers were strict. A feature whose main path works but misses one rule (an icon, a setup script, a phone surface) is `partial`, not `done`; read the note. This measurement does not count open pull requests: every feature is judged only on `main`, so the `in review` column is empty and **Done or in review %** equals **Done %**.
 
-Since `f4943417`, 59 merged pull requests (merge-train members counted one by one) added remote dialling through an SSH route (REM-05, REM-19), host ports and forwards from the CLI (REM-17; REM-16 partial), server self-update on Linux hosts (SRV-21, PLAT-26), automation runs, owners and team messages (AUTO-02, 04, 06, 08, 13, 28, 30), orchestration runs (CLI-12), standing agent settings (AG-11, CUS-04), model lists (AG-23), skills (SKL-03, 13, 30), Codex usage rings (ACC-10, ACC-15) and in-project worktrees (decision 0183; WS-12 note rewritten). Usage: the official usage endpoint reader is not built and Claude logs carry no limit percentage, so ACC-09 stays `partial`; no usage row is `done` on the strength of #484 or #517. Two rows went back from `done` to `partial` because a gap their own note listed is still open (AG-26) or a later decision moved part of their scope (CLI-14, decision 0190). PLAT-08 no longer asks for a program probe of Bitbucket, Azure DevOps or Gitea, which the old app never had; their sign-in status is the new later row PLAT-31. Two more later rows record the owner's findings of 2026-11-29: the composer @ mention menu (AG-37, ruling A107) and own item icons (SKL-45, ruling A110); whether they join the first version is for the owner. The shortcut list (A108) and one component per operation (A109) are notes on SET-11 and PLAT-30. The cut stays at `10e8bb9aa`: #485, #497, #506 and #521 merged afterwards and are not counted, except that evidence paths moved by #485 point to the new per-feature files. Row claims from merged pull requests and from other sessions were checked against the code; the pull request description lists each rejected claim with its reason.
+Since `f4943417`, 59 merged pull requests (merge-train members counted one by one) added remote dialling through an SSH route (REM-05, REM-19), host ports and forwards from the CLI (REM-17; REM-16 partial), server self-update on Linux hosts (SRV-21, PLAT-26), automation runs, owners and team messages (AUTO-02, 04, 06, 08, 13, 28, 30), orchestration runs (CLI-12), standing agent settings (AG-11, CUS-04), model lists (AG-23), skills (SKL-03, 13, 30), Codex usage rings (ACC-10, ACC-15) and in-project worktrees (decision 0183; WS-12 note rewritten). Usage: the official usage endpoint reader is not built and Claude logs carry no limit percentage, so ACC-09 stays `partial`; no usage row is `done` on the strength of #484 or #517. Two rows went back from `done` to `partial` because a gap their own note listed is still open (AG-26) or a later decision moved part of their scope (CLI-14, decision 0190). PLAT-08 no longer asks for a program probe of Bitbucket, Azure DevOps or Gitea, which the old app never had; their sign-in status is the new later row PLAT-31. Two more rows record the owner's findings of 2026-11-29: the composer @ mention menu (AG-37, ruling A107) and own item icons (SKL-45, ruling A110). Both joined the first version on 2026-11-30 because the owner asked for them directly. Both are `not started`, so the first-version denominator grew from 171 to 173 features in scope and the first-version figures fell slightly (62.0% to 61.3% done, 77.5% to 76.6% weighted): the drop is the larger scope, not lost progress. Statuses are still those of the `10e8bb9aa` cut. The shortcut list (A108) and one component per operation (A109) are notes on SET-11 and PLAT-30. The cut stays at `10e8bb9aa`: #485, #497, #506 and #521 merged afterwards and are not counted, except that evidence paths moved by #485 point to the new per-feature files. Row claims from merged pull requests and from other sessions were checked against the code; the pull request description lists each rejected claim with its reason.
 ## Changed since f4943417
 
 The previous measurement was taken on commit `f4943417`. Same method, same reviewers' rules; every status change below was checked against the code on `10e8bb9aa`.
@@ -23,12 +23,12 @@ Rows added to the inventory since `f4943417`: AG-37, SKL-45, PLAT-31. Each colum
 | Scope | Done % (f4943417) | Done % (10e8bb9aa) | Done or in review % (f4943417) | Done or in review % (10e8bb9aa) | Weighted % (f4943417) | Weighted % (10e8bb9aa) |
 |---|---|---|---|---|---|---|
 | Whole inventory | 19.8% | 25.9% | 19.8% | 25.9% | 34.0% | 39.4% |
-| First version | 49.7% | 62.0% | 49.7% | 62.0% | 68.7% | 77.5% |
+| First version | 49.7% | 61.3% | 49.7% | 61.3% | 68.7% | 76.6% |
 | M1 | 58.3% | 70.0% | 58.3% | 70.0% | 79.2% | 85.0% |
 | M2 | 85.7% | 85.7% | 85.7% | 85.7% | 92.9% | 92.9% |
-| M3 | 43.1% | 63.1% | 43.1% | 63.1% | 63.8% | 80.0% |
-| M4 | 16.0% | 20.0% | 16.0% | 20.0% | 36.0% | 40.0% |
-| M6 | 4.0% | 7.0% | 4.0% | 7.0% | 15.6% | 19.4% |
+| M3 | 43.1% | 62.1% | 43.1% | 62.1% | 63.8% | 78.8% |
+| M4 | 16.0% | 19.2% | 16.0% | 19.2% | 36.0% | 38.5% |
+| M6 | 4.0% | 7.1% | 4.0% | 7.1% | 15.6% | 19.5% |
 
 50 features changed status:
 
@@ -56,7 +56,7 @@ Rows added to the inventory since `f4943417`: AG-37, SKL-45, PLAT-31. Each colum
 | Scope | Features | Done | Partial | In review | Not started | Changed | Dropped | Done % | Done or in review % | Weighted % |
 |---|---|---|---|---|---|---|---|---|---|---|
 | Whole inventory | 545 | 129 | 134 | 0 | 235 | 38 | 9 | 25.9% | 25.9% | 39.4% |
-| First version | 190 | 106 | 53 | 0 | 12 | 17 | 2 | 62.0% | 62.0% | 77.5% |
+| First version | 192 | 106 | 53 | 0 | 14 | 17 | 2 | 61.3% | 61.3% | 76.6% |
 
 ### Per inventory area
 
@@ -90,10 +90,10 @@ Milestones as defined in `docs/WORKING-RULES.md`. M1 to M5 hold first-version fe
 |---|---|---|---|---|---|---|---|---|---|---|
 | M1 Core and CLI: workspaces, terminals, git | 66 | 42 | 18 | 0 | 0 | 6 | 0 | 70.0% | 70.0% | 85.0% |
 | M2 Headless server driven by the CLI | 25 | 18 | 3 | 0 | 0 | 4 | 0 | 85.7% | 85.7% | 92.9% |
-| M3 Agents, status, delegation, credentials | 74 | 41 | 22 | 0 | 2 | 7 | 2 | 63.1% | 63.1% | 80.0% |
-| M4 Desktop app, first-version scope | 25 | 5 | 10 | 0 | 10 | 0 | 0 | 20.0% | 20.0% | 40.0% |
+| M3 Agents, status, delegation, credentials | 75 | 41 | 22 | 0 | 3 | 7 | 2 | 62.1% | 62.1% | 78.8% |
+| M4 Desktop app, first-version scope | 26 | 5 | 10 | 0 | 11 | 0 | 0 | 19.2% | 19.2% | 38.5% |
 | M5 Android app | 0 | - | - | - | - | - | - | - | - | - |
-| M6 Extensions and the rest of the inventory | 355 | 23 | 81 | 0 | 223 | 21 | 7 | 7.0% | 7.0% | 19.4% |
+| M6 Extensions and the rest of the inventory | 353 | 23 | 81 | 0 | 221 | 21 | 7 | 7.1% | 7.1% | 19.5% |
 
 ## Method
 
@@ -281,7 +281,7 @@ Limits: nothing was run; statuses come from reading code. The milestone mapping 
 | AG-34 | Ask the person a question from a chat agent | later | M6 | not started | - | No question card |
 | AG-35 | Results card: environment URLs and opened files | later | M6 | not started | crates/ui/src/components/session_summary_card.rs (CardKind::Results) | No Results card on any screen; the ui Results kind is gallery-only on sample data, with no screen or agent data |
 | AG-36 | Design-system folder access for chat agents in linked worktrees | later | M6 | not started | - | No design-system folder grant |
-| AG-37 | Composer @ mention menu | later | M6 | not started | none | New row (owner finding 2026-11-29, A107 in open PR #522): @ opens nothing in the composers; no mention menu of agents, files or sessions. |
+| AG-37 | Composer @ mention menu | first version | M3 | not started | none | New row (owner finding 2026-11-29, ruling A107): @ opens nothing in the composers; no mention menu of agents, files or sessions. |
 | STAT-01 | Agent status states and the status row | first version | M3 | done | `agent status` / `agent.show`, crates/cli/src/agent_text.rs; crates/desktop/src/model/service_view.rs | Four activity states in the CLI from the real service. Desktop sidebar rows read service sessions (#151): Running, Waiting for you, Idle, Done, Error, Unreachable; a child nests under its parent |
 | STAT-02 | Hook listener and provider event mapping | first version | M3 | done | `agent.hook` + `massorca agent hook`, crates/core-agents/src/status.rs | Claude settings hooks and Codex notify mapped per kind declaration; Antigravity and Gentle Shell have no mechanism yet |
 | STAT-03 | Agent coverage and detection paths | later | M6 | done | `agent kinds --json` (status_mechanism), crates/core-agents/src/catalog.rs | Mechanism per kind only in JSON; the text table omits it |
@@ -512,7 +512,7 @@ Limits: nothing was run; statuses come from reading code. The milestone mapping 
 | SKL-42 | Marketplace actions in the CLI | later | M6 | partial | crates/cli/src/marketplace.rs; crates/cli/src/extension.rs | massorca marketplace services (list, connect, disconnect; #302) and massorca extension cover apps and programs. Missing: GitHub accounts and access, and a marketplace command for every action |
 | SKL-43 | Marketplace audit | later | M6 | not started | none | No Marketplace audit |
 | SKL-44 | Marketplace on the phone | later | M6 | not started | docs/decisions/0080-android-groundwork-plan.md | Phone routines and sessions screens are on main (#438, #486); no phone Marketplace screen found. 0080 is the groundwork plan |
-| SKL-45 | Every item shows its own icon | later | M6 | not started | none | New row (owner finding 2026-11-29, A110 in open PR #522): items show kind icons; no own marks from package listings. WS-01 project icons are the only own marks. |
+| SKL-45 | Every item shows its own icon | first version | M4 | not started | none | New row (owner finding 2026-11-29, ruling A110): items show kind icons; no own marks from package listings. WS-01 project icons are the only own marks. |
 | CLI-01 | Put orca on PATH and inside app terminals | first version | M1 | done | cli install, cli uninstall, cli status (crates/cli/src/cli_install.rs); --repair-command (crates/cli/src/service/foreground.rs); crates/core-agents/src/launch.rs (agent run PATH, MASSORCA_BIN) | Desktop service start repairs a stale command after an update (decision 0113, PR 447); agent runs put massorca's folder first on PATH (decision 0161). Headless hosts run cli install after a move. |
 | CLI-02 | Use the CLI from WSL | later | M6 | not started | none | No WSL bridge to the Windows CLI. |
 | CLI-03 | Reach the running app: local connection, status and open | first version | M1 | done | `massorca open` (crates/cli/src/open.rs, crates/cli/src/args.rs); `service status` / `service info` (crates/cli/src/connect.rs) | Upgraded: open starts the desktop app detached on the profile (PR 253). Status and autostart were already built. |
@@ -597,7 +597,7 @@ Limits: nothing was run; statuses come from reading code. The milestone mapping 
 | PLAT-27 | CLI on PATH and launch redirect | first version | M1 | partial | massorca cli install, uninstall and status, crates/cli/src/cli_install.rs; decision docs/decisions/0088-cli-on-path.md | CLI on PATH built (#271, CLI-01). Still partial: no stable install location (0088 D6); 0113 repairs a gone command at service start; desktop is still a separate binary (0023) |
 | PLAT-28 | Main-thread responsiveness breadcrumbs | later | M6 | not started | - | No event-loop lag or unresponsive-window breadcrumbs |
 | PLAT-29 | Visible product name MassOrca | first version | M4 | done | Window title MassOrca, crates/desktop/src/main.rs | Visible name is MassOrca in window and docs; note the command is massorca, not orca (0003 renames it) |
-| PLAT-30 | Desktop shell: activity rail, side panel and session bar | first version | M4 | partial | Activity rail, crates/desktop/src/model/rail.rs; Calendar page, crates/desktop/src/shell/calendar/mod.rs | Rail, title bar and Calendar built; Tasks still a placeholder (crates/desktop/src/shell/canvas.rs); rings read the service usage cache (0154), Claude shows no percent; no browser tabs A109 (owner 2026-11-29, open PR #522): one component per recurring operation, such as the Model picker in Add bot; not checked here. |
+| PLAT-30 | Desktop shell: activity rail, side panel and session bar | first version | M4 | partial | Activity rail, crates/desktop/src/model/rail.rs; Calendar page, crates/desktop/src/shell/calendar/mod.rs | Rail, title bar and Calendar built; Tasks still a placeholder (crates/desktop/src/shell/canvas.rs); rings read the service usage cache (0154), Claude shows no percent; no browser tabs A109 (owner 2026-11-29): one component per recurring operation, such as the Model picker in Add bot; not checked here. |
 | PLAT-31 | Hosted forge sign-in status | later | M6 | not started | none | New row split from PLAT-08: Bitbucket, Azure DevOps and Gitea sign-in status from their web APIs with a stored token. Needs a token-handling decision first. |
 | SET-01 | Settings read, change and push | first version | M1 | partial | config.changed (crates/protocol/src/methods/events.rs); crates/desktop/src/model/display_settings.rs; crates/desktop/src/model/settings_sections.rs | Density, terminal.shell and editor.tab_width now have desktop code. Missing: appearance.accent, a planned placeholder row with no renderer. |
 | SET-02 | Persistent state across restarts | first version | M1 | done | crates/desktop/src/ui_state.rs; crates/desktop/src/main.rs (restores at start); `agent.list` and `workspace.list` in crates/server/src/features/workspaces/commands.rs | Window place, open regions (side panel), rail mode and project folds reopen as left (#461); projects and sessions persist in SQLite. Was partial: layout and folds unsaved. |
@@ -609,7 +609,7 @@ Limits: nothing was run; statuses come from reading code. The milestone mapping 
 | SET-08 | Import the Electron app's profile state | first version | M3 | done | `agent.accounts.electron_preview` and `agent.accounts.electron_import` in crates/server/src/features/agents/commands.rs; crates/core-agents/src/electron_import.rs | Preview, then import of Claude and Codex accounts (#488, decision 0156). The Electron profile is only read: its database is copied and the source never written. No API-key import path. |
 | SET-09 | Rollback to JSON and JSON exports | later | M6 | not started | none | No JSON export or rollback |
 | SET-10 | Active view remembered | later | M6 | partial | crates/desktop/src/ui_state.rs (mode); crates/desktop/src/main.rs (restore_mode at start) | Rail mode (Workspaces or Bot Teams) reopens at startup (#395). Calendar and Marketplace pages do not reopen. |
-| SET-11 | Default keyboard shortcuts | first version | M4 | partial | crates/desktop/src/model/palette.rs and crates/desktop/src/shell/actions.rs | Command palette and 12 key bindings in actions.rs; no 93-action catalogue A108 (owner 2026-11-29, open PR #522): drop the composer key hint row and list commands and shortcuts in the status bar; not built. |
+| SET-11 | Default keyboard shortcuts | first version | M4 | partial | crates/desktop/src/model/palette.rs and crates/desktop/src/shell/actions.rs | Command palette and 12 key bindings in actions.rs; no 93-action catalogue A108 (owner 2026-11-29): drop the composer key hint row and list commands and shortcuts in the status bar; not built. |
 | SET-12 | Custom shortcuts per OS | later | M6 | changed | docs/decisions/0070-settings-the-desktop-needs.md; crates/server/src/features/config_keys.rs (input.keybindings); crates/server/src/setting_values.rs (refuses two actions on one shortcut) | 0070 replaces the JSON file with one validated setting, built on the service. The desktop ignores it: its 12 bindings are hard-coded in crates/desktop/src/shell/actions.rs; no Settings UI. |
 | SET-13 | Interface language | later | M6 | not started | none | No interface language choice |
 | SET-14 | File explorer listing | later | M6 | not started | none | No file listing method on main. ui has a file_tree component (crates/ui/src/components/file_tree.rs) that the desktop does not use as a workspace explorer. |
