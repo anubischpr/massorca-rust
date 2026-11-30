@@ -91,6 +91,8 @@ pub enum PopoverPlacement {
     #[default]
     Below,
     Above,
+    /// Above the trigger, with the trailing edges aligned, for a trigger at the trailing end of a bar (A108).
+    AboveEnd,
     /// Beside the trigger, to its right, with the top edges aligned (A102).
     Right,
 }
@@ -102,6 +104,7 @@ impl PopoverPlacement {
         match self {
             Self::Below => (Anchor::BottomLeft, Anchor::TopLeft, ANCHOR_GAP),
             Self::Above => (Anchor::TopLeft, Anchor::BottomLeft, -ANCHOR_GAP),
+            Self::AboveEnd => (Anchor::TopRight, Anchor::BottomRight, -ANCHOR_GAP),
             Self::Right => (Anchor::TopRight, Anchor::TopLeft, ANCHOR_GAP),
         }
     }
@@ -110,7 +113,7 @@ impl PopoverPlacement {
     pub(crate) fn offset(self, gap: f32, top_inset: f32) -> (f32, f32) {
         match self {
             Self::Right => (gap, top_inset),
-            Self::Below | Self::Above => (0., gap + top_inset),
+            Self::Below | Self::Above | Self::AboveEnd => (0., gap + top_inset),
         }
     }
 }
@@ -538,6 +541,7 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
     fn a_top_inset_moves_the_panel_down_and_none_leaves_the_offset_alone() {
         assert_eq!(
             PopoverPlacement::Right.offset(ANCHOR_GAP, 0.0),
@@ -550,6 +554,12 @@ mod tests {
         assert_eq!(
             PopoverPlacement::Below.offset(ANCHOR_GAP, 2.0),
             (0.0, ANCHOR_GAP + 2.0)
+=======
+    fn above_end_attaches_the_trailing_edges_above_the_trigger() {
+        assert_eq!(
+            PopoverPlacement::AboveEnd.attachment(),
+            (Anchor::TopRight, Anchor::BottomRight, -ANCHOR_GAP)
+>>>>>>> dbd4bb5b1 (feat(ui): add a popover placement that trails the trigger upward)
         );
     }
 
