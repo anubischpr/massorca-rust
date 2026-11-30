@@ -74,6 +74,7 @@ mod usage;
 mod usage_official;
 mod workspace_archive;
 mod workspace_children;
+mod workspace_flags;
 mod workspace_setup;
 mod workspace_startup_agent;
 mod workspace_team_children;
