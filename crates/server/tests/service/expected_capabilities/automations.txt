@@ -3,3 +3,4 @@ automation-runs/1
 automation-destinations/1
 automation-launch/1
 automation-owners/1
+automation-owner-fence/1

@@ -79,7 +79,10 @@ The desktop shows a model choice's `label` as `agent.kinds` gives it, and the bu
 - **The label is derived, never looked up.** A resolved id of the shape `<vendor>-<family>-<n>[-<n>...]` (alphabetic
   words, numbers of one to three digits, an optional trailing eight-digit date, an optional bracketed variant) reads as
   the family title-cased and the numbers joined by dots: `claude-opus-5-5` is `Opus 5.5`, `claude-haiku-4-5-20251001`
-  is `Haiku 4.5`. Any other shape, or no resolved id, keeps the declared label. No table maps names to versions.
+  is `Haiku 4.5`. When the resolved id is missing, blank or of another shape, the listing row's own label is used if it
+  reads as the declared family word and a plain dotted version (`Fable 5.2` for the declared `Fable`); any other label,
+  such as `Default (recommended)` or `Fable 5.2 (legacy)`, keeps the declared label. A resolved id of another shape is
+  logged at debug level by its value only. No table maps names to versions.
 - **Where it shows.** `agent.models` gives the declared row the derived label. `agent.kinds` gives
   `model.choices[].label` the derived label from the catalog's last answered listing for the kind's default request
   (its active account, else the usual home when the kind has never had an account). `agent.kinds` never starts a

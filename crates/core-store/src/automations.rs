@@ -191,7 +191,7 @@ impl Store {
     /// Writes the definition fields of the row with `row.id`: never `next_run_at` or `last_run_at`, which a claim moves.
     /// Returns `false`, and writes nothing, when no such row exists.
     pub fn update_automation_definition(&self, row: &AutomationRow) -> Result<bool, StoreError> {
-        self.write_definition(row, None)
+        self.write_definition(row, None, false)
     }
 
     /// Like `update_automation_definition`, only while the automation's owner is still at `revision` (AUTO-08): the
@@ -201,16 +201,27 @@ impl Store {
         row: &AutomationRow,
         revision: i64,
     ) -> Result<bool, StoreError> {
-        self.write_definition(row, Some(revision))
+        self.write_definition(row, Some(revision), false)
+    }
+
+    /// Like `update_automation_definition_at_revision`, only while the automation is also owned (AUTO-08): an enable
+    /// writes nothing on an orphan. Returns `false` otherwise.
+    pub fn update_automation_definition_owned_at(
+        &self,
+        row: &AutomationRow,
+        revision: i64,
+    ) -> Result<bool, StoreError> {
+        self.write_definition(row, Some(revision), true)
     }
 
     fn write_definition(
         &self,
         row: &AutomationRow,
         revision: Option<i64>,
+        owned: bool,
     ) -> Result<bool, StoreError> {
         let changed = self.lock().execute(
-            "UPDATE automations SET project_id = ?2, name = ?3, prompt = ?4, agent_kind = ?5, cadence = ?6, time = ?7, weekday = ?8, cron = ?9, zone = ?10, grace_minutes = ?11, enabled = ?12, destination = ?13, destination_workspace_id = ?14, destination_path = ?15, base_branch = ?16, extra_args = ?17, reuse_session = ?18, updated_at = ?19 WHERE id = ?1 AND (?20 IS NULL OR EXISTS (SELECT 1 FROM automation_owners WHERE automation_id = ?1 AND revision = ?20))",
+            "UPDATE automations SET project_id = ?2, name = ?3, prompt = ?4, agent_kind = ?5, cadence = ?6, time = ?7, weekday = ?8, cron = ?9, zone = ?10, grace_minutes = ?11, enabled = ?12, destination = ?13, destination_workspace_id = ?14, destination_path = ?15, base_branch = ?16, extra_args = ?17, reuse_session = ?18, updated_at = ?19 WHERE id = ?1 AND (?20 IS NULL OR EXISTS (SELECT 1 FROM automation_owners WHERE automation_id = ?1 AND revision = ?20 AND (?21 = 0 OR state = 'owned')))",
             params![
                 row.id,
                 row.project_id,
@@ -231,7 +242,8 @@ impl Store {
                 row.extra_args,
                 i64::from(row.reuse_session),
                 row.updated_at,
-                revision
+                revision,
+                i64::from(owned)
             ],
         )?;
         Ok(changed > 0)
@@ -257,6 +269,21 @@ impl Store {
         let removed = self
             .lock()
             .execute("DELETE FROM automations WHERE id = ?1", [id])?;
+        Ok(removed > 0)
+    }
+
+    /// Like `delete_automation`, only while the automation's owner is still at `revision` (AUTO-08): the check is part
+    /// of the delete. Returns `false`, and removes nothing, otherwise.
+    pub fn delete_automation_at_revision(
+        &self,
+        id: &str,
+        revision: i64,
+    ) -> Result<bool, StoreError> {
+        let removed = self.lock().execute(
+            "DELETE FROM automations WHERE id = ?1 \
+             AND EXISTS (SELECT 1 FROM automation_owners WHERE automation_id = ?1 AND revision = ?2)",
+            params![id, revision],
+        )?;
         Ok(removed > 0)
     }
 }

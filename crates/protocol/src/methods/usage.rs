@@ -139,6 +139,8 @@ pub enum UsageSource {
     /// The vendor CLI's own logs and state files in the account's folder; nothing is fetched.
     #[default]
     LocalLogs,
+    /// The vendor's official usage endpoint, asked with the account's own credential (decisions 0154 and 0176).
+    OfficialApi,
     #[serde(other)]
     Unknown,
 }
@@ -284,12 +286,13 @@ mod tests {
     fn unknown_names_from_a_newer_peer_still_decode() {
         let usage: AccountUsage = serde_json::from_value(json!({
             "kind": "claude", "account": "a-2", "label": "x", "state": "throttled",
-            "windows": [{ "window": "quarterly" }], "source": "vendor_api"
+            "windows": [{ "window": "quarterly" }], "source": "a_future_source"
         }))
         .unwrap();
         assert_eq!(usage.state, UsageState::Unknown);
         assert_eq!(usage.source, UsageSource::Unknown);
         assert_eq!(usage.windows[0].window, WindowKind::Unknown);
+        assert_eq!(usage.source, super::UsageSource::Unknown);
         assert!(!usage.windows[0].limited);
         assert_eq!(
             serde_json::to_value(UsageList::off()).unwrap(),
