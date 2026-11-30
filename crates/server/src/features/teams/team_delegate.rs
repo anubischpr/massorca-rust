@@ -78,9 +78,10 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 async fn delegate(ctx: RequestCtx, params: TeamDelegateParams) -> Result<TeamDelegated, ErrorBody> {
     delegates_as_itself(&ctx.principal, params.session.as_deref())?;
     let workspaces = for_mutation(&ctx).await?;
+    let principal = ctx.principal.clone();
     let (changes, result) = blocking(&ctx, move |store, agents| {
         let mut changes = Changes::default();
-        let result = delegate_task(store, agents, &workspaces, params, &mut changes);
+        let result = delegate_task(store, agents, &workspaces, &principal, params, &mut changes);
         Ok((changes, result))
     })
     .await?;
@@ -106,6 +107,21 @@ fn delegates_as_itself(principal: &Principal, session: Option<&str>) -> Result<(
     }
 }
 
+/// A child filed in another team runs in that team's folder with no project, outside the delegating run's scope, so an
+/// agent run on its own connection delegates only within its own team (decision 0191). The owner's client may.
+fn stays_in_team(principal: &Principal, parent_team: &str, team: &str) -> Result<(), ErrorBody> {
+    match principal.run() {
+        Some(run) if parent_team != team => Err(ErrorBody::new(
+            codes::PERMISSION_RUN_SCOPE,
+            format!(
+                "team.delegate from agent run {} may file a child only in its own team; leave out team to delegate to a                  teammate, or post the request in the other team's room for the owner to route",
+                run.session
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 async fn list(ctx: RequestCtx, params: TeamRef) -> Result<DelegationList, ErrorBody> {
     blocking(&ctx, move |store, agents| {
         delegation_list(store, agents, &params.team)
@@ -124,6 +140,7 @@ fn delegate_task(
     store: &Store,
     agents: &Agents,
     workspaces: &Workspaces,
+    principal: &Principal,
     params: TeamDelegateParams,
     changes: &mut Changes,
 ) -> Result<TeamDelegated, ErrorBody> {
@@ -134,6 +151,7 @@ fn delegate_task(
         Some(selector) => selectors::team(store, &selector)?,
         None => parent_team,
     };
+    stays_in_team(principal, &parent.team_id, &team.id)?;
     let (bot, picked) = match optional_text(params.bot.clone()) {
         Some(selector) => (selectors::bot(store, &team, &selector)?, false),
         None => (pick_teammate(store, &team, &caller, &text)?, true),
@@ -552,6 +570,20 @@ mod tests {
         assert!(delegates_as_itself(&run, None).is_err());
         // The owner's client and an older CLI are not a run.
         assert!(delegates_as_itself(&Principal::Owner, Some("run-2")).is_ok());
+    }
+
+    #[test]
+    fn a_bot_run_delegates_only_within_its_own_team() {
+        let run = crate::permission::tests::run_principal();
+        assert!(stays_in_team(&run, "team-a", "team-a").is_ok());
+        let refused = stays_in_team(&run, "team-a", "team-b").unwrap_err();
+        assert_eq!(refused.code, codes::PERMISSION_RUN_SCOPE);
+        assert!(
+            refused.message.contains("leave out team"),
+            "{}",
+            refused.message
+        );
+        assert!(stays_in_team(&Principal::Owner, "team-a", "team-b").is_ok());
     }
 
     fn bot(name: &str, job: &str) -> BotRow {

@@ -23,7 +23,7 @@ use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::features::NoParams;
 use crate::owner::Owner;
-use crate::permission::Permission;
+use crate::permission::{Permission, Principal};
 use crate::registry::RegistrationHandle;
 
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
@@ -205,8 +205,23 @@ async fn requests(
 ) -> Result<SecretRequests, ErrorBody> {
     let rows = blocking(&ctx, move |vault| vault.requests(params.all)).await?;
     Ok(SecretRequests {
-        requests: rows.into_iter().map(request_view).collect(),
+        requests: visible_requests(&ctx.principal, rows.into_iter().map(request_view)),
     })
+}
+
+/// The requests `principal` may read. An entry shows a secret's scope and name, the asking agent's session and its
+/// reason, never a value; an agent run sees only its own, so it cannot learn what another agent asks for (decision
+/// 0191). The owner and devices see every request, as before.
+fn visible_requests(
+    principal: &Principal,
+    requests: impl Iterator<Item = SecretRequest>,
+) -> Vec<SecretRequest> {
+    match principal.run() {
+        Some(run) => requests
+            .filter(|request| request.session.as_deref() == Some(run.session.as_str()))
+            .collect(),
+        None => requests.collect(),
+    }
 }
 
 async fn decline(ctx: RequestCtx, params: SecretDecline) -> Result<SecretRequest, ErrorBody> {
@@ -303,5 +318,65 @@ fn request_view(row: SecretRequestRow) -> SecretRequest {
         state: row.state,
         created_at_ms: row.created_at,
         resolved_at_ms: row.resolved_at,
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+    use crate::permission::tests::run_principal;
+
+    fn request(id: &str, session: Option<&str>) -> SecretRequest {
+        SecretRequest {
+            id: id.to_owned(),
+            scope: "project:app".to_owned(),
+            name: "API_KEY".to_owned(),
+            reason: "the deploy step needs it".to_owned(),
+            session: session.map(str::to_owned),
+            state: "pending".to_owned(),
+            created_at_ms: 1,
+            resolved_at_ms: None,
+        }
+    }
+
+    fn all() -> Vec<SecretRequest> {
+        vec![
+            request("own", Some("run-1")),
+            request("other-run", Some("run-2")),
+            request("owner", None),
+        ]
+    }
+
+    #[test]
+    fn an_agent_run_reads_only_its_own_secret_requests() {
+        let seen = visible_requests(&run_principal(), all().into_iter());
+        let ids: Vec<&str> = seen.iter().map(|request| request.id.as_str()).collect();
+        assert_eq!(ids, ["own"]);
+        assert_eq!(
+            visible_requests(&Principal::Owner, all().into_iter()).len(),
+            3
+        );
+    }
+
+    /// What `secret.list` and `secret.requests` give a run never holds a secret's value (decision 0191, 0071).
+    #[test]
+    fn a_secret_listing_and_a_request_entry_carry_no_value_field() {
+        let entry = SecretEntry {
+            scope: "project:app".to_owned(),
+            name: "API_KEY".to_owned(),
+            owner_scope: "project:app".to_owned(),
+            linked: false,
+            linked_scopes: Vec::new(),
+            created_at_ms: 1,
+            rotated_at_ms: 1,
+            used_at_ms: None,
+        };
+        for shown in [
+            serde_json::to_value(entry).unwrap(),
+            serde_json::to_value(request("own", Some("run-1"))).unwrap(),
+        ] {
+            let keys: Vec<&String> = shown.as_object().unwrap().keys().collect();
+            assert!(!keys.iter().any(|key| key.contains("value")), "{keys:?}");
+        }
     }
 }

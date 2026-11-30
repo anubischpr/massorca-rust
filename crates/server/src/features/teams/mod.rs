@@ -33,12 +33,13 @@ mod team_message;
 mod team_project;
 
 use massorca_core_agents::Agents;
-use massorca_core_store::{Store, StoreError};
+use massorca_core_store::{Store, StoreError, TaskRow, TeamRow};
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
 use crate::context::{AppState, Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::owner::Owner;
+use crate::permission::{Principal, require_run_scope};
 use crate::registry::RegistrationHandle;
 
 pub(crate) use task_outcome::follow_task_outcomes;
@@ -70,17 +71,25 @@ where
     T: Send + 'static,
     F: FnOnce(&Store, &Agents) -> Result<T, ErrorBody> + Send + 'static,
 {
-    blocking_state(&ctx.state, call).await
+    // The caller's own handle: an agent run's starts stay in its scope (decision 0191).
+    blocking_with(&ctx.state, crate::features::agents::agents_for(ctx), call).await
 }
 
-/// The same for a caller without a request, such as the task outcome listener.
+/// The same for a caller without a request, such as the task outcome listener: the owner's handle.
 pub(crate) async fn blocking_state<T, F>(state: &AppState, call: F) -> Result<T, ErrorBody>
 where
     T: Send + 'static,
     F: FnOnce(&Store, &Agents) -> Result<T, ErrorBody> + Send + 'static,
 {
+    blocking_with(state, state.agents.clone(), call).await
+}
+
+async fn blocking_with<T, F>(state: &AppState, agents: Agents, call: F) -> Result<T, ErrorBody>
+where
+    T: Send + 'static,
+    F: FnOnce(&Store, &Agents) -> Result<T, ErrorBody> + Send + 'static,
+{
     let store = state.store.clone();
-    let agents = state.agents.clone();
     let work = state.activity.enter();
     match tokio::task::spawn_blocking(move || {
         let _work = work;
@@ -94,6 +103,73 @@ where
             format!("the teams task failed: {error}"),
         )),
     }
+}
+
+/// Refuses an agent run work a team would start later, outside the run's scope (decision 0191): a routed room line or a
+/// routine runs in the team's folder or in a project its team projects link, and the timer or the router starts it with
+/// the owner's handle. So every such place must lie in the run's scope. A team with no folder yet would get one in the
+/// shared Bot teams project, which is outside it. Other principals pass.
+pub(crate) fn require_team_in_scope(
+    store: &Store,
+    principal: &Principal,
+    method: &str,
+    team: &TeamRow,
+) -> Result<(), ErrorBody> {
+    if principal.run().is_none() {
+        return Ok(());
+    }
+    let folder = store.team_workspace(&team.id).map_err(store_error)?;
+    let folder_project = match folder.as_deref() {
+        Some(workspace) => store
+            .get_workspace(workspace)
+            .map_err(store_error)?
+            .map(|row| row.project_id),
+        None => None,
+    };
+    require_run_scope(
+        principal,
+        method,
+        folder.as_deref(),
+        folder_project.as_deref(),
+    )?;
+    for project in store.list_team_projects(&team.id).map_err(store_error)? {
+        if let Some(source) = project.source_project_id.as_deref() {
+            require_run_scope(principal, method, None, Some(source))?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuses an agent run starting `task` outside its scope (decision 0191), before its worktree or the team's folder is
+/// made: the task runs in its linked project, else in the team's folder.
+pub(crate) fn require_task_in_scope(
+    store: &Store,
+    principal: &Principal,
+    method: &str,
+    task: &TaskRow,
+) -> Result<(), ErrorBody> {
+    if principal.run().is_none() {
+        return Ok(());
+    }
+    let source = match task.project_id.as_deref() {
+        Some(id) => store
+            .get_team_project(id)
+            .map_err(store_error)?
+            .and_then(|project| project.source_project_id),
+        None => None,
+    };
+    if let Some(source) = source {
+        return require_run_scope(principal, method, None, Some(&source));
+    }
+    let folder = store.team_workspace(&task.team_id).map_err(store_error)?;
+    let project = match folder.as_deref() {
+        Some(workspace) => store
+            .get_workspace(workspace)
+            .map_err(store_error)?
+            .map(|row| row.project_id),
+        None => None,
+    };
+    require_run_scope(principal, method, folder.as_deref(), project.as_deref())
 }
 
 /// The protocol error for a failed store call. A unique constraint stands for the refusal it names.

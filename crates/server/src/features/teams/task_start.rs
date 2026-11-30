@@ -93,7 +93,11 @@ async fn start(ctx: RequestCtx, params: TaskRef) -> Result<Task, ErrorBody> {
     let workspaces = for_mutation(&ctx).await?;
     // The run gets the vault's variables only when this caller could start an agent with them itself.
     let grant = secret_grant(&ctx);
+    let principal = ctx.principal.clone();
     let (changes, result) = blocking(&ctx, move |store, agents| {
+        // Before the task's worktree or the team's folder is made (decision 0191).
+        let row = selectors::task(store, &params.task)?;
+        super::require_task_in_scope(store, &principal, tasks::START, &row)?;
         let mut changes = Changes::default();
         let result = start_task(
             store,
