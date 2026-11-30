@@ -39,7 +39,7 @@ use massorca_protocol::{ErrorBody, capabilities, codes};
 use crate::context::{AppState, Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::owner::Owner;
-use crate::permission::{Principal, require_run_scope};
+use crate::permission::{Principal, board_place, require_run_scope};
 use crate::registry::RegistrationHandle;
 
 pub(crate) use task_outcome::follow_task_outcomes;
@@ -183,27 +183,13 @@ pub(crate) fn require_task_place_in_scope(
     let Some(run) = principal.run() else {
         return Ok(());
     };
-    let source = match task.project_id.as_deref() {
-        Some(id) => store
-            .get_team_project(id)
-            .map_err(store_error)?
-            .and_then(|project| project.source_project_id),
-        None => None,
-    };
-    let in_scope = match source.as_deref() {
-        Some(source) => !run.workspace_only && source == run.project,
-        None => {
-            store
-                .team_workspace(&task.team_id)
-                .map_err(store_error)?
-                .as_deref()
-                == Some(run.workspace.as_str())
-        }
-    };
-    if in_scope {
+    let place =
+        board_place(store, &task.team_id, task.project_id.as_deref()).map_err(store_error)?;
+    let (workspace, project) = place.scope();
+    if run.permits(workspace, project) {
         Ok(())
     } else {
-        Err(ErrorBody::from(run.refusal(method, source.as_deref())))
+        Err(ErrorBody::from(run.refusal(method, project)))
     }
 }
 
