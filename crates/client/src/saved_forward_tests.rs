@@ -1,4 +1,6 @@
-use super::{SavedForward, SavedForwardError, SavedForwardFile, check, with_added, without};
+use super::{
+    SavedForward, SavedForwardError, SavedForwardFile, check, sort_entries, with_added, without,
+};
 
 fn forward(local: u16, remote: u16) -> SavedForward {
     SavedForward { local, remote }
@@ -66,4 +68,24 @@ fn the_file_holds_a_forward_list_and_a_file_without_one_holds_none() {
     assert!(empty.forwards.is_empty());
     let read: SavedForwardFile = serde_json::from_str(&json).expect("read back");
     assert_eq!(read.forwards, vec![forward(3000, 3000)]);
+}
+
+#[test]
+fn a_tampered_file_refuses_a_zero_port_and_a_repeated_local_port_and_keeps_the_rest() {
+    let sorted = sort_entries(&[
+        forward(0, 3000),
+        forward(3000, 3000),
+        forward(3000, 4000),
+        forward(5173, 5173),
+    ]);
+
+    assert_eq!(sorted.valid, vec![forward(3000, 3000), forward(5173, 5173)]);
+    assert_eq!(sorted.refused.len(), 2, "{sorted:?}");
+    assert_eq!(sorted.refused[0].forward, forward(0, 3000));
+    assert!(sorted.refused[0].reason.contains("above 0"), "{sorted:?}");
+    assert_eq!(sorted.refused[1].forward, forward(3000, 4000));
+    assert!(
+        sorted.refused[1].reason.contains("already used"),
+        "{sorted:?}"
+    );
 }

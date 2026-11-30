@@ -20,6 +20,22 @@ pub(crate) struct SavedForwardFile {
     pub(crate) forwards: Vec<SavedForward>,
 }
 
+/// The entries of a saved forwards file, sorted for a restore (decision 0138).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SavedForwards {
+    /// The forwards a restore opens, in the order the file lists them.
+    pub valid: Vec<SavedForward>,
+    /// The entries a restore refuses, with the reason. They stay in the file.
+    pub refused: Vec<RefusedForward>,
+}
+
+/// An entry of a saved forwards file that a restore refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedForward {
+    pub forward: SavedForward,
+    pub reason: String,
+}
+
 /// Why a forward cannot be saved, or removed.
 #[derive(Debug, thiserror::Error)]
 pub enum SavedForwardError {
@@ -84,6 +100,35 @@ pub fn without(
         .copied()
         .filter(|existing| existing.local != local)
         .collect())
+}
+
+/// Sorts the entries of a saved forwards file. An entry `check` refuses, or one whose local port an earlier valid entry
+/// already uses, is refused; the file itself keeps every entry.
+pub fn sort_entries(entries: &[SavedForward]) -> SavedForwards {
+    let mut sorted = SavedForwards::default();
+    for entry in entries {
+        if let Err(refusal) = check(entry) {
+            sorted.refused.push(RefusedForward {
+                forward: *entry,
+                reason: refusal.to_string(),
+            });
+        } else if sorted
+            .valid
+            .iter()
+            .any(|earlier| earlier.local == entry.local)
+        {
+            sorted.refused.push(RefusedForward {
+                forward: *entry,
+                reason: format!(
+                    "local port {} is already used by an earlier entry",
+                    entry.local
+                ),
+            });
+        } else {
+            sorted.valid.push(*entry);
+        }
+    }
+    sorted
 }
 
 #[cfg(test)]

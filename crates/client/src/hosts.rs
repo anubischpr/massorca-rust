@@ -8,7 +8,8 @@ use crate::client::Client;
 use crate::error::ClientError;
 use crate::host_storage::{HostRecord, HostRemoved, HostStorage, SshRoute, validate_host_name};
 use crate::saved_forward::{
-    SavedForward, SavedForwardError, SavedForwardFile, with_added, without,
+    SavedForward, SavedForwardError, SavedForwardFile, SavedForwards, sort_entries, with_added,
+    without,
 };
 use massorca_net::TlsIdentity;
 use massorca_profile::Profile;
@@ -162,10 +163,12 @@ impl Hosts {
         }
     }
 
-    /// The forwards saved for host `name`, in the order they were added. A host without a file saves none.
-    pub fn saved_forwards(&self, name: &str) -> Result<Vec<SavedForward>, ClientError> {
+    /// The forwards saved for host `name`, sorted for a restore: the entries it opens, and those it refuses (decision
+    /// 0138). A host without a file saves none.
+    pub fn saved_forwards(&self, name: &str) -> Result<SavedForwards, ClientError> {
         validate_host_name(name)?;
-        read_saved_forwards(&self.dir.join(name).join(FORWARDS_FILE), name)
+        let entries = read_saved_forwards(&self.dir.join(name).join(FORWARDS_FILE), name)?;
+        Ok(sort_entries(&entries))
     }
 
     /// Saves a forward for host `name`, restored at each connection to it (decision 0138).
@@ -1035,7 +1038,13 @@ mod tests {
         let mut home = office();
         home.name = "home".to_owned();
         hosts.add(&home, &identity).expect("another host");
-        assert!(hosts.saved_forwards("office").expect("readable").is_empty());
+        assert!(
+            hosts
+                .saved_forwards("office")
+                .expect("readable")
+                .valid
+                .is_empty()
+        );
 
         hosts
             .add_saved_forward(
@@ -1059,7 +1068,8 @@ mod tests {
         assert_eq!(
             Hosts::of(&profile)
                 .saved_forwards("office")
-                .expect("read back"),
+                .expect("read back")
+                .valid,
             vec![
                 SavedForward {
                     local: 3000,
@@ -1075,6 +1085,7 @@ mod tests {
             Hosts::of(&profile)
                 .saved_forwards("home")
                 .expect("readable")
+                .valid
                 .is_empty()
         );
     }
@@ -1109,7 +1120,7 @@ mod tests {
             Err(SavedForwardError::Exists { local: 3000, .. })
         ));
         assert_eq!(
-            hosts.saved_forwards("office").expect("readable"),
+            hosts.saved_forwards("office").expect("readable").valid,
             vec![saved]
         );
     }
@@ -1136,7 +1147,13 @@ mod tests {
             Err(SavedForwardError::NotSaved { local: 4000, .. })
         ));
         hosts.remove_saved_forward("office", 3000).expect("removed");
-        assert!(hosts.saved_forwards("office").expect("readable").is_empty());
+        assert!(
+            hosts
+                .saved_forwards("office")
+                .expect("readable")
+                .valid
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1161,8 +1178,71 @@ mod tests {
         assert!(!profile.dir().join("hosts").join("office").exists());
         hosts.add(&office(), &identity).expect("paired again");
         assert!(
-            hosts.saved_forwards("office").expect("readable").is_empty(),
+            hosts
+                .saved_forwards("office")
+                .expect("readable")
+                .valid
+                .is_empty(),
             "the forwards went with the host"
+        );
+    }
+
+    #[test]
+    fn a_tampered_saved_file_refuses_its_bad_entries_and_keeps_them_when_a_forward_is_added() {
+        let temp = tempfile::tempdir().expect("a temporary folder");
+        let profile = private_profile(temp.path());
+        let identity = TlsIdentity::generate("laptop").expect("a device identity");
+        let hosts = Hosts::of(&profile);
+        hosts.add(&office(), &identity).expect("a host");
+        let file = profile
+            .dir()
+            .join("hosts")
+            .join("office")
+            .join("forwards.json");
+        std::fs::write(
+            &file,
+            r#"{"forwards":[{"local":0,"remote":3000},{"local":3000,"remote":3000},{"local":3000,"remote":4000}]}"#,
+        )
+        .expect("the tampered file is written");
+
+        let saved = hosts.saved_forwards("office").expect("readable");
+        assert_eq!(
+            saved.valid,
+            vec![SavedForward {
+                local: 3000,
+                remote: 3000
+            }]
+        );
+        assert_eq!(saved.refused.len(), 2, "{saved:?}");
+        assert_eq!(
+            saved.refused[0].forward,
+            SavedForward {
+                local: 0,
+                remote: 3000
+            }
+        );
+        assert_eq!(
+            saved.refused[1].forward,
+            SavedForward {
+                local: 3000,
+                remote: 4000
+            }
+        );
+
+        hosts
+            .add_saved_forward(
+                "office",
+                SavedForward {
+                    local: 5173,
+                    remote: 5173,
+                },
+            )
+            .expect("saved");
+        let after = hosts.saved_forwards("office").expect("readable");
+        assert_eq!(after.valid.len(), 2, "{after:?}");
+        assert_eq!(
+            after.refused, saved.refused,
+            "the refused entries stay in the file"
         );
     }
 

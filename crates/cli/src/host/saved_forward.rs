@@ -110,7 +110,7 @@ fn add(hosts: &Hosts, args: &HostSavedForwardAddArgs, output: Output) -> Result<
 
 fn list(hosts: &Hosts, name: &str, output: Output) -> Result<(), CliError> {
     hosts.get(name)?;
-    let forwards = hosts.saved_forwards(name)?;
+    let forwards = hosts.saved_forwards(name)?.valid;
     let lines = if forwards.is_empty() {
         vec![format!("no forwards saved for {name}")]
     } else {
@@ -151,7 +151,7 @@ fn remove(hosts: &Hosts, args: &HostSavedForwardRmArgs, output: Output) -> Resul
 /// Keeps the saved forwards of host `name` open until Ctrl+C, printing each state change.
 async fn restore(hosts: &Hosts, name: &str, output: Output) -> Result<(), CliError> {
     hosts.get(name)?;
-    if hosts.saved_forwards(name)?.is_empty() {
+    if hosts.saved_forwards(name)?.valid.is_empty() {
         let line = format!("no forwards saved for {name}; nothing to restore");
         output.success(
             &Listed {
@@ -172,7 +172,7 @@ async fn restore(hosts: &Hosts, name: &str, output: Output) -> Result<(), CliErr
     restore_saved_forwards(
         &link,
         name,
-        || hosts.saved_forwards(name),
+        || hosts.saved_forwards(name).map(|saved| saved.valid),
         |report| print_state(report, output),
         interrupted,
     )
