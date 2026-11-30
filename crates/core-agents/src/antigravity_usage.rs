@@ -149,3 +149,6 @@ fn usage_run(runner: &dyn AgyRunner, program: &AgyProgram) -> io::Result<AgyRun>
     runner.pause(RETRY_PAUSE);
     runner.run(program.path(), USAGE_ARGS, USAGE_TIMEOUT)
 }
+
+#[cfg(test)]
+mod tests;
