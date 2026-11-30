@@ -2,7 +2,8 @@
 //! `enable` and `disable` under capability `automations/1`; and their runs (decision 0125): the timer, the agent launch,
 //! completion, `automation.run_now` and `automation.runs` under capability `automation-runs/1`. Where runs work is a
 //! destination (decision 0127), under capability `automation-destinations/1`. Each automation's owner host, its orphans and
-//! the fence of a run or an edit (AUTO-08) are under capability `automation-owners/1`.
+//! the fence of a run or an edit (AUTO-08) are under capability `automation-owners/1`; the fence of an enable, a
+//! disable or a removal under `automation-owner-fence/1`.
 
 pub(super) mod commands;
 
@@ -108,6 +109,9 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::AUTOMATION_OWNERS, Owner::Core)?,
+        registries
+            .capabilities
+            .register(capabilities::AUTOMATION_OWNER_FENCE, Owner::Core)?,
         methods.register(
             Owner::Core,
             automations::RUN_NOW,

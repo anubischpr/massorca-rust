@@ -86,7 +86,7 @@ Density does not change the list; type sizes are fixed. Only the gap tokens abov
 
 ## Copy
 
-- Empty: "Describe what you want done." Hint under it: "Use @ to mention files and / for commands."
+- Empty: "Describe what you want done." Hint under it: "Use @ to mention agents, files and sessions, and / for commands." (A107)
 - Jump buttons: "Latest", "3 new", "Waiting for you".
 - Divider label: "New".
 - Disconnected line: "Last known: running, 5 min ago".

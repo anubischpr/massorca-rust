@@ -94,6 +94,8 @@ const SCOPED: &[&str] = &[
     "git.rebase_base",
     "git.stage",
     "git.unstage",
+    // Hosted reviews (pull or merge requests), by `workspace`.
+    "hosted_review.create",
     // Orchestration bindings, by `terminal`.
     "orchestration.run_use",
     // Projects, by `project`.
@@ -154,6 +156,8 @@ const READS: &[&str] = &[
     "extensions.points",
     "extensions.program_reinstall_review",
     "extensions.program_update_review",
+    "file.list",
+    "file.read",
     "git.branches",
     "git.diff",
     "git.diff_file",
@@ -163,6 +167,8 @@ const READS: &[&str] = &[
     "git.status",
     "git.watch",
     "host.forwards",
+    "hosted_review.creation_eligibility",
+    "hosted_review.for_branch",
     "host.memory",
     "host.ports",
     "marketplace.service.status",

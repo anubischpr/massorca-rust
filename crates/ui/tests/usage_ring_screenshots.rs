@@ -19,15 +19,19 @@ use std::sync::Arc;
 /// The window every state is drawn in: square, with the 32 px ring centred and room around it.
 const WINDOW: f32 = 96.0;
 
-/// Each state's file name and its reading. The warning starts at 80 percent and the limit at 95; a reading above 100
-/// clamps. Signed out and a disconnected host are not drawn: the service cannot report them yet (A103).
+/// Each state's file name and its reading, as a percentage left. The warning starts at 20 percent left and the limit at 5;
+/// nothing left is the limit reached, and a reading above 100 clamps. A disconnected host is not drawn: the service cannot
+/// report it yet (A103).
 const STATES: &[(&str, UsageReading)] = &[
     ("empty", UsageReading::NotReported),
     ("loading", UsageReading::Loading),
     ("low", UsageReading::Percent(35.0)),
-    ("warning", UsageReading::Percent(88.0)),
-    ("over-limit", UsageReading::Percent(100.0)),
+    ("warning", UsageReading::Percent(15.0)),
+    ("over-limit", UsageReading::Percent(0.0)),
+    ("tokens-only", UsageReading::TokensOnly),
     ("error", UsageReading::Failed { last: None }),
+    ("error-last-kept", UsageReading::Failed { last: Some(38.0) }),
+    ("signed-out", UsageReading::SignedOut),
     ("unavailable", UsageReading::Unavailable),
 ];
 

@@ -4,8 +4,8 @@
 use massorca_protocol::capabilities;
 use massorca_protocol::codes;
 use massorca_protocol::methods::automations::{
-    AutomationList, AutomationOwner, AutomationOwnerHost, AutomationOwnerState,
-    AutomationOwnership, AutomationRunNowParams,
+    AutomationFencedRef, AutomationList, AutomationOwner, AutomationOwnerHost,
+    AutomationOwnerState, AutomationOwnership, AutomationRunNowParams,
 };
 use serde_json::json;
 
@@ -23,6 +23,10 @@ fn ssh_owner(generation: Option<i64>) -> AutomationOwner {
 #[test]
 fn the_capability_and_conflict_codes_are_documented() {
     assert_eq!(capabilities::AUTOMATION_OWNERS, "automation-owners/1");
+    assert_eq!(
+        capabilities::AUTOMATION_OWNER_FENCE,
+        "automation-owner-fence/1"
+    );
     assert_eq!(codes::AUTOMATION_OWNER_CHANGED, "automation.owner_changed");
     assert_eq!(
         codes::AUTOMATION_SSH_TARGET_REMOVED,
@@ -91,6 +95,27 @@ fn an_older_client_run_now_is_a_plain_selector() {
     assert_eq!(
         serde_json::to_value(&params).unwrap(),
         json!({"automation": "nightly"})
+    );
+}
+
+#[test]
+fn an_older_client_enable_disable_or_remove_is_a_plain_selector() {
+    let params: AutomationFencedRef =
+        serde_json::from_value(json!({"automation": "nightly"})).unwrap();
+    assert_eq!(params.expected_owner, None);
+    assert_eq!(
+        serde_json::to_value(&params).unwrap(),
+        json!({"automation": "nightly"})
+    );
+    let fenced = AutomationFencedRef {
+        automation: "nightly".to_owned(),
+        expected_owner: Some(ssh_owner(Some(2))),
+    };
+    let value = serde_json::to_value(&fenced).unwrap();
+    assert_eq!(value["expected_owner"]["revision"], 3);
+    assert_eq!(
+        serde_json::from_value::<AutomationFencedRef>(value).unwrap(),
+        fenced
     );
 }
 
