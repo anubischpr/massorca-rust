@@ -124,7 +124,7 @@ Required by PLAN: the owner's agent accounts and subscriptions must carry over s
 | D-WS-02 | Workspace row and menu | Desktop | Row for one workspace, with its actions. | Idle; working; unread; selected; sleeping | Keep | Status shows through X-AG-01. Source: pv96 (unmerged). pv96: one-line row with collapse, session menu, hover card with Environment, cross-worktree child rows, manual branch name (odd worktree-one-line-sidebar T1-T4). |
 | D-WS-03 | Open-in and developer submenus | Desktop | Opens a workspace in other tools; developer actions. | - | Merge into D-WS-02 | One submenu. |
 | D-WS-04 | Workspace edit | Desktop | Edits name, emoji, metadata, status appearance and icon. | - | Keep | Absorbs emoji suggestions, icon pickers (D-OT-10). |
-| D-WS-05 | Project groups | Desktop | Creates, renames and deletes project groups. | - | Merge into D-WS-01 | Inline rename; delete goes through X-DLG-01. |
+| D-WS-05 | Project groups | Desktop | Creates, renames and deletes project groups. | - | Merge into D-WS-01 | Inline rename; delete goes through X-DLG-01. Defined in A113: one level, projects only, colour, collapse, reorder, Move to group (a project only; workspaces never move). |
 | D-WS-06 | Status appearance | Desktop | Sets a workspace's status colour and icon. | - | Keep | Feeds X-AG-01. |
 | D-WS-07 | Sidebar header menu | Desktop | Header options: filters, settings and help. | - | Merge into D-WS-01 | Header of the tree. |
 | D-WS-08 | Workspace board | Desktop | Board of workspaces by area, with drag and drop. | Area selection during drag | Extension | Owner accepted default 2026-11-12 (open question 4): the workspace board is an extension, not core. Shown through the extension view slot (D-SL-04). |

@@ -550,6 +550,25 @@ Upcoming runs start at the time of the call. A paused routine and a disabled aut
 A host that does not offer `calendar/1` says it is too
 old for the calendar.
 
+### Reviews
+
+The pull or merge request of a workspace's branch, and creating one (decision 0186). The provider is the primary
+remote's host: GitHub (`github.com`) through the host's `gh`, and every other host answers that it is unsupported yet.
+The service runs on the host the workspace is on, so an SSH host uses its own `gh` and login.
+
+| Command | What it does |
+|---|---|
+| `review show [-w <WORKSPACE>]` | Shows the review of the branch: number, title, state (`open`, `draft`, `merged`, `closed`), checks (`failing`, `pending`, `passing`, `none`) and link. Says when the branch has none. |
+| `review can-create [-w <WORKSPACE>]` | Says whether a review can be created now, and what blocks it: detached HEAD, the base branch itself, local changes, no upstream, behind or ahead of the upstream, a base missing on the remote, an existing review, or the provider's tool missing or not logged in. |
+| `review create [-w <WORKSPACE>] --base <BRANCH> --title <TITLE> [--body <TEXT> \| --body-file <FILE>] [--draft]` | Creates the review of the branch into `--base`. `--body-file -` reads the body from standard input. A refusal says why and shows the existing review when there is one. |
+| `review providers [-w <WORKSPACE>]` | Shows, one line per provider, whether the host's `gh` and `glab` are installed (with their version) and signed in, the accounts and hosts they report, and what to do next, such as ``not signed in: run `gh auth login` on this host``. Read-only: it never signs in and never shows a token. With `-w`, that workspace's provider comes first. `--json` prints each provider's `program`, `version`, `signed_in`, `accounts` (with `scopes` when the tool prints them), `diagnostic` and `unparsed_lines`. Works with `--host`. A host too old for `hosted-review-status/1` is refused with `service.capability_missing`. |
+
+The provider's tool is not given a token. `GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN` and the other token variables are
+removed from its environment, so a host that logs in with one of them must run `gh auth login` or `glab auth login`
+on that host. `review providers` runs the tools in the temporary folder with only a short list of system, login-folder
+and proxy variables, and at most once a minute per host (decision 0188); `MASSORCA_GLAB`
+names the `glab` program when it is an absolute path, like `MASSORCA_GH`.
+
 ### Orchestration
 
 Runs and their tasks for coordinator agents (decision 0190). A Run is a lightweight container for coordinated work.

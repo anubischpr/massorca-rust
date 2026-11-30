@@ -40,6 +40,7 @@ mod host_memory;
 mod host_ports;
 mod host_ports_secrets;
 mod host_storage;
+mod hosted_review_status;
 mod hosted_services;
 mod lifecycle;
 mod network;

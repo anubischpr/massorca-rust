@@ -35,6 +35,7 @@
     }]
   },
   "listing": {
+    "logo": "media/icon.svg",
     "category": "agents",
     "developer": { "name": "MassOrca" },
     "mention": "claude",
