@@ -9,7 +9,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use massorca_core_agents::Agents;
-use massorca_core_agents::account_credential::{Credential, CredentialAccessError};
+use massorca_core_agents::account_credential::{Credential, CredentialAccessError, Fingerprint};
 use massorca_core_agents::vendor_endpoint::{self, CheckedUrl};
 use ureq::Agent;
 use zeroize::Zeroizing;
@@ -55,19 +55,52 @@ pub(super) fn bearer(credential: &Credential) -> Header {
     ("Authorization", value)
 }
 
+/// Why the official endpoint gave no reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Failure {
+    /// The account's sign-in is no longer good (decision 0056, amendment of 2026-11-30): its token expired, so it was not
+    /// sent, or the endpoint refused it with HTTP 401, or it is a token the endpoint already refused, which is not sent
+    /// again. `fingerprint` says which token, without it.
+    SignIn { fingerprint: Fingerprint },
+    /// Any other failure, with a short reason that names no value.
+    Other(String),
+}
+
+/// The reason [`get`] gives for an HTTP 401, which [`read`] reads as [`Failure::SignIn`].
+const UNAUTHORIZED: &str = "the vendor's usage endpoint refused the sign-in (HTTP 401)";
+
 /// Reads `account`'s usage from its vendor's official endpoint. `None` when its kind has no endpoint this build may
 /// reach (in a build with test hooks, a kind with no fake origin), so the logs are read as before.
-pub(super) fn read(agents: &Agents, kind: &str, account: &str) -> Option<Result<Reading, String>> {
+///
+/// The token is not sent when it expired at `now` (decision 0056, amendment of 2026-11-30), or when it is the token
+/// `refused`, which the endpoint already refused or which had expired: both are [`Failure::SignIn`], with no network.
+pub(super) fn read(
+    agents: &Agents,
+    kind: &str,
+    account: &str,
+    refused: Option<Fingerprint>,
+    now: i64,
+) -> Option<Result<Reading, Failure>> {
     let endpoint = endpoint(kind)?;
     let origin = vendor_endpoint::reachable_origin(kind)?;
     let url = format!("{origin}{}", endpoint.path);
     let answer = agents.with_account_credential(kind, account, &url, |checked, credential| {
-        get(checked, &(endpoint.headers)(credential))
+        let fingerprint = credential.fingerprint();
+        if refused == Some(fingerprint) || credential.expired(now) {
+            return Err(Failure::SignIn { fingerprint });
+        }
+        get(checked, &(endpoint.headers)(credential)).map_err(|reason| {
+            if reason == UNAUTHORIZED {
+                Failure::SignIn { fingerprint }
+            } else {
+                Failure::Other(reason)
+            }
+        })
     });
     Some(match answer {
-        Ok(Ok(body)) => (endpoint.parse)(&body),
-        Ok(Err(reason)) => Err(reason),
-        Err(error) => Err(credential_reason(&error).to_owned()),
+        Ok(Ok(body)) => (endpoint.parse)(&body).map_err(Failure::Other),
+        Ok(Err(failure)) => Err(failure),
+        Err(error) => Err(Failure::Other(credential_reason(&error).to_owned())),
     })
 }
 
@@ -118,6 +151,7 @@ pub(super) fn get(url: &CheckedUrl, headers: &[Header]) -> Result<Vec<u8>, Strin
                 "the vendor's usage endpoint answered with a redirect (HTTP {status}), which is not followed"
             ));
         }
+        401 => return Err(UNAUTHORIZED.to_owned()),
         429 => return Err("the vendor's usage endpoint is rate limiting (HTTP 429)".to_owned()),
         _ => {
             return Err(format!(

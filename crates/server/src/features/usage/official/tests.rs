@@ -10,7 +10,7 @@ use massorca_core_agents::vendor_endpoint::{check_url, test_hooks};
 use tracing_subscriber::fmt::MakeWriter;
 use zeroize::Zeroizing;
 
-use super::{Header, epoch_ms, get};
+use super::{Header, UNAUTHORIZED, epoch_ms, get};
 
 const TOKEN: &str = "fake-token-official-7c1e";
 
@@ -126,6 +126,19 @@ fn a_429_and_other_statuses_are_failures_that_never_repeat_the_body() {
     let error = get_from("fake-usage-500", &broken).unwrap_err();
     assert!(error.contains("HTTP 500"), "{error}");
     assert!(!error.contains(TOKEN), "{error}");
+}
+
+#[test]
+fn a_401_is_the_refused_sign_in_and_never_repeats_the_body() {
+    let refused = Fake::serve(reply("401 Unauthorized", "", TOKEN.as_bytes()));
+    let error = get_from("fake-usage-401", &refused).unwrap_err();
+    assert_eq!(error, UNAUTHORIZED);
+    let forbidden = Fake::serve(reply("403 Forbidden", "", b"user:profile"));
+    let error = get_from("fake-usage-403", &forbidden).unwrap_err();
+    assert!(
+        error.contains("HTTP 403"),
+        "a 403 is another failure: {error}"
+    );
 }
 
 #[test]

@@ -77,6 +77,7 @@ fn row(usage: &AccountUsage) -> Vec<String> {
         UsageState::NoData => "no data".to_owned(),
         UsageState::Error => format!("error: {}", usage.error.as_deref().unwrap_or("unknown")),
         UsageState::SignedOut => "signed out".to_owned(),
+        UsageState::Refreshing => "waiting for the agent to refresh its sign-in".to_owned(),
         UsageState::Unknown => "unknown".to_owned(),
     };
     let cell = |kind: WindowKind| {
@@ -139,6 +140,19 @@ mod tests {
         };
         let text = lines(&UsageList::on(vec![usage]));
         assert!(text[1].contains("signed out"), "{text:?}");
+    }
+
+    #[test]
+    fn a_refreshing_account_says_it_waits_for_the_agent() {
+        let usage = AccountUsage {
+            state: UsageState::Refreshing,
+            ..AccountUsage::pending("claude", "a-3", "home")
+        };
+        let text = lines(&UsageList::on(vec![usage]));
+        assert!(
+            text[1].contains("waiting for the agent to refresh its sign-in"),
+            "{text:?}"
+        );
     }
 
     #[test]
