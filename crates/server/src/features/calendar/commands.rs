@@ -2,10 +2,9 @@
 
 use serde_json::json;
 
-use super::CommandDescriptor;
-use super::core_table::command;
+use crate::commands::{CommandDescriptor, command};
 
-pub(super) fn calendar_commands() -> Vec<CommandDescriptor> {
+pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
     vec![command(
         "calendar",
         "List the runs of routines and automations in a window of up to 62 days",

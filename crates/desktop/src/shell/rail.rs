@@ -3,35 +3,32 @@
 
 use super::actions::{RailFirst, RailLast, RailNext, RailPrevious};
 use super::tooltip::with_tooltip;
+use super::usage_popover::{RingFocus, usage_popover_state, usage_ring};
 use super::{Shell, change};
 use crate::model::morph::{MorphFrame, ease, incoming, outgoing};
 use crate::model::navigation::Mode;
 use crate::model::rail::{RailEntry, RailItem, rail_items, theme_label};
 use crate::model::roving::{FocusStep, step};
-use crate::model::shell::{Agent, UsageModel, UsageStatus, UsageWindowLine};
+use crate::model::shell::Agent;
 use crate::model::shell_state::ShellModel;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, Div, FocusHandle, IntoElement, KeyDownEvent,
-    Radians, Role, SharedString, Stateful, Transformation, WeakEntity, Window, div, prelude::*, px,
-    size, svg,
+    Animation, AnimationExt, AnyElement, App, Context, Div, FocusHandle, IntoElement, Radians,
+    Role, SharedString, Stateful, Transformation, Window, div, prelude::*, px, size, svg,
 };
-use massorca_ui::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
-use massorca_ui::components::button::{Button, ButtonSize};
-use massorca_ui::components::popover::{Popover, PopoverPlacement, PopoverVariant, PopoverWidth};
-use massorca_ui::components::skeleton::{LineWidth, Skeleton};
-use massorca_ui::components::usage_ring::{UsageReading, UsageRing, UsageSlot, usage_name};
+use massorca_ui::components::agent_icon::AgentKind;
 use massorca_ui::style::{FocusRing, Surface};
 use massorca_ui::tokens::{
     BORDER_WIDTH_THICK, DURATION_MODERATE, EASE_STANDARD, RADIUS_MD, RADIUS_XS, SIZE_ICON_MD,
     SIZE_RAIL_BUTTON, SIZE_RAIL_WIDTH, SIZE_TITLEBAR_MACOS, SPACE_1, SPACE_2, SPACE_HALF,
-    TYPE_BODY, TYPE_BODY_SM,
 };
-use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
+use massorca_ui::{ActiveTheme, IconName, Theme};
 
 /// The rail's GPUI state: a focus handle per item in roving order, and the morph in progress.
 #[derive(Debug)]
 pub(super) struct RailState {
     handles: Vec<FocusHandle>,
+    /// The link at the foot of a usage popover, which Enter or Space on a ring moves focus to (A102).
+    usage_link: FocusHandle,
     /// The item with the tab stop; the arrow keys move it.
     roving: usize,
     morph: Option<ModeMorph>,
@@ -63,6 +60,7 @@ impl RailState {
             .collect();
         Self {
             handles,
+            usage_link: cx.focus_handle(),
             roving: 0,
             morph: None,
             morph_count: 0,
@@ -239,8 +237,13 @@ fn rail_item(
         }
         RailItem::Usage(position) => {
             let usage = &model.snapshot().usage[position];
-            let open = model.usage_popover() == Some(position);
-            usage_ring(usage, position, open, handle, tab_stop, shell, theme)
+            let popover = usage_popover_state(model, position);
+            let focus = RingFocus {
+                ring: handle,
+                link: &state.usage_link,
+                tab_stop,
+            };
+            usage_ring(usage, position, popover, focus, shell, theme)
         }
     }
 }
@@ -381,199 +384,6 @@ fn morph_icon(
                 )
             },
         )
-}
-
-/// One provider's usage ring, in a focusable 36 px item. A click, Enter or Space opens its usage
-/// popover, which closes on a second press, Escape or a click outside (D-SH-15).
-fn usage_ring(
-    usage: &UsageModel,
-    position: usize,
-    open: bool,
-    handle: &FocusHandle,
-    tab_stop: bool,
-    shell: &WeakEntity<Shell>,
-    theme: &Theme,
-) -> AnyElement {
-    let kind = agent_kind(usage.agent);
-    let reading = usage_reading(usage.status);
-    let resets = (!usage.resets_in.is_empty()).then_some(usage.resets_in.as_str());
-    let name = usage_name(kind.label(), reading, resets, None);
-    let mut ring = UsageRing::new(kind, reading);
-    if let Some(resets) = resets {
-        ring = ring.resets_in(resets.to_owned());
-    }
-    if let Some(slot) = UsageSlot::new(usage.slot) {
-        ring = ring.slot(slot);
-    }
-    let press = shell.clone();
-    let key_press = shell.clone();
-    let focus = handle.clone().tab_stop(tab_stop);
-    let trigger = div()
-        .id(SharedString::from(format!("rail-usage-{position}")))
-        .debug_selector(move || format!("rail-usage-{position}"))
-        .group("rail-item")
-        .track_focus(&focus)
-        .focus_ring(theme)
-        .role(Role::Button)
-        .aria_label(name)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(SIZE_RAIL_BUTTON))
-        .rounded(px(RADIUS_MD))
-        .cursor_pointer()
-        .on_click(move |_, _, cx| {
-            change(&press, cx, move |shell| {
-                shell.model.toggle_usage_popover(position);
-            });
-        })
-        .on_key_down(move |event: &KeyDownEvent, _, cx| {
-            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                change(&key_press, cx, move |shell| {
-                    shell.model.toggle_usage_popover(position);
-                });
-                cx.stop_propagation();
-            }
-        })
-        .child(ring);
-    let dismiss = shell.clone();
-    Popover::new(("usage-popover", position), trigger)
-        .open(open)
-        .variant(PopoverVariant::Info)
-        .width(PopoverWidth::Small)
-        .placement(PopoverPlacement::Above)
-        .title("Usage")
-        .trigger_focus(handle.clone())
-        .on_dismiss(move |_, cx| change(&dismiss, cx, |shell| shell.model.close_usage_popover()))
-        .child(usage_popover_body(usage, position, shell, theme))
-        .into_any_element()
-}
-
-/// The popover's rows: the agent and its account, the reading or the state it is in, a failed read, each limit window,
-/// when it was read, and a refresh of its account (D-SH-15, ACC-09, ACC-15).
-fn usage_popover_body(
-    usage: &UsageModel,
-    position: usize,
-    shell: &WeakEntity<Shell>,
-    theme: &Theme,
-) -> Div {
-    let kind = agent_kind(usage.agent);
-    let who = if usage.label.is_empty() {
-        kind.label().to_string()
-    } else {
-        format!("{} · {}", kind.label(), usage.label)
-    };
-    let agent = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(SPACE_2))
-        .text_style(TYPE_BODY)
-        .text_color(theme.palette.text.primary)
-        .child(AgentIcon::new(kind).size(AgentIconSize::Small))
-        .child(who);
-    let mut body = div().flex().flex_col().gap(px(SPACE_1)).child(agent);
-    body = match usage.status.headline() {
-        Some(headline) => body.child(
-            div()
-                .id(SharedString::from(format!("usage-headline-{position}")))
-                .debug_selector(|| "usage-headline".to_owned())
-                .text_style(TYPE_BODY)
-                .text_color(theme.palette.text.primary)
-                .child(headline),
-        ),
-        None => body
-            .child(Skeleton::line(LineWidth::Full))
-            .child(Skeleton::line(LineWidth::Partial)),
-    };
-    if let Some(error) = &usage.error {
-        body = body.child(
-            div()
-                .id(SharedString::from(format!("usage-error-{position}")))
-                .debug_selector(|| "usage-error".to_owned())
-                .text_style(TYPE_BODY_SM)
-                .text_color(theme.palette.status.danger_fg)
-                .child(error.clone()),
-        );
-    }
-    for (index, line) in usage.windows.iter().enumerate() {
-        body = body.child(usage_window_row(line, position, index, theme));
-    }
-    if !usage.read_text.is_empty() {
-        body = body.child(usage_row(format!("Read {}", usage.read_text), theme));
-    }
-    if usage.windows.is_empty() && matches!(usage.status, UsageStatus::Percent(_)) {
-        // A reading with a percent and no windows, as the sample data gives.
-        if !usage.resets_in.is_empty() {
-            body = body.child(usage_row(format!("Resets in {}", usage.resets_in), theme));
-        }
-        // D-SH-15 lists a Plan row; the usage data does not carry the plan name yet.
-        body = body.child(usage_row("Plan not reported", theme));
-    }
-    if let Some(account) = &usage.account {
-        let shell = shell.clone();
-        let (kind_name, account_id) = (account.kind.clone(), account.account.clone());
-        body = body.child(
-            Button::new(
-                SharedString::from(format!("usage-refresh-{position}")),
-                "Refresh",
-            )
-            .size(ButtonSize::Compact)
-            .on_click(move |_, cx| {
-                let _ = shell.update(cx, |shell, cx| {
-                    shell.refresh_usage(kind_name.clone(), account_id.clone(), cx);
-                });
-            }),
-        );
-    }
-    body
-}
-
-/// One limit window's row: its name, what it holds, when it resets, and a limit reached (ACC-09, ACC-10).
-fn usage_window_row(
-    line: &UsageWindowLine,
-    position: usize,
-    index: usize,
-    theme: &Theme,
-) -> impl IntoElement {
-    let mut text = format!("{}: {}", line.title, line.value);
-    if !line.resets.is_empty() {
-        text = format!("{text} · {}", line.resets);
-    }
-    if line.limited {
-        text = format!("{text} · limit reached");
-    }
-    div()
-        .id(SharedString::from(format!(
-            "usage-window-{position}-{index}"
-        )))
-        .debug_selector(move || format!("usage-window-{position}-{index}"))
-        .text_style(TYPE_BODY_SM)
-        .text_color(theme.palette.text.secondary)
-        .child(text)
-}
-
-/// One caption row of the usage popover: "Resets in 2 days", "Plan" (D-SH-15).
-fn usage_row(text: impl IntoElement, theme: &Theme) -> impl IntoElement {
-    div()
-        .text_style(TYPE_BODY_SM)
-        .text_color(theme.palette.text.secondary)
-        .child(text)
-}
-
-/// The ring's reading for the status: a percentage draws its arc; the others draw none.
-fn usage_reading(status: UsageStatus) -> UsageReading {
-    match status {
-        UsageStatus::Percent(percent) => UsageReading::Percent(f32::from(percent)),
-        UsageStatus::Loading => UsageReading::Loading,
-        UsageStatus::NotReported => UsageReading::NotReported,
-        UsageStatus::Unavailable => UsageReading::Unavailable,
-        UsageStatus::NeedsNewerService => UsageReading::Unavailable,
-        UsageStatus::Failed { last } => UsageReading::Failed {
-            last: last.map(f32::from),
-        },
-    }
 }
 
 /// The mark of each agent: its own icon, never a letter (A16, A94).

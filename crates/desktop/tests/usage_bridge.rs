@@ -106,24 +106,18 @@ async fn usage_is_read_on_connect_and_an_unknown_account_shows_no_account() {
         "a home with no agent account has no usage entries"
     );
 
-    // While usage is off the service answers with no accounts; once it is on, an unknown account is refused. Either way
-    // no account of that name is shown.
-    match handle
+    // The host refuses an account id it does not know, rather than answering with an empty list.
+    let refused = handle
         .usage_refresh(UsageParams {
             kind: None,
             account: Some("no-such-account".to_owned()),
         })
         .await
-    {
-        Ok(list) => assert!(
-            list.accounts.is_empty(),
-            "no account of that name is shown: {list:?}"
-        ),
-        Err(refused) => assert!(
-            matches!(&refused, massorca_desktop::service::Refusal::Failed { code, .. } if code == "request.invalid_params"),
-            "got {refused:?}"
-        ),
-    }
+        .expect_err("an account id the host does not know is refused");
+    assert!(
+        matches!(&refused, massorca_desktop::service::Refusal::Failed { code, .. } if code == "request.invalid_params"),
+        "got {refused:?}"
+    );
 
     drop(bridge);
     stop_service(service).await;

@@ -1,5 +1,7 @@
 //! `project.add`, `project.list`, `project.show`, `project.inspect`, `project.remove` and `project.set_base` (capability `projects/1`), `project.update` (capability `project-update/1`, with `project-icon-color/1` for a Lucide icon's colour and `project-icon-refresh/1` for `refresh_icon`) and `project.init_git` (capability `project-init-git/1`), over the workspace domain.
 
+pub(super) mod commands;
+
 use std::sync::Arc;
 
 use massorca_core_workspace::Workspaces;

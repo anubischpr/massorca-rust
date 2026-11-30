@@ -4,6 +4,8 @@
 //! destination (decision 0127), under capability `automation-destinations/1`. Each automation's owner host, its orphans and
 //! the fence of a run or an edit (AUTO-08) are under capability `automation-owners/1`.
 
+pub(super) mod commands;
+
 mod calls;
 mod completion;
 mod definition;

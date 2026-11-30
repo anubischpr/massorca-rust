@@ -3,9 +3,9 @@
 
 use serde_json::{Value, json};
 
-use super::CommandDescriptor;
+use crate::commands::CommandDescriptor;
 
-pub(super) fn hosted_service_commands() -> Vec<CommandDescriptor> {
+pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
     let service = json!({ "enum": massorca_protocol::methods::hosted_services::SERVICE_IDS });
     vec![
         command(

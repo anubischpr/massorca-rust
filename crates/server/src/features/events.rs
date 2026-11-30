@@ -1,5 +1,7 @@
 //! `events.subscribe`: streams the event bus to a client (capability `events/1`).
 
+pub(super) mod commands;
+
 use massorca_protocol::methods::events;
 use massorca_protocol::{ErrorBody, capabilities};
 use tokio::sync::mpsc;

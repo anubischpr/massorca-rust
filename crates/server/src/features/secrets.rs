@@ -1,6 +1,8 @@
 //! The secret vault methods (capability `secrets/1`, decision 0071). Values travel only inward, in `secret.set`;
 //! no reply, error or event carries one.
 
+pub(super) mod commands;
+
 use std::sync::Arc;
 
 use massorca_core_store::SecretRequestRow;
