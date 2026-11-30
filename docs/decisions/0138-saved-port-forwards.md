@@ -21,7 +21,8 @@ that cannot be restored with its reason. A forward that cannot be restored stays
 - **D2 Shape.** A saved forward is a loopback port on this computer carried to a loopback port on the host (0131 D5).
   Both ports are fixed and above 0: a restored forward must keep its local port, so "any free port" cannot be saved.
   A host saves one forward per local port. Adding a second is refused with `forward.exists`; removing a port the host
-  does not save is refused with `forward.not_saved`.
+  does not save is refused with `forward.not_saved`. A local port below 1024 is saved as given, but on most systems binding
+  it needs privileges, so a restore reports it `failed` with `forward.local_bind_failed`; a port above 1023 avoids that.
 - **D3 Restore.** `host saved-forward restore NAME` keeps a `LiveHost` to the host, so connecting and reconnecting use
   the network backoff of REM-07. Each time the host is connected it opens every saved forward: it binds the local port
   on `127.0.0.1`, asks the host for the forward (`host.forward`, 0131), and carries connections as `host forward` does.
@@ -34,8 +35,12 @@ that cannot be restored with its reason. A forward that cannot be restored stays
     again at the next connection.
   - `waiting`: the host is not connected. Losing the connection ends every forward of that host, and each one is listed
     as waiting until the host connects again.
-  - `stopped`: Ctrl+C ended the restore.
+  - `stopped`: Ctrl+C ended the restore. A stop while a forward is still opening cancels that open, so every forward is
+    reported `stopped` and its local port is freed.
   The saved list is read again at each connection, so a forward saved or removed meanwhile applies from the next one.
+  Each entry is checked when the list is read: a local port of 0, or a local port an earlier entry already uses, is never
+  opened. The restore reports it `failed` with `forward.invalid`, and the file keeps it. Only the first read of the list is
+  fatal; a read that fails later keeps the list the restore had and reports `failed` with `forward.saved_unreadable` once.
   A host that refuses this device, or whose key changed, ends the restore with that error (REM-04).
 - **D4 Entry point.** `massorca host saved-forward add|ls|rm|restore NAME`, with `--json`. `add` takes `--local` and
   `--remote`, and `rm` takes `--local`. `add`, `ls` and `rm` make no connection. `restore` runs until Ctrl+C and prints
@@ -66,3 +71,5 @@ that cannot be restored with its reason. A forward that cannot be restored stays
 - `forwards.json` is read by this build only. Older builds ignore it.
 - `host forward NAME PORT` (0131) keeps its syntax and behaviour.
 - A saved forward is open only while `host saved-forward restore` runs, which the user has to start.
+- The restore engine, its accept loop and the saved-forward types exist only with the `local` feature, so the phone
+  build carries none of them.
