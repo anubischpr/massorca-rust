@@ -161,6 +161,42 @@ mod tests {
     }
 
     #[test]
+    fn gentle_shell_takes_the_text_like_claude_and_codex_and_antigravity_take_none() {
+        let built_ins = crate::catalog::built_ins();
+        let channel = |id: &str| {
+            built_ins
+                .iter()
+                .find(|kind| kind.id == id)
+                .expect("built in")
+                .instructions
+                .clone()
+        };
+        assert_eq!(channel("gentle-shell"), channel("claude"));
+        // No terminal flag of theirs is known: Codex's is an app-server parameter, Antigravity's a file (decision 0161).
+        assert_eq!(channel("codex"), None);
+        assert_eq!(channel("antigravity"), None);
+        let gentle = built_ins
+            .into_iter()
+            .find(|kind| kind.id == "gentle-shell")
+            .expect("built in");
+        assert_eq!(
+            withheld_note(&gentle),
+            "Delegation instructions were not given: this Gentle Shell CLI does not support --append-system-prompt."
+        );
+    }
+
+    #[test]
+    fn the_packaged_gentle_shell_declares_what_the_built_in_one_does() {
+        let packaged = KindDecl::from_json(include_str!(
+            "../../../packages/agents/massorca.gentle-shell/agents/gentle-shell.json"
+        ))
+        .expect("the packaged kind parses");
+        let built_in = KindDecl::from_json(include_str!("../kinds/gentle-shell.json"))
+            .expect("the built-in kind parses");
+        assert_eq!(packaged, built_in);
+    }
+
+    #[test]
     fn the_withheld_note_is_kept_until_a_run_clears_it() {
         let dir = tempfile::tempdir().expect("a temporary folder");
         assert_eq!(withheld(dir.path()), None);
