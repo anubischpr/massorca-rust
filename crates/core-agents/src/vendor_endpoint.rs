@@ -50,13 +50,29 @@ pub fn official_origin(kind: &str) -> Option<String> {
         .map(|(_, origin)| (*origin).to_owned())
 }
 
+/// The origin a request carrying `kind`'s credential may actually connect to: its official origin. In a build with test
+/// hooks (this crate's unit tests, or the `test-hooks` feature that only dev-dependencies enable) it is the overridden
+/// fake origin only, and `None` for a kind with no override, so no test build ever reaches a real vendor host. A caller
+/// asks this before building its URL, and [`CheckedUrl::reachable`] again right before it connects.
+#[cfg(not(any(test, feature = "test-hooks")))]
+pub fn reachable_origin(kind: &str) -> Option<String> {
+    official_origin(kind)
+}
+
+/// The origin a request carrying `kind`'s credential may actually connect to: in a build with test hooks, the overridden
+/// loopback origin only, and `None` for a kind with no override, so no test build ever reaches a real vendor host.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn reachable_origin(kind: &str) -> Option<String> {
+    test_hooks::overridden(kind)
+}
+
 /// A URL that [`check_url`] accepted for one kind: https, on that kind's official origin. It can only be made by the
 /// check, so holding one proves the check ran.
 ///
 /// The check covers this URL only. The request that carries the credential must not follow redirects: a redirect
-/// could send the credential to another origin. No HTTP client is a dependency of this workspace yet, so the caller
-/// builds its client with redirects disabled (`reqwest::redirect::Policy::none()`, ureq's `max_redirects(0)` or the
-/// like), https only and proxy variables ignored (reqwest's `.no_proxy()`), and treats any 3xx answer as a failure.
+/// could send the credential to another origin. The caller (the server's usage feature) builds its client with
+/// redirects disabled (ureq's `max_redirects(0)`), proxy variables ignored (ureq's `.proxy(None)`), and treats any 3xx
+/// answer as a failure; it asks [`CheckedUrl::reachable`] right before it connects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedUrl {
     kind: String,
@@ -72,6 +88,16 @@ impl CheckedUrl {
     /// The kind whose official origin it is on.
     pub fn kind(&self) -> &str {
         &self.kind
+    }
+
+    /// Whether a request may connect to this URL now: its origin is still the [`reachable_origin`] of its kind. Always
+    /// true in a normal build once the check passed; in a build with test hooks, false unless the kind has a fake
+    /// loopback origin, so a request refuses before any network.
+    pub fn reachable(&self) -> bool {
+        reachable_origin(&self.kind).is_some_and(|origin| {
+            let allowed = Origin::parse(&origin);
+            allowed.is_some() && allowed == Origin::parse(&self.url)
+        })
     }
 }
 
@@ -445,5 +471,25 @@ mod tests {
             assert!(caught.is_err(), "{origin}");
         }
         assert_eq!(official_origin("fake-endpoint-remote"), None);
+    }
+
+    /// With test hooks built in, a kind with no fake origin has nowhere to connect, even though its official URL passes the
+    /// check: no test reaches a real vendor host.
+    #[test]
+    fn a_test_build_reaches_only_a_fake_origin() {
+        let kind = "fake-endpoint-reach";
+        assert_eq!(reachable_origin("claude"), None);
+        assert_eq!(reachable_origin("codex"), None);
+        let official = check_url("claude", "https://api.anthropic.com/api/oauth/usage").unwrap();
+        assert!(!official.reachable(), "a real vendor host is never reached");
+        let codex = check_url("codex", "https://chatgpt.com/backend-api/wham/usage").unwrap();
+        assert!(!codex.reachable(), "a real vendor host is never reached");
+        let _fake = test_hooks::override_origin(kind, "http://127.0.0.1:9");
+        assert_eq!(
+            reachable_origin(kind).as_deref(),
+            Some("http://127.0.0.1:9")
+        );
+        let fake = check_url(kind, "http://127.0.0.1:9/usage").unwrap();
+        assert!(fake.reachable());
     }
 }

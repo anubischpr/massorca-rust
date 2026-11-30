@@ -106,11 +106,11 @@ impl PopoverPlacement {
         }
     }
 
-    /// The offset that moves the panel by `gap` away from the trigger, along the placement's axis.
-    pub(crate) fn offset(self, gap: f32) -> (f32, f32) {
+    /// The offset that moves the panel by `gap` away from the trigger, along the placement's axis, and down by `top_inset`.
+    pub(crate) fn offset(self, gap: f32, top_inset: f32) -> (f32, f32) {
         match self {
-            Self::Right => (gap, 0.),
-            Self::Below | Self::Above => (0., gap),
+            Self::Right => (gap, top_inset),
+            Self::Below | Self::Above => (0., gap + top_inset),
         }
     }
 }
@@ -202,6 +202,7 @@ pub struct Popover {
     variant: PopoverVariant,
     width: PopoverWidth,
     placement: PopoverPlacement,
+    top_inset: f32,
     layer: OverlayLayer,
     title: Option<SharedString>,
     children: Vec<AnyElement>,
@@ -234,6 +235,7 @@ impl Popover {
             variant: PopoverVariant::default(),
             width: PopoverWidth::default(),
             placement: PopoverPlacement::default(),
+            top_inset: 0.0,
             layer: OverlayLayer::default(),
             title: None,
             children: Vec::new(),
@@ -262,6 +264,13 @@ impl Popover {
 
     pub fn placement(mut self, placement: PopoverPlacement) -> Self {
         self.placement = placement;
+        self
+    }
+
+    /// Moves the panel down by `inset` px. For a trigger whose visible element sits inset within it, such as the usage ring
+    /// 2 px into its 36 px item, so a side panel's top edge lines up with that element. Default 0.
+    pub fn top_inset(mut self, inset: f32) -> Self {
+        self.top_inset = inset;
         self
     }
 
@@ -403,7 +412,7 @@ impl RenderOnce for Popover {
         }
 
         let (trigger_corner, panel_corner, gap) = self.placement.attachment();
-        let (offset_x, offset_y) = self.placement.offset(gap);
+        let (offset_x, offset_y) = self.placement.offset(gap, self.top_inset);
         let layer = match bounds.get() {
             Some(target) => anchored()
                 .attach(target, trigger_corner)
@@ -525,6 +534,22 @@ mod tests {
         assert_eq!(
             PopoverPlacement::Above.attachment(),
             (Anchor::TopLeft, Anchor::BottomLeft, -ANCHOR_GAP)
+        );
+    }
+
+    #[test]
+    fn a_top_inset_moves_the_panel_down_and_none_leaves_the_offset_alone() {
+        assert_eq!(
+            PopoverPlacement::Right.offset(ANCHOR_GAP, 0.0),
+            (ANCHOR_GAP, 0.0)
+        );
+        assert_eq!(
+            PopoverPlacement::Right.offset(ANCHOR_GAP, 2.0),
+            (ANCHOR_GAP, 2.0)
+        );
+        assert_eq!(
+            PopoverPlacement::Below.offset(ANCHOR_GAP, 2.0),
+            (0.0, ANCHOR_GAP + 2.0)
         );
     }
 
