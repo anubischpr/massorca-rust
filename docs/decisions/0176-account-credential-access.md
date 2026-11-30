@@ -139,3 +139,29 @@ outside core-agents calls the API yet, so no caller changes. `Credential` is re-
 
 **Consequences.** Breaks literals of `AgentsConfig`: the gate field is gone from the server's and the core-agents test
 service's literals.
+
+## Amendment 2026-11-29: the first production caller
+
+`with_account_credential` now has its first production caller: the server's usage feature, which reads the official
+usage endpoint of a signed-in `claude` or `codex` account before its local logs (decision 0154, amendment of
+2026-11-29).
+
+- **Hosts and headers.** The only URLs it asks for are `https://api.anthropic.com/api/oauth/usage` and
+  `https://chatgpt.com/backend-api/wham/usage`. The token goes in `Authorization: Bearer`. The Codex account id goes in
+  `ChatGPT-Account-Id`, only when present. Claude's request adds `anthropic-beta: oauth-2025-04-20`; each sends its
+  vendor CLI's `User-Agent`.
+- **The request.** It goes to the `CheckedUrl` the closure is handed, and to nothing else. It uses ureq over rustls
+  with `.proxy(None)`, `max_redirects(0)` and `http_status_as_error(false)`, so a 3xx comes back as a failure and is
+  never followed. It has a 10-second limit and reads at most 1 MiB of the answer. The header values that hold the token
+  or the account id are zeroed when dropped.
+- **Failures.** `CredentialAccessError` is mapped to a fixed reason per variant, and a failed request to a fixed reason
+  with at most its HTTP status. Neither carries a value, a path, an account id or the answer's body. Then the 0154
+  failure rule applies: the last endpoint reading is kept within its limit, else the local logs are shown with the
+  error.
+- **Test builds.** `vendor_endpoint::reachable_origin(kind)` is the origin a request may actually connect to, and
+  `CheckedUrl::reachable()` is asked right before connecting. In a normal build that origin is the official one. In a
+  build with test hooks (this crate's unit tests, or the `test-hooks` feature, which only dev-dependencies enable) it
+  is the overridden loopback origin only, and `None` for a kind with no override. The usage refresher runs in every
+  server service test, so this keeps every test build off the real vendor hosts. The server's dev-dependencies enable
+  `test-hooks` for its own tests. An override is one global per kind, so the server's tests that set one, and its usage
+  tests, run one at a time behind a lock.
