@@ -264,6 +264,9 @@ pub(crate) fn optional_text(value: Option<String>) -> Option<String> {
 }
 
 #[cfg(test)]
+mod record_scope_tests;
+
+#[cfg(test)]
 mod scope_tests {
     use std::sync::Arc;
 
@@ -275,7 +278,7 @@ mod scope_tests {
 
     use super::*;
 
-    fn project(store: &Store, id: &str) {
+    pub(super) fn project(store: &Store, id: &str) {
         store
             .insert_project(&ProjectRow {
                 id: id.to_owned(),
@@ -291,7 +294,7 @@ mod scope_tests {
             .unwrap();
     }
 
-    fn workspace(store: &Store, id: &str, project: &str) {
+    pub(super) fn workspace(store: &Store, id: &str, project: &str) {
         store
             .insert_workspace(&WorkspaceRow {
                 in_place: false,
@@ -313,7 +316,7 @@ mod scope_tests {
             .unwrap();
     }
 
-    fn team(store: &Store, id: &str, folder: &str) {
+    pub(super) fn team(store: &Store, id: &str, folder: &str) {
         store
             .insert_team(&TeamRow {
                 id: id.to_owned(),
@@ -328,7 +331,12 @@ mod scope_tests {
         store.set_team_workspace(id, folder).unwrap();
     }
 
-    fn task(store: &Store, team: &str, project: Option<&str>, session: Option<&str>) -> TaskRow {
+    pub(super) fn task(
+        store: &Store,
+        team: &str,
+        project: Option<&str>,
+        session: Option<&str>,
+    ) -> TaskRow {
         let row = TaskRow {
             id: new_id(),
             team_id: team.to_owned(),
@@ -350,7 +358,12 @@ mod scope_tests {
         row
     }
 
-    fn run(session: &str, workspace: &str, project: &str, workspace_only: bool) -> Principal {
+    pub(super) fn run(
+        session: &str,
+        workspace: &str,
+        project: &str,
+        workspace_only: bool,
+    ) -> Principal {
         Principal::Run(Arc::new(RunIdentity {
             session: session.to_owned(),
             workspace: workspace.to_owned(),
@@ -361,7 +374,7 @@ mod scope_tests {
 
     /// Teams `a` and `b` have folders `folder-a` and `folder-b` in the shared Bot teams project; team `a`'s project
     /// `linked` takes its code from project `app`, where worktree `app-wt` lives.
-    fn board() -> Store {
+    pub(super) fn board() -> Store {
         let store = Store::open_in_memory().unwrap();
         project(&store, "bot-teams");
         project(&store, "app");

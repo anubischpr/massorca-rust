@@ -14,7 +14,7 @@ use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::features::workspace_domain::{publish, shared};
 use crate::owner::Owner;
-use crate::permission::Permission;
+use crate::permission::{Permission, Principal, require_run_scope};
 use crate::registry::RegistrationHandle;
 
 use super::{blocking, invalid, non_blank, optional_text, selectors, store_error};
@@ -86,8 +86,9 @@ async fn show(ctx: RequestCtx, params: TeamProjectShowParams) -> Result<TeamProj
 
 async fn add(ctx: RequestCtx, params: TeamProjectAddParams) -> Result<TeamProject, ErrorBody> {
     let workspaces = shared(&ctx);
+    let principal = ctx.principal.clone();
     let project = blocking(&ctx, move |store, _agents| {
-        add_project(store, &workspaces, params)
+        add_project(store, &workspaces, &principal, params)
     })
     .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &project.team_id);
@@ -99,8 +100,9 @@ async fn update(
     params: TeamProjectUpdateParams,
 ) -> Result<TeamProject, ErrorBody> {
     let workspaces = shared(&ctx);
+    let principal = ctx.principal.clone();
     let project = blocking(&ctx, move |store, _agents| {
-        update_project(store, &workspaces, params)
+        update_project(store, &workspaces, &principal, params)
     })
     .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &project.team_id);
@@ -124,14 +126,19 @@ async fn remove(
     Ok(project)
 }
 
-fn add_project(
+/// Adds a project to a team. A team starts work in each of its projects later, so an agent run adds one only to a team
+/// in its scope, and links it only to a Workspaces project in its scope (decision 0191, G-c).
+pub(super) fn add_project(
     store: &Store,
     workspaces: &Workspaces,
+    principal: &Principal,
     params: TeamProjectAddParams,
 ) -> Result<TeamProject, ErrorBody> {
     let team = selectors::team(store, &params.team)?;
+    super::require_team_in_scope(store, principal, teams::PROJECT_ADD, &team)?;
     let code_source = code_source_name(&team, params.code_source)?;
     let source_project_id = source_project_id(workspaces, &team, params.source_project)?;
+    link_in_scope(principal, teams::PROJECT_ADD, source_project_id.as_deref())?;
     one_code_source(source_project_id.as_deref(), code_source.as_deref())?;
     let row = TeamProjectRow {
         id: new_id(),
@@ -147,12 +154,15 @@ fn add_project(
     Ok(project_view(&row, &workspace_projects(workspaces)?))
 }
 
-fn update_project(
+/// Changes a team's project, under the rule of [`add_project`]: a run cannot repoint it to a project outside its scope.
+pub(super) fn update_project(
     store: &Store,
     workspaces: &Workspaces,
+    principal: &Principal,
     params: TeamProjectUpdateParams,
 ) -> Result<TeamProject, ErrorBody> {
     let team = selectors::team(store, &params.team)?;
+    super::require_team_in_scope(store, principal, teams::PROJECT_UPDATE, &team)?;
     let mut row = selectors::team_project(store, &team, &params.project)?;
     if let Some(name) = params.name {
         row.name = non_blank(&name, "the project name")?;
@@ -166,6 +176,11 @@ fn update_project(
     let code_given = params.source_project.is_some() || params.code_source.is_some();
     if let Some(source) = params.source_project {
         row.source_project_id = source_project_id(workspaces, &team, Some(source))?;
+        link_in_scope(
+            principal,
+            teams::PROJECT_UPDATE,
+            row.source_project_id.as_deref(),
+        )?;
     }
     if params.code_source.is_some() {
         row.code_source = code_source_name(&team, params.code_source)?;
@@ -254,6 +269,19 @@ fn source_project_id(
             Ok(Some(workspaces.show_project(&selector)?.id))
         }
         None => Ok(None),
+    }
+}
+
+/// Refuses an agent run linking a team project to a Workspaces project outside its scope (decision 0191, G-c): the team
+/// would start its tasks there later. Other principals pass.
+fn link_in_scope(
+    principal: &Principal,
+    method: &str,
+    source: Option<&str>,
+) -> Result<(), ErrorBody> {
+    match source {
+        Some(source) => require_run_scope(principal, method, None, Some(source)),
+        None => Ok(()),
     }
 }
 

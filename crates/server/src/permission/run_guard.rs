@@ -277,8 +277,20 @@ const HANDLER: &[(&str, &str)] = &[
         "the handler checks the task's team and project (require_task_in_scope)",
     ),
     (
+        "team.bot_update",
+        "the handler checks every place the team uses (require_team_in_scope)",
+    ),
+    (
         "team.create",
         "a team record; the handler refuses full access",
+    ),
+    (
+        "team.project_add",
+        "the handler checks every place the team uses and the project it links",
+    ),
+    (
+        "team.project_update",
+        "the handler checks every place the team uses and the project it links",
     ),
     (
         "team.room_post",
@@ -383,10 +395,6 @@ const OPEN: &[(&str, &str)] = &[
         "a team record; its bot starts only through task.start, routines or the room",
     ),
     (
-        "team.bot_update",
-        "a team record; its bot starts only through task.start, routines or the room",
-    ),
-    (
         "team.inbox",
         "reads the bot messages of the run's own delegation",
     ),
@@ -400,15 +408,7 @@ const OPEN: &[(&str, &str)] = &[
         "team.message_send",
         "a message between bots of a delegation; it starts nothing",
     ),
-    (
-        "team.project_add",
-        "a team record; a task in it starts only through task.start",
-    ),
     ("team.project_rm", "a team record; it starts nothing"),
-    (
-        "team.project_update",
-        "a team record; a task in it starts only through task.start",
-    ),
     (
         "team.room_answer",
         "answers a card in the room; a start it causes passes the agents core",
@@ -887,6 +887,22 @@ mod tests {
             "{}",
             refused.message
         );
+    }
+
+    /// Team records a team starts work from later are checked by their handlers, not open (decision 0191, G-c).
+    #[test]
+    fn team_records_that_start_work_later_are_checked_by_their_handlers() {
+        for method in [
+            "team.bot_update",
+            "team.project_add",
+            "team.project_update",
+            "task.stop",
+        ] {
+            assert!(
+                matches!(run_guard(method), Some(RunGuard::Handler(_))),
+                "{method}"
+            );
+        }
     }
 
     /// Every core method, reads included, is classified: scoped by its params, checked by its handler, refused, or open

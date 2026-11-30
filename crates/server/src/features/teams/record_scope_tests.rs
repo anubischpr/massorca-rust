@@ -1,0 +1,215 @@
+//! Team records an agent run changes, and children it delegates, stay in its scope (decision 0191, G-c).
+
+use massorca_core_git::Git;
+use massorca_core_store::{BotRow, Store, TaskRow, now_ms};
+use massorca_core_workspace::Workspaces;
+use massorca_protocol::codes;
+use massorca_protocol::methods::teams::{
+    BotUpdateParams, TeamDelegateParams, TeamProjectAddParams, TeamProjectUpdateParams,
+};
+
+use super::scope_tests::{board, project, run, task};
+use super::task_start::run_scope_tests::{git, repo};
+use crate::permission::Principal;
+
+fn bot(store: &Store, team: &str, name: &str) -> BotRow {
+    let row = BotRow {
+        id: format!("{team}-{name}"),
+        team_id: team.to_owned(),
+        name: name.to_owned(),
+        job: "writes code".to_owned(),
+        kind: "not-installed".to_owned(),
+        model: None,
+        effort: None,
+        lead: false,
+        created_at: now_ms(),
+    };
+    store.insert_bot(&row).unwrap();
+    row
+}
+
+fn add(team: &str, name: &str, source: Option<&str>) -> TeamProjectAddParams {
+    TeamProjectAddParams {
+        team: team.to_owned(),
+        name: name.to_owned(),
+        goal: None,
+        brief: None,
+        source_project: source.map(str::to_owned),
+        code_source: None,
+    }
+}
+
+fn update(team: &str, name: &str, source: Option<&str>) -> TeamProjectUpdateParams {
+    TeamProjectUpdateParams {
+        team: team.to_owned(),
+        project: name.to_owned(),
+        name: None,
+        goal: Some("ship it".to_owned()),
+        brief: None,
+        source_project: source.map(str::to_owned),
+        code_source: None,
+    }
+}
+
+fn source_of(store: &Store, team_project: &str) -> Option<String> {
+    store
+        .get_team_project(team_project)
+        .unwrap()
+        .unwrap()
+        .source_project_id
+}
+
+/// A run in team `b`'s folder edits that team's bots and unlinked projects, and links none of them to a project; it edits
+/// nothing of team `a`. A run of project `app` cannot repoint team `a`'s project to another project. The owner can.
+#[test]
+fn a_run_edits_bots_and_projects_only_of_a_team_in_its_scope() {
+    let store = board();
+    project(&store, "other");
+    let roots = tempfile::tempdir().unwrap();
+    let workspaces = Workspaces::new(store.clone(), Git::with_binary("git"), roots.path().into());
+    bot(&store, "a", "Mara");
+    bot(&store, "b", "Jun");
+    let in_folder_b = run("b-lead", "folder-b", "bot-teams", true);
+    let in_app = run("a-lead", "app-wt", "app", false);
+
+    // In scope: team b's own bot and an unlinked project.
+    let bot_update = |principal: &Principal, team: &str, name: &str| {
+        super::bot::update_bot(
+            &store,
+            principal,
+            BotUpdateParams {
+                team: team.to_owned(),
+                bot: name.to_owned(),
+                name: None,
+                job: Some("reviews code".to_owned()),
+                kind: None,
+                model: None,
+                effort: None,
+                lead: None,
+                skills: None,
+            },
+        )
+    };
+    assert!(bot_update(&in_folder_b, "b", "Jun").is_ok());
+    let docs =
+        super::team_project::add_project(&store, &workspaces, &in_folder_b, add("b", "docs", None))
+            .expect("an unlinked project of its own team");
+    assert!(
+        super::team_project::update_project(
+            &store,
+            &workspaces,
+            &in_folder_b,
+            update("b", "docs", None)
+        )
+        .is_ok()
+    );
+
+    // Out of scope: another team's bot, and a link to a project the folder run does not hold.
+    for refused in [
+        bot_update(&in_folder_b, "a", "Mara"),
+        bot_update(&in_app, "a", "Mara"),
+    ] {
+        assert_eq!(refused.unwrap_err().code, codes::PERMISSION_RUN_SCOPE);
+    }
+    let linked = super::team_project::add_project(
+        &store,
+        &workspaces,
+        &in_folder_b,
+        add("b", "code", Some("app")),
+    );
+    assert_eq!(linked.unwrap_err().code, codes::PERMISSION_RUN_SCOPE);
+    assert_eq!(store.list_team_projects("b").unwrap().len(), 1);
+    let relinked = super::team_project::update_project(
+        &store,
+        &workspaces,
+        &in_folder_b,
+        update("b", "docs", Some("app")),
+    );
+    assert_eq!(relinked.unwrap_err().code, codes::PERMISSION_RUN_SCOPE);
+    assert_eq!(source_of(&store, &docs.id), None);
+
+    // The repoint from the review: a run of `app` points team a's project at `other`.
+    let repoint = super::team_project::update_project(
+        &store,
+        &workspaces,
+        &in_app,
+        update("a", "linked", Some("other")),
+    );
+    assert_eq!(repoint.unwrap_err().code, codes::PERMISSION_RUN_SCOPE);
+    assert_eq!(source_of(&store, "linked").as_deref(), Some("app"));
+
+    // The owner keeps every edit.
+    assert!(
+        super::team_project::update_project(
+            &store,
+            &workspaces,
+            &Principal::Owner,
+            update("a", "linked", Some("other"))
+        )
+        .is_ok()
+    );
+    assert_eq!(source_of(&store, "linked").as_deref(), Some("other"));
+}
+
+/// A writing child runs where its project links, so a run whose team project points outside its scope delegates none:
+/// it is refused before the child is stored or any worktree or branch is made. Back in scope, the child is planned; a
+/// read-only child shares the parent's own workspace (decision 0191, G-c).
+#[test]
+fn a_run_delegates_no_child_into_a_project_outside_its_scope() {
+    let store = board();
+    let roots = tempfile::tempdir().unwrap();
+    let other_dir = roots.path().join("other");
+    repo(&other_dir);
+    project(&store, "other");
+    let caller = bot(&store, "a", "Mara");
+    bot(&store, "a", "Jun");
+    let parent = task(&store, "a", Some("linked"), Some("a-lead"));
+    let mut linked = store.get_team_project("linked").unwrap().unwrap();
+    linked.source_project_id = Some("other".to_owned());
+    assert!(store.update_team_project(&linked).unwrap());
+    let in_app = run("a-lead", "app-wt", "app", false);
+    let params = |read_only: bool| TeamDelegateParams {
+        bot: Some("Jun".to_owned()),
+        text: "write the parser".to_owned(),
+        team: None,
+        read_only,
+        session: Some("a-lead".to_owned()),
+        agent_token: Some("token".to_owned()),
+        request_id: None,
+    };
+    let tasks: fn(&Store) -> Vec<TaskRow> = |store| store.list_tasks(Some("a")).unwrap();
+    let before = tasks(&store).len();
+    let branches = || git(&other_dir, &["branch", "--format=%(refname:short)"]);
+    let branches_before = branches();
+
+    let refused =
+        super::team_delegate::plan_child(&store, &in_app, &params(false), &parent, &caller)
+            .unwrap_err();
+    assert_eq!(
+        refused.code,
+        codes::PERMISSION_RUN_SCOPE,
+        "{}",
+        refused.message
+    );
+    assert!(refused.message.contains("other"), "{}", refused.message);
+    assert_eq!(tasks(&store).len(), before, "no child is stored");
+    assert!(
+        store.list_workspaces(Some("other")).unwrap().is_empty(),
+        "no worktree is made"
+    );
+    assert_eq!(branches(), branches_before, "no branch is made");
+
+    // A read-only child shares the parent's workspace, which is the run's own.
+    assert!(
+        super::team_delegate::plan_child(&store, &in_app, &params(true), &parent, &caller).is_ok()
+    );
+    // Back in the run's project, the writing child is planned; the owner plans it either way.
+    linked.source_project_id = Some("app".to_owned());
+    assert!(store.update_team_project(&linked).unwrap());
+    let (child, picked) =
+        super::team_delegate::plan_child(&store, &in_app, &params(false), &parent, &caller)
+            .unwrap();
+    assert_eq!(child.project_id.as_deref(), Some("linked"));
+    assert!(!picked);
+    assert_eq!(tasks(&store).len(), before, "planning stores nothing");
+}

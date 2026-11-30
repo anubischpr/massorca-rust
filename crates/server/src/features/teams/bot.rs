@@ -13,7 +13,7 @@ use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::features::workspace_domain::publish;
 use crate::owner::Owner;
-use crate::permission::Permission;
+use crate::permission::{Permission, Principal};
 use crate::registry::RegistrationHandle;
 
 use super::task_state;
@@ -75,7 +75,11 @@ async fn add(ctx: RequestCtx, params: BotAddParams) -> Result<Bot, ErrorBody> {
 }
 
 async fn update(ctx: RequestCtx, params: BotUpdateParams) -> Result<Bot, ErrorBody> {
-    let bot = blocking(&ctx, move |store, _agents| update_bot(store, params)).await?;
+    let principal = ctx.principal.clone();
+    let bot = blocking(&ctx, move |store, _agents| {
+        update_bot(store, &principal, params)
+    })
+    .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &bot.team_id);
     Ok(bot)
 }
@@ -111,8 +115,15 @@ fn add_bot(store: &Store, params: BotAddParams) -> Result<Bot, ErrorBody> {
     Ok(bot_view(&row, skills))
 }
 
-fn update_bot(store: &Store, params: BotUpdateParams) -> Result<Bot, ErrorBody> {
+/// Changes a bot. Its team starts that bot later in every place it uses, so an agent run changes only a bot of a team in
+/// its scope (decision 0191, G-c).
+pub(super) fn update_bot(
+    store: &Store,
+    principal: &Principal,
+    params: BotUpdateParams,
+) -> Result<Bot, ErrorBody> {
     let team = selectors::team(store, &params.team)?;
+    super::require_team_in_scope(store, principal, teams::BOT_UPDATE, &team)?;
     let mut row = selectors::bot(store, &team, &params.bot)?;
     let skills = params.skills.map(skill_names).transpose()?;
     if let Some(name) = params.name {

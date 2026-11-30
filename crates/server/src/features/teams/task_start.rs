@@ -1267,7 +1267,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod run_scope_tests {
+pub(super) mod run_scope_tests {
     use std::path::Path;
     use std::sync::Arc;
 
@@ -1280,7 +1280,7 @@ mod run_scope_tests {
 
     use super::*;
 
-    fn git(dir: &Path, args: &[&str]) -> String {
+    pub(in crate::features::teams) fn git(dir: &Path, args: &[&str]) -> String {
         let out = massorca_process::command("git")
             .args([
                 "-c",
@@ -1301,7 +1301,7 @@ mod run_scope_tests {
     }
 
     /// A git repository with one commit on `main`.
-    fn repo(dir: &Path) {
+    pub(in crate::features::teams) fn repo(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         git(dir, &["init", "-q", "-b", "main"]);
         std::fs::write(dir.join("README.md"), "app\n").unwrap();
