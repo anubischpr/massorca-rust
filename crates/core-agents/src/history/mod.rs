@@ -12,10 +12,14 @@ use std::time::SystemTime;
 use massorca_protocol::methods::history::{Conversation, HistoryList, Role};
 use serde_json::Value;
 
-use crate::log_files::{scan, walk};
+use crate::log_files::{ScanEnd, scan_within, walk};
 
 /// Characters of a title.
 const MAX_TITLE_CHARS: usize = 120;
+/// Conversation logs listed per call, newest first, across every folder read.
+pub(crate) const MAX_LISTED_FILES: usize = 1_000;
+/// Bytes of log read per call; a listing counts every conversation's messages within it.
+pub(crate) const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 
 /// One folder that may hold a kind's conversation logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,8 +52,8 @@ pub struct Line {
     pub turn: Option<Turn>,
 }
 
-/// One agent kind's log format (decision 0157): where its logs sit and what one line says. Listing is shared; a new
-/// agent adds a reader and lists it in `readers`.
+/// One agent kind's log format (decision 0157): where its logs sit and what one line says. Listing and the bounds are
+/// shared; a new agent adds a reader and lists it in `readers`.
 pub trait HistoryReader: Send + Sync {
     /// The agent kind, such as `claude`.
     fn kind(&self) -> &'static str;
@@ -72,24 +76,59 @@ pub fn reader(kind: &str) -> Option<&'static dyn HistoryReader> {
         .find(|reader| reader.kind() == kind)
 }
 
-/// Every conversation in the logs of `homes` (of `kind` when given), newest first.
+/// Every conversation in the logs of `homes` (of `kind` when given), newest first, within the default bounds.
 pub fn list(homes: &[HistoryHome], kind: Option<&str>) -> HistoryList {
+    list_within(homes, kind, Limits::DEFAULT)
+}
+
+/// `list` within `limits`.
+pub(crate) fn list_within(
+    homes: &[HistoryHome],
+    kind: Option<&str>,
+    limits: Limits,
+) -> HistoryList {
+    let (found, mut truncated) = find(homes, kind, limits.files);
+    let mut budget = limits.bytes;
     let mut conversations = Vec::new();
-    for log in find(homes, kind) {
+    for log in &found {
         let Some(reader) = reader(&log.kind) else {
             continue;
         };
-        let summary = read_log(reader, &log.path);
-        if summary.count > 0 {
-            conversations.push(conversation(&log, &summary));
+        let read = read_log(reader, &log.path, &mut budget);
+        match read.end {
+            ScanEnd::Complete => {}
+            ScanEnd::OutOfBudget => {
+                truncated = true;
+                break;
+            }
+            ScanEnd::Unavailable => continue,
+        }
+        if read.summary.count > 0 {
+            conversations.push(conversation(log, &read.summary));
         }
     }
     // Stable, so conversations with the same last update keep the order of their files.
     conversations.sort_by_key(|conversation| Reverse(conversation.updated_at_ms));
     HistoryList {
         conversations,
-        truncated: false,
+        truncated,
     }
+}
+
+/// The bounds of one call. The service uses `DEFAULT`; tests use smaller ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// Conversation logs listed per call, newest first.
+    pub(crate) files: usize,
+    /// Bytes of log read per call.
+    pub(crate) bytes: u64,
+}
+
+impl Limits {
+    pub(crate) const DEFAULT: Self = Self {
+        files: MAX_LISTED_FILES,
+        bytes: MAX_READ_BYTES,
+    };
 }
 
 /// A conversation log the walk found, before it is read.
@@ -101,8 +140,8 @@ struct Found {
     modified: SystemTime,
 }
 
-/// The logs of `homes` (of `kind` when given), newest first.
-fn find(homes: &[HistoryHome], kind: Option<&str>) -> Vec<Found> {
+/// The logs of `homes` (of `kind` when given), newest first and at most `max_files`, and whether that cut any.
+fn find(homes: &[HistoryHome], kind: Option<&str>, max_files: usize) -> (Vec<Found>, bool) {
     let mut found = Vec::new();
     for home in homes {
         if kind.is_some_and(|kind| kind != home.kind) {
@@ -129,7 +168,15 @@ fn find(homes: &[HistoryHome], kind: Option<&str>) -> Vec<Found> {
         }
     }
     found.sort_by_key(|log| Reverse(log.modified));
-    found
+    let truncated = found.len() > max_files;
+    found.truncate(max_files);
+    (found, truncated)
+}
+
+/// What one read of a conversation's log found.
+struct Read {
+    summary: Summary,
+    end: ScanEnd,
 }
 
 /// The facts a conversation's log sums up to.
@@ -143,10 +190,10 @@ struct Summary {
     count: u64,
 }
 
-/// Reads one conversation's log in one pass and sums it up.
-fn read_log(reader: &dyn HistoryReader, path: &Path) -> Summary {
+/// Reads one conversation's log in one pass, within the bytes `budget` has left.
+fn read_log(reader: &dyn HistoryReader, path: &Path, budget: &mut u64) -> Read {
     let mut summary = Summary::default();
-    scan(path, "", |value| {
+    let end = scan_within(path, "", budget, |value| {
         let line = reader.read_line(&value);
         if let Some(at) = line.at_ms {
             summary.started_at_ms = Some(summary.started_at_ms.map_or(at, |first| first.min(at)));
@@ -166,7 +213,7 @@ fn read_log(reader: &dyn HistoryReader, path: &Path) -> Summary {
             summary.prompt_title = Some(one_line(&turn.text));
         }
     });
-    summary
+    Read { summary, end }
 }
 
 fn conversation(log: &Found, summary: &Summary) -> Conversation {

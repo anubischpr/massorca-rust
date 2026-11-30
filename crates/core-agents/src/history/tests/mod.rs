@@ -2,11 +2,13 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
 use super::HistoryHome;
 
+mod bounds;
 mod claude;
 
 pub(super) const SESSION: &str = "0195c0de-0000-7000-8000-0000000000a1";
@@ -22,6 +24,13 @@ pub(super) fn write_lines(path: &Path, lines: &[Value]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
     fs::write(path, text).unwrap();
+}
+
+/// Sets a log's modification time, so the newest-first order is the one a test means.
+pub(super) fn set_modified(path: &Path, seconds: u64) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+        .unwrap();
 }
 
 pub(super) fn home(kind: &str, label: &str, path: &Path) -> HistoryHome {
