@@ -4,9 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use massorca_core_agents::{
-    Agents, AgentsConfig, BuiltInPackages, SearchEnv, UsageGate, VendorSearch,
-};
+use massorca_core_agents::{Agents, AgentsConfig, BuiltInPackages, SearchEnv, VendorSearch};
 use massorca_core_git::Git;
 use massorca_core_store::{
     AutomationRow, AutomationRunRow, OwnerHost, ProjectKind, ProjectRow, Store, new_id, run_state,
@@ -235,7 +233,6 @@ fn idle_agents(store: &Store, workspaces: &Arc<Workspaces>, profile: &std::path:
         kind_packages: Arc::new(BuiltInPackages),
         vendor_env: None,
         vendor_search: VendorSearch::fixed(SearchEnv::current()),
-        usage_gate: UsageGate::default(),
         kind_settings: None,
     })
 }
