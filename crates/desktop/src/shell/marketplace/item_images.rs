@@ -1,5 +1,6 @@
 //! A package's listed images: a card's logo and an item page's banner, fetched through `extensions.asset`.
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -7,20 +8,27 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use gpui::{App, Global, Image, ImageFormat, ImageSource, WeakEntity};
 use massorca_protocol::methods::extensions::ExtensionAssetParams;
+use massorca_ui::{ActiveTheme, Theme};
 
 use super::MarketplaceFrame;
 use crate::model::marketplace::{HostTarget, ImageKey, ImageSlots, MarketplaceItem};
 use crate::service::ServiceHandle;
 use crate::shell::Shell;
 
-/// Every listed image asked for so far, by key; a global, so page draws read it directly.
+/// The listed images asked for so far, by key, and single-ink marks drawn in each ink; a global, so draws read it.
 #[derive(Default)]
-struct ItemImages(ImageSlots<Arc<Image>>);
+struct ItemImages {
+    slots: ImageSlots<Arc<Image>>,
+    inked: BTreeMap<(ImageKey, String), Arc<Image>>,
+}
 
 impl Global for ItemImages {}
 
 /// The longest side a listed image may have; a larger one is refused before its pixels are decoded.
 const MAX_IMAGE_SIDE: u32 = 4096;
+
+/// The paint a single-ink mark uses for the ink it is drawn in.
+const CURRENT_COLOUR: &str = "currentColor";
 
 /// The logo a card draws, once it has loaded.
 pub(super) fn logo(
@@ -40,14 +48,15 @@ pub(super) fn banner(
     listed(frame, item.banner_key()?, cx)
 }
 
-/// The loaded image of a key; the first ask for it starts its fetch, when a service is connected.
+/// The loaded image of a key in the current theme's ink; the first ask starts its fetch, when a service is connected.
 fn listed(frame: &MarketplaceFrame, key: ImageKey, cx: &mut App) -> Option<ImageSource> {
-    let images = &mut cx.default_global::<ItemImages>().0;
-    if let Some(image) = images.loaded(&key) {
-        return Some(image.into());
+    let ink = ink_of(cx.theme());
+    let images = cx.default_global::<ItemImages>();
+    if let Some(image) = images.slots.loaded(&key) {
+        return Some(inked(&mut images.inked, &key, image, &ink).into());
     }
     let service = frame.service.clone()?;
-    if images.begin(&key) {
+    if images.slots.begin(&key) {
         fetch(service, key, frame.shell.clone(), cx);
     }
     None
@@ -73,7 +82,7 @@ fn fetch(service: ServiceHandle, key: ImageKey, shell: WeakEntity<Shell>, cx: &m
             }
             Err(_) => None,
         };
-        cx.update_global::<ItemImages, _>(|images, _| images.0.finish(&key, image));
+        cx.update_global::<ItemImages, _>(|images, _| images.slots.finish(&key, image));
         let _ = shell.update(cx, |_, cx| cx.notify());
     })
     .detach();
@@ -105,10 +114,43 @@ fn decode(data: &str) -> Option<Arc<Image>> {
     Some(Arc::new(Image::from_bytes(listed, bytes)))
 }
 
+/// The ink a single-ink mark is drawn in: the theme's primary text colour, as `#rrggbb`.
+fn ink_of(theme: &Theme) -> String {
+    let ink = theme.palette.text.primary;
+    let channel = |value: f32| (value * 255.0).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        channel(ink.r),
+        channel(ink.g),
+        channel(ink.b)
+    )
+}
+
+/// The image a listed asset draws in `ink`: an SVG that paints `currentColor` takes the ink; others are kept as listed.
+fn inked(
+    cache: &mut BTreeMap<(ImageKey, String), Arc<Image>>,
+    key: &ImageKey,
+    image: Arc<Image>,
+    ink: &str,
+) -> Arc<Image> {
+    let text = match image.format {
+        ImageFormat::Svg => std::str::from_utf8(&image.bytes).ok(),
+        _ => None,
+    };
+    let Some(text) = text.filter(|text| text.contains(CURRENT_COLOUR)) else {
+        return image;
+    };
+    cache
+        .entry((key.clone(), ink.to_owned()))
+        .or_insert_with(|| {
+            let recoloured = text.replace(CURRENT_COLOUR, ink);
+            Arc::new(Image::from_bytes(ImageFormat::Svg, recoloured.into_bytes()))
+        })
+        .clone()
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use massorca_ui::Appearance;
 
     use super::*;
@@ -128,7 +170,10 @@ mod tests {
     }
 
     fn svg(text: &str) -> Arc<Image> {
-        Arc::new(Image::from_bytes(ImageFormat::Svg, text.as_bytes().to_vec()))
+        Arc::new(Image::from_bytes(
+            ImageFormat::Svg,
+            text.as_bytes().to_vec(),
+        ))
     }
 
     fn text_of(image: &Image) -> &str {
@@ -157,7 +202,10 @@ mod tests {
         let mark = svg(SINGLE_INK);
         let in_dark = inked(&mut cache, &key(), mark.clone(), &dark);
         let in_light = inked(&mut cache, &key(), mark, &light);
-        assert!(!Arc::ptr_eq(&in_dark, &in_light), "light draws its own image");
+        assert!(
+            !Arc::ptr_eq(&in_dark, &in_light),
+            "light draws its own image"
+        );
         assert!(!text_of(&in_light).contains(dark.as_str()));
     }
 
@@ -167,7 +215,10 @@ mod tests {
         let mut cache = BTreeMap::new();
         let mark = svg(FULL_COLOUR);
         let drawn = inked(&mut cache, &key(), mark.clone(), &dark);
-        assert!(Arc::ptr_eq(&drawn, &mark), "a full-colour mark is drawn as listed");
+        assert!(
+            Arc::ptr_eq(&drawn, &mark),
+            "a full-colour mark is drawn as listed"
+        );
         assert_eq!(drawn.bytes, FULL_COLOUR.as_bytes());
     }
 }
