@@ -1,0 +1,156 @@
+//! `massorca file ls|cat`: a workspace's files, read-only and held inside its root (decision 0136). Works with --host.
+
+use clap::{Args, Subcommand};
+use massorca_client::Client;
+use massorca_protocol::methods::files::{
+    FileEntry, FileKind, FileList, FileListParams, FileRead, FileReadParams, MAX_RANGE_BYTES,
+    MAX_READ_BYTES,
+};
+
+use crate::connect::connect;
+use crate::cwd_path::PathRules;
+use crate::error::CliError;
+use crate::output::Output;
+use crate::target::Target;
+
+#[derive(Debug, Subcommand)]
+pub enum FileCommand {
+    /// Lists a directory of a workspace, sorted by name; `.git` is left out and links are not followed.
+    Ls(LsArgs),
+    /// Prints a workspace file. A whole file is read up to 4 MiB; `--offset` and `--length` read a range of at
+    /// most 256 KiB.
+    Cat(CatArgs),
+}
+
+/// The workspace whose files are read.
+#[derive(Debug, Clone, Args)]
+pub struct WorkspaceFlag {
+    /// Workspace id, name or path; a git worktree or a folder workspace.
+    #[arg(short = 'w', long = "workspace")]
+    pub workspace: String,
+}
+
+#[derive(Debug, Args)]
+pub struct LsArgs {
+    /// The directory, relative to the workspace root; defaults to the root.
+    pub path: Option<String>,
+    #[command(flatten)]
+    pub workspace: WorkspaceFlag,
+    /// Most entries listed (default 1000, at most 10000).
+    #[arg(long, value_name = "N")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub struct CatArgs {
+    /// The file, relative to the workspace root, with `/` separators.
+    pub path: String,
+    #[command(flatten)]
+    pub workspace: WorkspaceFlag,
+    /// Where a range read starts, in bytes.
+    #[arg(long, value_name = "N")]
+    pub offset: Option<u64>,
+    /// Bytes a range read returns, at most 262144.
+    #[arg(long, value_name = "N")]
+    pub length: Option<u32>,
+}
+
+/// Runs one `file` subcommand against the service `target` names.
+pub async fn execute(
+    target: &Target,
+    autostart: bool,
+    command: FileCommand,
+    output: Output,
+) -> Result<(), CliError> {
+    let rules = PathRules::for_target(target);
+    let client = connect(target, autostart).await?;
+    match command {
+        FileCommand::Ls(args) => run_ls(&client, rules, args, output).await,
+        FileCommand::Cat(args) => run_cat(&client, rules, args, output).await,
+    }
+}
+
+async fn run_ls(
+    client: &Client,
+    rules: PathRules,
+    args: LsArgs,
+    output: Output,
+) -> Result<(), CliError> {
+    let list = client
+        .file_list(&FileListParams {
+            workspace: rules.selector(&args.workspace.workspace)?,
+            path: args.path,
+            limit: args.limit,
+        })
+        .await?;
+    output.success(&list, &list_lines(&list));
+    Ok(())
+}
+
+async fn run_cat(
+    client: &Client,
+    rules: PathRules,
+    args: CatArgs,
+    output: Output,
+) -> Result<(), CliError> {
+    let read = client
+        .file_read(&FileReadParams {
+            workspace: rules.selector(&args.workspace.workspace)?,
+            path: args.path,
+            offset: args.offset,
+            length: args.length,
+        })
+        .await?;
+    output.success(&read, &[cat_text(&read)]);
+    Ok(())
+}
+
+/// One line per entry: its kind, a file's size, and its name, a directory's with a trailing `/`.
+pub fn list_lines(list: &FileList) -> Vec<String> {
+    let mut lines: Vec<String> = list.entries.iter().map(entry_line).collect();
+    if lines.is_empty() {
+        lines.push("(empty)".to_owned());
+    }
+    if list.truncated {
+        lines.push(format!(
+            "(more entries past the first {}; raise --limit)",
+            list.entries.len()
+        ));
+    }
+    lines
+}
+
+fn entry_line(entry: &FileEntry) -> String {
+    let (kind, suffix) = match entry.kind {
+        FileKind::File => ("file", ""),
+        FileKind::Dir => ("dir", "/"),
+        FileKind::Symlink => ("link", ""),
+        FileKind::Other | FileKind::Unknown => ("other", ""),
+    };
+    let size = entry.size.map(|size| size.to_string()).unwrap_or_default();
+    format!("{kind:<5} {size:>10}  {}{suffix}", entry.name)
+}
+
+/// The file's text, or a summary when it is binary or too large to read whole.
+pub fn cat_text(read: &FileRead) -> String {
+    if read.too_large {
+        return format!(
+            "{}: {} bytes, over the {} MiB limit of a whole read; use --offset and --length to read up to {} KiB at a time",
+            read.path,
+            read.size,
+            MAX_READ_BYTES >> 20,
+            MAX_RANGE_BYTES >> 10
+        );
+    }
+    let bytes = read.decoded().unwrap_or_default();
+    if read.binary {
+        return format!(
+            "{}: {} bytes of binary data at offset {}; use --json for the bytes",
+            read.path,
+            bytes.len(),
+            read.offset
+        );
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    text.strip_suffix('\n').unwrap_or(&text).to_owned()
+}

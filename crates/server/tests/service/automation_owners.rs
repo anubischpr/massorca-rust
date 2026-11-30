@@ -9,8 +9,8 @@ use massorca_client::Client;
 use massorca_core_store::{OwnerHost, Store, now_ms};
 use massorca_protocol::codes;
 use massorca_protocol::methods::automations::{
-    Automation, AutomationOwner, AutomationOwnerHost, AutomationOwnerState, AutomationRunNowParams,
-    AutomationRunsParams, AutomationUpdateParams,
+    Automation, AutomationFencedRef, AutomationOwner, AutomationOwnerHost, AutomationOwnerState,
+    AutomationRunNowParams, AutomationRunsParams, AutomationUpdateParams,
 };
 
 use super::automations::{create_params, folder_project, update_of};
@@ -33,6 +33,20 @@ fn run_expecting(automation: &str, owner: Option<AutomationOwner>) -> Automation
         automation: automation.to_owned(),
         expected_owner: owner,
     }
+}
+
+fn fenced(automation: &str, owner: Option<AutomationOwner>) -> AutomationFencedRef {
+    AutomationFencedRef {
+        automation: automation.to_owned(),
+        expected_owner: owner,
+    }
+}
+
+async fn shown(client: &Client, automation: &str) -> Automation {
+    client
+        .automation_show(&super::automations::reference(automation))
+        .await
+        .expect("automation.show")
 }
 
 async fn run_count(client: &Client, automation: &str) -> usize {
@@ -311,5 +325,173 @@ async fn an_orphan_can_still_be_edited_with_the_owner_it_shows() {
     let ownership = edited.owner.expect("an owner");
     assert_eq!(ownership.state, AutomationOwnerState::Orphan);
     assert_eq!(ownership.owner, owner_of(&shown));
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn enable_disable_or_remove_echoing_another_owner_is_refused_and_changes_nothing() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let automation = created(&client, home.path()).await;
+    let seen = owner_of(&automation);
+    let stale = AutomationOwner {
+        revision: seen.revision + 1,
+        ..seen.clone()
+    };
+    let removed_target = AutomationOwner {
+        host: AutomationOwnerHost::Ssh {
+            target: "build-box".to_owned(),
+            generation: Some(1),
+        },
+        ..seen.clone()
+    };
+
+    let refused = client
+        .automation_disable_expecting(&fenced(&automation.id, Some(stale.clone())))
+        .await
+        .expect_err("a disable with another owner is refused");
+    assert_eq!(remote_code(&refused), codes::AUTOMATION_OWNER_CHANGED);
+    let refused = client
+        .automation_disable_expecting(&fenced(&automation.id, Some(removed_target.clone())))
+        .await
+        .expect_err("an unregistered target is refused");
+    assert_eq!(remote_code(&refused), codes::AUTOMATION_SSH_TARGET_REMOVED);
+    assert!(
+        shown(&client, &automation.id).await.enabled,
+        "still enabled"
+    );
+
+    let disabled = client
+        .automation_disable_expecting(&fenced(&automation.id, Some(seen.clone())))
+        .await
+        .expect("the owner it saw is accepted");
+    assert!(!disabled.enabled);
+    let refused = client
+        .automation_enable_expecting(&fenced(&automation.id, Some(stale.clone())))
+        .await
+        .expect_err("an enable with another owner is refused");
+    assert_eq!(remote_code(&refused), codes::AUTOMATION_OWNER_CHANGED);
+    let after = shown(&client, &automation.id).await;
+    assert!(!after.enabled, "still disabled");
+    assert_eq!(after.next_run_at_ms, None);
+    let enabled = client
+        .automation_enable_expecting(&fenced(&automation.id, Some(seen.clone())))
+        .await
+        .expect("the owner it saw is accepted");
+    assert!(enabled.enabled);
+
+    for owner in [stale, removed_target] {
+        let refused = client
+            .automation_remove_expecting(&fenced(&automation.id, Some(owner)))
+            .await
+            .expect_err("a removal with another owner is refused");
+        assert_ne!(remote_code(&refused), codes::AUTOMATION_NOT_FOUND);
+    }
+    assert_eq!(shown(&client, &automation.id).await.name, "Morning PRs");
+    let removed = client
+        .automation_remove_expecting(&fenced(&automation.id, Some(seen.clone())))
+        .await
+        .expect("the owner it saw is accepted");
+    assert_eq!(removed.id, automation.id);
+    let gone = client
+        .automation_show(&super::automations::reference(&automation.id))
+        .await
+        .expect_err("removed");
+    assert_eq!(remote_code(&gone), codes::AUTOMATION_NOT_FOUND);
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn an_orphan_is_never_enabled_but_can_be_disabled_and_removed() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let automation = created(&client, home.path()).await;
+    let before = owner_of(&automation);
+    store_of(home.path())
+        .set_automation_owner(
+            &automation.id,
+            &OwnerHost::Ssh {
+                target: "build-box".to_owned(),
+                generation: None,
+            },
+        )
+        .unwrap();
+    let orphan = owner_of(&shown(&client, &automation.id).await);
+
+    // Enabling an orphan is refused with its code, by an older client and with the owner it shows.
+    for params in [
+        fenced(&automation.id, None),
+        fenced(&automation.id, Some(orphan.clone())),
+    ] {
+        let refused = client
+            .automation_enable_expecting(&params)
+            .await
+            .expect_err("an orphan is never enabled");
+        assert_eq!(remote_code(&refused), codes::AUTOMATION_SSH_TARGET_REMOVED);
+    }
+    let refused = client
+        .automation_disable_expecting(&fenced(&automation.id, Some(before)))
+        .await
+        .expect_err("a stale owner is refused even for an orphan");
+    assert_eq!(remote_code(&refused), codes::AUTOMATION_OWNER_CHANGED);
+    assert!(shown(&client, &automation.id).await.enabled);
+
+    let disabled = client
+        .automation_disable(&super::automations::reference(&automation.id))
+        .await
+        .expect("an orphan can be disabled");
+    assert!(!disabled.enabled);
+    let refused = client
+        .automation_enable(&super::automations::reference(&automation.id))
+        .await
+        .expect_err("an orphan is never enabled");
+    assert_eq!(remote_code(&refused), codes::AUTOMATION_SSH_TARGET_REMOVED);
+    let after = shown(&client, &automation.id).await;
+    assert!(!after.enabled, "the refused enable wrote nothing");
+    assert_eq!(after.next_run_at_ms, None);
+
+    let removed = client
+        .automation_remove_expecting(&fenced(&automation.id, Some(orphan)))
+        .await
+        .expect("an orphan can be removed");
+    assert_eq!(removed.id, automation.id);
+    assert_eq!(client.automation_list().await.unwrap().orphan_count, 0);
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn an_older_client_still_enables_disables_and_removes_an_owned_automation() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let automation = created(&client, home.path()).await;
+    let reference = super::automations::reference(&automation.id);
+
+    let disabled = client
+        .automation_disable(&reference)
+        .await
+        .expect("disable");
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.next_run_at_ms, None);
+    let enabled = client.automation_enable(&reference).await.expect("enable");
+    assert!(enabled.enabled);
+    assert!(enabled.next_run_at_ms.is_some());
+    assert_eq!(
+        owner_of(&enabled),
+        owner_of(&automation),
+        "the owner is kept"
+    );
+    let removed = client.automation_remove(&reference).await.expect("remove");
+    assert_eq!(removed.id, automation.id);
+    assert!(
+        client
+            .automation_list()
+            .await
+            .unwrap()
+            .automations
+            .is_empty()
+    );
     stop(running).await;
 }
