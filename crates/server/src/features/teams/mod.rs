@@ -140,10 +140,10 @@ pub(crate) fn require_team_in_scope(
     Ok(())
 }
 
-/// Refuses an agent run acting on Board `task` outside its scope (decision 0191), before anything is made or changed. A
-/// run may manage a task when the task's team folder is the run's own workspace, when the task's linked project is the
-/// run's project, or when the run is itself the session of a task of the same team, as a coordinator bot is. A task that
-/// never started counts too.
+/// Refuses an agent run managing Board `task` outside its scope (decision 0191): `task.done`, `reopen`, `rm`, `stop`
+/// and `update`. A run may manage a task of its own team (it is itself the session of a task of that team, as a
+/// coordinator bot is), or a task whose place is in its scope ([`require_task_place_in_scope`]). A task that never
+/// started counts too.
 pub(crate) fn require_task_in_scope(
     store: &Store,
     principal: &Principal,
@@ -159,6 +159,21 @@ pub(crate) fn require_task_in_scope(
     if own_task.is_some_and(|own| own.team_id == task.team_id) {
         return Ok(());
     }
+    require_task_place_in_scope(store, principal, method, task)
+}
+
+/// Refuses an agent run a task whose place lies outside its scope (decision 0191): the task runs in its linked project,
+/// which must be the run's project, or else in its team's folder, which must be the run's own workspace. `task.start`
+/// uses this rule alone, so team membership never starts work in another project.
+pub(crate) fn require_task_place_in_scope(
+    store: &Store,
+    principal: &Principal,
+    method: &str,
+    task: &TaskRow,
+) -> Result<(), ErrorBody> {
+    let Some(run) = principal.run() else {
+        return Ok(());
+    };
     let source = match task.project_id.as_deref() {
         Some(id) => store
             .get_team_project(id)
@@ -166,14 +181,21 @@ pub(crate) fn require_task_in_scope(
             .and_then(|project| project.source_project_id),
         None => None,
     };
-    if !run.workspace_only && source.as_deref() == Some(run.project.as_str()) {
-        return Ok(());
+    let in_scope = match source.as_deref() {
+        Some(source) => !run.workspace_only && source == run.project,
+        None => {
+            store
+                .team_workspace(&task.team_id)
+                .map_err(store_error)?
+                .as_deref()
+                == Some(run.workspace.as_str())
+        }
+    };
+    if in_scope {
+        Ok(())
+    } else {
+        Err(ErrorBody::from(run.refusal(method, source.as_deref())))
     }
-    let folder = store.team_workspace(&task.team_id).map_err(store_error)?;
-    if folder.as_deref() == Some(run.workspace.as_str()) {
-        return Ok(());
-    }
-    Err(ErrorBody::from(run.refusal(method, source.as_deref())))
 }
 
 /// [`require_task_in_scope`] for the task `selector` names.
