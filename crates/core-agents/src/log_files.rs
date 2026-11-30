@@ -9,6 +9,12 @@ use std::time::SystemTime;
 /// Lines longer than this are skipped unread: usage records are short, transcripts of large outputs are not.
 pub(crate) const MAX_LINE_BYTES: usize = 1024 * 1024;
 
+/// Folder entries one walk visits at most, so a folder of millions of files cannot fill memory with paths.
+pub(crate) const MAX_WALK_ENTRIES: usize = 100_000;
+
+/// Log files a walk found: when each was last modified, and its path.
+pub(crate) type Found = Vec<(SystemTime, PathBuf)>;
+
 /// How a read of one file ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanEnd {
@@ -27,6 +33,15 @@ pub(crate) fn walk(
     depth: usize,
     since: Option<SystemTime>,
 ) -> io::Result<Option<Vec<(SystemTime, PathBuf)>>> {
+    Ok(walk_capped(root, depth, since)?.map(|(found, _)| found))
+}
+
+/// `walk` that visits at most `MAX_WALK_ENTRIES` folder entries, and whether that cap left any unvisited.
+pub(crate) fn walk_capped(
+    root: &Path,
+    depth: usize,
+    since: Option<SystemTime>,
+) -> io::Result<Option<(Found, bool)>> {
     // A link or junction at the root could point anywhere: it counts as no data.
     match fs::symlink_metadata(root) {
         Ok(meta) if meta.is_dir() && !meta.is_symlink() => {}
@@ -40,18 +55,25 @@ pub(crate) fn walk(
         Err(error) => return Err(error),
     };
     let mut found = Vec::new();
-    collect(entries, depth, since, &mut found);
+    let mut left = MAX_WALK_ENTRIES;
+    let complete = collect(entries, depth, since, &mut left, &mut found);
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    Ok(Some(found))
+    Ok(Some((found, !complete)))
 }
 
+/// Returns false once `left` entries were visited and more remained.
 fn collect(
     entries: fs::ReadDir,
     depth: usize,
     since: Option<SystemTime>,
+    left: &mut usize,
     found: &mut Vec<(SystemTime, PathBuf)>,
-) {
+) -> bool {
     for entry in entries.flatten() {
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
         // `file_type` does not follow links, so a link is neither a folder nor a file here and is skipped.
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -60,8 +82,9 @@ fn collect(
         if file_type.is_dir() {
             if depth > 0
                 && let Ok(inner) = fs::read_dir(&path)
+                && !collect(inner, depth - 1, since, left, found)
             {
-                collect(inner, depth - 1, since, found);
+                return false;
             }
         } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
             let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
@@ -72,6 +95,7 @@ fn collect(
             }
         }
     }
+    true
 }
 
 /// Calls `line` with each line of `path` that contains `needle`, parsed as JSON. Unreadable files, oversized lines and
@@ -89,11 +113,14 @@ pub(crate) fn scan_within(
     budget: &mut u64,
     mut line: impl FnMut(serde_json::Value),
 ) -> ScanEnd {
-    let Ok(file) = fs::File::open(path) else {
+    let Ok(file) = open_no_follow(path) else {
         return ScanEnd::Unavailable;
     };
-    // Checked on the open handle, so a file swapped for a pipe or device after the walk is not read.
-    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+    // Checked on the open handle, so a file swapped for a link, pipe or device after the walk is not read.
+    if !file
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && !meta.is_symlink())
+    {
         return ScanEnd::Unavailable;
     }
     let mut reader = BufReader::new(file);
@@ -163,4 +190,23 @@ pub(crate) fn timestamp_ms(value: &serde_json::Value) -> Option<i64> {
     let text = value.as_str()?;
     let parsed: jiff::Timestamp = text.parse().ok()?;
     Some(parsed.as_millisecond())
+}
+
+/// Opens `path` read-only without following a link at its last component: a file swapped for a link after the walk opens
+/// the link itself (Windows) or fails (Unix), and the caller refuses it.
+fn open_no_follow(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a link or junction itself instead of its target.
+        options.custom_flags(0x0020_0000);
+    }
+    options.open(path)
 }

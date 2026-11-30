@@ -231,3 +231,24 @@ fn a_linked_projects_folder_lists_nothing() {
 
     assert!(listed.conversations.is_empty());
 }
+
+#[test]
+fn a_linked_folder_inside_projects_is_skipped() {
+    let home_root = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    write_lines(
+        &elsewhere.path().join(format!("{SESSION}.jsonl")),
+        &[user(T0, "outside", "/w"), reply(T1, "y")],
+    );
+    let projects = home_root.path().join("projects");
+    fs::create_dir_all(&projects).unwrap();
+    let inner = projects.join("-linked");
+    #[cfg(windows)]
+    junction::create(elsewhere.path(), &inner).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(elsewhere.path(), &inner).unwrap();
+
+    let listed = history::list(&[home("claude", "default", home_root.path())], None);
+
+    assert!(listed.conversations.is_empty());
+}

@@ -24,15 +24,17 @@ Both CLIs already write their conversations to their own folders on this machine
   `<home>/.claude`; `CODEX_HOME`, else `<home>/.codex`), the kind's credential home when it exists (0056), and
   each account's home (0059). A folder listed twice is listed once. The service reads `CODEX_HOME` at its start
   from the environment; the explicit starts used by tests do not read it.
-- **Bounds per call.** 1,000 newest log files across all folders; 64 MiB of log read; lines longer than 1 MiB are
+- **Bounds per call.** 1,000 newest log files across all folders, from a walk that visits at most 100,000 folder
+  entries per folder; 64 MiB of log read; lines longer than 1 MiB are
   skipped unread (as usage). A message in a page is cut at 16 KiB; a page holds at most 200 messages (50 by
   default) and 512 KiB of text, and `next_offset` says where the next page starts. A listing that a bound cut says
   so in `truncated`; a page whose read a bound cut says so in `complete`.
 - **What is read.** Only `projects/**.jsonl` and `sessions/**.jsonl`, never a credential or configuration file.
-  Links at the log folder are refused and links inside are not followed, as the usage readers do. A conversation
+  Links at the log folder are refused and links inside are not followed, as the usage readers do. A log file is
+  opened without following a link, so a file swapped for one after the walk is refused. A conversation
   id is `<kind>/<home>/<session>`, and `show` matches it against the files the walk found: no path is built from
   an id. Sidechains, meta lines, tool calls and results, and the text the Codex CLI injects make no message.
-- **Wire.** Capability `history/1`, methods `history.list` and `history.show`, both read permission, additive;
+- **Wire.** Capability `history/1`, methods `history.list` and `history.show`, both host-admin permission, additive;
   error `history.not_found`. The result of `list` is newest first and carries the title, the working folder and
   the times, never the message texts.
 - **CLI.** `massorca history list [--agent claude|codex]` and `massorca history show <id> [--offset N] [--limit N]`,
@@ -48,8 +50,11 @@ Both CLIs already write their conversations to their own folders on this machine
 
 ## Consequences
 
-- Titles are the first prompt, cut to one line, so they can show private text. Only a caller with read permission
-  on the host sees them.
+- The texts are the host user's own conversations: titles are the first prompt, and a message can hold a key or
+  token the person pasted. Nothing redacts them; tool calls and results, where command output lands, are already
+  left out. As with agent text that may hold secrets (0071), only a host-admin caller reads history: the local owner
+  and a paired device with host administration. No setting keeps history on the host alone; the owner confirms the
+  gate in `docs/design/pending-owner-review.md`.
 - A conversation longer than the byte bound shows its first part with `complete: false`; byte-offset cursors would
   reach the rest, and are not in this decision.
 - A vendor that changes its log format loses titles and messages silently; a line that does not parse is skipped,

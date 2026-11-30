@@ -17,6 +17,7 @@ use crate::permission::Permission;
 use crate::registry::RegistrationHandle;
 use crate::store_blocking;
 
+// Host-admin only: the texts are the host user's own conversations and may hold secrets (decisions 0071, 0157).
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
     Ok(vec![
         registries
@@ -26,7 +27,7 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             Owner::Core,
             LIST,
             capabilities::HISTORY,
-            Permission::Read,
+            Permission::HostAdmin,
             |ctx: RequestCtx, params: Option<HistoryListParams>| async move {
                 list(&ctx.state, params.unwrap_or_default()).await
             },
@@ -35,7 +36,7 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             Owner::Core,
             SHOW,
             capabilities::HISTORY,
-            Permission::Read,
+            Permission::HostAdmin,
             |ctx: RequestCtx, params: HistoryShowParams| async move {
                 show(&ctx.state, params).await
             },

@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use massorca_protocol::methods::history::{Conversation, HistoryList, HistoryShow, Message, Role};
 use serde_json::Value;
 
-use crate::log_files::{ScanEnd, scan_within, walk};
+use crate::log_files::{ScanEnd, scan_within, walk_capped};
 use crate::paths;
 
 /// Messages a page returns when it does not say how many, and at most.
@@ -266,6 +266,7 @@ struct Found {
 /// The logs of `homes` (of `kind` when given), newest first and at most `max_files`, and whether that cut any.
 fn find(homes: &[HistoryHome], kind: Option<&str>, max_files: usize) -> (Vec<Found>, bool) {
     let mut found = Vec::new();
+    let mut capped = false;
     for home in homes {
         if kind.is_some_and(|kind| kind != home.kind) {
             continue;
@@ -274,9 +275,10 @@ fn find(homes: &[HistoryHome], kind: Option<&str>, max_files: usize) -> (Vec<Fou
             continue;
         };
         let (folder, depth) = reader.log_root();
-        let Ok(Some(logs)) = walk(&home.path.join(folder), depth, None) else {
+        let Ok(Some((logs, cut))) = walk_capped(&home.path.join(folder), depth, None) else {
             continue;
         };
+        capped |= cut;
         for (modified, path) in logs {
             let Some(session) = path.file_stem().and_then(|stem| stem.to_str()) else {
                 continue;
@@ -291,7 +293,7 @@ fn find(homes: &[HistoryHome], kind: Option<&str>, max_files: usize) -> (Vec<Fou
         }
     }
     found.sort_by_key(|log| Reverse(log.modified));
-    let truncated = found.len() > max_files;
+    let truncated = capped || found.len() > max_files;
     found.truncate(max_files);
     (found, truncated)
 }
