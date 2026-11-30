@@ -178,13 +178,15 @@ fn shortcut_item(list: &ShortcutList<'_>, shell: &WeakEntity<Shell>, theme: &The
         .variant(PopoverVariant::Picker)
         .width(PopoverWidth::Large)
         .placement(PopoverPlacement::AboveEnd)
+        .flush_to_window_edge()
         .title("Keyboard shortcuts")
         .on_dismiss(move |_, cx| {
             change(&dismiss, cx, |shell| {
                 shell.model.close_shortcut_list();
             });
         })
-        .child(shortcut_list::body(list, shell, theme))
+        .child(shortcut_list::body(list, theme))
+        .footer(shortcut_list::footer(shell, theme))
         .into_any_element()
 }
 
