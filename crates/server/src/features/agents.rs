@@ -86,6 +86,10 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::AGENT_FORK, Owner::Core)?,
+        // `model`, `effort` and `fast` on `agent.delegate` (decision 0055, amended 2026-11-30).
+        registries
+            .capabilities
+            .register(capabilities::AGENT_DELEGATE_OPTIONS, Owner::Core)?,
         // Import source detection, and an import without a folder (decision 0097).
         registries
             .capabilities

@@ -1320,6 +1320,9 @@ fn base_agent_delegate_params() -> massorca_protocol::methods::agents::AgentDele
         token: None,
         request_id: None,
         permission_mode: None,
+        model: None,
+        effort: None,
+        fast: None,
     }
 }
 
