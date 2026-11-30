@@ -448,17 +448,17 @@ fn reset_credits_text(credits: u32) -> String {
 /// The footer's age of the reading: a successful read, or a kept error's last good read. Loading, unavailable, signed out
 /// and an error that dropped its values show none (A103).
 fn checked_text(status: UsageStatus, read_text: &str) -> Option<String> {
-    let reads = match status {
+    let read = match status {
         UsageStatus::Percent(_)
         | UsageStatus::TokensOnly
         | UsageStatus::NotReported
-        | UsageStatus::Failed { .. } => true,
+        | UsageStatus::Failed { .. } => read_text,
         UsageStatus::Loading
         | UsageStatus::Unavailable
         | UsageStatus::NeedsNewerService
-        | UsageStatus::SignedOut => false,
+        | UsageStatus::SignedOut => "",
     };
-    (reads && !read_text.is_empty()).then(|| format!("Checked {read_text}"))
+    (!read.is_empty()).then(|| format!("Checked {read}"))
 }
 
 /// The error row's words: it shows the last value only when it keeps one (A103).

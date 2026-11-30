@@ -145,9 +145,7 @@ impl UsageStatus {
     pub fn headline(self) -> Option<String> {
         match self {
             Self::Percent(left) => Some(format!("{left}% left")),
-            Self::TokensOnly => {
-                Some("Limits were not reported, so only token counts show.".into())
-            }
+            Self::TokensOnly => Some("Limits were not reported, so only token counts show.".into()),
             Self::Loading => None,
             Self::NotReported => Some("Usage not reported".into()),
             Self::Unavailable => Some("Usage unavailable".into()),

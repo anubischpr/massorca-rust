@@ -307,9 +307,10 @@ fn tokens_text(tokens: u64) -> String {
 /// A plan name with its first letter capital, as the popover writes it: "plus" reads "Plus".
 fn plan_text(plan: &str) -> String {
     let mut chars = plan.chars();
-    chars
-        .next()
-        .map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 /// The extra usage as the popover writes it: spend of a limit, spend alone, a limit alone, or a prepaid balance (A102).
@@ -362,7 +363,7 @@ fn group_digits(value: u64) -> String {
     let digits = value.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             grouped.push(',');
         }
         grouped.push(digit);
