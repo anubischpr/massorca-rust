@@ -158,6 +158,67 @@ pub fn refused_run_env_name<'a>(
     })
 }
 
+/// Prefixes an agent run may never set in its own start's env (decision 0191, G-b): the run's identity and the XDG homes.
+const RUN_REFUSED_PREFIXES: &[&str] = &[RESERVED_PREFIX, "XDG_"];
+
+/// Suffixes an agent run may never set: credentials, homes, config folders and vendor endpoints of any vendor.
+const RUN_REFUSED_SUFFIXES: &[&str] = &[
+    "_API_KEY",
+    "_TOKEN",
+    "_TOKEN_FILE",
+    "_HOME",
+    "_CONFIG_DIR",
+    "_BASE_URL",
+    "_PROXY",
+];
+
+/// Whether an agent run may not set `name` in its own start's env (decision 0191, G-b): it would redirect a home, a
+/// credential, a vendor endpoint or config, or name the run itself. That is every name the vault refuses
+/// ([`is_dangerous_env_name`]), the fixed prefixes and suffixes above, and every variable a kind declares (`declared`,
+/// from [`kind_env_names`]). Names compare without case.
+#[must_use]
+pub fn run_refuses_env_name<'a>(name: &str, declared: impl IntoIterator<Item = &'a str>) -> bool {
+    let upper = name.to_ascii_uppercase();
+    is_dangerous_env_name(name)
+        || RUN_REFUSED_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+        || RUN_REFUSED_SUFFIXES
+            .iter()
+            .any(|suffix| upper.ends_with(suffix))
+        || declared
+            .into_iter()
+            .any(|declared| declared.eq_ignore_ascii_case(name))
+}
+
+/// Every variable `decl` names as a home, a credential, an account setting or the CLI's own session marker: its
+/// credential home and override variables, the variables it strips for accounts, its transcript folder variable and its
+/// inherited session markers.
+pub fn kind_env_names(decl: &KindDecl) -> impl Iterator<Item = &str> {
+    let credentials = decl.credentials.iter().flat_map(|credentials| {
+        std::iter::once(credentials.home_env.as_str())
+            .chain(credentials.strip_env.iter().map(String::as_str))
+            .chain(
+                credentials
+                    .sources
+                    .iter()
+                    .filter_map(|source| source.env.as_deref()),
+            )
+    });
+    let accounts = decl
+        .accounts
+        .iter()
+        .flat_map(|accounts| accounts.strip_env.iter().map(String::as_str));
+    let transcript = decl
+        .resume_transcript
+        .iter()
+        .filter_map(|transcript| transcript.env.as_deref());
+    credentials
+        .chain(accounts)
+        .chain(transcript)
+        .chain(decl.strip_inherited_env.iter().map(String::as_str))
+}
+
 pub(crate) fn has_reserved_prefix(name: &str) -> bool {
     name.get(..RESERVED_PREFIX.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(RESERVED_PREFIX))
