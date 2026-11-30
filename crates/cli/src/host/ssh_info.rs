@@ -1,19 +1,36 @@
 //! `massorca host ssh-info`: which `ssh` program SSH routes and installs run, and where it came from (decision 0135).
 //! It spawns nothing and reads no ssh configuration.
 
-use massorca_core_remote::ssh::SshError;
+use massorca_core_remote::ssh::{SshError, SshMode, mode_options};
 use massorca_core_remote::ssh_program::{ResolvedSsh, SshSource, resolve_ssh};
 use serde::Serialize;
 
 use crate::error::CliError;
 use crate::output::Output;
 
-/// What `host ssh-info` found: the program and its source, or `found: false` when no ssh is installed.
+/// What `host ssh-info` found: the program and its source, or `found: false` when no ssh is installed, and the options
+/// each mode puts first (decision 0137).
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct SshInfo {
     pub found: bool,
     pub program: Option<String>,
     pub source: Option<SshSource>,
+    /// Every ssh run but an interactive install: it never asks and fails fast.
+    pub batch_options: Vec<&'static str>,
+    /// `host add-ssh --interactive`: ssh may ask on the terminal.
+    pub interactive_options: Vec<&'static str>,
+}
+
+impl SshInfo {
+    fn new(program: Option<String>, source: Option<SshSource>) -> Self {
+        Self {
+            found: program.is_some(),
+            program,
+            source,
+            batch_options: mode_options(SshMode::Batch).to_vec(),
+            interactive_options: mode_options(SshMode::Interactive).to_vec(),
+        }
+    }
 }
 
 /// `host ssh-info`: prints the `ssh` program and its source, or `not found`. Exits 0 either way, as `service tools`
@@ -28,22 +45,17 @@ pub fn execute(output: Output) -> Result<(), CliError> {
 /// The answer for a resolution. Not found is an answer, so only a refused `MASSORCA_SSH` is an error.
 fn info_from(resolved: Result<ResolvedSsh, SshError>) -> Result<SshInfo, CliError> {
     match resolved {
-        Ok(resolved) => Ok(SshInfo {
-            found: true,
-            program: Some(resolved.program.display().to_string()),
-            source: Some(resolved.source),
-        }),
-        Err(SshError::NotFound) => Ok(SshInfo {
-            found: false,
-            program: None,
-            source: None,
-        }),
+        Ok(resolved) => Ok(SshInfo::new(
+            Some(resolved.program.display().to_string()),
+            Some(resolved.source),
+        )),
+        Err(SshError::NotFound) => Ok(SshInfo::new(None, None)),
         Err(error) => Err(error.into()),
     }
 }
 
 fn info_lines(info: &SshInfo) -> Vec<String> {
-    match (&info.program, info.source) {
+    let mut lines = match (&info.program, info.source) {
         (Some(program), Some(source)) => vec![
             format!("program: {program}"),
             format!("source: {}", source_name(source)),
@@ -52,7 +64,16 @@ fn info_lines(info: &SshInfo) -> Vec<String> {
             "not found".to_owned(),
             "install OpenSSH or set MASSORCA_SSH to its absolute path".to_owned(),
         ],
-    }
+    };
+    lines.push(format!(
+        "batch: {} (never asks; fails fast)",
+        info.batch_options.join(" ")
+    ));
+    lines.push(format!(
+        "interactive: {} (host add-ssh --interactive; ssh may ask on this terminal)",
+        info.interactive_options.join(" ")
+    ));
+    lines
 }
 
 fn source_name(source: SshSource) -> &'static str {
@@ -72,26 +93,31 @@ mod tests {
     use super::*;
 
     fn found() -> SshInfo {
-        SshInfo {
-            found: true,
-            program: Some("/usr/bin/ssh".to_owned()),
-            source: Some(SshSource::Path),
-        }
+        SshInfo::new(Some("/usr/bin/ssh".to_owned()), Some(SshSource::Path))
     }
 
     fn missing() -> SshInfo {
-        SshInfo {
-            found: false,
-            program: None,
-            source: None,
-        }
+        SshInfo::new(None, None)
     }
+
+    const BATCH: [&str; 4] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"];
+    const INTERACTIVE: [&str; 2] = ["-o", "ConnectTimeout=15"];
 
     #[test]
     fn found_lines_name_the_program_and_its_source() {
+        let lines = info_lines(&found());
+        assert_eq!(lines[..2], ["program: /usr/bin/ssh", "source: PATH"]);
+    }
+
+    #[test]
+    fn the_lines_name_the_options_of_each_mode() {
+        let lines = info_lines(&found());
         assert_eq!(
-            info_lines(&found()),
-            ["program: /usr/bin/ssh", "source: PATH"]
+            lines[2..],
+            [
+                "batch: -o BatchMode=yes -o ConnectTimeout=15 (never asks; fails fast)",
+                "interactive: -o ConnectTimeout=15 (host add-ssh --interactive; ssh may ask on this terminal)",
+            ]
         );
     }
 
@@ -103,10 +129,11 @@ mod tests {
     }
 
     #[test]
-    fn found_json_names_the_program_and_its_source() {
+    fn found_json_names_the_program_its_source_and_the_mode_options() {
         assert_eq!(
             serde_json::to_value(found()).expect("serialises"),
-            json!({"found": true, "program": "/usr/bin/ssh", "source": "path"})
+            json!({"found": true, "program": "/usr/bin/ssh", "source": "path",
+                "batch_options": BATCH, "interactive_options": INTERACTIVE})
         );
     }
 
@@ -114,7 +141,8 @@ mod tests {
     fn not_found_json_has_null_program_and_source() {
         assert_eq!(
             serde_json::to_value(missing()).expect("serialises"),
-            json!({"found": false, "program": null, "source": null})
+            json!({"found": false, "program": null, "source": null,
+                "batch_options": BATCH, "interactive_options": INTERACTIVE})
         );
     }
 

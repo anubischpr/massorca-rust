@@ -5,6 +5,7 @@ use std::io;
 use massorca_client::{ClientError, profile_refusal};
 use massorca_core_remote::bootstrap::BootstrapError;
 use massorca_core_remote::ssh::SshError;
+use massorca_core_remote::ssh_failure::SshAuthFailure;
 use massorca_profile::{ProfileError, RootAccessError};
 use massorca_protocol::codes;
 use massorca_protocol::pairing::OfferError;
@@ -150,8 +151,22 @@ impl From<OfferError> for CliError {
     }
 }
 
+/// The code of a login a batch ssh could not finish (decision 0137).
+fn auth_code(failure: SshAuthFailure) -> &'static str {
+    match failure {
+        SshAuthFailure::HostKeyUnknown => codes::SSH_HOST_KEY_UNKNOWN,
+        SshAuthFailure::SecurityKey => codes::SSH_SECURITY_KEY_REQUIRED,
+        SshAuthFailure::Kerberos => codes::SSH_KERBEROS_FAILED,
+        SshAuthFailure::LoginRefused => codes::SSH_LOGIN_REFUSED,
+    }
+}
+
 impl From<SshError> for CliError {
     fn from(error: SshError) -> Self {
+        if let Some(failure) = error.auth_failure() {
+            let message = format!("{}; {error}", failure.hint());
+            return Self::new(auth_code(failure), message, exit::UNAVAILABLE);
+        }
         let (code, exit_code) = match &error {
             SshError::NotFound => ("ssh.not_found", exit::ERROR),
             SshError::Refused(_) => ("usage.invalid_ssh_target", exit::USAGE),
@@ -200,6 +215,53 @@ mod tests {
     use serde_json::json;
 
     use super::{CliError, exit};
+    use massorca_core_remote::ssh::SshError;
+
+    fn ssh_failed(status: i32, stderr: &str) -> CliError {
+        CliError::from(SshError::Failed {
+            status,
+            stderr: stderr.to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_batch_login_failure_gets_its_own_code_and_names_the_interactive_run() {
+        for (stderr, code) in [
+            ("Host key verification failed.", "ssh.host_key_unknown"),
+            (
+                "sign_and_send_pubkey: signing failed for ED25519-SK \"/home/deploy/.ssh/id_ed25519_sk\" from agent: agent refused operation",
+                "ssh.security_key_required",
+            ),
+            (
+                "deploy@vps.example.ts.net: Permission denied (gssapi-with-mic).",
+                "ssh.kerberos_failed",
+            ),
+            (
+                "deploy@vps.example.ts.net: Permission denied (publickey,password).",
+                "ssh.login_refused",
+            ),
+        ] {
+            let error = ssh_failed(255, stderr);
+            assert_eq!(error.code, code, "{stderr}");
+            assert_eq!(error.exit_code, exit::UNAVAILABLE);
+            assert!(error.message.contains("--interactive"), "{}", error.message);
+            assert!(error.message.contains(stderr), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn an_ssh_failure_that_is_not_a_login_stays_host_unreachable() {
+        for error in [
+            ssh_failed(
+                255,
+                "ssh: connect to host vps.example.ts.net port 22: Connection refused",
+            ),
+            ssh_failed(1, "deploy@vps.example.ts.net: Permission denied (publickey)."),
+        ] {
+            assert_eq!(error.code, "host.unreachable");
+            assert_eq!(error.exit_code, exit::UNAVAILABLE);
+        }
+    }
 
     #[test]
     fn a_changed_host_key_keeps_its_code_and_carries_both_keys() {

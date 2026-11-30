@@ -1,10 +1,18 @@
-//! `massorca-fake-ssh`: a stand-in for OpenSSH's stdio forward, `ssh -W host:port <target>`, for the tests of dialing a
-//! host through SSH (decision 0133). It is an example, not a shipped binary, and it never contacts the target.
+//! `massorca-fake-ssh`: a stand-in for OpenSSH, for the tests of dialing a host through SSH (decision 0133) and of the
+//! batch and interactive logins of `host add-ssh` (decision 0137). It is an example, not a shipped binary, and it never
+//! contacts the target.
 //!
-//! - It appends one JSON line `{"pid":..,"args":[..]}` to the file `FAKE_SSH_LOG` names.
-//! - A target starting with `denied@` prints an authentication failure and exits 255, as ssh does.
-//! - Otherwise it connects to the `-W` address on this computer and pipes its stdin and stdout through that connection.
-//! - It then waits up to a minute instead of exiting, so a test sees whether the client killed it.
+//! - It appends one JSON line `{"pid":..,"args":[..],"askpass":..}` to the file `FAKE_SSH_LOG` names.
+//! - With `-W host:port` it is the stdio forward: a target starting with `denied@` prints an authentication failure
+//!   and exits 255, as ssh does; otherwise it connects to the `-W` address on this computer, pipes its stdin and stdout
+//!   through that connection, then waits up to a minute instead of exiting, so a test sees whether the client killed it.
+//! - Without `-W` it runs a remote command, and the target's user picks what OpenSSH would print:
+//!   - `sk@`: a FIDO2 key. Under `BatchMode=yes` the signature fails; otherwise it prints the touch notice and runs.
+//!   - `krb@`: a host that offers only GSSAPI, with no Kerberos ticket here.
+//!   - `pw@`: a host that wants a password a batch ssh cannot ask for.
+//!   - `newkey@`: a host whose key is not in known_hosts, under batch mode.
+//!   - anyone else: `no -W forward`, exit 255.
+//! - The only remote command it answers is `uname -sm`, with `Darwin arm64`.
 
 use std::env;
 use std::fs::OpenOptions;
@@ -25,8 +33,7 @@ fn main() -> ExitCode {
         .position(|arg| arg == "-W")
         .and_then(|at| args.get(at + 1));
     let Some(forward) = forward else {
-        say("fake ssh: no -W forward");
-        return ExitCode::from(SSH_OWN_FAILURE);
+        return remote_command(&args);
     };
     if args
         .last()
@@ -48,6 +55,50 @@ fn main() -> ExitCode {
     let _ = down.join();
     thread::sleep(Duration::from_secs(60));
     ExitCode::SUCCESS
+}
+
+/// `ssh [options] -- <target> <command>`, answered as the target's user says.
+fn remote_command(args: &[String]) -> ExitCode {
+    let operands = args
+        .iter()
+        .position(|arg| arg == "--")
+        .map_or(&[][..], |at| &args[at + 1..]);
+    let target = operands.first().map_or("", String::as_str);
+    let command = operands.get(1).map_or("", String::as_str);
+    let batch = args.iter().any(|arg| arg == "BatchMode=yes");
+    match (target.split_once('@').map(|(user, _)| user), batch) {
+        (Some("sk"), true) => {
+            say(
+                "sign_and_send_pubkey: signing failed for ED25519-SK \"/home/deploy/.ssh/id_ed25519_sk\" from agent: agent refused operation",
+            );
+            refused(&format!("{target}: Permission denied (publickey)."))
+        }
+        (Some("sk"), false) => {
+            say("Confirm user presence for key ED25519-SK SHA256:placeholder");
+            say("User presence confirmed");
+            answer(command)
+        }
+        (Some("krb"), _) => refused(&format!("{target}: Permission denied (gssapi-with-mic).")),
+        (Some("pw"), _) => refused(&format!(
+            "{target}: Permission denied (publickey,password,keyboard-interactive)."
+        )),
+        (Some("newkey"), true) => refused("Host key verification failed."),
+        _ => refused("fake ssh: no -W forward"),
+    }
+}
+
+/// A logged-in run of `command`.
+fn answer(command: &str) -> ExitCode {
+    if command == "uname -sm" {
+        println!("Darwin arm64");
+        return ExitCode::SUCCESS;
+    }
+    refused("fake ssh: no such remote command")
+}
+
+fn refused(line: &str) -> ExitCode {
+    say(line);
+    ExitCode::from(SSH_OWN_FAILURE)
 }
 
 /// Copies the connection to stdout, flushing each chunk: std's stdout buffers until a newline.
@@ -73,7 +124,8 @@ fn log(args: &[String]) {
     let Some(path) = env::var_os("FAKE_SSH_LOG") else {
         return;
     };
-    let line = serde_json::json!({ "pid": std::process::id(), "args": args });
+    let askpass = env::var("SSH_ASKPASS").ok();
+    let line = serde_json::json!({ "pid": std::process::id(), "args": args, "askpass": askpass });
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{line}");
     }
