@@ -1,6 +1,6 @@
 //! `workspace.create`, `workspace.list`, `workspace.show` and `workspace.remove` (capability `workspaces/1`),
 //! `workspace.update` (`workspace-update/1`), `workspace.check` (`workspace-check/1`, decision 0089) and
-//! `workspace.current` (`workspace-current/1`), `workspace.rename` (`workspace-rename/1`, decision 0111), `workspace.stop_runs` (`workspace-stop-runs/1`). `workspace-unique-name/1` says `workspace.create` honours `unique_name`. Removal publishes `workspace.removing` between its two halves and `workspace.removed` after the row is gone.
+//! `workspace.current` (`workspace-current/1`), `workspace.rename` (`workspace-rename/1`, decision 0111), `workspace.stop_runs` (`workspace-stop-runs/1`). `workspace-unique-name/1` says `workspace.create` honours `unique_name`. `workspace-startup-agent/1` says it takes a `startup_agent`, an agent started in the new workspace in the same call (decision 0175). Removal publishes `workspace.removing` between its two halves and `workspace.removed` after the row is gone.
 //! A create runs the new worktree's setup script in a service terminal (decision 0086); a removal runs the project's
 //! archive script in the worktree first (decision 0095). With `with_children`, the workspaces of delegated children are
 //! removed first, each the same way (decision 0110).
@@ -23,12 +23,13 @@ use massorca_protocol::methods::workspaces::{
 use massorca_protocol::{ErrorBody, capabilities, codes};
 use serde_json::json;
 
-use massorca_core_workspace::{RemovalWaivers, Workspaces};
+use massorca_core_store::TASK_WORKTREE_REQUEST_PREFIX;
+use massorca_core_workspace::{DelegatedChildren, RemovalWaivers, Workspaces};
 
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::features::workspace_domain::{blocking, for_mutation, publish, shared};
-use crate::features::{workspace_archive, workspace_setup};
+use crate::features::{workspace_archive, workspace_setup, workspace_startup_agent};
 use crate::owner::Owner;
 use crate::permission::Permission;
 use crate::registry::RegistrationHandle;
@@ -111,6 +112,9 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         )?,
         registries
             .capabilities
+            .register(capabilities::WORKSPACE_STARTUP_AGENT, Owner::Core)?,
+        registries
+            .capabilities
             .register(capabilities::WORKSPACE_IN_PLACE, Owner::Core)?,
         registries
             .capabilities
@@ -126,7 +130,26 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 }
 
 async fn create(ctx: RequestCtx, params: WorkspaceCreateParams) -> Result<Workspace, ErrorBody> {
+    // Why: a task worktree's key makes it a parent of delegated children's worktrees, which removal then deletes.
+    if let Some(request_id) = params
+        .request_id
+        .as_deref()
+        .filter(|request_id| request_id.starts_with(TASK_WORKTREE_REQUEST_PREFIX))
+    {
+        return Err(ErrorBody::new(
+            codes::WORKSPACE_REQUEST_ID_RESERVED,
+            format!(
+                "request id {request_id:?} starts with {TASK_WORKTREE_REQUEST_PREFIX:?}, which only a team task's start uses"
+            ),
+        ));
+    }
     let no_setup = params.no_setup;
+    // A request that the agent start would refuse creates nothing (decision 0175).
+    if let Some(agent) = &params.startup_agent {
+        workspace_startup_agent::check(agent)?;
+    }
+    let request_id = params.request_id.clone();
+    let startup_agent = params.startup_agent.clone();
     let domain = for_mutation(&ctx).await?;
     // Why: a blank name asks for a generated one; the domain refuses a blank typed name.
     let created = blocking(move || domain.create_workspace_once(params)).await?;
@@ -136,6 +159,12 @@ async fn create(ctx: RequestCtx, params: WorkspaceCreateParams) -> Result<Worksp
     // workspace has no new worktree to set up (decision 0112).
     if !created.repeated && !workspace.in_place {
         workspace.setup = workspace_setup::start(&ctx, &workspace, no_setup).await;
+    }
+    // The agent starts in the workspace the create made. Its outcome is reported and never fails the create (decision 0175).
+    if let Some(agent) = startup_agent {
+        workspace.startup_agent = Some(
+            workspace_startup_agent::start(&ctx, &workspace, agent, request_id.as_deref()).await,
+        );
     }
     Ok(workspace)
 }
@@ -279,13 +308,37 @@ async fn remove(
         forget_orphan: params.forget_orphan,
     };
     let domain = Arc::new(for_mutation(&ctx).await?);
-    let (target, children) = {
+    let DelegatedChildren {
+        workspace: target,
+        dirty,
+        children,
+        child_refusals,
+    } = {
         let domain = Arc::clone(&domain);
         let selector = params.workspace.clone();
         blocking(move || domain.delegated_child_workspaces(&selector, waivers)).await?
     };
     if !children.is_empty() && !params.with_children {
-        return Err(has_children(&target, &children));
+        return Err(dirty.map_or_else(|| has_children(&target, &children), ErrorBody::from));
+    }
+    // Every refusal is known before the first child goes, so a refused removal deletes nothing.
+    let dirty_children: Vec<&Workspace> = child_refusals
+        .iter()
+        .filter(|(_, error)| error.code() == codes::WORKSPACE_DIRTY)
+        .map(|(child, _)| child)
+        .collect();
+    if !dirty_children.is_empty() {
+        return Err(dirty_with_children(
+            &target,
+            dirty.is_some(),
+            &dirty_children,
+        ));
+    }
+    if let Some(error) = dirty {
+        return Err(error.into());
+    }
+    if let Some((child, error)) = child_refusals.into_iter().next() {
+        return Err(child_refused(error.into(), &target, &child, &[]));
     }
     let mut removed_children = Vec::new();
     for child in &children {
@@ -394,6 +447,34 @@ fn has_children(target: &Workspace, children: &[Workspace]) -> ErrorBody {
             codes::WORKSPACE_HAS_CHILDREN,
             format!(
                 "{} has workspaces of delegated children: {}; remove with with_children to remove them first",
+                target.name,
+                names.join(", ")
+            ),
+        )
+    }
+}
+
+/// `workspace.dirty` for children with uncommitted or untracked changes, and the workspace itself when `target_dirty`;
+/// the message and `data.dirty` name them all, and `data.child` the first, deepest first. Nothing was removed.
+fn dirty_with_children(
+    target: &Workspace,
+    target_dirty: bool,
+    children: &[&Workspace],
+) -> ErrorBody {
+    let mut names: Vec<&str> = children.iter().map(|child| child.name.as_str()).collect();
+    if target_dirty {
+        names.push(target.name.as_str());
+    }
+    ErrorBody {
+        data: Some(json!({
+            "child": children.first().map(|child| child.name.as_str()),
+            "dirty": names,
+            "removed_children": [],
+        })),
+        ..ErrorBody::new(
+            codes::WORKSPACE_DIRTY,
+            format!(
+                "{} has uncommitted or untracked changes in {}; nothing was removed; remove with force to discard them",
                 target.name,
                 names.join(", ")
             ),

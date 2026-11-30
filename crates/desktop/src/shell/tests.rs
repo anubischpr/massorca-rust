@@ -51,7 +51,7 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 
 /// Presses and releases one key. GPUI turns the release of a focused Enter or Space into a click,
 /// so the release has to be sent too.
-fn press_key(cx: &mut VisualTestContext, key: &str) {
+pub(super) fn press_key(cx: &mut VisualTestContext, key: &str) {
     let os = cx.update(|_, cx| cx.platform_info().os);
     let keystroke = Keystroke::parse_with_os(key, os).unwrap();
     cx.simulate_event(KeyDownEvent {
@@ -346,6 +346,74 @@ fn f6_moves_focus_through_the_frame_and_shift_f6_steps_back(cx: &mut TestAppCont
     assert!(zone_has_focus(&shell, cx, Zone::TitleBar));
 }
 
+fn rail_item_has_focus(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> bool {
+    cx.update(|window, cx| shell.read(cx).rail.focus_target().is_focused(window))
+}
+
+#[gpui::test]
+fn tab_moves_focus_from_the_rail_to_the_next_tab_stop(cx: &mut TestAppContext) {
+    setup(cx);
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+    });
+    draw(cx);
+    cx.simulate_keystrokes("f6");
+    draw(cx);
+    cx.simulate_keystrokes("f6");
+    draw(cx);
+    assert!(rail_item_has_focus(&shell, cx));
+    press_key(cx, "tab");
+    draw(cx);
+    assert!(
+        !rail_item_has_focus(&shell, cx),
+        "Tab moves focus past the rail"
+    );
+}
+
+#[gpui::test]
+fn shift_tab_returns_focus_to_the_rail_tab_stop(cx: &mut TestAppContext) {
+    setup(cx);
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+    });
+    draw(cx);
+    cx.simulate_keystrokes("f6");
+    draw(cx);
+    cx.simulate_keystrokes("f6");
+    draw(cx);
+    press_key(cx, "tab");
+    draw(cx);
+    press_key(cx, "shift-tab");
+    draw(cx);
+    assert!(
+        rail_item_has_focus(&shell, cx),
+        "Shift-Tab returns to the rail's tab stop"
+    );
+}
+
+#[gpui::test]
+fn the_rail_tab_stop_follows_the_arrow_keys(cx: &mut TestAppContext) {
+    setup(cx);
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+    });
+    draw(cx);
+    cx.simulate_keystrokes("f6");
+    draw(cx);
+    cx.simulate_keystrokes("f6");
+    draw(cx);
+    press_key(cx, "down");
+    draw(cx);
+    press_key(cx, "tab");
+    draw(cx);
+    press_key(cx, "shift-tab");
+    draw(cx);
+    assert!(
+        rail_item_has_focus(&shell, cx),
+        "the arrow key moved the one rail tab stop, so Shift-Tab lands on the moved item"
+    );
+}
+
 #[gpui::test]
 fn escape_closes_a_region_overlay_opened_on_a_narrow_window(cx: &mut TestAppContext) {
     setup(cx);
@@ -439,11 +507,13 @@ impl DataSource for UsageStates {
         snapshot.usage = states
             .into_iter()
             .enumerate()
-            .map(|(index, status)| UsageModel {
-                agent: Agent::Claude,
-                slot: u8::try_from(index + 1).unwrap_or(1),
-                status,
-                resets_in: String::new(),
+            .map(|(index, status)| {
+                UsageModel::new(
+                    Agent::Claude,
+                    u8::try_from(index + 1).unwrap_or(1),
+                    status,
+                    String::new(),
+                )
             })
             .collect();
         snapshot

@@ -12,7 +12,8 @@ use massorca_protocol::codes;
 use massorca_protocol::methods::extensions::{
     CliPlanState, ExtensionInstallParams, ExtensionRemoveParams, ExtensionReview,
     ExtensionRollbackParams, ExtensionSetEnabledParams, ExtensionState, ExtensionUpdateParams,
-    ProgramUpdateParams, SourceKind, SourceRef,
+    PROGRAM_REINSTALL, PROGRAM_REINSTALL_REVIEW, ProgramReinstallParams, ProgramReinstallReview,
+    ProgramReinstalled, ProgramUpdateParams, SourceKind, SourceRef,
 };
 use serde_json::json;
 
@@ -70,6 +71,10 @@ pub enum ExtensionCommand {
     /// Updates a host program a tool package installed, such as Git, with the vendor's update command. Without --yes it
     /// prints what would run and fails with extension.consent_required. A program MassOrca did not install is refused.
     ProgramUpdate(ProgramUpdateArgs),
+    /// Reinstalls a host program a tool package installed, such as Git, with the vendor's uninstall and install commands.
+    /// The package, its data and its accounts stay. Without --yes it prints what would run and fails with
+    /// extension.consent_required. A program MassOrca did not install is refused.
+    Reinstall(ReinstallArgs),
     /// Lists what each owner registered on the tool, skill, view, theme and status-rule points, and the enabled
     /// extensions that registered nothing.
     Points,
@@ -147,6 +152,22 @@ pub struct RollbackArgs {
     pub consent: Option<String>,
 }
 
+/// Params of `massorca extension reinstall`: the package, its host program, and the accepted reinstall review.
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("accept").args(["yes", "consent"])))]
+pub struct ReinstallArgs {
+    /// Package id, such as massorca.git.
+    pub id: String,
+    /// The host program's id in the package, such as git. Left out, the package must name exactly one.
+    pub program: Option<String>,
+    /// Accepts the uninstall and install commands this command prints.
+    #[arg(long)]
+    pub yes: bool,
+    /// Accepts the reinstall review an earlier run printed, by its consent fingerprint. The reinstall fails if it changed.
+    #[arg(long, value_name = "FINGERPRINT")]
+    pub consent: Option<String>,
+}
+
 /// Params of `massorca extension program-update`: the package, its host program, and the accepted update review.
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("accept").args(["yes", "consent"])))]
@@ -207,6 +228,7 @@ pub async fn execute(
         ExtensionCommand::Update(args) => update(&client, args, output).await?,
         ExtensionCommand::Rollback(args) => rollback(&client, args, output).await?,
         ExtensionCommand::ProgramUpdate(args) => program_update(&client, args, output).await?,
+        ExtensionCommand::Reinstall(args) => reinstall(&client, args, output).await?,
         ExtensionCommand::Points => {
             let points = client.extension_points().await?;
             output.success(&points, &points_lines(&points));
@@ -390,6 +412,9 @@ fn agent_refusal(command: &ExtensionCommand) -> Option<CliError> {
         }
         ExtensionCommand::ProgramUpdate(_) => {
             "an agent cannot update a program; ask the person to run the command"
+        }
+        ExtensionCommand::Reinstall(_) => {
+            "an agent cannot reinstall a program; ask the person to run the command"
         }
         ExtensionCommand::Remove(args) if args.uninstall_cli => {
             "an agent cannot run a vendor uninstaller; ask the person to run the command"
@@ -589,6 +614,103 @@ async fn program_update(
     );
     output.success(&updated, &[line]);
     Ok(())
+}
+
+/// `massorca extension reinstall`: reinstalls a host program with the vendor's uninstall and install commands. Without
+/// --yes or --consent it prints what would run and fails with extension.consent_required; the service refuses a program
+/// MassOrca did not install.
+async fn reinstall(client: &Client, args: ReinstallArgs, output: Output) -> Result<(), CliError> {
+    let program = match args.program {
+        Some(program) => program,
+        None => sole_program(client, &args.id).await?,
+    };
+    let params = |consent: Option<String>| ProgramReinstallParams {
+        id: args.id.clone(),
+        program: program.clone(),
+        consent,
+        agent_token: agent_token(),
+    };
+    let consent = match args.consent {
+        Some(consent) => consent,
+        None => {
+            let review: ProgramReinstallReview =
+                client.call(PROGRAM_REINSTALL_REVIEW, &params(None)).await?;
+            if !args.yes {
+                output.progress(&format!(
+                    "{} of {} reinstalls: {}",
+                    review.program,
+                    review.id,
+                    reinstall_plan(review.over_install, &review.uninstall, &review.install)
+                ));
+                let mut error = CliError::new(
+                    codes::EXTENSION_CONSENT_REQUIRED,
+                    format!(
+                        "the reinstall was not accepted; re-run with --consent {} (or --yes) to run exactly these commands",
+                        review.consent
+                    ),
+                    exit::ERROR,
+                );
+                error.data = serde_json::to_value(&review).ok().map(Box::new);
+                return Err(error);
+            }
+            review.consent
+        }
+    };
+    let reinstalled: ProgramReinstalled = client
+        .call(PROGRAM_REINSTALL, &params(Some(consent)))
+        .await?;
+    let line = format!(
+        "{} of {} reinstalled: {}",
+        reinstalled.program,
+        reinstalled.id,
+        reinstall_plan(
+            reinstalled.over_install,
+            &reinstalled.uninstall,
+            &reinstalled.install
+        )
+    );
+    output.success(&reinstalled, &[line]);
+    Ok(())
+}
+
+/// The one host program a package names. A package that names none or several needs the program's id spelled out.
+async fn sole_program(client: &Client, id: &str) -> Result<String, CliError> {
+    let item = client.extension_get(id).await?;
+    let names: Vec<String> = item
+        .agents
+        .iter()
+        .chain(&item.programs)
+        .map(|program| program.id.clone())
+        .collect();
+    match names.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(CliError::new(
+            "usage.invalid_arguments",
+            format!("{id} names no host program"),
+            exit::USAGE,
+        )),
+        _ => Err(CliError::new(
+            "usage.invalid_arguments",
+            format!("{id} names more than one host program; name the one to reinstall"),
+            exit::USAGE,
+        )),
+    }
+}
+
+/// What a reinstall runs, in words: the install over the existing install, or an uninstall and then the install.
+fn reinstall_plan(over_install: bool, uninstall: &[String], install: &[String]) -> String {
+    if over_install {
+        format!(
+            "installs over the existing install with: {}",
+            command_text(install)
+        )
+    } else {
+        format!(
+            "uninstalls with: {}, then installs with: {}",
+            command_text(uninstall),
+            command_text(install)
+        )
+    }
 }
 
 async fn send_rollback(

@@ -42,9 +42,12 @@ use crate::event_bus::EventBus;
 use crate::extension_points::{ExtensionPoints, sync_extension_points};
 use crate::features;
 use crate::features::extension_process::HostPrograms;
+pub use crate::features::self_update::SelfUpdateOptions;
 use crate::instance_lock;
 use crate::kind_packages::{ExtensionKindPackages, prepare_builtin_agents};
 use crate::network::{self, NetworkConfig};
+use crate::owner_avatar::AvatarTransport;
+use crate::owner_avatar_http::UreqAvatarTransport;
 use crate::readiness::Readiness;
 use crate::service_json;
 use crate::shutdown::{self, ShutdownHandle};
@@ -134,12 +137,14 @@ impl Service {
         vault_options: VaultOptions,
     ) -> Result<RunningService, ServiceError> {
         let discovery = DiscoveryOptions::from_env();
+        let self_update = SelfUpdateOptions::from_env();
         Self::start_inner(
             config,
             NetworkConfig::default(),
             vault_options,
             discovery,
             None,
+            self_update,
         )
         .await
     }
@@ -159,7 +164,32 @@ impl Service {
         discovery: DiscoveryOptions,
     ) -> Result<RunningService, ServiceError> {
         let vault = VaultOptions::from_env();
-        Self::start_inner(config, network, vault, discovery, None).await
+        Self::start_inner(
+            config,
+            network,
+            vault,
+            discovery,
+            None,
+            SelfUpdateOptions::from_env(),
+        )
+        .await
+    }
+
+    /// [`Service::start`] with explicit self-update options instead of the environment's (decision 0132).
+    pub async fn start_with_self_update(
+        config: ServiceConfig,
+        self_update: SelfUpdateOptions,
+    ) -> Result<RunningService, ServiceError> {
+        let (vault, discovery) = (VaultOptions::from_env(), DiscoveryOptions::from_env());
+        Self::start_inner(
+            config,
+            NetworkConfig::default(),
+            vault,
+            discovery,
+            None,
+            self_update,
+        )
+        .await
     }
 
     /// As `start_with_network`, with explicit vault options instead of the environment's.
@@ -168,7 +198,15 @@ impl Service {
         network: NetworkConfig,
         vault: VaultOptions,
     ) -> Result<RunningService, ServiceError> {
-        Self::start_inner(config, network, vault, DiscoveryOptions::default(), None).await
+        Self::start_inner(
+            config,
+            network,
+            vault,
+            DiscoveryOptions::default(),
+            None,
+            SelfUpdateOptions::from_env(),
+        )
+        .await
     }
 
     /// As `start`, and also listens on the network as `network` says (decision 0045).
@@ -177,7 +215,15 @@ impl Service {
         network: NetworkConfig,
     ) -> Result<RunningService, ServiceError> {
         let (vault, discovery) = (VaultOptions::from_env(), DiscoveryOptions::from_env());
-        Self::start_inner(config, network, vault, discovery, None).await
+        Self::start_inner(
+            config,
+            network,
+            vault,
+            discovery,
+            None,
+            SelfUpdateOptions::from_env(),
+        )
+        .await
     }
 
     /// As `start_with_network`, for a caller that has just checked the profile root itself with `secure_root` and got
@@ -189,7 +235,33 @@ impl Service {
         checked: RootAccess,
     ) -> Result<RunningService, ServiceError> {
         let (vault, discovery) = (VaultOptions::from_env(), DiscoveryOptions::from_env());
-        Self::start_inner(config, network, vault, discovery, Some(checked)).await
+        Self::start_inner(
+            config,
+            network,
+            vault,
+            discovery,
+            Some(checked),
+            SelfUpdateOptions::from_env(),
+        )
+        .await
+    }
+
+    /// As `start`, with the transport that fetches GitHub owners' avatars instead of the HTTP one (tests use a fake).
+    pub async fn start_with_avatar(
+        config: ServiceConfig,
+        avatar: Arc<dyn AvatarTransport>,
+    ) -> Result<RunningService, ServiceError> {
+        let (vault, discovery) = (VaultOptions::from_env(), DiscoveryOptions::from_env());
+        Self::start_inner_with_avatar(
+            config,
+            NetworkConfig::default(),
+            vault,
+            discovery,
+            None,
+            Some(avatar),
+            SelfUpdateOptions::from_env(),
+        )
+        .await
     }
 
     async fn start_inner(
@@ -198,6 +270,28 @@ impl Service {
         vault_options: VaultOptions,
         discovery_options: DiscoveryOptions,
         checked: Option<RootAccess>,
+        self_update: SelfUpdateOptions,
+    ) -> Result<RunningService, ServiceError> {
+        Self::start_inner_with_avatar(
+            config,
+            network,
+            vault_options,
+            discovery_options,
+            checked,
+            None,
+            self_update,
+        )
+        .await
+    }
+
+    async fn start_inner_with_avatar(
+        config: ServiceConfig,
+        network: NetworkConfig,
+        vault_options: VaultOptions,
+        discovery_options: DiscoveryOptions,
+        checked: Option<RootAccess>,
+        avatar: Option<Arc<dyn AvatarTransport>>,
+        self_update: SelfUpdateOptions,
     ) -> Result<RunningService, ServiceError> {
         let mut timings = StartTimings::new();
         let ServiceConfig {
@@ -276,6 +370,10 @@ impl Service {
             vendor_env: Some(massorca_core_agents::VendorEnv::process()),
             // The host's search path, the one the extension install check uses (decision 0164).
             vendor_search: massorca_core_agents::VendorSearch::host(),
+            // Each kind's standing launch settings, sealed in the vault (decision 0174).
+            kind_settings: Some(massorca_core_agents::KindSettingsStore::new(
+                crate::features::agent_settings::VaultSettings(Arc::clone(&vault)),
+            )),
         });
         // A package whose kind a live or resumable session uses is not removed, disabled or updated away (decision 0062).
         let guarded = agents.clone();
@@ -350,11 +448,13 @@ impl Service {
             workspaces,
             git,
             vault,
+            avatar: avatar.unwrap_or_else(|| Arc::new(UreqAvatarTransport)),
             terminals: terminals.clone(),
             agents,
             extensions,
             host_programs,
             skills: features::skills::SkillScans::new(discovery_options),
+            self_update: Arc::new(features::self_update::SelfUpdate::new(self_update)),
             _kind_guard: kind_guard,
             _kind_cleanup: kind_cleanup,
             extension_points,

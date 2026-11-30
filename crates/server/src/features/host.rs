@@ -32,6 +32,9 @@ use crate::registry::RegistrationHandle;
 /// How long one sample is shared: concurrent and repeated calls within it get the same figures (decision 0081).
 const SAMPLE_TTL: Duration = Duration::from_secs(1);
 
+/// The SSH server's port on most hosts, never listed: it is not a dev server (decision 0134).
+const SSH_PORT: u16 = 22;
+
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
     let memory_samples = Arc::new(SampleCache::default());
     let port_samples = Arc::new(SampleCache::default());
@@ -185,11 +188,13 @@ fn sample_ports(terminals: &TerminalManager, agents: &Agents) -> Result<HostPort
         &sessions,
         listing_complete(&table),
     );
+    let truncated = cap_ports(&mut ports);
     add_urls(&mut ports, |terminal_id| terminals.text(terminal_id).ok());
     Ok(HostPorts {
         ports,
         terminals: statuses,
         unverifiable,
+        truncated,
         sampled_at_ms: now_ms(),
     })
 }
@@ -273,7 +278,7 @@ fn ports_answer(
         let mut own: Vec<&ListeningSocket> = listening
             .sockets
             .iter()
-            .filter(|socket| readable.contains(&socket.pid))
+            .filter(|socket| readable.contains(&socket.pid) && socket.port != SSH_PORT)
             .collect();
         own.sort_by_key(|socket| (socket.port, socket.address, socket.pid));
         ports.extend(own.into_iter().map(|socket| HostPort {
@@ -291,6 +296,13 @@ fn ports_answer(
         }));
     }
     (ports, statuses, false)
+}
+
+/// Keeps the first `PORTS_LIMIT` entries in answer order and reports whether any were dropped (decision 0134).
+fn cap_ports(ports: &mut Vec<HostPort>) -> bool {
+    let truncated = ports.len() > host::PORTS_LIMIT;
+    ports.truncate(host::PORTS_LIMIT);
+    truncated
 }
 
 /// The last sample of one host figure, shared for `SAMPLE_TTL` so that concurrent and repeated calls get one sample
@@ -594,9 +606,9 @@ mod ports_tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use massorca_host_stats::{Listening, ListeningSocket};
-    use massorca_protocol::methods::host::{HostPort, PortTerminal};
+    use massorca_protocol::methods::host::{HostPort, PORTS_LIMIT, PortTerminal};
 
-    use super::{TerminalPorts, ports_answer};
+    use super::{TerminalPorts, cap_ports, ports_answer};
 
     fn member(id: &str, listed: Option<Vec<u32>>, confirmed: Vec<u32>) -> TerminalPorts {
         TerminalPorts {
@@ -761,6 +773,58 @@ mod ports_tests {
             ports_answer(&terminals, Some(&listening), &names(), &sessions(), false);
         assert_eq!(ports.len(), 1, "{ports:?}");
         assert!(status(&statuses, "t-1").partial);
+    }
+
+    fn entry(port: u16) -> HostPort {
+        HostPort {
+            port,
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            connect_host: "localhost".to_owned(),
+            pid: 10,
+            process_name: "node".to_owned(),
+            terminal_id: "t-1".to_owned(),
+            workspace_id: "w-1".to_owned(),
+            session_id: None,
+            url: None,
+            url_printed: false,
+            forwarded: false,
+        }
+    }
+
+    #[test]
+    fn more_than_fifty_ports_keep_the_first_fifty_in_order_and_say_so() {
+        let mut ports: Vec<HostPort> = (1..=51).map(entry).collect();
+        assert!(cap_ports(&mut ports));
+        assert_eq!(ports.len(), PORTS_LIMIT);
+        assert_eq!(ports.first().map(|port| port.port), Some(1));
+        assert_eq!(ports.last().map(|port| port.port), Some(50));
+    }
+
+    #[test]
+    fn exactly_fifty_ports_are_all_kept_and_not_truncated() {
+        let mut ports: Vec<HostPort> = (1..=50).map(entry).collect();
+        assert!(!cap_ports(&mut ports));
+        assert_eq!(ports.len(), 50);
+    }
+
+    #[test]
+    fn port_22_is_never_listed_and_the_rest_are() {
+        let terminals = [member("t-1", Some(vec![10]), vec![10])];
+        let listening = reading(
+            vec![
+                socket(10, IpAddr::V4(Ipv4Addr::LOCALHOST), 22),
+                socket(10, IpAddr::V4(Ipv4Addr::LOCALHOST), 3000),
+            ],
+            &[],
+        );
+        let (ports, statuses, unverifiable) =
+            ports_answer(&terminals, Some(&listening), &names(), &sessions(), true);
+        assert!(!unverifiable);
+        assert_eq!(
+            ports.iter().map(|port| port.port).collect::<Vec<_>>(),
+            [3000]
+        );
+        assert!(!status(&statuses, "t-1").unverifiable);
     }
 }
 

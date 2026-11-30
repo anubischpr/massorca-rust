@@ -233,6 +233,7 @@ fn action_text(action: ExtensionRunAction) -> &'static str {
         ExtensionRunAction::Update => "update",
         ExtensionRunAction::Rollback => "rollback",
         ExtensionRunAction::Remove => "remove",
+        ExtensionRunAction::Reinstall => "reinstall",
         ExtensionRunAction::Unknown => "unknown",
     }
 }

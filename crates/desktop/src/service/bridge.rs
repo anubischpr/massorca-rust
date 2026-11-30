@@ -62,6 +62,7 @@ use super::chat::{self, ChatCommand, ChatMirrors, ChatWatches};
 use super::connection::{Backoff, ConnectionState, after_failed_attempt, after_loss, backoff};
 use super::extensions::{self, ExtensionCommand};
 use super::git::{self, Freshness, Watches};
+use super::model_listings::{self, ModelListingCommand};
 use massorca_core_remote::bootstrap::RemoteMachine;
 
 use super::host_sessions;
@@ -110,6 +111,16 @@ pub(crate) enum Command {
         params: massorca_protocol::methods::git::diff::GitFileContentParams,
         reply:
             oneshot::Sender<Result<massorca_protocol::methods::git::diff::GitFileContent, Refusal>>,
+    },
+    /// `usage.refresh`: reads the selected accounts again and answers with their readings (ACC-15, on demand).
+    UsageRefresh {
+        params: massorca_protocol::methods::usage::UsageParams,
+        reply: oneshot::Sender<Result<massorca_protocol::methods::usage::UsageList, Refusal>>,
+    },
+    /// `service.tools`: the developer tools on this computer; `refresh` detects them again (PLAT-08, GIT-01).
+    Tools {
+        refresh: bool,
+        reply: oneshot::Sender<Result<massorca_protocol::methods::service::ToolList, Refusal>>,
     },
     /// `project.init_git`: turns a folder project into a git project; the answer is the updated project.
     InitGitProject {
@@ -194,6 +205,7 @@ pub(crate) enum Command {
     },
     /// An agent account write, answered on its oneshot.
     Account(AccountCommand),
+    AgentModels(ModelListingCommand),
     SetConfig {
         params: ConfigSet,
         reply: oneshot::Sender<Result<ConfigValue, Refusal>>,
@@ -472,6 +484,23 @@ impl ServiceHandle {
     ) -> Result<massorca_protocol::methods::git::diff::GitFileContent, Refusal> {
         self.ask(|reply| Command::GitFileContent { params, reply })
             .await
+    }
+
+    /// `usage.refresh`: reads the selected accounts again and answers with their readings. The store takes them too.
+    pub async fn usage_refresh(
+        &self,
+        params: massorca_protocol::methods::usage::UsageParams,
+    ) -> Result<massorca_protocol::methods::usage::UsageList, Refusal> {
+        self.ask(|reply| Command::UsageRefresh { params, reply })
+            .await
+    }
+
+    /// `service.tools`: the tools on this computer. A `refresh` detects them again; the store takes the answer too.
+    pub async fn service_tools(
+        &self,
+        refresh: bool,
+    ) -> Result<massorca_protocol::methods::service::ToolList, Refusal> {
+        self.ask(|reply| Command::Tools { refresh, reply }).await
     }
 
     /// `project.init_git`: turns a folder project into a git project. The project list changes through the
@@ -1046,6 +1075,9 @@ impl Link {
         self.emit(StoreUpdate::AutomationDestinationsOffered(
             client.has_capability(massorca_protocol::capabilities::AUTOMATION_DESTINATIONS),
         ));
+        self.emit(StoreUpdate::AutomationLaunchOffered(client.has_capability(
+            massorca_protocol::capabilities::AUTOMATION_LAUNCH,
+        )));
         self.emit(StoreUpdate::AgentOptionsOffered(
             client.has_capability(massorca_protocol::capabilities::AGENT_OPTIONS),
         ));
@@ -1073,6 +1105,9 @@ impl Link {
         self.emit(StoreUpdate::ProjectInitGitOffered(client.has_capability(
             massorca_protocol::capabilities::PROJECT_INIT_GIT,
         )));
+        self.emit(StoreUpdate::UsageOffered(
+            client.has_capability(massorca_protocol::capabilities::USAGE),
+        ));
         self.emit(StoreUpdate::GitSyncOffered(
             client.has_capability(massorca_protocol::capabilities::GIT),
         ));
@@ -1085,13 +1120,44 @@ impl Link {
         self.emit(StoreUpdate::ProgramUpdateOffered(client.has_capability(
             massorca_protocol::capabilities::EXTENSIONS_PROGRAMS,
         )));
+        self.emit(StoreUpdate::ProgramReinstallOffered(client.has_capability(
+            massorca_protocol::capabilities::EXTENSIONS_REINSTALL,
+        )));
+        // Usage is read from the service's cache, which never fetches (decision 0154). A failed read is left for the next
+        // change to answer, so it never fails the connect.
+        if client.has_capability(massorca_protocol::capabilities::USAGE)
+            && let Ok(list) = client
+                .usage_list(&massorca_protocol::methods::usage::UsageParams::default())
+                .await
+        {
+            self.emit(StoreUpdate::UsageResync(list));
+        }
+        // The tools are detected once per service run. Their read runs beside the connect, so a slow first probe never delays it.
+        if client.has_capability(massorca_protocol::capabilities::SERVICE_TOOLS) {
+            let tools_client = client.clone();
+            let updates = self.updates.clone();
+            tokio::spawn(async move {
+                if let Ok(list) = tools_client.service_tools(false).await {
+                    let _ = updates.send(StoreUpdate::ToolsResync(list));
+                }
+            });
+        }
         // The protocol has no event for a change in the kinds, so they are read again on each connect.
         let kinds = agents::list_kinds(client).await?;
         for kind in &kinds {
             accounts::refresh_in_background(client, &kind.id, &self.updates, &self.accounts_order);
         }
+        // The listings are read once the kinds are in the store, so each answer lands on the kind it names (decision 0166).
+        let with_models: Vec<String> = kinds
+            .iter()
+            .filter(|kind| kind.model.is_some())
+            .map(|kind| kind.id.clone())
+            .collect();
         self.emit(StoreUpdate::AgentKindChatResync(kind_chats(&kinds)));
         self.emit(StoreUpdate::AgentKindsResync(kinds));
+        for kind in &with_models {
+            model_listings::refresh_in_background(client, kind, &self.updates);
+        }
         let read_extensions = extensions::read(client, &self.extension_reads).await?;
         self.emit(StoreUpdate::Extensions(read_extensions));
         // A service without `config.list` refuses it; the settings the store holds stay as they were.
@@ -1209,6 +1275,9 @@ impl Link {
                                     &self.accounts_order,
                                 );
                             }
+                            Some(Command::AgentModels(command)) => {
+                                model_listings::spawn_call(client, command, &self.updates);
+                            }
                             Some(Command::Chat(ChatCommand::Watch { session })) => {
                                 chat_watches.start(
                                     client,
@@ -1275,6 +1344,7 @@ impl Link {
             // model choice shows its versioned label (decision 0166, amendment).
             TOPIC_ACCOUNTS_CHANGED => {
                 accounts::refresh_in_background(client, &id, &self.updates, &self.accounts_order);
+                model_listings::refresh_in_background(client, &id, &self.updates);
                 agents::list_kinds(client).await.map(|kinds| {
                     self.emit(StoreUpdate::AgentKindChatResync(kind_chats(&kinds)));
                     StoreUpdate::AgentKindsResync(kinds)
@@ -1349,6 +1419,11 @@ impl Link {
                     .await
                     .map(StoreUpdate::ConfigChanged)
             }
+            // The event names an account; its reading is read again with the rest, which the cache answers without a fetch.
+            massorca_protocol::methods::usage::TOPIC_USAGE_CHANGED => client
+                .usage_list(&massorca_protocol::methods::usage::UsageParams::default())
+                .await
+                .map(StoreUpdate::UsageResync),
             TOPIC_WORKSPACE_REMOVED => Ok(StoreUpdate::WorkspaceGone(id)),
             TOPIC_PROJECT_REMOVED => Ok(StoreUpdate::ProjectGone(id)),
             TOPIC_AGENT_CHANGED => client
@@ -1454,6 +1529,32 @@ fn spawn_call(
                 },
                 reply,
             );
+        }
+        Command::UsageRefresh { params, reply } => {
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                let result = client
+                    .usage_refresh(&params)
+                    .await
+                    .map_err(|error| Refusal::from(&error))
+                    .inspect(|list| {
+                        let _ = updates.send(StoreUpdate::UsageResync(list.clone()));
+                    });
+                let _ = reply.send(result);
+            });
+        }
+        Command::Tools { refresh, reply } => {
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                let result = client
+                    .service_tools(refresh)
+                    .await
+                    .map_err(|error| Refusal::from(&error))
+                    .inspect(|list| {
+                        let _ = updates.send(StoreUpdate::ToolsResync(list.clone()));
+                    });
+                let _ = reply.send(result);
+            });
         }
         Command::GitFileContent { params, reply } => {
             tokio::spawn(async move {
@@ -1681,6 +1782,7 @@ fn spawn_call(
         | Command::Secret(_)
         | Command::HostedServices { .. }
         | Command::Account(_)
+        | Command::AgentModels(_)
         | Command::RetryNow => {}
         other => git::spawn(&client, other, updates, freshness),
     }
@@ -1805,6 +1907,7 @@ fn refuse_while_down(command: Command) {
             hosted_services::refuse_while_down(command, refusal);
         }
         Command::Account(command) => accounts::refuse_while_down(command, refusal),
+        Command::AgentModels(command) => model_listings::refuse_while_down(command, refusal),
         Command::AgentQueue(command) => agent_queue::refuse_while_down(command, refusal),
         Command::Chat(command) => chat::refuse_while_down(command, refusal),
         other => git::refuse(other, refusal),

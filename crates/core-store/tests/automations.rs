@@ -46,6 +46,8 @@ fn automation(project_id: Option<&str>, name: &str, created_at: i64) -> Automati
         destination_workspace_id: None,
         destination_path: None,
         base_branch: None,
+        extra_args: None,
+        reuse_session: false,
         created_at,
         updated_at: created_at,
     }

@@ -2,6 +2,7 @@
 
 mod agent_chat;
 mod agent_redaction;
+pub(crate) mod agent_settings;
 mod agents;
 mod automations;
 mod calendar;
@@ -20,13 +21,16 @@ mod git;
 mod glab_login;
 mod host;
 mod hosted_services;
+mod orchestration;
 mod port_urls;
 mod projects;
 mod script_trust;
 mod secret_params;
 mod secret_refusals;
 mod secrets;
+pub(crate) mod self_update;
 mod service;
+mod skill_bundled;
 mod skill_placement;
 pub(crate) mod skills;
 mod teams;
@@ -37,6 +41,7 @@ mod usage;
 mod workspace_archive;
 mod workspace_domain;
 mod workspace_setup;
+mod workspace_startup_agent;
 mod workspaces;
 
 pub(crate) use automations::follow_automations;
@@ -75,6 +80,7 @@ const FEATURES: &[(Register, Descriptors)] = &[
     (service::register, service::commands::descriptors),
     (events::register, events::commands::descriptors),
     (host::register, host::commands::descriptors),
+    (self_update::register, self_update::commands::descriptors),
     (usage::register, usage::commands::descriptors),
     (tools::register, tools::commands::descriptors),
     (config::register, config::commands::descriptors),
@@ -89,10 +95,15 @@ const FEATURES: &[(Register, Descriptors)] = &[
     ),
     (agents::register, agents::commands::descriptors),
     (agent_chat::register, agent_chat::commands::descriptors),
+    (
+        agent_settings::register,
+        agent_settings::commands::descriptors,
+    ),
     (extensions::register, extensions::commands::descriptors),
     (extension_points::register, no_descriptors),
     (skills::register, skills::commands::descriptors),
     (skill_placement::register, no_descriptors),
+    (skill_bundled::register, no_descriptors),
     (
         hosted_services::register,
         hosted_services::commands::descriptors,
@@ -102,6 +113,10 @@ const FEATURES: &[(Register, Descriptors)] = &[
     (teams::register, teams::commands::descriptors),
     (automations::register, automations::commands::descriptors),
     (calendar::register, calendar::commands::descriptors),
+    (
+        orchestration::register,
+        orchestration::commands::descriptors,
+    ),
     (
         command_schema::register,
         command_schema::commands::descriptors,

@@ -13,9 +13,10 @@ use crate::shell::service_tests::{Rig, click, draw, rig};
 use gpui::{TestAppContext, VisualTestContext};
 use massorca_protocol::methods::agents::PackageState;
 use massorca_protocol::methods::extensions::{
-    CliPlan, CliPlanState, ExtensionEnabled, ExtensionInstalled, ExtensionItem, ExtensionLog,
-    ExtensionRemoved, ExtensionReview, ExtensionRun, ExtensionRunAction, ExtensionState,
-    InstalledInfo, ItemProblem, Listing, Permission, Risk, RiskLevel, SourceKind, SourceRef,
+    AgentItem, CliPlan, CliPlanState, CliSpec, CliStep, ExtensionEnabled, ExtensionInstalled,
+    ExtensionItem, ExtensionLog, ExtensionRemoved, ExtensionReview, ExtensionRun,
+    ExtensionRunAction, ExtensionState, InstalledInfo, ItemProblem, Listing, Permission,
+    ProgramReinstallReview, ProgramReinstalled, Risk, RiskLevel, SourceKind, SourceRef,
     UninstallEffects,
 };
 use tokio::sync::oneshot;
@@ -189,6 +190,285 @@ fn installed() -> ExtensionInstalled {
 fn review_on_screen(rig: &Rig, cx: &mut VisualTestContext) -> Option<InstallReview> {
     rig.shell
         .read_with(cx, |shell, _| shell.marketplace_review.clone())
+}
+
+const REINSTALL_CONSENT: &str = "fingerprint-of-the-reinstall-review";
+
+/// The winget command for Git, as the package declares it: `winget <verb> --id Git.Git -e`.
+fn git_winget(verb: &str) -> Vec<String> {
+    ["winget", verb, "--id", "Git.Git", "-e"]
+        .iter()
+        .map(|word| (*word).to_owned())
+        .collect()
+}
+
+/// An installed tool whose Git program MassOrca installed, so its page offers Reinstall once the service does.
+fn installed_tool_with_program() -> ExtensionItem {
+    let os = std::env::consts::OS;
+    let mut item = installed_package(true);
+    item.listing.category = "tools".to_owned();
+    item.programs = vec![AgentItem {
+        id: "git".to_owned(),
+        detected: true,
+        program_path: None,
+        path_source: None,
+        cli_installed_by_package: true,
+        cli: Some(CliSpec {
+            binary: "git".to_owned(),
+            verify: None,
+            source: "https://git-scm.com/downloads".to_owned(),
+            source_checked: None,
+            install: vec![CliStep {
+                os: os.to_owned(),
+                command: git_winget("install"),
+            }],
+            update: Vec::new(),
+            uninstall: vec![CliStep {
+                os: os.to_owned(),
+                command: git_winget("uninstall"),
+            }],
+        }),
+    }];
+    item
+}
+
+/// [`installed_tool_with_program`] whose Git program also has an update command for this OS.
+fn installed_tool_with_updatable_program() -> ExtensionItem {
+    let os = std::env::consts::OS;
+    let mut item = installed_tool_with_program();
+    if let Some(cli) = item
+        .programs
+        .first_mut()
+        .and_then(|program| program.cli.as_mut())
+    {
+        cli.update = vec![CliStep {
+            os: os.to_owned(),
+            command: git_winget("upgrade"),
+        }];
+    }
+    item
+}
+
+/// What `extensions.program_reinstall_review` answers for Git: the uninstall, the install, and the check.
+fn reinstall_review() -> ProgramReinstallReview {
+    ProgramReinstallReview {
+        id: "acme.notes".to_owned(),
+        program: "git".to_owned(),
+        binary: "git".to_owned(),
+        uninstall: git_winget("uninstall"),
+        install: git_winget("install"),
+        verify: Some(vec!["git".to_owned(), "--version".to_owned()]),
+        over_install: false,
+        consent: REINSTALL_CONSENT.to_owned(),
+    }
+}
+
+/// What `extensions.program_reinstall` answers once the vendor commands ran.
+fn reinstalled() -> ProgramReinstalled {
+    ProgramReinstalled {
+        id: "acme.notes".to_owned(),
+        program: "git".to_owned(),
+        uninstall: git_winget("uninstall"),
+        install: git_winget("install"),
+        over_install: false,
+        exit_code: Some(0),
+    }
+}
+
+/// A connected shell with an installed tool's page open. Its service has not yet offered reinstalls.
+fn open_installed_tool(
+    cx: &mut TestAppContext,
+) -> (Rig, &mut VisualTestContext, MarketplaceItemId) {
+    open_listed(
+        cx,
+        vec![installed_tool_with_program()],
+        vec![installed_tool_with_program()],
+    )
+}
+
+/// The service offers `extensions-reinstall/1`, as the bridge reports it on connect.
+fn offer_reinstall(rig: &Rig, cx: &mut VisualTestContext) {
+    rig.updates
+        .send(StoreUpdate::ProgramReinstallOffered(true))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+}
+
+/// Takes the review the Reinstall press asked the service for, and returns its reply.
+fn next_reinstall_review(
+    rig: &mut Rig,
+) -> oneshot::Sender<Result<ProgramReinstallReview, Refusal>> {
+    match rig.script.next() {
+        Some(Command::Extension(ExtensionCommand::ReviewProgramReinstall { params, reply })) => {
+            assert_eq!(params.id, "acme.notes");
+            assert_eq!(params.program, "git");
+            assert!(params.consent.is_none(), "the review carries no consent");
+            reply
+        }
+        _ => panic!("Reinstall asks the service what reinstalling runs first"),
+    }
+}
+
+/// Opens the More menu of the installed tool's row on the Installed page, once the service has listed the tool.
+fn open_installed_tool_menu(rig: &mut Rig, cx: &mut VisualTestContext) {
+    open_installed_menu_of(
+        rig,
+        cx,
+        installed_tool_with_program(),
+        ExtensionHistory::default(),
+    );
+}
+
+#[gpui::test]
+fn reinstall_is_not_in_the_row_menu_without_the_service_offer(cx: &mut TestAppContext) {
+    let (mut rig, cx, _) = open_installed_tool(cx);
+    open_installed_tool_menu(&mut rig, cx);
+    assert!(
+        !shown(cx, "menu-item-1"),
+        "Remove is the only entry without extensions-reinstall/1"
+    );
+}
+
+#[gpui::test]
+fn reinstall_moves_from_the_item_page_into_the_row_menu_once_offered(cx: &mut TestAppContext) {
+    let (mut rig, cx, _) = open_installed_tool(cx);
+    offer_reinstall(&rig, cx);
+    assert!(
+        cx.debug_bounds("button:marketplace-program-reinstall")
+            .is_none(),
+        "the item page has no Reinstall button"
+    );
+    open_installed_tool_menu(&mut rig, cx);
+    assert!(
+        shown(cx, "menu-item-2"),
+        "the row menu lists Reinstall, then a separator, then Remove"
+    );
+}
+
+#[gpui::test]
+fn reinstall_is_not_in_the_row_menu_for_a_package_without_its_own_program(cx: &mut TestAppContext) {
+    let (mut rig, cx, _) = open_listed(
+        cx,
+        vec![installed_package(true)],
+        vec![installed_package(true)],
+    );
+    offer_reinstall(&rig, cx);
+    open_installed_menu(&mut rig, cx, ExtensionHistory::default());
+    assert!(
+        !shown(cx, "menu-item-1"),
+        "a package whose host program MassOrca did not install gets no Reinstall"
+    );
+}
+
+#[gpui::test]
+fn reinstall_is_listed_right_after_update_in_the_row_menu(cx: &mut TestAppContext) {
+    let (mut rig, cx, _) = open_listed(
+        cx,
+        vec![installed_tool_with_updatable_program()],
+        vec![installed_tool_with_updatable_program()],
+    );
+    rig.updates
+        .send(StoreUpdate::ProgramUpdateOffered(true))
+        .expect("the store listens");
+    offer_reinstall(&rig, cx);
+    open_installed_menu_of(
+        &mut rig,
+        cx,
+        installed_tool_with_updatable_program(),
+        ExtensionHistory::default(),
+    );
+    // Update is the first row, so Reinstall is the second; the separator and Remove follow it.
+    click(cx, "menu-item-1");
+    let _ = next_reinstall_review(&mut rig);
+}
+
+#[gpui::test]
+fn reinstall_reviews_first_and_sends_the_reinstall_only_after_the_press(cx: &mut TestAppContext) {
+    let (mut rig, cx, _) = open_installed_tool(cx);
+    offer_reinstall(&rig, cx);
+    open_installed_tool_menu(&mut rig, cx);
+    click(cx, "menu-item-0");
+    let reply = next_reinstall_review(&mut rig);
+    assert!(
+        rig.script.next().is_none(),
+        "nothing is reinstalled before the review is read"
+    );
+    let _ = reply.send(Ok(reinstall_review()));
+    cx.run_until_parked();
+    draw(cx);
+
+    let held = review_on_screen(&rig, cx).expect("the review is on screen");
+    assert_eq!(held.reinstall.as_ref(), Some(&reinstall_review()));
+    assert!(
+        rig.script.next().is_none(),
+        "reading the review sends nothing else"
+    );
+
+    click(cx, "dialog-action");
+    match rig.script.next() {
+        Some(Command::Extension(ExtensionCommand::ReinstallProgram { params, reply })) => {
+            assert_eq!(params.id, "acme.notes");
+            assert_eq!(params.program, "git");
+            assert_eq!(params.consent.as_deref(), Some(REINSTALL_CONSENT));
+            let _ = reply.send(Ok(reinstalled()));
+        }
+        _ => panic!("the press sends the reinstall with the reviewed consent"),
+    }
+    cx.run_until_parked();
+    assert!(
+        review_on_screen(&rig, cx).is_none(),
+        "a reinstall that worked closes the review"
+    );
+}
+
+#[gpui::test]
+fn cancel_closes_the_reinstall_review_and_sends_no_reinstall(cx: &mut TestAppContext) {
+    let (mut rig, cx, _) = open_installed_tool(cx);
+    offer_reinstall(&rig, cx);
+    open_installed_tool_menu(&mut rig, cx);
+    click(cx, "menu-item-0");
+    let reply = next_reinstall_review(&mut rig);
+    let _ = reply.send(Ok(reinstall_review()));
+    cx.run_until_parked();
+    draw(cx);
+
+    click(cx, "dialog-cancel");
+    assert!(rig.script.next().is_none(), "Cancel sends no reinstall");
+    assert!(
+        review_on_screen(&rig, cx).is_none(),
+        "Cancel closes the review"
+    );
+}
+
+#[gpui::test]
+fn a_host_refusal_of_the_reinstall_is_shown_and_the_review_stays_open(cx: &mut TestAppContext) {
+    let (mut rig, cx, _) = open_installed_tool(cx);
+    offer_reinstall(&rig, cx);
+    open_installed_tool_menu(&mut rig, cx);
+    click(cx, "menu-item-0");
+    let reply = next_reinstall_review(&mut rig);
+    let _ = reply.send(Ok(reinstall_review()));
+    cx.run_until_parked();
+    draw(cx);
+
+    click(cx, "dialog-action");
+    match rig.script.next() {
+        Some(Command::Extension(ExtensionCommand::ReinstallProgram { reply, .. })) => {
+            let _ = reply.send(Err(Refusal::Failed {
+                code: "extension.program_reinstall_failed".to_owned(),
+                message: "the install command failed; the program may be missing".to_owned(),
+            }));
+        }
+        _ => panic!("the press sends the reinstall"),
+    }
+    cx.run_until_parked();
+    let held = review_on_screen(&rig, cx).expect("the review stays open");
+    assert_eq!(
+        held.error.as_deref(),
+        Some("The install command failed; the program may be missing")
+    );
+    assert!(!held.sending);
 }
 
 #[gpui::test]
@@ -1254,10 +1534,10 @@ fn restored_package() -> ExtensionInstalled {
     }
 }
 
-/// Opening Installed reads the picked host's skills, placed skills and hosted services; the script takes those reads
-/// before the test's own calls, and answers the services read with an empty list.
+/// Opening Installed reads the picked host's skills, placed skills, MassOrca's bundled skills (SKL-04) and hosted services;
+/// the script takes those reads before the test's own calls, and answers the services read with an empty list.
 fn take_installed_reads(rig: &mut Rig) {
-    for _ in 0..3 {
+    for _ in 0..4 {
         match rig.script.next() {
             Some(Command::Skills { .. } | Command::SkillPlacement { .. }) => {}
             Some(Command::HostedServices {
@@ -1277,11 +1557,21 @@ fn take_installed_reads(rig: &mut Rig) {
 
 /// Opens the More menu of the installed package's row, after the service's next read sends `history`.
 fn open_installed_menu(rig: &mut Rig, cx: &mut VisualTestContext, history: ExtensionHistory) {
+    open_installed_menu_of(rig, cx, installed_package(true), history);
+}
+
+/// Opens the More menu of `package`'s row, after the service's next read lists it with `history`.
+fn open_installed_menu_of(
+    rig: &mut Rig,
+    cx: &mut VisualTestContext,
+    package: ExtensionItem,
+    history: ExtensionHistory,
+) {
     rig.updates
         .send(StoreUpdate::Extensions(ExtensionsRead {
             number: 2,
-            installed: Ok(vec![installed_package(true)]),
-            catalogue: Ok(vec![installed_package(true)]),
+            installed: Ok(vec![package.clone()]),
+            catalogue: Ok(vec![package]),
             history,
         }))
         .expect("the store listens");

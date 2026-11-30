@@ -767,7 +767,8 @@ impl RenderOnce for SessionSummaryCard {
         let focus = window
             .use_keyed_state(id.clone(), cx, |_, cx| cx.focus_handle())
             .read(cx)
-            .clone();
+            .clone()
+            .tab_stop(true);
         let value = self.summary.value(kind);
         let env_value = (kind == CardKind::Environment)
             .then(|| self.summary.environment_value())
@@ -789,7 +790,6 @@ impl RenderOnce for SessionSummaryCard {
             })
             .aria_expanded(expanded)
             .track_focus(&focus)
-            .tab_stop(true)
             .focus_ring(&theme)
             .flex()
             .items_center()
