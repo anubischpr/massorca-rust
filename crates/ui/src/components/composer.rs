@@ -587,8 +587,8 @@ mod tests {
     use crate::tokens::{DURATION_TOOLTIP_DELAY, TYPE_BODY_SM};
     use gpui::accesskit::Role;
     use gpui::{
-        InteractiveElement, IntoElement, ParentElement, Render, TestAppContext, VisualTestContext,
-        div,
+        InteractiveElement, IntoElement, ParentElement, Render, Styled, TestAppContext,
+        VisualTestContext, div,
     };
     use std::{cell::RefCell, rc::Rc};
 
