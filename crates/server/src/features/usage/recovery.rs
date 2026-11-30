@@ -119,11 +119,11 @@ pub(super) fn settle(
             kept.refreshed = Some((fingerprint, RunEnd::PromptNotFound));
             return (failed(PROMPT_NOT_FOUND, with), kept);
         }
-        // A launch won: its session refreshes the credential. Neither signed out nor a refused token: the marks are as
-        // they were, and the next cycle reads again.
+        // A launch won: its session refreshes the credential, as with a live session. Not signed out and no run counted:
+        // the token the endpoint refused is still not sent again, and the next cycle reads again.
         Ok(Ran::Stopped) => {
             let logs = (with.logs)();
-            return (Outcome::Refreshing { logs }, marks);
+            return (Outcome::Refreshing { logs }, kept);
         }
         Ok(Ran::Completed) => {}
     }

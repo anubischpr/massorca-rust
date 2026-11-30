@@ -211,13 +211,19 @@ fn a_run_that_never_found_the_prompt_says_so_and_is_not_a_refusal() {
 }
 
 #[test]
-fn a_run_a_launch_stopped_leaves_the_marks_as_they_were() {
+fn a_run_a_launch_stopped_keeps_the_refused_token_and_no_run_for_it() {
     let mut fake = Fake::new(false, Vec::new());
     fake.run = Ok(Ran::Stopped);
-    let before = AuthMarks::default();
-    let (outcome, marks) = fake.settle(refused("old"), before);
+    let (outcome, marks) = fake.settle(refused("old"), AuthMarks::default());
     assert!(matches!(outcome, Outcome::Refreshing { .. }), "{outcome:?}");
-    assert_eq!(marks, before, "neither a refused token nor a run for it");
+    assert_eq!(
+        marks,
+        AuthMarks {
+            refused: Some(token("old")),
+            refreshed: None,
+        },
+        "the refused token is not sent again, and no run is counted for it"
+    );
     assert!(fake.not_sent.borrow().is_empty());
     // The next cycle may run again, as the launched session may not have rotated it yet.
     fake.run = Ok(Ran::Completed);
