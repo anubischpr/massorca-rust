@@ -1,8 +1,10 @@
 //! `file.list` and `file.read` (decision 0136): a workspace's files, read-only. Every path is spelled portably and the
 //! location it resolves to, links and junctions followed, must stay inside the workspace root; the checks are
 //! `massorca_core_files`, which `git.file_content` shares (decision 0103). Git worktrees and folder workspaces alike.
+//! `file.search` (decision 0185) walks the same way, one checked open per folder.
 
 pub(super) mod commands;
+mod search;
 
 use std::cmp::Ordering;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -14,8 +16,9 @@ use massorca_core_files::{
     PinnedDir, Refusal, Spelling, is_absent, read_bounded, spell,
 };
 use massorca_protocol::methods::files::{
-    self, DEFAULT_LIST_LIMIT, FileEntry, FileKind, FileList, FileListParams, FileRead,
-    FileReadParams, MAX_LIST_LIMIT, MAX_RANGE_BYTES, MAX_READ_BYTES, looks_binary,
+    self, DEFAULT_LIST_LIMIT, DEFAULT_SEARCH_LIMIT, FileEntry, FileKind, FileList, FileListParams,
+    FileRead, FileReadParams, FileSearch, FileSearchParams, MAX_LIST_LIMIT, MAX_RANGE_BYTES,
+    MAX_READ_BYTES, MAX_SEARCH_LIMIT, looks_binary,
 };
 use massorca_protocol::methods::workspaces::WorkspaceState;
 use massorca_protocol::{ErrorBody, capabilities, codes};
@@ -46,6 +49,16 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             capabilities::FILES,
             Permission::Read,
             read,
+        )?,
+        registries
+            .capabilities
+            .register(capabilities::FILE_SEARCH, Owner::Core)?,
+        registries.methods.register(
+            Owner::Core,
+            files::SEARCH,
+            capabilities::FILE_SEARCH,
+            Permission::Read,
+            search,
         )?,
     ])
 }
@@ -115,6 +128,32 @@ async fn read(ctx: RequestCtx, params: FileReadParams) -> Result<FileRead, Error
             content_base64: Some(STANDARD.encode(&bytes)),
             too_large: false,
         })
+    })
+    .await
+}
+
+/// `file.search` (decision 0185): the walk starts at the workspace root, opened as `file.list` opens a directory.
+async fn search(ctx: RequestCtx, params: FileSearchParams) -> Result<FileSearch, ErrorBody> {
+    let query = search::Query::new(&params.query).ok_or_else(|| {
+        ErrorBody::new(codes::REQUEST_INVALID_PARAMS, "the search query is empty")
+    })?;
+    let limit = params
+        .limit
+        .unwrap_or(DEFAULT_SEARCH_LIMIT)
+        .clamp(1, MAX_SEARCH_LIMIT) as usize;
+    let dir = workspace_dir(&ctx, params.workspace).await?;
+    on_pool(move || {
+        let (root, located) = locate(&dir, "", "")?;
+        let top = root
+            .open_dir(&[], &located)
+            .map_err(|error| containment_error("", error))?;
+        Ok(search::run(
+            &root,
+            top,
+            &query,
+            limit,
+            search::Budget::DEFAULT,
+        ))
     })
     .await
 }
@@ -232,12 +271,7 @@ fn listing(path: String, pinned: &PinnedDir, items: Vec<DirItem>, limit: usize) 
 
 /// An entry whose details could not be read is listed as `other`, without them.
 fn describe(name: String, name_lossy: bool, details: Option<EntryDetails>) -> FileEntry {
-    let kind = match details.map(|details| details.kind) {
-        Some(EntryKind::File) => FileKind::File,
-        Some(EntryKind::Dir) => FileKind::Dir,
-        Some(EntryKind::Symlink) => FileKind::Symlink,
-        Some(EntryKind::Other) | None => FileKind::Other,
-    };
+    let kind = kind_of(details);
     FileEntry {
         name,
         name_lossy,
@@ -246,6 +280,16 @@ fn describe(name: String, name_lossy: bool, details: Option<EntryDetails>) -> Fi
             .filter(|_| kind == FileKind::File)
             .map(|details| details.size),
         modified_ms: details.and_then(|details| details.modified_ms),
+    }
+}
+
+/// The kind of an entry as described without following a link; unreadable details are `other`.
+fn kind_of(details: Option<EntryDetails>) -> FileKind {
+    match details.map(|details| details.kind) {
+        Some(EntryKind::File) => FileKind::File,
+        Some(EntryKind::Dir) => FileKind::Dir,
+        Some(EntryKind::Symlink) => FileKind::Symlink,
+        Some(EntryKind::Other) | None => FileKind::Other,
     }
 }
 
