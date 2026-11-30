@@ -25,14 +25,15 @@ use gpui::{
 };
 
 use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind, NameTooltip};
+use crate::components::field_trigger::{field_trigger, field_trigger_chevron};
 use crate::components::popover::{OverlayLayer, TriggerBounds, fade_in, overlay_surface};
 use crate::components::text_field::{TextField, TextFieldEvent};
 use crate::icon::{Icon, IconName, IconSize};
-use crate::style::{FocusRing, StateFill, Surface};
+use crate::style::FocusRing;
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{
     LAYOUT_MODEL_PICKER_CHIP_MAX_WIDTH, LAYOUT_MODEL_PICKER_MAX_HEIGHT,
-    LAYOUT_MODEL_PICKER_MODEL_COLUMN, LAYOUT_MODEL_PICKER_WIDTH, RADIUS_FULL, RADIUS_MD, RADIUS_XL,
+    LAYOUT_MODEL_PICKER_MODEL_COLUMN, LAYOUT_MODEL_PICKER_WIDTH, RADIUS_FULL, RADIUS_XL,
     SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, TYPE_BODY, TYPE_LABEL,
 };
 
@@ -375,20 +376,9 @@ impl Render for ModelPicker {
             }))
             .child(AgentIcon::new(kind).size(AgentIconSize::Small));
         let chip = if field {
-            let edge = if open {
-                p.border.focus
-            } else {
-                p.border.strong
-            };
-            chip.w_full()
-                .justify_between()
-                .rounded(px(RADIUS_MD))
-                .bg(p.surface.sunken)
-                .border_color(edge)
+            field_trigger(chip, &theme, open, false)
+                .w_full()
                 .text_style(TYPE_BODY)
-                .when(open, |chip| chip.border_2())
-                .when(!open, |chip| chip.border_1())
-                .state_fills(&theme, Surface::Raised)
                 .child(
                     div()
                         .flex()
@@ -399,11 +389,7 @@ impl Render for ModelPicker {
                         .child(name)
                         .children(note),
                 )
-                .child(
-                    Icon::new(IconName::ChevronsUpDown)
-                        .size(IconSize::Small)
-                        .color(if open { p.accent.fg } else { p.text.secondary }),
-                )
+                .child(field_trigger_chevron(&theme, open))
         } else {
             chip.flex_none()
                 .rounded(px(RADIUS_FULL))

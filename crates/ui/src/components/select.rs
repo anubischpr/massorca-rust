@@ -4,16 +4,15 @@
 //! a letter selects the next option that starts with it.
 
 use crate::a11y;
+use crate::components::field_trigger::{field_trigger, field_trigger_chevron};
 use crate::components::menu::{
     MenuEntry, MenuEvent, MenuItem, MenuOrigin, MenuView, menu_overlay, type_ahead,
 };
 use crate::components::popover::{OverlayLayer, TriggerBounds};
 use crate::icon::{Icon, IconName, IconSize};
-use crate::style::{FocusRing, StateFill, Surface};
+use crate::style::FocusRing;
 use crate::theme::{ActiveTheme, TextStyled};
-use crate::tokens::{
-    RADIUS_MD, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, TYPE_BODY, TYPE_CAPTION, TYPE_MONO,
-};
+use crate::tokens::{SPACE_1, SPACE_2, TYPE_BODY, TYPE_CAPTION, TYPE_MONO};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, InteractiveElement,
@@ -318,53 +317,31 @@ impl Render for SelectView {
         let open = self.is_open();
         let value = self.selected_label().cloned();
         let shown = value.clone().unwrap_or_else(|| self.placeholder.clone());
-        let (fill, text, edge) = if self.disabled {
-            (p.fill.disabled, p.text.disabled, p.border.disabled)
+        let text = if self.disabled {
+            p.text.disabled
+        } else if value.is_some() {
+            p.text.primary
         } else {
-            let text = if value.is_some() {
-                p.text.primary
-            } else {
-                p.text.tertiary
-            };
-            let edge = if self.error.is_some() {
-                p.status.danger_fg
-            } else if open {
-                p.border.focus
-            } else {
-                p.border.strong
-            };
-            (p.surface.sunken, text, edge)
+            p.text.tertiary
         };
 
         let trigger_focus = self.focus.clone().tab_stop(!self.disabled);
-        let mut trigger = div()
+        let trigger = div()
             .id("select-trigger")
             .debug_selector(|| "select-trigger".into())
             .track_focus(&trigger_focus)
-            .focus_ring(&theme)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(SPACE_2))
-            .h(px(SIZE_CONTROL_DEFAULT))
-            .px(px(SPACE_2))
-            .rounded(px(RADIUS_MD))
-            .bg(fill)
-            .border_color(edge)
+            .focus_ring(&theme);
+        let mut trigger = field_trigger(trigger, &theme, open, self.disabled)
+            .when(!self.disabled && self.error.is_some(), |el| {
+                el.border_color(p.status.danger_fg)
+            })
             .text_style(if self.mono { TYPE_MONO } else { TYPE_BODY })
             .text_color(text)
-            .when(open, |el| el.border_2())
-            .when(!open, |el| el.border_1())
             .child(div().flex_1().min_w_0().truncate().child(shown))
-            .child(
-                Icon::new(IconName::ChevronsUpDown)
-                    .size(IconSize::Small)
-                    .color(if open { p.accent.fg } else { p.text.secondary }),
-            );
+            .child(field_trigger_chevron(&theme, open));
         if !self.disabled {
             trigger = trigger
                 .cursor_pointer()
-                .state_fills(&theme, Surface::Raised)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.toggle(window, cx);
                 }))
@@ -535,6 +512,18 @@ mod element_tests {
         cx.debug_bounds("select-trigger")
             .expect("trigger is drawn")
             .center()
+    }
+
+    #[gpui::test]
+    fn the_trigger_is_a_control_tall_field(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| Harness { select: None });
+        cx.run_until_parked();
+        let _ = attach(&view, cx, |cx| SelectView::new(options(), cx));
+        let trigger = cx.debug_bounds("select-trigger").expect("trigger is drawn");
+        assert_eq!(
+            trigger.size.height,
+            gpui::px(crate::tokens::SIZE_CONTROL_DEFAULT)
+        );
     }
 
     #[gpui::test]
