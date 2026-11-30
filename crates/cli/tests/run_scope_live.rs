@@ -10,3 +10,9 @@ mod support;
 
 #[path = "run_scope_live/agents.rs"]
 mod agents;
+
+#[path = "run_scope_live/teams.rs"]
+mod teams;
+
+#[path = "run_scope_live/automations.rs"]
+mod automations;
