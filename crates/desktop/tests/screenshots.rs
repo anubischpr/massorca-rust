@@ -82,6 +82,10 @@ const REMOVE_ITEM: (f32, f32) = (170.0, 352.0);
 const CONFIRM_REMOVE: (f32, f32) = (854.0, 483.0);
 /// The project button of the start page with no workspace.
 const CHOOSE_PROJECT: (f32, f32) = (720.0, 350.0);
+/// The title bar's New chat button, which selects the open session's workspace, so its project's sessions list.
+const NEW_CHAT_BUTTON: (f32, f32) = (1330.0, 18.0);
+/// The Claude session row "Implementation of master catalogs", whose tooltip names its agent and model (A101).
+const LEAD_SESSION_ROW: (f32, f32) = (200.0, 334.0);
 
 /// The centre of Settings navigation item `index`, in the spec's order (232 px column, 32 px rows).
 fn settings_nav(index: usize) -> (f32, f32) {
@@ -325,16 +329,17 @@ fn hist02_fixture_screenshots() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Hovers the sample session row under the unreachable host, so its tooltip is up (A101).
+/// Hovers the Claude session row, so its tooltip is up with the agent and the model (A101).
 fn hist02_tooltip(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
-    hover(cx, window, UNREACHABLE_SESSION_ROW)?;
+    hover(cx, window, LEAD_SESSION_ROW)?;
     cx.advance_clock(massorca_ui::tokens::DURATION_TOOLTIP_DELAY);
     support::draw(cx, window)
 }
 
-/// Opens the Project sidebar with its palette command, then selects its Sessions tab and draws it (D-AG-22).
-/// The toolbar toggle's pixel spot is the title bar's drag area, which the test platform cannot run.
+/// New chat selects the open session's workspace, so the Project sidebar's Sessions tab lists its project's sessions.
+/// The sidebar opens with its palette command; the toolbar toggle's pixel spot is the title bar's drag area here.
 fn hist02_sessions_tab(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
+    click(cx, window, NEW_CHAT_BUTTON)?;
     press(cx, window, PALETTE_KEY)?;
     type_text(cx, window, "project sidebar")?;
     press(cx, window, "enter")?;
