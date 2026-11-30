@@ -464,9 +464,9 @@ Small, agent-specific behaviours that each need an owner when the agent is suppo
 ### AG-37 Composer @ mention menu
 
 - **What the user sees.** Typing `@` at the start of the text or after a space in the start page or session composer opens a menu of agents, files and sessions, filtered by what follows the `@`. Each pick shows in the composer as a chip with its own icon; an agent shows that agent's icon.
-- **Source.** Owner finding 2026-11-29: `@` opened nothing in the start page composer. Ruling A107 (open PR #522) gives the menu's layout.
+- **Source.** Owner finding 2026-11-29: `@` opened nothing in the start page composer. Ruling A107 gives the menu's layout.
 - **Depends on.** AG-07 and AG-22 (prompt attachments); SKL-45 (own icons).
-- **Status.** Later. Size M. Added 2026-11-30; whether it belongs in the first version is for the owner to confirm.
+- **Status.** First version. Size M. Added 2026-11-30 and promoted the same day: the owner asked for it directly.
 
 ## Accounts and subscriptions per agent
 

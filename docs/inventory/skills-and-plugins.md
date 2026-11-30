@@ -427,6 +427,6 @@ Package: 40 MiB compressed, 1 MiB manifest, 256 KiB upload chunks, skill files s
 ### SKL-45 Every item shows its own icon
 
 - **What the user sees.** A tool, agent, skill, provider, project or extension shows its own mark (for example Git, GitHub CLI, Node.js, each agent); the kind icon appears only when the item declares none. Marks come from the package listing.
-- **Source.** Owner finding 2026-11-29. Ruling A110 (open PR #522) makes it design-system principle 9.
+- **Source.** Owner finding 2026-11-29. Ruling A110 makes it design-system principle 9.
 - **Depends on.** SKL-42 (marketplace listings); WS-01 (project icons).
-- **Status.** Later. Size S. Added 2026-11-30; whether it belongs in the first version is for the owner to confirm.
+- **Status.** First version. Size S. Added 2026-11-30 and promoted the same day: the owner asked for it directly.
