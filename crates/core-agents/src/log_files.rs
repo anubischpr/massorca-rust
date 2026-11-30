@@ -102,7 +102,7 @@ pub(crate) fn scan_within(
     loop {
         if *budget == 0 {
             return match reader.fill_buf() {
-                Ok(chunk) if chunk.is_empty() => ScanEnd::Complete,
+                Ok([]) => ScanEnd::Complete,
                 Ok(_) => ScanEnd::OutOfBudget,
                 Err(_) => ScanEnd::Unavailable,
             };
