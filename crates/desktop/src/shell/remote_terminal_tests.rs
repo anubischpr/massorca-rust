@@ -184,7 +184,9 @@ fn ctrl_shift_slash_opens_the_shortcut_list_and_types_nothing_into_the_terminal(
     );
     let writes: Vec<HostWrite> = std::iter::from_fn(|| attach.writes.try_recv().ok()).collect();
     assert!(
-        !writes.iter().any(|write| matches!(write, HostWrite::Input(_))),
+        !writes
+            .iter()
+            .any(|write| matches!(write, HostWrite::Input(_))),
         "the shortcut's key is not typed into the terminal: {writes:?}"
     );
 }
