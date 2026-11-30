@@ -68,6 +68,7 @@ pub async fn execute(
             let forgotten = if forget_workspaces {
                 let list = WorkspaceListParams {
                     project: Some(project.clone()),
+                    include_archived: false,
                 };
                 Some(client.workspace_list(&list).await?.workspaces.len())
             } else {
