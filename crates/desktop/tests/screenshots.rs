@@ -75,7 +75,7 @@ const PROJECT_SIDEBAR_TOGGLE: (f32, f32) = (1284.0, 18.0);
 const TEAM_CONFERENCE_ROW: (f32, f32) = (152.0, 142.0);
 const TEAM_BOARD_ROW: (f32, f32) = (120.0, 170.0);
 const NEW_TEAM_BUTTON: (f32, f32) = (1363.0, 345.0);
-const TEAM_ADD_BOT_BUTTON: (f32, f32) = (556.0, 548.0);
+const TEAM_ADD_BOT_BUTTON: (f32, f32) = (519.0, 575.0);
 /// The workspace-remove item of the Sidebar row menu, under the workspace row.
 const REMOVE_ITEM: (f32, f32) = (170.0, 352.0);
 /// The Remove button of the remove dialog that opens from the row menu.
