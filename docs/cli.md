@@ -550,6 +550,21 @@ Upcoming runs start at the time of the call. A paused routine and a disabled aut
 A host that does not offer `calendar/1` says it is too
 old for the calendar.
 
+### Reviews
+
+The pull or merge request of a workspace's branch, and creating one (decision 0186). The provider is the primary
+remote's host: GitHub (`github.com`) through the host's `gh`, and every other host answers that it is unsupported yet.
+The service runs on the host the workspace is on, so an SSH host uses its own `gh` and login.
+
+| Command | What it does |
+|---|---|
+| `review show [-w <WORKSPACE>]` | Shows the review of the branch: number, title, state (`open`, `draft`, `merged`, `closed`), checks (`failing`, `pending`, `passing`, `none`) and link. Says when the branch has none. |
+| `review can-create [-w <WORKSPACE>]` | Says whether a review can be created now, and what blocks it: detached HEAD, the base branch itself, local changes, no upstream, behind or ahead of the upstream, a base missing on the remote, an existing review, or the provider's tool missing or not logged in. |
+| `review create [-w <WORKSPACE>] --base <BRANCH> --title <TITLE> [--body <TEXT> \| --body-file <FILE>] [--draft]` | Creates the review of the branch into `--base`. `--body-file -` reads the body from standard input. A refusal says why and shows the existing review when there is one. |
+
+The provider's tool is not given a token. `GH_TOKEN` and `GITHUB_TOKEN` are removed from its environment, so a host
+that logs in with one of them must run `gh auth login` on that host.
+
 ### Orchestration
 
 Runs and their tasks for coordinator agents (decision 0190). A Run is a lightweight container for coordinated work.
