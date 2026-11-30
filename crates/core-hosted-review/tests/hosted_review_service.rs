@@ -350,3 +350,360 @@ fn blocked_by(fixture: &Fixture) -> Option<HostedReviewBlockedReason> {
         .blocked_reason
 }
 
+#[test]
+fn a_detached_head_cannot_create_a_review() {
+    let fixture = Fixture::new(GITHUB_REMOTE);
+    fixture.answer("list.out", "[]");
+    git_in(fixture.dir(), &["checkout", "-q", "--detach"]);
+
+    assert_eq!(
+        blocked_by(&fixture),
+        Some(HostedReviewBlockedReason::DetachedHead)
+    );
+}
+
+#[test]
+fn the_base_branch_itself_cannot_create_a_review() {
+    let fixture = Fixture::new(GITHUB_REMOTE);
+    fixture.answer("list.out", "[]");
+    git_in(fixture.dir(), &["checkout", "-q", "main"]);
+
+    assert_eq!(
+        blocked_by(&fixture),
+        Some(HostedReviewBlockedReason::DefaultBranch)
+    );
+}
+
+#[test]
+fn a_branch_without_an_upstream_must_be_published_first() {
+    let fixture = Fixture::new(GITHUB_REMOTE);
+    fixture.answer("list.out", "[]");
+    git_in(fixture.dir(), &["checkout", "-q", "-b", "solo"]);
+
+    assert_eq!(
+        blocked_by(&fixture),
+        Some(HostedReviewBlockedReason::NoUpstream)
+    );
+}
+
+#[test]
+fn local_changes_block_creation() {
+    let fixture = Fixture::new(GITHUB_REMOTE);
+    fixture.answer("list.out", "[]");
+    fs::write(fixture.dir().join("untracked.txt"), "wip").expect("a file");
+
+    assert_eq!(blocked_by(&fixture), Some(HostedReviewBlockedReason::Dirty));
+}
+
+#[test]
+fn a_branch_behind_its_upstream_must_sync_and_one_ahead_must_push() {
+    let fixture = Fixture::new(GITHUB_REMOTE);
+    fixture.answer("list.out", "[]");
+    git_in(
+        fixture.dir(),
+        &["commit", "-q", "--allow-empty", "-m", "local"],
+    );
+    assert_eq!(
+        blocked_by(&fixture),
+        Some(HostedReviewBlockedReason::NeedsPush)
+    );
+
+    git_in(fixture.dir(), &["reset", "-q", "--hard", "HEAD~1"]);
+    let tree = git_output(fixture.dir(), &["rev-parse", "HEAD^{tree}"]);
+    let head = git_output(fixture.dir(), &["rev-parse", "HEAD"]);
+    let ahead = git_output(
+        fixture.dir(),
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            head.trim(),
+            "-m",
+            "remote",
+        ],
+    );
+    git_in(
+        fixture.dir(),
+        &["update-ref", "refs/remotes/origin/feature", ahead.trim()],
+    );
+    assert_eq!(
+        blocked_by(&fixture),
+        Some(HostedReviewBlockedReason::NeedsSync)
+    );
+}
+
+fn git_output(dir: &Path, args: &[&str]) -> String {
+    let output = massorca_process::command("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "git {args:?}");
+    String::from_utf8(output.stdout).expect("utf-8 output")
+}
+
+#[test]
+fn gh_reporting_an_existing_pr_at_create_is_refused_without_a_second_review() {
+    let fixture = Fixture::new(GITHUB_REMOTE);
+    fixture.answer("list.out", "[]");
+    fixture.answer("create.fail", "");
+    fixture.answer(
+        "create.err",
+        "a pull request for branch \"feature\" into branch \"main\" already exists\n",
+    );
+    let params = HostedReviewCreateParams {
+        workspace: "feature".to_owned(),
+        base: "main".to_owned(),
+        title: "Race".to_owned(),
+        body: String::new(),
+        draft: false,
+    };
+
+    let answer = fixture
+        .service()
+        .create(&fixture.git(), fixture.dir(), &params)
+        .expect("create");
+
+    assert_eq!(
+        answer,
+        HostedReviewCreated::Refused {
+            reason: HostedReviewBlockedReason::ExistingReview,
+            review: None
+        }
+    );
+}
+
+#[test]
+fn a_base_that_is_not_on_the_remote_is_refused_at_create() {
+    let fixture = Fixture::new(GITHUB_REMOTE);
+    fixture.answer("list.out", "[]");
+    let params = HostedReviewCreateParams {
+        workspace: "feature".to_owned(),
+        base: "release".to_owned(),
+        title: "Nope".to_owned(),
+        body: String::new(),
+        draft: false,
+    };
+
+    let answer = fixture
+        .service()
+        .create(&fixture.git(), fixture.dir(), &params)
+        .expect("create");
+
+    assert_eq!(
+        answer,
+        HostedReviewCreated::Refused {
+            reason: HostedReviewBlockedReason::BaseNotOnRemote,
+            review: None
+        }
+    );
+    assert!(
+        fixture
+            .calls()
+            .iter()
+            .all(|call| !call.starts_with("create ")),
+        "gh must not be asked to create: {:?}",
+        fixture.calls()
+    );
+}
+
+#[test]
+fn a_gitlab_or_unknown_remote_is_unsupported_and_gh_is_never_run() {
+    for remote in [
+        "https://gitlab.com/acme/widgets.git",
+        "https://example.com/acme/widgets.git",
+    ] {
+        let fixture = Fixture::new(remote);
+        fixture.answer("list.out", OPEN_FAILING);
+
+        let answer = fixture
+            .service()
+            .for_branch(&fixture.git(), fixture.dir())
+            .expect("an unsupported provider is an answer, not an error");
+        let expected = if remote.contains("gitlab") {
+            Provider::Gitlab
+        } else {
+            Provider::Unknown
+        };
+        assert_eq!(
+            answer,
+            HostedReviewForBranch::Unsupported { provider: expected }
+        );
+        assert_eq!(
+            blocked_by(&fixture),
+            Some(HostedReviewBlockedReason::UnsupportedProvider)
+        );
+        assert!(
+            fixture.calls().is_empty(),
+            "{remote}: {:?}",
+            fixture.calls()
+        );
+    }
+}
+
+#[test]
+fn a_missing_gh_is_refused_with_its_own_error_and_a_blocked_reason() {
+    let fixture = Fixture::new(GITHUB_REMOTE);
+    let service = HostedReviews::new(fixture.dir().join("not-installed-gh"));
+
+    let error = service
+        .for_branch(&fixture.git(), fixture.dir())
+        .expect_err("gh is missing");
+    assert!(matches!(error, ReviewError::CliMissing), "{error:?}");
+
+    let eligibility = service
+        .creation_eligibility(&fixture.git(), fixture.dir())
+        .expect("eligibility");
+    assert_eq!(
+        eligibility.blocked_reason,
+        Some(HostedReviewBlockedReason::ProviderCliMissing)
+    );
+    assert_eq!(eligibility.lookup, HostedReviewLookup::Unavailable);
+    assert!(!eligibility.can_create);
+}
+
+#[test]
+fn a_gh_that_is_not_logged_in_is_refused_with_its_own_error_and_a_blocked_reason() {
+    let fixture = Fixture::new(GITHUB_REMOTE);
+    fixture.answer("list.auth", "");
+
+    let error = fixture
+        .service()
+        .for_branch(&fixture.git(), fixture.dir())
+        .expect_err("gh is not logged in");
+    assert!(matches!(error, ReviewError::NotAuthenticated), "{error:?}");
+
+    assert_eq!(
+        blocked_by(&fixture),
+        Some(HostedReviewBlockedReason::AuthRequired)
+    );
+}
+
+#[test]
+fn two_lookups_within_the_ttl_run_gh_once_and_creating_a_review_invalidates_the_answer() {
+    let fixture = Fixture::new(GITHUB_REMOTE);
+    fixture.answer("list.out", "[]");
+    fixture.answer("create.out", "https://github.com/acme/widgets/pull/8\n");
+    let service = fixture.service();
+    let git = fixture.git();
+
+    service
+        .for_branch(&git, fixture.dir())
+        .expect("first lookup");
+    service
+        .for_branch(&git, fixture.dir())
+        .expect("second lookup");
+    assert_eq!(fixture.list_calls(), 1, "{:?}", fixture.calls());
+
+    let params = HostedReviewCreateParams {
+        workspace: "feature".to_owned(),
+        base: "main".to_owned(),
+        title: "Add".to_owned(),
+        body: String::new(),
+        draft: false,
+    };
+    service
+        .create(&git, fixture.dir(), &params)
+        .expect("create");
+    assert_eq!(fixture.list_calls(), 1, "creation reads the cached answer");
+
+    service
+        .for_branch(&git, fixture.dir())
+        .expect("lookup after create");
+    assert_eq!(fixture.list_calls(), 2, "creation invalidated the answer");
+}
+
+#[test]
+fn a_zero_ttl_asks_gh_every_time() {
+    let fixture = Fixture::new(GITHUB_REMOTE);
+    fixture.answer("list.out", "[]");
+    let service = HostedReviews::with_ttl(fixture.gh.clone(), Duration::ZERO);
+    let git = fixture.git();
+
+    service.for_branch(&git, fixture.dir()).expect("first");
+    service.for_branch(&git, fixture.dir()).expect("second");
+
+    assert_eq!(fixture.list_calls(), 2);
+}
+
+#[test]
+fn gh_runs_with_prompts_and_update_checks_off() {
+    let fixture = Fixture::new(GITHUB_REMOTE);
+    fixture.answer("list.out", "[]");
+
+    fixture
+        .service()
+        .for_branch(&fixture.git(), fixture.dir())
+        .expect("lookup");
+
+    let names = fixture.variable_names();
+    assert!(
+        names.lines().any(|name| name == "GH_PROMPT_DISABLED"),
+        "{names}"
+    );
+    assert!(
+        names.lines().any(|name| name == "GH_NO_UPDATE_NOTIFIER"),
+        "{names}"
+    );
+}
+
+#[test]
+fn a_remote_path_gh_would_read_as_another_host_is_unsupported_and_gh_is_never_run() {
+    let fixture = Fixture::new("https://github.com/evil.example/o/r.git");
+    fixture.answer("list.out", OPEN_FAILING);
+
+    let answer = fixture
+        .service()
+        .for_branch(&fixture.git(), fixture.dir())
+        .expect("an unplain repository path is an answer");
+
+    assert_eq!(
+        answer,
+        HostedReviewForBranch::Unsupported {
+            provider: Provider::Github
+        }
+    );
+    assert!(fixture.calls().is_empty(), "{:?}", fixture.calls());
+}
+
+#[test]
+fn a_changed_remote_is_not_answered_from_the_cache_of_the_old_one() {
+    let fixture = Fixture::new(GITHUB_REMOTE);
+    fixture.answer("list.out", "[]");
+    let service = fixture.service();
+    let git = fixture.git();
+    service
+        .for_branch(&git, fixture.dir())
+        .expect("first lookup");
+    git_in(
+        fixture.dir(),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/other.git",
+        ],
+    );
+
+    service
+        .for_branch(&git, fixture.dir())
+        .expect("lookup after the remote changed");
+
+    assert_eq!(fixture.list_calls(), 2, "{:?}", fixture.calls());
+}
+
+#[test]
+fn the_fake_gh_is_built_only_with_the_test_support_feature() {
+    let manifest = include_str!("../Cargo.toml");
+    assert!(
+        manifest.contains("required-features = [\"test-support\"]"),
+        "the fake gh must not ship in a normal build"
+    );
+}
