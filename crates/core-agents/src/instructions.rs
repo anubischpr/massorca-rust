@@ -1,5 +1,5 @@
-//! The per-launch instructions MassOrca gives an agent run (decision 0161): how the person's request for a child session
-//! becomes a `massorca agent delegate` call. The text reaches a run only through its kind's declared `instructions`
+//! The per-launch instructions MassOrca gives an agent run (decisions 0161, 0192): `massorca` on the run's `PATH`, its
+//! command list and skill, and the skill's section for a child session. The text reaches a run only through its kind's declared `instructions`
 //! channel, on the run's own command line; nothing is written into the vendor's configuration. A channel that declares a
 //! support probe is used only when the installed CLI passes it; otherwise the run starts without the text, and the
 //! session records why.
@@ -115,11 +115,12 @@ pub(crate) fn withheld(run_dir: &Path) -> Option<String> {
 
 /// The instruction text. One line, without quotes, `<`, `>`, `|`, `&`, `%` or `^`, so a Windows `.cmd` shim passes it
 /// as one argument unchanged. It names the commands the CLI takes, and leaves the agent's own subagents allowed.
-pub const DELEGATION_INSTRUCTIONS: &str = "MassOrca child sessions. When the person asks for a child session, a \
-delegated session, or work in its own session or its own worktree, run massorca agent delegate --prompt TASK --title \
-NAME, quoting each value; add --read-only when the child will not edit files, and --kind KIND or --mode MODE to pick its \
-agent or permission mode. The command prints the child at once. Your session id is in MASSORCA_AGENT_SESSION: \
+pub const DELEGATION_INSTRUCTIONS: &str = "MassOrca. The massorca command is on your PATH: massorca agent-context \
+lists every command it takes, and the massorca skill says how to use them. When the person asks for a child session, \
+a delegated session, or work in its own session or worktree, use massorca agent delegate \
+as the section Starting a child session of the massorca skill says. Your session id is in MASSORCA_AGENT_SESSION: \
 massorca agent tree with that id lists the children; massorca agent status CHILD --until done waits for a child, and \
+for a kind that reports no done, such as Antigravity, massorca agent status CHILD --until exited --timeout SECS; \
 massorca agent status CHILD --json shows its result; massorca agent stop CHILD stops it; massorca agent bring-back \
 CHILD merges a finished writing child. Your own subagents are a different thing: you may still use them, but the \
 person cannot see them in the Sidebar.";
@@ -244,10 +245,37 @@ mod tests {
     }
 
     #[test]
+    fn the_text_names_massorca_on_path_agent_context_and_the_massorca_skill() {
+        for part in [
+            "massorca command is on your PATH",
+            "massorca agent-context",
+            "the massorca skill",
+            "the section Starting a child session of the massorca skill",
+        ] {
+            assert!(DELEGATION_INSTRUCTIONS.contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn the_text_points_to_the_skill_for_a_child_and_names_no_delegate_flag() {
+        assert!(DELEGATION_INSTRUCTIONS.contains("massorca agent delegate as the section"));
+        for flag in [
+            "--prompt",
+            "--title",
+            "--read-only",
+            "--kind",
+            "--mode",
+            "--model",
+            "--effort",
+        ] {
+            assert!(!DELEGATION_INSTRUCTIONS.contains(flag), "{flag}");
+        }
+    }
+
+    #[test]
     fn the_text_names_the_cli_commands_and_allows_own_subagents() {
         for command in [
-            "massorca agent delegate --prompt",
-            "--read-only",
+            "massorca agent delegate",
             "massorca agent tree",
             "massorca agent status CHILD --until done",
             "massorca agent stop CHILD",
@@ -257,5 +285,12 @@ mod tests {
         }
         assert!(DELEGATION_INSTRUCTIONS.contains("you may still use them"));
         assert!(!DELEGATION_INSTRUCTIONS.to_lowercase().contains("never use"));
+    }
+
+    #[test]
+    fn a_child_without_a_done_signal_is_awaited_until_it_exits() {
+        assert!(DELEGATION_INSTRUCTIONS.contains(
+            "for a kind that reports no done, such as Antigravity, massorca agent status CHILD --until exited --timeout SECS"
+        ));
     }
 }

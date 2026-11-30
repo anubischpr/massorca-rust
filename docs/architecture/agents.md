@@ -158,7 +158,14 @@ directory that does not exist has no kinds.
   arguments, after the hook arguments and before the session ref, the caller's arguments and
   the prompt, on a first run and on a resume, while `agents.delegation_depth` leaves room for
   a child below its session. The built-in `claude` declares `["--append-system-prompt",
-  "{text}"]` with the probe `--help` containing `--append-system-prompt`; the other built-in kinds declare none and get no text.
+  "{text}"]` with the probe `--help` containing `--append-system-prompt`, and so does the built-in
+  `gentle-shell` (decision 0192); on a resume its flag comes before the `--` its resume
+  arguments start with. `codex` and `antigravity` declare none and get no text: Codex takes
+  instructions only through its app-server, and Antigravity only from an `AGENTS.md` file, and
+  the channel carries launch arguments only.
+  The text says `massorca` is on the run's `PATH`, names `massorca agent-context` and the
+  massorca skill, and for a child session points at the skill's section "Starting a child
+  session" instead of describing `agent delegate`'s options.
 - `status.mechanism`: `claude-settings` | `codex-notify` | `env-command` |
   `none`. `events` values: `working`, `waiting`, `idle`, `done` (outcome
   `success`), `done:<outcome>`, `ignore`.

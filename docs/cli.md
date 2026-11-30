@@ -418,10 +418,15 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   `shared_folder` or `unavailable`), `read_only_child`, and a `reason` when no writing child is
   possible.
 - Every agent run finds `massorca` first on its `PATH` (the folder of the service's own
-  executable). A kind that declares an `instructions` channel (the built-in `claude`, through
-  `--append-system-prompt`) gets a short text, when `claude --help` lists that flag, on its command line telling it to use `agent
-  delegate`, `agent tree`, `agent status`, `agent stop` and `agent bring-back` when the person
-  asks for a child session, and that its own subagents are not shown in the Sidebar; only while
+  executable). A kind that declares an `instructions` channel (the built-in `claude` and
+  `gentle-shell`, through `--append-system-prompt`; `codex` and `antigravity` have none) gets a
+  short text, when the CLI's `--help` lists that flag, on its command line saying that
+  `massorca` is on its `PATH`, that `massorca agent-context` lists every command, that the
+  massorca skill says how to use them, and, when the person asks for a child session, to use
+  `agent delegate` as the skill's section "Starting a child session" says, then `agent tree`,
+  `agent status` (`--until done`, or `--until exited --timeout` for a kind that reports no
+  done, such as Antigravity), `agent stop` and `agent bring-back`; and that its own subagents are not
+  shown in the Sidebar. The text names no `agent delegate` option; only while
   `agents.delegation_depth` leaves room for a child (decision 0161). A CLI that does not list the
   flag starts without the text, and the session's `notes` say so.
 - `agent tree SESSION` prints the root of the session's tree (the session, or its parent)
