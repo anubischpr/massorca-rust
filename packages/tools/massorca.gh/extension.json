@@ -37,6 +37,7 @@
     }]
   },
   "listing": {
+    "logo": "media/icon.svg",
     "category": "tools",
     "developer": { "name": "GitHub" },
     "website": "https://cli.github.com/"

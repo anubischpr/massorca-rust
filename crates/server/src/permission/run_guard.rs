@@ -171,6 +171,7 @@ const READS: &[&str] = &[
     "host.forwards",
     "hosted_review.creation_eligibility",
     "hosted_review.for_branch",
+    "hosted_review.provider_status",
     "host.memory",
     "host.ports",
     "marketplace.service.status",

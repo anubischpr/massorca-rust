@@ -10,7 +10,8 @@ use std::sync::LazyLock;
 use massorca_core_hosted_review::{HostedReviews, ReviewError};
 use massorca_protocol::methods::hosted_review::{
     self, HostedReviewCreateParams, HostedReviewCreated, HostedReviewCreationEligibility,
-    HostedReviewForBranch, HostedReviewWorkspaceParams,
+    HostedReviewForBranch, HostedReviewProviderStatusList, HostedReviewProviderStatusParams,
+    HostedReviewWorkspaceParams,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
@@ -23,9 +24,13 @@ use crate::registry::RegistrationHandle;
 
 /// Names the provider's command-line program; unset, `gh` is found on the PATH.
 const GH_ENV: &str = "MASSORCA_GH";
+/// Names the GitLab command-line program for the sign-in status (decision 0188); unset, `glab` is found on the PATH.
+const GLAB_ENV: &str = "MASSORCA_GLAB";
 
 /// One service per process, so every caller shares the recent answers.
-static REVIEWS: LazyLock<HostedReviews> = LazyLock::new(|| HostedReviews::new(gh_program()));
+static REVIEWS: LazyLock<HostedReviews> = LazyLock::new(|| {
+    HostedReviews::new(gh_program()).with_glab(program_from(std::env::var_os(GLAB_ENV), "glab"))
+});
 
 fn gh_program() -> PathBuf {
     gh_program_from(std::env::var_os(GH_ENV))
@@ -34,9 +39,14 @@ fn gh_program() -> PathBuf {
 /// The configured program when it is an absolute path; anything else (unset, or relative, which would be read against
 /// the service's working directory) falls back to `gh` on the PATH.
 fn gh_program_from(configured: Option<OsString>) -> PathBuf {
+    program_from(configured, "gh")
+}
+
+/// The configured program when it is an absolute path, otherwise `name` on the PATH.
+fn program_from(configured: Option<OsString>, name: &str) -> PathBuf {
     match configured.map(PathBuf::from) {
         Some(path) if path.is_absolute() => path,
-        _ => PathBuf::from("gh"),
+        _ => PathBuf::from(name),
     }
 }
 
@@ -66,7 +76,43 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             Permission::Read,
             creation_eligibility,
         )?,
+        registries
+            .capabilities
+            .register(capabilities::HOSTED_REVIEW_STATUS, Owner::Core)?,
+        registries.methods.register(
+            Owner::Core,
+            hosted_review::PROVIDER_STATUS,
+            capabilities::HOSTED_REVIEW_STATUS,
+            Permission::Read,
+            provider_status,
+        )?,
     ])
+}
+
+/// The sign-in status of this host's `gh` and `glab` (decision 0188). The tools always run in the neutral temporary
+/// folder. With a git workspace, its primary remote's provider comes first; an unknown workspace is refused, and a
+/// folder workspace, a missing directory or a git failure only leaves the default order.
+async fn provider_status(
+    ctx: RequestCtx,
+    params: HostedReviewProviderStatusParams,
+) -> Result<HostedReviewProviderStatusList, ErrorBody> {
+    let repository = match params.workspace {
+        Some(workspace) => match repository(&ctx, workspace).await {
+            Ok(repository) => Some(repository),
+            Err(error) if error.code == codes::WORKSPACE_NOT_FOUND => return Err(error),
+            Err(_) => None,
+        },
+        None => None,
+    };
+    blocking(move || {
+        let first = repository.and_then(|repository| {
+            REVIEWS
+                .workspace_provider(&repository.git, &repository.dir)
+                .ok()
+        });
+        Ok(REVIEWS.provider_status(first))
+    })
+    .await
 }
 
 async fn for_branch(
@@ -144,7 +190,21 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::gh_program_from;
+    use super::{gh_program_from, program_from};
+
+    #[test]
+    fn an_absolute_glab_program_is_used_and_a_relative_or_unset_one_falls_back_to_the_path() {
+        let absolute = std::env::temp_dir().join("glab-under-test");
+        assert_eq!(
+            program_from(Some(absolute.clone().into_os_string()), "glab"),
+            absolute
+        );
+        assert_eq!(
+            program_from(Some(OsString::from("relative/glab")), "glab"),
+            PathBuf::from("glab")
+        );
+        assert_eq!(program_from(None, "glab"), PathBuf::from("glab"));
+    }
 
     #[test]
     fn an_absolute_gh_program_is_used_and_a_relative_or_unset_one_falls_back_to_the_path() {
