@@ -354,3 +354,6 @@ pub(crate) fn platform_keys(macos: &'static str, elsewhere: &'static str) -> &'s
         elsewhere
     }
 }
+
+#[cfg(test)]
+mod tests;
