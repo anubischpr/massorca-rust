@@ -12,7 +12,7 @@ use crate::abort_guard::AbortOnDrop;
 use crate::activity::Activity;
 use crate::context::RequestCtx;
 use crate::method::{DuplexSource, Handler, OpenedSource, encode};
-use crate::permission::authorize;
+use crate::permission::{authorize, guard_run};
 use crate::session::Session;
 use crate::streams::forward;
 
@@ -62,6 +62,10 @@ pub(crate) async fn run(session: Arc<Session>, id: u64, method: String, params: 
         client_capabilities: Arc::clone(&session.client_capabilities),
     };
     if let Err(error) = authorize(&ctx.principal, entry.value.permission) {
+        return reply(&session, id, Err(error)).await;
+    }
+    // An agent run acts only in its scope (decision 0191); every request of a run passes here.
+    if let Err(error) = guard_run(&ctx.principal, &ctx.state, &method, &params).await {
         return reply(&session, id, Err(error)).await;
     }
 
