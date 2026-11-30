@@ -1,7 +1,8 @@
 //! Codex's official usage endpoint, `GET https://chatgpt.com/backend-api/wham/usage` (decision 0154, amendment of
 //! 2026-11-29), and the reading of its answer.
 //!
-//! - `plan_type` is required and is the plan; an answer without it is not a reading.
+//! - `plan_type` is required and is the plan; an answer without it is not a reading. A plan over 64 characters is
+//!   dropped.
 //! - `rate_limit.primary_window` and `secondary_window` (`used_percent`, `limit_window_seconds`, `reset_at` in epoch
 //!   seconds) are classed by their length, `ceil(seconds / 60)` minutes within one minute of 300 (the session window)
 //!   or 10080 (the weekly one), never by which of the two they are. A window of another length is left out.
@@ -19,6 +20,8 @@ const SESSION_MINUTES: u32 = 300;
 const WEEKLY_MINUTES: u32 = 10_080;
 /// How far a window's length may be off its kind's: older answers are a minute off.
 const TOLERANCE_MINUTES: f64 = 1.0;
+/// The longest plan name shown; a longer `plan_type` is dropped and the rest of the reading kept.
+const MAX_PLAN_CHARS: usize = 64;
 /// The user agent Codex sends to the endpoint.
 const USER_AGENT: &str = "codex-cli";
 
@@ -55,7 +58,8 @@ pub(super) fn parse(body: &[u8]) -> Result<Reading, String> {
     Ok(Reading {
         source: UsageSource::OfficialApi,
         windows,
-        plan: Some(plan.to_owned()),
+        // A plan name longer than any vendor's is not shown.
+        plan: (plan.chars().count() <= MAX_PLAN_CHARS).then(|| plan.to_owned()),
         reset_credits_available: reset_credits(&answer),
         ..Reading::default()
     })
@@ -194,6 +198,16 @@ mod tests {
         assert_eq!(zero.reset_credits_available, Some(0));
         let unknown = read(&json!({ "plan_type": "plus" }));
         assert_eq!(unknown.reset_credits_available, None);
+    }
+
+    #[test]
+    fn a_plan_type_over_64_characters_is_dropped_and_the_reading_kept() {
+        let long = "p".repeat(65);
+        let reading = read(&json!({ "plan_type": long }));
+        assert_eq!(reading.plan, None);
+        let edge = "p".repeat(64);
+        let reading = read(&json!({ "plan_type": edge }));
+        assert_eq!(reading.plan.as_deref(), Some(edge.as_str()));
     }
 
     #[test]

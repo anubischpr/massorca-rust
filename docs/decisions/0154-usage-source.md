@@ -142,10 +142,12 @@ capability is added.
     minutes). The weekly window named `Fable` comes from a `limits[]` item of kind `weekly_scoped` for the Fable model,
     else `fable_weekly`, `fable_seven_day` or `seven_day_fable`. The percent is `utilization`, else `used_percentage`.
     `resets_at` is ISO or epoch (above 1e10 milliseconds, else seconds). Extra usage is `spend` (`used`, `limit` or
-    `cap.money`, `balance`), else the legacy `extra_usage` (`monthly_limit`, `used_credits`).
-  - Codex: `plan_type` is required and is the `plan`. `rate_limit.primary_window` and `secondary_window` are classed by
-    `ceil(limit_window_seconds / 60)`: within a minute of 300 is the session, of 10080 the week; another length is left
-    out. `rate_limit_reset_credits.available_count` is `reset_credits_available`.
+    `cap.money`, `balance`), else the legacy `extra_usage` (`monthly_limit`, `used_credits`). An answer with none of
+    these windows is refused as a failure, so it never replaces a kept reading.
+  - Codex: `plan_type` is required and is the `plan`; a plan over 64 characters is dropped. `rate_limit.primary_window`
+    and `secondary_window` are classed by `ceil(limit_window_seconds / 60)`: within a minute of 300 is the session, of
+    10080 the week. A window of any other length, or without one, is dropped and not shown.
+    `rate_limit_reset_credits.available_count` is `reset_credits_available`.
   - A percent is never clamped, and 100 or more marks the window `limited`. A window the vendor gave without a percent
     has `used_percent` absent.
 - **Wire.** `source` gains `official_api`. An older client reads it as `unknown`.

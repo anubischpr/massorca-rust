@@ -8,6 +8,7 @@
 //!   neither has no percent. `resets_at` is an ISO time or an epoch number (above 1e10 milliseconds, else seconds).
 //! - Extra usage is `spend` (`used`, `limit` or `cap.money`, `balance`), else the legacy `extra_usage`
 //!   (`monthly_limit`, `used_credits`), all in minor units.
+//! - An answer with none of these windows is refused, so it fails like any other bad answer.
 
 use massorca_core_agents::account_credential::Credential;
 use massorca_protocol::methods::usage::{ExtraUsage, UsageSource, UsageWindow, WindowKind};
@@ -15,7 +16,7 @@ use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
 use super::Reading;
-use super::official;
+use super::official::{self, NOT_EXPECTED};
 
 const SESSION_MINUTES: u32 = 300;
 const WEEKLY_MINUTES: u32 = 10_080;
@@ -54,6 +55,10 @@ pub(super) fn parse(body: &[u8]) -> Result<Reading, String> {
     if let Some(mut fable) = fable_window(&answer) {
         fable.name = Some(FABLE.to_owned());
         windows.push(fable);
+    }
+    // An answer with no window is not a reading; as a failure it cannot replace a good kept one.
+    if windows.is_empty() {
+        return Err(NOT_EXPECTED.to_owned());
     }
     Ok(Reading {
         source: UsageSource::OfficialApi,
@@ -361,7 +366,7 @@ mod tests {
 
     #[test]
     fn extra_usage_comes_from_spend() {
-        let reading = read(&json!({ "spend": {
+        let reading = read(&json!({ "five_hour": {}, "spend": {
             "used": { "amount_minor": 1240, "currency": "EUR" },
             "limit": { "amount_minor": 5000, "currency": "EUR", "exponent": 2 },
             "balance": { "amount_minor": 300, "exponent": 2 },
@@ -381,7 +386,7 @@ mod tests {
 
     #[test]
     fn a_spend_limit_may_come_from_its_cap_and_amounts_share_one_exponent() {
-        let reading = read(&json!({ "spend": {
+        let reading = read(&json!({ "five_hour": {}, "spend": {
             "used": { "amount_minor": 12, "currency": "USD", "exponent": 1 },
             "cap": { "money": { "amount_minor": 50_000, "exponent": 3 } },
         } }));
@@ -399,16 +404,17 @@ mod tests {
 
     #[test]
     fn a_spend_with_neither_limit_nor_balance_is_no_extra_usage() {
-        let reading = read(&json!({ "spend": { "used": { "amount_minor": 5 } } }));
+        let reading = read(&json!({ "five_hour": {}, "spend": { "used": { "amount_minor": 5 } } }));
         assert_eq!(reading.extra_usage, None);
-        let bad_exponent =
-            read(&json!({ "spend": { "limit": { "amount_minor": 5, "exponent": 9 } } }));
+        let bad_exponent = read(
+            &json!({ "five_hour": {}, "spend": { "limit": { "amount_minor": 5, "exponent": 9 } } }),
+        );
         assert_eq!(bad_exponent.extra_usage, None);
     }
 
     #[test]
     fn legacy_extra_usage_is_read_when_there_is_no_spend() {
-        let reading = read(&json!({ "extra_usage": {
+        let reading = read(&json!({ "five_hour": {}, "extra_usage": {
             "is_enabled": true, "monthly_limit": 2000, "used_credits": 150.0, "utilization": 7.5
         } }));
         assert_eq!(
@@ -421,8 +427,20 @@ mod tests {
                 balance_minor: None,
             })
         );
-        let no_limit = read(&json!({ "extra_usage": { "used_credits": 150 } }));
+        let no_limit = read(&json!({ "five_hour": {}, "extra_usage": { "used_credits": 150 } }));
         assert_eq!(no_limit.extra_usage, None);
+    }
+
+    /// An answer with no window at all is not a reading: it must not replace a good kept one.
+    #[test]
+    fn an_answer_without_any_window_is_refused() {
+        for answer in [
+            json!({}),
+            json!({ "spend": { "limit": { "amount_minor": 5000 } } }),
+            json!({ "five_hour": null, "seven_day": "soon", "limits": [] }),
+        ] {
+            assert!(parse(answer.to_string().as_bytes()).is_err(), "{answer}");
+        }
     }
 
     #[test]

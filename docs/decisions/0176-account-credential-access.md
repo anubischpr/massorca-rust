@@ -153,7 +153,7 @@ usage endpoint of a signed-in `claude` or `codex` account before its local logs 
 - **The request.** It goes to the `CheckedUrl` the closure is handed, and to nothing else. It uses ureq over rustls
   with `.proxy(None)`, `max_redirects(0)` and `http_status_as_error(false)`, so a 3xx comes back as a failure and is
   never followed. It has a 10-second limit and reads at most 1 MiB of the answer. The header values that hold the token
-  or the account id are zeroed when dropped.
+  or the account id are zeroed when dropped; ureq's own copy of them, kept for the one request, is not.
 - **Failures.** `CredentialAccessError` is mapped to a fixed reason per variant, and a failed request to a fixed reason
   with at most its HTTP status. Neither carries a value, a path, an account id or the answer's body. Then the 0154
   failure rule applies: the last endpoint reading is kept within its limit, else the local logs are shown with the

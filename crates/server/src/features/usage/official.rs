@@ -21,7 +21,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest answer read; a longer one is a failure.
 const BODY_LIMIT: u64 = 1024 * 1024;
 
-/// A request header: its name, and a value zeroed when it is dropped, since it may hold the token.
+/// A request header: its name, and a value zeroed when it is dropped, since it may hold the token. ureq copies the
+/// value into its own request headers, which are not zeroed; that copy lives only for the one request.
 type Header = (&'static str, Zeroizing<String>);
 
 /// A kind's usage endpoint: the path on its official origin, its request headers and the reading of its answer.
@@ -47,7 +48,7 @@ fn endpoint(kind: &str) -> Option<Endpoint> {
     }
 }
 
-/// `Authorization: Bearer <token>`.
+/// `Authorization: Bearer <token>`, in a zeroed buffer (ureq's own copy of it is not zeroed, see [`Header`]).
 pub(super) fn bearer(credential: &Credential) -> Header {
     let mut value = Zeroizing::new(String::from("Bearer "));
     value.push_str(credential.token().expose());
