@@ -139,5 +139,6 @@ fn bundled_to_wire(status: &BundledStatus) -> wire::BundledSkill {
             .iter()
             .map(|agent| wire_agent(*agent))
             .collect(),
+        icon: status.skill.icon().map(str::to_owned),
     }
 }
