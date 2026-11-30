@@ -68,7 +68,7 @@ fn shell_rows_bind_what_the_shell_bound_before_the_table() {
 
 #[gpui::test]
 fn bind_keys_registers_the_shell_rows_for_this_platform(cx: &mut TestAppContext) {
-    cx.update(|cx| actions::bind_keys(cx));
+    cx.update(actions::bind_keys);
     let mut registered: Vec<Registered> = cx.update(|cx| {
         let keymap = cx.key_bindings();
         let keymap = keymap.borrow();

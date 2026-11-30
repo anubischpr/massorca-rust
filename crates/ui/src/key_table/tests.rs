@@ -559,7 +559,7 @@ fn line_and_document_edges_follow_each_platform() {
 
 #[gpui::test]
 fn composer_bind_keys_registers_every_row_for_this_platform(cx: &mut TestAppContext) {
-    cx.update(|cx| crate::components::composer::bind_keys(cx));
+    cx.update(crate::components::composer::bind_keys);
     let mut registered: Vec<Registered> = cx.update(|cx| {
         let keymap = cx.key_bindings();
         let keymap = keymap.borrow();
