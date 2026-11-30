@@ -378,12 +378,15 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   `MASSORCA_AGENT_TOKEN` in the handshake, but only to the service that started the run: the
   run's terminal exported its `MASSORCA_HOME` and `MASSORCA_PROFILE`, and the command must
   address that home and profile without `--host`, as for `MASSORCA_TERMINAL_ID`. The
-  connection then acts as the run: it may start sessions, resume or fork them, delegate,
-  create workspaces and terminals, and create, edit, enable or run automations only in the
-  run's own project. Elsewhere it fails with `permission.run_scope`, whose message and `data`
-  name the run's workspace and project, so the agent uses one of those or asks the owner. A
-  run's `agent delegate` must carry the parent run's token (`agent.delegate_token_required`
-  otherwise), and the sessions a run starts never receive vault variables. A command run
+  connection then acts as the run: whatever it starts, prompts, stops, removes or opens a
+  terminal in must lie in the run's scope, which is its project, or only its own workspace in
+  a conversation or a team folder. Elsewhere it fails with `permission.run_scope`, whose
+  message and `data` name the run's workspace and project, so the agent uses one of those or
+  asks the owner. A run never changes the vault, devices, settings, extensions or accounts
+  (`secret request` still works), never asks for a bypass mode, types only into agent runs'
+  terminals, and sees only its own `secret requests`. A run's `agent delegate` must carry
+  the parent run's token (`agent.delegate_token_required` otherwise), and the sessions a run
+  starts never receive vault variables. A command run
   after its run has ended fails the handshake with `auth.run_token_invalid`, whose message
   says to run it from the owner's own terminal. Commands outside a
   run, older CLIs, the desktop and paired devices act as before. This guards against an agent

@@ -52,22 +52,44 @@ Option B, a run as another OS user or in a sandbox, is not built. It is an owner
   the session fails the handshake with `auth.run_token_invalid`; it is never downgraded to the owner. No run auth means
   the owner, as before, so older CLIs, the desktop and the owner's CLI keep owner access. Network connections are
   unchanged: paired devices keep the access they have.
-- D3 Permissions. A run holds every permission class, as the owner does; there are no per-device or per-run tiers.
-  What changes is where it may create things.
-- D4 Scope. For a Run principal, the service refuses with `permission.run_scope` anything that would start a session,
-  open a terminal or create a workspace outside the run's project: `agent.start` (a start with no workspace is in no
-  project, so it is refused), `agent.resume`, `agent.fork`, `agent.delegate` (the parent's project),
-  `workspace.create`, `terminal.create`, `automation.run_now`, `automation.create`, `automation.update` (the old and
-  the new project), `automation.enable`, and binding a terminal in `orchestration.run_create` and `run_use`. Inside the
-  project all of them work as before, so a coordinator still makes worktrees and sibling workspaces and drives children
-  there. `team.delegate` already proves the run with its token; over a run's connection it must name that run's own
-  session. Its child keeps the parent's project or gets none, as decision 0128 sets.
+- D3 Permissions, amended 2026-11-30. A run holds every permission class, as the owner does; there are no per-device
+  or per-run tiers. Two limits apply to a run only. First, it never does what acts on the whole host: the vault's
+  `secret.set`, `link`, `unlink`, `remove`, `decline` and `reset_key`, every pairing and device operation, settings,
+  extensions, agent accounts and credentials, project add and script trust, self-update, port forwards and
+  `service.shutdown`. It keeps `secret.request`, which decision [0071](0071-secret-vault.md) binds to the run's own
+  token and quota, so an agent can still ask the owner for a secret, and the read-only `secret.status`, `secret.list`
+  and `secret.requests`, which never carry a value. `secret.requests` shows a run only its own requests: an entry
+  names the secret's scope and name, the asking session and its reason, which would tell one agent what another asks
+  for. Second, removal and stop operations (`workspace.remove`, `agent.stop`, `task.stop`, `automation.rm` and the
+  like) act only inside its scope.
+- D4 Scope. A run's scope is its project, or only its own workspace when that project is a container shared by
+  unrelated work: the hidden conversations project (decision 0094) and the Bot teams folder project that holds every
+  team's folder (decision 0072). A project's git worktrees and its plain folder workspaces are all in its scope.
+  Outside it, the service refuses with `permission.run_scope`. Three layers enforce it, so a new entry point cannot
+  forget it:
+  - The agents core. A run's connection gets a scoped `Agents` handle (`for_caller`); `start_session_as`, which every
+    start, chat start, delegation, fork, task start, routine run and room delivery passes, and `resume_at` check the
+    workspace before anything is made. A start with no workspace makes a new conversation, which is outside every
+    scope.
+  - The run guard in dispatch. Every request of a run is checked by the place its params name (`session`, `parent`,
+    `child`, `task`, `terminal`, `workspace` or `project`). It refuses the host-wide methods of D3. It lets a run
+    write into a terminal (`terminal.input`, `terminal.attach`) only when an agent run started that terminal, never the
+    owner's own shell. A lib test lists every core method at `workspace` permission or above and fails when one is
+    neither scoped, refused nor open with a stated reason.
+  - Handlers, where the place is read from a record or work starts later with the owner's handle: automations by
+    their project; `task.start` by the task's linked project or team folder, before its worktree is made; routines
+    (`add`, `update`, `resume`, `run`) and a person's line in `team.room_post`, which the router or timer acts on later,
+    by every place the team uses; `team.delegate` stays in the run's own team and session, since a child filed in
+    another team runs in that team's folder; orchestration binds only a terminal in scope.
 - D5 Message. The refusal names the method, the project asked for, the run's own workspace and project, and the way
   out: use the run's workspace or another of its project, or ask the owner to do it from their own client. `data`
-  carries `session`, `workspace`, `project` and `requested_project`.
-- D6 Vault. A session started over a run's connection gets no vault grant, though the run holds host-admin:
-  `SecretGrant::Withhold` for every start, resume, fork, delegation, chat start, task start or routine made by a Run
-  principal. Only the owner's own client asks for the vault.
+  carries `session`, `workspace`, `project`, `workspace_only` and `requested_project`.
+- D6 Vault and modes. A session started over a run's connection gets no vault grant, though the run holds
+  host-admin: `SecretGrant::Withhold` for every start, resume, fork, delegation, chat start, task start or routine made
+  by a Run principal. A run never asks for a bypass permission mode (decision 0083, R1, as delegation already refuses
+  it): not on `agent.start`, `resume`, `fork`, `set_mode`, `agent.chat.start` or a startup agent, and never
+  `team.create` or `team.update` with full access. A mode the service derives from the owner's own settings, such as a
+  full-access team the owner made, is not the run's request and stays.
 - D7 Delegate token. `agent.delegate` over a run's connection must carry the parent run's token
   (`agent.delegate_token_required` otherwise); core-agents then checks that it is the parent's (decision
   [0170](0170-delegated-children-report-back.md), 0055). The owner's client may still omit it.
@@ -87,10 +109,12 @@ Named gaps, each a follow-up row:
 
 - G1 Chat runs. A chat run (decision 0101) is not started in a terminal, so its environment may lack
   `MASSORCA_PROFILE`; its `massorca` then sends no run identity and acts as the owner.
-- G2 Not yet project-scoped. `agent.chat.start`, Teams task starts and room routing, and `agent.prompt` into a live run
-  of another project accept a Run principal anywhere. The first three withhold the vault from a run (D6); a prompt
-  drives a run that may already hold it.
-- G3 `whoami`. `device.whoami` reports a run's connection as `device` with every scope; it should say `run`.
+- G2 `whoami`. `device.whoami` reports a run's connection as `run`, but not yet its session and scope; that needs an
+  optional field in the protocol.
+- G3 Shell terminals a run made. A run may open a shell terminal in its scope, but may not type into it, since only an
+  agent run's terminal is recorded. Its own shell stays its own.
+- G4 Records. Bot Teams records (bots, memory, team projects) and orchestration Runs have no workspace; a run may
+  change those of any team or Run. Nothing they hold starts work without passing the checks above.
 
 ## Consequences
 
