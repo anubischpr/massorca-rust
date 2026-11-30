@@ -2,7 +2,7 @@
 
 These are decisions for the owner. Nothing in this document is decided, except the items marked **Answered**. Those record decisions the owner took in the design session on 2026-11-12 (`docs/design/screen-inventory.md`), or decisions taken on the owner's behalf while the owner was away (`docs/design/pending-owner-review.md`). Items marked **decided on the owner's behalf, pending review** need the owner's confirmation.
 
-The inventory describes pv96 (commit `d3c6311a531`, `custom/integration` plus 852 unmerged commits): 542 features, 190 proposed for the first version (README summary table, as read for this revision).
+The inventory describes pv96 (commit `d3c6311a531`, `custom/integration` plus 852 unmerged commits): 543 features, 190 proposed for the first version (README summary table, as read for this revision).
 
 Order of this document:
 
@@ -32,7 +32,7 @@ Ranking judgement: I ranked by how far each answer changes the first-version set
    - Options: confirm (proposed); give the Conference room a minimal chat of its own and keep agent chats later; read terminal agents as chats through transcript chat (AG-24, also XL).
    - Source: [agents.md](agents.md) AG-15, AG-17; [automations.md](automations.md) AUTO-13, AUTO-14.
 
-4. **Trimming after the owner's decisions.** The owner's decisions added 31 features to the first-version proposal, which now stands at 190 of 542. Five rows (WS-41, SKL-27, CLI-14, CLI-23, CLI-32) changed to first version in the README while this revision was written. Which should be cut?
+4. **Trimming after the owner's decisions.** The owner's decisions added 31 features to the first-version proposal, which now stands at 190 of 543. Five rows (WS-41, SKL-27, CLI-14, CLI-23, CLI-32) changed to first version in the README while this revision was written. Which should be cut?
    - Why it matters: the plan names scope as the main risk.
    - Options: none stated. Candidates with the least effect on the owner's decisions: AUTO-08 (host ownership, if only one host schedules at first), AUTO-07 (completion from agent status only), ACC-15 (simple fixed refresh), SCM-22 with only the Board as source.
    - Source: [README.md](README.md) "Reading the proposal" and summary table.
