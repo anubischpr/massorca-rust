@@ -60,6 +60,8 @@ pub(crate) struct AccountBusy {
     pub(crate) pending: HashMap<String, String>,
     pub(crate) removing: HashSet<String>,
     pub(crate) refreshing: HashMap<String, Arc<RefreshRun>>,
+    /// Session launches waiting for a usage refresh of the account, by count: no refresh starts on it meanwhile.
+    pub(crate) launching: HashMap<String, usize>,
 }
 
 /// A running delegated usage refresh, as a launch sees it (decision 0056, amendment of 2026-11-30): when it must have
@@ -165,6 +167,25 @@ pub(crate) struct RefreshMark {
     agents: Agents,
     account: String,
     run: Arc<RefreshRun>,
+}
+
+/// Records a session launch waiting for a usage refresh of its account until dropped, so no new refresh starts on the
+/// account before the launch's run is registered.
+struct LaunchMark {
+    agents: Agents,
+    account: String,
+}
+
+impl Drop for LaunchMark {
+    fn drop(&mut self) {
+        let mut busy_set = self.agents.account_busy();
+        if let Some(count) = busy_set.launching.get_mut(&self.account) {
+            *count -= 1;
+            if *count == 0 {
+                busy_set.launching.remove(&self.account);
+            }
+        }
+    }
 }
 
 impl RefreshMark {
@@ -548,8 +569,8 @@ impl Agents {
     }
 
     /// Marks `account` as running a delegated usage refresh (decision 0056, amendment of 2026-11-30), under the busy lock,
-    /// until the returned guard drops. Refused with `agent.busy` while it is being removed, signing in or decided, already
-    /// refreshing, or used by a live run, whose CLI rotates the credential itself.
+    /// until the returned guard drops. Refused with `agent.busy` while it is being removed, signing in or decided, a
+    /// session launch waits for it, already refreshing, or used by a live run, whose CLI rotates the credential itself.
     pub(crate) fn begin_usage_refresh(
         &self,
         account: &str,
@@ -561,6 +582,9 @@ impl Agents {
         }
         if let Some(mark) = busy_set.pending.get(account) {
             return Err(pending_busy(account, mark));
+        }
+        if busy_set.launching.contains_key(account) {
+            return Err(busy(account, "starting a session"));
         }
         if busy_set.refreshing.contains_key(account) {
             return Err(busy(account, REFRESHING));
@@ -1160,20 +1184,27 @@ impl Agents {
         project: &str,
         named: Option<&str>,
     ) -> Result<(MutexGuard<'static, ()>, AccountUse), AgentError> {
-        // Twice is enough: a refresh starts only on an account no live run uses, and it waits on this gate.
-        for _ in 0..2 {
-            let gate = credentials::lock_homes();
-            let access = self.resolve_home(&gate, decl, project, named)?;
-            let refresh = access
-                .account
-                .as_ref()
-                .and_then(|account| self.account_busy().refreshing.get(account).cloned());
-            let Some(refresh) = refresh else {
-                return Ok((gate, access));
-            };
-            drop(gate);
-            refresh.yield_to_launch();
-        }
+        let gate = credentials::lock_homes();
+        let access = self.resolve_home(&gate, decl, project, named)?;
+        let waiting = access.account.as_ref().and_then(|account| {
+            let mut busy_set = self.account_busy();
+            let refresh = busy_set.refreshing.get(account).cloned()?;
+            // Recorded under the gate, before it is let go: no new refresh starts on the account until this launch's run
+            // is registered, which the caller does under the gate it gets back. So one wait is enough.
+            *busy_set.launching.entry(account.clone()).or_default() += 1;
+            Some((
+                refresh,
+                LaunchMark {
+                    agents: self.clone(),
+                    account: account.clone(),
+                },
+            ))
+        });
+        let Some((refresh, _launching)) = waiting else {
+            return Ok((gate, access));
+        };
+        drop(gate);
+        refresh.yield_to_launch();
         let gate = credentials::lock_homes();
         let access = self.resolve_home(&gate, decl, project, named)?;
         Ok((gate, access))
