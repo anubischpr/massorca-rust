@@ -3892,6 +3892,7 @@ pub(crate) mod tests {
             "KUBECONFIG",
             "DOCKER_CONFIG",
             "ZDOTDIR",
+            "CLOUDSDK_CONFIG",
             "GEMINI_API_URL",
             "NPM_CONFIG_FILE",
             // Names only the kinds' declarations give: an account variable, a home and an inherited session marker.

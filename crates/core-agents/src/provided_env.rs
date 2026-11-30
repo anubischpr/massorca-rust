@@ -183,7 +183,7 @@ const RUN_REFUSED_SUFFIXES: &[&str] = &[
 ];
 
 /// Exact names an agent run may never set that no prefix or suffix above covers: tool config and shell startup folders.
-const RUN_REFUSED_NAMES: &[&str] = &["KUBECONFIG", "DOCKER_CONFIG", "ZDOTDIR"];
+const RUN_REFUSED_NAMES: &[&str] = &["KUBECONFIG", "DOCKER_CONFIG", "ZDOTDIR", "CLOUDSDK_CONFIG"];
 
 /// Whether an agent run may not set `name` in its own start's env (decision 0191, G-b): it would redirect a home, a
 /// credential, a vendor endpoint or config, or name the run itself. That is every name the vault refuses
