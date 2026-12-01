@@ -5,12 +5,14 @@
 //! failure), a 10 s limit and an answer of at most 1 MiB. A failure is a short fixed reason: never the token, the
 //! account id, the answer's body or the error text of the HTTP client. Nothing here logs.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::time::Duration;
 
 use massorca_core_agents::Agents;
 use massorca_core_agents::account_credential::{Credential, CredentialAccessError, Fingerprint};
 use massorca_core_agents::vendor_endpoint::{self, CheckedUrl};
+use serde_json::{Map, Value};
 use ureq::Agent;
 use zeroize::Zeroizing;
 
@@ -219,6 +221,45 @@ pub(super) fn object(body: &[u8]) -> Result<serde_json::Map<String, serde_json::
 
 /// The reason given for an answer that is not the shape the vendor documents.
 pub(super) const NOT_EXPECTED: &str = "the vendor's usage answer is not in the expected shape";
+
+/// How many unused key names a debug line names; the others are counted.
+pub(super) const NAMED_KEYS: usize = 20;
+
+/// The key names a log line may hold: those matching `[A-Za-z0-9_]{1,40}`, at most [`NAMED_KEYS`], then how many
+/// others there were.
+pub(super) fn key_names(keys: &BTreeSet<String>) -> String {
+    let plain = |key: &&String| {
+        (1..=40).contains(&key.len())
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    let named: Vec<&str> = keys
+        .iter()
+        .filter(plain)
+        .take(NAMED_KEYS)
+        .map(String::as_str)
+        .collect();
+    let others = keys.len() - named.len();
+    let mut text = if named.is_empty() {
+        "none".to_owned()
+    } else {
+        named.join(", ")
+    };
+    if others > 0 {
+        text.push_str(&format!(" and {others} other keys"));
+    }
+    text
+}
+
+/// The keys of `object` that are not in `used`.
+pub(super) fn unused(object: &Map<String, Value>, used: &[&str]) -> BTreeSet<String> {
+    object
+        .keys()
+        .filter(|key| !used.contains(&key.as_str()))
+        .cloned()
+        .collect()
+}
 
 /// A time in epoch milliseconds from a vendor number: above 1e10 it is milliseconds, otherwise seconds.
 pub(super) fn epoch_ms(value: f64) -> Option<i64> {
