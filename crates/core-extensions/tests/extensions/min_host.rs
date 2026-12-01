@@ -156,3 +156,28 @@ fn a_rollback_to_a_version_the_host_no_longer_meets_is_refused() {
     assert_eq!(error.code(), MIN_HOST_NOT_MET);
     assert_eq!(error.to_string(), refusal(">=99.0.0"));
 }
+
+#[test]
+fn a_package_the_host_does_not_meet_can_be_disabled_but_not_enabled() {
+    let s = setup(FakeHost::new());
+    let kit = s.package_dir("kit", &agent_package("acme", "kit", "kit"));
+    s.install(&kit, false)
+        .expect("the host meets it, so it installs");
+    let path = first_entry(&s)["path"].as_str().expect("a path").to_owned();
+    replace_manifest(&s, &path, "/packages/0", &needing("1.2.0", ">=99.0.0"));
+
+    s.service
+        .set_enabled("acme.kit", false)
+        .expect("disabling is always allowed");
+    let error = s
+        .service
+        .set_enabled("acme.kit", true)
+        .expect_err("this host cannot run the package");
+    assert_eq!(error.code(), MIN_HOST_NOT_MET);
+    assert_eq!(error.to_string(), refusal(">=99.0.0"));
+    assert_eq!(
+        first_entry(&s)["enabled"],
+        false,
+        "the refused enable changes nothing"
+    );
+}

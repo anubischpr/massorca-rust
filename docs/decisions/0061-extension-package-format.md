@@ -222,6 +222,6 @@ lockfile read at start and the built-in catalogue all inherit it. A package this
 `extension.min_host_not_met` and the message "this package needs MassOrca <req>; this host runs <version>", never as an
 invalid manifest, so a field a newer MassOrca added is reported as the version need. An unreadable or missing requirement
 falls through to the strict parse, which reports it. A package installed before a downgrade is listed with that message
-as its `problem`, and its agent kinds are listed with the same error and no path, so no kind file is read. Unknown fields
-stay refused in a package whose requirement is met. The host version is the workspace version (`CARGO_PKG_VERSION`),
+as its `problem`, and its agent kinds are listed with the same error and no path, so no kind file is read. Enabling it is
+refused with the same code; disabling stays allowed. Unknown fields stay refused in a package whose requirement is met. The host version is the workspace version (`CARGO_PKG_VERSION`),
 and a pre-release build such as `0.2.0-rc.1` meets the requirements of its release line.
