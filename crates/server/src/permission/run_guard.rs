@@ -164,6 +164,7 @@ const READS: &[&str] = &[
     "extensions.program_update_review",
     "file.list",
     "file.read",
+    "file.read_recorded",
     "git.branches",
     "git.diff",
     "git.diff_file",

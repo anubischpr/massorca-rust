@@ -35,5 +35,18 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 }
             }),
         },
+        CommandDescriptor {
+            id: "file.recorded".to_owned(),
+            title: "Show a file a chat's journal records as written".to_owned(),
+            method: "file.read_recorded".to_owned(),
+            args_schema: json!({
+                "type": "object",
+                "required": ["session", "path"],
+                "properties": {
+                    "session": { "type": "string" },
+                    "path": { "type": "string" }
+                }
+            }),
+        },
     ]
 }

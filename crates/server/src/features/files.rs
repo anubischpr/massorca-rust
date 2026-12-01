@@ -1,6 +1,8 @@
 //! `file.list` and `file.read` (decision 0136): a workspace's files, read-only. Every path is spelled portably and the
 //! location it resolves to, links and junctions followed, must stay inside the workspace root; the checks are
 //! `massorca_core_files`, which `git.file_content` shares (decision 0103). Git worktrees and folder workspaces alike.
+//! `file.read_recorded` (REM-27) serves an absolute path only when the chat's journal records it as written; only the
+//! final component is checked, parent directories may be links.
 
 pub(super) mod commands;
 
@@ -15,13 +17,15 @@ use massorca_core_files::{
 };
 use massorca_protocol::methods::files::{
     self, DEFAULT_LIST_LIMIT, FileEntry, FileKind, FileList, FileListParams, FileRead,
-    FileReadParams, MAX_LIST_LIMIT, MAX_RANGE_BYTES, MAX_READ_BYTES, looks_binary,
+    FileReadParams, FileReadRecordedParams, MAX_LIST_LIMIT, MAX_RANGE_BYTES, MAX_READ_BYTES,
+    looks_binary,
 };
 use massorca_protocol::methods::workspaces::WorkspaceState;
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
+use crate::features::agents::{on_agents, require_admin_for_session};
 use crate::features::workspace_domain::{self, shared};
 use crate::owner::Owner;
 use crate::permission::Permission;
@@ -46,6 +50,16 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             capabilities::FILES,
             Permission::Read,
             read,
+        )?,
+        registries
+            .capabilities
+            .register(capabilities::FILES_RECORDED, Owner::Core)?,
+        registries.methods.register(
+            Owner::Core,
+            files::READ_RECORDED,
+            capabilities::FILES_RECORDED,
+            Permission::Read,
+            read_recorded,
         )?,
     ])
 }
@@ -117,6 +131,129 @@ async fn read(ctx: RequestCtx, params: FileReadParams) -> Result<FileRead, Error
         })
     })
     .await
+}
+
+/// `file.read_recorded` (REM-27): the file at an absolute path the chat's journal records as written by a file-writing
+/// tool or a provider's diff. The journal is searched first; nothing else is ever opened.
+async fn read_recorded(
+    ctx: RequestCtx,
+    params: FileReadRecordedParams,
+) -> Result<FileRead, ErrorBody> {
+    let path = recorded_spelling(&params.path)?;
+    require_admin_for_session(&ctx, params.session.clone()).await?;
+    let recorded = {
+        let (session, path) = (params.session, path.clone());
+        on_agents(&ctx, move |agents| {
+            agents.chat_records_write(&session, &path)
+        })
+        .await?
+    };
+    if !recorded {
+        return Err(ErrorBody::new(
+            codes::FILE_NOT_RECORDED,
+            format!("this chat's journal does not record `{path}` as written"),
+        ));
+    }
+    on_pool(move || open_recorded(&path)).await
+}
+
+/// The path spelled as the journal must spell it: absolute and local. A relative, UNC or device path is refused.
+fn recorded_spelling(path: &str) -> Result<String, ErrorBody> {
+    if path.contains('\0') {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "the path contains a NUL byte",
+        ));
+    }
+    let unc_or_device = path.starts_with("\\\\") || path.starts_with("//");
+    if unc_or_device || !std::path::Path::new(path).is_absolute() {
+        return Err(ErrorBody::new(
+            codes::FILE_PATH_REFUSED,
+            format!("`{path}` is not an absolute local path"),
+        ));
+    }
+    Ok(path.to_owned())
+}
+
+/// Reads the recorded file at `path` without following its final link and without blocking on a FIFO. Anything but a
+/// regular file is refused, and a file over the whole-read budget is refused, not truncated.
+fn open_recorded(path: &str) -> Result<FileRead, ErrorBody> {
+    let link = std::fs::symlink_metadata(path).map_err(|source| recorded_error(path, source))?;
+    if link.file_type().is_symlink() || is_reparse_point(&link) || !link.is_file() {
+        return Err(not_a_file(path));
+    }
+    let file = open_no_follow(path).map_err(|source| recorded_error(path, source))?;
+    let meta = file
+        .metadata()
+        .map_err(|source| recorded_error(path, source))?;
+    if !meta.is_file() || is_reparse_point(&meta) {
+        return Err(not_a_file(path));
+    }
+    if meta.len() > MAX_READ_BYTES {
+        return Ok(too_large(path.to_owned(), meta.len()));
+    }
+    let bounded = read_bounded(&file, MAX_READ_BYTES, || file.metadata().map(|m| m.len()))
+        .map_err(|source| recorded_error(path, source))?;
+    Ok(match bounded {
+        Bounded::TooLarge { size } => too_large(path.to_owned(), size),
+        Bounded::Bytes(bytes) => FileRead {
+            path: path.to_owned(),
+            size: bytes.len() as u64,
+            offset: 0,
+            binary: looks_binary(&bytes),
+            content_base64: Some(STANDARD.encode(&bytes)),
+            too_large: false,
+        },
+    })
+}
+
+/// Opens `path` read-only. Unix: `O_NOFOLLOW` refuses a link at the final component and `O_NONBLOCK` keeps a FIFO from
+/// waiting for a writer. Windows: `FILE_FLAG_OPEN_REPARSE_POINT` opens a link itself, which the caller then refuses.
+fn open_no_follow(path: &str) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+/// Whether a file is a Windows reparse point (a symbolic link, a junction or another redirect).
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+fn recorded_error(path: &str, source: std::io::Error) -> ErrorBody {
+    if is_absent(&source) {
+        return not_found(path);
+    }
+    ErrorBody::new(
+        codes::FILE_UNREADABLE,
+        format!("`{path}` could not be read: {}", source.kind()),
+    )
+}
+
+fn not_a_file(path: &str) -> ErrorBody {
+    ErrorBody::new(
+        codes::FILE_NOT_A_FILE,
+        format!("`{path}` is not a regular file"),
+    )
 }
 
 /// The directory of the workspace `selector` names, a git worktree or a folder; one being removed or missing is refused.
@@ -299,4 +436,185 @@ where
     tokio::task::spawn_blocking(call)
         .await
         .unwrap_or_else(|_| Err(ErrorBody::new(codes::INTERNAL, "the file task failed")))
+}
+
+#[cfg(test)]
+mod recorded_tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use massorca_protocol::codes;
+
+    use super::*;
+
+    /// Runs `open_recorded` on a helper thread, so a read that would block fails the test rather than hanging it.
+    fn read_within(path: &str, limit: Duration) -> Result<FileRead, ErrorBody> {
+        let (sender, receiver) = mpsc::channel();
+        let path = path.to_owned();
+        std::thread::spawn(move || {
+            let _ = sender.send(open_recorded(&path));
+        });
+        receiver
+            .recv_timeout(limit)
+            .expect("the read returns; it does not block")
+    }
+
+    fn written(dir: &std::path::Path, name: &str, bytes: &[u8]) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("write the recorded file");
+        path.display().to_string()
+    }
+
+    fn decoded(read: &FileRead) -> Vec<u8> {
+        read.decoded().expect("the bytes are sent")
+    }
+
+    #[test]
+    fn a_recorded_path_must_be_absolute_and_local() {
+        for path in [
+            "\\\\server\\share\\out.html",
+            "\\\\?\\C:\\out\\out.html",
+            "\\\\.\\pipe\\out",
+            "//server/share/out.html",
+            "out/report.html",
+            "C:relative.html",
+            "",
+        ] {
+            let error = recorded_spelling(path).expect_err(path);
+            assert_eq!(error.code, codes::FILE_PATH_REFUSED, "{path}");
+        }
+        let local = std::env::temp_dir().join("report.html");
+        let spelled = recorded_spelling(&local.display().to_string()).expect("an absolute path");
+        assert_eq!(spelled, local.display().to_string());
+    }
+
+    #[test]
+    fn a_path_with_a_nul_byte_is_invalid_params() {
+        let error = recorded_spelling("/tmp/a\0b").expect_err("a NUL byte");
+        assert_eq!(error.code, codes::REQUEST_INVALID_PARAMS);
+    }
+
+    #[test]
+    fn a_recorded_regular_file_is_served_whole() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = written(dir.path(), "report.html", b"<h1>hi</h1>");
+        let read = read_within(&path, Duration::from_secs(10)).expect("served");
+        assert_eq!(read.path, path);
+        assert_eq!(decoded(&read), b"<h1>hi</h1>");
+        assert_eq!(read.size, 11);
+        assert!(!read.binary && !read.too_large);
+    }
+
+    #[test]
+    fn a_recorded_binary_file_is_reported_as_binary() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = written(dir.path(), "chart.png", &[0x89, b'P', 0, b'N']);
+        let read = read_within(&path, Duration::from_secs(10)).expect("served");
+        assert!(read.binary, "a NUL byte marks the file binary");
+        assert_eq!(decoded(&read), [0x89, b'P', 0, b'N']);
+    }
+
+    #[test]
+    fn an_oversize_recorded_file_is_refused_not_truncated() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let bytes = vec![b'a'; (MAX_READ_BYTES + 1) as usize];
+        let path = written(dir.path(), "big.txt", &bytes);
+        let read = read_within(&path, Duration::from_secs(30)).expect("answered");
+        assert!(read.too_large, "over the budget is refused");
+        assert_eq!(read.content_base64, None);
+        assert_eq!(read.size, MAX_READ_BYTES + 1);
+    }
+
+    #[test]
+    fn a_recorded_directory_is_not_a_file() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().display().to_string();
+        let error = read_within(&path, Duration::from_secs(10)).expect_err("a directory");
+        assert_eq!(error.code, codes::FILE_NOT_A_FILE);
+    }
+
+    #[test]
+    fn a_missing_recorded_file_is_not_found() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("gone.html").display().to_string();
+        let error = read_within(&path, Duration::from_secs(10)).expect_err("missing");
+        assert_eq!(error.code, codes::FILE_NOT_FOUND);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_at_the_final_component_is_refused() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let target = written(dir.path(), "secret.txt", b"not for the chat");
+        let link = dir.path().join("report.html");
+        std::os::unix::fs::symlink(&target, &link).expect("create the link");
+        let error = read_within(&link.display().to_string(), Duration::from_secs(10))
+            .expect_err("a link at the final component");
+        assert_eq!(error.code, codes::FILE_NOT_A_FILE);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_symlink_at_the_final_component_is_refused() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let target = written(dir.path(), "secret.txt", b"not for the chat");
+        let link = dir.path().join("report.html");
+        // Creating a file symbolic link needs the symlink privilege or Developer Mode; without it there is no link to test.
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            return;
+        }
+        let error = read_within(&link.display().to_string(), Duration::from_secs(10))
+            .expect_err("a link at the final component");
+        assert_eq!(error.code, codes::FILE_NOT_A_FILE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_directory_link_is_followed_only_the_final_component_is_checked() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("a real directory");
+        let link_dir = dir.path().join("linked");
+        std::os::unix::fs::symlink(&real, &link_dir).expect("a parent link");
+        written(&real, "report.html", b"ok");
+        let path = link_dir.join("report.html").display().to_string();
+        let read = read_within(&path, Duration::from_secs(10)).expect("served through the parent");
+        assert_eq!(decoded(&read), b"ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_the_recorded_path_does_not_hang_the_read() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let fifo = dir.path().join("pipe.html");
+        let made = massorca_process::command("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo makes the FIFO");
+        let error = read_within(&fifo.display().to_string(), Duration::from_secs(10))
+            .expect_err("a FIFO is not a regular file");
+        assert_eq!(error.code, codes::FILE_NOT_A_FILE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_no_follow_open_of_a_fifo_returns_without_a_writer() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let fifo = dir.path().join("pipe.html");
+        let made = massorca_process::command("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo makes the FIFO");
+        let (sender, receiver) = mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(open_no_follow(&path.display().to_string()).is_ok());
+        });
+        let opened = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the non-blocking open returns with no writer");
+        assert!(opened);
+    }
 }
