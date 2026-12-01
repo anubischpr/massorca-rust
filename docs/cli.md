@@ -417,7 +417,7 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   0055). Inside an agent run `--from` defaults to the run's own session, and the run's
   `MASSORCA_AGENT_TOKEN` always goes with the call, whatever session `--from` names; a token
   that is not the parent run's fails with `agent.hook_refused`, so a child cannot delegate as
-  its parent. The kind is the parent's unless `--kind` names another. A writing
+  its parent. The kind is the parent's unless `--kind` names another. `--model`, `--effort` and `--fast` set the child's model, effort and fast mode, checked against that kind as `agent start` checks them before any child workspace exists, so a refused value creates no child; a client refuses them when the service does not offer `agent-delegate-options/1` (decision 0055, amended 2026-11-30). A writing
   child gets a new workspace in the parent's project, named `--name` or `<parent
   workspace>-<n>` with the first free `n`, on a branch of that name based on the parent
   workspace's branch; it starts from that branch's last commit, so uncommitted changes in the

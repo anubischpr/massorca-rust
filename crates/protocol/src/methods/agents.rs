@@ -812,6 +812,18 @@ pub struct AgentDelegateParams {
     /// The child's permission mode (decision 0083); the child kind's default when absent, never the parent's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// The child's model, one its kind takes at start (decisions 0094, 0096); the kind's default when absent. A host that
+    /// does not offer `agent-delegate-options/1` would ignore it, so a client refuses a call that names it there
+    /// (decision 0055).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The child's reasoning effort, as `agent.start` takes it (decision 0096); the kind's default when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Fast mode for the child (decision 0165): `true` turns it on where the child's kind and model offer it; absent
+    /// means off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
 }
 
 /// Result of `agent.delegate`: the child's record, with its fields at the top level, and an optional note. A reader that
