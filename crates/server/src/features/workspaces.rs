@@ -432,7 +432,9 @@ pub(crate) async fn finish_begun_removal(
     publish(ctx, TOPIC_WORKSPACE_REMOVING, &begun.id);
     let archive = archive_before_removal(ctx, &domain, &begun, allow_failed_archive).await?;
     let id = begun.id.clone();
-    let mut removed = blocking(move || domain.finish_remove(&id, waivers)).await?;
+    let (mut removed, released) =
+        blocking(move || domain.finish_remove_releasing(&id, waivers)).await?;
+    publish_released_children(ctx, &released);
     let archive_terminal = match &archive {
         Some(WorkspaceArchive::Succeeded { terminal })
         | Some(WorkspaceArchive::Failed {
@@ -487,7 +489,9 @@ pub(crate) async fn remove_workspace(
     let archive = archive_before_removal(ctx, &domain, &begun, allow_failed_archive).await?;
     stop_runs(ctx, &begun.id).await?;
     let id = begun.id.clone();
-    let mut removed = blocking(move || domain.finish_remove(&id, waivers)).await?;
+    let (mut removed, released) =
+        blocking(move || domain.finish_remove_releasing(&id, waivers)).await?;
+    publish_released_children(ctx, &released);
     let archive_terminal = match &archive {
         Some(WorkspaceArchive::Succeeded { terminal })
         | Some(WorkspaceArchive::Failed {
@@ -500,6 +504,13 @@ pub(crate) async fn remove_workspace(
     removed.archive = archive;
     publish(ctx, TOPIC_WORKSPACE_REMOVED, &removed.workspace.id);
     Ok(removed)
+}
+
+/// Publishes `workspace.updated` for each child whose parent link a removal released (decision 0202).
+fn publish_released_children(ctx: &RequestCtx, released: &[String]) {
+    for child in released {
+        publish(ctx, TOPIC_WORKSPACE_UPDATED, child);
+    }
 }
 
 /// `workspace.has_children`: the message and `data.children` name the child workspaces, deepest first.

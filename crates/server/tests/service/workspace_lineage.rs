@@ -2,15 +2,22 @@
 //! publishes `workspace.updated`; `workspace.list` lists the children of one workspace; a self-parent, a loop, an unknown
 //! workspace and a request that names neither or both of `parent` and `no_parent` are refused and change nothing.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
-use massorca_protocol::methods::events::{ChangeEvent, TOPIC_WORKSPACE_UPDATED};
-use massorca_protocol::methods::projects::{self, Project, ProjectAddParams, ProjectKind};
+use massorca_protocol::methods::events::{
+    ChangeEvent, TOPIC_WORKSPACE_REMOVED, TOPIC_WORKSPACE_UPDATED,
+};
+use massorca_protocol::methods::projects::{
+    self, Project, ProjectAddParams, ProjectKind, ProjectRemoveParams,
+};
 use massorca_protocol::methods::workspaces::{
     self, LinkOrigin, Workspace, WorkspaceKind, WorkspaceList, WorkspaceListParams,
     WorkspaceParent, WorkspaceRef, WorkspaceRemoved, WorkspaceSetParentParams,
 };
 use massorca_protocol::{capabilities, codes};
+use tokio::time::timeout;
 
 use super::common::{connect, remote_code, start, stop, temp_home};
 use super::workspaces::{add_repo_project, create_params, git_repo, next_event, remove_params};
@@ -266,5 +273,110 @@ async fn a_folder_workspace_can_be_a_parent_and_a_child() {
         .expect("a folder is a child");
     assert_eq!(folder_under.kind, WorkspaceKind::Folder);
     assert_eq!(children_of(&client, "main").await, ["feature"]);
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn removing_a_parent_publishes_workspace_updated_once_for_each_child_it_releases() {
+    let home = temp_home();
+    let repo = home.path().join("repo");
+    git_repo(&repo);
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let project = add_repo_project(&client, home.path(), &repo).await;
+    let mut ids = BTreeMap::new();
+    for name in ["base", "first", "second", "other"] {
+        let created: Workspace = client
+            .call(workspaces::CREATE, &create_params(&project.name, name))
+            .await
+            .expect("create");
+        ids.insert(name, created.id);
+    }
+    for child in ["first", "second"] {
+        let _: Workspace = client
+            .call(workspaces::SET_PARENT, &set_parent(child, "base"))
+            .await
+            .expect("link");
+    }
+    let mut events = client.subscribe_events().await.expect("subscribe");
+
+    let _: WorkspaceRemoved = client
+        .call(workspaces::REMOVE, &remove_params("base", false))
+        .await
+        .expect("remove the parent");
+
+    // REMOVING and REMOVED for the parent, and one UPDATED for each child it released: four events, then nothing.
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        seen.push(next_event(&mut events).await);
+    }
+    let stray = timeout(Duration::from_millis(500), events.next_as::<ChangeEvent>()).await;
+    assert!(stray.is_err(), "an event beyond the four: {stray:?}");
+    let mut updated: Vec<&str> = seen
+        .iter()
+        .filter(|event| event.topic == TOPIC_WORKSPACE_UPDATED)
+        .map(|event| event.id.as_str())
+        .collect();
+    updated.sort_unstable();
+    let mut children = [ids["first"].as_str(), ids["second"].as_str()];
+    children.sort_unstable();
+    assert_eq!(
+        updated, children,
+        "one UPDATED per child, none for the unrelated workspace"
+    );
+    assert!(
+        seen.iter()
+            .any(|event| event.topic == TOPIC_WORKSPACE_REMOVED && event.id == ids["base"])
+    );
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn forgetting_a_project_publishes_workspace_updated_for_the_children_it_releases() {
+    let home = temp_home();
+    let repo = home.path().join("repo");
+    git_repo(&repo);
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let project = add_repo_project(&client, home.path(), &repo).await;
+    let notes = add_folder_project(&client, &home.path().join("notes")).await;
+    let _: Workspace = client
+        .call(workspaces::CREATE, &create_params(&project.name, "base"))
+        .await
+        .expect("create base");
+    let main: Workspace = client
+        .call(workspaces::CREATE, &create_params(&notes.name, "main"))
+        .await
+        .expect("create main");
+    let _: Workspace = client
+        .call(workspaces::SET_PARENT, &set_parent("main", "base"))
+        .await
+        .expect("link");
+    let mut events = client.subscribe_events().await.expect("subscribe");
+
+    let _: Project = client
+        .call(
+            projects::REMOVE,
+            &ProjectRemoveParams {
+                project: project.name.clone(),
+                forget_workspaces: true,
+            },
+        )
+        .await
+        .expect("forget the project");
+
+    // The project, the workspace it forgot, and the child it released: three events, then nothing.
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        seen.push(next_event(&mut events).await);
+    }
+    let stray = timeout(Duration::from_millis(500), events.next_as::<ChangeEvent>()).await;
+    assert!(stray.is_err(), "an event beyond the three: {stray:?}");
+    let updated: Vec<&str> = seen
+        .iter()
+        .filter(|event| event.topic == TOPIC_WORKSPACE_UPDATED)
+        .map(|event| event.id.as_str())
+        .collect();
+    assert_eq!(updated, [main.id.as_str()]);
     stop(running).await;
 }

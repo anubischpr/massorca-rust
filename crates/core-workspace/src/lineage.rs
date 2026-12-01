@@ -18,6 +18,9 @@ impl Workspaces {
         selector: &str,
         parent: Option<&str>,
     ) -> Result<Workspace, DomainError> {
+        // Taken before anything is resolved, as create and remove take it: the resolve, the loop walk and the update
+        // see one state, so a concurrent link or removal cannot slip between them (decision 0202).
+        let _guard = self.lock_mutations();
         let child = self.resolve_workspace(selector)?;
         let link = match parent {
             Some(parent_selector) => {

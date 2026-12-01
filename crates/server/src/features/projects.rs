@@ -7,6 +7,7 @@ use std::sync::Arc;
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::methods::events::{
     TOPIC_PROJECT_ADDED, TOPIC_PROJECT_CHANGED, TOPIC_PROJECT_REMOVED, TOPIC_WORKSPACE_REMOVED,
+    TOPIC_WORKSPACE_UPDATED,
 };
 use massorca_protocol::methods::projects::{
     self, Project, ProjectAddParams, ProjectInspectParams, ProjectInspection, ProjectList,
@@ -169,6 +170,10 @@ async fn remove(ctx: RequestCtx, params: ProjectRemoveParams) -> Result<Project,
     publish(&ctx, TOPIC_PROJECT_REMOVED, &removed.project.id);
     for workspace in &removed.workspaces {
         publish(&ctx, TOPIC_WORKSPACE_REMOVED, workspace);
+    }
+    // The children in other projects whose parent link the forgetting released (decision 0202).
+    for child in &removed.released_children {
+        publish(&ctx, TOPIC_WORKSPACE_UPDATED, child);
     }
     Ok(removed.project)
 }
