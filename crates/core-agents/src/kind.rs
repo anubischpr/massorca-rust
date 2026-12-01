@@ -45,6 +45,11 @@ pub struct KindDecl {
     pub fork: Option<Vec<String>>,
     #[serde(default)]
     pub status: StatusDecl,
+    /// Text the run's terminal shows once the agent waits for input (decision 0083, amended). A mode with a live switch and
+    /// no idle state is typed only after it shows, once, and its confirm line is awaited. Matched without whitespace or
+    /// escape sequences, as `usage_refresh.ready` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_screen: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<CredentialsDecl>,
     /// Sign-in, check and sign-out of the kind's accounts (decision 0059); absent means the kind has none.
@@ -455,6 +460,21 @@ pub struct LiveSwitchDecl {
     #[serde(rename = "type")]
     pub kind: LiveSwitchType,
     pub text: String,
+    /// The line the terminal shows once the switch took effect, such as `Permissions: YOLO`. Only a switch typed after the
+    /// kind's `ready_screen` shows waits for it; matched as `ready_screen` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+/// Longest text a `ready_screen` or a live switch's `confirm` may declare.
+pub const MAX_SCREEN_TEXT_LEN: usize = 128;
+
+/// Whether `text` can be matched on a terminal screen: one non-blank line of at most [`MAX_SCREEN_TEXT_LEN`] bytes, with no
+/// control character.
+pub(crate) fn valid_screen_text(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= MAX_SCREEN_TEXT_LEN
+        && !text.chars().any(char::is_control)
 }
 
 /// A flag that can take a value: it starts with `-` and holds no spaces, `=` or control characters.
@@ -1434,6 +1454,16 @@ impl KindDecl {
                     "{field}: live_switch.text must be one line of text without control characters"
                 ));
             }
+            if let Some(confirm) = mode
+                .live_switch
+                .as_ref()
+                .and_then(|switch| switch.confirm.as_deref())
+                && !valid_screen_text(confirm)
+            {
+                problems.push(format!(
+                    "{field}: live_switch.confirm must be one line of text without control characters, at most {MAX_SCREEN_TEXT_LEN} bytes"
+                ));
+            }
             if let Some(icon) = &mode.icon
                 && !valid_icon_name(icon)
             {
@@ -1463,6 +1493,13 @@ impl KindDecl {
                     "{field}: a mode with no args and no live_switch can only be the default"
                 ));
             }
+        }
+        if let Some(ready) = &self.ready_screen
+            && !valid_screen_text(ready)
+        {
+            problems.push(format!(
+                "ready_screen must be one line of text without control characters, at most {MAX_SCREEN_TEXT_LEN} bytes"
+            ));
         }
         match (
             &self.default_permission_mode,
@@ -2585,12 +2622,61 @@ mod tests {
             wild.live_switch,
             Some(LiveSwitchDecl {
                 kind: LiveSwitchType::Input,
-                text: "/mode wild".to_owned()
+                text: "/mode wild".to_owned(),
+                confirm: None,
             })
         );
         assert!(
             parse(minimal()).permission_modes.is_empty(),
             "a kind may declare none"
+        );
+    }
+
+    #[test]
+    fn a_ready_screen_and_a_confirm_line_are_one_line_of_screen_text() {
+        let declared = |ready: &str, confirm: &str| {
+            serde_json::json!({
+                "id": "gs", "name": "Gs", "program": ["gs"], "ready_screen": ready,
+                "permission_modes": [
+                    { "id": "normal", "label": "Normal" },
+                    {
+                        "id": "yolo", "label": "YOLO",
+                        "live_switch": { "type": "input", "text": "/gentle:mode yolo", "confirm": confirm }
+                    }
+                ],
+                "default_permission_mode": "normal"
+            })
+        };
+        let good = parse(declared("✿ waiting for input", "Permissions: YOLO"));
+        assert!(good.problems().is_empty(), "{:?}", good.problems());
+        assert_eq!(good.ready_screen.as_deref(), Some("✿ waiting for input"));
+        let switch = good.permission_mode("yolo").unwrap().live_switch.clone();
+        assert_eq!(
+            switch.and_then(|switch| switch.confirm).as_deref(),
+            Some("Permissions: YOLO")
+        );
+        let blank = parse(declared("  ", "Permissions: YOLO")).problems();
+        assert!(
+            blank.iter().any(|p| p.starts_with("ready_screen")),
+            "{blank:?}"
+        );
+        let control = parse(declared("ready\u{7}", "Permissions: YOLO")).problems();
+        assert!(
+            control.iter().any(|p| p.starts_with("ready_screen")),
+            "{control:?}"
+        );
+        let long = "x".repeat(MAX_SCREEN_TEXT_LEN + 1);
+        let confirm = parse(declared("ready", &long)).problems();
+        assert!(
+            confirm.iter().any(|p| p.contains("live_switch.confirm")),
+            "{confirm:?}"
+        );
+        assert!(
+            parse(declared("ready", " "))
+                .problems()
+                .iter()
+                .any(|p| p.contains("live_switch.confirm")),
+            "a blank confirm line is refused"
         );
     }
 

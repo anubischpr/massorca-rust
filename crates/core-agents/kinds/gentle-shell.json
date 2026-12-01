@@ -7,13 +7,14 @@
   "prompt": { "mode": "argv", "separator": false, "paste": "plain", "submit": "\r" },
   "resume": ["--", "--session", "{ref}"],
   "status": { "mechanism": "none" },
+  "ready_screen": "✿ waiting for input",
   "credentials": { "home_env": "PI_CODING_AGENT_DIR", "files": [], "strip_env": [] },
   "permission_modes": [
     {
       "id": "normal",
       "label": "Normal",
       "description": "Asks before guarded commands.",
-      "live_switch": { "type": "input", "text": "/gentle:mode normal" },
+      "live_switch": { "type": "input", "text": "/gentle:mode normal", "confirm": "Permissions: NORMAL" },
       "icon": "hand",
       "tone": "normal"
     },
@@ -21,7 +22,7 @@
       "id": "auto",
       "label": "Auto",
       "description": "A reviewer checks eligible actions against your intent before they run.",
-      "live_switch": { "type": "input", "text": "/gentle:mode auto" },
+      "live_switch": { "type": "input", "text": "/gentle:mode auto", "confirm": "Permissions: AUTO" },
       "icon": "sparkles",
       "tone": "normal"
     },
@@ -29,7 +30,7 @@
       "id": "yolo",
       "label": "YOLO",
       "description": "Standing permission for ordinary work; destructive confirmations still apply.",
-      "live_switch": { "type": "input", "text": "/gentle:mode yolo" },
+      "live_switch": { "type": "input", "text": "/gentle:mode yolo", "confirm": "Permissions: YOLO" },
       "icon": "zap",
       "tone": "normal"
     },
@@ -37,7 +38,7 @@
       "id": "super-yolo",
       "label": "Super Yolo",
       "description": "No permission prompts at all; the sensitive-path guard and hard denials still apply.",
-      "live_switch": { "type": "input", "text": "/gentle:mode super-yolo" },
+      "live_switch": { "type": "input", "text": "/gentle:mode super-yolo", "confirm": "Permissions: SUPER-YOLO" },
       "bypass": true,
       "icon": "shield-alert",
       "tone": "warning"
