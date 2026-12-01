@@ -159,3 +159,26 @@ the first of those spellings that the help lists for `--permission-mode`, and `d
 cannot be read. Claude Code 2.1.330 lists `manual` and not `default`, so on that CLI Manual launches with
 `--permission-mode manual`. The table above names the spelling the mode had before this amendment. The label, the vendor
 default and the other modes are unchanged.
+
+## Amendment, 2026-12-01 (Gentle Shell modes applied after the readiness marker)
+
+Gentle Shell 5.0.0, on pi 1.6.0, has no status hook, so its kind reports no idle state and its modes had no way in. Its
+TUI does show when it waits for input: a rule line holding `✿ waiting for input` above the input line, and `✾ working…`
+while the model works. Captured on 2026-11-30, the mode commands print one status line each: `/gentle:mode yolo` prints
+`Permissions: YOLO`, and likewise `normal`, `auto` and `super-yolo` with their labels.
+
+A kind declares that marker as `ready_screen`, and each live switch may declare `confirm`, the line the screen shows once
+the switch took effect. A mode with only a live switch in a kind that reports no idle state is applied this way:
+
+- nothing is typed while the marker is absent, so an update dialog or provisioning output never receives it; the wait
+  is 120 seconds at most;
+- once the marker shows, the command is typed once, as one write, then the kind's submit sequence;
+- its `confirm` line is awaited for 30 seconds. If the marker disappears first, the agent has taken the command as a
+  prompt and the switch stops; if the line never shows, it stops too. Either way the command is not typed again and the
+  run keeps a note saying so. A confirmed switch is recorded as confirmed.
+
+The mode is recorded as chosen and unconfirmed until its line shows; a kind without a `confirm` line is typed and not
+awaited. A running session's `agent mode` keeps the rule it had: a kind without an idle state needs `force` for a live
+switch, so nothing is typed into a run that may be busy. A kind with neither an idle state nor a `ready_screen` still
+refuses a switch-only mode at start, as before. The `starts` flag that `agent kinds` would show for such a mode is not
+yet reported.

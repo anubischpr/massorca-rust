@@ -175,6 +175,9 @@ directory that does not exist has no kinds.
   start another mode in without failing. `default_permission_mode` names the mode the vendor
   CLI starts in by itself; it is informational, may differ by CLI version, and is never shown
   as a session's mode. The built-in modes and their sources are in decision 0083.
+- `ready_screen` (decision 0083, amended), optional: the text the run's terminal shows once the agent waits for input. A
+  mode with only a live switch in a kind with no idle state is typed once it shows, and its `live_switch.confirm` line is
+  awaited; a run whose screen starts working, or whose line never shows, stops that switch with a note and is not retried.
 - `launch_values` (decision 0164), optional: the vendor's spellings of the mode's launch value, in preference order.
   `args` then holds `{value}` exactly once, right after its flag. At launch the first spelling the CLI's `--help` lists
   for that flag is passed, and the first spelling when the help lists none or cannot be read. The help is the
