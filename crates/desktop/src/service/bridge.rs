@@ -1541,7 +1541,7 @@ fn spawn_call(
                     .await
                     .map_err(|error| Refusal::from(&error))
                     .inspect(|list| {
-                        let _ = updates.send(StoreUpdate::UsageResync(list.clone()));
+                        let _ = updates.send(StoreUpdate::UsageRefreshed(list.clone()));
                     });
                 let _ = reply.send(result);
             });

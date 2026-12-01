@@ -105,6 +105,8 @@ pub enum StoreUpdate {
     UsageOffered(bool),
     /// The usage readings the service holds for this computer, read again after a change; replaces what was held.
     UsageResync(massorca_protocol::methods::usage::UsageList),
+    /// The readings a `usage.refresh` answered: only the rows it selected, merged into the list held, never replacing it (A104).
+    UsageRefreshed(massorca_protocol::methods::usage::UsageList),
     /// The developer tools the service reports for this computer, read on connect and after a refresh (`service.tools`).
     ToolsResync(massorca_protocol::methods::service::ToolList),
     /// Whether the service offers git sync (`git/1`): the Source control panel's Fetch, Pull and Push.
@@ -615,6 +617,9 @@ impl StoreState {
             StoreUpdate::ProjectInitGitOffered(offered) => self.project_init_git = offered,
             StoreUpdate::UsageOffered(offered) => self.usage_offered = offered,
             StoreUpdate::UsageResync(list) => self.usage = Some(list),
+            StoreUpdate::UsageRefreshed(list) => {
+                self.usage = crate::model::usage::merge_refreshed(self.usage.take(), list);
+            }
             StoreUpdate::ToolsResync(list) => self.tools = Some(list),
             StoreUpdate::GitSyncOffered(offered) => self.git_sync = offered,
             StoreUpdate::ProjectEditsOffered(offered) => self.project_edits = offered,
@@ -2067,6 +2072,106 @@ mod tests {
     use super::fixtures::{agent, agent_kind, project, queued, team, workspace};
     use super::*;
     use crate::service::extensions::HostListing;
+
+    #[test]
+    fn a_usage_refresh_answer_names_only_its_rows_and_keeps_the_rest_of_the_list() {
+        use massorca_protocol::methods::usage::{
+            AccountUsage, HOST_ACCOUNT, UsageList, UsageState,
+        };
+        let row = |kind: &str, account: &str, state: UsageState| AccountUsage {
+            state,
+            ..AccountUsage::pending(kind, account, "")
+        };
+        let mut state = StoreState::default();
+        let now = Instant::now();
+        state.apply(
+            StoreUpdate::UsageResync(UsageList::on(vec![
+                row("claude", "a-1", UsageState::Ok),
+                row("codex", "a-2", UsageState::Ok),
+                row("antigravity", HOST_ACCOUNT, UsageState::UpdateRequired),
+            ])),
+            now,
+        );
+        // A refresh from the Antigravity ring answers with the one row it selected, by kind and account.
+        state.apply(
+            StoreUpdate::UsageRefreshed(UsageList::on(vec![row(
+                "antigravity",
+                HOST_ACCOUNT,
+                UsageState::UpdateRequired,
+            )])),
+            now,
+        );
+        let held: Vec<(&str, &str)> = state
+            .usage
+            .as_ref()
+            .expect("the list the connect read stays")
+            .accounts
+            .iter()
+            .map(|account| (account.kind.as_str(), account.account.as_str()))
+            .collect();
+        assert_eq!(
+            held,
+            [
+                ("claude", "a-1"),
+                ("codex", "a-2"),
+                ("antigravity", HOST_ACCOUNT)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_usage_refresh_of_one_host_row_keeps_the_host_row_of_another_kind() {
+        use massorca_protocol::methods::usage::{
+            AccountUsage, HOST_ACCOUNT, UsageList, UsageState,
+        };
+        let host = |kind: &str, state: UsageState| AccountUsage {
+            state,
+            ..AccountUsage::pending(kind, HOST_ACCOUNT, "")
+        };
+        let mut state = StoreState::default();
+        let now = Instant::now();
+        state.apply(
+            StoreUpdate::UsageResync(UsageList::on(vec![
+                host("antigravity", UsageState::UpdateRequired),
+                host("gentle-shell", UsageState::Pending),
+            ])),
+            now,
+        );
+        state.apply(
+            StoreUpdate::UsageRefreshed(UsageList::on(vec![host("gentle-shell", UsageState::Ok)])),
+            now,
+        );
+        let accounts = &state.usage.as_ref().expect("the list stays").accounts;
+        assert_eq!(
+            accounts.len(),
+            2,
+            "both host rows stay: they differ by kind"
+        );
+        assert_eq!(accounts[0].state, UsageState::UpdateRequired);
+        assert_eq!(
+            accounts[1].state,
+            UsageState::Ok,
+            "the refreshed row takes its new reading"
+        );
+    }
+
+    #[test]
+    fn a_usage_refresh_answer_waits_for_the_next_full_list_when_none_is_held() {
+        use massorca_protocol::methods::usage::{AccountUsage, UsageList, UsageState};
+        let mut state = StoreState::default();
+        let claude = AccountUsage {
+            state: UsageState::Ok,
+            ..AccountUsage::pending("claude", "a-1", "")
+        };
+        state.apply(
+            StoreUpdate::UsageRefreshed(UsageList::on(vec![claude])),
+            Instant::now(),
+        );
+        assert!(
+            state.usage.is_none(),
+            "a partial answer is not a list of this computer"
+        );
+    }
 
     #[test]
     fn the_store_holds_whether_the_service_offers_agent_options() {
