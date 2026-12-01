@@ -74,6 +74,7 @@ impl Fake {
             first,
             marks,
             Recovery {
+                kind: "fake-kind",
                 live: &live,
                 refresh: &mut refresh,
                 read_again: &mut read_again,
@@ -231,4 +232,39 @@ fn a_run_a_launch_stopped_keeps_the_refused_token_and_no_run_for_it() {
     let (outcome, _) = again.settle(refused("old"), marks);
     assert!(matches!(outcome, Outcome::Read(Some(_))), "{outcome:?}");
     assert_eq!(again.refreshes.get(), 1);
+}
+
+/// Each read logs the path that resolved it, with its kind and the delegated run's outcome, and no token.
+#[test]
+fn each_read_logs_the_path_that_resolved_it_and_no_token() {
+    let captured = crate::features::usage::fake_endpoint::Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let token = || refused("zqxmarker-token");
+        Fake::new(false, Vec::new()).settle(Some(Ok(reading())), AuthMarks::default());
+        Fake::new(true, Vec::new()).settle(token(), AuthMarks::default());
+        Fake::new(false, vec![Some(Ok(reading()))]).settle(token(), AuthMarks::default());
+        Fake::new(false, vec![token()]).settle(token(), AuthMarks::default());
+        Fake::new(false, Vec::new()).settle(
+            Some(Err(Failure::Other("the endpoint failed".to_owned()))),
+            AuthMarks::default(),
+        );
+    });
+    let logs = captured.text();
+    for path in [
+        "valid",
+        "live_session_wait",
+        "delegated_refresh",
+        "endpoint_refused",
+        "other_failure",
+    ] {
+        assert!(logs.contains(&format!("path=\"{path}\"")), "{path}: {logs}");
+    }
+    assert!(logs.contains("run=\"completed\""), "{logs}");
+    assert!(logs.contains("kind=\"fake-kind\""), "{logs}");
+    assert!(!logs.contains("zqxmarker"), "{logs}");
 }

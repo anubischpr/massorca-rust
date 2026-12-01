@@ -5,10 +5,10 @@
 mod harness;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use harness::{ChildGuard, Sandbox, massorca_in, stdout_text};
 use serde_json::{Value, json};
@@ -207,6 +207,120 @@ fn declare_codex(sandbox: &Sandbox) {
     sandbox.prepare_profile("default");
     fs::create_dir_all(&dir).expect("create the kinds directory");
     fs::write(dir.join("codex-listing.json"), codex_kind_json()).expect("write the codex kind");
+}
+
+/// The captured `--list-models` output of a Gentle Shell CLI: its preamble, then the model table (decision 0166, amendment).
+fn pi_table_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi-model-table.txt")
+}
+
+/// The ids the captured table lists, in its order.
+const PI_IDS: [&str; 12] = [
+    "nan/deepseek-v4-flash",
+    "nan/deepseek-v4-pro",
+    "nan/gemma4",
+    "nan/glm5.3",
+    "nan/glm5.3-flash",
+    "nan/hy4",
+    "nan/kimi-k3.1-pro",
+    "nan/mimo-v2.6-flash",
+    "nan/qwen3.6",
+    "nan/qwen3.8-flash",
+    "nan/qwen3.8-max",
+    "nan/plain-chat",
+];
+
+/// The file the fake agent appends a line to for each `--list-models` run.
+fn pi_runs(sandbox: &Sandbox) -> PathBuf {
+    sandbox.home().join("pi-runs.txt")
+}
+
+/// A preamble with no model table, as a run prints when its setup failed before the table.
+fn pi_preamble_only(sandbox: &Sandbox) -> PathBuf {
+    let path = sandbox.home().join("pi-preamble-only.txt");
+    fs::write(
+        &path,
+        "gentle-shell: automatic setup failed (exit 1); starting anyway\nError: the companion package index could not be read\n",
+    )
+    .expect("the preamble");
+    path
+}
+
+/// A copy of the fake agent, the program a `pi-table` kind runs. Its file can be touched without changing the binary the
+/// other tests run.
+fn fake_agent_copy(sandbox: &Sandbox, name: &str) -> PathBuf {
+    let copy = sandbox
+        .home()
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(env!("CARGO_BIN_EXE_massorca-fake-agent"), &copy).expect("copy the fake agent");
+    copy
+}
+
+/// A profile kind whose listing is the `pi-table` format, as the built-in gentle-shell declaration is, run as `program`. Its
+/// account home is the fake agent's, so the fake's sign-in check finds the imported token.
+fn pi_kind_json(id: &str, program: &Path) -> String {
+    json!({
+        "id": id,
+        "name": id,
+        "icon": "bot",
+        "program": [path_text(program)],
+        "prompt": { "mode": "argv" },
+        "status": { "mechanism": "none" },
+        "credentials": { "home_env": "FAKE_AGENT_HOME", "files": ["token.json"] },
+        "accounts": {
+            "login": ["login"],
+            "logout": ["logout"],
+            "check": {
+                "args": ["whoami"],
+                "signed_in_exit": 0,
+                "identity_pattern": "signed in as (\\S+)"
+            }
+        },
+        "model": {
+            "flag": "--model",
+            "discover": { "args": ["--list-models"], "format": "pi-table" }
+        },
+        "effort": {
+            "flag": "--thinking",
+            "levels": [
+                { "id": "off", "label": "Off" },
+                { "id": "low", "label": "Low" },
+                { "id": "high", "label": "High" }
+            ]
+        }
+    })
+    .to_string()
+}
+
+/// Declares the `pi-table` kind `id` in the sandbox's profile, running `program`.
+fn declare_pi_kind(sandbox: &Sandbox, id: &str, program: &Path) {
+    let dir = sandbox.profile_dir("default").join("agents").join("kinds");
+    sandbox.prepare_profile("default");
+    fs::create_dir_all(&dir).expect("create the kinds directory");
+    fs::write(dir.join(format!("{id}.json")), pi_kind_json(id, program))
+        .expect("write the pi kind");
+}
+
+/// Starts the service for a `pi-table` test: the fake agent counts its runs in [`pi_runs`] and prints `output`, with `extra`
+/// set as well.
+fn pi_service(sandbox: &Sandbox, output: &Path, extra: &[(&str, &str)]) -> ChildGuard {
+    let runs = pi_runs(sandbox);
+    let mut env = vec![
+        ("FAKE_AGENT_PI_RUNS", path_text(&runs)),
+        ("FAKE_AGENT_PI_OUTPUT", path_text(output)),
+    ];
+    env.extend_from_slice(extra);
+    start_service(sandbox, &env)
+}
+
+/// The model of `models` whose id is `id`.
+fn model_named<'a>(models: &'a Value, id: &str) -> &'a Value {
+    models["models"]
+        .as_array()
+        .expect("a models array")
+        .iter()
+        .find(|model| model["id"] == id)
+        .unwrap_or_else(|| panic!("no model {id} in {models}"))
 }
 
 /// The `model/list` reply the fake app-server answers with: a fixture written from the documented shape.
@@ -697,5 +811,141 @@ fn a_change_of_the_active_account_drops_the_default_listing() {
         calls(&counter),
         2,
         "the active account changed, so the default listing ran again"
+    );
+}
+
+#[test]
+fn agent_models_pi_table_lists_each_model_of_its_table_with_the_efforts_it_takes() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    let _service = pi_service(&sandbox, &pi_table_fixture(), &[]);
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+
+    let models = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert_eq!(ids(&models), PI_IDS, "{models}");
+    let glm = model_named(&models, "nan/glm5.3");
+    assert_eq!(glm["source"], "discovered", "{models}");
+    assert!(
+        glm.get("efforts").is_none(),
+        "thinking yes takes every level of the kind, which an absent list says: {glm}"
+    );
+    assert_eq!(
+        model_named(&models, "nan/plain-chat")["efforts"],
+        json!([]),
+        "thinking no takes no level: {models}"
+    );
+    assert_eq!(
+        calls(&pi_runs(&sandbox)),
+        1,
+        "one read runs the program once"
+    );
+}
+
+#[test]
+fn agent_models_pi_table_runs_once_per_program_version_however_often_it_is_read() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    let _service = pi_service(&sandbox, &pi_table_fixture(), &[]);
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+    let runs = pi_runs(&sandbox);
+
+    assert_eq!(ids(&models_of(&sandbox, "pi-listing", &alpha, &[])), PI_IDS);
+    assert_eq!(ids(&models_of(&sandbox, "pi-listing", &alpha, &[])), PI_IDS);
+    assert_eq!(
+        calls(&runs),
+        1,
+        "two reads of one program version run it once"
+    );
+
+    models_of(&sandbox, "pi-listing", &alpha, &["--refresh"]);
+    assert_eq!(
+        calls(&runs),
+        1,
+        "--refresh does not run a pi-table program again for its version"
+    );
+
+    let touched = fs::File::options()
+        .write(true)
+        .open(&program)
+        .expect("the program copy");
+    touched
+        .set_modified(SystemTime::now() + Duration::from_secs(3600))
+        .expect("a new modified time");
+    drop(touched);
+    assert_eq!(ids(&models_of(&sandbox, "pi-listing", &alpha, &[])), PI_IDS);
+    assert_eq!(
+        calls(&runs),
+        2,
+        "a new modified time is a new program version, so it runs once more"
+    );
+}
+
+#[test]
+fn agent_models_pi_table_without_a_table_is_a_failure_not_an_empty_listing() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    let _service = pi_service(&sandbox, &pi_preamble_only(&sandbox), &[]);
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+
+    let models = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert!(ids(&models).is_empty(), "{models}");
+    assert_eq!(
+        models["error"]["code"], "failed",
+        "output with no table is a failed listing, not no models: {models}"
+    );
+    assert!(models.get("fetched_at_ms").is_none(), "{models}");
+
+    let again = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert_eq!(again["error"]["code"], "failed", "{again}");
+    assert_eq!(
+        calls(&pi_runs(&sandbox)),
+        1,
+        "a failed run is not run again for its program version"
+    );
+}
+
+#[test]
+fn agent_models_pi_table_lists_its_table_when_the_setup_exits_non_zero() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    let _service = pi_service(
+        &sandbox,
+        &pi_table_fixture(),
+        &[("FAKE_AGENT_PI_EXIT_FAIL", "1")],
+    );
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+
+    let models = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert_eq!(
+        ids(&models),
+        PI_IDS,
+        "a table printed by a setup that then exited non-zero is the listing: {models}"
+    );
+    assert!(models.get("error").is_none(), "{models}");
+}
+
+#[test]
+fn pi_table_listing_is_never_run_in_the_background() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    let _service = pi_service(&sandbox, &pi_table_fixture(), &[]);
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+
+    sandbox.json_ok("default", &["agent", "kinds"]);
+    sandbox.json_ok("default", &["agent", "kinds"]);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        calls(&pi_runs(&sandbox)),
+        0,
+        "a pi-table listing runs only when an agent models call asks for it"
     );
 }

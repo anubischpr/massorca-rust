@@ -2338,6 +2338,7 @@ mod tests {
         let now = Instant::now();
         let mut kind = agent_kind("claude", "Claude", PackageState::Enabled);
         kind.model = Some(KindModel {
+            listing: None,
             choices: vec![KindModelChoice {
                 id: "opus".into(),
                 label: "Opus".into(),

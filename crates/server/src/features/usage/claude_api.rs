@@ -38,9 +38,34 @@ pub(super) fn headers(credential: &Credential) -> Vec<(&'static str, Zeroizing<S
     ]
 }
 
+/// The top-level keys the mapping reads.
+const USED_TOP_KEYS: &[&str] = &[
+    "five_hour",
+    "seven_day",
+    "limits",
+    "fable_weekly",
+    "fable_seven_day",
+    "seven_day_fable",
+    "spend",
+    "extra_usage",
+];
+
+/// One debug line with the shape of an answer: whether each of the two windows is absent, null, an object or other, and
+/// the names of the top-level keys the mapping did not use. Never a value.
+fn log_shape(answer: &Map<String, Value>) {
+    let unused = official::unused(answer, USED_TOP_KEYS);
+    tracing::debug!(
+        five_hour = official::shape_of(answer.get("five_hour")),
+        seven_day = official::shape_of(answer.get("seven_day")),
+        unused_top_keys = %official::key_names(&unused),
+        "read the claude usage answer's shape"
+    );
+}
+
 /// The reading of an answer, or why it is not one.
 pub(super) fn parse(body: &[u8]) -> Result<Reading, String> {
     let answer = official::object(body)?;
+    log_shape(&answer);
     let mut windows = Vec::new();
     windows.extend(window(
         answer.get("five_hour"),
@@ -245,6 +270,7 @@ mod tests {
 
     use super::parse;
     use crate::features::usage::Reading;
+    use crate::features::usage::fake_endpoint::Captured;
 
     fn read(answer: &Value) -> Reading {
         parse(answer.to_string().as_bytes()).expect("a reading")
@@ -449,6 +475,73 @@ mod tests {
             let error = parse(body).unwrap_err();
             assert!(!error.contains("fake-token"), "{error}");
             assert!(!error.contains("1,2"), "{error}");
+        }
+    }
+
+    /// Runs `answer` through [`parse`] with a capture subscriber at trace: the result, and every log line.
+    fn parse_logged(answer: &Value) -> (Result<Reading, String>, String) {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish();
+        let result =
+            tracing::subscriber::with_default(subscriber, || parse(answer.to_string().as_bytes()));
+        (result, captured.text())
+    }
+
+    /// The shape line names the unused top-level keys (plain ones, the rest counted) and holds no value, nested value,
+    /// key name with a space or symbol, or key over 40 characters.
+    #[test]
+    fn the_shape_line_names_unused_keys_and_no_value() {
+        const MARKER: &str = "zqxmarker";
+        let odd_key = format!("odd {MARKER} key with a symbol!{}", "x".repeat(30));
+        let answer = json!({
+            "five_hour": { "utilization": 42.5, "note": format!("{MARKER}-nested") },
+            "seven_day": null,
+            "plan_label": format!("{MARKER}-value"),
+            "accountEmail": format!("{MARKER}@example.invalid"),
+            odd_key: MARKER,
+        });
+        let (result, logs) = parse_logged(&answer);
+        assert!(result.is_ok(), "the answer has a window");
+        assert!(logs.contains("plan_label"), "{logs}");
+        assert!(logs.contains("accountEmail"), "{logs}");
+        assert!(logs.contains("and 1 other keys"), "{logs}");
+        assert!(!logs.contains(MARKER), "{logs}");
+    }
+
+    /// Each of `five_hour` and `seven_day` is named as absent, null, object or other, and the line holds no value.
+    #[test]
+    fn the_shape_line_says_whether_each_window_is_absent_null_object_or_other() {
+        for (answer, five_hour, seven_day) in [
+            (
+                json!({ "seven_day": { "utilization": 3.0 } }),
+                "absent",
+                "object",
+            ),
+            (
+                json!({ "five_hour": null, "seven_day": { "utilization": 3.0 } }),
+                "null",
+                "object",
+            ),
+            (
+                json!({ "five_hour": "zqxmarker soon", "seven_day": [1] }),
+                "other",
+                "other",
+            ),
+        ] {
+            let (_, logs) = parse_logged(&answer);
+            assert!(
+                logs.contains(&format!("five_hour=\"{five_hour}\"")),
+                "{answer}: {logs}"
+            );
+            assert!(
+                logs.contains(&format!("seven_day=\"{seven_day}\"")),
+                "{answer}: {logs}"
+            );
+            assert!(!logs.contains("zqxmarker"), "{logs}");
         }
     }
 }

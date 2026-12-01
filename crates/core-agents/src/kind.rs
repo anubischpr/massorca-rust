@@ -290,6 +290,9 @@ pub enum ListingFormat {
     ClaudeControl,
     /// The `model/list` reply of `app-server`, asked over the chat client's handshake (decision 0166, amendment).
     CodexAppServer,
+    /// The table `--list-models` prints after a preamble: a `provider model … thinking …` header, then one row per model
+    /// (decision 0166, amendment).
+    PiTable,
 }
 
 impl ModelDecl {
@@ -2759,7 +2762,7 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_gentle_shell_declares_a_typed_model_and_effort_without_discovery() {
+    fn the_shipped_gentle_shell_declares_a_typed_model_effort_and_a_pi_table_listing() {
         const CORE: &str = include_str!("../kinds/gentle-shell.json");
         const PACKAGE: &str =
             include_str!("../../../packages/agents/massorca.gentle-shell/agents/gentle-shell.json");
@@ -2772,7 +2775,13 @@ mod tests {
         let model = kind.model.as_ref().expect("a model is declared");
         assert_eq!(model.flag.as_deref(), Some("--model"));
         assert!(model.choices.is_empty(), "the choices come from no listing");
-        assert!(model.discover.is_none(), "model discovery is not declared");
+        let discover = model
+            .discover
+            .as_ref()
+            .expect("the models are listed on demand");
+        assert_eq!(discover.format, ListingFormat::PiTable);
+        assert_eq!(discover.args, ["--list-models"]);
+        assert_eq!(discover.stdin, None);
         assert!(
             model.live.is_none(),
             "a model change waits for the next resume"
@@ -3387,12 +3396,14 @@ mod tests {
 
         let gentle =
             KindDecl::from_json(include_str!("../kinds/gentle-shell.json")).expect("parses");
-        assert!(
-            gentle
-                .model
-                .as_ref()
-                .is_none_or(|model| model.discover.is_none())
-        );
+        let discover = gentle
+            .model
+            .as_ref()
+            .and_then(|model| model.discover.as_ref())
+            .expect("gentle-shell lists its models on demand");
+        assert_eq!(discover.format, ListingFormat::PiTable);
+        assert_eq!(discover.args, ["--list-models"]);
+        assert_eq!(discover.stdin, None);
     }
 
     #[test]

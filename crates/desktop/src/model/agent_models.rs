@@ -195,6 +195,7 @@ mod tests {
     fn claude() -> AgentKind {
         let mut kind = agent_kind("claude", "Claude", PackageState::Enabled);
         kind.model = Some(KindModel {
+            listing: None,
             choices: vec![
                 choice("opus", "Opus", false, None),
                 choice(
@@ -258,6 +259,7 @@ mod tests {
     fn a_model_that_does_not_take_the_default_level_starts_on_its_first() {
         let mut kind = claude();
         kind.model = Some(KindModel {
+            listing: None,
             choices: vec![choice("sonnet", "Sonnet", true, Some(&["low", "max"]))],
         });
         let models = declared_models(&kind);
@@ -272,6 +274,7 @@ mod tests {
             ..crate::service::fixtures::base_kind_effort()
         });
         kind.model = Some(KindModel {
+            listing: None,
             choices: vec![choice("opus", "Opus", true, Some(&["xhigh", "turbo"]))],
         });
         let models = declared_models(&kind);
