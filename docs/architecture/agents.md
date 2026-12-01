@@ -1495,8 +1495,17 @@ A kind may declare how its CLI refreshes an expired sign-in for usage:
 - Refused before anything starts: a kind without `usage_refresh` or `credentials`, a program that cannot run, an
   unknown account, an unusable home, and an account that is signing in, decided, being removed, already refreshing or
   used by a live run (`agent.busy`). While it runs the account is marked refreshing in the busy set (`RefreshMark`,
-  dropped on every path out): removal, sign-in again, a decision and a session launch on it are refused with
-  `agent.busy` until it ends, at most `timeout_ms` later.
+  dropped on every path out): removal, sign-in again and a decision on it are refused with `agent.busy` until it ends,
+  at most `timeout_ms` later.
+- A session launch always wins (`Agents::resolve_home_waiting`): holding neither the homes gate nor the busy lock, it
+  waits for the refresh to end, and then starts with the rotated credential; 0.5 s before the refresh's own deadline it
+  asks it to stop, waits at most 5 s for its CLI tree to be killed and its mark dropped, and starts. A refresh a launch
+  stopped ends `Stopped`, which usage reads as `refreshing`, keeping the refused token but counting no run: the
+  launched session refreshes the credential, and usage reads again on its next cycle. While a launch waits it is
+  counted in the busy set (`launching`), so no new refresh starts before its run is registered and one wait is enough:
+  a launch waits at most the refresh's bound and 5 s.
+- A terminal run whose CLI never showed its prompt ends `PromptNotFound`, which usage reports as an `error` whose text
+  says so; a run that was handed `/usage` and did not rotate the token is the vendor's refusal, read as `signed_out`.
 - Besides the credential, the run may write the CLI's own state in the account home, as any start of it does: Claude
   Code's `.claude.json` (start counters, the trusted folder), its history and project folders.
 - `Agents::account_in_live_session(account)` is the live runs' own test, the one a removal refuses on.
