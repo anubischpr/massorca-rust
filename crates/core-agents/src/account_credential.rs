@@ -43,6 +43,11 @@ use crate::vendor_endpoint::{self, CheckedUrl, EndpointRefused};
 pub struct Secret(Zeroizing<String>);
 
 impl Secret {
+    /// A secret holding `value`, for the lenders in this crate.
+    pub(crate) fn new(value: Zeroizing<String>) -> Self {
+        Self(value)
+    }
+
     /// The access token. Use it only in the request to the [`CheckedUrl`] it was lent with.
     pub fn expose(&self) -> &str {
         &self.0
@@ -544,11 +549,21 @@ mod tests {
     #[test]
     fn a_kind_without_an_official_endpoint_is_refused_before_anything_is_read() {
         let (agents, _profile) = fixture();
-        // `gentle-shell` is a valid built-in kind with no vendor origin.
+        // `antigravity` is a valid built-in kind with no vendor origin.
         assert!(matches!(
-            agents.with_account_credential("gentle-shell", ACCOUNT, URL, |_, _| ()),
+            agents.with_account_credential("antigravity", ACCOUNT, URL, |_, _| ()),
             Err(CredentialAccessError::Endpoint(EndpointRefused::NoOfficialOrigin { kind }))
-                if kind == "gentle-shell"
+                if kind == "antigravity"
+        ));
+        // `gentle-shell` has an origin for its usual key only (0176, amendment for Gentle Shell): no account token.
+        assert!(matches!(
+            agents.with_account_credential(
+                "gentle-shell",
+                ACCOUNT,
+                "https://cloud-api.nan.builders/api/usage/quota",
+                |_, _| ()
+            ),
+            Err(CredentialAccessError::TokenUnsupported { kind }) if kind == "gentle-shell"
         ));
     }
 
