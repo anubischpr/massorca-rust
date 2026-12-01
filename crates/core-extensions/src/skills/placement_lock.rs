@@ -1,0 +1,112 @@
+//! The lock that serialises one profile's placement store across processes (decision 0150). Every placement write and read
+//! takes it, so the desktop, the headless service, the CLI and SSH callers take turns. The lock is the operating system's:
+//! it ends when its holder exits, killed or not, so a crash never leaves it held.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use massorca_profile::LOCK_FILE;
+
+use super::placement_error::PlacementError;
+use super::placement_model::PlacementStore;
+
+/// How long a placement waits for another one to finish before it gives up.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+/// How often a waiting placement tries the lock again.
+const LOCK_POLL: Duration = Duration::from_millis(50);
+
+/// The held lock; dropping it releases the lock.
+#[derive(Debug)]
+pub(super) struct StoreLock {
+    _file: fs::File,
+}
+
+/// Runs `run` under the store's lock. A read passes `create` as false: a profile without a placement folder has no record
+/// to protect, so nothing is created for it.
+pub(super) fn with_lock<T>(
+    store: &PlacementStore,
+    create: bool,
+    run: impl FnOnce() -> Result<T, PlacementError>,
+) -> Result<T, PlacementError> {
+    let _held = lock(store, create)?;
+    run()
+}
+
+/// Takes the lock of the store's folder, waiting for another placement to finish. `None` when there is no lock file and
+/// `create` is false: then no write has ever run here, so there is nothing to protect.
+pub(super) fn lock(
+    store: &PlacementStore,
+    create: bool,
+) -> Result<Option<StoreLock>, PlacementError> {
+    let folder = store
+        .path()
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let path = folder.join(LOCK_FILE);
+    let Some(file) = open_lock_file(&folder, &path, create)? else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(StoreLock { _file: file })),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(LOCK_POLL);
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(PlacementError::Io {
+                    message: "another command is changing the skills of this profile; try again when it is done",
+                    path,
+                    source: io::Error::from(io::ErrorKind::TimedOut),
+                });
+            }
+            Err(fs::TryLockError::Error(source)) => {
+                return Err(PlacementError::Io {
+                    message: "cannot lock the skills of this profile",
+                    path,
+                    source,
+                });
+            }
+        }
+    }
+}
+
+fn open_lock_file(
+    folder: &Path,
+    path: &Path,
+    create: bool,
+) -> Result<Option<fs::File>, PlacementError> {
+    if create {
+        fs::create_dir_all(folder).map_err(|source| PlacementError::Io {
+            message: "cannot create the skills folder of this profile",
+            path: folder.to_path_buf(),
+            source,
+        })?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        // Why: a link planted at the lock file is opened as itself, never followed (as the profile's own lock does).
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    match options.open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(source) if source.kind() == io::ErrorKind::NotFound && !create => Ok(None),
+        Err(source) => Err(PlacementError::Io {
+            message: "cannot open the skills lock of this profile",
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}

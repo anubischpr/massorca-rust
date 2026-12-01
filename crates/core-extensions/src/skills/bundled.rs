@@ -9,10 +9,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::placement::{managed_placements, place_skill, unplace_skill};
+use super::placement::{place_locked, unplace_locked};
 use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
-use super::placement_model::{PlacementReport, PlacementStore};
+use super::placement_lock::with_lock;
+use super::placement_model::{LinkMode, PlacementReport, PlacementScope, PlacementStore};
+use super::placement_record::load;
 use super::placement_tree::{FolderDigest, is_plain_folder};
 
 /// The line of a bundled skill's checked-in part where the command reference goes.
@@ -197,7 +199,15 @@ pub fn bundled_status(
     store: &PlacementStore,
     skill: &'static BundledSkill,
 ) -> Result<BundledStatus, PlacementError> {
-    let placed = managed_placements(store)?
+    with_lock(store, false, || bundled_status_locked(store, skill))
+}
+
+/// The state of one bundled skill, from the placement record; the caller holds the store's lock.
+fn bundled_status_locked(
+    store: &PlacementStore,
+    skill: &'static BundledSkill,
+) -> Result<BundledStatus, PlacementError> {
+    let placed = load(store)?
         .into_iter()
         .find(|managed| managed.name == skill.name);
     let (state, agents) = match placed {
@@ -220,10 +230,12 @@ pub fn bundled_status(
 
 /// The state of every bundled skill, in registry order.
 pub fn bundled_statuses(store: &PlacementStore) -> Result<Vec<BundledStatus>, PlacementError> {
-    bundled_skills()
-        .iter()
-        .map(|skill| bundled_status(store, skill))
-        .collect()
+    with_lock(store, false, || {
+        bundled_skills()
+            .iter()
+            .map(|skill| bundled_status_locked(store, skill))
+            .collect()
+    })
 }
 
 /// The refusal for a host whose command reference was never set: a skill placed without it would name no command.
@@ -246,8 +258,28 @@ pub fn install_bundled(
     agents: &[PlacementAgent],
 ) -> Result<PlacementReport, PlacementError> {
     require_command_reference(staging)?;
+    with_lock(store, true, || {
+        install_locked(home, store, staging, skill, agents)
+    })
+}
+
+/// Places a bundled skill for `agents`, from a folder written under `staging`; the caller holds the store's lock.
+fn install_locked(
+    home: &Path,
+    store: &PlacementStore,
+    staging: &Path,
+    skill: &BundledSkill,
+    agents: &[PlacementAgent],
+) -> Result<PlacementReport, PlacementError> {
     let source = skill.write_source(staging)?;
-    place_skill(home, store, &source, agents)
+    place_locked(
+        home,
+        &PlacementScope::Global,
+        store,
+        &source,
+        agents,
+        LinkMode::Prefer,
+    )
 }
 
 /// Brings a placed bundled skill to this build's text. An outdated skill is removed and placed again for the agents it had;
@@ -260,7 +292,17 @@ pub fn refresh_bundled(
     skill: &'static BundledSkill,
 ) -> Result<PlacementReport, PlacementError> {
     require_command_reference(staging)?;
-    let status = bundled_status(store, skill)?;
+    with_lock(store, true, || refresh_locked(home, store, staging, skill))
+}
+
+/// `refresh_bundled` under the store's lock.
+fn refresh_locked(
+    home: &Path,
+    store: &PlacementStore,
+    staging: &Path,
+    skill: &'static BundledSkill,
+) -> Result<PlacementReport, PlacementError> {
+    let status = bundled_status_locked(store, skill)?;
     if status.state == BundledState::NotPlaced {
         return Err(PlacementError::NotPlaced(skill.name.to_owned()));
     }
@@ -268,10 +310,10 @@ pub fn refresh_bundled(
         return Err(PlacementError::NoAgents);
     }
     if status.state == BundledState::Outdated {
-        let removal = unplace_skill(home, store, skill.name, &[])?;
-        if bundled_status(store, skill)?.state != BundledState::NotPlaced {
+        let removal = unplace_locked(home, &PlacementScope::Global, store, skill.name, &[])?;
+        if bundled_status_locked(store, skill)?.state != BundledState::NotPlaced {
             return Ok(removal);
         }
     }
-    install_bundled(home, store, staging, skill, &status.agents)
+    install_locked(home, store, staging, skill, &status.agents)
 }

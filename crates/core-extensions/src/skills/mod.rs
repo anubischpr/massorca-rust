@@ -9,6 +9,7 @@ mod placement;
 mod placement_agents;
 mod placement_error;
 mod placement_link;
+mod placement_lock;
 mod placement_model;
 mod placement_record;
 mod placement_tree;

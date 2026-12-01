@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
 use super::placement_link::{create_link, link_points_to, remove_link};
+use super::placement_lock::with_lock;
 use super::placement_model::{
     AgentOutcome, LinkMode, ManagedAgent, ManagedSkill, Outcome, PlacementPreview, PlacementReport,
     PlacementScope, PlacementStore, Plan, PlannedAgent, SkipCause, Topology,
@@ -36,19 +37,21 @@ pub fn preview_placement_in(
     source: &Path,
     agents: &[PlacementAgent],
 ) -> Result<PlacementPreview, PlacementError> {
-    let prepared = prepare(root, scope, store, source, agents)?;
-    Ok(PlacementPreview {
-        name: prepared.name,
-        canonical: prepared.canonical,
-        agents: prepared
-            .slots
-            .into_iter()
-            .map(|slot| PlannedAgent {
-                agent: slot.agent,
-                path: slot.path,
-                plan: slot.plan,
-            })
-            .collect(),
+    with_lock(store, false, || {
+        let prepared = prepare(root, scope, store, source, agents)?;
+        Ok(PlacementPreview {
+            name: prepared.name,
+            canonical: prepared.canonical,
+            agents: prepared
+                .slots
+                .into_iter()
+                .map(|slot| PlannedAgent {
+                    agent: slot.agent,
+                    path: slot.path,
+                    plan: slot.plan,
+                })
+                .collect(),
+        })
     })
 }
 
@@ -88,6 +91,20 @@ pub fn place_skill_with(
 
 /// Places `source` under `root` for `scope`; see [`place_skill_with`].
 pub fn place_skill_with_in(
+    root: &Path,
+    scope: &PlacementScope,
+    store: &PlacementStore,
+    source: &Path,
+    agents: &[PlacementAgent],
+    links: LinkMode,
+) -> Result<PlacementReport, PlacementError> {
+    with_lock(store, true, || {
+        place_locked(root, scope, store, source, agents, links)
+    })
+}
+
+/// Places `source` under `root` for `scope`; the caller holds the store's lock.
+pub(super) fn place_locked(
     root: &Path,
     scope: &PlacementScope,
     store: &PlacementStore,
@@ -164,6 +181,19 @@ pub fn unplace_skill(
 /// placed for. A link is removed as a link, never through to the canonical copy; a copy the user changed is kept and
 /// reported. The canonical copy goes once no placement in the same scope depends on it.
 pub fn unplace_skill_in(
+    root: &Path,
+    scope: &PlacementScope,
+    store: &PlacementStore,
+    name: &str,
+    agents: &[PlacementAgent],
+) -> Result<PlacementReport, PlacementError> {
+    with_lock(store, true, || {
+        unplace_locked(root, scope, store, name, agents)
+    })
+}
+
+/// Removes the placements of `name` for `scope` under `root`; the caller holds the store's lock.
+pub(super) fn unplace_locked(
     root: &Path,
     scope: &PlacementScope,
     store: &PlacementStore,
@@ -262,6 +292,19 @@ pub fn switch_agents_in(
     add: &[PlacementAgent],
     drop: &[PlacementAgent],
 ) -> Result<PlacementReport, PlacementError> {
+    with_lock(store, true, || {
+        switch_locked(root, scope, store, name, add, drop)
+    })
+}
+
+fn switch_locked(
+    root: &Path,
+    scope: &PlacementScope,
+    store: &PlacementStore,
+    name: &str,
+    add: &[PlacementAgent],
+    drop: &[PlacementAgent],
+) -> Result<PlacementReport, PlacementError> {
     let placed = load(store)?
         .iter()
         .any(|skill| skill.name == name && skill.scope == *scope);
@@ -271,11 +314,11 @@ pub fn switch_agents_in(
     let canonical = canonical_path(root, name);
     let mut rows = Vec::new();
     if !add.is_empty() {
-        let added = place_skill_with_in(root, scope, store, &canonical, add, LinkMode::Prefer)?;
+        let added = place_locked(root, scope, store, &canonical, add, LinkMode::Prefer)?;
         rows.extend(added.agents);
     }
     if !drop.is_empty() {
-        let dropped = unplace_skill_in(root, scope, store, name, drop)?;
+        let dropped = unplace_locked(root, scope, store, name, drop)?;
         rows.extend(dropped.agents);
     }
     Ok(PlacementReport {
@@ -287,7 +330,7 @@ pub fn switch_agents_in(
 
 /// The skills MassOrca placed, as recorded, in every scope.
 pub fn managed_placements(store: &PlacementStore) -> Result<Vec<ManagedSkill>, PlacementError> {
-    load(store)
+    with_lock(store, false, || load(store))
 }
 
 /// The checks and per-agent plan that placing `source` needs. Refusals come out here, before anything is written.
