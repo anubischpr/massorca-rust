@@ -16,7 +16,7 @@ use crate::tokens::{
     SPACE_2, SPACE_3, TYPE_BODY_SM, TYPE_BODY_STRONG,
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, ElementId, InteractiveElement, IntoElement,
+    Animation, AnimationExt, AnyElement, App, Div, ElementId, InteractiveElement, IntoElement,
     ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
     px,
 };
@@ -216,13 +216,7 @@ impl RenderOnce for Banner {
                     .child(title),
             );
         }
-        text = text.child(
-            div()
-                .text_body()
-                .text_color(p.text.primary)
-                .line_clamp(3)
-                .child(self.message),
-        );
+        text = text.child(message_body(self.message, p.text.primary));
         if let (true, Some(detail)) = (open, self.detail.clone()) {
             text = text.child(
                 div()
@@ -318,10 +312,21 @@ impl RenderOnce for Banner {
     }
 }
 
+/// Three lines, then an ellipsis (Banner.md). `line_clamp` alone cuts without one.
+fn message_body(text: SharedString, color: Color) -> Div {
+    div()
+        .text_body()
+        .text_color(color)
+        .line_clamp(3)
+        .text_ellipsis()
+        .child(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::components::button::test_support::{focus_and_draw, press_key};
+    use gpui::TextOverflow;
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -356,6 +361,20 @@ mod tests {
             .action(Button::new("b", "Later"))
             .action(Button::new("c", "Never"));
         assert_eq!(banner.actions.len(), MAX_ACTIONS);
+    }
+
+    #[test]
+    fn a_long_message_ends_in_an_ellipsis_past_three_lines() {
+        let long =
+            "The VPS did not answer the last three checks, so new jobs wait until it reports. "
+                .repeat(3);
+        let mut body = message_body(SharedString::from(long), Palette::DARK.text.primary);
+        let style = gpui::Styled::text_style(&mut body);
+        assert_eq!(style.line_clamp, Some(3));
+        assert_eq!(
+            style.text_overflow,
+            Some(TextOverflow::Truncate("…".into()))
+        );
     }
 
     #[test]
