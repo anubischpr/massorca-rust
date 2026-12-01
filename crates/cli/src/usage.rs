@@ -13,8 +13,18 @@ use crate::target::Target;
 use crate::time_text::utc_minute;
 use crate::workspace_text;
 
+/// The state of a row whose API key the vendor's gateway refused (Gentle Shell, decision 0158).
+const KEY_REFUSED: &str = "the gateway refused the API key, so usage can't be read";
+
+/// What `no data` means for a row read with an agent's own API key, and where that key is read.
+const NOT_REPORTED_HELP: &str = "A row in state `no data` has nothing reported: the agent's folder \
+holds no usage records, or, for Gentle Shell, no usable Nan API key was found. That key is read on the host that runs \
+the agent, from that host's Gentle Shell `auth.json` or else its NAN_API_KEY. A remote host's service may run without \
+the NAN_API_KEY your own shell has.";
+
 /// Options of `massorca usage`.
 #[derive(Debug, Args)]
+#[command(after_long_help = NOT_REPORTED_HELP)]
 pub struct UsageArgs {
     /// Only accounts of this agent kind, such as claude or codex.
     #[arg(long, value_name = "KIND")]
@@ -79,6 +89,7 @@ fn row(usage: &AccountUsage) -> Vec<String> {
         UsageState::SignedOut => "signed out".to_owned(),
         UsageState::Refreshing => "waiting for the agent to refresh its sign-in".to_owned(),
         UsageState::UpdateRequired => "update the agent to read usage".to_owned(),
+        UsageState::KeyRefused => KEY_REFUSED.to_owned(),
         UsageState::Unknown => "unknown".to_owned(),
     };
     let cell = |kind: WindowKind| {
@@ -154,6 +165,30 @@ mod tests {
             text[1].contains("waiting for the agent to refresh its sign-in"),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn a_refused_api_key_says_the_gateway_refused_it() {
+        let usage = AccountUsage {
+            state: UsageState::KeyRefused,
+            ..AccountUsage::pending("gentle-shell", "host", "Gentle Shell")
+        };
+        let text = lines(&UsageList::on(vec![usage]));
+        assert!(
+            text[1].contains("the gateway refused the API key, so usage can't be read"),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn the_long_help_says_where_a_host_reads_an_api_key_from() {
+        use clap::{Args, Command as Cli};
+        let help = super::UsageArgs::augment_args(Cli::new("usage"))
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("no data"), "{help}");
+        assert!(help.contains("NAN_API_KEY"), "{help}");
+        assert!(help.contains("host that runs the agent"), "{help}");
     }
 
     #[test]
