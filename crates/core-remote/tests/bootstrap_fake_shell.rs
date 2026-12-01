@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 use massorca_core_remote::bootstrap::{
     BootstrapError, BootstrapPlan, BootstrapReport, DEFAULT_LISTEN, DEFAULT_OFFER_TTL_SECS,
-    DEFAULT_REMOTE_DIR, RemoteMachine, bootstrap, probe_machine, uninstall, validate_listen,
+    DEFAULT_REMOTE_DIR, HostTarget, POWERSHELL_PROBE, RemoteMachine, bootstrap, probe_machine,
+    uninstall, validate_listen,
 };
 use massorca_core_remote::ssh::{RemoteOutput, RemoteShell, SshError};
 use tempfile::TempDir;
@@ -218,7 +219,7 @@ fn happy_path_runs_each_step_in_order_and_keeps_the_offer_out_of_view() {
 fn unsupported_systems_stop_before_anything_changes() {
     let dir = TempDir::new().expect("temp dir");
     let binary = binary_in(&dir, &elf(EM_X86_64));
-    for uname in ["Darwin arm64", "Linux i686", "FreeBSD amd64"] {
+    for uname in ["Linux i686", "FreeBSD amd64"] {
         let shell = FakeShell::new(move |command: &str| {
             if command == "uname -sm" {
                 ok(&format!("{uname}\n"))
@@ -231,7 +232,11 @@ fn unsupported_systems_stop_before_anything_changes() {
             matches!(result, Err(BootstrapError::UnsupportedSystem(_))),
             "{uname}: {result:?}"
         );
-        assert_eq!(shell.commands(), ["uname -sm"], "{uname}");
+        assert_eq!(
+            shell.commands(),
+            ["uname -sm", POWERSHELL_PROBE],
+            "{uname}: only the two probes run"
+        );
     }
 }
 
@@ -551,4 +556,174 @@ fn a_probe_that_fails_names_the_step_that_failed() {
         error.to_string().contains("checking the remote system"),
         "{error}"
     );
+}
+
+const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+const MH_OBJECT: u32 = 1;
+const MH_EXECUTE: u32 = 2;
+
+/// A 64-bit little-endian Mach-O header for `cpu_type` and `file_type`, then a payload that must arrive unchanged.
+fn macho(cpu_type: u32, file_type: u32) -> Vec<u8> {
+    let mut bytes = vec![0_u8; 32];
+    bytes[..4].copy_from_slice(&[0xCF, 0xFA, 0xED, 0xFE]); // MH_MAGIC_64, little-endian
+    bytes[4..8].copy_from_slice(&cpu_type.to_le_bytes());
+    bytes[12..16].copy_from_slice(&file_type.to_le_bytes());
+    bytes.extend_from_slice(b"fake-macos-payload");
+    bytes
+}
+
+#[test]
+fn macos_on_arm64_is_identified_and_nothing_else_runs() {
+    for uname in ["Darwin arm64\n", "Darwin aarch64\n"] {
+        let shell = FakeShell::new(move |command: &str| {
+            assert_eq!(command, "uname -sm");
+            ok(uname)
+        });
+        let machine = probe_machine(&shell).expect("macOS on arm64 is identified");
+        assert_eq!(
+            machine,
+            RemoteMachine {
+                os: "Darwin".to_owned(),
+                arch: "aarch64".to_owned(),
+            },
+            "{uname:?}"
+        );
+        assert_eq!(shell.commands(), ["uname -sm"], "{uname:?}");
+    }
+}
+
+#[test]
+fn macos_on_x86_64_is_refused_as_not_supported_and_runs_no_second_probe() {
+    let shell = FakeShell::new(|command: &str| {
+        if command == "uname -sm" {
+            ok("Darwin x86_64\n")
+        } else {
+            healthy(command)
+        }
+    });
+    let error = probe_machine(&shell).expect_err("macOS on x86_64 is refused");
+    assert!(
+        matches!(error, BootstrapError::UnsupportedSystem(_)),
+        "{error}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("x86_64") && text.contains("not supported"),
+        "{text}"
+    );
+    assert!(text.contains("no x86_64 build"), "{text}");
+    assert_eq!(shell.commands(), ["uname -sm"]);
+}
+
+#[test]
+fn an_unidentified_host_is_refused_with_both_probe_replies() {
+    let shell = FakeShell::new(|command: &str| {
+        if command == "uname -sm" {
+            ok("FreeBSD amd64\n")
+        } else {
+            ok("Microsoft Windows NT 10.0.26300.0\n")
+        }
+    });
+    let error = probe_machine(&shell).expect_err("FreeBSD is refused");
+    assert!(
+        matches!(error, BootstrapError::UnsupportedSystem(_)),
+        "{error}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("FreeBSD amd64"), "{text}");
+    assert!(text.contains("Microsoft Windows NT 10.0.26300.0"), "{text}");
+    assert_eq!(shell.commands(), ["uname -sm", POWERSHELL_PROBE]);
+}
+
+#[test]
+fn a_host_without_uname_is_still_asked_with_powershell() {
+    let shell = FakeShell::new(|command: &str| {
+        if command == "uname -sm" {
+            fail(
+                1,
+                "'uname' is not recognized as an internal or external command",
+            )
+        } else {
+            ok("Microsoft Windows NT 10.0.26300.0\n")
+        }
+    });
+    let text = probe_machine(&shell)
+        .expect_err("Windows is not a MassOrca host yet")
+        .to_string();
+    assert!(text.contains("is not recognized"), "{text}");
+    assert!(text.contains("Microsoft Windows NT"), "{text}");
+    assert_eq!(shell.commands(), ["uname -sm", POWERSHELL_PROBE]);
+}
+
+#[test]
+fn macos_on_arm64_is_refused_before_anything_is_uploaded() {
+    let dir = TempDir::new().expect("temp dir");
+    let binary = binary_in(&dir, &macho(CPU_TYPE_ARM64, MH_EXECUTE));
+    let shell = FakeShell::new(|command: &str| {
+        if command == "uname -sm" {
+            ok("Darwin arm64\n")
+        } else {
+            healthy(command)
+        }
+    });
+    let (result, _) = run(&shell, &plan(binary));
+    let message = match &result {
+        Err(BootstrapError::UnsupportedSystem(message)) => message.clone(),
+        other => panic!("macOS is refused until its service install exists: {other:?}"),
+    };
+    assert!(
+        message.contains("macOS") && message.contains("darwin-aarch64"),
+        "{message}"
+    );
+    assert_eq!(
+        shell.commands(),
+        ["uname -sm"],
+        "nothing may change on a macOS host yet"
+    );
+}
+
+#[test]
+fn a_program_that_is_not_an_arm64_macho_executable_is_refused_on_macos_before_upload() {
+    let mut fat = macho(CPU_TYPE_ARM64, MH_EXECUTE);
+    fat[..4].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]); // a universal (fat) file
+    let cases = [
+        ("an x86_64 program", macho(CPU_TYPE_X86_64, MH_EXECUTE)),
+        (
+            "an object file, not an executable",
+            macho(CPU_TYPE_ARM64, MH_OBJECT),
+        ),
+        ("a universal (fat) file", fat),
+        ("an ELF program", elf(EM_AARCH64)),
+        ("a shell script", b"#!/bin/sh\necho hello\n".to_vec()),
+    ];
+    for (case, bytes) in cases {
+        let dir = TempDir::new().expect("temp dir");
+        let shell = FakeShell::new(|command: &str| {
+            if command == "uname -sm" {
+                ok("Darwin arm64\n")
+            } else {
+                healthy(command)
+            }
+        });
+        let (result, _) = run(&shell, &plan(binary_in(&dir, &bytes)));
+        assert!(
+            matches!(result, Err(BootstrapError::BinaryMismatch(_))),
+            "{case}: {result:?}"
+        );
+        assert_eq!(
+            shell.commands(),
+            ["uname -sm"],
+            "{case}: nothing may change on the host"
+        );
+    }
+}
+
+#[test]
+fn a_macos_target_is_named_for_its_release_program() {
+    assert_eq!(HostTarget::DarwinAarch64.name(), "darwin-aarch64");
+    assert_eq!(HostTarget::DarwinAarch64.os(), "Darwin");
+    assert_eq!(HostTarget::DarwinAarch64.arch(), "aarch64");
+    assert_eq!(HostTarget::LinuxX86_64.name(), "linux-x86_64");
+    assert_eq!(HostTarget::LinuxAarch64.name(), "linux-aarch64");
 }
