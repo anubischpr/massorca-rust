@@ -7,7 +7,7 @@ pub(super) mod commands;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -204,7 +204,7 @@ fn still_there(workspaces: &Workspaces, id: &str, repository: &Repository) -> bo
     workspaces.show_workspace(id).is_ok_and(|workspace| {
         workspace.state != WorkspaceState::Removing
             && !workspace.missing
-            && PathBuf::from(&workspace.path) == repository.dir
+            && repository.dir.as_path() == Path::new(&workspace.path)
     })
 }
 
