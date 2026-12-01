@@ -522,6 +522,10 @@ pub const FILE_NOT_A_FILE: &str = "file.not_a_file";
 pub const FILE_NOT_A_DIRECTORY: &str = "file.not_a_directory";
 /// The host could not read a file or directory inside the workspace (decision 0136).
 pub const FILE_UNREADABLE: &str = "file.unreadable";
+/// `file.read_recorded` named a path the chat's journal does not record as written by one of its file-writing tools.
+pub const FILE_NOT_RECORDED: &str = "file.not_recorded";
+/// `file.read_recorded` named a path that is not an absolute local path: a relative, UNC or device spelling.
+pub const FILE_PATH_REFUSED: &str = "file.path_refused";
 /// No orchestration Run has the id given (decision 0190).
 pub const ORCHESTRATION_RUN_NOT_FOUND: &str = "orchestration.run_not_found";
 /// No task of an orchestration Run has the id given (decision 0190).
