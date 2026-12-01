@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::credentials;
 use crate::fast_mode;
 use massorca_core_store::{
     AgentSessionRow, RunExit, RunExitReason, RunMode, SessionDetails, SessionOrigin, Store,
@@ -62,6 +61,7 @@ mod archive;
 mod chat;
 mod delegation;
 mod fork;
+mod mode_ready;
 mod queue;
 mod settings;
 
@@ -857,13 +857,10 @@ impl Agents {
         let token = new_token();
         let new_ref = uuid::Uuid::new_v4().to_string();
         // The gate holds from the account's resolution until the run is registered, so a removal of the account sees it.
-        let gate = credentials::lock_homes();
-        let access = self.resolve_home(
-            &gate,
-            &decl,
-            &workspace.project_id,
-            params.account.as_deref(),
-        )?;
+        // A delegated usage refresh of the account is waited for, or stopped, first: the launch always wins (decision 0056,
+        // amendment of 2026-11-30).
+        let (gate, access) =
+            self.resolve_home_waiting(&decl, &workspace.project_id, params.account.as_deref())?;
         // Only at a session's start, under the homes gate: its exact folder is trusted in the account home's vendor
         // store (decision 0099, amended 2026-11-28). A store that cannot take it only loses the trust, with a note.
         let trust_note = crate::folder_trust::trust_folder(
@@ -917,6 +914,14 @@ impl Agents {
         self.inner.found_transcripts.clear();
         // The run is registered before its program starts, and the status lock is held until its row exists, so the
         // run's first hook report waits for both instead of being refused.
+        // A switch that waits for the run's readiness marker is typed by its own watch, which holds the run's input meanwhile.
+        let ready_pending = mode.ready_switch.is_some();
+        let ready_switch = mode.ready_switch.clone().map(|switch| {
+            (
+                mode.mode.permission_mode.clone().unwrap_or_default(),
+                switch,
+            )
+        });
         let mut live = lock(&self.inner.status);
         // A chat run reports through its journal, not hooks, and takes prompts on standard input (decision 0101).
         if !chat {
@@ -930,7 +935,7 @@ impl Agents {
                     pending_switch: mode.switch_at_idle.as_deref().map(PendingPrompt::new),
                     typed_since_report: false,
                     settle_until: None,
-                    switching: false,
+                    switching: ready_switch.is_some(),
                     delivering: false,
                     finished: false,
                     account: access.account.clone(),
@@ -1025,6 +1030,17 @@ impl Agents {
         drop(live);
         // Later starts need neither gate: a chat's first message is handed on outside them.
         drop((_gate, gate));
+        if let (Started::Terminal(terminal_id), Ok(_), Some((mode_id, switch))) =
+            (&started, &viewed, ready_switch)
+        {
+            self.spawn_ready_switch(
+                &session_id,
+                terminal_id,
+                mode_id,
+                switch,
+                decl.prompt.submit.clone(),
+            );
+        }
         let begun = match (&started, &viewed) {
             // Its journal opens, its output is read and its first prompt is sent only now that its row exists.
             (Started::Chat(chat_run), Ok(_)) => {
@@ -1035,6 +1051,10 @@ impl Agents {
         let mut session = match viewed.and_then(|session| begun.map(|()| session)) {
             Ok(session) => session,
             Err(mut error) => {
+                // The readiness watch was not started: its run keeps no switching mark (decision 0083, amended).
+                if ready_pending {
+                    self.end_switching(&session_id);
+                }
                 // A chat run whose start failed after its row exists is ended, so no program outlives the call; the
                 // error names the session it leaves, ended.
                 if let Started::Chat(chat_run) = &started {
@@ -1225,8 +1245,7 @@ impl Agents {
             !provided.is_empty() || parent_holds || row.holds_secrets || standing_env.holds_secrets;
         let token = new_token();
         // The gate holds from the account's resolution until the run is registered (see `start`).
-        let gate = credentials::lock_homes();
-        let access = self.resolve_home(&gate, &decl, &workspace.project_id, None)?;
+        let (gate, access) = self.resolve_home_waiting(&decl, &workspace.project_id, None)?;
         // What the session records is kept (decision 0168): the model and the effort it names, where the kind still takes
         // them. The fast mode is the one `agent.set_options` chose for it (decision 0171).
         let origin = self
@@ -1274,13 +1293,22 @@ impl Agents {
         // As in `start`: recorded before the program starts, settled once the row names the new terminal.
         mark_starting(&run_dir).inspect_err(|_| remove_dir(&run_dir))?;
         instructions::record_withheld(&run_dir, instructions_withheld.as_deref());
-        run_notes::record(&run_dir, &kept.notes);
+        // The notes of the resume and of the mode it left out (decision 0083, amended).
+        let mut notes = kept.notes.clone();
+        notes.extend(mode.notes.iter().cloned());
+        run_notes::record(&run_dir, &notes);
         fast_mode::record(&run_dir, fast.is_some());
         // The account this run uses, and the ref whose conversation its exit may show missing (decision 0160). The run
         // directory holds the earlier run's files, so it is kept on a failure here.
         resume_state::record_probe(&run_dir, &decl, Some(&agent_ref))?;
         resume_state::record_run_account(&run_dir, access.account.as_deref())?;
         self.inner.found_transcripts.clear();
+        let ready_switch = mode.ready_switch.clone().map(|switch| {
+            (
+                mode.mode.permission_mode.clone().unwrap_or_default(),
+                switch,
+            )
+        });
         // As in `start`: the run is registered under the status lock before its program starts, and the lock is held until
         // the row names the new terminal, so the run's first report waits instead of being refused.
         let mut live = lock(&self.inner.status);
@@ -1296,7 +1324,7 @@ impl Agents {
                     pending_switch: mode.switch_at_idle.as_deref().map(PendingPrompt::new),
                     typed_since_report: false,
                     settle_until: None,
-                    switching: false,
+                    switching: ready_switch.is_some(),
                     delivering: false,
                     finished: false,
                     account: access.account.clone(),
@@ -1362,6 +1390,17 @@ impl Agents {
             ));
         }
         clear_starting(&run_dir);
+        if let Started::Terminal(terminal_id) = &started
+            && let Some((mode_id, switch)) = ready_switch
+        {
+            self.spawn_ready_switch(
+                &row.id,
+                terminal_id,
+                mode_id,
+                switch,
+                decl.prompt.submit.clone(),
+            );
+        }
         // A session run again is in use again: its archive is cleared, so lists show it (decision 0163).
         self.store().set_agent_session_archived(&row.id, None)?;
         let fresh = self.reload(&row.id)?;
@@ -1769,7 +1808,9 @@ impl Agents {
             .live_switch
             .as_ref()
             .map(|switch| switch.text.clone());
-        let typed = {
+        // Typed now, or left to a watch that types it once the run's readiness marker shows on its visible screen
+        // (decision 0083, amended): a kind without an idle state never gets a switch typed into a run that may be busy.
+        let (typed, watched) = {
             let mut live = lock(&self.inner.status);
             let row = self.reload(&row.id)?;
             let session = self.view_with(&mut live, row)?;
@@ -1784,20 +1825,28 @@ impl Agents {
                     if let Some(refusal) = input_refusal(run, &session.id, state, false) {
                         return Err(refusal);
                     }
-                    if !run.prompt.has_status && !force {
-                        return Err(AgentError::new(
-                            codes::AGENT_MODE_UNAVAILABLE,
-                            format!(
-                                "kind {} reports no activity, so MassOrca cannot tell whether session {} is in the middle of a prompt, and typing {mode}'s switch now could land inside it; switch with force (agent mode --force) once you know the agent is waiting for input",
-                                decl.id, session.id
-                            ),
-                        ));
+                    if let Some(ready) = modes::watched_switch(&decl, declared)
+                        && !run.prompt.has_status
+                    {
+                        run.switching = true;
+                        (None, Some((terminal, ready, run.prompt.submit.clone())))
+                    } else {
+                        if !run.prompt.has_status && !force {
+                            return Err(AgentError::new(
+                                codes::AGENT_MODE_UNAVAILABLE,
+                                format!(
+                                    "kind {} reports no activity, so MassOrca cannot tell whether session {} is in the middle of a prompt, and typing {mode}'s switch now could land inside it; switch with force (agent mode --force) once you know the agent is waiting for input",
+                                    decl.id, session.id
+                                ),
+                            ));
+                        }
+                        run.switching = true;
+                        // A mode switch starts no turn, so no report answers it: it leaves the typed-since-report flag
+                        // alone, or the next prompt would wait for a report that never comes.
+                        let bytes =
+                            prompt::input_bytes(&text, PasteMode::Plain, &run.prompt.submit);
+                        (Some((terminal, bytes)), None)
                     }
-                    run.switching = true;
-                    // A mode switch starts no turn, so no report answers it: it leaves the typed-since-report flag
-                    // alone, or the next prompt would wait for a report that never comes.
-                    let bytes = prompt::input_bytes(&text, PasteMode::Plain, &run.prompt.submit);
-                    Some((terminal, bytes))
                 }
                 _ => {
                     modes::applies_at_resume(&decl, declared)?;
@@ -1825,9 +1874,17 @@ impl Agents {
         // switching until the write is done, whatever its outcome.
         let written =
             typed.map(|(terminal, bytes)| self.inner.config.terminals.input(&terminal, &bytes));
-        self.end_switching(&row.id);
-        // The switch is typed and the agent is as ready as it was: the queue may go on (decision 0084, D3).
-        self.drain_queue(&row.id);
+        match watched {
+            // The watch ends the run's switching mark and drains its queue itself, once the command is typed or stopped.
+            Some((terminal, ready, submit)) => {
+                self.spawn_ready_switch(&row.id, &terminal, mode.to_owned(), ready, submit);
+            }
+            None => {
+                self.end_switching(&row.id);
+                // The switch is typed and the agent is as ready as it was: the queue may go on (decision 0084, D3).
+                self.drain_queue(&row.id);
+            }
+        }
         let mut live = lock(&self.inner.status);
         if let Some(Err(error)) = written {
             return Err(match error {
@@ -2085,6 +2142,80 @@ impl Agents {
             if switching {
                 self.end_switching(session);
             }
+        }
+    }
+
+    /// Starts the watch of a switch that waits for its run's readiness marker (decision 0083, amended), on a thread of its
+    /// own: the run is marked as switching until the switch ends, so no other input is typed meanwhile.
+    fn spawn_ready_switch(
+        &self,
+        session: &str,
+        terminal: &str,
+        mode: String,
+        switch: modes::ReadySwitch,
+        submit: String,
+    ) {
+        let agents = self.clone();
+        let terminal = terminal.to_owned();
+        let owner = session.to_owned();
+        let spawned = thread::Builder::new()
+            .name("agent-ready-switch".to_owned())
+            .spawn(move || {
+                let bytes = prompt::input_bytes(&switch.text, PasteMode::Plain, &submit);
+                let outcome = mode_ready::switch_when_ready(
+                    &mode,
+                    &switch,
+                    &bytes,
+                    mode_ready::TIMING,
+                    // The visible rows only: text that scrolled off the screen is never a marker, a dialog or a draft.
+                    &mut || agents.inner.config.terminals.visible_text(&terminal).ok(),
+                    &mut |bytes| {
+                        agents
+                            .inner
+                            .config
+                            .terminals
+                            .input(&terminal, bytes)
+                            .is_ok()
+                    },
+                );
+                agents.finish_ready_switch(&owner, &mode, outcome);
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(session = %session, %error, "the live switch has no thread to be watched on");
+            self.end_switching(session);
+        }
+    }
+
+    /// Ends a watched switch: a confirmed mode is recorded as confirmed, a stopped one leaves a note on its run.
+    fn finish_ready_switch(&self, session: &str, mode: &str, outcome: mode_ready::Outcome) {
+        match outcome {
+            mode_ready::Outcome::Confirmed => self.confirm_mode(session, mode),
+            mode_ready::Outcome::Stopped(note) => {
+                tracing::warn!(session = %session, "a live mode switch was not confirmed");
+                run_notes::append(&paths::run_dir(self.profile_dir(), session), &note);
+            }
+            mode_ready::Outcome::Typed | mode_ready::Outcome::Gone => {}
+        }
+        self.end_switching(session);
+        self.drain_queue(session);
+    }
+
+    /// Records `mode` as the session's chosen mode, now confirmed by its line on the screen (decision 0083, amended).
+    fn confirm_mode(&self, session: &str, mode: &str) {
+        let confirmed = RunMode {
+            permission_mode: Some(mode.to_owned()),
+            source: Some(modes::SOURCE_CHOSEN.to_owned()),
+            confirmed: true,
+        };
+        if let Err(error) = self.store().set_agent_session_mode(session, &confirmed) {
+            tracing::warn!(session = %session, %error, "the confirmed mode could not be stored");
+            return;
+        }
+        let mut live = lock(&self.inner.status);
+        if let Ok(row) = self.reload(session)
+            && let Ok(view) = self.view_with(&mut live, row)
+        {
+            self.notify(Change::Updated(Box::new(view)));
         }
     }
 

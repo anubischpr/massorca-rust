@@ -3,7 +3,7 @@
 use massorca_protocol::methods::tasks::Task;
 use massorca_protocol::methods::teams::DelegationChild;
 
-/// `created task parse the header (id) in column Open`, or the verb the command used.
+/// `created task parse the header (id) in column To do`, or the verb the command used.
 pub fn task_line(task: &Task, verb: &str) -> String {
     format!(
         "{verb} task {} ({}) in column {}",

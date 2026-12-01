@@ -18,6 +18,11 @@ impl PlacementStore {
         Self { path }
     }
 
+    /// The record of the profile whose folder is `profile_dir`: `skills/placements.json` beside the skills it places.
+    pub fn in_profile(profile_dir: &Path) -> Self {
+        Self::new(profile_dir.join("skills").join("placements.json"))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

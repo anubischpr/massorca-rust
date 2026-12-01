@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use massorca_protocol::codes;
+use massorca_protocol::methods::agents::AgentSession;
 use massorca_protocol::methods::workspaces::Workspace;
 use serde_json::json;
 
@@ -298,9 +299,96 @@ pub(crate) fn refuse_run_bypass(
     }
 }
 
+/// The items of `items` that `run` may see, each by its workspace; `project_of` gives that workspace's project (decision
+/// 0191, G-d). It is the guard's predicate, so a list and the guard agree.
+pub fn in_run_scope<T>(
+    run: &RunIdentity,
+    items: Vec<T>,
+    workspace_of: impl Fn(&T) -> &str,
+    mut project_of: impl FnMut(&str) -> Result<Option<String>, AgentError>,
+) -> Result<Vec<T>, AgentError> {
+    let mut projects: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut kept = Vec::with_capacity(items.len());
+    for item in items {
+        let workspace = workspace_of(&item).to_owned();
+        if !projects.contains_key(&workspace) {
+            let project = project_of(&workspace)?;
+            projects.insert(workspace.clone(), project);
+        }
+        let project = projects.get(&workspace).and_then(|found| found.as_deref());
+        if run.permits(Some(&workspace), project) {
+            kept.push(item);
+        }
+    }
+    Ok(kept)
+}
+
+impl Agents {
+    /// The sessions the caller may see in a list or a watch (decision 0191, G-d): the owner sees all, and a run sees the
+    /// sessions whose workspace its scope permits, by the guard's own predicate.
+    pub fn visible_to_caller(
+        &self,
+        sessions: Vec<AgentSession>,
+    ) -> Result<Vec<AgentSession>, AgentError> {
+        let Some(run) = self.caller() else {
+            return Ok(sessions);
+        };
+        in_run_scope(
+            run,
+            sessions,
+            |session| session.workspace_id.as_str(),
+            |workspace| {
+                Ok(self
+                    .store()
+                    .get_workspace(workspace)?
+                    .map(|row| row.project_id))
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ws-1` and `ws-2` lie in `proj-1`, `ws-3` in `proj-2`; `ws-gone` has no row.
+    fn project_of(workspace: &str) -> Result<Option<String>, AgentError> {
+        Ok(match workspace {
+            "ws-1" | "ws-2" => Some("proj-1".to_owned()),
+            "ws-3" => Some("proj-2".to_owned()),
+            _ => None,
+        })
+    }
+
+    /// Sessions `s-1`..`s-3` in `ws-1`..`ws-3`, and `s-gone` in a workspace with no row.
+    fn sessions() -> Vec<(String, String)> {
+        [
+            ("s-1", "ws-1"),
+            ("s-2", "ws-2"),
+            ("s-3", "ws-3"),
+            ("s-gone", "ws-gone"),
+        ]
+        .map(|(session, workspace)| (session.to_owned(), workspace.to_owned()))
+        .into()
+    }
+
+    fn names(items: &[(String, String)]) -> Vec<&str> {
+        items.iter().map(|(session, _)| session.as_str()).collect()
+    }
+
+    #[test]
+    fn a_project_run_lists_only_the_sessions_of_its_project() {
+        let kept =
+            in_run_scope(&run(false), sessions(), |item| item.1.as_str(), project_of).unwrap();
+        assert_eq!(names(&kept), vec!["s-1", "s-2"]);
+    }
+
+    #[test]
+    fn a_workspace_only_run_lists_only_the_sessions_of_its_workspace() {
+        let kept =
+            in_run_scope(&run(true), sessions(), |item| item.1.as_str(), project_of).unwrap();
+        assert_eq!(names(&kept), vec!["s-1"]);
+    }
 
     fn run(workspace_only: bool) -> RunIdentity {
         RunIdentity {

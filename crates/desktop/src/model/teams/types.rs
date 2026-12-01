@@ -46,7 +46,7 @@ impl Column {
 
     pub fn title(self) -> &'static str {
         match self {
-            Column::Open => "Open",
+            Column::Open => "To do",
             Column::Running => "Running",
             Column::Waiting => "Waiting for you",
             Column::Done => "Done",
@@ -261,6 +261,12 @@ mod tests {
         };
         assert_eq!(address.masked(), "https://vps/hook/••••••");
         assert!(!address.masked().contains(&address.token));
+    }
+
+    #[test]
+    fn the_board_columns_carry_the_owner_names() {
+        let titles = Column::ALL.map(Column::title);
+        assert_eq!(titles, ["To do", "Running", "Waiting for you", "Done"]);
     }
 }
 

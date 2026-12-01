@@ -22,6 +22,7 @@ fn the_method_capability_and_code_names_are_stable() {
     assert_eq!(codes::SKILL_NOT_FOUND, "skill.not_found");
     assert_eq!(codes::SKILL_NOT_PLACEABLE, "skill.not_placeable");
     assert_eq!(codes::SKILL_RECORD_INVALID, "skill.record_invalid");
+    assert_eq!(codes::SKILL_PLACEMENT_BUSY, "skill.placement_busy");
 }
 
 #[test]
