@@ -13,17 +13,20 @@ use std::time::{Duration, Instant};
 use massorca_process::command;
 
 use super::bundled::{
-    BundledState, bundled_staging, bundled_status, find_bundled, refresh_bundled,
+    BundledState, bundled_staging, bundled_status, bundled_statuses, find_bundled, refresh_bundled,
     set_command_reference,
 };
 use super::placement::{
-    managed_placements, place_skill_in, place_skill_with, recover_placements, unplace_skill_in,
+    managed_placements, place_skill_in, place_skill_with, place_skill_with_in, recover_placements,
+    unplace_skill_in,
 };
 use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
 use super::placement_journal::{CHECKPOINT, journal_path};
 use super::placement_lock;
-use super::placement_model::{LinkMode, PlacementReport, PlacementScope, PlacementStore};
+use super::placement_model::{
+    LinkMode, Outcome, PlacementReport, PlacementScope, PlacementStore, Topology,
+};
 use super::placement_tree::tree_digest;
 
 /// The command reference the tests render the bundled skill with; the child process sets the same one.
@@ -536,6 +539,181 @@ fn an_unplace_killed_between_two_agents_is_finished_after_recovery() {
             .is_empty()
     );
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+}
+
+#[test]
+fn a_crash_after_the_canonical_copy_moves_into_place_is_undone_by_recovery() {
+    let fixture = Fixture::new(SKILL);
+    let agents = [PlacementAgent::Claude, PlacementAgent::Cursor];
+    crash_at(&fixture.store, "moved:canonical", || {
+        let _ = place_skill_with(
+            &fixture.home,
+            &fixture.store,
+            &fixture.source,
+            &agents,
+            LinkMode::Unavailable,
+        );
+    });
+    assert!(
+        fixture.canonical().exists(),
+        "the canonical copy was moved into place"
+    );
+
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
+
+    assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+    assert!(
+        !journal_path(&fixture.store).exists(),
+        "the journal is gone"
+    );
+    fixture
+        .place(&agents)
+        .expect("the next placement is not blocked");
+}
+
+#[test]
+fn a_crash_after_an_agent_link_moves_into_place_is_undone_by_recovery() {
+    let fixture = Fixture::new(SKILL);
+    let agents = [PlacementAgent::Claude, PlacementAgent::Cursor];
+    crash_at(&fixture.store, "moved:claude", || {
+        let _ = fixture.place(&agents);
+    });
+    assert!(
+        fixture
+            .agent_folder(PlacementAgent::Claude)
+            .symlink_metadata()
+            .is_ok(),
+        "the link was moved into place"
+    );
+
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
+
+    assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+    assert!(
+        !journal_path(&fixture.store).exists(),
+        "the journal is gone"
+    );
+    let report = fixture
+        .place(&agents)
+        .expect("the next placement is not blocked");
+    let claude = report
+        .agents
+        .iter()
+        .find(|row| row.agent == PlacementAgent::Claude)
+        .expect("Claude's row");
+    assert_eq!(claude.outcome, Outcome::Placed(Topology::Alias));
+}
+
+#[test]
+fn a_crash_after_an_agent_copy_moves_into_place_is_undone_by_recovery() {
+    let fixture = Fixture::new(SKILL);
+    let agents = [PlacementAgent::Claude, PlacementAgent::Cursor];
+    crash_at(&fixture.store, "moved:claude", || {
+        let _ = place_skill_with(
+            &fixture.home,
+            &fixture.store,
+            &fixture.source,
+            &agents,
+            LinkMode::Unavailable,
+        );
+    });
+    assert!(
+        fixture.agent_folder(PlacementAgent::Claude).exists(),
+        "the copy was moved into place"
+    );
+
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
+
+    assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+    assert!(
+        !journal_path(&fixture.store).exists(),
+        "the journal is gone"
+    );
+    let report = place_skill_with(
+        &fixture.home,
+        &fixture.store,
+        &fixture.source,
+        &agents,
+        LinkMode::Unavailable,
+    )
+    .expect("the next placement is not blocked");
+    let claude = report
+        .agents
+        .iter()
+        .find(|row| row.agent == PlacementAgent::Claude)
+        .expect("Claude's row");
+    assert_eq!(claude.outcome, Outcome::Placed(Topology::Copy));
+}
+
+/// A write in the workspace `project-one` stopped mid-copy, leaving its journal for the store.
+fn crashed_workspace_place(fixture: &Fixture) -> PathBuf {
+    let workspace = fixture.temp.path().join("workspace");
+    let scope = PlacementScope::Workspace("project-one".to_owned());
+    crash_at(&fixture.store, "copy", || {
+        let _ = place_skill_with_in(
+            &workspace,
+            &scope,
+            &fixture.store,
+            &fixture.source,
+            &[PlacementAgent::Claude],
+            LinkMode::Unavailable,
+        );
+    });
+    workspace
+}
+
+#[test]
+fn a_workspace_journal_does_not_block_global_reads_or_startup_recovery() {
+    set_command_reference(REFERENCE);
+    let fixture = Fixture::new(SKILL);
+    crashed_workspace_place(&fixture);
+
+    assert!(
+        managed_placements(&fixture.home, &fixture.store)
+            .expect("the global list reads")
+            .is_empty()
+    );
+    bundled_statuses(&fixture.home, &fixture.store).expect("the bundled list reads");
+    recover_placements(&fixture.home, &fixture.store).expect("startup recovery skips it");
+    assert!(
+        journal_path(&fixture.store).exists(),
+        "the workspace's journal is kept for its own scope"
+    );
+}
+
+#[test]
+fn a_global_write_waits_for_a_workspace_journal_and_its_own_scope_recovers_it() {
+    let fixture = Fixture::new(SKILL);
+    let workspace = crashed_workspace_place(&fixture);
+    let scope = PlacementScope::Workspace("project-one".to_owned());
+
+    let refused = fixture.place(&[PlacementAgent::Cursor]);
+
+    assert!(
+        matches!(refused, Err(PlacementError::InvalidRecord(_))),
+        "{refused:?}"
+    );
+    assert!(
+        journal_path(&fixture.store).exists(),
+        "the refused write left the journal alone"
+    );
+
+    place_skill_with_in(
+        &workspace,
+        &scope,
+        &fixture.store,
+        &fixture.source,
+        &[PlacementAgent::Claude],
+        LinkMode::Unavailable,
+    )
+    .expect("the workspace's own write recovers its journal");
+    assert!(
+        !journal_path(&fixture.store).exists(),
+        "the journal is gone"
+    );
+    fixture
+        .place(&[PlacementAgent::Cursor])
+        .expect("the global write runs once the journal is gone");
 }
 
 /// Writes `journal` as the leftover journal of the store, as a crash or a tampered file would leave it.

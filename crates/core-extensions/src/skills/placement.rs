@@ -20,7 +20,8 @@ use super::placement_model::{
 };
 use super::placement_record::load;
 use super::placement_tree::{
-    identity_of, is_link, is_plain_folder, place_copy, staging_name, sweep_staging, tree_digest,
+    identity_of, is_link, is_plain_folder, move_into_place, stage_copy, staging_name,
+    sweep_staging, tree_digest,
 };
 
 /// What placing `source` in the global folders would do, and the refusals that would stop it. Writes nothing.
@@ -182,7 +183,12 @@ fn place_steps(
 ) -> Result<Vec<AgentOutcome>, PlacementError> {
     if let Some(staging) = &prepared.canonical_staging {
         checkpoint("canonical");
-        let identity = place_copy(source, &prepared.canonical, staging)?;
+        let staged = staged_beside(&prepared.canonical, staging);
+        let identity = stage_copy(source, &staged)?;
+        // Why: the identity is journaled before the move, so a crash after the move is undone by it, never left behind.
+        tx.record_created(None, "canonical".to_owned(), identity)?;
+        move_into_place(&staged, &prepared.canonical)?;
+        checkpoint("moved:canonical");
         if tree_digest(&prepared.canonical).ok().as_deref() != Some(prepared.digest.as_str()) {
             // Why: the copy is ours and does not match the skill, so it is removed through a tombstone, never half-deleted.
             tx.discard_created(None, &prepared.canonical, identity)?;
@@ -192,7 +198,6 @@ fn place_steps(
                 source: io::Error::from(io::ErrorKind::InvalidData),
             });
         }
-        tx.record_created(None, "canonical".to_owned(), identity)?;
     }
     let mut rows = Vec::with_capacity(prepared.slots.len());
     for slot in &prepared.slots {
@@ -628,8 +633,8 @@ fn agent_plan(
     }
 }
 
-/// Places one missing folder: an alias when links are preferred and the filesystem takes one, else a copy that must match
-/// the source's digest before it counts. Each object it creates is recorded with its identity before the next change.
+/// Places one missing folder: a link when links are preferred and the filesystem takes one, else a copy that must match the
+/// source's digest before it counts. Each object is journaled with its identity before it is moved into place.
 fn place_one(
     tx: &mut Transaction<'_>,
     prepared: &Prepared,
@@ -642,24 +647,31 @@ fn place_one(
     let owner = agent.id();
     let step = format!("agent:{owner}");
     checkpoint(&step);
+    let staged = staged_beside(path, staging);
     if links == LinkMode::Prefer {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if create_link(&prepared.canonical, path).is_ok() {
-            tx.record_created(Some(owner), step, identity_of(path))?;
-            return Ok(Outcome::Placed(Topology::Alias));
+        if create_link(&prepared.canonical, &staged).is_ok() {
+            tx.record_created(Some(owner), step.clone(), identity_of(&staged))?;
+            if move_link_into_place(&staged, path).is_ok() {
+                checkpoint(&format!("moved:{owner}"));
+                return Ok(Outcome::Placed(Topology::Alias));
+            }
         }
     }
-    match place_copy(source, path, staging) {
-        Ok(identity) if tree_digest(path).ok().as_deref() == Some(prepared.digest.as_str()) => {
-            tx.record_created(Some(owner), step, identity)?;
-            Ok(Outcome::Placed(Topology::Copy))
-        }
+    match stage_copy(source, &staged) {
         Ok(identity) => {
+            tx.record_created(Some(owner), step.clone(), identity)?;
+            if move_into_place(&staged, path).is_err() {
+                return Ok(Outcome::Skipped(SkipCause::CopyFailed));
+            }
+            checkpoint(&format!("moved:{owner}"));
+            if tree_digest(path).ok().as_deref() == Some(prepared.digest.as_str()) {
+                return Ok(Outcome::Placed(Topology::Copy));
+            }
             // Why: the copy is ours and does not match the skill, so it is removed through a tombstone.
             tx.discard_created(Some(owner), path, identity)?;
-            tx.complete(step)?;
             Ok(Outcome::Skipped(SkipCause::CopyFailed))
         }
         Err(_) => {
@@ -667,6 +679,24 @@ fn place_one(
             Ok(Outcome::Skipped(SkipCause::CopyFailed))
         }
     }
+}
+
+/// The name a folder or link is staged under beside `path`, before it is moved into place.
+fn staged_beside(path: &Path, staging: &str) -> PathBuf {
+    path.parent().unwrap_or(Path::new(".")).join(staging)
+}
+
+/// Renames a staged link into place. A target that exists is never replaced; a failed move removes the staged link.
+fn move_link_into_place(staged: &Path, path: &Path) -> io::Result<()> {
+    let moved = if fs::symlink_metadata(path).is_ok() {
+        Err(io::Error::from(io::ErrorKind::AlreadyExists))
+    } else {
+        fs::rename(staged, path)
+    };
+    if moved.is_err() {
+        let _ = remove_link(staged);
+    }
+    moved
 }
 
 fn placed_topology(outcome: &Outcome) -> Option<Topology> {

@@ -1,16 +1,19 @@
-//! `project.add`, `project.list`, `project.show`, `project.inspect`, `project.remove` and `project.set_base` (capability `projects/1`), `project.update` (capability `project-update/1`, with `project-icon-color/1` for a Lucide icon's colour and `project-icon-refresh/1` for `refresh_icon`) and `project.init_git` (capability `project-init-git/1`), over the workspace domain.
+//! `project.add`, `project.list`, `project.show`, `project.inspect`, `project.remove` and `project.set_base` (capability `projects/1`), `project.update` (capability `project-update/1`, with `project-icon-color/1` for a Lucide icon's colour and `project-icon-refresh/1` for `refresh_icon`) `project.init_git` (capability `project-init-git/1`) and `project.clone` (capability `project-clone/1`), over the workspace domain.
 
 pub(super) mod commands;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use massorca_core_git::CLONE_TIMEOUT;
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::methods::events::{
     TOPIC_PROJECT_ADDED, TOPIC_PROJECT_CHANGED, TOPIC_PROJECT_REMOVED, TOPIC_WORKSPACE_REMOVED,
 };
 use massorca_protocol::methods::projects::{
-    self, Project, ProjectAddParams, ProjectInspectParams, ProjectInspection, ProjectList,
-    ProjectRef, ProjectRemoveParams, ProjectSetBaseParams, ProjectUpdateParams,
+    self, Project, ProjectAddParams, ProjectCloneParams, ProjectInspectParams, ProjectInspection,
+    ProjectKind, ProjectList, ProjectRef, ProjectRemoveParams, ProjectSetBaseParams,
+    ProjectUpdateParams,
 };
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::{Workspace, WorkspaceState};
@@ -20,6 +23,7 @@ use crate::context::{AppState, Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::features::NoParams;
 use crate::features::config::{PROJECTS_FETCH_OWNER_AVATAR, workspace_layout};
+use crate::features::git::{git_runner, remote_error};
 use crate::features::workspace_domain::{
     blocking, core_setting, for_mutation, publish, publish_in, shared,
 };
@@ -100,6 +104,16 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             capabilities::PROJECT_INIT_GIT,
             Permission::Workspace,
             init_git,
+        )?,
+        registries
+            .capabilities
+            .register(capabilities::PROJECT_CLONE, Owner::Core)?,
+        registries.methods.register(
+            Owner::Core,
+            projects::CLONE,
+            capabilities::PROJECT_CLONE,
+            Permission::Workspace,
+            clone,
         )?,
     ])
 }
@@ -264,4 +278,67 @@ async fn init_git(ctx: RequestCtx, params: ProjectRef) -> Result<Project, ErrorB
     let project = blocking(move || domain.init_project_git(&params.project)).await?;
     publish(&ctx, TOPIC_PROJECT_CHANGED, &project.id);
     Ok(project)
+}
+
+/// Clones `url` into a new folder on the host, then registers it as `project.add` does (decision 0201). The request
+/// waits for the clone, up to its ten-minute limit.
+async fn clone(ctx: RequestCtx, params: ProjectCloneParams) -> Result<Project, ErrorBody> {
+    let dest = PathBuf::from(&params.path);
+    if !dest.is_absolute() {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            format!(
+                "the clone destination must be an absolute path: {}",
+                params.path
+            ),
+        ));
+    }
+    let layout = workspace_layout(&ctx).await?;
+    let domain = Arc::new(for_mutation(&ctx).await?.with_layout(layout));
+    // A clone can take minutes, so what `project.add` would refuse is refused first.
+    if let Some(name) = params.name.clone().or_else(|| folder_name(&dest)) {
+        let checks = Arc::clone(&domain);
+        let icon = params.icon.clone();
+        let root = params.workspaces_root.clone();
+        blocking(move || checks.check_new_project(&name, icon.as_ref(), root.as_deref())).await?;
+    }
+    let git = git_runner(&ctx);
+    let url = params.url.clone();
+    let target = dest.clone();
+    tokio::task::spawn_blocking(move || git.clone_repository(&url, &target, CLONE_TIMEOUT))
+        .await
+        .map_err(|error| {
+            ErrorBody::new(codes::INTERNAL, format!("the clone task failed: {error}"))
+        })?
+        .map_err(remote_error)?;
+    let add = ProjectAddParams {
+        path: params.path,
+        name: params.name,
+        kind: Some(ProjectKind::Git),
+        workspaces_root: params.workspaces_root,
+        icon: params.icon,
+    };
+    let project = blocking(move || domain.add_project(add))
+        .await
+        .map_err(|error| kept_clone(error, &dest))?;
+    publish(&ctx, TOPIC_PROJECT_ADDED, &project.id);
+    fill_avatar_in_background(Arc::clone(&ctx.state), project.id.clone());
+    Ok(project)
+}
+
+/// The name `project.add` gives a folder: its last component.
+fn folder_name(dest: &Path) -> Option<String> {
+    dest.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+}
+
+/// A refused registration after a finished clone: the clone stays, so the caller can add it once the cause is fixed.
+fn kept_clone(error: ErrorBody, dest: &Path) -> ErrorBody {
+    let message = format!(
+        "{}; the clone stays at {}, add it with project.add",
+        error.message,
+        dest.display()
+    );
+    ErrorBody { message, ..error }
 }

@@ -1,14 +1,16 @@
-//! `massorca project add|list|show|inspect|rm|set-base|update|init-git|trust-scripts`: registering, unregistering, inspecting and setting the base of projects, initialising git in folder projects, and trusting their `orca.yaml` scripts, through the service.
+//! `massorca project add|clone|list|show|inspect|rm|set-base|update|init-git|trust-scripts`: registering, cloning, unregistering, inspecting and setting the base of projects, initialising git in folder projects, and trusting their `orca.yaml` scripts, through the service.
 
 use massorca_protocol::methods::projects::{
-    self, Project, ProjectAddParams, ProjectInspectParams, ProjectInspection, ProjectKind,
-    ProjectRef, ProjectRemoveParams, ProjectScript, ProjectScripts, ProjectScriptsParams,
-    ProjectSetBaseParams, ProjectTrustScriptParams, ProjectUpdateParams,
+    self, Project, ProjectAddParams, ProjectCloneParams, ProjectInspectParams, ProjectInspection,
+    ProjectKind, ProjectRef, ProjectRemoveParams, ProjectScript, ProjectScripts,
+    ProjectScriptsParams, ProjectSetBaseParams, ProjectTrustScriptParams, ProjectUpdateParams,
 };
 use massorca_protocol::methods::workspaces::WorkspaceListParams;
 use massorca_protocol::{capabilities, codes};
 
-use crate::args::{ProjectAddArgs, ProjectCommand};
+use std::path::PathBuf;
+
+use crate::args::{ProjectAddArgs, ProjectCloneArgs, ProjectCommand};
 use crate::connect::connect;
 use crate::cwd_path::PathRules;
 use crate::error::{CliError, exit};
@@ -34,6 +36,16 @@ pub async fn execute(
                 output.progress(&workspace_text::plain_folder_warning(&project.path));
             }
             let mut lines = vec![workspace_text::project_line(&project, "added")];
+            if project.icon.is_some() {
+                lines.push(workspace_text::project_icon_line(&project));
+            }
+            output.success(&project, &lines);
+        }
+        ProjectCommand::Clone(args) => {
+            let params = clone_params(args, paths)?;
+            output.progress(&format!("cloning into {}", params.path));
+            let project = client.project_clone(&params).await?;
+            let mut lines = vec![workspace_text::project_line(&project, "cloned")];
             if project.icon.is_some() {
                 lines.push(workspace_text::project_icon_line(&project));
             }
@@ -292,4 +304,75 @@ fn add_params(args: ProjectAddArgs, paths: PathRules) -> Result<ProjectAddParams
         kind,
         workspaces_root,
     })
+}
+
+/// The protocol params for `project clone`: the folder defaults to the repository's name, made absolute here.
+fn clone_params(args: ProjectCloneArgs, paths: PathRules) -> Result<ProjectCloneParams, CliError> {
+    let dir = match args.dir {
+        Some(dir) => dir,
+        None if paths.is_remote() => {
+            return Err(CliError::new(
+                "usage.invalid_path",
+                "give the folder to clone into as an absolute path on the remote host",
+                exit::USAGE,
+            ));
+        }
+        None => PathBuf::from(repository_folder(&args.url).ok_or_else(|| {
+            CliError::new(
+                "usage.invalid_path",
+                format!(
+                    "no folder name in {:?}; give the folder to clone into",
+                    args.url
+                ),
+                exit::USAGE,
+            )
+        })?),
+    };
+    let workspaces_root = args
+        .workspaces_root
+        .as_deref()
+        .map(|path| paths.path(path))
+        .transpose()?;
+    let icon = args
+        .icon
+        .as_deref()
+        .map(|spec| project_icon::parse(spec, &paths))
+        .transpose()?;
+    Ok(ProjectCloneParams {
+        url: args.url,
+        path: paths.path(&dir)?,
+        name: args.name,
+        workspaces_root,
+        icon,
+    })
+}
+
+/// The URL's last path segment without `.git`, as `git clone` names its folder; `None` when there is none.
+fn repository_folder(url: &str) -> Option<String> {
+    let trimmed = url.trim_end_matches(['/', '\\']);
+    let last = trimmed.rsplit(['/', '\\', ':']).next()?;
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    (!name.is_empty() && name != "." && name != "..").then(|| name.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::repository_folder;
+
+    #[test]
+    fn the_folder_is_the_last_segment_of_the_url_without_git() {
+        for (url, folder) in [
+            ("https://git.example.invalid/acme/app.git", Some("app")),
+            ("https://git.example.invalid/acme/app/", Some("app")),
+            ("git@git.example.invalid:acme/tool.git", Some("tool")),
+            ("git@git.example.invalid:tool", Some("tool")),
+            ("file:///srv/repos/lib.git", Some("lib")),
+            ("C:\\repos\\win.git", Some("win")),
+            ("https://git.example.invalid/", Some("git.example.invalid")),
+            ("/srv/.git", None),
+            ("..", None),
+        ] {
+            assert_eq!(repository_folder(url).as_deref(), folder, "{url}");
+        }
+    }
 }
