@@ -267,8 +267,10 @@ Named gaps, each a follow-up row:
 - G-k Names inside a run's own scope. A run may rename the workspaces of its project, and the bots, routines and team
   projects of a team whose every place is in its scope, and that team itself, so it can swap two names there and an
   owner's later command or room line reaches the other one. Each such target runs in the run's scope, so nothing
-  starts outside it. A run may also remove a team project or a routine of any team (open, they start nothing), which
-  makes the owner's name unknown: the line is refused, never redirected.
+  starts outside it. A run removes a team project only where it runs in the run's scope (its linked project, else its
+  team's folder), as `team.project_update` (D3: removal acts only inside the run's scope; the coordinator's decision,
+  listed for the owner). It may still remove a routine of any team (open, it starts nothing), which makes the owner's
+  name unknown: the line is refused, never redirected.
 
 ### Entities the owner addresses by name
 
@@ -279,7 +281,7 @@ point at something outside its scope.
 |---|---|---|---|---|
 | Team | `@team:Name` in a room line, matched without case; `--team NAME` (id, then exact name) | No | Only a team whose every place is in its scope | `team.create` refused; the router-visible fields (name, purpose) and `workspaces` check `require_team_in_scope`; a name the router reads as another team's (`team_route_key`: ignoring ASCII case and the quotes, dots and stars it trims) is refused, owner included (G-i) |
 | Bot | `@Name` in a room line; `--bot NAME` within its team | Only in a team in its scope | Only in a team in its scope | `team.bot_add`, `team.bot_update` by every place the team uses (G-c) |
-| Team project | `@project:Name` in a room line; `--project NAME` within its team | Only where it runs in its scope | Only where it runs in its scope, before and after | `team.project_add`, `team.project_update` by where it runs (G-c); `team.project_rm` is open and makes the name unknown |
+| Team project | `@project:Name` in a room line; `--project NAME` within its team | Only where it runs in its scope | Only where it runs in its scope, before and after | `team.project_add`, `team.project_update` and `team.project_rm` by where it runs (G-c, D3) |
 | File | `@file:path` inside a team project's folder | Not a record | Not a record | Resolved inside its project's folder; leaving it is `team.room_file_outside` |
 | Routine | `team routine ... NAME` within its team (id, then the first exact name) | Only in a team in its scope | Only in a team in its scope | `team.routine_add`, `team.routine_update` by every place the team uses; `team.routine_rm` is open and starts nothing |
 | Project | `--project NAME` (id, name or path; names are unique) | No (`project.add` is host-wide) | Only its own project | `project.update` is scoped by its project |

@@ -308,6 +308,10 @@ const HANDLER: &[(&str, &str)] = &[
         "the handler checks every place the team uses and the project it links",
     ),
     (
+        "team.project_rm",
+        "the handler checks where the project runs, as team.project_update (D3)",
+    ),
+    (
         "team.project_update",
         "the handler checks every place the team uses and the project it links",
     ),
@@ -422,7 +426,6 @@ const OPEN: &[(&str, &str)] = &[
         "team.message_send",
         "a message between bots of a delegation; it starts nothing",
     ),
-    ("team.project_rm", "a team record; it starts nothing"),
     (
         "team.room_answer",
         "answers a card in the room; a start it causes passes the agents core",
@@ -1005,6 +1008,7 @@ mod tests {
             "team.bot_rm",
             "team.bot_update",
             "team.project_add",
+            "team.project_rm",
             "team.project_update",
             "task.stop",
         ] {
