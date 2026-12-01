@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use massorca_client::{Client, ClientError, HostRecord, Hosts, SshInstall, Welcome};
-use massorca_core_remote::bootstrap::UNIT_NAME;
+use massorca_core_remote::bootstrap::{DEFAULT_REMOTE_DIR, SERVICE_LOG, UNIT_NAME};
 use massorca_net::Pin;
 use massorca_profile::Profile;
 use massorca_profile::local_socket_name;
@@ -58,12 +58,14 @@ pub struct SelfTestReport {
 }
 
 /// The command that prints the service log of an SSH-installed host, through the target and `ssh` options its install used.
+/// The remote command is one double-quoted word, so the local shell hands `||` to the host: journald on Linux, the log
+/// file of a macOS LaunchAgent otherwise (decision 0220).
 fn journal_command(install: &SshInstall) -> String {
     let mut words = vec!["ssh".to_owned()];
     words.extend(install.ssh_args.iter().cloned());
     words.push(install.ssh_target.clone());
     words.push(format!(
-        "journalctl --user -u {UNIT_NAME} -n 100 --no-pager"
+        "\"journalctl --user -u {UNIT_NAME} -n 100 --no-pager 2>/dev/null || tail -n 100 {DEFAULT_REMOTE_DIR}/{SERVICE_LOG}\""
     ));
     words.join(" ")
 }
@@ -318,7 +320,7 @@ async fn probe_port(addresses: Vec<SocketAddr>) -> Result<Check, Check> {
         Err(last) => Err(fail(
             "port",
             format!("nothing accepts connections at {}: {last}", shown.join(", ")),
-            "start or restart the service on the host so it listens on that address: `massorca service run --listen <address>` (on an SSH host, restart its systemd unit)".to_owned(),
+            "start or restart the service on the host so it listens on that address: `massorca service run --listen <address>` (on an SSH host, restart its service)".to_owned(),
         )),
     }
 }

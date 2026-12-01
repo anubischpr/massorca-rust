@@ -30,10 +30,13 @@ the install uses `gui/<uid>`.
   (exit 1) before anything is uploaded. The message says to log in at the desktop and that MassOrca does not install
   a system daemon.
 - **Install and upgrade.** Upload the program, write the property list, then, when
-  `launchctl print "gui/$(id -u)/dev.massorca.service"` shows the agent loaded, `launchctl bootout` it. Then
-  `launchctl bootstrap` and `launchctl kickstart -k`. The wait and the pairing offer are the Linux steps.
+  `launchctl print "gui/$(id -u)/dev.massorca.service"` shows the agent loaded, `launchctl bootout` it. The install then
+  probes until launchd reports the agent unloaded, for at most five seconds; if it is still loaded after that, the
+  install stops before loading the agent again. `launchctl bootstrap` loads it, and `RunAtLoad` starts it, so no
+  kickstart follows. The wait and the pairing offer are the Linux steps.
 - **Uninstall.** `host remove` with the SSH uninstall boots the agent out when it is loaded, removes the property list,
-  then removes `~/.massorca`. The host's OS is probed first, as the install does.
+  then removes `~/.massorca`. The host's OS is probed first, as the install does. `host remove --uninstall` now probes
+  `uname -sm` first on every host, so an unrecognised host is refused where it used to go through.
 - **x86_64 macOS stays refused.** There is no x86_64 build of the program.
 
 ## Consequences
@@ -42,8 +45,8 @@ the install uses `gui/<uid>`.
   until someone logs in. That is the price of not installing a root-owned daemon.
 - The agent sets no `PATH` of its own, so it gets the one launchd gives it. Programs outside that `PATH`, such as those
   under `/opt/homebrew/bin`, may not be found by the service. This is not checked on a Mac.
-- `host self-test` still names the `journalctl --user` command, which does not exist on a Mac. The log is
-  `~/.massorca/service.log`.
+- `host self-test` prints a log command that tries `journalctl --user` first and falls back to the last lines of
+  `~/.massorca/service.log`, which is the one that works on a Mac.
 - `service.log` grows without rotation.
 - The install path is covered by tests against a scripted shell and a fake ssh. No Mac has run it yet.
 
@@ -51,7 +54,9 @@ the install uses `gui/<uid>`.
 
 Not yet checked on a real Mac:
 
-- `launchctl bootstrap` and `kickstart -k` over SSH into `gui/<uid>`, with the owner logged in at the desktop.
+- `launchctl bootstrap` over SSH into `gui/<uid>`, with the owner logged in at the desktop, and that `RunAtLoad` starts
+  the agent without a kickstart.
+- How long launchd takes to unload the agent after `bootout`; the install allows five seconds.
 - That `launchctl print "gui/$(id -u)"` exits non-zero without a desktop session, and zero with one.
 - That launchd gives the agent's `/bin/sh` a `HOME`, which every path in the property list relies on.
 - The `PATH` the agent gets, and whether tools such as `git` resolve under it.

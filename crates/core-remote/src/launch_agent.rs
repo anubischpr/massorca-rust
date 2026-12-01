@@ -3,6 +3,8 @@
 
 use std::fmt::Write;
 
+use crate::bootstrap::{BootstrapError, SERVICE_LOG, remote_rest, validate_listen};
+
 /// The launchd label of the service; its property list is `<label>.plist` in `~/Library/LaunchAgents`.
 pub const LABEL: &str = "dev.massorca.service";
 
@@ -39,28 +41,26 @@ pub fn bootstrap_command() -> String {
     format!("launchctl bootstrap \"gui/$(id -u)\" \"{}\"", plist_file())
 }
 
-pub fn kickstart_command() -> String {
-    format!("launchctl kickstart -k \"gui/$(id -u)/{LABEL}\"")
-}
-
 pub fn remove_plist_command() -> String {
     format!("rm -f \"{}\"", plist_file())
 }
 
 /// The agent for the install directory `~/<rest>`, as the systemd unit is on Linux (decision 0045). The shell sets the
 /// service home and replaces itself with `massorca service run`, so launchd supervises massorca itself; standard error
-/// goes to `~/<rest>/service.log`, since launchd would otherwise discard it. The caller validates `rest` and `listen`:
-/// a listen address is letters, digits and `. : [ ] _ -`, so one single-quoted word.
-pub fn service_plist(rest: &str, listen: &[String]) -> String {
+/// goes to `~/<rest>/<SERVICE_LOG>`, since launchd would otherwise discard it. `rest` and each listen address are both
+/// written into the script, so they are checked here too, not only by the caller (decision 0220).
+pub fn service_plist(rest: &str, listen: &[String]) -> Result<String, BootstrapError> {
+    remote_rest(&format!("~/{rest}"))?;
     let mut arguments = String::new();
     for address in listen {
+        validate_listen(address)?;
         let _ = write!(arguments, " --listen '{address}'");
     }
     let script = format!(
         "export MASSORCA_HOME=\"$HOME/{rest}/home\"; \
-         exec \"$HOME/{rest}/bin/massorca\" service run{arguments} --log-stderr 2>>\"$HOME/{rest}/service.log\""
+         exec \"$HOME/{rest}/bin/massorca\" service run{arguments} --log-stderr 2>>\"$HOME/{rest}/{SERVICE_LOG}\""
     );
-    property_list(LABEL, &["/bin/sh", "-c", script.as_str()])
+    Ok(property_list(LABEL, &["/bin/sh", "-c", script.as_str()]))
 }
 
 /// A launchd property list that runs `program_arguments` at load and restarts it after a failed exit, five seconds
@@ -145,7 +145,7 @@ mod tests {
     #[test]
     fn the_service_runs_massorca_through_sh_with_its_home_and_listen_addresses() {
         let listen = ["tailscale".to_owned(), "[fd7a::1]:7347".to_owned()];
-        let plist = service_plist(".massorca", &listen);
+        let plist = service_plist(".massorca", &listen).expect("valid addresses");
         assert_eq!(
             strings(&plist),
             [
@@ -158,8 +158,27 @@ mod tests {
     }
 
     #[test]
+    fn a_listen_address_or_directory_that_would_not_validate_is_refused_before_the_script_is_written()
+     {
+        for address in ["0.0.0.0:7347; rm -rf ~", "a b", "$(id)"] {
+            let listen = [address.to_owned()];
+            assert!(
+                matches!(
+                    service_plist(".massorca", &listen),
+                    Err(BootstrapError::InvalidPlan(_))
+                ),
+                "{address}"
+            );
+        }
+        assert!(matches!(
+            service_plist("x\"; touch y", &[]),
+            Err(BootstrapError::InvalidPlan(_))
+        ));
+    }
+
+    #[test]
     fn the_agent_starts_at_load_and_restarts_after_a_failed_exit() {
-        let plist = service_plist(".massorca", &[]);
+        let plist = service_plist(".massorca", &[]).expect("no listen addresses");
         assert!(
             plist.contains("<key>RunAtLoad</key>\n\t<true/>\n"),
             "{plist}"

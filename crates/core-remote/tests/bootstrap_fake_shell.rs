@@ -1,6 +1,6 @@
 //! Bootstrap and uninstall against a scripted remote shell: order, payloads, redaction and errors (decision 0044).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::PathBuf;
 
@@ -663,23 +663,40 @@ const MAC_LOADED_PROBE: &str =
 const MAC_BOOTOUT: &str = r#"launchctl bootout "gui/$(id -u)/dev.massorca.service""#;
 const MAC_BOOTSTRAP: &str =
     r#"launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/dev.massorca.service.plist""#;
-const MAC_KICKSTART: &str = r#"launchctl kickstart -k "gui/$(id -u)/dev.massorca.service""#;
 const MAC_REMOVE_PLIST: &str = r#"rm -f "$HOME/Library/LaunchAgents/dev.massorca.service.plist""#;
 
-/// An arm64 Mac with a desktop session; its agent is loaded when `loaded` says so.
-fn healthy_mac(command: &str, loaded: bool) -> RemoteOutput {
-    if command == "uname -sm" {
-        ok("Darwin arm64\n")
-    } else if command == MAC_DESKTOP_PROBE {
-        ok("")
-    } else if command == MAC_LOADED_PROBE {
-        if loaded {
+/// An arm64 Mac with a desktop session and a LaunchAgent that is loaded when `loaded_at_start` says so. `bootout` unloads
+/// it only after `probes_after_bootout` more loaded probes, since launchd can take a moment to finish (decision 0220).
+fn mac_with_agent(
+    loaded_at_start: bool,
+    probes_after_bootout: u32,
+) -> impl Fn(&str) -> RemoteOutput {
+    let booted_out = Cell::new(false);
+    let probes_left = Cell::new(probes_after_bootout);
+    move |command: &str| {
+        if command == "uname -sm" {
+            ok("Darwin arm64\n")
+        } else if command == MAC_DESKTOP_PROBE {
             ok("")
+        } else if command == MAC_BOOTOUT {
+            booted_out.set(true);
+            ok("")
+        } else if command == MAC_LOADED_PROBE {
+            if !booted_out.get() {
+                if loaded_at_start {
+                    ok("")
+                } else {
+                    fail(113, "Could not find service")
+                }
+            } else if probes_left.get() > 0 {
+                probes_left.set(probes_left.get() - 1);
+                ok("")
+            } else {
+                fail(113, "Could not find service")
+            }
         } else {
-            fail(113, "Could not find service")
+            healthy(command)
         }
-    } else {
-        healthy(command)
     }
 }
 
@@ -687,12 +704,12 @@ fn healthy_mac(command: &str, loaded: bool) -> RemoteOutput {
 fn macos_install_loads_a_launch_agent_after_uploading_the_program() {
     let dir = TempDir::new().expect("temp dir");
     let bytes = macho(CPU_TYPE_ARM64, MH_EXECUTE);
-    let shell = FakeShell::new(|command: &str| healthy_mac(command, false));
+    let shell = FakeShell::new(mac_with_agent(false, 0));
     let (result, progress) = run(&shell, &plan(binary_in(&dir, &bytes)));
     let report = result.expect("the macOS install succeeds");
 
     let commands = shell.commands();
-    assert_eq!(commands.len(), 9, "{commands:#?}");
+    assert_eq!(commands.len(), 8, "{commands:#?}");
     assert_eq!(commands[0], "uname -sm");
     assert_eq!(commands[1], MAC_DESKTOP_PROBE);
     assert!(commands[2].starts_with(
@@ -704,9 +721,14 @@ fn macos_install_loads_a_launch_agent_after_uploading_the_program() {
     );
     assert_eq!(commands[4], MAC_LOADED_PROBE);
     assert_eq!(commands[5], MAC_BOOTSTRAP);
-    assert_eq!(commands[6], MAC_KICKSTART);
-    assert!(commands[7].contains("--no-autostart --json service status"));
-    assert!(commands[8].ends_with("--no-autostart --json pair offer --admin --ttl 120"));
+    assert!(commands[6].contains("--no-autostart --json service status"));
+    assert!(commands[7].ends_with("--no-autostart --json pair offer --admin --ttl 120"));
+    assert!(
+        commands
+            .iter()
+            .all(|command| !command.contains("kickstart")),
+        "RunAtLoad starts the agent, so no kickstart: {commands:#?}"
+    );
 
     assert_eq!(
         shell.stdin(2),
@@ -732,9 +754,9 @@ fn macos_install_loads_a_launch_agent_after_uploading_the_program() {
 }
 
 #[test]
-fn macos_upgrade_boots_out_the_loaded_agent_before_loading_it_again() {
+fn macos_upgrade_boots_out_the_loaded_agent_then_loads_it_again() {
     let dir = TempDir::new().expect("temp dir");
-    let shell = FakeShell::new(|command: &str| healthy_mac(command, true));
+    let shell = FakeShell::new(mac_with_agent(true, 0));
     let (result, _) = run(
         &shell,
         &plan(binary_in(&dir, &macho(CPU_TYPE_ARM64, MH_EXECUTE))),
@@ -745,18 +767,68 @@ fn macos_upgrade_boots_out_the_loaded_agent_before_loading_it_again() {
     assert_eq!(commands.len(), 10, "{commands:#?}");
     assert_eq!(commands[4], MAC_LOADED_PROBE);
     assert_eq!(commands[5], MAC_BOOTOUT);
-    assert_eq!(commands[6], MAC_BOOTSTRAP);
-    assert_eq!(commands[7], MAC_KICKSTART);
+    assert_eq!(commands[6], MAC_LOADED_PROBE, "launchd has unloaded it");
+    assert_eq!(commands[7], MAC_BOOTSTRAP);
+}
+
+#[test]
+fn macos_upgrade_waits_while_launchd_is_still_unloading_the_agent() {
+    let dir = TempDir::new().expect("temp dir");
+    let shell = FakeShell::new(mac_with_agent(true, 1));
+    let (result, _) = run(
+        &shell,
+        &plan(binary_in(&dir, &macho(CPU_TYPE_ARM64, MH_EXECUTE))),
+    );
+    result.expect("the upgrade succeeds once the agent is gone");
+
+    let commands = shell.commands();
+    assert_eq!(commands.len(), 11, "{commands:#?}");
+    assert_eq!(commands[5], MAC_BOOTOUT);
+    assert_eq!(commands[6], MAC_LOADED_PROBE, "still loaded once");
+    assert_eq!(commands[7], MAC_LOADED_PROBE, "then unloaded");
+    assert_eq!(commands[8], MAC_BOOTSTRAP, "loaded only after that");
+}
+
+#[test]
+fn macos_upgrade_stops_before_loading_the_agent_while_it_stays_loaded() {
+    let dir = TempDir::new().expect("temp dir");
+    let shell = FakeShell::new(mac_with_agent(true, 100));
+    let (result, _) = run(
+        &shell,
+        &plan(binary_in(&dir, &macho(CPU_TYPE_ARM64, MH_EXECUTE))),
+    );
+    match result {
+        Err(BootstrapError::Remote(message)) => {
+            assert!(
+                message.contains("stopping the service") && message.contains("still loaded"),
+                "{message}"
+            );
+        }
+        other => panic!("expected the agent to stay loaded, got {other:?}"),
+    }
+
+    let commands = shell.commands();
+    assert!(
+        !commands.iter().any(|command| command == MAC_BOOTSTRAP),
+        "{commands:#?}"
+    );
+    // One probe before bootout, then the first check and ten polls after it.
+    let loaded_probes = commands
+        .iter()
+        .filter(|command| *command == MAC_LOADED_PROBE)
+        .count();
+    assert_eq!(loaded_probes, 12, "{commands:#?}");
 }
 
 #[test]
 fn macos_without_a_desktop_session_is_refused_before_anything_changes() {
     let dir = TempDir::new().expect("temp dir");
-    let shell = FakeShell::new(|command: &str| {
+    let agent = mac_with_agent(false, 0);
+    let shell = FakeShell::new(move |command: &str| {
         if command == MAC_DESKTOP_PROBE {
             fail(113, "Could not find domain for gui/501")
         } else {
-            healthy_mac(command, false)
+            agent(command)
         }
     });
     let (result, _) = run(
@@ -789,7 +861,7 @@ fn macos_uninstall_boots_out_a_loaded_agent_and_removes_its_files() {
         ),
         (false, vec![MAC_LOADED_PROBE, MAC_REMOVE_PLIST, remove_home]),
     ] {
-        let shell = FakeShell::new(move |command: &str| healthy_mac(command, loaded));
+        let shell = FakeShell::new(mac_with_agent(loaded, 0));
         uninstall_service(&shell, DEFAULT_REMOTE_DIR, HostTarget::DarwinAarch64)
             .expect("uninstall succeeds");
         assert_eq!(shell.commands(), expected, "loaded: {loaded}");
@@ -831,12 +903,12 @@ fn macos_steps_never_use_the_user_domain_sudo_or_a_system_daemon() {
     let binary = binary_in(&dir, &macho(CPU_TYPE_ARM64, MH_EXECUTE));
     let mut sent = Vec::new();
     for loaded in [false, true] {
-        let shell = FakeShell::new(move |command: &str| healthy_mac(command, loaded));
+        let shell = FakeShell::new(mac_with_agent(loaded, 1));
         let (result, _) = run(&shell, &plan(binary.clone()));
         result.expect("the install succeeds");
         sent.extend(shell.commands());
     }
-    let shell = FakeShell::new(|command: &str| healthy_mac(command, true));
+    let shell = FakeShell::new(mac_with_agent(true, 0));
     uninstall_service(&shell, DEFAULT_REMOTE_DIR, HostTarget::DarwinAarch64)
         .expect("uninstall succeeds");
     sent.extend(shell.commands());

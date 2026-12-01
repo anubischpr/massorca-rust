@@ -10,8 +10,9 @@ use std::process::Stdio;
 use harness::{ChildGuard, Sandbox, eventually, single_document, with_json};
 use serde_json::Value;
 
-/// The log command for a host installed over SSH: the same unit the install wrote, read through the same target.
-const SSH_LOGS: &str = "ssh vps journalctl --user -u massorca.service -n 100 --no-pager";
+/// The log command for a host installed over SSH: the unit the install wrote, or the LaunchAgent's log file on a Mac, read
+/// through the same target as one remote command.
+const SSH_LOGS: &str = "ssh vps \"journalctl --user -u massorca.service -n 100 --no-pager 2>/dev/null || tail -n 100 ~/.massorca/service.log\"";
 const LOCAL_CHECKS: [&str; 5] = ["endpoint", "connect", "protocol", "service", "latency"];
 
 /// Marks paired host `name` of the `client` profile as installed over SSH at `target`, the way `host add-ssh` does.

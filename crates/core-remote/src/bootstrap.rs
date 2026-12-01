@@ -5,6 +5,7 @@ use std::fmt::Write;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 use thiserror::Error;
@@ -22,6 +23,9 @@ pub const DEFAULT_LISTEN: &str = "tailscale";
 
 /// The systemd user unit that runs the service on an SSH host; its logs are read with `journalctl --user -u` (REM-25).
 pub const UNIT_NAME: &str = "massorca.service";
+
+/// The service's log file in the install directory, which the macOS LaunchAgent writes (decision 0220).
+pub const SERVICE_LOG: &str = "service.log";
 
 /// The unit file as the host's shell expands it.
 fn unit_file() -> String {
@@ -276,7 +280,8 @@ fn install_systemd_unit(
     Ok(())
 }
 
-/// Writes the LaunchAgent, boots out the one already loaded, then loads and starts it (decision 0220).
+/// Writes the LaunchAgent, boots out the one already loaded and waits until launchd has unloaded it, then loads it. The
+/// agent starts at load, so no kickstart follows (decision 0220).
 fn install_launch_agent(
     shell: &dyn RemoteShell,
     rest: &str,
@@ -284,7 +289,7 @@ fn install_launch_agent(
     progress: &mut dyn FnMut(&str),
 ) -> Result<(), BootstrapError> {
     progress("Writing the LaunchAgent");
-    let plist = launch_agent::service_plist(rest, listen);
+    let plist = launch_agent::service_plist(rest, listen)?;
     checked(
         shell.run(&launch_agent::write_plist_command(), Some(plist.as_bytes()))?,
         "writing the LaunchAgent",
@@ -295,17 +300,37 @@ fn install_launch_agent(
             shell.run(&launch_agent::bootout_command(), None)?,
             "stopping the service",
         )?;
+        wait_until_unloaded(shell)?;
     }
     progress("Starting the service");
     checked(
         shell.run(&launch_agent::bootstrap_command(), None)?,
         "loading the LaunchAgent",
     )?;
-    checked(
-        shell.run(&launch_agent::kickstart_command(), None)?,
-        "starting the service",
-    )?;
     Ok(())
+}
+
+/// The loaded probe runs `UNLOAD_POLLS` more times after the first, `UNLOAD_POLL_INTERVAL` apart, so launchd has up to
+/// five seconds to unload the agent after `bootout` (decision 0220).
+const UNLOAD_POLLS: u32 = 10;
+const UNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Probes the agent until launchd has unloaded it. One still loaded at the limit stops the install before it is loaded
+/// again, since launchd can still hold the label after `bootout` returns.
+fn wait_until_unloaded(shell: &dyn RemoteShell) -> Result<(), BootstrapError> {
+    for poll in 0..=UNLOAD_POLLS {
+        if !is_loaded(shell)? {
+            return Ok(());
+        }
+        if poll < UNLOAD_POLLS {
+            std::thread::sleep(UNLOAD_POLL_INTERVAL);
+        }
+    }
+    let waited = UNLOAD_POLL_INTERVAL * UNLOAD_POLLS;
+    Err(BootstrapError::Remote(format!(
+        "stopping the service failed: the LaunchAgent is still loaded {} seconds after launchctl bootout, so the install stopped before loading it again",
+        waited.as_secs()
+    )))
 }
 
 /// Refuses a macOS host whose user has no desktop session: the agent cannot load without one (decision 0220).
@@ -503,7 +528,7 @@ fn check_listen_list(listen: &[String]) -> Result<(), BootstrapError> {
 
 /// The part after `~/` of a remote directory. Only plain relative paths pass, so the remote
 /// shell never meets a quote, a space, or a `..` that could leave the directory.
-fn remote_rest(remote_dir: &str) -> Result<&str, BootstrapError> {
+pub(crate) fn remote_rest(remote_dir: &str) -> Result<&str, BootstrapError> {
     let rest = remote_dir
         .strip_prefix("~/")
         .ok_or_else(invalid_remote_dir)?;
