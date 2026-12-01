@@ -557,6 +557,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_state_is_the_neutral_unavailable_ring_with_no_error_and_no_checked_line() {
+        let mut unknown = account("codex", "a-3", UsageState::Unknown);
+        unknown.error = Some("a reason from a newer service".into());
+        let ring = &rings(true, true, Some(&UsageList::on(vec![unknown])), NOW)[0];
+        assert_eq!(ring.status, UsageStatus::Unavailable);
+        assert_eq!(ring.error, None, "an unknown state is never an error");
+        assert_eq!(ring.read_text, "", "the footer shows no Checked line");
+    }
+
+    #[test]
     fn off_and_an_empty_host_show_no_ring_and_an_older_service_says_it_needs_a_newer_build() {
         assert!(rings(true, true, Some(&UsageList::off()), NOW).is_empty());
         assert!(rings(true, true, Some(&UsageList::on(Vec::new())), NOW).is_empty());
