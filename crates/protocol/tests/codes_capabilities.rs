@@ -38,6 +38,22 @@ const ERROR_CODES: &[(&str, &str)] = &[
         "git.path_outside_worktree",
     ),
     (codes::GIT_REVISION_NOT_FOUND, "git.revision_not_found"),
+    (
+        codes::HOSTED_REVIEW_PROVIDER_CLI_MISSING,
+        "hosted_review.provider_cli_missing",
+    ),
+    (
+        codes::HOSTED_REVIEW_NOT_AUTHENTICATED,
+        "hosted_review.not_authenticated",
+    ),
+    (
+        codes::HOSTED_REVIEW_UNAVAILABLE,
+        "hosted_review.unavailable",
+    ),
+    (
+        codes::HOSTED_REVIEW_CREATE_FAILED,
+        "hosted_review.create_failed",
+    ),
     (codes::GIT_DISCARD_UNTRACKED, "git.discard_untracked"),
     (codes::GIT_DISCARD_STAGED, "git.discard_staged"),
     (codes::GIT_PATH_CONFLICTED, "git.path_conflicted"),
@@ -211,8 +227,12 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::WORKSPACES, "workspaces/1");
     assert_eq!(capabilities::WORKSPACE_RENAME, "workspace-rename/1");
     assert_eq!(capabilities::WORKSPACE_STOP_RUNS, "workspace-stop-runs/1");
+    assert_eq!(capabilities::WORKSPACE_ARCHIVE, "workspace-archive/1");
+    assert_eq!(capabilities::WORKSPACE_PIN, "workspace-pin/1");
     assert_eq!(capabilities::GIT, "git/1");
     assert_eq!(capabilities::GIT_REBASE_BASE, "git-rebase-base/1");
+    assert_eq!(capabilities::HOSTED_REVIEW, "hosted-review/1");
+    assert_eq!(capabilities::HOSTED_REVIEW_STATUS, "hosted-review-status/1");
     assert_eq!(capabilities::EVENTS, "events/1");
     assert_eq!(capabilities::CONFIG, "config/1");
     assert_eq!(capabilities::TERMINALS, "terminals/1");

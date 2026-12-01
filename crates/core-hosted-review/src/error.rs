@@ -1,0 +1,24 @@
+//! Why the hosted review service could not answer. Messages name a cause, never a provider's output or a title.
+
+use massorca_core_git::GitError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReviewError {
+    /// The provider's command-line tool is not installed on the host the service runs on.
+    #[error("the provider's command-line tool is not installed on this host")]
+    CliMissing,
+    /// The provider's command-line tool is not logged in on the host.
+    #[error("the provider's command-line tool is not logged in on this host")]
+    NotAuthenticated,
+    /// The provider could not answer: a timeout, a network or rate-limit failure, or an unreadable answer.
+    #[error("the provider could not answer: {0}")]
+    Unavailable(String),
+    /// The provider refused to create the review for a reason this build does not name.
+    #[error("the provider refused to create the review")]
+    CreateFailed,
+    /// The provider says a review for the branch already exists.
+    #[error("a review for this branch already exists")]
+    AlreadyExists,
+    #[error(transparent)]
+    Git(#[from] GitError),
+}

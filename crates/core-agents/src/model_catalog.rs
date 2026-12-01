@@ -138,15 +138,22 @@ fn claude_row(entry: &serde_json::Value) -> Option<Listed> {
     } else {
         Some(Vec::new())
     };
+    let resolved = entry["resolvedModel"]
+        .as_str()
+        .map(str::trim)
+        .filter(|resolved| !resolved.is_empty());
+    if let Some(shape) = resolved.filter(|resolved| versioned_label(resolved).is_none()) {
+        tracing::debug!(
+            alias = id,
+            resolved_model = shape,
+            "a listed model's resolved id reads as no version; its display name or the declared label stands"
+        );
+    }
     Some(Listed {
         id: id.to_owned(),
         label: clean_label(entry["displayName"].as_str().unwrap_or(""), id),
         efforts,
-        resolved: entry["resolvedModel"]
-            .as_str()
-            .map(str::trim)
-            .filter(|resolved| !resolved.is_empty())
-            .map(str::to_owned),
+        resolved: resolved.map(str::to_owned),
     })
 }
 
@@ -191,14 +198,28 @@ pub fn versioned_label(resolved: &str) -> Option<String> {
     Some(format!("{first}{} {}", chars.as_str(), version.join(".")))
 }
 
-/// The label a declared choice shows: the versioned label of the model the listing resolves its id to, else its own.
+/// The label a declared choice shows: the versioned label of the model the listing resolves its id to; else the listing
+/// row's own label when it reads as the declared family and a version; else the declared label (decision 0166, amendment).
 fn declared_label(id: &str, label: &str, listed: &[Listed]) -> String {
-    listed
-        .iter()
-        .find(|item| item.id == id)
-        .and_then(|item| item.resolved.as_deref())
+    let Some(item) = listed.iter().find(|item| item.id == id) else {
+        return label.to_owned();
+    };
+    item.resolved
+        .as_deref()
         .and_then(versioned_label)
+        .or_else(|| display_version(label, &item.label))
         .unwrap_or_else(|| label.to_owned())
+}
+
+/// The listing row's own label when it is the declared family word and a plain dotted version, such as `Fable 5.2` for
+/// `Fable`. Any other label, such as `Default (recommended)`, `Opus 5.5` or `Fable 5.2 (legacy)`, is not a version of it.
+fn display_version(family: &str, display: &str) -> Option<String> {
+    let (word, version) = display.split_once(' ')?;
+    let number = |text: &str| {
+        (1..=3).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    (word.eq_ignore_ascii_case(family) && version.split('.').all(number))
+        .then(|| display.to_owned())
 }
 
 /// Gives `agent.kinds`' model choices the versioned labels of a listing (decision 0166, amendment); only labels change.
@@ -1161,6 +1182,51 @@ mod tests {
             ["Opus 5.5", "Haiku", "Sonnet", "Opus 4.1 (legacy)"],
             "an unknown shape or no listing keeps the declared label; a discovered row keeps the vendor's own label"
         );
+    }
+
+    /// A recorded `list_models` answer whose picker rows are `rows`, in the shape Claude's control response takes.
+    fn recorded_picker_answer(rows: &str) -> String {
+        let head = r#"{"type":"control_response","response":{"subtype":"success","request_id":"massorca-model-discovery","response":{"models":["#;
+        [head, rows, "]}}}\n"].concat()
+    }
+
+    /// The labels a declared `fable` alias gets from a recorded answer whose picker rows are `rows`.
+    fn fable_labels(rows: &str) -> Vec<String> {
+        let listed = parse_listing(ListingFormat::ClaudeControl, &recorded_picker_answer(rows));
+        merge(&[choice("fable", "Fable", false, None)], &listed)
+            .into_iter()
+            .map(|model| model.label)
+            .collect()
+    }
+
+    #[test]
+    fn a_fable_row_whose_resolved_model_is_missing_or_unreadable_reads_its_display_version() {
+        for row in [
+            r#"{"value":"fable","displayName":"Fable 5.2","supportsEffort":false}"#,
+            r#"{"value":"fable","displayName":"Fable 5.2","resolvedModel":"","supportsEffort":false}"#,
+            r#"{"value":"fable","displayName":"Fable 5.2","resolvedModel":"claude-fable-5-2-preview","supportsEffort":false}"#,
+        ] {
+            assert_eq!(fable_labels(row), ["Fable 5.2"], "{row}");
+        }
+    }
+
+    #[test]
+    fn a_display_name_that_is_not_the_family_and_a_version_keeps_the_declared_label() {
+        for row in [
+            r#"{"value":"fable","displayName":"Default (recommended)"}"#,
+            r#"{"value":"fable","displayName":"Opus 5.5"}"#,
+            r#"{"value":"fable","displayName":"Fable 5.2 (legacy)"}"#,
+            r#"{"value":"fable","displayName":"Fable"}"#,
+            r#"{"value":"fable","displayName":"Fable 5.x"}"#,
+        ] {
+            assert_eq!(fable_labels(row), ["Fable"], "{row}");
+        }
+    }
+
+    #[test]
+    fn a_parseable_resolved_model_keeps_its_label_over_the_display_name() {
+        let row = r#"{"value":"fable","displayName":"Fable 5.1","resolvedModel":"claude-fable-5-2","supportsEffort":false}"#;
+        assert_eq!(fable_labels(row), ["Fable 5.2"]);
     }
 
     #[test]

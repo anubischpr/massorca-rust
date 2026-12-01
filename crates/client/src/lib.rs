@@ -10,6 +10,7 @@ mod device_calls;
 mod device_name;
 mod error;
 mod extension_calls;
+mod file_calls;
 mod forward_calls;
 #[cfg(feature = "local")]
 mod forward_restore;
@@ -17,6 +18,7 @@ mod git_calls;
 mod handshake;
 mod host_link;
 mod host_storage;
+mod hosted_review_calls;
 mod hosted_service_calls;
 #[cfg(feature = "local")]
 mod hosts;

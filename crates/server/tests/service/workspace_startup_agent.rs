@@ -209,7 +209,13 @@ async fn a_refused_request_creates_nothing() {
     );
 
     let listed: WorkspaceList = client
-        .call(workspaces::LIST, &WorkspaceListParams { project: None })
+        .call(
+            workspaces::LIST,
+            &WorkspaceListParams {
+                project: None,
+                include_archived: false,
+            },
+        )
         .await
         .expect("the workspaces are listed");
     assert!(listed.workspaces.is_empty(), "{:?}", listed.workspaces);
