@@ -88,6 +88,7 @@ const ERROR_CODES: &[(&str, &str)] = &[
     (codes::WORKSPACE_BUSY, "workspace.busy"),
     (codes::WORKSPACE_MAIN_WORKTREE, "workspace.main_worktree"),
     (codes::WORKSPACE_HAS_CHILDREN, "workspace.has_children"),
+    (codes::WORKSPACE_PARENT_CYCLE, "workspace.parent_cycle"),
     (
         codes::WORKSPACE_REQUEST_ID_RESERVED,
         "workspace.request_id_reserved",
@@ -229,6 +230,7 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::WORKSPACE_STOP_RUNS, "workspace-stop-runs/1");
     assert_eq!(capabilities::WORKSPACE_ARCHIVE, "workspace-archive/1");
     assert_eq!(capabilities::WORKSPACE_PIN, "workspace-pin/1");
+    assert_eq!(capabilities::WORKSPACE_LINEAGE, "workspace-lineage/1");
     assert_eq!(capabilities::GIT, "git/1");
     assert_eq!(capabilities::GIT_REBASE_BASE, "git-rebase-base/1");
     assert_eq!(capabilities::HOSTED_REVIEW, "hosted-review/1");

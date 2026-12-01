@@ -52,6 +52,7 @@ impl Host {
                 .workspace_list(&WorkspaceListParams {
                     project,
                     include_archived: false,
+                    parent: None,
                 })
                 .await
                 .map_err(|error| FfiError::from_client(error, &name))?;

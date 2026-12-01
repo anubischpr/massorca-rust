@@ -984,6 +984,7 @@ pub(crate) mod fixtures {
             comment: None,
             setup: None,
             name_generated: false,
+            parent: None,
         }
     }
 

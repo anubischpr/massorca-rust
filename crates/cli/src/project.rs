@@ -75,6 +75,7 @@ pub async fn execute(
                 let list = WorkspaceListParams {
                     project: Some(project.clone()),
                     include_archived,
+                    parent: None,
                 };
                 Some(client.workspace_list(&list).await?.workspaces.len())
             } else {
