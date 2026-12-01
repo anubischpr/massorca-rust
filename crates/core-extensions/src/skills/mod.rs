@@ -8,6 +8,7 @@ mod frontmatter;
 mod placement;
 mod placement_agents;
 mod placement_error;
+mod placement_journal;
 mod placement_link;
 mod placement_lock;
 mod placement_model;

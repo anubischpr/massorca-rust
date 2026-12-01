@@ -189,6 +189,16 @@ fn staging_name(target: &Path) -> String {
     format!(".{name}.placing-{}-{}", process::id(), now_nanos())
 }
 
+/// Whether `staging` is a staging folder name a copy of the skill `name` could have made.
+// Temporary: the journal's undo is the first caller, and it lands with the write path; the allow goes there.
+#[allow(dead_code)]
+pub(super) fn staging_is_of(name: &str, staging: &str) -> bool {
+    staging
+        .strip_prefix(&format!(".{name}.placing-"))
+        .and_then(staging_stamp)
+        .is_some()
+}
+
 fn now_nanos() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

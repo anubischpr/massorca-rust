@@ -6,6 +6,7 @@ use std::io;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::placement::valid_name;
 use super::placement_agents::PlacementAgent;
@@ -65,6 +66,31 @@ pub(super) fn save(store: &PlacementStore, skills: &[ManagedSkill]) -> Result<()
         skills: skills.iter().map(from_managed).collect(),
     };
     let bytes = serde_json::to_vec_pretty(&file)
+        .map_err(|error| PlacementError::InvalidRecord(error.to_string()))?;
+    write_atomic(store.path(), &bytes).map_err(PlacementError::Store)
+}
+
+/// `skills` as the record's JSON, the form a journal keeps as the record it commits to.
+// Temporary: the journal's commit is the first caller, and it lands with the write path; the allow goes there.
+#[allow(dead_code)]
+pub(super) fn to_value(skills: &[ManagedSkill]) -> Result<Value, PlacementError> {
+    let file = RecordFile {
+        skills: skills.iter().map(from_managed).collect(),
+    };
+    serde_json::to_value(&file).map_err(|error| PlacementError::InvalidRecord(error.to_string()))
+}
+
+/// Replaces the record with `record`, from `to_value`, atomically. It is read back first, so a value that the record would
+/// refuse is never written.
+#[allow(dead_code)]
+pub(super) fn save_value(store: &PlacementStore, record: &Value) -> Result<(), PlacementError> {
+    let file: RecordFile = serde_json::from_value(record.clone())
+        .map_err(|error| PlacementError::InvalidRecord(error.to_string()))?;
+    file.skills
+        .into_iter()
+        .map(into_managed)
+        .collect::<Result<Vec<_>, _>>()?;
+    let bytes = serde_json::to_vec_pretty(record)
         .map_err(|error| PlacementError::InvalidRecord(error.to_string()))?;
     write_atomic(store.path(), &bytes).map_err(PlacementError::Store)
 }

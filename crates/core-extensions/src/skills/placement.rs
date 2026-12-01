@@ -504,7 +504,7 @@ fn placed_topology(outcome: &Outcome) -> Option<Topology> {
     }
 }
 
-enum Removal {
+pub(super) enum Removal {
     Gone,
     Removed,
     Modified,
@@ -521,7 +521,12 @@ fn removal_outcome(removal: &Removal) -> Outcome {
 
 /// Removes one placement by how it was made: an alias only while it still points at the canonical copy, and it is removed
 /// as a link; a copy only while its digest still matches. `path` is the agent's own folder, never one the record names.
-fn remove_placement(path: &Path, topology: Topology, digest: &str, canonical: &Path) -> Removal {
+pub(super) fn remove_placement(
+    path: &Path,
+    topology: Topology,
+    digest: &str,
+    canonical: &Path,
+) -> Removal {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return Removal::Gone;
     };
@@ -541,7 +546,7 @@ fn remove_placement(path: &Path, topology: Topology, digest: &str, canonical: &P
 }
 
 /// Removes a copy when it is still a plain folder with the recorded digest.
-fn remove_copy(path: &Path, digest: &str) -> Removal {
+pub(super) fn remove_copy(path: &Path, digest: &str) -> Removal {
     if fs::symlink_metadata(path).is_err() {
         return Removal::Gone;
     }
@@ -579,11 +584,11 @@ pub(super) fn valid_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
-fn canonical_path(root: &Path, name: &str) -> PathBuf {
+pub(super) fn canonical_path(root: &Path, name: &str) -> PathBuf {
     root.join(".agents").join("skills").join(name)
 }
 
-fn agent_folder(root: &Path, agent: PlacementAgent, name: &str) -> Option<PathBuf> {
+pub(super) fn agent_folder(root: &Path, agent: PlacementAgent, name: &str) -> Option<PathBuf> {
     agent.home_folder().map(|segments| {
         segments
             .iter()
