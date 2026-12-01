@@ -5,12 +5,14 @@ use massorca_core_agents::RunIdentity;
 use massorca_core_store::{Store, StoreError};
 
 /// The team of the Board task whose session `run` is, if any (decision 0191): the one membership lookup the Board write
-/// rule ([`require_task_in_scope`]) and a run's Board reads share.
+/// rule ([`require_task_in_scope`]) and a run's Board reads share. Only a task with no outcome yet counts: a finished
+/// task grants no membership.
 ///
 /// [`require_task_in_scope`]: crate::features::teams::require_task_in_scope
 pub(crate) fn run_own_team(store: &Store, run: &RunIdentity) -> Result<Option<String>, StoreError> {
     Ok(store
         .find_task_by_session(&run.session)?
+        .filter(|task| task.outcome.is_none())
         .map(|task| task.team_id))
 }
 

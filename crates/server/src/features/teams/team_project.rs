@@ -82,19 +82,36 @@ pub(super) fn list_projects(
     let rows = super::run_lists::team_projects_in_scope(store, agents, rows)?;
     let linked = workspace_projects(workspaces)?;
     Ok(TeamProjectList {
-        projects: rows.iter().map(|row| project_view(row, &linked)).collect(),
+        projects: rows
+            .iter()
+            .map(|row| project_for_caller(agents, row, &linked))
+            .collect(),
     })
 }
 
 /// `team.project_show`: one project of a team, by id or exact name. Reads need no Workspaces.
 async fn show(ctx: RequestCtx, params: TeamProjectShowParams) -> Result<TeamProject, ErrorBody> {
     let workspaces = shared(&ctx);
-    blocking(&ctx, move |store, _agents| {
-        let team = selectors::team(store, &params.team)?;
-        let row = selectors::team_project(store, &team, &params.project)?;
-        Ok(project_view(&row, &workspace_projects(&workspaces)?))
+    blocking(&ctx, move |store, agents| {
+        show_project(store, agents, &workspaces, &params)
     })
     .await
+}
+
+/// `team.project_show` for the caller of `agents`; a run sees no details of a linked project outside its scope (S4).
+pub(super) fn show_project(
+    store: &Store,
+    agents: &Agents,
+    workspaces: &Workspaces,
+    params: &TeamProjectShowParams,
+) -> Result<TeamProject, ErrorBody> {
+    let team = selectors::team(store, &params.team)?;
+    let row = selectors::team_project(store, &team, &params.project)?;
+    Ok(project_for_caller(
+        agents,
+        &row,
+        &workspace_projects(workspaces)?,
+    ))
 }
 
 async fn add(ctx: RequestCtx, params: TeamProjectAddParams) -> Result<TeamProject, ErrorBody> {
@@ -327,6 +344,25 @@ fn one_code_source(linked: Option<&str>, code_source: Option<&str>) -> Result<()
 
 fn workspace_projects(workspaces: &Workspaces) -> Result<Vec<WorkspaceProject>, ErrorBody> {
     Ok(workspaces.list_projects()?)
+}
+
+/// The wire view of a project as the caller of `agents` may read it (decision 0191, S4): a run reads its own team's
+/// projects wherever they are linked, so for a linked project outside its scope the linked project's name, kind and code
+/// source are left empty; its id stays, as on the team project row.
+fn project_for_caller(
+    agents: &Agents,
+    row: &TeamProjectRow,
+    linked: &[WorkspaceProject],
+) -> TeamProject {
+    let mut view = project_view(row, linked);
+    if let Some(source) = row.source_project_id.as_deref()
+        && !super::run_lists::linked_project_readable(agents, source)
+    {
+        view.source_project_name = None;
+        view.source_kind = None;
+        view.code_source = None;
+    }
+    view
 }
 
 /// The wire view of a project. Its linked project's name and kind come from `linked` while that project exists.

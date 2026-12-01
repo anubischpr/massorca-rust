@@ -84,6 +84,32 @@ fn own_team(store: &Store, run: &RunIdentity) -> Result<Option<String>, ErrorBod
     run_own_team(store, run).map_err(store_error)
 }
 
+/// Whether the caller of `agents` may read `task`, by the predicate [`tasks_in_scope`] uses: the owner always, a run its
+/// own team's tasks (S1) and any task whose place is in its scope. For a task reached through another, such as a
+/// delegated child.
+pub(super) fn task_readable(
+    store: &Store,
+    agents: &Agents,
+    task: &TaskRow,
+) -> Result<bool, ErrorBody> {
+    let Some(run) = agents.caller() else {
+        return Ok(true);
+    };
+    Ok(
+        own_team(store, run)?.as_deref() == Some(task.team_id.as_str())
+            || task_place_permitted(store, agents, run, task)?,
+    )
+}
+
+/// Whether the caller of `agents` may read what a team project's linked project is (its name, kind and code source):
+/// the owner always, a run only for a project in its scope (S4). A run reads its own team's projects wherever they are
+/// linked, so this keeps the linked project's details out of a run's reach.
+pub(super) fn linked_project_readable(agents: &Agents, source: &str) -> bool {
+    agents
+        .caller()
+        .is_none_or(|run| run.permits(None, Some(source)))
+}
+
 /// The teams the caller's `team.list` shows: a run's teams with a place in its scope ([`team_permitted`]).
 pub(super) fn teams_in_scope(
     store: &Store,

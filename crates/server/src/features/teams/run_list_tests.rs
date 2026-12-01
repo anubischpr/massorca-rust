@@ -489,3 +489,153 @@ fn a_workspace_the_store_no_longer_has_is_in_no_scope() {
     };
     assert!(run_lists::workspace_permitted(&store, &folder, "folder-a").unwrap());
 }
+
+/// A Board task of `team` not yet stored, for a delegation.
+fn unstored_task(team: &str) -> massorca_core_store::TaskRow {
+    massorca_core_store::TaskRow {
+        id: new_id(),
+        team_id: team.to_owned(),
+        project_id: None,
+        bot_id: None,
+        title: format!("child of {team}"),
+        body: String::new(),
+        origin: massorca_core_store::TaskOrigin::Cli,
+        session_id: None,
+        outcome: None,
+        error: None,
+        error_code: None,
+        workspace_id: None,
+        branch: None,
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    }
+}
+
+/// B2: a team a task the owner delegated into team b and into team a. A coordinator of team a reads the team a child
+/// in `team.delegation_list` and `team.delegation_tree`, never the team b child; the owner reads both.
+#[test]
+fn a_run_reads_only_the_delegated_children_it_may_read() {
+    let store = board();
+    let root = tempfile::tempdir().unwrap();
+    let callers = Callers::new(&store, root.path());
+    task(&store, "a", None, Some("coordinator"));
+    let parent = task(&store, "a", Some("linked"), None).id;
+    let own_child = unstored_task("a");
+    let cross_child = unstored_task("b");
+    for child in [&own_child, &cross_child] {
+        store
+            .insert_delegated_task(child, &parent, false, None, now_ms())
+            .unwrap();
+    }
+    let coordinator = callers.run("coordinator", "folder-a", "bot-teams", true);
+    let listed = |agents: &Agents| {
+        sorted(
+            team_delegate::delegation_list(&store, agents, "a")
+                .unwrap()
+                .links
+                .into_iter()
+                .map(|link| link.child.id)
+                .collect(),
+        )
+    };
+    let tree = |agents: &Agents| {
+        sorted(
+            team_delegate::delegation_tree(&store, agents, &parent)
+                .unwrap()
+                .children
+                .into_iter()
+                .map(|child| child.task.id)
+                .collect(),
+        )
+    };
+
+    assert_eq!(listed(&coordinator), vec![own_child.id.clone()]);
+    assert_eq!(tree(&coordinator), vec![own_child.id.clone()]);
+    let both = sorted(vec![own_child.id, cross_child.id]);
+    assert_eq!(listed(&callers.owner), both);
+    assert_eq!(tree(&callers.owner), both);
+}
+
+/// N4: only a task with no outcome yet makes its run a member: once the coordinator's task finished, its run reads team
+/// a's linked task by place alone, which hides it.
+#[test]
+fn a_finished_task_grants_no_membership() {
+    let store = board();
+    let root = tempfile::tempdir().unwrap();
+    let callers = Callers::new(&store, root.path());
+    let own = task(&store, "a", None, Some("coordinator")).id;
+    let linked = task(&store, "a", Some("linked"), None).id;
+    let coordinator = callers.run("coordinator", "folder-a", "bot-teams", true);
+    assert!(task_ids(&store, &coordinator, None).contains(&linked));
+
+    assert!(
+        store
+            .set_task_outcome(
+                &own,
+                massorca_core_store::TaskOutcome::Success,
+                Some("coordinator"),
+                now_ms()
+            )
+            .unwrap()
+    );
+    assert_eq!(task_ids(&store, &coordinator, None), vec![own]);
+    let identity = coordinator.caller().unwrap();
+    assert_eq!(
+        crate::permission::run_own_team(&store, identity).unwrap(),
+        None
+    );
+}
+
+/// S4: a coordinator of team a shows its team project linked to project app, outside its scope, without that project's
+/// name, kind or code source; the owner sees them.
+#[test]
+fn a_run_sees_no_details_of_a_linked_project_outside_its_scope() {
+    let store = board();
+    let mut coded = store.get_team_project("linked").unwrap().unwrap();
+    coded.code_source = Some("existing_repository".to_owned());
+    assert!(store.update_team_project(&coded).unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let callers = Callers::new(&store, root.path());
+    let workspaces = workspaces_over(&store, root.path());
+    task(&store, "a", None, Some("coordinator"));
+    let coordinator = callers.run("coordinator", "folder-a", "bot-teams", true);
+    let show = |agents: &Agents| {
+        team_project::show_project(
+            &store,
+            agents,
+            &workspaces,
+            &massorca_protocol::methods::teams::TeamProjectShowParams {
+                team: "a".to_owned(),
+                project: "linked".to_owned(),
+            },
+        )
+        .unwrap()
+    };
+    let listed = |agents: &Agents| {
+        team_project::list_projects(
+            &store,
+            agents,
+            &workspaces,
+            &TeamRef {
+                team: "a".to_owned(),
+            },
+        )
+        .unwrap()
+        .projects
+    };
+
+    let owner = show(&callers.owner);
+    assert_eq!(owner.source_project_name.as_deref(), Some("app"));
+    assert!(owner.source_kind.is_some() && owner.code_source.is_some());
+    for seen in [show(&coordinator), listed(&coordinator).remove(0)] {
+        assert_eq!(seen.source_project.as_deref(), Some("app"));
+        assert_eq!(seen.source_project_name, None);
+        assert_eq!(seen.source_kind, None);
+        assert_eq!(seen.code_source, None);
+    }
+    // A run of project app reads the details of its own project.
+    assert_eq!(
+        show(&callers.app_run()).source_project_name.as_deref(),
+        Some("app")
+    );
+}
