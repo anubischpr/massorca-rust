@@ -221,7 +221,7 @@ directory that does not exist has no kinds.
 
 `agent.models { kind, account?, refresh? }` (capability `agent-models/1`) lists the models a kind's picker offers for an
 account. It merges the kind's declared `model.choices` (`source: declared`, never dropped, with the featured rows first: the newest model of each declared family, decision 0166, amendment)
-with the models the kind's vendor CLI lists for the account (`source: discovered`, in listed order after the featured rows, never the default). A declared model that the codex listing names takes that listing's levels and label (decision 0166,
+with the models the kind's vendor CLI lists for the account (`source: discovered`, in listed order after the featured rows, never the default). A declared model that the codex listing names takes the listing's label and the levels it names that the declaration accepts (decision 0166,
 amendment). It
 returns `fetched_at_ms` when a listing succeeded, and `error` (`cli_missing`, `not_signed_in`, `timed_out`, `failed` or
 `no_models`) when the latest listing failed. The declared models come back either way.
@@ -230,7 +230,8 @@ returns `fetched_at_ms` when a listing succeeded, and `error` (`cli_missing`, `n
   `format`. `lines` reads `id<TAB>label` per line (`agy models`); `claude-control` reads the stream-json
   `control_response` to the `list_models` request that a `-p` run takes on stdin. Built-in discovery is declared by
   `antigravity`, `claude` and `codex`. `codex-app-server` (decision 0166, amendment) runs `app-server`, sends the chat
-  client's handshake one reply at a time, reads the `model/list` reply and declares no `stdin`. Gentle Shell (no model
+  client's handshake one reply at a time, reads each `model/list` page (following `nextCursor` for at most ten pages), and
+  declares no `stdin`. Gentle Shell (no model
   option) does not list.
 - Run: the program resolves as a start resolves it. The account home is set in `credentials.home_env`, the names a
   check strips and the run identity names are removed, and the process is started with `massorca_process::command`.

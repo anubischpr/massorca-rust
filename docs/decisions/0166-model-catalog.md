@@ -112,56 +112,18 @@ The desktop shows a model choice's `label` as `agent.kinds` gives it, and the bu
 
 ## Amendment: the codex listing (2026-11-30)
 
-The first version left `codex` out, because its list comes from the app-server's JSON-RPC session. This amendment
-supersedes that exclusion.
+The first version left `codex` out, because its list comes from the app-server's JSON-RPC session. This amendment supersedes that exclusion.
 
-- **Source.** The vendor's own `model/list` request, the list the app-server gives for the account. The kind declares
-  `model.discover` with `args` `["app-server"]` and the format `codex-app-server`, and no `stdin`. The reply's `data` holds
-  one entry per model: `model`, `displayName`, `hidden`, `supportedReasoningEfforts` and `isDefault`. The shape is the one the upstream
-  protocol source gives (`codex-rs/app-server-protocol`, `src/protocol/v2/model.rs`,
-  https://raw.githubusercontent.com/openai/codex/main/codex-rs/app-server-protocol/src/protocol/v2/model.rs). That source
-  was cited for this change, not fetched, and no real reply has been checked against it.
-- **Handshake, not pipelining.** `model.discover.stdin` is written once and closed, so the three messages could only go
-  out together. Whether the app-server answers them then, and whether it exits when its input ends, is not verified. The
-  listing sends `initialize`, then `initialized` and `model/list` only after the reply to `initialize` has arrived, and
-  it stops the process once the reply to `model/list` is read. The messages are the chat client's (`initialize` with its
-  client info): each is one line, without a `jsonrpc` member. A `codex-app-server` declaration that names a `stdin` is a
-  problem.
-- **Models.** A hidden model is not listed. A model is named by its `model` value, the one `-m` takes; its `id` stands in
-  when `model` is empty. A reasoning level it lists is offered when the kind declares it. A level the kind does not declare
-  is not offered, because a run that names it is refused (decision 0094). `isDefault` is not read: the declaration keeps
-  the default, and the codex declaration names none. Accepted for now: only the first page is read, and `nextCursor` is
-  not followed, since the request's cursor parameter is not verified.
-- **Declared families.** The codex declaration names four families at the ids the public model documentation gives
-  (https://learn.chatgpt.com/docs/models): GPT-6.2 Astra (`gpt-6.2-astra`), GPT-6.2 Sol (`gpt-6.2-sol`), GPT-6.1 Terra
-  (`gpt-6.1-terra`) and GPT-6 Luna (`gpt-6-luna`). None of these ids, and no per-model effort list, is confirmed by a real
-  listing. Sol and Terra keep the levels the earlier declaration gave their families (up to ultra); Luna keeps up to max,
-  which the documentation confirms as its ceiling; Astra names no levels, so it takes every level of the kind. The
-  declaration names no default model, as before.
-- **Declared rows the listing names.** Where the codex listing names a declared model, the levels and label it gives
-  replace the declaration's for that row. The listing's rows carry `replaces_declared`, which only the app-server's rows set.
-  The declaration's levels apply where the listing does not name the model, or names it with no
-  `supportedReasoningEfforts`; its label applies where the listing does not name the model. `agent.kinds` takes the same
-  labels and levels from the last listing. A Claude or agy listing does not replace the declaration: a Claude row keeps its
-  declared label unless the listing resolves its id to a versioned one, as the versioned-label amendment sets out.
-- **Featured rows.** `agent.models` lists the featured rows first, so the picker shows them before "More models". For each
-  family the declaration names, in the declaration's order, the row that ranks highest comes first. A stable id ranks
-  above a preview or a dated snapshot: `<vendor>-<version>-<family>` (`gpt-6.2-sol`), `<vendor>-<family>-<numbers>`
-  (`claude-opus-5-5`) or one word (`opus`, the family's current model) are stable, and anything else (`gpt-6.3-sol-preview`,
-  `gpt-6.2-sol-2026-11-01`) is not. Among stable rows an alias ranks first, then the higher version. A family that no listing
-  names keeps its declared row. The other declared rows and the listed rows follow in their order, so an unknown family
-  (`gpt-7-nova`) lands under "More models". Claude's declared aliases (`fable`, `opus`, `sonnet`, `haiku`) already satisfy
-  the rule, since each alias is its family's current model, so the rule keeps them first, as before.
-- **Desktop.** The picker takes the service's order for a kind's choices. It still shows the first four rows before "More
-  models", which matches the four families each built-in kind with a listing declares.
-- **Accepted for now.** The featured rows are conveyed by order only, with no `featured` flag on the wire, and the CLI prints
-  the rows in that order without marking the featured ones. A resumed or forked session checks its stored model against the
-  declared choices only (decision 0168), so a session started on a listed model that the declaration does not name is
-  dropped on resume, with a note; Claude's listed models already behave so. The planned resume and fork follow-up stays in
-  place whether or not a session's model came from a listing. Only the first page of the listing is read.
-- **Not in this version.** A `featured` flag on the wire, which would need the protocol crate in scope, and following
-  `nextCursor`, which needs its cursor parameter verified.
-- **Unconfirmed.** The codex ids, the per-model efforts, the reply's shape, whether the real app-server answers the
-  handshake as documented, and the `model/list` request's parameters. None has been run against the real CLI. The tests
-  use the fake agent and a fixture written from the documented shape (`crates/cli/tests/fixtures/codex-model-list.json`,
-  which says it is not an official sample).
+- **Source.** The vendor's own `model/list` request, the list the app-server gives for the account. The kind declares `model.discover` with `args` `["app-server"]` and the format `codex-app-server`, and no `stdin`. The shape the upstream protocol source gives (`codex-rs/app-server-protocol`, `src/protocol/v2/model.rs`, https://raw.githubusercontent.com/openai/codex/main/codex-rs/app-server-protocol/src/protocol/v2/model.rs) was cited for this change, not fetched. The fixture the tests read is a recorded reply from codex-cli 0.172.0 on 2026-11-30: ids, labels, levels and the `nextCursor` key, with no account data.
+- **Handshake, not pipelining.** `model.discover.stdin` is written once and closed, so the three messages could only go out together. Whether the app-server answers them then, and exits when its input ends, is not verified. The listing sends `initialize`, then `initialized`, then one `model/list` request per page, each sent once the previous reply has arrived. The messages are the chat client's, each one line without a `jsonrpc` member. The process is stopped once the answer is read. A `codex-app-server` declaration that names a `stdin` is a problem.
+- **Pages.** Each page's `nextCursor` is sent back as the `cursor` of the next request. At most 10 pages are read, all within the listing's one deadline. A reply with no cursor, or an empty one, ends the listing.
+- **Models.** A hidden model is not listed. A model is named by its `model` value, the one `-m` takes; its `id` stands in when `model` is empty. Its label is printable text: control characters, ANSI escape sequences and bidirectional overrides are removed, and the label is capped at 120 characters. A hyphen between a version's digits and its family word reads as a space, so `GPT-6.2-Sol` is shown as `GPT-6.2 Sol`. A level the listing gives is offered only where the declaration accepts it for that model, since a start refuses any other (decision 0094). `isDefault` is not read: the declaration keeps the default, and the codex declaration names none. A model's `defaultReasoningEffort` is not carried to the model row: the protocol has no slot for a per-model default level, and none was added.
+- **Declared families.** The codex declaration names four families at the ids the capture confirms: GPT-6.2 Astra (`gpt-6.2-astra`), GPT-6.2 Sol (`gpt-6.2-sol`), GPT-6.1 Terra (`gpt-6.1-terra`) and GPT-6 Luna (`gpt-6-luna`). Their levels are the capture's: Astra, Sol and Terra up to ultra, Luna up to max, without `minimal`. The kind's level list keeps `minimal`, which no listed model offers, so a run that names it is decided by the kind as before. The declaration names no default model, as before.
+- **Declared rows the listing names.** Where the codex listing names a declared model, the listing's label replaces the declaration's. Its levels replace the declaration's within the offered set: only the levels it names that the declaration accepts for that model are offered. A listing that names no levels for the model leaves the declared levels as they are, and a listing that names other models changes nothing for this one. `agent.kinds` takes the same labels and levels from the last listing. A Claude or agy listing does not replace the declaration: a Claude row keeps its declared label unless the listing resolves its id to a versioned one, as the versioned-label amendment sets out.
+- **Featured rows.** `agent.models` lists the featured rows first, so the picker shows them before "More models". For each family the declaration names, in the declaration's order, the row that ranks highest comes first. A stable id ranks above a preview or a dated snapshot: `<vendor>-<version>-<family>` (`gpt-6.2-sol`), `<vendor>-<family>-<numbers>` (`claude-opus-5-5`) or one word (`opus`, the family's current model) are stable, and anything else (`gpt-6.3-sol-preview`, `gpt-6.2-sol-2026-11-01`) is not. Among stable rows an alias ranks first, then the higher version. A family that no listing names keeps its declared row. The other declared rows and the listed rows follow in their order, so an unknown family (`gpt-7-nova`) lands under "More models". Claude's declared aliases (`fable`, `opus`, `sonnet`, `haiku`) already satisfy the rule, since each alias is its family's current model, so the rule keeps them first, as before. For the recorded capture the featured four are `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra` and `gpt-6-luna`.
+- **Desktop.** The picker takes the service's order for a kind's choices. It still shows the first four rows before "More models", which matches the four families each built-in kind with a listing declares.
+- **Output limits and stderr.** A listing whose output passes 8 MiB fails as "the listing is too large", not as a vendor CLI that exited without listing. Stderr is a log: a line written to it never fails a listing.
+- **Accountless listing.** With no account, the listing runs without the account's home variable, so the app-server uses the usual `CODEX_HOME`, as decision 0166 gives for a kind's usual home.
+- **Accepted for now.** Featured rows are conveyed by order only: the wire carries no `featured` flag, and the CLI prints the rows in that order without marking the featured ones. A resumed or forked session checks its stored model against the declared choices only (decision 0168). A session started on a listed model that the declaration does not name is dropped on resume, with a note that the model is not among the declared models; Claude's listed models already behave so. The planned resume and fork follow-up stays in place whether or not a session's model came from a listing.
+- **Not in this version.** A `featured` flag on the wire, and a per-model default level, each of which would need a protocol change.
+- **Unconfirmed.** The capture is one run of codex-cli 0.172.0 on one account. Other versions, other accounts, hidden models and the use of `isDefault` are untested. The reply's fields beyond those listed here, and MassOrca's own listing run against the real CLI, have not been checked. The tests use the fake agent and the recorded fixture (`crates/cli/tests/fixtures/codex-model-list.json`).
