@@ -83,3 +83,53 @@ fn board_of(store: &Store, agents: &Agents, params: BoardParams) -> Result<Board
         columns,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use massorca_protocol::methods::tasks::CardState;
+
+    use super::*;
+    use crate::features::teams::scope_tests;
+    use crate::features::teams::task_start::run_scope_tests::agents_over;
+
+    #[test]
+    fn a_failed_start_stays_not_started_in_the_first_column_with_its_error() {
+        let store = scope_tests::board();
+        let root = tempfile::tempdir().unwrap();
+        let agents = agents_over(&store, root.path());
+        let row = scope_tests::task(&store, "a", None, None);
+        store
+            .set_task_start_error(
+                &row.id,
+                "agent.not_installed",
+                "The agent is not installed.",
+                1,
+            )
+            .unwrap();
+
+        let shown = board_of(
+            &store,
+            &agents,
+            BoardParams {
+                team: "a".to_owned(),
+                project: None,
+            },
+        )
+        .unwrap();
+        let open = &shown.columns[0];
+        assert_eq!(open.column, Column::Open);
+        let card = open
+            .cards
+            .iter()
+            .find(|card| card.id == row.id)
+            .expect("the failed start is in the first column");
+        assert_eq!(card.state, CardState::NotStarted);
+        assert_eq!(card.error.as_deref(), Some("The agent is not installed."));
+        assert_eq!(card.error_code.as_deref(), Some("agent.not_installed"));
+        assert!(
+            shown.columns[1..]
+                .iter()
+                .all(|column| column.cards.iter().all(|card| card.id != row.id))
+        );
+    }
+}

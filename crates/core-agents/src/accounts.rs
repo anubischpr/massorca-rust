@@ -526,7 +526,7 @@ impl Agents {
         kind: &str,
         account: &str,
     ) -> Result<AccountsRemoved, AgentError> {
-        antigravity_identity::refuse_host_removal(kind, account)?;
+        antigravity_identity::refuse_host_removal(self.host_decl(kind).as_ref(), account)?;
         let row = self.account_of(kind, account)?;
         let mark = {
             let _gate = credentials::lock_homes();
@@ -683,7 +683,9 @@ impl Agents {
                 .store()
                 .get_active_agent_account(kind)?
                 .or_else(|| {
-                    antigravity_identity::has_native_identity(kind).then(|| HOST_ACCOUNT.to_owned())
+                    self.host_decl(kind)
+                        .is_some_and(|decl| antigravity_identity::has_native_identity(&decl))
+                        .then(|| HOST_ACCOUNT.to_owned())
                 })
                 .ok_or_else(|| account_not_found(kind, "active"))?,
         };
@@ -1152,7 +1154,7 @@ impl Agents {
     ) -> Result<AccountUse, AgentError> {
         let kind = decl.id.as_str();
         // The agent's own sign-in (decision 0159): no home, and never the kind's account history.
-        if let Some(host) = antigravity_identity::host_use(kind, named) {
+        if let Some(host) = antigravity_identity::host_use(decl, named) {
             return Ok(host);
         }
         self.migrate_legacy(gate, kind)?;
@@ -1168,7 +1170,7 @@ impl Agents {
         };
         let Some(account) = chosen else {
             // With no stored account, a kind whose sign-in is the agent's own runs on it (decision 0159).
-            if let Some(host) = antigravity_identity::host_use(kind, Some(HOST_ACCOUNT)) {
+            if let Some(host) = antigravity_identity::host_use(decl, Some(HOST_ACCOUNT)) {
                 return Ok(host);
             }
             // A kind that had an account, and has none now, is not sent back to the vendor's usual home: its login may be

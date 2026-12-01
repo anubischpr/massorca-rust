@@ -9,6 +9,7 @@ use crate::model::teams::{TeamsSource, UnavailableTeams};
 use crate::service::{Command, ConnectionState, Refusal, Script, StoreUpdate};
 use gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext};
 use massorca_protocol::methods::config::{ConfigSet, ConfigValue};
+use massorca_ui::tokens::{Palette, TerminalColors};
 use massorca_ui::{ActiveTheme, Appearance, Theme};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -95,6 +96,29 @@ fn stored_theme(word: &str) -> ConfigValue {
     }
 }
 
+/// The `terminal.theme` value the service reports, as a change event's read carries it.
+fn stored_terminal(word: &str) -> ConfigValue {
+    ConfigValue {
+        owner: "core".into(),
+        key: "terminal.theme".into(),
+        value: word.into(),
+        ..Default::default()
+    }
+}
+
+/// The terminal colours the window paints with now.
+fn terminal_colours(cx: &mut VisualTestContext) -> TerminalColors {
+    cx.update(|_, cx| cx.theme().palette.terminal)
+}
+
+/// Sends one stored value as a change event, and lets the shell follow it.
+fn send(updates: &UnboundedSender<StoreUpdate>, cx: &mut VisualTestContext, value: ConfigValue) {
+    updates
+        .send(StoreUpdate::ConfigChanged(value))
+        .expect("the store listens");
+    cx.run_until_parked();
+}
+
 /// The next `config.set` the shell sends once its tasks have run, with the reply that answers it.
 fn config_set_call(cx: &mut VisualTestContext, script: &mut Script) -> Option<ConfigSetCall> {
     cx.run_until_parked();
@@ -166,4 +190,95 @@ fn the_settings_row_writes_the_chosen_word(cx: &mut TestAppContext) {
         config_set_call(cx, &mut rig.script).expect("the row asks the service for a value");
     assert_eq!(params.key, "appearance.theme");
     assert_eq!(params.value.as_str(), Some("system"));
+}
+
+#[gpui::test]
+fn a_terminal_setting_repaints_the_terminal_colours_and_nothing_else(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx);
+    send(&rig.updates, cx, stored_terminal("light"));
+    assert_eq!(theme(cx), Appearance::Dark, "the app keeps its appearance");
+    assert_eq!(
+        cx.update(|_, cx| cx.theme().palette),
+        Palette {
+            terminal: Palette::LIGHT.terminal,
+            ..Palette::DARK
+        },
+        "only the terminal colours change"
+    );
+    send(&rig.updates, cx, stored_theme("light"));
+    send(&rig.updates, cx, stored_terminal("dark"));
+    assert_eq!(theme(cx), Appearance::Light);
+    assert_eq!(
+        terminal_colours(cx),
+        Palette::DARK.terminal,
+        "a light app shows the dark terminal"
+    );
+}
+
+#[gpui::test]
+fn a_theme_switch_keeps_the_chosen_terminal_colours(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx);
+    send(&rig.updates, cx, stored_terminal("dark"));
+    send(&rig.updates, cx, stored_theme("light"));
+    assert_eq!(theme(cx), Appearance::Light);
+    assert_eq!(
+        terminal_colours(cx),
+        Palette::DARK.terminal,
+        "the light app keeps the dark terminal"
+    );
+    send(&rig.updates, cx, stored_terminal("system"));
+    assert_eq!(
+        terminal_colours(cx),
+        Palette::LIGHT.terminal,
+        "system follows the light app"
+    );
+}
+
+#[gpui::test]
+fn an_unset_or_unknown_terminal_setting_keeps_the_app_colours(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx);
+    assert_eq!(
+        terminal_colours(cx),
+        Palette::DARK.terminal,
+        "unset: the dark app's colours"
+    );
+    send(&rig.updates, cx, stored_terminal("sepia"));
+    assert_eq!(
+        terminal_colours(cx),
+        Palette::DARK.terminal,
+        "an unknown word: the same"
+    );
+    send(&rig.updates, cx, stored_theme("light"));
+    assert_eq!(
+        terminal_colours(cx),
+        Palette::LIGHT.terminal,
+        "unset in a light app: its colours"
+    );
+}
+
+#[gpui::test]
+fn the_toggle_without_a_service_keeps_the_chosen_terminal_colours(cx: &mut TestAppContext) {
+    setup(cx);
+    let (updates, rx) = unbounded_channel();
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        let store = cx.new(|cx| ServiceStore::following(rx, cx));
+        Shell::with_store(
+            store,
+            None,
+            None,
+            UnavailableTeams.teams(),
+            Box::new(ServiceMarketplace::default()),
+            window,
+            cx,
+        )
+    });
+    send(&updates, cx, stored_terminal("dark"));
+    shell.update(cx, |shell, cx| shell.toggle_app_theme(cx));
+    cx.run_until_parked();
+    assert_eq!(theme(cx), Appearance::Light);
+    assert_eq!(
+        terminal_colours(cx),
+        Palette::DARK.terminal,
+        "the toggle keeps the dark terminal"
+    );
 }

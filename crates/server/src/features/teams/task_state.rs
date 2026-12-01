@@ -115,7 +115,7 @@ fn of_session(session: &AgentSession) -> Standing {
     let (state, column) = match session.activity.as_ref().map(|activity| activity.state) {
         None | Some(ActivityState::Working) => (CardState::Working, Column::Running),
         Some(ActivityState::Waiting | ActivityState::Idle) => (CardState::Waiting, Column::Waiting),
-        Some(ActivityState::Done | ActivityState::Unknown) => (CardState::Unknown, Column::Waiting),
+        Some(ActivityState::Done | ActivityState::Unknown) => (CardState::Unknown, Column::Running),
     };
     Standing {
         state,
@@ -129,7 +129,7 @@ fn of_outcome(outcome: Outcome) -> Standing {
         Outcome::Success => (CardState::Done, Column::Done),
         Outcome::Failure => (CardState::Stuck, Column::Waiting),
         Outcome::Cancelled | Outcome::Interrupted => (CardState::Stopped, Column::Waiting),
-        Outcome::Unknown => (CardState::Unknown, Column::Waiting),
+        Outcome::Unknown => (CardState::Unknown, Column::Running),
     };
     Standing {
         state,
@@ -295,6 +295,34 @@ mod tests {
         assert_eq!(
             at(&task(None), &done(Outcome::Interrupted)),
             (CardState::Stopped, Column::Waiting, false)
+        );
+    }
+
+    #[test]
+    fn an_unknown_activity_is_unknown_in_the_running_column() {
+        let unknown = session(TerminalState::Live, Some((ActivityState::Unknown, None)));
+
+        assert_eq!(
+            at(&task(None), &unknown),
+            (CardState::Unknown, Column::Running, false)
+        );
+    }
+
+    #[test]
+    fn a_done_session_with_no_known_outcome_is_unknown_in_the_running_column() {
+        let no_outcome = session(TerminalState::Live, Some((ActivityState::Done, None)));
+        let unknown_outcome = session(
+            TerminalState::Live,
+            Some((ActivityState::Done, Some(Outcome::Unknown))),
+        );
+
+        assert_eq!(
+            at(&task(None), &no_outcome),
+            (CardState::Unknown, Column::Running, false)
+        );
+        assert_eq!(
+            at(&task(None), &unknown_outcome),
+            (CardState::Unknown, Column::Running, false)
         );
     }
 

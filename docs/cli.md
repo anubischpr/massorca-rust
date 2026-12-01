@@ -282,6 +282,9 @@ connect and disconnect on their own.
 
 Agents run as programs in service-owned terminals (`docs/architecture/agents.md`).
 
+- `agent kinds --json` gives each kind's `credentials.sign_in`: `accounts`, `own`, `host` or
+  `accounts_planned`. It is absent when the kind has no value (decision 0056, amendment of
+  2026-12-01).
 - `agent kinds` lists the built-in kinds (owner `core`: `claude`, `codex`, `antigravity`,
   `gentle-shell`) and the profile's own declarations in `<profile>/agents/kinds/*.json`
   (owner `user`). The files are read again on every call. `INSTALLED` is the kind's package
@@ -643,6 +646,14 @@ record since. When a mutation fails, the error names
 used by another mutation, or with other parameters, is refused with `orchestration.request_reused`. A request id is
 at most 128 characters and a title 512. A host that does not offer `orchestration/1` is refused with
 `orchestration.migration_required` before any request is sent.
+
+### Marketplace
+
+`massorca marketplace audit` lists every catalogue entry and every installed package on the host (`--host` picks it).
+Each row names whether its item page opens and, when it does not, the code and why. It also says which of the nine page
+parts apply and why the others are left out, whether the row is `native` or `external`, the agent CLIs and host programs
+it needs that MassOrca did not install, and where its state is recorded. It reads only. `--strict` exits 1 after the
+rows when any page does not open. The rows come from `marketplace.catalog.audit` (`marketplace-audit/1`).
 
 ### Hosts and pairing
 

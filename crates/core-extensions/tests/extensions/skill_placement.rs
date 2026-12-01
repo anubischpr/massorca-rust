@@ -64,8 +64,12 @@ fn outcome_of(report: &PlacementReport, agent: PlacementAgent) -> Outcome {
         .clone()
 }
 
-fn managed_named(store: &PlacementStore, name: &str) -> Option<ManagedSkill> {
-    managed_placements(store)
+fn managed_named(
+    home: &std::path::Path,
+    store: &PlacementStore,
+    name: &str,
+) -> Option<ManagedSkill> {
+    managed_placements(home, store)
         .expect("the record reads")
         .into_iter()
         .find(|skill| skill.name == name)
@@ -157,7 +161,7 @@ fn an_existing_canonical_copy_the_user_made_refuses_the_whole_placement() {
         "the user's own copy"
     );
     assert!(!fx.home.join(".cursor").exists());
-    assert!(managed_named(&fx.store, "release-notes").is_none());
+    assert!(managed_named(&fx.home, &fx.store, "release-notes").is_none());
 }
 
 #[test]
@@ -190,7 +194,7 @@ fn unplacing_all_removes_the_aliases_and_the_canonical_copy_but_only_the_copies_
         source.join("SKILL.md").exists(),
         "the source is not MassOrca's to remove"
     );
-    assert!(managed_named(&fx.store, "release-notes").is_none());
+    assert!(managed_named(&fx.home, &fx.store, "release-notes").is_none());
 }
 
 #[test]
@@ -223,7 +227,7 @@ fn unplacing_one_alias_removes_only_the_link_and_keeps_the_canonical_copy() {
         read(&source.join("SKILL.md")),
         "the canonical copy Codex reads is intact"
     );
-    assert!(managed_named(&fx.store, "release-notes").is_some());
+    assert!(managed_named(&fx.home, &fx.store, "release-notes").is_some());
 }
 
 #[test]
@@ -259,7 +263,7 @@ fn a_copy_the_user_edited_is_kept_and_reported_as_modified() {
         read(&fx.home.join(".cursor/skills/release-notes/SKILL.md")),
         "edited by the user"
     );
-    let left = managed_named(&fx.store, "release-notes").expect("still managed");
+    let left = managed_named(&fx.home, &fx.store, "release-notes").expect("still managed");
     assert!(
         left.agents
             .iter()
@@ -289,7 +293,7 @@ fn placing_falls_back_to_a_verified_copy_when_links_are_unavailable() {
         read(&fx.home.join(".cursor/skills/release-notes/notes/extra.md")),
         "extra\n"
     );
-    let managed = managed_named(&fx.store, "release-notes").expect("managed");
+    let managed = managed_named(&fx.home, &fx.store, "release-notes").expect("managed");
     assert_eq!(managed.agents[0].topology, Topology::Copy);
 }
 
@@ -429,7 +433,7 @@ fn the_record_names_each_placed_agent_its_folder_and_its_topology() {
     )
     .expect("placed");
 
-    let managed = managed_named(&fx.store, "release-notes").expect("managed");
+    let managed = managed_named(&fx.home, &fx.store, "release-notes").expect("managed");
 
     assert_eq!(
         managed.canonical,
@@ -560,7 +564,7 @@ fn a_global_and_a_workspace_placement_of_one_name_are_recorded_and_removed_apart
     )
     .expect("placed for the workspace");
 
-    let records = managed_placements(&fx.store).expect("the record reads");
+    let records = managed_placements(&fx.home, &fx.store).expect("the record reads");
     assert_eq!(records.len(), 2, "one record per scope: {records:?}");
 
     unplace_skill_in(&workspace, &scope, &fx.store, "release-notes", &[]).expect("removed");
@@ -572,7 +576,7 @@ fn a_global_and_a_workspace_placement_of_one_name_are_recorded_and_removed_apart
             .is_file()
     );
     assert!(fx.home.join(".cursor/skills/release-notes").exists());
-    let left = managed_placements(&fx.store).expect("the record reads");
+    let left = managed_placements(&fx.home, &fx.store).expect("the record reads");
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].scope, PlacementScope::Global);
 }
@@ -599,7 +603,7 @@ fn a_record_written_before_scopes_existed_reads_as_a_global_placement() {
         r#"{"skills":[{"name":"release-notes","canonical":"/x","digest":"d","agents":[]}]}"#,
     );
 
-    let skills = managed_placements(&fx.store).expect("the record reads");
+    let skills = managed_placements(&fx.home, &fx.store).expect("the record reads");
 
     assert_eq!(skills.len(), 1);
     assert_eq!(skills[0].scope, PlacementScope::Global);
@@ -657,7 +661,7 @@ fn switching_agents_adds_one_folder_and_drops_one_alias_within_its_scope_only() 
         fx.home.join(".gemini/skills/release-notes").exists(),
         "the global placement is untouched"
     );
-    let record = managed_placements(&fx.store).expect("the record reads");
+    let record = managed_placements(&fx.home, &fx.store).expect("the record reads");
     let workspace_row = record
         .iter()
         .find(|skill| skill.scope == scope)
