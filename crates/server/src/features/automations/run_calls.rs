@@ -10,6 +10,7 @@ use massorca_protocol::methods::automations::{
 use massorca_protocol::methods::events::{ChangeEvent, TOPIC_WORKSPACE_CREATED};
 use massorca_protocol::{ErrorBody, codes};
 
+use super::calls::readable_automation;
 use super::destination::{Refusal, refusal};
 use super::launch::dispatch;
 use super::launch_options::session_refusal;
@@ -20,6 +21,7 @@ use super::selectors::automation;
 use crate::context::RequestCtx;
 use crate::features::teams::{blocking, store_error};
 use crate::features::workspace_domain::for_mutation;
+use crate::permission::Principal;
 
 pub(super) async fn run_now(
     ctx: RequestCtx,
@@ -72,19 +74,30 @@ pub(super) async fn runs(
         .unwrap_or(DEFAULT_RUNS_LIMIT)
         .clamp(1, MAX_RUNS_LIMIT);
     let limit = usize::try_from(limit).unwrap_or(1);
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, _agents| {
-        let row = automation(store, &params.automation)?;
-        let mut rows = store
-            .list_automation_runs(&row.id, limit + 1, params.before)
-            .map_err(store_error)?;
-        let more = rows.len() > limit;
-        rows.truncate(limit);
-        Ok(AutomationRunList {
-            next_before: more.then(|| rows.last().map(|run| run.number)).flatten(),
-            runs: rows.iter().map(run_view).collect(),
-        })
+        automation_runs(store, &principal, &params, limit)
     })
     .await
+}
+
+/// `automation.runs` for `principal`: a run reads only its own project's automation (decision 0191, G-d).
+pub(super) fn automation_runs(
+    store: &Store,
+    principal: &Principal,
+    params: &AutomationRunsParams,
+    limit: usize,
+) -> Result<AutomationRunList, ErrorBody> {
+    let row = readable_automation(store, principal, automations::RUNS, &params.automation)?;
+    let mut rows = store
+        .list_automation_runs(&row.id, limit + 1, params.before)
+        .map_err(store_error)?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    Ok(AutomationRunList {
+        next_before: more.then(|| rows.last().map(|run| run.number)).flatten(),
+        runs: rows.iter().map(run_view).collect(),
+    })
 }
 
 /// Records a manual run of `row` while its owner is the one the caller echoed, and owned (AUTO-08): an orphan or a stale

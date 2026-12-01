@@ -19,6 +19,7 @@ use crate::permission::{Permission, Principal};
 use crate::registry::RegistrationHandle;
 
 use super::room_route::team_route_key;
+use super::run_lists;
 use super::task;
 use super::{blocking, invalid, non_blank, optional_text, selectors, store_error};
 
@@ -90,19 +91,31 @@ async fn create(ctx: RequestCtx, mut params: TeamCreateParams) -> Result<Team, E
 }
 
 async fn list(ctx: RequestCtx, _params: NoParams) -> Result<TeamList, ErrorBody> {
-    let teams = blocking(&ctx, |store, _agents| {
-        let rows = store.list_teams().map_err(store_error)?;
-        Ok(rows.iter().map(team_view).collect())
-    })
-    .await?;
-    Ok(TeamList { teams })
+    blocking(&ctx, list_teams).await
 }
 
 async fn show(ctx: RequestCtx, params: TeamRef) -> Result<Team, ErrorBody> {
-    blocking(&ctx, move |store, _agents| {
-        Ok(team_view(&selectors::team(store, &params.team)?))
+    blocking(&ctx, move |store, agents| show_team(store, agents, &params)).await
+}
+
+/// `team.list` for the caller of `agents`: an agent run sees the teams with a place in its scope (decision 0191, G-d).
+pub(super) fn list_teams(store: &Store, agents: &Agents) -> Result<TeamList, ErrorBody> {
+    let rows = store.list_teams().map_err(store_error)?;
+    let rows = run_lists::teams_in_scope(store, agents, rows)?;
+    Ok(TeamList {
+        teams: rows.iter().map(team_view).collect(),
     })
-    .await
+}
+
+/// `team.show`: an agent run is refused a team with no place in its scope (decision 0191, G-d, fail closed). The
+/// team's view lists nothing, so there is nothing to trim.
+pub(super) fn show_team(
+    store: &Store,
+    agents: &Agents,
+    params: &TeamRef,
+) -> Result<Team, ErrorBody> {
+    let row = run_lists::visible_team(store, agents, teams::SHOW, &params.team)?;
+    Ok(team_view(&row))
 }
 
 async fn update(ctx: RequestCtx, params: TeamUpdateParams) -> Result<Team, ErrorBody> {

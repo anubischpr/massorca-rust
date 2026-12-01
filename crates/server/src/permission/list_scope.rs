@@ -2,7 +2,9 @@
 //! own predicate, so a list and the guard cannot disagree. The owner's and devices' lists are unchanged.
 
 use massorca_core_agents::RunIdentity;
+use massorca_core_store::{AutomationRow, Store};
 use massorca_protocol::methods::projects::{Project, ProjectList};
+use massorca_protocol::methods::terminals::{Terminal, TerminalList};
 use massorca_protocol::methods::workspaces::{UnregisteredWorktree, Workspace, WorkspaceList};
 
 use super::Principal;
@@ -47,6 +49,36 @@ pub(crate) fn unregistered_in_scope(
 ) -> Vec<UnregisteredWorktree> {
     retain_in_scope(principal, worktrees, |run, worktree| {
         run.permits(None, Some(&worktree.project_id))
+    })
+}
+
+/// The `terminal.list` reply the principal may see (decision 0191, G-d): a run's terminals in its scope, by the
+/// terminal's workspace and that workspace's project. A workspace the store no longer has is in no project's scope.
+pub(crate) fn scope_terminal_list(
+    principal: &Principal,
+    store: &Store,
+    list: TerminalList,
+) -> TerminalList {
+    TerminalList {
+        terminals: retain_in_scope(principal, list.terminals, |run, terminal: &Terminal| {
+            // A workspace the store no longer has is in no scope, a workspace-only run's included (fail closed).
+            store
+                .get_workspace(&terminal.workspace_id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| run.permits(Some(&terminal.workspace_id), Some(&row.project_id)))
+        }),
+    }
+}
+
+/// The automations a principal's `automation.list` shows: a run's own project's, as the automation handlers check a
+/// write. An automation whose project was removed is in no scope, and a workspace-only run sees none.
+pub(crate) fn automations_in_scope(
+    principal: &Principal,
+    automations: Vec<AutomationRow>,
+) -> Vec<AutomationRow> {
+    retain_in_scope(principal, automations, |run, automation| {
+        run.permits(None, automation.project_id.as_deref())
     })
 }
 
@@ -248,5 +280,101 @@ mod tests {
         assert!(!run.permits(Some("ws-3"), Some("proj-2")));
         let kept = scoped_workspaces(&Principal::Run(run), workspaces());
         assert_eq!(ids(&kept), vec!["ws-1", "ws-2"]);
+    }
+
+    fn terminal(id: &str, workspace: &str) -> Terminal {
+        Terminal {
+            id: id.to_owned(),
+            workspace_id: workspace.to_owned(),
+            state: massorca_protocol::methods::terminals::TerminalState::Live,
+            title: None,
+            cols: 80,
+            rows: 24,
+            pid: None,
+            shell: "sh".to_owned(),
+            cwd: format!("/w/{workspace}"),
+            created_at_ms: 0,
+            exit: None,
+            holds_secrets: false,
+            git_credential_guard: false,
+        }
+    }
+
+    /// A store with workspaces ws-1 and ws-2 of proj-1 and ws-3 of proj-2.
+    fn store_with_workspaces() -> Store {
+        use massorca_core_store::{
+            ProjectKind as StoredProjectKind, ProjectRow, WorkspaceKind as StoredKind,
+            WorkspaceRow, WorkspaceState as StoredState,
+        };
+        let store = Store::open_in_memory().unwrap();
+        for project in ["proj-1", "proj-2"] {
+            store
+                .insert_project(&ProjectRow {
+                    id: project.to_owned(),
+                    kind: StoredProjectKind::Folder,
+                    path: format!("/p/{project}"),
+                    path_key: format!("/p/{project}"),
+                    name: project.to_owned(),
+                    workspaces_root: format!("/p/{project}-ws"),
+                    added_at: 0,
+                    base_ref: None,
+                    icon: None,
+                })
+                .unwrap();
+        }
+        for (id, project) in [("ws-1", "proj-1"), ("ws-2", "proj-1"), ("ws-3", "proj-2")] {
+            store
+                .insert_workspace(&WorkspaceRow {
+                    in_place: false,
+                    id: id.to_owned(),
+                    project_id: project.to_owned(),
+                    kind: StoredKind::Folder,
+                    name: id.to_owned(),
+                    path: format!("/w/{id}"),
+                    path_key: format!("/w/{id}"),
+                    branch: None,
+                    base_ref: None,
+                    created_branch: false,
+                    state: StoredState::Ready,
+                    request_id: None,
+                    created_at: 0,
+                    comment: None,
+                    name_generated: false,
+                })
+                .unwrap();
+        }
+        store
+    }
+
+    /// The terminals `terminal.list` shows the principal, through the function the handler calls.
+    fn scoped_terminals(principal: &Principal, store: &Store) -> Vec<String> {
+        let terminals = vec![
+            terminal("t-1", "ws-1"),
+            terminal("t-2", "ws-2"),
+            terminal("t-3", "ws-3"),
+            terminal("t-gone", "ws-removed"),
+        ];
+        scope_terminal_list(principal, store, TerminalList { terminals })
+            .terminals
+            .into_iter()
+            .map(|terminal| terminal.id)
+            .collect()
+    }
+
+    #[test]
+    fn a_run_lists_only_the_terminals_of_its_scope() {
+        // A workspace the store no longer has is out of scope even when its id is the run's own (N2).
+        let gone = Store::open_in_memory().unwrap();
+        assert!(scoped_terminals(&contained_run_principal(), &gone).is_empty());
+        let store = store_with_workspaces();
+        assert_eq!(
+            scoped_terminals(&run_principal(), &store),
+            vec!["t-1", "t-2"]
+        );
+        assert_eq!(
+            scoped_terminals(&contained_run_principal(), &store),
+            vec!["t-1"]
+        );
+        assert_eq!(scoped_terminals(&Principal::Owner, &store).len(), 4);
     }
 }

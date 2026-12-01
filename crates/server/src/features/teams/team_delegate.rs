@@ -424,7 +424,8 @@ fn title_of(text: &str) -> Result<String, ErrorBody> {
     non_blank(&title, "the task text")
 }
 
-fn delegation_tree(
+/// `team.delegation_tree` for the caller of `agents`; the guard scopes the parent task, and [`children_of`] each child.
+pub(super) fn delegation_tree(
     store: &Store,
     agents: &Agents,
     selector: &str,
@@ -437,12 +438,14 @@ fn delegation_tree(
 }
 
 /// Every delegated child of the team, with the task that delegated it, the team's tasks in creation order.
-fn delegation_list(
+/// `team.delegation_list` for the caller of `agents`: a run reads only a team with a place in its scope (decision 0191,
+/// G-d).
+pub(super) fn delegation_list(
     store: &Store,
     agents: &Agents,
     selector: &str,
 ) -> Result<DelegationList, ErrorBody> {
-    let team = selectors::team(store, selector)?;
+    let team = super::run_lists::visible_team(store, agents, teams::DELEGATION_LIST, selector)?;
     let mut links = Vec::new();
     for parent in store.list_tasks(Some(&team.id)).map_err(store_error)? {
         for child in children_of(store, agents, &parent.id)? {
@@ -457,7 +460,9 @@ fn delegation_list(
     Ok(DelegationList { links })
 }
 
-/// The children `parent` delegated, oldest first, with their state.
+/// The children `parent` delegated, oldest first, with their state. A run sees only the children it may read
+/// ([`task_readable`](super::run_lists::task_readable)): a child in another team and outside its scope is left out
+/// (decision 0191, G-d).
 fn children_of(
     store: &Store,
     agents: &Agents,
@@ -469,6 +474,9 @@ fn children_of(
         .map_err(store_error)?
     {
         let row = selectors::task(store, &id)?;
+        if !super::run_lists::task_readable(store, agents, &row)? {
+            continue;
+        }
         let read_only = store
             .task_delegation_parent(&id)
             .map_err(store_error)?
