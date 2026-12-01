@@ -194,9 +194,12 @@ Named gaps, each a follow-up row:
   carries. On a task such a run sees `id`, `team_id`, `project_id`, `bot_id`, `title`, `body`, `origin`, `session_id`,
   `outcome`, `error`, `error_code`, `workspace_id`, `branch`, `column`, `state`, `last_known`, `created_at_ms` and
   `updated_at_ms` (a Board card carries the same subset with its bot's name); on a team project, `id`, `team_id`,
-  `name`, `goal`, `brief`, `created_at_ms` and `source_project` (the linked project's id), while
-  `source_project_name`, `source_kind` and `code_source` describe the linked project and are left empty when that
-  project is outside the run's scope (`team.project_show` and `team.project_list`).
+  `name`, `goal`, `brief`, `created_at_ms`, `code_source` (the team project's own) and `source_project` (the linked
+  project's id), while `source_project_name` and `source_kind` describe the linked project and are left empty when that
+  project is outside the run's scope (`team.project_show`, `team.project_list` and the view `team.project_rm`
+  returns). A resumed session keeps its task's outcome (`agent.resume` clears the session's exit, not the task's
+  outcome; only `task.reopen` clears it, and unlinks the session), so the run of a finished task stays outside its
+  team's Board after a resume: intended, since a finished task's run does not manage the Board.
   `team.list` keeps a team with *any* place in scope (its folder or a linked project), not every place: a bot in its
   team's folder must see its own team even when the team also links a project it may not touch, and a run of a linked
   project sees the team that works there. A team with no folder and no link has no place and is in no scope.
@@ -230,10 +233,11 @@ Named gaps, each a follow-up row:
   `session_id` matches, and `tasks.session_id` has no unique index. A session is linked to one task by every start
   path today, but nothing in the schema enforces it; a unique index on `tasks.session_id` is a future migration, not
   added here.
-- G-d4 (open) No service-level RPC test drives a Teams read over a live run's connection: the server's
-  `tests/service` harness cannot make a live run token (only the agents core issues one, for a run it started), so
-  the handler functions are tested with the request's agents handle directly, and `massorca-cli`'s `run_scope_live`
-  covers the run connection end to end.
+- G-d4 (open) No test reads a Team over a live run's connection: the server's `tests/service` harness cannot make a
+  live run token (only the agents core issues one, for a run it started), so the handler functions are tested with
+  the request's agents handle directly. `massorca-cli`'s `run_scope_live` covers a run's delegation inside its team,
+  its refusal into another team and the coordinator's management of its own Board, but has no live read of
+  `team.list`, `team.show`, the team content reads, `team.delegation_list` or `team.project_show`.
 - G-b (fixed, 2026-11-30) `agent.start --env` names were not checked for a run. The rule is in D6: no home,
   credential, vendor endpoint, config or `MASSORCA_*` name, derived from the vault's refused names, a fixed set of
   prefixes, suffixes and names, and every variable the declared kinds name. It is deliberately broad: a run asks the

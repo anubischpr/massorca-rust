@@ -587,7 +587,7 @@ fn a_finished_task_grants_no_membership() {
 }
 
 /// S4: a coordinator of team a shows its team project linked to project app, outside its scope, without that project's
-/// name, kind or code source; the owner sees them.
+/// name or kind; the owner sees them. The team project's own code source stays.
 #[test]
 fn a_run_sees_no_details_of_a_linked_project_outside_its_scope() {
     let store = board();
@@ -631,11 +631,48 @@ fn a_run_sees_no_details_of_a_linked_project_outside_its_scope() {
         assert_eq!(seen.source_project.as_deref(), Some("app"));
         assert_eq!(seen.source_project_name, None);
         assert_eq!(seen.source_kind, None);
-        assert_eq!(seen.code_source, None);
+        // The code source is the team project's own, not the linked project's, so it stays.
+        assert_eq!(seen.code_source, owner.code_source);
     }
     // A run of project app reads the details of its own project.
     assert_eq!(
         show(&callers.app_run()).source_project_name.as_deref(),
         Some("app")
     );
+}
+
+/// S4 for `team.project_rm`: the removed project's view a coordinator gets back carries no name or kind of a linked
+/// project outside its scope, as `team.project_show` does; the owner's carries them.
+#[test]
+fn a_run_removing_a_project_sees_no_details_of_a_linked_project_outside_its_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let removed = |as_coordinator: bool| {
+        let store = board();
+        task(&store, "a", None, Some("coordinator"));
+        let callers = Callers::new(&store, root.path());
+        let agents = if as_coordinator {
+            callers.run("coordinator", "folder-a", "bot-teams", true)
+        } else {
+            callers.owner.clone()
+        };
+        let (project, _tasks) = team_project::remove_project(
+            &store,
+            &agents,
+            &workspaces_over(&store, root.path()),
+            massorca_protocol::methods::teams::TeamProjectRemoveParams {
+                team: "a".to_owned(),
+                project: "linked".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(store.get_team_project("linked").unwrap().is_none());
+        project
+    };
+    let seen = removed(true);
+    assert_eq!(seen.source_project.as_deref(), Some("app"));
+    assert_eq!(seen.source_project_name, None);
+    assert_eq!(seen.source_kind, None);
+    let owner = removed(false);
+    assert_eq!(owner.source_project_name.as_deref(), Some("app"));
+    assert!(owner.source_kind.is_some());
 }

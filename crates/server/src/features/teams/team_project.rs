@@ -145,8 +145,8 @@ async fn remove(
     params: TeamProjectRemoveParams,
 ) -> Result<TeamProject, ErrorBody> {
     let workspaces = shared(&ctx);
-    let (project, tasks) = blocking(&ctx, move |store, _agents| {
-        remove_project(store, &workspaces, params)
+    let (project, tasks) = blocking(&ctx, move |store, agents| {
+        remove_project(store, agents, &workspaces, params)
     })
     .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &project.team_id);
@@ -241,8 +241,10 @@ pub(super) fn update_project(
     Ok(project_view(&row, &workspace_projects(workspaces)?))
 }
 
-fn remove_project(
+/// `team.project_rm` for the caller of `agents`; the view it returns is the one `team.project_show` gives that caller.
+pub(super) fn remove_project(
     store: &Store,
+    agents: &Agents,
     workspaces: &Workspaces,
     params: TeamProjectRemoveParams,
 ) -> Result<(TeamProject, Vec<String>), ErrorBody> {
@@ -257,7 +259,7 @@ fn remove_project(
         ));
     }
     let tasks = linked.into_iter().map(|task| task.id).collect();
-    Ok((project_view(&row, &linked_projects), tasks))
+    Ok((project_for_caller(agents, &row, &linked_projects), tasks))
 }
 
 /// The stored name of a recorded code source. Only a team with Workspaces on records one; clearing needs none.
@@ -347,8 +349,8 @@ fn workspace_projects(workspaces: &Workspaces) -> Result<Vec<WorkspaceProject>, 
 }
 
 /// The wire view of a project as the caller of `agents` may read it (decision 0191, S4): a run reads its own team's
-/// projects wherever they are linked, so for a linked project outside its scope the linked project's name, kind and code
-/// source are left empty; its id stays, as on the team project row.
+/// projects wherever they are linked, so for a linked project outside its scope that project's name and kind are left
+/// empty. Its id stays, as on the team project row, and so does the team project's own code source.
 fn project_for_caller(
     agents: &Agents,
     row: &TeamProjectRow,
@@ -360,7 +362,6 @@ fn project_for_caller(
     {
         view.source_project_name = None;
         view.source_kind = None;
-        view.code_source = None;
     }
     view
 }
