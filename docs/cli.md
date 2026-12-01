@@ -394,8 +394,9 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   variables the kind lists in `run_env` (none for the built-in kinds), and never a home,
   credential, vendor endpoint, config or `MASSORCA_*` variable, nor any variable an agent kind
   declares (`request.invalid_params`, naming the allowed names). A run never makes a team
-  (`team create`), and renames one (`team update --name`) only when every place the team runs
-  is in its scope. A run's `agent delegate` must carry
+  (`team create`), and changes a team's name, purpose or workspaces flag (`team update`) only
+  when every place the team runs is in its scope. No two teams' names may differ only in case
+  (`team.name_in_use`), for any caller. A run's `agent delegate` must carry
   the parent run's token (`agent.delegate_token_required` otherwise), and the sessions a run
   starts never receive vault variables. A command run
   after its run has ended fails the handshake with `auth.run_token_invalid`, whose message

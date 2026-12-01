@@ -152,7 +152,9 @@ directory that does not exist has no kinds.
   `env` for this kind (decision 0191, G-h). It is an allowlist: absent or empty means a run sets
   none, and the owner's start is unchanged. A name on the run floor, a `MASSORCA_` or `XDG_`
   name, a home, credential, endpoint or config variable, or one the kind itself declares, makes
-  the declaration invalid. A service older than the field refuses a declaration that has it.
+  the declaration invalid. For package authors: `KindDecl` refuses unknown fields, so a kind that
+  declares `run_env` is invalid on a host older than this change. Open item: package manifests need
+  a minimum-host field before the Marketplace carries kinds that use a new field.
 - `instructions`: optional, `{ "args": [...] }` with `{text}` exactly once and no other
   placeholder (decision 0161). `supported_when: { args, contains }` declares a support probe:
   the kind's program run with `args`, without an account home and with the names an account

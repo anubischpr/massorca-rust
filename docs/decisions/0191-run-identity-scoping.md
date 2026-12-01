@@ -115,9 +115,10 @@ Option B, a run as another OS user or in a sandbox, is not built. It is an owner
   `agent.start` env (`--env`) is an allowlist (G-h, amended 2026-11-30): a run sets only the names the started kind
   lists in its declaration's optional `run_env`, compared without case. Absent, as in every built-in kind, means a run
   sets none. Any other name is refused (`request.invalid_params`); the message names the allowed names, or says the kind
-  allows none, and says to ask the owner. The G-b denylist stays as a floor inside the allowlist: the catalog marks a
-  kind invalid when its `run_env` lists a name the floor refuses or a variable the kind itself names, and the start
-  checks the floor again with every declared kind's names, so no kind can list another kind's home. The floor is every
+  allows none, and says to ask the owner. The G-b denylist stays as a floor inside the allowlist, in two steps. When the
+  catalog loads, a kind is invalid when its `run_env` lists a name the fixed floor refuses or a variable that kind
+  itself names; it cannot see the other kinds' names then. At each start, the floor is checked again against the names
+  every declared kind gives, so no kind can let a run set another kind's home. The floor is every
   name the vault refuses (decision 0071, 0174 A5: `PATH`, `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, temp
   folders, loaders, trust stores, proxies, every `*_BASE_URL`), the `MASSORCA_` and `XDG_` prefixes; the `_KEY`,
   `_KEY_ID`, `_TOKEN`, `_TOKEN_FILE`, `_SECRET`, `_PASSWORD`, `_CREDENTIALS`, `_PROFILE`, `HOME`, `_CONFIG_DIR`,
@@ -184,8 +185,11 @@ Named gaps, each a follow-up row:
 - G-i (fixed, 2026-11-30) `team.update` checked only the `access` field and `team.create` was open, so a run could
   rename any team and create one under the old name; an owner's `@team:Name` line then filed its Todo task in the
   run's team, where the run read it. `team.create` is now refused for a run (`permission.run_scope`, the D5 shape),
-  and a rename needs every place the team uses in the run's scope (`require_team_in_scope`), as a bot's rename does.
-  Other team edits are as before. No existing flow has a run make teams: the run instructions, `docs/cli.md`, room
+  and a change to what the room router reads or where work runs (the name, the purpose, the workspaces flag) needs
+  every place the team uses in the run's scope (`require_team_in_scope`), as a bot's rename does; the router puts every
+  team's purpose in its routing prompt. Since the router matches team names without case, a create or a rename whose
+  name differs from another team's only in case is refused with `team.name_in_use`, for the owner too. A team's shape
+  (`character`) stays open to a run, and full access stays the owner's choice. No existing flow has a run make teams: the run instructions, `docs/cli.md`, room
   routing and delegation all leave team creation to the owner.
 - G-c (fixed, 2026-11-30) `team.bot_add`, `team.bot_rm`, `team.bot_update`, `team.project_add` and
   `team.project_update` were open to a run, so a run could add a bot of its choosing to any team, or repoint its team
@@ -209,7 +213,7 @@ point at something outside its scope.
 
 | Entity | How the owner addresses it | Run can create | Run can rename | Rule now |
 |---|---|---|---|---|
-| Team | `@team:Name` in a room line; `--team NAME` (id, then exact name) | No | Only a team whose every place is in its scope | `team.create` refused; a name change of `team.update` checks `require_team_in_scope` (G-i) |
+| Team | `@team:Name` in a room line, matched without case; `--team NAME` (id, then exact name) | No | Only a team whose every place is in its scope | `team.create` refused; the router-visible fields (name, purpose) and `workspaces` check `require_team_in_scope`; a name equal to another team's ignoring case is refused, owner included (G-i) |
 | Bot | `@Name` in a room line; `--bot NAME` within its team | Only in a team in its scope | Only in a team in its scope | `team.bot_add`, `team.bot_update` by every place the team uses (G-c) |
 | Team project | `@project:Name` in a room line; `--project NAME` within its team | Only where it runs in its scope | Only where it runs in its scope, before and after | `team.project_add`, `team.project_update` by where it runs (G-c); `team.project_rm` is open and makes the name unknown |
 | File | `@file:path` inside a team project's folder | Not a record | Not a record | Resolved inside its project's folder; leaving it is `team.room_file_outside` |
