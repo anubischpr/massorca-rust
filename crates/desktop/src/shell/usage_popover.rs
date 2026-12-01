@@ -279,7 +279,7 @@ fn status_body(
             vec![usage_text(text, theme).into_any_element()]
         }
         UsageStatus::UpdateRequired => {
-            vec![usage_text(update_required_text(kind.label()), theme)]
+            vec![usage_text(update_required_text(kind.label()), theme).into_any_element()]
         }
         UsageStatus::Unavailable | UsageStatus::NeedsNewerService => {
             vec![usage_text("Usage unavailable".to_owned(), theme).into_any_element()]
@@ -300,11 +300,11 @@ fn status_body(
             blocks
         }
         UsageStatus::Refreshing { .. } if usage.windows.is_empty() => {
-            vec![refreshing_row(false, theme)]
+            vec![refreshing_row(false, theme).into_any_element()]
         }
         UsageStatus::Refreshing { .. } => {
             let mut blocks = windows_section(usage, position, palette, theme);
-            blocks.push(refreshing_row(true, theme));
+            blocks.push(refreshing_row(true, theme).into_any_element());
             blocks
         }
         UsageStatus::Percent(_) | UsageStatus::TokensOnly => {
