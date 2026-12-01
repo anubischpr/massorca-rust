@@ -22,7 +22,7 @@ Inventory IDs: D-WS-30 (Desktop). Android: the phone Board (pending-owner-review
 
 ## Variants and sizes
 
-- Four columns proposed: Open, Running, Waiting for you, Done. The owner did not set the columns (see open points).
+- Four columns. The names are the owner's decision (A121, pending-owner-review "Board columns"). Recommended: To do, Running, Waiting for you, Done. Drawn today: Open, Running, Waiting for you, Done. Columns follow the task state: To do holds Not started; Running holds Working and Unknown; Waiting for you holds Waiting for you, Stopped and Stuck; Done holds Done.
 - One card form: title, team or bot name, status and time.
 - Columns keep their width; the Board scrolls sideways when they overflow.
 
@@ -80,6 +80,6 @@ Not on Android in v1. If the Board appears on Android, group cards into status s
 Token gaps: none. Column width is `layout.board.column.width`.
 
 Open points:
-- The four columns are a proposal; the owner did not define the Board columns. Confirm.
+- Column names: three options are with the owner (A121). The recommendation is To do, Running, Waiting for you, Done; the state-to-column mapping is the same for all three.
 - Whether a finished agent moves its card to Done automatically is not defined. Confirm.
 - Enter on a card has no target yet: opening a task has no detail row, because the inventory covers issues and PRs only. Confirm.
