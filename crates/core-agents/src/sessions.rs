@@ -2930,7 +2930,7 @@ fn kept_options(decl: &KindDecl, origin: &SessionOrigin) -> KeptOptions {
             kept.model = Some(model.to_owned());
         } else {
             kept.notes.push(format!(
-                "The model {model} is no longer accepted by {}, so this run did not use it.",
+                "The model {model} is not among the declared models of {}, so this run did not use it.",
                 decl.name
             ));
         }
@@ -3624,6 +3624,11 @@ pub(crate) mod tests {
         let note = |what: &str, value: &str| {
             format!("The {what} {value} is no longer accepted by Fake, so this run did not use it.")
         };
+        let not_declared = |value: &str| {
+            format!(
+                "The model {value} is not among the declared models of Fake, so this run did not use it."
+            )
+        };
 
         assert_eq!(
             kept_options(&decl, &origin("other", "low")),
@@ -3642,7 +3647,7 @@ pub(crate) mod tests {
                 model: None,
                 effort: Some("high".to_owned()),
                 args: ["--effort", "high"].map(str::to_owned).to_vec(),
-                notes: vec![note("model", "retired")],
+                notes: vec![not_declared("retired")],
             },
             "a model no choice lists is left out, and the effort is kept"
         );
@@ -3675,7 +3680,9 @@ pub(crate) mod tests {
         assert_eq!(retired.args, ["-c", "model_reasoning_effort=high"]);
         assert_eq!(
             retired.notes,
-            ["The model gpt-5.6-sol is no longer accepted by Codex, so this run did not use it."]
+            [
+                "The model gpt-5.6-sol is not among the declared models of Codex, so this run did not use it."
+            ]
         );
     }
 
