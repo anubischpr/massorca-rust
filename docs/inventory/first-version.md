@@ -2,7 +2,7 @@
 
 Status: proposal for the owner to validate, 2026-11-12 (written overnight, without questions to the owner).
 
-This is the short list to read first. It lists only the features proposed for the first version: **190 of 545**, one line each, grouped by domain. Everything else is "later" or "drop" in the [README summary table](README.md#summary-table), with a reason per row. The inventory describes **pv96** (commit `d3c6311a531`, `custom/integration` plus 852 unmerged commits).
+This is the short list to read first. It lists only the features proposed for the first version: **192 of 545**, one line each, grouped by domain. Everything else is "later" or "drop" in the [README summary table](README.md#summary-table), with a reason per row. The inventory describes **pv96** (commit `d3c6311a531`, `custom/integration` plus 852 unmerged commits).
 
 How to read a line: **ID** feature name: what the user gets. `size` (S = days, M = 1-2 weeks, L = several weeks, XL = months). *(owner direction)* means the owner's design decisions put it here; *(pv96)* means the pv96 delta added or changed it. The full description is in the domain document named in each heading.
 
@@ -14,9 +14,9 @@ A Rust core that runs as a service on Windows, macOS, Linux and a headless VPS, 
 
 | | S | M | L | XL | Total |
 |---|---|---|---|---|---|
-| First version | 49 | 96 | 42 | 3 | 190 |
+| First version | 50 | 97 | 42 | 3 | 192 |
 
-The three XL items are the structured chat platform (AG-15), the Claude chat adapter (AG-17) and the Conference room (AUTO-13). All three come from the owner's decisions. This is still a large first version. The first pass on `custom/integration` proposed 137; the owner's design decisions added 31, the pv96 delta 13, and the overnight design decisions and consistency pass 9 more. Trimming candidates are the first item in [open-questions.md](open-questions.md).
+The three XL items are the structured chat platform (AG-15), the Claude chat adapter (AG-17) and the Conference room (AUTO-13). All three come from the owner's decisions. This is still a large first version. The first pass on `custom/integration` proposed 137; the owner's design decisions added 31, the pv96 delta 13, the overnight design decisions and consistency pass 9 more, and the owner's findings of 2026-11-29 two more (AG-37, SKL-45). Trimming candidates are the first item in [open-questions.md](open-questions.md).
 
 ## Features by domain
 
@@ -87,7 +87,7 @@ The three XL items are the structured chat platform (AG-15), the Claude chat ada
 - **SCM-09** Create pull or merge request from a branch: After push, open a PR or MR with base, title, body and draft state. `L`
 - **SCM-22** Unified task drawer and source picker: The Tasks page lists tasks waiting for approval and opens a create screen for a task or session; one list across enabled sources, with the WorkSpaces or Bot Team switch still gated. `M` *(owner direction)* *(pv96)*
 
-### Agent integrations (15 of 36, [agents.md](agents.md))
+### Agent integrations (16 of 37, [agents.md](agents.md))
 
 - **AG-01** Supported agent catalog, defaults and enable/disable: Pick, default and hide from 45 known agent CLIs with stable ids and an auto-pick order. `M`
 - **AG-02** Install detection, refresh and installation help: See which agent CLIs are installed on local, WSL or SSH hosts, refresh after installing, link to install docs. `M`
@@ -104,6 +104,7 @@ The three XL items are the structured chat platform (AG-15), the Claude chat ada
 - **AG-17** Claude structured adapter: Claude Code runs as a structured chat, with the checklist format and a design-system folder grant in linked worktrees. `XL` *(pv96)*
 - **AG-23** Model catalog service for chats: The chat model picker shows one featured set per agent and folds the rest under "More models". `L` *(owner direction)* *(pv96)*
 - **AG-26** Delegated (child) sessions: A chat hands a task to a child session, by default in its own worktree; the current worktree only for read-only work, a plain folder, or a manual pick on the card, and then the parent waits (child placement rules, owner 2026-11-12). `L` *(owner direction)* *(pv96)*
+- **AG-37** Composer @ mention menu: Typing @ in a composer opens a menu of agents, files and sessions; each pick shows as a chip with its own icon. `M` *(owner direction)*
 
 ### Agent status and hooks (12 of 26, [agent-status.md](agent-status.md))
 
@@ -203,9 +204,10 @@ The three XL items are the structured chat platform (AG-15), the Claude chat ada
 - **BRW-02** Tabs, popups and page-opened windows: Open, switch and close browser tabs in the workspace's side panel; links and popups open as tabs in the pane. `M` *(pv96)*
 - **BRW-07** Localhost preview of dev servers: Open a dev server running in a worktree in the pane under a stable per-worktree name. `M`
 
-### Skills, plugins and marketplace (1 of 44, [skills-and-plugins.md](skills-and-plugins.md))
+### Skills, plugins and marketplace (2 of 45, [skills-and-plugins.md](skills-and-plugins.md))
 
 - **SKL-27** Marketplace page and catalog: One page for tools, agents, skills and services, opened from the activity rail, with a sidebar list and a Settings pane. `L` *(owner direction)* *(pv96)*
+- **SKL-45** Every item shows its own icon: Tools, agents, skills, providers, projects and extensions show their own mark from the package listing; the kind icon is only the fallback. `S` *(owner direction)*
 
 ### Command-line interface (17 of 37, [cli.md](cli.md))
 

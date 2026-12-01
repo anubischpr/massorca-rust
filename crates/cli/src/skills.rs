@@ -129,6 +129,7 @@ pub enum AgentArg {
     Aug,
     Muse,
     Zcode,
+    Antigravity,
 }
 
 /// The `skills installed` result.
@@ -354,6 +355,7 @@ fn wire_agents(agents: &[AgentArg]) -> Vec<PlacementAgent> {
             AgentArg::Aug => PlacementAgent::Aug,
             AgentArg::Muse => PlacementAgent::Muse,
             AgentArg::Zcode => PlacementAgent::Zcode,
+            AgentArg::Antigravity => PlacementAgent::Antigravity,
         })
         .collect()
 }
@@ -445,6 +447,7 @@ fn agent_name(agent: PlacementAgent) -> &'static str {
         PlacementAgent::Aug => "aug",
         PlacementAgent::Muse => "muse",
         PlacementAgent::Zcode => "zcode",
+        PlacementAgent::Antigravity => "antigravity",
         PlacementAgent::Unknown => "unknown agent",
     }
 }
@@ -460,5 +463,24 @@ fn state_text(state: PlacementState) -> &'static str {
         PlacementState::SkippedModified => "skipped: changed since MassOrca placed it",
         PlacementState::SkippedCopyFailed => "skipped: the copy failed",
         PlacementState::Unknown => "unknown state",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::ValueEnum;
+
+    use super::*;
+
+    #[test]
+    fn agent_antigravity_names_the_antigravity_placement_id() {
+        let arg = AgentArg::from_str("antigravity", false).expect("an --agent value");
+        let wire = wire_agents(&[arg]);
+        assert_eq!(
+            serde_json::to_value(wire[0]).expect("encodes"),
+            "antigravity"
+        );
+        assert_eq!(agent_name(wire[0]), "antigravity");
+        assert!(AgentArg::from_str("gentle-shell", false).is_err());
     }
 }

@@ -48,9 +48,9 @@ fn a_missing_folder_has_no_data() {
 fn an_oversized_line_is_skipped_and_the_next_one_still_parses() {
     let home = tempfile::tempdir().unwrap();
     let log = home.path().join("big.jsonl");
-    let mut text = "x".repeat(super::MAX_LINE_BYTES + 10);
+    let mut text = "x".repeat(crate::log_files::MAX_LINE_BYTES + 10);
     text.push_str("\n{\"k\":1}\n");
-    text.push_str(&"y".repeat(super::MAX_LINE_BYTES + 10));
+    text.push_str(&"y".repeat(crate::log_files::MAX_LINE_BYTES + 10));
     fs::write(&log, text).unwrap();
     let mut seen = Vec::new();
     super::scan(&log, "\"k\"", |value| seen.push(value));

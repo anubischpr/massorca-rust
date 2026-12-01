@@ -87,6 +87,9 @@ pub const AGENT_SETTINGS: &str = "agent-settings/1";
 pub const AGENT_FAST: &str = "agent-fast/1";
 /// `agent.fork` (decision 0168): a new session from a copy of an exited session's conversation, by the kind's fork form.
 pub const AGENT_FORK: &str = "agent-fork/1";
+/// `model`, `effort` and `fast` on `agent.delegate` (decision 0055, amended 2026-11-30): the child starts with them, checked
+/// against its own kind as `agent.start` checks them. A host without it ignores the fields.
+pub const AGENT_DELEGATE_OPTIONS: &str = "agent-delegate-options/1";
 /// Structured chat sessions (`agent.chat.*`, decision 0101): `agent.chat.start`, the transcript stream, history paging,
 /// approvals and interrupt, and `chat` on `agent.kinds`. Not offered until the service runs chat sessions.
 pub const AGENT_CHAT: &str = "agent-chat/1";
@@ -109,6 +112,12 @@ pub const GIT_REBASE_BASE: &str = "git-rebase-base/1";
 pub const HOSTED_REVIEW: &str = "hosted-review/1";
 /// `hosted_review.provider_status`: the sign-in status of the host's `gh` and `glab`, read-only (decision 0188).
 pub const HOSTED_REVIEW_STATUS: &str = "hosted-review-status/1";
+/// `hosted_review.rate_limit` and the last known mark on `hosted_review.for_branch`: the host's `gh` request budget and
+/// the pause after a rate-limit refusal (decision 0189).
+pub const HOSTED_REVIEW_PACING: &str = "hosted-review-pacing/1";
+/// `hosted_review.enqueue_refresh`, `hosted_review.refresh_now` and the `hosted_review.changed` topic: the paced
+/// background refresh of branch reviews (decision 0200).
+pub const HOSTED_REVIEW_REFRESH: &str = "hosted-review-refresh/1";
 /// The secret vault (`secret.*`, decision 0071).
 pub const SECRETS: &str = "secrets/1";
 /// Bot Teams methods (`team.*`, `task.*`) and the `team.changed` and `task.changed` topics (decision 0072).
@@ -141,6 +150,9 @@ pub const EXTENSION_POINTS: &str = "extension-points/1";
 /// Usage and limits of each agent account, read on the host that runs the agent (`usage.list`, `usage.refresh` and the
 /// `usage.changed` topic, decision 0154).
 pub const USAGE: &str = "usage/1";
+/// Local conversation history of Claude Code and Codex, read from their session logs (`history.list`, `history.show`,
+/// decision 0157).
+pub const HISTORY: &str = "history/1";
 /// The run log of a package (`extensions.log`).
 pub const EXTENSIONS_LOG: &str = "extensions-log/1";
 /// Skill discovery (`skills.discover`, SKL-01): the skills agent tools and registered folders keep on this host.
@@ -162,6 +174,8 @@ pub const SELF_UPDATE: &str = "self-update/1";
 pub const PORT_FORWARD: &str = "port-forward/1";
 /// A workspace's files, read-only and held inside its root (`file.list`, `file.read`, decision 0136).
 pub const FILES: &str = "files/1";
+/// Workspace file search by name and path (`file.search`, decision 0185). Not offered by a service that predates it.
+pub const FILE_SEARCH: &str = "file-search/1";
 /// The command table: `commands.describe`, which lists every command with its method, permission and parameters.
 pub const COMMANDS: &str = "commands/1";
 /// Scheduled automation definitions (`automation.*`, decision 0123). Not offered by a service that predates them.
