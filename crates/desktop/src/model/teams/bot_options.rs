@@ -183,6 +183,7 @@ mod tests {
     fn claude() -> KindOptions {
         let kind = AgentKind {
             model: Some(KindModel {
+                listing: None,
                 choices: vec![
                     choice("opus", "Opus", None),
                     choice("sonnet", "Sonnet", None),
@@ -274,6 +275,7 @@ mod tests {
         let mut opus = choice("opus", "Opus", None);
         opus.default = true;
         kind.model = Some(KindModel {
+            listing: None,
             choices: vec![opus],
         });
         let options = kind_options(&[kind]);

@@ -18,6 +18,7 @@ use crate::service::{Command, Refusal, Script, StoreUpdate};
 fn claude() -> AgentKind {
     let mut kind = agent_kind("claude", "Claude Code", PackageState::Enabled);
     kind.model = Some(KindModel {
+        listing: None,
         choices: ["opus", "sonnet"]
             .into_iter()
             .map(|id| KindModelChoice {

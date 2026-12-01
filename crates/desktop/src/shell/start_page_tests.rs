@@ -1642,6 +1642,7 @@ fn claude_with_models() -> AgentKind {
     };
     let mut kind = agent_kind("claude", "Claude", PackageState::Enabled);
     kind.model = Some(KindModel {
+        listing: None,
         choices: vec![
             choice("opus", "Opus", false, None),
             choice(
