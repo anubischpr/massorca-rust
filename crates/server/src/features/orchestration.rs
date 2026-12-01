@@ -3,6 +3,7 @@
 //! Bot Teams Board (`task.*`, decision 0072): no Board row is read or written here.
 
 pub(super) mod commands;
+mod messages;
 
 use massorca_core_store::{
     OrchestrationChange, OrchestrationOutcome, OrchestrationRequestRow, OrchestrationResetScope,
@@ -31,7 +32,7 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
     let methods = &registries.methods;
     let cap = capabilities::ORCHESTRATION;
     let (read, write) = (Permission::Read, Permission::Workspace);
-    Ok(vec![
+    let mut handles = vec![
         registries.capabilities.register(cap, Owner::Core)?,
         methods.register(
             Owner::Core,
@@ -73,7 +74,9 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             request_show,
         )?,
         methods.register(Owner::Core, orchestration::RESET, cap, write, reset)?,
-    ])
+    ];
+    handles.extend(messages::register(registries)?);
+    Ok(handles)
 }
 
 /// The caller's request id, or a fresh one; a blank or overlong id is refused.
