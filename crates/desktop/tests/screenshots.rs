@@ -458,15 +458,15 @@ fn fixture_account(state: FixtureState) -> AccountUsage {
             account.kind = "gentle-shell".into();
             account.account = HOST_ACCOUNT.into();
             account.label = "Gentle Shell".into();
+            // Resets Dec 1, 2027 12:00 UTC, so the popover reads "Resets Dec 1" and the ring "resets December 1" (A116).
+            let reset = 320 * DAY_MS + 4 * HOUR_MS;
             account.windows = vec![
-                UsageWindow {
-                    limited: true,
-                    ..named_monthly("GLM-4.6", 100.0, 9 * DAY_MS)
-                },
-                named_monthly("GPT-5", 82.0, 9 * DAY_MS),
-                named_monthly("Mistral Large", 40.0, 9 * DAY_MS),
-                named_monthly("DeepSeek V3", 12.0, 9 * DAY_MS),
-                named_monthly("Gemma 3", 5.0, 9 * DAY_MS),
+                named_monthly("GLM-4.6", 82.0, reset),
+                named_monthly("Kimi K2", 36.0, reset),
+                named_monthly("Qwen3 Coder", 19.0, reset),
+                named_monthly("DeepSeek V3.2", 7.0, reset),
+                named_monthly("Mistral Large", 3.0, reset),
+                named_monthly("Gemma 3", 1.0, reset),
             ];
         }
         FixtureState::Unavailable => account.state = UsageState::Unknown,
