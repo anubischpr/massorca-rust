@@ -28,6 +28,10 @@ pub struct BundledRow {
     pub action: Option<BundledAction>,
     /// The agents the skill is placed for, in the order the service lists them.
     pub agents: Vec<PlacementAgent>,
+    /// The skill's own icon as SVG markup in one ink, when the host sends one.
+    pub icon: Option<String>,
+    /// The build's version of the skill: it keys the decoded icon, so a new build decodes its own.
+    pub version: String,
 }
 
 /// The rows of the bundled skills, in the order the service lists them.
@@ -58,6 +62,8 @@ fn bundled_row(skill: &BundledSkill) -> BundledRow {
         state_line: state_line(skill.state, &skill.agents),
         action: action(skill.state, &skill.agents),
         agents: skill.agents.clone(),
+        icon: skill.icon.clone(),
+        version: skill.version.clone(),
     }
 }
 
@@ -176,6 +182,20 @@ mod tests {
         assert_eq!(
             bundled_review_sentence("massorca", false, &[]),
             "There is no agent folder on this computer to install massorca in."
+        );
+    }
+
+    #[test]
+    fn a_bundled_row_carries_the_icon_and_version_the_host_sends() {
+        let mut massorca = skill("massorca", BundledSkillState::NotPlaced, &[]);
+        massorca.icon = Some("<svg/>".to_owned());
+        let rows = bundled_rows(std::slice::from_ref(&massorca));
+        assert_eq!(rows[0].icon.as_deref(), Some("<svg/>"));
+        assert_eq!(rows[0].version, massorca.version);
+        let bare = bundled_rows(&[skill("notes", BundledSkillState::NotPlaced, &[])]);
+        assert_eq!(
+            bare[0].icon, None,
+            "a skill without an icon has none to draw"
         );
     }
 }

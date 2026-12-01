@@ -40,6 +40,7 @@ pub struct ExtensionManagerRow {
     on_action: Option<ActionHandler>,
     show_switch: bool,
     show_more: bool,
+    iconless: bool,
 }
 
 impl std::fmt::Debug for ExtensionManagerRow {
@@ -71,6 +72,7 @@ impl ExtensionManagerRow {
             on_action: None,
             show_switch: true,
             show_more: true,
+            iconless: false,
         }
     }
 
@@ -98,6 +100,13 @@ impl ExtensionManagerRow {
     /// The agent's own mark, drawn in the plate in place of the icon.
     pub fn agent(mut self, agent: AgentKind) -> Self {
         self.agent = Some(agent);
+        self
+    }
+
+    /// Leaves the plate empty when there is no logo or agent mark, instead of the icon: a provider's mark that is not
+    /// listed yet draws nothing rather than a generic icon (A111).
+    pub fn without_icon(mut self) -> Self {
+        self.iconless = true;
         self
     }
 
@@ -176,6 +185,9 @@ impl RenderOnce for ExtensionManagerRow {
                 (None, Some(agent)) => div()
                     .debug_selector(move || format!("row-agent:{plate_key}"))
                     .child(AgentIcon::new(agent).size(AgentIconSize::Small))
+                    .into_any_element(),
+                (None, None) if self.iconless => div()
+                    .debug_selector(move || format!("row-empty:{plate_key}"))
                     .into_any_element(),
                 (None, None) => div()
                     .debug_selector(move || format!("row-icon:{plate_key}"))
@@ -461,6 +473,7 @@ mod tests {
         Logo,
         Agent,
         Kind,
+        Empty,
     }
 
     /// Hosts one installed row whose plate draws `source`.
@@ -484,6 +497,7 @@ mod tests {
                 }
                 PlateSource::Agent => row.agent(AgentKind::Claude),
                 PlateSource::Kind => row.icon(IconName::Terminal),
+                PlateSource::Empty => row.without_icon(),
             }
         }
     }
@@ -543,6 +557,21 @@ mod tests {
         assert!(
             cx.debug_bounds("row-agent:row-1").is_none(),
             "no agent mark is drawn"
+        );
+    }
+
+    #[gpui::test]
+    fn a_row_without_an_icon_draws_an_empty_plate_not_the_generic_icon(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = plated(cx, PlateSource::Empty);
+        assert!(
+            cx.debug_bounds("row-empty:row-1").is_some(),
+            "the plate is drawn empty"
+        );
+        assert!(
+            cx.debug_bounds("row-icon:row-1").is_none(),
+            "no generic icon is drawn in place of the missing mark"
         );
     }
 }

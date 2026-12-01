@@ -14,7 +14,9 @@ use massorca_ui::tokens::{SPACE_1, SPACE_2, SPACE_3, TYPE_BODY_SM, TYPE_LABEL};
 use massorca_ui::{ActiveTheme, IconName, TextStyled};
 
 use super::MarketplaceFrame;
+use super::catalogue::{identity_mark, row_leading};
 use super::host_pick::effective_target;
+use super::item_images;
 use crate::model::marketplace::{
     BundledAction, BundledRow, HostTarget, ItemKind, ManagedRow, RootRow, SkillRow,
     bundled_review_sentence, bundled_rows, detected_agents, managed_rows, place_review_sentence,
@@ -192,7 +194,7 @@ pub(super) fn section_of(shell: &Shell, cx: &App) -> SkillsSection {
 }
 
 /// The Skills section under the toolbar: the host's skills with Refresh, and pv96's states (SKL-01).
-pub(super) fn skills_section(frame: &MarketplaceFrame, cx: &App) -> AnyElement {
+pub(super) fn skills_section(frame: &MarketplaceFrame, cx: &mut App) -> AnyElement {
     let theme = *cx.theme();
     let p = &theme.palette;
     let section = &frame.skills;
@@ -329,7 +331,7 @@ fn place_button(frame: &MarketplaceFrame, row: &SkillRow) -> Button {
 }
 
 /// The MassOrca skills group above the discovered skills: each skill's name, description, state and one action (SKL-04).
-fn bundled_group(frame: &MarketplaceFrame, cx: &App) -> Option<AnyElement> {
+fn bundled_group(frame: &MarketplaceFrame, cx: &mut App) -> Option<AnyElement> {
     if frame.skills.bundled.is_empty() {
         return None;
     }
@@ -349,12 +351,19 @@ fn bundled_group(frame: &MarketplaceFrame, cx: &App) -> Option<AnyElement> {
 }
 
 /// One bundled skill as a list row: its description, its state on this computer, and the one action it offers.
-fn bundled_row(frame: &MarketplaceFrame, row: &BundledRow, cx: &App) -> AnyElement {
+fn bundled_row(frame: &MarketplaceFrame, row: &BundledRow, cx: &mut App) -> AnyElement {
     let theme = *cx.theme();
+    let logo = row
+        .icon
+        .as_deref()
+        .and_then(|markup| item_images::bundled_icon(&row.name, &row.version, markup, cx));
     let mut item = ListRow::new(
         SharedString::from(format!("marketplace-bundled-{}", row.name)),
         row.name.clone(),
     );
+    if let Some(leading) = row_leading(identity_mark(logo, None, Some(ItemKind::Skill))) {
+        item = item.leading(leading);
+    }
     if !row.description.is_empty() {
         item = item.secondary(row.description.clone());
     }

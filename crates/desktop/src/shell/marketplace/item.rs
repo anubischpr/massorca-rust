@@ -146,11 +146,11 @@ fn header(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &mut App) -> Any
     header = match identity_mark(
         item_images::logo(frame, item, cx),
         item_mark(item),
-        item.kind,
+        Some(item.kind),
     ) {
         ItemIcon::Logo(logo) => header.logo(logo),
         ItemIcon::Agent(mark) => header.agent(mark),
-        ItemIcon::Kind(_) => header,
+        ItemIcon::Kind(_) | ItemIcon::Unmarked => header,
     };
     if !item.state.is_installed() {
         header = header.action(install_action(frame, item));
@@ -228,11 +228,11 @@ fn banner(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &mut App) -> Opt
     banner = match identity_mark(
         item_images::logo(frame, item, cx),
         item_mark(item),
-        item.kind,
+        Some(item.kind),
     ) {
         ItemIcon::Logo(logo) => banner.logo(logo),
         ItemIcon::Agent(mark) => banner.agent(mark),
-        ItemIcon::Kind(_) => banner,
+        ItemIcon::Kind(_) | ItemIcon::Unmarked => banner,
     };
     for example in &item.examples {
         banner = banner.example(example.clone());
