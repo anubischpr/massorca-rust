@@ -595,14 +595,12 @@ fn a_live_switch_into_an_agent_that_reports_nothing_needs_force() {
     stop(&sandbox, &session);
 }
 
-/// Declares `fake-gs`, a Gentle Shell-like kind (decision 0083, amended): no status mechanism, the readiness rule of its
-/// TUI, and modes that are only live switches. Its stand-in shows an update dialog and a delay before the rule, and logs
-/// every line it reads to `log`, as `early` when the rule had not shown yet and as `typed` otherwise. `ghost` is a mode
-/// whose command the stand-in takes for a prompt.
-fn declare_gentle(sandbox: &Sandbox, log: &std::path::Path) {
+/// Declares `fake-gs`, a profile kind with the readiness marker and switch-only modes of Gentle Shell (decision 0083,
+/// amended). Only the built-in declaration may use a marker, so this kind's modes are refused at start.
+fn declare_gentle_copy(sandbox: &Sandbox) {
     let switch = |id: &str, label: &str| {
         json!({
-            "id": id, "label": id, "bypass": id == "yolo",
+            "id": id, "label": id,
             "live_switch": {
                 "type": "input", "text": format!("/gentle:mode {id}"),
                 "confirm": format!("Permissions: {label}")
@@ -611,19 +609,13 @@ fn declare_gentle(sandbox: &Sandbox, log: &std::path::Path) {
     };
     let kind = json!({
         "id": "fake-gs",
-        "name": "Fake Gentle Shell",
+        "name": "Fake Gentle Shell copy",
         "program": [env!("CARGO_BIN_EXE_massorca-fake-agent")],
-        "args": [
-            "gentle-shell", "--log", log.to_string_lossy(), "--dialog", "--provision-ms", "400"
-        ],
+        "args": ["gentle-shell"],
         "prompt": { "mode": "none" },
         "status": { "mechanism": "none" },
         "ready_screen": "✿ waiting for input",
-        "permission_modes": [
-            switch("normal", "NORMAL"),
-            switch("yolo", "YOLO"),
-            switch("ghost", "GHOST"),
-        ],
+        "permission_modes": [switch("normal", "NORMAL"), switch("yolo", "YOLO")],
         "default_permission_mode": "normal"
     });
     let dir = sandbox.profile_dir("default").join("agents").join("kinds");
@@ -632,65 +624,26 @@ fn declare_gentle(sandbox: &Sandbox, log: &std::path::Path) {
     std::fs::write(dir.join("fake-gs.json"), kind.to_string()).expect("write a kind file");
 }
 
-/// The lines the Gentle Shell stand-in logged, in order.
-fn typed_lines(log: &std::path::Path) -> Vec<String> {
-    std::fs::read_to_string(log)
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
-        .collect()
-}
-
 #[test]
-fn a_switch_is_typed_once_after_the_ready_rule_and_its_line_confirms_it() {
+fn a_profile_kind_that_declares_a_ready_screen_refuses_its_switch_only_mode_at_start() {
     let sandbox = sandbox();
-    let log = sandbox.home().join("gs-typed.log");
-    declare_gentle(&sandbox, &log);
-    let started = start(&sandbox, "fake-gs", &["--mode", "yolo"]);
-    assert_eq!(started["permission_mode"], "yolo");
-    assert!(
-        started.get("mode_confirmed").is_none(),
-        "nothing is confirmed before the switch is typed: {started}"
+    declare_gentle_copy(&sandbox);
+    let error = error_of(
+        &sandbox,
+        &[
+            "agent",
+            "start",
+            "fake-gs",
+            "--workspace",
+            "main",
+            "--mode",
+            "yolo",
+        ],
     );
-    let session = id_of(&started);
-    wait_for_line(&sandbox, &terminal_of(&started), "Permissions: YOLO");
-    eventually("the mode is confirmed", || {
-        let shown = sandbox.json_ok("default", &["agent", "status", &session]);
-        (shown["mode_confirmed"] == json!(true)).then_some(())
-    });
-    assert_eq!(
-        typed_lines(&log),
-        ["typed /gentle:mode yolo"],
-        "one command, typed after the rule showed: nothing reached the dialog or the start"
-    );
-    stopped(&sandbox, &session);
-}
-
-#[test]
-fn a_switch_the_agent_takes_for_a_prompt_stops_and_is_not_typed_again() {
-    let sandbox = sandbox();
-    let log = sandbox.home().join("gs-ghost.log");
-    declare_gentle(&sandbox, &log);
-    let started = start(&sandbox, "fake-gs", &["--mode", "ghost"]);
-    let session = id_of(&started);
-    let notes = eventually("the switch stops with a note", || {
-        let shown = sandbox.json_ok("default", &["agent", "status", &session]);
-        shown["notes"]
-            .as_array()
-            .filter(|notes| !notes.is_empty())
-            .cloned()
-    });
-    let note = notes[0].as_str().unwrap_or_default();
-    assert!(note.contains("started working"), "{note}");
-    assert_eq!(
-        typed_lines(&log),
-        ["typed /gentle:mode ghost"],
-        "the command was typed once and never retried: {note}"
-    );
-    let shown = sandbox.json_ok("default", &["agent", "status", &session]);
-    assert!(
-        shown.get("mode_confirmed").is_none(),
-        "an unconfirmed switch is not recorded as confirmed: {shown}"
-    );
-    stopped(&sandbox, &session);
+    assert_eq!(error["code"], "agent.mode_unavailable", "{error}");
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(message.contains("ready_screen"), "{message}");
+    let started = start(&sandbox, "fake-gs", &[]);
+    assert_eq!(started["mode_source"], "vendor_default", "{started}");
+    stopped(&sandbox, &id_of(&started));
 }

@@ -32,6 +32,22 @@ pub(crate) fn shows(screen: &str, marker: &str) -> bool {
     !marker.is_empty() && compact(screen).contains(&marker)
 }
 
+/// The text Gentle Shell shows on an empty input line, after its prompt glyph.
+const INPUT_PLACEHOLDER: &str = "type, or / for commands";
+
+/// Whether the input line of `screen` holds nothing a typed command would join: its text after the prompt glyph is empty,
+/// or only the placeholder. The last such line decides; a screen without one is not empty, so nothing is typed into it.
+pub(crate) fn input_is_empty(screen: &str) -> bool {
+    screen
+        .lines()
+        .rev()
+        .find_map(|line| line.trim_start().strip_prefix('›'))
+        .is_some_and(|text| {
+            let text = text.trim();
+            text.is_empty() || text == INPUT_PLACEHOLDER
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -49,6 +65,23 @@ mod tests {
         assert!(!shows("✾ working…", "✿ waiting for input"));
         assert!(!shows("✿ waiting", "✿ waiting for input"));
         assert!(!shows("anything", "   "), "a blank marker shows nowhere");
+    }
+
+    #[test]
+    fn an_input_line_holding_only_the_placeholder_or_nothing_is_empty() {
+        assert!(input_is_empty(
+            "✿ waiting for input\n›   type, or / for commands"
+        ));
+        assert!(input_is_empty("✿ waiting for input\n›"));
+        assert!(!input_is_empty("✿ waiting for input\n›   hello"));
+        assert!(
+            !input_is_empty("✿ waiting for input"),
+            "no input line: not empty"
+        );
+        assert!(
+            input_is_empty("› old draft\n✿ waiting for input\n›   type, or / for commands"),
+            "the last input line decides"
+        );
     }
 
     #[test]

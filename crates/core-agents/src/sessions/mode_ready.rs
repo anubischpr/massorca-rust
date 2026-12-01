@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::modes::ReadySwitch;
-use crate::screen_ready::shows;
+use crate::screen_ready::{input_is_empty, shows};
 
 /// How long a run may take to show its readiness marker, provisioning included.
 pub(crate) const READY_WAIT: Duration = Duration::from_secs(120);
@@ -110,6 +110,16 @@ pub(crate) fn switch_when_ready(
         }
         Wait::Stop | Wait::Gone => return Outcome::Gone,
     }
+    // The screen is read again just before the write: a draft on the input line would take the command into it.
+    match screen() {
+        None => return Outcome::Gone,
+        Some(text) if !input_is_empty(&text) => {
+            return Outcome::Stopped(format!(
+                "mode {mode} was not typed: the input line holds a draft, which the command would join"
+            ));
+        }
+        Some(_) => {}
+    }
     if !write(bytes) {
         return Outcome::Gone;
     }
@@ -157,6 +167,8 @@ mod tests {
     use super::*;
 
     const READY: &str = "✿ waiting for input";
+    /// The marker with the empty input line under it, as the screen shows it.
+    const SCREEN: &str = "✿ waiting for input\n›   type, or / for commands";
     const CONFIRM: &str = "Permissions: YOLO";
 
     fn switch(confirm: Option<&str>) -> ReadySwitch {
@@ -207,13 +219,13 @@ mod tests {
 
     #[test]
     fn the_command_is_typed_once_after_the_marker_and_then_confirmed() {
-        let confirmed = format!("{READY}\nPermissions: YOLO");
+        let confirmed = format!("{SCREEN}\nPermissions: YOLO");
         let mut screen = frames(&[
             "booting…",
             "update dialog: 1. Update now  > 2. Not now",
             "provisioning",
-            READY,
-            READY,
+            SCREEN,
+            SCREEN,
             confirmed.as_str(),
         ]);
         let (outcome, writes) = run(&switch(Some(CONFIRM)), &mut screen);
@@ -240,7 +252,7 @@ mod tests {
 
     #[test]
     fn a_screen_that_starts_working_stops_the_switch_and_is_never_retried() {
-        let mut screen = frames(&[READY, "✾ working…"]);
+        let mut screen = frames(&[SCREEN, SCREEN, "✾ working…"]);
         let (outcome, writes) = run(&switch(Some(CONFIRM)), &mut screen);
         assert_eq!(writes, 1, "one command typed, none retried");
         let Outcome::Stopped(note) = outcome else {
@@ -251,7 +263,7 @@ mod tests {
 
     #[test]
     fn a_confirm_line_that_never_shows_stops_the_switch_without_a_retry() {
-        let mut screen = frames(&[READY]);
+        let mut screen = frames(&[SCREEN]);
         let (outcome, writes) = run(&switch(Some(CONFIRM)), &mut screen);
         assert_eq!(writes, 1);
         let Outcome::Stopped(note) = outcome else {
@@ -262,7 +274,7 @@ mod tests {
 
     #[test]
     fn a_switch_without_a_confirm_line_is_typed_and_not_awaited() {
-        let mut screen = frames(&[READY]);
+        let mut screen = frames(&[SCREEN]);
         assert_eq!(run(&switch(None), &mut screen), (Outcome::Typed, 1));
     }
 
@@ -277,17 +289,32 @@ mod tests {
                     None
                 } else {
                     shown = true;
-                    Some(READY.to_owned())
+                    Some(SCREEN.to_owned())
                 }
             }
         };
         let (outcome, writes) = run(&switch(Some(CONFIRM)), &mut ready_then_gone);
-        assert_eq!((outcome, writes), (Outcome::Gone, 1));
+        assert_eq!(
+            (outcome, writes),
+            (Outcome::Gone, 0),
+            "a screen gone before the write gets nothing typed"
+        );
+    }
+
+    #[test]
+    fn a_draft_on_the_input_line_stops_the_switch_without_typing() {
+        let mut screen = frames(&["✿ waiting for input\n›   hello"]);
+        let (outcome, writes) = run(&switch(Some(CONFIRM)), &mut screen);
+        assert_eq!(writes, 0, "a draft is never joined by the command");
+        let Outcome::Stopped(note) = outcome else {
+            panic!("expected a stop, got {outcome:?}");
+        };
+        assert!(note.contains("draft"), "{note}");
     }
 
     #[test]
     fn a_failed_write_ends_the_switch_as_gone() {
-        let mut screen = frames(&[READY]);
+        let mut screen = frames(&[SCREEN]);
         let outcome = switch_when_ready(
             "yolo",
             &switch(Some(CONFIRM)),

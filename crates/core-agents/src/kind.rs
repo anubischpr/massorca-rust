@@ -864,6 +864,19 @@ impl KindDecl {
                 .any(|target| *target == EventTarget::Idle)
     }
 
+    /// The readiness marker a live switch without an idle state may wait for (decision 0083, amended): the kind's
+    /// `ready_screen`, but only for a kind whose marker and permission modes equal the built-in declaration of the same id.
+    /// A package or profile kind that declares a marker gets none, as a usage refresh is not run from one either.
+    pub fn ready_screen_of(&self) -> Option<&str> {
+        let declared = self.ready_screen.as_deref()?;
+        let built_in = crate::catalog::built_ins()
+            .into_iter()
+            .find(|built_in| built_in.id == self.id)?;
+        (built_in.ready_screen.as_deref() == Some(declared)
+            && built_in.permission_modes == self.permission_modes)
+            .then_some(declared)
+    }
+
     /// Whether `agent.credentials.import` works for the kind.
     pub fn credentials_supported(&self) -> bool {
         self.credentials

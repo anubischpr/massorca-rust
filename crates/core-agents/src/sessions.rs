@@ -917,6 +917,7 @@ impl Agents {
         // The run is registered before its program starts, and the status lock is held until its row exists, so the
         // run's first hook report waits for both instead of being refused.
         // A switch that waits for the run's readiness marker is typed by its own watch, which holds the run's input meanwhile.
+        let ready_pending = mode.ready_switch.is_some();
         let ready_switch = mode.ready_switch.clone().map(|switch| {
             (
                 mode.mode.permission_mode.clone().unwrap_or_default(),
@@ -1052,6 +1053,10 @@ impl Agents {
         let mut session = match viewed.and_then(|session| begun.map(|()| session)) {
             Ok(session) => session,
             Err(mut error) => {
+                // The readiness watch was not started: its run keeps no switching mark (decision 0083, amended).
+                if ready_pending {
+                    self.end_switching(&session_id);
+                }
                 // A chat run whose start failed after its row exists is ended, so no program outlives the call; the
                 // error names the session it leaves, ended.
                 if let Started::Chat(chat_run) = &started {
@@ -1291,7 +1296,10 @@ impl Agents {
         // As in `start`: recorded before the program starts, settled once the row names the new terminal.
         mark_starting(&run_dir).inspect_err(|_| remove_dir(&run_dir))?;
         instructions::record_withheld(&run_dir, instructions_withheld.as_deref());
-        run_notes::record(&run_dir, &kept.notes);
+        // The notes of the resume and of the mode it left out (decision 0083, amended).
+        let mut notes = kept.notes.clone();
+        notes.extend(mode.notes.iter().cloned());
+        run_notes::record(&run_dir, &notes);
         fast_mode::record(&run_dir, fast.is_some());
         // The account this run uses, and the ref whose conversation its exit may show missing (decision 0160). The run
         // directory holds the earlier run's files, so it is kept on a failure here.
@@ -1803,7 +1811,9 @@ impl Agents {
             .live_switch
             .as_ref()
             .map(|switch| switch.text.clone());
-        let typed = {
+        // Typed now, or left to a watch that types it once the run's readiness marker shows on its visible screen
+        // (decision 0083, amended): a kind without an idle state never gets a switch typed into a run that may be busy.
+        let (typed, watched) = {
             let mut live = lock(&self.inner.status);
             let row = self.reload(&row.id)?;
             let session = self.view_with(&mut live, row)?;
@@ -1818,20 +1828,28 @@ impl Agents {
                     if let Some(refusal) = input_refusal(run, &session.id, state, false) {
                         return Err(refusal);
                     }
-                    if !run.prompt.has_status && !force {
-                        return Err(AgentError::new(
-                            codes::AGENT_MODE_UNAVAILABLE,
-                            format!(
-                                "kind {} reports no activity, so MassOrca cannot tell whether session {} is in the middle of a prompt, and typing {mode}'s switch now could land inside it; switch with force (agent mode --force) once you know the agent is waiting for input",
-                                decl.id, session.id
-                            ),
-                        ));
+                    if let Some(ready) = modes::watched_switch(&decl, declared)
+                        && !run.prompt.has_status
+                    {
+                        run.switching = true;
+                        (None, Some((terminal, ready, run.prompt.submit.clone())))
+                    } else {
+                        if !run.prompt.has_status && !force {
+                            return Err(AgentError::new(
+                                codes::AGENT_MODE_UNAVAILABLE,
+                                format!(
+                                    "kind {} reports no activity, so MassOrca cannot tell whether session {} is in the middle of a prompt, and typing {mode}'s switch now could land inside it; switch with force (agent mode --force) once you know the agent is waiting for input",
+                                    decl.id, session.id
+                                ),
+                            ));
+                        }
+                        run.switching = true;
+                        // A mode switch starts no turn, so no report answers it: it leaves the typed-since-report flag
+                        // alone, or the next prompt would wait for a report that never comes.
+                        let bytes =
+                            prompt::input_bytes(&text, PasteMode::Plain, &run.prompt.submit);
+                        (Some((terminal, bytes)), None)
                     }
-                    run.switching = true;
-                    // A mode switch starts no turn, so no report answers it: it leaves the typed-since-report flag
-                    // alone, or the next prompt would wait for a report that never comes.
-                    let bytes = prompt::input_bytes(&text, PasteMode::Plain, &run.prompt.submit);
-                    Some((terminal, bytes))
                 }
                 _ => {
                     modes::applies_at_resume(&decl, declared)?;
@@ -1859,9 +1877,17 @@ impl Agents {
         // switching until the write is done, whatever its outcome.
         let written =
             typed.map(|(terminal, bytes)| self.inner.config.terminals.input(&terminal, &bytes));
-        self.end_switching(&row.id);
-        // The switch is typed and the agent is as ready as it was: the queue may go on (decision 0084, D3).
-        self.drain_queue(&row.id);
+        match watched {
+            // The watch ends the run's switching mark and drains its queue itself, once the command is typed or stopped.
+            Some((terminal, ready, submit)) => {
+                self.spawn_ready_switch(&row.id, &terminal, mode.to_owned(), ready, submit);
+            }
+            None => {
+                self.end_switching(&row.id);
+                // The switch is typed and the agent is as ready as it was: the queue may go on (decision 0084, D3).
+                self.drain_queue(&row.id);
+            }
+        }
         let mut live = lock(&self.inner.status);
         if let Some(Err(error)) = written {
             return Err(match error {

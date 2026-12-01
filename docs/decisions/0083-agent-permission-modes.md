@@ -168,7 +168,8 @@ while the model works. Captured on 2026-11-30, the mode commands print one statu
 `Permissions: YOLO`, and likewise `normal`, `auto` and `super-yolo` with their labels.
 
 A kind declares that marker as `ready_screen`, and each live switch may declare `confirm`, the line the screen shows once
-the switch took effect. A mode with only a live switch in a kind that reports no idle state is applied this way:
+the switch took effect. Only the built-in declaration of a kind may use them: a package or profile kind that declares them
+gets its switch-only modes refused at start. A mode with only a live switch in a kind that reports no idle state is applied this way:
 
 - nothing is typed while the marker is absent, so an update dialog or provisioning output never receives it; the wait
   is 120 seconds at most;
@@ -176,6 +177,9 @@ the switch took effect. A mode with only a live switch in a kind that reports no
 - its `confirm` line is awaited for 30 seconds. If the marker disappears first, the agent has taken the command as a
   prompt and the switch stops; if the line never shows, it stops too. Either way the command is not typed again and the
   run keeps a note saying so. A confirmed switch is recorded as confirmed.
+
+Unverified on the real TUI: typing `/` opens an autocomplete menu in which Enter accepts a completion, so a command typed
+this way may not submit as sent. The fake stand-in does not model this.
 
 The mode is recorded as chosen and unconfirmed until its line shows; a kind without a `confirm` line is typed and not
 awaited. A running session's `agent mode` keeps the rule it had: a kind without an idle state needs `force` for a live
