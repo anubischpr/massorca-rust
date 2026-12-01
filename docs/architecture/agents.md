@@ -189,6 +189,9 @@ directory that does not exist has no kinds.
   start another mode in without failing. `default_permission_mode` names the mode the vendor
   CLI starts in by itself; it is informational, may differ by CLI version, and is never shown
   as a session's mode. The built-in modes and their sources are in decision 0083.
+- `ready_screen` (decision 0083, amended), optional: the text the run's terminal shows once the agent waits for input. A
+  mode with only a live switch in a kind with no idle state is typed once it shows, and its `live_switch.confirm` line is
+  awaited; a run whose screen starts working, or whose line never shows, stops that switch with a note and is not retried.
 - `launch_values` (decision 0164), optional: the vendor's spellings of the mode's launch value, in preference order.
   `args` then holds `{value}` exactly once, right after its flag. At launch the first spelling the CLI's `--help` lists
   for that flag is passed, and the first spelling when the help lists none or cannot be read. The help is the
@@ -243,10 +246,10 @@ returns `fetched_at_ms` when a listing succeeded, and `error` (`cli_missing`, `n
 - Declaration: `model.discover` holds `args` (after the kind's program), an optional `stdin` written then closed, and a
   `format`. `lines` reads `id<TAB>label` per line (`agy models`); `claude-control` reads the stream-json
   `control_response` to the `list_models` request that a `-p` run takes on stdin. Built-in discovery is declared by
-  `antigravity`, `claude` and `codex`. `codex-app-server` (decision 0166, amendment) runs `app-server`, sends the chat
-  client's handshake one reply at a time, reads each `model/list` page (following `nextCursor` for at most ten pages), and
-  declares no `stdin`. Gentle Shell (no model
-  option) does not list.
+  `antigravity`, `claude`, `codex` and `gentle-shell`. `codex-app-server` (decision 0166, amendment) runs `app-server`,
+  sends the chat client's handshake one reply at a time, reads each `model/list` page (following `nextCursor` for at most
+  ten pages), and declares no `stdin`. `pi-table` (decision 0166, amendment) reads the table `--list-models` prints after
+  a preamble; see the Gentle Shell bullet below.
 - Run: the program resolves as a start resolves it. The account home is set in `credentials.home_env`, the names a
   check strips and the run identity names are removed, and the process is started with `massorca_process::command`.
   It runs under a 15 second limit (`MASSORCA_MODEL_LISTING_TIMEOUT_MS` for tests), its stdout is read to 8 MiB, and its
@@ -262,13 +265,20 @@ returns `fetched_at_ms` when a listing succeeded, and `error` (`cli_missing`, `n
 - Refusals: a kind that is not enabled is refused with `agent.kind_not_enabled`, as a start refuses it. An account of
   another kind, or an unknown one, is refused with `agent.account_not_found`, and an account with no usable home with
   `agent.credentials_invalid`.
+- Gentle Shell (decision 0166, amendment): its `pi-table` listing runs `--list-models`, which may provision the agent
+  home, so it runs only when `agent.models` asks for it, never in the background `agent.kinds` starts. It runs once per
+  installed program version, keyed by the resolved program path with its size and modified time (no `--version`). The
+  outcome, a table or a failure, is kept for that version, and `refresh` does not run it again. A run that printed a table
+  lists it even when it exits non-zero; output with no table is `failed`, never an empty list. The stamp is cached with
+  the answer in memory, so a restart runs the program once more.
 - Versioned labels (decision 0166, amendment): a declared model whose listed row names the model the vendor resolves
   it to (Claude's `resolvedModel`) shows a label derived from that id: the family word title-cased, then the version
   numbers joined by dots, so `claude-opus-5-5` reads as `Opus 5.5`. A trailing eight-digit date and a bracketed variant
   are dropped. Any other shape, or no resolved id, keeps the declared label. `agent.models` shows it on the declared row,
   and `agent.kinds` shows it on `model.choices[].label` from the last listing of the kind's active account (or of the
   usual home when the kind has never had an account). A discovered row keeps the vendor's own label.
-- Background listing (decision 0166, amendment): when a detected, enabled kind that declares `model.discover` has an
+- Background listing (decision 0166, amendment): when a detected, enabled kind that declares `model.discover` (other than
+  `pi-table`) has an
   active account whose listing is missing or stale (the cache would not answer it fresh), `agent.kinds` starts one
   listing for that account on its own thread and answers at once with the labels it has. A second call while that
   listing is under way starts none. The listing runs as `agent.models` runs it (account home, time limit, failure
