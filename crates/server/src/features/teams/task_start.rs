@@ -27,7 +27,7 @@ use crate::error::ServiceError;
 use crate::features::agents::secret_grant;
 use crate::features::workspace_domain::for_mutation;
 use crate::owner::Owner;
-use crate::permission::Permission;
+use crate::permission::{Permission, Principal};
 use crate::registry::RegistrationHandle;
 
 use super::task::{removed, view_of};
@@ -93,12 +93,14 @@ async fn start(ctx: RequestCtx, params: TaskRef) -> Result<Task, ErrorBody> {
     let workspaces = for_mutation(&ctx).await?;
     // The run gets the vault's variables only when this caller could start an agent with them itself.
     let grant = secret_grant(&ctx);
+    let principal = ctx.principal.clone();
     let (changes, result) = blocking(&ctx, move |store, agents| {
         let mut changes = Changes::default();
-        let result = start_task(
+        let result = start_checked(
             store,
             agents,
             &workspaces,
+            &principal,
             &params.task,
             grant,
             &mut changes,
@@ -108,6 +110,22 @@ async fn start(ctx: RequestCtx, params: TaskRef) -> Result<Task, ErrorBody> {
     .await?;
     publish_changes(&ctx.state, &changes);
     result
+}
+
+/// `task.start` for `principal`: an agent run's start is checked against the task's place before the task's worktree or
+/// the team's folder is made, so a refused start creates nothing (decision 0191).
+fn start_checked(
+    store: &Store,
+    agents: &Agents,
+    workspaces: &Workspaces,
+    principal: &Principal,
+    selector: &str,
+    grant: SecretGrant,
+    changes: &mut Changes,
+) -> Result<Task, ErrorBody> {
+    let row = selectors::task(store, selector)?;
+    super::require_task_place_in_scope(store, principal, tasks::START, &row)?;
+    start_task(store, agents, workspaces, selector, grant, changes)
 }
 
 pub(super) fn start_task(
@@ -1245,5 +1263,219 @@ mod tests {
             "{bare}"
         );
         assert!(!prompt(&team, &bot, &task, None, None).contains("project \""));
+    }
+}
+
+#[cfg(test)]
+mod run_scope_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use massorca_core_agents::{
+        AgentsConfig, BuiltInPackages, KindSettingsStore, RunIdentity, SearchEnv, VendorSearch,
+    };
+    use massorca_core_git::Git;
+    use massorca_core_store::{TaskOrigin, TeamProjectRow};
+    use massorca_core_terminal::{ManagerConfig, TerminalManager, shell::EnvSnapshot};
+
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = massorca_process::command("git")
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// A git repository with one commit on `main`.
+    fn repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("README.md"), "app\n").unwrap();
+        git(dir, &["add", "README.md"]);
+        git(dir, &["commit", "-q", "-m", "first"]);
+    }
+
+    fn task(
+        store: &Store,
+        team: &str,
+        project: Option<&str>,
+        bot: Option<&str>,
+        session: Option<&str>,
+    ) -> TaskRow {
+        let row = TaskRow {
+            id: new_id(),
+            team_id: team.to_owned(),
+            project_id: project.map(str::to_owned),
+            bot_id: bot.map(str::to_owned),
+            title: "fix the parser".to_owned(),
+            body: String::new(),
+            origin: TaskOrigin::Cli,
+            session_id: session.map(str::to_owned),
+            outcome: None,
+            error: None,
+            error_code: None,
+            workspace_id: None,
+            branch: None,
+            created_at: now_ms(),
+            updated_at: now_ms(),
+        };
+        store.insert_task(&row).unwrap();
+        row
+    }
+
+    fn run(session: &str, workspace: &str, project: &str) -> Principal {
+        Principal::Run(Arc::new(RunIdentity {
+            session: session.to_owned(),
+            workspace: workspace.to_owned(),
+            project: project.to_owned(),
+            workspace_only: false,
+        }))
+    }
+
+    /// A team `a` whose project `linked` takes its code from git project `app`, a bot, and a coordinator task whose
+    /// session is `coordinator`. Returns the store, the domain, the agents, the app project id and the repo path.
+    fn host(root: &Path) -> (Store, Workspaces, Agents, String, std::path::PathBuf) {
+        let store = Store::open_in_memory().unwrap();
+        let workspaces = Workspaces::new(
+            store.clone(),
+            Git::with_binary("git"),
+            root.join("workspaces"),
+        );
+        let app_dir = root.join("app");
+        repo(&app_dir);
+        let app = workspaces
+            .add_project(ProjectAddParams {
+                icon: None,
+                path: app_dir.to_string_lossy().into_owned(),
+                name: Some("app".to_owned()),
+                kind: Some(ProjectKind::Git),
+                workspaces_root: None,
+            })
+            .unwrap();
+        store
+            .insert_team(&TeamRow {
+                id: "a".to_owned(),
+                name: "a".to_owned(),
+                purpose: String::new(),
+                character: String::new(),
+                access: "default".to_owned(),
+                workspaces: true,
+                created_at: now_ms(),
+            })
+            .unwrap();
+        store
+            .insert_team_project(&TeamProjectRow {
+                id: "linked".to_owned(),
+                team_id: "a".to_owned(),
+                name: "app".to_owned(),
+                goal: String::new(),
+                brief: String::new(),
+                created_at: now_ms(),
+                source_project_id: Some(app.id.clone()),
+                code_source: None,
+            })
+            .unwrap();
+        store
+            .insert_bot(&BotRow {
+                id: "bot".to_owned(),
+                team_id: "a".to_owned(),
+                name: "Mara".to_owned(),
+                job: "writes code".to_owned(),
+                kind: "not-installed".to_owned(),
+                model: None,
+                effort: None,
+                lead: false,
+                created_at: now_ms(),
+            })
+            .unwrap();
+        task(&store, "a", None, Some("bot"), Some("coordinator"));
+        let agents = Agents::new(AgentsConfig {
+            store: store.clone(),
+            terminals: TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test")),
+            workspaces: Arc::new(Workspaces::new(
+                store.clone(),
+                Git::with_binary("git"),
+                root.join("workspaces"),
+            )),
+            profile_dir: root.join("profile"),
+            massorca_bin: std::path::PathBuf::from("massorca"),
+            conversations_default: root.join("conversations"),
+            env_provider: None,
+            kind_packages: Arc::new(BuiltInPackages),
+            vendor_env: None,
+            vendor_search: VendorSearch::fixed(SearchEnv::current()),
+            kind_settings: Some(KindSettingsStore::in_memory()),
+        });
+        (store, workspaces, agents, app.id, app_dir)
+    }
+
+    /// A run of the same team, outside the project the task is linked to, is refused `task.start` before anything is
+    /// made: no workspace in the store and no branch in the repository. A run inside that project starts it.
+    #[test]
+    fn a_run_starts_a_task_only_where_the_task_runs_in_its_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, workspaces, agents, app, app_dir) = host(root.path());
+        let linked = task(&store, "a", Some("linked"), Some("bot"), None);
+        let branches = || git(&app_dir, &["branch", "--format=%(refname:short)"]);
+        let before = branches();
+        let workspaces_before = workspaces.list_workspaces(Some(&app)).unwrap().len();
+
+        let outside = run("coordinator", "elsewhere", "other-project");
+        let mut changes = Changes::default();
+        let refused = start_checked(
+            &store,
+            &agents,
+            &workspaces,
+            &outside,
+            &linked.id,
+            SecretGrant::Withhold("test"),
+            &mut changes,
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.code,
+            codes::PERMISSION_RUN_SCOPE,
+            "{}",
+            refused.message
+        );
+        assert_eq!(
+            workspaces.list_workspaces(Some(&app)).unwrap().len(),
+            workspaces_before,
+            "no workspace is made for a refused start"
+        );
+        assert_eq!(branches(), before, "no branch is made for a refused start");
+
+        // Inside the linked project, the start goes on and makes the task's worktree.
+        let inside = run("coordinator", "app-main", &app);
+        let started = start_checked(
+            &store,
+            &agents,
+            &workspaces,
+            &inside,
+            &linked.id,
+            SecretGrant::Withhold("test"),
+            &mut changes,
+        );
+        if let Err(error) = &started {
+            assert_ne!(error.code, codes::PERMISSION_RUN_SCOPE, "{}", error.message);
+        }
+        assert_eq!(
+            workspaces.list_workspaces(Some(&app)).unwrap().len(),
+            workspaces_before + 1
+        );
     }
 }

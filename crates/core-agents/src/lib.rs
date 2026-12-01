@@ -32,6 +32,7 @@ pub mod provided_env;
 pub mod resolve;
 pub mod resume_state;
 mod run_notes;
+pub mod run_scope;
 mod session_options;
 pub mod sessions;
 pub mod sign_in;
@@ -52,6 +53,7 @@ pub use packages::{BuiltInPackages, KindPackages, PackageKind, PackageState, use
 pub use provided_env::{EnvProvider, PROVIDER_TIMEOUT, ProvidedEnv, ProviderError, SecretGrant};
 pub use resolve::{SearchEnv, VendorSearch};
 pub use resume_state::VendorEnv;
+pub use run_scope::RunIdentity;
 pub use sessions::{
     AgentError, Agents, AgentsConfig, ArchivedOutput, Change, ChatOpened, DELEGATION_DEPTH_DEFAULT,
     DELEGATION_DEPTH_MAX, DELEGATION_DEPTH_MIN, DELEGATION_DEPTH_SETTING, Listener, MergeResult,
