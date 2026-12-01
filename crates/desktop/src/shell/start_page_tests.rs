@@ -1634,6 +1634,7 @@ fn claude_with_models() -> AgentKind {
         label: label.into(),
     };
     let choice = |id: &str, label: &str, default: bool, efforts: Option<&[&str]>| KindModelChoice {
+        variants: Vec::new(),
         id: id.into(),
         label: label.into(),
         default,
@@ -1893,6 +1894,45 @@ fn with_the_capability_a_kind_with_no_models_still_sends_neither(cx: &mut TestAp
     cx.run_until_parked();
     let (params, _reply) = start_call(&mut rig._script).expect("the start is sent to the service");
     assert_eq!((params.model, params.effort), (None, None));
+}
+
+#[test]
+fn a_picked_variant_sends_its_whole_model_id_and_no_effort() {
+    use massorca_protocol::methods::agents::{KindModel, KindModelChoice, ModelVariant};
+    let variant = |id: &str, label: &str| ModelVariant {
+        id: id.into(),
+        label: label.into(),
+    };
+    let mut kind = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
+    kind.model = Some(KindModel {
+        listing: None,
+        choices: vec![KindModelChoice {
+            id: "gemini-pro-orchestrator-neon".into(),
+            label: "Orchestrator".into(),
+            variants: vec![
+                variant("gemini-pro-orchestrator-neon", "Neon"),
+                variant("gemini-pro-orchestrator", "Carbon"),
+                variant("gemini-pro-orchestrator-argon", "Argon"),
+            ],
+            ..crate::service::fixtures::base_kind_model_choice()
+        }],
+    });
+    let kinds = [kind];
+    let picked = |index: usize| {
+        let picker = picker_of(&kinds, "gemini-pro-orchestrator-neon", Some(index));
+        picked_options(&picker, true, &kinds)
+    };
+    assert_eq!(
+        picked(2).model.as_deref(),
+        Some("gemini-pro-orchestrator-argon")
+    );
+    assert_eq!(picked(2).effort, None);
+    assert_eq!(picked(1).model.as_deref(), Some("gemini-pro-orchestrator"));
+    assert_eq!(picked(1).effort, None);
+    assert_eq!(
+        picked(0).model.as_deref(),
+        Some("gemini-pro-orchestrator-neon")
+    );
 }
 
 #[test]

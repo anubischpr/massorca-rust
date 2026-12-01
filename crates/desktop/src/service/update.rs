@@ -1349,6 +1349,7 @@ pub(crate) mod fixtures {
     /// Every `KindModelChoice` field at its usual value; tests override the fields they vary.
     pub fn base_kind_model_choice() -> massorca_protocol::methods::agents::KindModelChoice {
         massorca_protocol::methods::agents::KindModelChoice {
+            variants: Vec::new(),
             id: String::new(),
             label: String::new(),
             default: false,
@@ -2463,6 +2464,7 @@ mod tests {
         kind.model = Some(KindModel {
             listing: None,
             choices: vec![KindModelChoice {
+                variants: Vec::new(),
                 id: "opus".into(),
                 label: "Opus".into(),
                 ..crate::service::fixtures::base_kind_model_choice()
@@ -2471,6 +2473,7 @@ mod tests {
         let mut state = StoreState::default();
         state.apply(StoreUpdate::AgentKindsResync(vec![kind]), now);
         let listed = |id: &str, source: ModelSource| AgentModel {
+            variants: Vec::new(),
             id: id.into(),
             label: id.into(),
             default: false,

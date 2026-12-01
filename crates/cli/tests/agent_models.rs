@@ -952,7 +952,7 @@ fn pi_table_listing_is_never_run_in_the_background() {
 }
 
 /// A token whose account lists a captured agy listing's rows: grouped variants, orchestrators and a Claude model.
-const GROUPED_TOKEN: &str = r#"{"fake":true,"email":"grouped@example.com","refresh":"fake-secret-value","listing":["gemini-4-neon-high:Gemini 4 Neon (High)","gemini-4-neon-xhigh:Gemini 4 Neon (XHigh)","gemini-4-carbon-medium:Gemini 4 Carbon (Medium)","gemini-4-carbon-high:Gemini 4 Carbon (High)","gemini-pro-orchestrator-neon:Orchestrator (Neon)","claude-opus-5-5-low:Claude Opus 5.5 (Low)","claude-opus-5-5-high:Claude Opus 5.5 (High)"]}"#;
+const GROUPED_TOKEN: &str = r#"{"fake":true,"email":"grouped@example.com","refresh":"fake-secret-value","listing":["gemini-4-neon-high:Gemini 4 Neon (High)","gemini-4-neon-xhigh:Gemini 4 Neon (XHigh)","gemini-4-carbon-medium:Gemini 4 Carbon (Medium)","gemini-4-carbon-high:Gemini 4 Carbon (High)","gemini-pro-orchestrator-neon:Orchestrator (Neon)","gemini-pro-orchestrator:Orchestrator (Carbon)","gemini-pro-orchestrator-argon:Orchestrator (Argon)","claude-opus-5-5-low:Claude Opus 5.5 (Low)","claude-opus-5-5-high:Claude Opus 5.5 (High)"]}"#;
 
 /// The kind whose listing groups each model's levels (`group_levels`), with the levels a grouped model takes and the
 /// vendor's own models featured.
@@ -981,6 +981,7 @@ fn grouped_kind_json() -> String {
                 "args": ["models"],
                 "format": "lines",
                 "group_levels": true,
+                "group_variants": true,
                 "featured_prefix": "gemini-"
             }
         },
@@ -1058,8 +1059,17 @@ fn a_grouped_listing_shows_one_row_per_model_with_its_levels_and_the_vendors_mod
         json!(["medium", "high"]),
         "{models}"
     );
-    assert_eq!(models["models"][2]["label"], "Orchestrator (Neon)");
+    assert_eq!(models["models"][2]["label"], "Orchestrator", "{models}");
     assert_eq!(models["models"][2]["efforts"], json!([]), "{models}");
+    assert_eq!(
+        models["models"][2]["variants"],
+        json!([
+            { "id": "gemini-pro-orchestrator-neon", "label": "Neon" },
+            { "id": "gemini-pro-orchestrator", "label": "Carbon" },
+            { "id": "gemini-pro-orchestrator-argon", "label": "Argon" }
+        ]),
+        "{models}"
+    );
     assert_eq!(
         models["models"][3]["efforts"],
         json!(["low", "high"]),

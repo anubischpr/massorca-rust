@@ -294,6 +294,7 @@ fn a_kind_lists_its_model_choices_and_effort_levels_and_an_older_one_has_neither
             listing: None,
             choices: vec![
                 KindModelChoice {
+                    variants: Vec::new(),
                     id: "sonnet".to_owned(),
                     label: "Sonnet".to_owned(),
                     default: true,
@@ -301,6 +302,7 @@ fn a_kind_lists_its_model_choices_and_effort_levels_and_an_older_one_has_neither
                     efforts: None,
                 },
                 KindModelChoice {
+                    variants: Vec::new(),
                     id: "haiku".to_owned(),
                     label: "Haiku".to_owned(),
                     default: false,
@@ -1144,6 +1146,7 @@ fn a_session_says_which_children_it_could_delegate_and_an_older_one_says_nothing
 #[test]
 fn a_models_listing_names_each_models_source_and_omits_an_absent_time_and_error() {
     let declared = AgentModel {
+        variants: Vec::new(),
         id: "sonnet".to_owned(),
         label: "Sonnet".to_owned(),
         default: true,
@@ -1151,6 +1154,7 @@ fn a_models_listing_names_each_models_source_and_omits_an_absent_time_and_error(
         source: ModelSource::Declared,
     };
     let discovered = AgentModel {
+        variants: Vec::new(),
         id: "opus[1m]".to_owned(),
         label: "Opus (1M context)".to_owned(),
         default: false,
@@ -1448,6 +1452,7 @@ fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_sess
         listing: None,
         choices: vec![
             KindModelChoice {
+                variants: Vec::new(),
                 id: "opus".to_owned(),
                 label: "Opus".to_owned(),
                 default: false,
@@ -1455,6 +1460,7 @@ fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_sess
                 fast: true,
             },
             KindModelChoice {
+                variants: Vec::new(),
                 id: "haiku".to_owned(),
                 label: "Haiku".to_owned(),
                 default: false,

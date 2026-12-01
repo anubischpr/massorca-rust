@@ -22,6 +22,7 @@ fn claude() -> AgentKind {
         choices: ["opus", "sonnet"]
             .into_iter()
             .map(|id| KindModelChoice {
+                variants: Vec::new(),
                 id: id.into(),
                 label: id.into(),
                 default: id == "sonnet",

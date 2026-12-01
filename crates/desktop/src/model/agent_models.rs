@@ -28,6 +28,9 @@ pub struct DeclaredModel {
     pub default: bool,
     /// Whether the model takes fast mode at start (decision 0165).
     pub fast: bool,
+    /// Whether the levels are the model's variants: each names a whole model id that a start sends in place of the model,
+    /// with no effort.
+    pub variants: bool,
 }
 
 fn level(levels: &[KindEffortLevel], id: &str) -> Option<DeclaredEffort> {
@@ -57,7 +60,16 @@ pub fn declared_models(kind: &AgentKind) -> Vec<DeclaredModel> {
         .choices
         .iter()
         .map(|choice| {
+            let variants = !choice.variants.is_empty();
             let efforts: Vec<DeclaredEffort> = match &choice.efforts {
+                _ if variants => choice
+                    .variants
+                    .iter()
+                    .map(|variant| DeclaredEffort {
+                        id: variant.id.clone(),
+                        label: variant.label.clone(),
+                    })
+                    .collect(),
                 None => levels
                     .iter()
                     .map(|declared| DeclaredEffort {
@@ -85,6 +97,7 @@ pub fn declared_models(kind: &AgentKind) -> Vec<DeclaredModel> {
                 default_effort,
                 default: choice.default,
                 fast: choice.fast,
+                variants,
             }
         })
         .collect()
@@ -178,6 +191,7 @@ pub fn with_listed_models(kind: &AgentKind, listing: Option<&AgentModels>) -> Ag
                 fast: declared
                     .iter()
                     .any(|choice| choice.id == listed.id && choice.fast),
+                variants: listed.variants.clone(),
             })
             .collect();
     }
@@ -194,6 +208,7 @@ mod tests {
 
     fn choice(id: &str, label: &str, default: bool, efforts: Option<&[&str]>) -> KindModelChoice {
         KindModelChoice {
+            variants: Vec::new(),
             id: id.into(),
             label: label.into(),
             default,
@@ -369,6 +384,7 @@ mod tests {
 
     fn listed(id: &str, source: ModelSource, efforts: Option<&[&str]>) -> AgentModel {
         AgentModel {
+            variants: Vec::new(),
             id: id.into(),
             label: format!("{id} label"),
             default: true,
@@ -453,6 +469,7 @@ mod tests {
             .choices
             .into_iter()
             .map(|choice| AgentModel {
+                variants: Vec::new(),
                 id: choice.id,
                 label: choice.label,
                 default: choice.default,

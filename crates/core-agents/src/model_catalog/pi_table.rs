@@ -78,6 +78,7 @@ fn table_row(line: &str, columns: usize, thinking: usize) -> Option<Listed> {
         return None;
     }
     Some(Listed {
+        variants: Vec::new(),
         label: clean_label(model, &id),
         id,
         efforts,
