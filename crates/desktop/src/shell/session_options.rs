@@ -61,6 +61,7 @@ impl Shell {
                         &brands,
                         state.agent_fast,
                         &reasons,
+                        &state.agent_model_reading,
                     );
                     (!agents.is_empty()).then(|| (agents, session_choice(kind, record)))
                 }
@@ -186,5 +187,22 @@ impl Shell {
             let _ = service.refresh_agent_models(kind).await;
         })
         .detach();
+    }
+
+    /// Asks for an agent kind's models when the picker opens on it, if the kind lists them on demand (decision 0166,
+    /// amendment). It sends the same request as the picker's refresh: a `pi-table` listing answers it from the cache of
+    /// its program version, so a request that finds the listing ready runs nothing.
+    pub(super) fn open_agent_listing(
+        &mut self,
+        agent: massorca_ui::components::agent_icon::AgentKind,
+        cx: &mut Context<Self>,
+    ) {
+        let on_demand = self.store.read(cx).state().agent_kinds.iter().any(|kind| {
+            super::rail::agent_kind(crate::model::agent_sessions::agent_of_kind(&kind.id)) == agent
+                && crate::model::agent_models::is_on_demand(kind)
+        });
+        if on_demand {
+            self.refresh_agent_models(agent, cx);
+        }
     }
 }

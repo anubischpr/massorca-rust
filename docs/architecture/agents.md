@@ -31,6 +31,7 @@ is `docs/inventory/agents.md` (AG-xx) and `agent-status.md` (STAT-xx).
   homes/<kind>/           0056 credential home; moved to accounts/ on first access (0059)
   accounts/<kind>/<id>/   credential home per account (0059)
   runs/<session>/         generated hook settings for a run (0053); `starting` while a start is unsettled
+  model-listings/<kind>.json  last good `pi-table` model listing and its program version (0166, amendment)
 ```
 
 ## Kind packages (decision 0059)
