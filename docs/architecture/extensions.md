@@ -53,7 +53,7 @@ Manifest sketch:
   "publisher": "massorca",
   "description": "Notes on a wall, shared with your agents.",
   "api": "1.0",
-  "requires": { "massorca": ">=0.6.0" },
+  "requires": { "massorca": ">=0.1.0" },
   "views": 1,
   "surfaces": ["desktop", "android"],
   "modes": ["workspaces"],

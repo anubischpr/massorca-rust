@@ -16,7 +16,7 @@ fn agent_kit() -> Value {
         "publisher": "massorca",
         "description": "Claude Code.",
         "api": "1.0",
-        "requires": { "massorca": ">=0.6.0" },
+        "requires": { "massorca": ">=0.1.0" },
         "surfaces": ["desktop"],
         "modes": ["workspaces"],
         "permissions": [
@@ -104,7 +104,7 @@ fn a_package_without_listing_or_secrets_reports_only_what_it_has() {
         "publisher": "acme",
         "description": "A dark theme.",
         "api": "1.0",
-        "requires": { "massorca": ">=0.6.0" },
+        "requires": { "massorca": ">=0.1.0" },
         "surfaces": ["desktop"],
         "modes": ["workspaces"],
         "contributes": { "themes": [{ "id": "night", "title": "Night", "document": "themes/night.json" }] }

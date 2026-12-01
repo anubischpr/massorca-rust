@@ -1,5 +1,6 @@
-//! A host whose service predates workspace files (decision 0136): it offers no `files/1`, so `file.list` and `file.read`
-//! are refused on the client with `CapabilityMissing`, and neither request reaches the host.
+//! A host whose service predates workspace files (decisions 0136, 0185): it offers no `files/1` or `file-search/1`, so
+//! `file.list`, `file.read` and `file.search` are refused on the client with `CapabilityMissing`, and no request
+//! reaches the host.
 
 use std::path::Path;
 use std::time::Duration;
@@ -8,7 +9,7 @@ use interprocess::local_socket::ListenerOptions;
 use interprocess::local_socket::traits::tokio::Listener as _;
 use massorca_client::{Client, ClientError, ConnectOptions};
 use massorca_profile::{Profile, ensure_dir, local_socket_name};
-use massorca_protocol::methods::files::{FileListParams, FileReadParams};
+use massorca_protocol::methods::files::{FileListParams, FileReadParams, FileSearchParams};
 use massorca_protocol::{
     Frame, MAX_FRAME_LEN_LOCAL, Message, PROTOCOL_VERSION, PeerInfo, capabilities, read_frame,
     write_frame,
@@ -98,10 +99,21 @@ async fn a_host_without_files_refuses_list_and_read_before_sending() {
             length: None,
         })
         .await;
-    for refused in [listed.map(|_| ()), read.map(|_| ())] {
+    let searched = client
+        .file_search(&FileSearchParams {
+            workspace: "w".to_owned(),
+            query: "main".to_owned(),
+            limit: None,
+        })
+        .await;
+    for (refused, expected) in [
+        (listed.map(|_| ()), capabilities::FILES),
+        (read.map(|_| ()), capabilities::FILES),
+        (searched.map(|_| ()), capabilities::FILE_SEARCH),
+    ] {
         match refused {
             Err(ClientError::CapabilityMissing { capability, .. }) => {
-                assert_eq!(capability, capabilities::FILES);
+                assert_eq!(capability, expected);
             }
             other => panic!("expected a missing capability, got {other:?}"),
         }

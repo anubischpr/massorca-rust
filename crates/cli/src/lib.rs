@@ -25,6 +25,7 @@ pub mod extension;
 pub mod extension_text;
 pub mod file;
 pub mod git;
+pub mod history;
 pub mod host;
 pub mod logging;
 pub mod marketplace;

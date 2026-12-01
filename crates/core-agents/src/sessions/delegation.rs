@@ -186,6 +186,10 @@ impl Agents {
         }
         let (decl, _) = self.startable_kind(&kind)?;
         modes::plan_start(&decl, params.permission_mode.as_deref(), None)?;
+        // The child's model, effort and fast mode are checked as `agent.start` checks them, against the child's own kind,
+        // before a workspace exists, so a refused option leaves no child behind (decisions 0094, 0096, 0165).
+        decl.option_args(params.model.as_deref(), params.effort.as_deref())?;
+        decl.fast_for(params.model.as_deref(), params.fast.unwrap_or(false))?;
         let parent_workspace = self
             .inner
             .config
@@ -252,9 +256,9 @@ impl Agents {
                 rows: None,
                 request_id: params.request_id,
                 permission_mode: params.permission_mode,
-                model: None,
-                effort: None,
-                fast: None,
+                model: params.model,
+                effort: params.effort,
+                fast: params.fast,
             },
             Some(&parent),
             grant,
@@ -1247,6 +1251,9 @@ then report"
             token: None,
             request_id: Some(request_id.to_owned()),
             permission_mode: None,
+            model: None,
+            effort: None,
+            fast: None,
         }
     }
 

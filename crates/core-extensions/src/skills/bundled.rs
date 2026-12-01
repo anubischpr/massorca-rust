@@ -48,11 +48,13 @@ pub fn render_skill(hand_written: &str, reference: &str) -> String {
     }
 }
 
-/// One skill this build ships: its folder name and its files, by path below the folder.
+/// One skill this build ships: its folder name, its files by path below the folder, and its Marketplace icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BundledSkill {
     pub name: &'static str,
     files: &'static [(&'static str, &'static [u8])],
+    /// Single-ink SVG (fills are `currentColor`); shown in the Marketplace, never placed with the skill.
+    icon: Option<&'static str>,
 }
 
 static BUNDLED: [BundledSkill; 1] = [BundledSkill {
@@ -61,6 +63,9 @@ static BUNDLED: [BundledSkill; 1] = [BundledSkill {
         "SKILL.md",
         include_bytes!("../../../../packages/skills/massorca/SKILL.md"),
     )],
+    icon: Some(include_str!(
+        "../../../../packages/skills/massorca/media/icon.svg"
+    )),
 }];
 
 /// Every skill this build ships.
@@ -87,6 +92,11 @@ impl BundledSkill {
     /// The skill's `SKILL.md` as this host renders it: the checked-in part with the command reference.
     pub fn text(&self) -> String {
         render_skill(self.hand_written(), command_reference())
+    }
+
+    /// The skill's Marketplace icon: SVG markup drawn in one ink, the text colour of the theme that shows it.
+    pub fn icon(&self) -> Option<&'static str> {
+        self.icon
     }
 
     /// The `description` of the skill's front matter.

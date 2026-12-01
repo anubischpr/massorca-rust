@@ -14,7 +14,7 @@ fn base() -> Value {
         "publisher": "massorca",
         "description": "Notes on a wall, shared with your agents.",
         "api": "1.0",
-        "requires": { "massorca": ">=0.6.0" },
+        "requires": { "massorca": ">=0.1.0" },
         "surfaces": ["desktop", "android"],
         "modes": ["workspaces"],
         "main": "main.js",

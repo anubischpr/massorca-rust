@@ -1,5 +1,5 @@
 //! `massorca review ...`: the pull or merge request of a workspace's branch, its checks, and creating one (decision 0186),
-//! and the sign-in status of the host's provider tools (decision 0188).
+//! the sign-in status of the host's provider tools (decision 0188), and the host's `gh` request budget (decision 0189).
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -8,10 +8,11 @@ use clap::{Args, Subcommand};
 use massorca_client::Client;
 use massorca_protocol::methods::git::remotes::Provider;
 use massorca_protocol::methods::hosted_review::{
-    HostedReview, HostedReviewBlockedReason, HostedReviewChecks, HostedReviewCreateParams,
-    HostedReviewCreated, HostedReviewCreationEligibility, HostedReviewForBranch,
-    HostedReviewLookup, HostedReviewProgram, HostedReviewProviderStatusList,
-    HostedReviewProviderStatusParams, HostedReviewSignedIn, HostedReviewState,
+    HostedReview, HostedReviewBlockedReason, HostedReviewBucketName, HostedReviewChecks,
+    HostedReviewCreateParams, HostedReviewCreated, HostedReviewCreationEligibility,
+    HostedReviewForBranch, HostedReviewLookup, HostedReviewProgram, HostedReviewProviderStatusList,
+    HostedReviewProviderStatusParams, HostedReviewRateLimit, HostedReviewRateLimitParams,
+    HostedReviewSignedIn, HostedReviewStale, HostedReviewStaleReason, HostedReviewState,
     HostedReviewWorkspaceParams,
 };
 
@@ -32,6 +33,17 @@ pub enum ReviewCommand {
     /// Shows whether this host's gh and glab are installed and signed in, one line per provider. Read-only: it never
     /// signs in. With --workspace, that workspace's provider comes first. Works with --host.
     Providers(ProvidersArgs),
+    /// Shows this host's gh request budget (core, search and GraphQL: remaining of limit, and the reset time) and
+    /// whether branch lookups are paused after a rate-limit refusal. Kept for 30 seconds; --force reads it again. Works
+    /// with --host.
+    Budget(BudgetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BudgetArgs {
+    /// Reads the budget again instead of the kept one.
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -83,7 +95,42 @@ pub async fn execute(
         ReviewCommand::Create(args) => create(&client, args, output).await,
         ReviewCommand::CanCreate(args) => can_create(&client, args, output).await,
         ReviewCommand::Providers(args) => providers(&client, args, output).await,
+        ReviewCommand::Budget(args) => budget(&client, args, output).await,
     }
+}
+
+async fn budget(client: &Client, args: BudgetArgs, output: Output) -> Result<(), CliError> {
+    let params = HostedReviewRateLimitParams { force: args.force };
+    let budget = client.hosted_review_rate_limit(&params).await?;
+    output.success(&budget, &budget_lines(&budget));
+    Ok(())
+}
+
+/// One line per bucket (`core 4999/5000 resets at unix time ...`), then the pause, then the diagnostic.
+fn budget_lines(budget: &HostedReviewRateLimit) -> Vec<String> {
+    let mut lines: Vec<String> = budget
+        .buckets
+        .iter()
+        .map(|bucket| {
+            let name = match bucket.name {
+                HostedReviewBucketName::Core => "core",
+                HostedReviewBucketName::Search => "search",
+                HostedReviewBucketName::Graphql => "graphql",
+                HostedReviewBucketName::Unknown => "unknown",
+            };
+            format!(
+                "{name} {}/{}  resets at unix time {}",
+                bucket.remaining, bucket.limit, bucket.reset_at
+            )
+        })
+        .collect();
+    if let Some(until) = budget.paused_until {
+        lines.push(format!(
+            "branch lookups paused until unix time {until}; the last known answers are shown"
+        ));
+    }
+    lines.push(budget.diagnostic.clone());
+    lines
 }
 
 async fn providers(client: &Client, args: ProvidersArgs, output: Output) -> Result<(), CliError> {
@@ -189,7 +236,11 @@ fn body_text(body: Option<String>, body_file: Option<PathBuf>) -> Result<String,
 /// Text form of a branch's review: the provider's name, then the review or the reason there is none.
 fn show_lines(answer: &HostedReviewForBranch) -> Vec<String> {
     match answer {
-        HostedReviewForBranch::Review { provider, review } => {
+        HostedReviewForBranch::Review {
+            provider,
+            review,
+            stale,
+        } => {
             let mut lines = vec![format!("{}  {}", review_label(review), review.title)];
             lines.push(format!(
                 "state {}  checks {}",
@@ -198,16 +249,40 @@ fn show_lines(answer: &HostedReviewForBranch) -> Vec<String> {
             ));
             lines.push(review.url.clone());
             lines.push(format!("provider {}", provider_name(*provider)));
+            lines.extend(stale.as_ref().map(stale_line));
             lines
         }
-        HostedReviewForBranch::NoReview { provider } => vec![format!(
-            "no pull or merge request for this branch on {}",
-            provider_name(*provider)
-        )],
+        HostedReviewForBranch::NoReview { provider, stale } => {
+            let mut lines = vec![format!(
+                "no pull or merge request for this branch on {}",
+                provider_name(*provider)
+            )];
+            lines.extend(stale.as_ref().map(stale_line));
+            lines
+        }
         HostedReviewForBranch::Unsupported { provider } => vec![format!(
             "the {} provider is not supported yet",
             provider_name(*provider)
         )],
+    }
+}
+
+/// The line under a last known answer: why the provider was not asked, and when it is asked again (decision 0189).
+fn stale_line(stale: &HostedReviewStale) -> String {
+    let reason = match stale.reason {
+        HostedReviewStaleReason::RateLimited => "the provider's rate limit is reached",
+        HostedReviewStaleReason::Unavailable => "the provider could not answer",
+        HostedReviewStaleReason::Unknown => "the provider was not asked",
+    };
+    match stale.retry_at {
+        Some(retry_at) => format!(
+            "last known answer (unix time {}): {reason}; asking again after unix time {retry_at}",
+            stale.answered_at
+        ),
+        None => format!(
+            "last known answer (unix time {}): {reason}",
+            stale.answered_at
+        ),
     }
 }
 

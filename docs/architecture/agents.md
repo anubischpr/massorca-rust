@@ -148,6 +148,13 @@ directory that does not exist has no kinds.
   resumed run's output that means the CLI found none; both need `resume` (decision 0160).
 - `strip_inherited_env`: variable names, each once, that no run of the kind and none of its
   account commands may inherit from the service (decision 0160).
+- `run_env`: optional, variable names, each once, that an agent run may set in its own start's
+  `env` for this kind (decision 0191, G-h). It is an allowlist: absent or empty means a run sets
+  none, and the owner's start is unchanged. A name on the run floor, a `MASSORCA_` or `XDG_`
+  name, a home, credential, endpoint or config variable, or one the kind itself declares, makes
+  the declaration invalid. For package authors: `KindDecl` refuses unknown fields, so a kind that
+  declares `run_env` is invalid on a host older than this change. Open item: package manifests need
+  a minimum-host field before the Marketplace carries kinds that use a new field.
 - `instructions`: optional, `{ "args": [...] }` with `{text}` exactly once and no other
   placeholder (decision 0161). `supported_when: { args, contains }` declares a support probe:
   the kind's program run with `args`, without an account home and with the names an account
@@ -158,7 +165,14 @@ directory that does not exist has no kinds.
   arguments, after the hook arguments and before the session ref, the caller's arguments and
   the prompt, on a first run and on a resume, while `agents.delegation_depth` leaves room for
   a child below its session. The built-in `claude` declares `["--append-system-prompt",
-  "{text}"]` with the probe `--help` containing `--append-system-prompt`; the other built-in kinds declare none and get no text.
+  "{text}"]` with the probe `--help` containing `--append-system-prompt`, and so does the built-in
+  `gentle-shell` (decision 0192); on a resume its flag comes before the `--` its resume
+  arguments start with. `codex` and `antigravity` declare none and get no text: Codex takes
+  instructions only through its app-server, and Antigravity only from an `AGENTS.md` file, and
+  the channel carries launch arguments only.
+  The text says `massorca` is on the run's `PATH`, names `massorca agent-context` and the
+  massorca skill, and for a child session points at the skill's section "Starting a child
+  session" instead of describing `agent delegate`'s options.
 - `status.mechanism`: `claude-settings` | `codex-notify` | `env-command` |
   `none`. `events` values: `working`, `waiting`, `idle`, `done` (outcome
   `success`), `done:<outcome>`, `ignore`.
@@ -220,15 +234,19 @@ directory that does not exist has no kinds.
 ## Model catalog (decision 0166)
 
 `agent.models { kind, account?, refresh? }` (capability `agent-models/1`) lists the models a kind's picker offers for an
-account. It merges the kind's declared `model.choices` (`source: declared`, first, in declared order, never dropped)
-with the models the kind's vendor CLI lists for the account (`source: discovered`, after them, never the default). It
+account. It merges the kind's declared `model.choices` (`source: declared`, never dropped, with the featured rows first: the newest model of each declared family, decision 0166, amendment)
+with the models the kind's vendor CLI lists for the account (`source: discovered`, in listed order after the featured rows, never the default). A declared model that the codex listing names takes the listing's label and the levels it names that the declaration accepts (decision 0166,
+amendment). It
 returns `fetched_at_ms` when a listing succeeded, and `error` (`cli_missing`, `not_signed_in`, `timed_out`, `failed` or
 `no_models`) when the latest listing failed. The declared models come back either way.
 
 - Declaration: `model.discover` holds `args` (after the kind's program), an optional `stdin` written then closed, and a
   `format`. `lines` reads `id<TAB>label` per line (`agy models`); `claude-control` reads the stream-json
   `control_response` to the `list_models` request that a `-p` run takes on stdin. Built-in discovery is declared by
-  `antigravity` and `claude`. Codex (an app-server JSON-RPC session) and Gentle Shell (no model option) do not list.
+  `antigravity`, `claude` and `codex`. `codex-app-server` (decision 0166, amendment) runs `app-server`, sends the chat
+  client's handshake one reply at a time, reads each `model/list` page (following `nextCursor` for at most ten pages), and
+  declares no `stdin`. Gentle Shell (no model
+  option) does not list.
 - Run: the program resolves as a start resolves it. The account home is set in `credentials.home_env`, the names a
   check strips and the run identity names are removed, and the process is started with `massorca_process::command`.
   It runs under a 15 second limit (`MASSORCA_MODEL_LISTING_TIMEOUT_MS` for tests), its stdout is read to 8 MiB, and its
@@ -343,7 +361,7 @@ Capability `agents/1`, and `agent-modes/1` for permission modes (decision 0083).
 | `agent.set_options` | workspace | `session`, `model?`, `effort?`, `fast?` (at least one) | `{ applied: { model?, effort?, fast? }, session: AgentSession }`, each named option `live` or `next_resume` and left out when it already has the value asked for (capability `agent-options-live/1`, decision 0171) |
 | `agent.hook` | workspace | `session`, `token`, `event`, `payload?` | `null` |
 | `agent.watch` | read | `workspace?`, `session?` | stream: `snapshot { sessions }`, then `changed { session }` |
-| `agent.delegate` | workspace | `parent`, `prompt`, `kind?`, `name?`, `title?` (default: the first line of `prompt`, at most 80 characters), `read_only?`, `same_workspace?` (a writing child in the parent's own worktree; not with `name`, decision 0170), `token?`, `request_id?`, `permission_mode?` (the vendor's default when absent, never the parent's) | `AgentSession` (the child), plus `note?` |
+| `agent.delegate` | workspace | `parent`, `prompt`, `kind?`, `name?`, `title?` (default: the first line of `prompt`, at most 80 characters), `read_only?`, `same_workspace?` (a writing child in the parent's own worktree; not with `name`, decision 0170), `token?`, `request_id?`, `permission_mode?` (the vendor's default when absent, never the parent's), `model?`, `effort?`, `fast?` (checked against the child's kind as `agent.start` checks them; capability `agent-delegate-options/1`, decision 0055) | `AgentSession` (the child), plus `note?` |
 | `agent.tree` | read | `session` | `{ root: AgentSession, children: [AgentSession] }` |
 | `agent.bring_back` | workspace | `child`, `merge?` (default true), `prompt?` (default true), `token?` | `{ child, merged, merge_commit?, prompt_delivered, note? }` |
 | `agent.credentials.import` | workspace | `kind`, `from`, `replace?` | `{ kind, home, files: [{ name, bytes }] }` |

@@ -13,14 +13,15 @@ use crate::agent;
 use crate::agent_context;
 use crate::agent_hook;
 use crate::args::{
-    Cli, Commands, HostCommand, PairCommand, ProfileCommand, ServerCommand, ServiceCommand,
-    ServiceLogCommand,
+    Cli, Commands, HistoryCommand, HostCommand, PairCommand, ProfileCommand, ServerCommand,
+    ServiceCommand, ServiceLogCommand,
 };
 use crate::cli_install;
 use crate::config;
 use crate::device;
 use crate::error::CliError;
 use crate::extension;
+use crate::history;
 use crate::host;
 use crate::open;
 use crate::output::{self, Output};
@@ -179,6 +180,17 @@ fn dispatch(cli: Cli, output: Output) -> Result<(), CliError> {
         Commands::Usage(args) => {
             let target = globals.target()?;
             block_on(usage::execute(&target, autostart, args, output))
+        }
+        Commands::History { command } => {
+            let target = globals.target()?;
+            match command {
+                HistoryCommand::List(args) => {
+                    block_on(history::list(&target, autostart, args, output))
+                }
+                HistoryCommand::Show(args) => {
+                    block_on(history::show(&target, autostart, args, output))
+                }
+            }
         }
         Commands::AgentContext => {
             let target = globals.target()?;

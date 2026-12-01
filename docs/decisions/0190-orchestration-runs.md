@@ -68,6 +68,8 @@ records apart, so no Board behaviour changes, and a later decision can join them
 - D11 Retired commands. `orchestration coordinator-start` and `coordinator-stop` take any arguments, print that
   coordination moved to the orchestration skill, and do nothing. They send no request, so they have no command
   descriptor. They are listed as local commands.
+  - Amended 2026-11-30: no orchestration skill ships, so the message names what does: the section "Starting a child
+    session" of the bundled massorca skill, then `run-create`, `task-create` and `task-update`.
 
 ## Not in this version
 

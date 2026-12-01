@@ -717,6 +717,38 @@ fn start_and_delegate_take_an_optional_permission_mode() {
 }
 
 #[test]
+fn delegate_takes_an_optional_model_effort_and_fast_mode() {
+    // A peer that predates the options sends none, and a call that sets none writes none (decision 0055).
+    let old: AgentDelegateParams =
+        serde_json::from_value(json!({ "parent": "p", "prompt": "go" })).unwrap();
+    assert_eq!(old.model, None);
+    assert_eq!(old.effort, None);
+    assert_eq!(old.fast, None);
+    let value = serde_json::to_value(&old).unwrap();
+    for field in ["model", "effort", "fast"] {
+        assert!(
+            value.get(field).is_none(),
+            "{field} is written only when it is set: {value}"
+        );
+    }
+
+    let params: AgentDelegateParams = serde_json::from_value(json!({
+        "parent": "p",
+        "prompt": "go",
+        "model": "big",
+        "effort": "low",
+        "fast": true
+    }))
+    .unwrap();
+    assert_eq!(params.model.as_deref(), Some("big"));
+    assert_eq!(params.effort.as_deref(), Some("low"));
+    assert_eq!(params.fast, Some(true));
+    let round_trip: AgentDelegateParams =
+        serde_json::from_value(serde_json::to_value(&params).unwrap()).unwrap();
+    assert_eq!(round_trip, params);
+}
+
+#[test]
 fn set_mode_says_when_the_mode_applies_and_resume_takes_an_optional_mode() {
     let params: AgentSetModeParams =
         serde_json::from_value(json!({ "session": "s-1", "permission_mode": "wild" })).unwrap();
