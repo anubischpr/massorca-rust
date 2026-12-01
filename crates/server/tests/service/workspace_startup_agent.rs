@@ -214,6 +214,7 @@ async fn a_refused_request_creates_nothing() {
             &WorkspaceListParams {
                 project: None,
                 include_archived: false,
+                parent: None,
             },
         )
         .await

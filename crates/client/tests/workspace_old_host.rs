@@ -107,6 +107,7 @@ async fn a_host_without_archive_or_pin_refuses_those_calls_before_sending() {
         .workspace_list(&WorkspaceListParams {
             project: None,
             include_archived: true,
+            parent: None,
         })
         .await;
     assert_eq!(

@@ -1381,6 +1381,7 @@ fn base_workspace_list_params() -> massorca_protocol::methods::workspaces::Works
     massorca_protocol::methods::workspaces::WorkspaceListParams {
         project: None,
         include_archived: false,
+        parent: None,
     }
 }
 

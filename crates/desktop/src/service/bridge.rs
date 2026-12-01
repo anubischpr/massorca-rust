@@ -1062,6 +1062,7 @@ impl Link {
             .workspace_list(&WorkspaceListParams {
                 project: None,
                 include_archived: false,
+                parent: None,
             })
             .await?
             .workspaces;

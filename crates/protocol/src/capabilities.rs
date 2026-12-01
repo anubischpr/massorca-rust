@@ -39,6 +39,8 @@ pub const WORKSPACE_STOP_RUNS: &str = "workspace-stop-runs/1";
 pub const WORKSPACE_ARCHIVE: &str = "workspace-archive/1";
 /// `workspace.pin` and `workspace.unpin` (decision 0187): a pin is stored, and no listing is ordered by it.
 pub const WORKSPACE_PIN: &str = "workspace-pin/1";
+/// `workspace.set_parent`, the `parent` field of a workspace and the `parent` filter of `workspace.list` (decision 0202).
+pub const WORKSPACE_LINEAGE: &str = "workspace-lineage/1";
 pub const EVENTS: &str = "events/1";
 pub const CONFIG: &str = "config/1";
 /// Paired devices and pairing offers (decision 0041).

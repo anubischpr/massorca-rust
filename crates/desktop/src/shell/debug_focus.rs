@@ -50,6 +50,7 @@ fn sample_start_records() -> Vec<StoreUpdate> {
             comment: None,
             setup: None,
             name_generated: false,
+            parent: None,
         }],
     }]
 }

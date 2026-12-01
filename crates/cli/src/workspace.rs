@@ -54,6 +54,7 @@ pub async fn execute(
                         .map(|text| paths.selector(text))
                         .transpose()?,
                     include_archived: args.archived,
+                    parent: None,
                 })
                 .await?;
             let mut lines = if list.workspaces.is_empty() {
