@@ -2469,6 +2469,7 @@ mod tests {
                     ],
                     fetched_at_ms: Some(1),
                     error: None,
+                    featured: None,
                 },
             },
             now,

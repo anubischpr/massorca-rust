@@ -37,7 +37,7 @@ use super::workspace_dialogs::{MenuTarget, project_menu};
 use crate::launch_options::DebugFocus;
 use crate::model::agent_kinds::{KindChoice, session_kind_choices};
 use crate::model::agent_models::{
-    choice_kind, declared_model, declared_models, listing_reasons, preselected_model,
+    choice_kind, declared_model, declared_models, featured_rows, listing_reasons, preselected_model,
 };
 use crate::model::agent_sessions::agent_of_kind;
 use crate::model::home_start::{ADD_A_PROJECT, HOME_START, home_choice};
@@ -368,6 +368,7 @@ pub(super) fn picker_agents(
     brands: &BTreeMap<String, AgentBrand>,
     fast_offered: bool,
     reasons: &BTreeMap<String, String>,
+    featured: &BTreeMap<String, usize>,
 ) -> Vec<AgentOption> {
     installed
         .iter()
@@ -418,6 +419,7 @@ pub(super) fn picker_agents(
                 listing_reason: reasons
                     .get(&choice.id)
                     .map(|reason| SharedString::from(reason.clone())),
+                featured_rows: featured.get(&choice.id).copied(),
             }
         })
         .collect()
@@ -844,10 +846,12 @@ impl Shell {
             .cloned()
             .collect();
         let preselect = preselected_model(&installed_kinds).map(SharedString::from);
-        let reasons = listing_reasons(&self.store.read(cx).state().agent_model_listings);
+        let listings = &self.store.read(cx).state().agent_model_listings;
+        let reasons = listing_reasons(listings);
+        let featured = featured_rows(listings);
         composer.update(cx, |composer, cx| {
             composer.set_picker_agents(
-                picker_agents(&kinds, &choices, &brands, agent_fast, &reasons),
+                picker_agents(&kinds, &choices, &brands, agent_fast, &reasons, &featured),
                 preselect,
                 cx,
             );

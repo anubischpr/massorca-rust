@@ -128,6 +128,14 @@ pub fn listing_reason(error: &ModelListingError) -> String {
     format!("Could not list models: {}", error.message)
 }
 
+/// The featured row count each kind's listing gives, by kind id (`AgentModels::featured`). A kind without a count has none.
+pub fn featured_rows(listings: &BTreeMap<String, AgentModels>) -> BTreeMap<String, usize> {
+    listings
+        .iter()
+        .filter_map(|(kind, listing)| listing.featured.map(|count| (kind.clone(), count as usize)))
+        .collect()
+}
+
 /// The reasons of the kinds whose model listing failed, by kind id. A listing that answered has none.
 pub fn listing_reasons(listings: &BTreeMap<String, AgentModels>) -> BTreeMap<String, String> {
     listings
@@ -364,6 +372,7 @@ mod tests {
             models,
             fetched_at_ms: Some(1),
             error: None,
+            featured: None,
         }
     }
 
@@ -406,6 +415,7 @@ mod tests {
                 code: ModelListingFailure::NotSignedIn,
                 message: "the account is not signed in".to_owned(),
             }),
+            featured: None,
         };
         let listings = BTreeMap::from([
             ("claude".to_owned(), failed),
@@ -448,6 +458,22 @@ mod tests {
         let listed_plain = listing_for_plain();
         assert_eq!(with_listed_models(&plain, Some(&listed_plain)), plain);
         assert_eq!(with_listed_models(&claude(), None), claude());
+    }
+
+    #[test]
+    fn the_featured_count_of_each_kind_is_its_listings_own() {
+        let featured = AgentModels {
+            featured: Some(3),
+            ..listing(Vec::new())
+        };
+        let listings = BTreeMap::from([
+            ("antigravity".to_owned(), featured),
+            ("claude".to_owned(), listing(Vec::new())),
+        ]);
+        assert_eq!(
+            featured_rows(&listings),
+            BTreeMap::from([("antigravity".to_owned(), 3)])
+        );
     }
 
     fn listing_for_plain() -> AgentModels {

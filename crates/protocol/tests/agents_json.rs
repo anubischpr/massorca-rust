@@ -1162,6 +1162,7 @@ fn a_models_listing_names_each_models_source_and_omits_an_absent_time_and_error(
             models: vec![declared, discovered],
             fetched_at_ms: Some(1_700_000_000_000),
             error: None,
+            featured: None,
         },
         &json!({
             "models": [
@@ -1185,6 +1186,7 @@ fn a_models_listing_names_each_models_source_and_omits_an_absent_time_and_error(
                 code: ModelListingFailure::CliMissing,
                 message: "the program was not found".to_owned(),
             }),
+            featured: None,
         },
         &json!({
             "models": [],

@@ -1683,6 +1683,7 @@ fn picker_of(
             &std::collections::BTreeMap::new(),
             false,
             &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(),
         ),
         Choice {
             model: model.to_owned().into(),
@@ -1967,6 +1968,7 @@ fn the_picker_gets_each_kinds_declared_levels_and_its_listed_brand_colours() {
         &brands,
         false,
         &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
     );
     let row = &agents[0].models[0];
     assert_eq!(
@@ -2008,6 +2010,7 @@ fn a_kind_with_levels_but_no_model_sends_only_the_chosen_level() {
         &installed,
         &std::collections::BTreeMap::new(),
         false,
+        &std::collections::BTreeMap::new(),
         &std::collections::BTreeMap::new(),
     );
     let picker = PickerState::new(
@@ -2149,7 +2152,14 @@ fn a_failed_listing_names_its_reason_on_its_agent() {
         "claude".to_owned(),
         "Could not list models: the account is not signed in".to_owned(),
     )]);
-    let agents = picker_agents(&kinds, &installed, &BTreeMap::new(), false, &reasons);
+    let agents = picker_agents(
+        &kinds,
+        &installed,
+        &BTreeMap::new(),
+        false,
+        &reasons,
+        &BTreeMap::new(),
+    );
     assert_eq!(
         agents[0].listing_reason.as_deref(),
         Some("Could not list models: the account is not signed in"),

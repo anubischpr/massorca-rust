@@ -474,6 +474,7 @@ fn the_declared_models_come_first_and_the_listed_ones_follow_for_the_account() {
     assert_eq!(models["models"][1]["source"], "discovered");
     assert!(models["fetched_at_ms"].as_u64().is_some(), "{models}");
     assert!(models.get("error").is_none(), "{models}");
+    assert!(models.get("featured").is_none(), "{models}");
 }
 
 #[test]
@@ -1046,6 +1047,7 @@ fn a_grouped_listing_shows_one_row_per_model_with_its_levels_and_the_vendors_mod
         "{models}"
     );
     assert_eq!(models["models"][0]["label"], "Gemini 4 Neon", "{models}");
+    assert_eq!(models["featured"], 3, "{models}");
     assert_eq!(
         models["models"][0]["efforts"],
         json!(["high", "xhigh"]),

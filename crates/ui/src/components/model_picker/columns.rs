@@ -242,7 +242,7 @@ impl ModelPicker {
         // A search reads every agent, so "More models" waits until the search is cleared.
         let more_available = self.state.query().is_empty()
             && matches!(self.state.view(), PickerView::Agent(agent)
-                if self.state.agents().get(agent).is_some_and(|option| option.models.len() > PickerState::FEATURED_ROWS));
+                if self.state.agents().get(agent).is_some_and(|option| option.models.len() > self.state.featured_count(agent)));
         let mut column = div()
             .flex()
             .flex_col()

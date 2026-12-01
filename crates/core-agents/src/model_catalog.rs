@@ -1009,12 +1009,21 @@ pub fn view(
         Some(listing) => listing.models.as_slice(),
         None => &[],
     };
+    let models = merge(declared, listed_models, featured_prefix);
+    // The featured prefix's rows are featured and lead the list, so their count is how many a picker shows first.
+    let featured = featured_prefix.map(|prefix| {
+        models
+            .iter()
+            .filter(|model| model.id.starts_with(prefix))
+            .count() as u32
+    });
     AgentModels {
-        models: merge(declared, listed_models, featured_prefix),
+        models,
         fetched_at_ms: listed.map(|listing| listing.at_ms),
         error: entry
             .and_then(|entry| entry.failed.as_ref())
             .map(|failed| failed.error.clone()),
+        featured,
     }
 }
 

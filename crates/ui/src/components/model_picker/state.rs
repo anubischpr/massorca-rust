@@ -49,6 +49,9 @@ pub struct AgentOption {
     pub brand: Option<AgentBrand>,
     /// Why the agent's model listing failed, when it did; the picker shows it under the agent's rows.
     pub listing_reason: Option<SharedString>,
+    /// How many leading rows the agent's listing features (its vendor's own models), when it gives a count; the picker
+    /// shows that many before "More models". Absent: `PickerState::FEATURED_ROWS`.
+    pub featured_rows: Option<usize>,
 }
 
 /// The chosen model, reasoning level and speed; what the trigger shows.
@@ -256,11 +259,19 @@ impl PickerState {
                 let shown = if self.expanded {
                     count
                 } else {
-                    count.min(Self::FEATURED_ROWS)
+                    count.min(self.featured_count(agent))
                 };
                 (0..shown).map(|model| RowRef { agent, model }).collect()
             }
         }
+    }
+
+    /// How many rows of an agent's view show before "More models": its featured rows when its listing gives a count.
+    pub fn featured_count(&self, agent: usize) -> usize {
+        self.agents
+            .get(agent)
+            .and_then(|option| option.featured_rows)
+            .unwrap_or(Self::FEATURED_ROWS)
     }
 
     /// The row a `Mod+number` shortcut selects: the nth of the first four rows of the view.
@@ -299,7 +310,8 @@ impl PickerState {
     /// Folds an agent's list back to its featured rows, keeping the highlight on a shown row.
     pub fn collapse(&mut self) {
         self.expanded = false;
-        self.highlight = self.highlight.min(Self::FEATURED_ROWS - 1);
+        let shown = self.rows().len();
+        self.highlight = self.highlight.min(shown.saturating_sub(1));
     }
 
     /// Chooses a model. The reasoning level carries over when the model offers a level with
@@ -396,6 +408,7 @@ pub(crate) mod fixtures {
             list: ModelList::Loaded,
             brand: None,
             listing_reason: None,
+            featured_rows: None,
             models,
         }
     }
@@ -454,6 +467,32 @@ mod tests {
         let mut state = sample();
         assert_eq!(names(&state).len(), PickerState::FEATURED_ROWS);
         state.expand();
+        assert_eq!(names(&state).len(), 6);
+    }
+
+    #[test]
+    fn a_listing_that_features_six_rows_shows_all_six_before_more_models() {
+        let models = (0..8)
+            .map(|index| model(&format!("gemini-{index}"), "Gemini", &[], 0, false))
+            .collect();
+        let mut state = PickerState::new(
+            vec![agent(AgentKind::Antigravity, models)],
+            Choice {
+                model: "gemini-0".into(),
+                effort: None,
+                fast: false,
+            },
+        );
+        state.agents[0].featured_rows = Some(6);
+        assert_eq!(state.featured_count(0), 6);
+        assert_eq!(
+            names(&state).len(),
+            6,
+            "six featured rows before More models"
+        );
+        state.expand();
+        assert_eq!(names(&state).len(), 8);
+        state.collapse();
         assert_eq!(names(&state).len(), 6);
     }
 
