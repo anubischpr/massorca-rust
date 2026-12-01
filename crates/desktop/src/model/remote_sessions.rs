@@ -3,8 +3,9 @@
 //! never exited. Free of GPUI, so the rules test without a window.
 
 use super::agent_sessions::host_session_rows;
+use super::session_tooltip::session_tooltip;
 use super::shell::{AgentState, SessionRow};
-use super::sidebar::{TreeRow, tooltip_for};
+use super::sidebar::TreeRow;
 use crate::service::{HostSessions, StoreState};
 
 /// One paired host's sessions as the Sidebar lists them: the top sessions, each with its children below it.
@@ -146,7 +147,7 @@ fn push_tree_row(
         selected: active == Some(row.id.as_str()),
         unread: false,
         can_bring_back: false,
-        tooltip: tooltip_for(row.branch.as_deref(), row.path.as_deref()),
+        tooltip: session_tooltip(row),
         workspace_id: row.workspace_id.clone(),
         dimmed,
         local: false,

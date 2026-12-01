@@ -6,10 +6,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use massorca_protocol::codes;
-use massorca_protocol::methods::agents::{Activity, ActivityState, AgentSession, Outcome};
+use massorca_protocol::methods::agents::{
+    Activity, ActivityState, AgentKind, AgentSession, Outcome,
+};
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::Workspace;
 
+use super::agent_models::declared_models;
 use super::shell::{Agent, AgentState, SessionRow};
 use crate::service::{Refusal, StoreState};
 
@@ -37,11 +40,13 @@ pub fn sessions_by_workspace(state: &StoreState) -> BTreeMap<String, Vec<Session
 /// The top sessions of the workspaces `keep` accepts, oldest first, each with its children below it (A97).
 /// Sessions are listed by launch time, so a row never jumps while its agent works.
 pub fn top_session_rows(state: &StoreState, keep: impl Fn(&str) -> bool) -> Vec<SessionRow> {
+    let kinds = state.listed_kinds();
     rows_of(
         &state.agents,
         Listed {
             workspaces: &state.workspaces,
             seen_offered: state.agent_seen,
+            kinds: &kinds,
         },
         keep,
     )
@@ -55,6 +60,7 @@ pub fn host_session_rows(sessions: &[AgentSession], workspaces: &[Workspace]) ->
         Listed {
             workspaces,
             seen_offered: false,
+            kinds: &[],
         },
         |_| true,
     )
@@ -65,6 +71,8 @@ pub fn host_session_rows(sessions: &[AgentSession], workspaces: &[Workspace]) ->
 struct Listed<'a> {
     workspaces: &'a [Workspace],
     seen_offered: bool,
+    /// The agent kinds the store lists, with their models, for the names and model labels a row shows.
+    kinds: &'a [AgentKind],
 }
 
 impl Listed<'_> {
@@ -111,6 +119,10 @@ fn session_row(
         id: session.id.clone(),
         title: title_of(session, workspace),
         archived: session.archived,
+        last_activity_ms: session.activity.as_ref().map(|activity| activity.at_ms),
+        agent_name: agent_name(session, listed.kinds),
+        model_label: model_label(session, listed.kinds),
+        preview: session.meta.preview.clone(),
         agent: agent_of_kind(&session.kind),
         state: status,
         workspace_id: session.workspace_id.clone(),
@@ -142,6 +154,48 @@ pub fn is_unread(session: &AgentSession, seen_offered: bool) -> bool {
             matches!(activity.state, ActivityState::Waiting | ActivityState::Done)
                 && activity.seen_at_ms.is_none()
         })
+}
+
+/// The name an agent has when no kind lists it; empty for `Agent::Unknown`.
+pub fn built_in_agent_name(agent: &Agent) -> &'static str {
+    match agent {
+        Agent::Claude => "Claude",
+        Agent::Codex => "Codex",
+        Agent::Antigravity => "Antigravity",
+        Agent::GentleShell => "Gentle Shell",
+        Agent::Gemini => "Gemini",
+        Agent::OpenCode => "OpenCode",
+        Agent::Cursor => "Cursor",
+        Agent::Unknown => "",
+    }
+}
+
+/// The agent's name as its kind lists it ("Claude"); a kind the store does not list is named by its built-in name, and
+/// an unknown kind by its id.
+fn agent_name(session: &AgentSession, kinds: &[AgentKind]) -> String {
+    if let Some(kind) = kinds.iter().find(|kind| kind.id == session.kind) {
+        return kind.name.clone();
+    }
+    match agent_of_kind(&session.kind) {
+        Agent::Unknown => session.kind.clone(),
+        agent => built_in_agent_name(&agent).to_owned(),
+    }
+}
+
+/// The label of the model the session ran, as its kind's picker lists it; the id the service sent when the kind does
+/// not list it, and None when the service sent none.
+fn model_label(session: &AgentSession, kinds: &[AgentKind]) -> Option<String> {
+    let model = session.meta.model.as_deref()?;
+    let listed = kinds
+        .iter()
+        .find(|kind| kind.id == session.kind)
+        .and_then(|kind| {
+            declared_models(kind)
+                .into_iter()
+                .find(|declared| declared.id == model)
+                .map(|declared| declared.label)
+        });
+    Some(listed.unwrap_or_else(|| model.to_owned()))
 }
 
 /// The title a row shows: the service's, else the branch of its worktree, else the folder's name (A97).

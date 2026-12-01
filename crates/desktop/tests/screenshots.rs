@@ -16,14 +16,14 @@ mod support;
 use drive::{click, hover, press, right_click, type_text};
 use gpui::{AnyWindowHandle, AppContext, HeadlessAppContext, WindowHandle, px, size};
 use massorca_desktop::data::{DataSource, SampleDataSource};
-use massorca_desktop::model::shell::{ShellSnapshot, UsageModel};
+use massorca_desktop::model::shell::{AgentState, SessionRow, ShellSnapshot, UsageModel};
 use massorca_desktop::model::teams::SampleTeamsSource;
 use massorca_desktop::model::usage::rings;
 use massorca_desktop::service::{ConnectionState, ServiceHandle};
 use massorca_desktop::shell::{self, Shell};
 use massorca_desktop::store::ClientDataSource;
 use massorca_protocol::methods::usage::{
-    AccountUsage, UsageList, UsageState, UsageWindow, WindowKind,
+    AccountUsage, ExtraUsage, UsageList, UsageState, UsageWindow, WindowKind,
 };
 use massorca_protocol::methods::workspaces::Workspace;
 use massorca_ui::{Appearance, Assets, Theme};
@@ -82,6 +82,10 @@ const REMOVE_ITEM: (f32, f32) = (170.0, 352.0);
 const CONFIRM_REMOVE: (f32, f32) = (854.0, 483.0);
 /// The project button of the start page with no workspace.
 const CHOOSE_PROJECT: (f32, f32) = (720.0, 350.0);
+/// The title bar's New chat button, which selects the open session's workspace, so its project's sessions list.
+const NEW_CHAT_BUTTON: (f32, f32) = (1330.0, 18.0);
+/// The Claude session row "Implementation of master catalogs", whose tooltip names its agent and model (A101).
+const LEAD_SESSION_ROW: (f32, f32) = (200.0, 334.0);
 
 /// The centre of Settings navigation item `index`, in the spec's order (232 px column, 32 px rows).
 fn settings_nav(index: usize) -> (f32, f32) {
@@ -99,6 +103,8 @@ enum Data {
     Empty,
     /// A client to a service that is not running, so the shell says it cannot reach it.
     Unreachable,
+    /// The sample tree with fixed session states, previews and activity, for the HIST-02 shots.
+    Hist02,
     /// One account's usage as `usage.list` reports it, mapped as the shell maps it, so the rail needs no service (A102).
     UsageFixture(FixtureState),
 }
@@ -115,6 +121,12 @@ enum FixtureState {
     NotReported,
     OverLimit,
     ManyWindows,
+    ErrorKept,
+    CodexPlan,
+    NamedWindows,
+    Extra,
+    TokenOnly,
+    AllTokenOnly,
 }
 
 impl Data {
@@ -123,6 +135,7 @@ impl Data {
         let mut snapshot = SampleDataSource.snapshot();
         match self {
             Data::Sample | Data::Unreachable => {}
+            Data::Hist02 => hist02_fixture(&mut snapshot),
             Data::UsageFixture(state) => snapshot.usage = fixture_usage(state),
             Data::NoSession => {
                 snapshot.session_title = None;
@@ -271,6 +284,123 @@ fn shell_screenshots() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The Project sidebar's tab strip places: Files, then Sessions (ProjectSidebarTabs).
+const SESSIONS_TAB: usize = 1;
+
+/// The HIST-02 shots of the real shell, in both themes: the sidebar row tooltip, the Sessions tab and the palette row.
+const HIST02_SHOTS: &[Shot] = &[
+    Shot {
+        name: "hist02-tooltip",
+        width: WIDTH,
+        data: Data::Hist02,
+        reach: hist02_tooltip,
+    },
+    Shot {
+        name: "hist02-sessions-tab",
+        width: WIDTH,
+        data: Data::Hist02,
+        reach: hist02_sessions_tab,
+    },
+    Shot {
+        name: "hist02-palette-row",
+        width: WIDTH,
+        data: Data::Hist02,
+        reach: palette_sessions,
+    },
+];
+
+#[test]
+#[ignore = "writes PNG screenshots; run with -- --ignored"]
+fn hist02_fixture_screenshots() -> anyhow::Result<()> {
+    let Some((mut cx, _platform)) = support::headless_context(Arc::new(Assets)) else {
+        return Ok(());
+    };
+    cx.update(|app| massorca_ui::init(Appearance::Dark, app))?;
+    cx.update(shell::bind_keys);
+    support::assert_geist_loaded(&cx)?;
+    let dir = support::output_dir()?;
+    // The profile of the shots: an empty home, so no real service is ever reached.
+    let home = TempDir::new()?;
+
+    for (theme, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
+        cx.update(|app| Theme::set(appearance, app));
+        for shot in HIST02_SHOTS {
+            let window = open(&mut cx, shot, home.path())?;
+            (shot.reach)(&mut cx, window)?;
+            let stem = format!("shell-{theme}-{}", shot.name);
+            support::write_png(&mut cx, window, &dir.join(format!("{stem}.png")))?;
+            cx.update_window(window, |_, window, _| window.remove_window())?;
+        }
+    }
+    Ok(())
+}
+
+/// Hovers the Claude session row, so its tooltip is up with the agent and the model (A101).
+fn hist02_tooltip(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
+    hover(cx, window, LEAD_SESSION_ROW)?;
+    cx.advance_clock(massorca_ui::tokens::DURATION_TOOLTIP_DELAY);
+    support::draw(cx, window)
+}
+
+/// Opens the Project sidebar with its palette command, then New chat selects the open session's workspace, so the
+/// Sessions tab lists that project's sessions. The palette runs first: the composer New chat focuses takes the keys.
+fn hist02_sessions_tab(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
+    press(cx, window, PALETTE_KEY)?;
+    type_text(cx, window, "project sidebar")?;
+    press(cx, window, "enter")?;
+    click(cx, window, NEW_CHAT_BUTTON)?;
+    let Some(shell_window) = window.downcast::<Shell>() else {
+        anyhow::bail!("the window is not the shell");
+    };
+    shell_window.update(cx, |shell, _, cx| {
+        shell.select_project_tab_index(SESSIONS_TAB, cx);
+    })?;
+    cx.run_until_parked();
+    support::draw(cx, window)
+}
+
+/// The fixture: the sample tree with each session's state, preview and activity set by its place, so the shots show a
+/// waiting row, a running row, an unreachable row and idle rows. The "feed" session is idle with an "ago" caption (A13).
+/// The tree keeps its shape, so the rows the other shots click stay where they are.
+fn hist02_fixture(snapshot: &mut ShellSnapshot) {
+    let now = massorca_desktop::model::usage::now_ms();
+    let mut rank = 0;
+    for project in &mut snapshot.projects {
+        for host in &mut project.hosts {
+            for session in &mut host.sessions {
+                hist02_session(session, &mut rank, now);
+            }
+        }
+    }
+}
+
+fn hist02_session(session: &mut SessionRow, rank: &mut usize, now: i64) {
+    let feed = session.title.to_lowercase().contains("feed");
+    let (state, minutes, preview) = match (feed, *rank) {
+        (true, _) => (
+            AgentState::Done,
+            12,
+            Some("Add pagination to the list route"),
+        ),
+        (false, 0) => (
+            AgentState::Waiting,
+            3,
+            Some("Which redirect URL should it use?"),
+        ),
+        (false, 1) => (AgentState::Running, 1, None),
+        (false, 2) => (AgentState::Unreachable, 5, None),
+        (false, _) => (AgentState::Done, 30, Some("All green")),
+    };
+    *rank += 1;
+    session.state = state;
+    session.last_activity_ms = Some(now - minutes * MINUTE_MS);
+    session.preview = preview.map(str::to_owned);
+    session.model_label = Some("Opus 5.5".to_owned());
+    for child in &mut session.children {
+        hist02_session(child, rank, now);
+    }
+}
+
 /// Opens a shell of `shot`'s width and data, drawn at 1x so each PNG is the artboard's pixel size.
 fn open(cx: &mut HeadlessAppContext, shot: &Shot, home: &Path) -> anyhow::Result<AnyWindowHandle> {
     let window_size = size(px(shot.width), px(HEIGHT));
@@ -344,69 +474,160 @@ const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
-/// One account as `usage.list` reports it, mapped by the shell's own usage mapping (A102). Only what the service carries is
-/// set: no plan, no window names beyond the three kinds, no extra usage.
+/// One account as `usage.list` reports it, mapped by the shell's own usage mapping (A102).
 fn fixture_usage(state: FixtureState) -> Vec<UsageModel> {
-    let (account_state, windows, error) = match state {
-        FixtureState::Normal => (
-            UsageState::Ok,
-            vec![
+    rings(
+        true,
+        true,
+        Some(&UsageList::on(vec![fixture_account(state)])),
+        FIXTURE_NOW_MS,
+    )
+}
+
+/// The account a state reads as: the windows, plan, reset credits, extra usage and read times the service carries for it
+/// (A102, A103). Nothing else is set.
+fn fixture_account(state: FixtureState) -> AccountUsage {
+    let mut account = AccountUsage::pending("claude", "a-1", "work");
+    account.state = UsageState::Ok;
+    account.fetched_at_ms = Some(FIXTURE_NOW_MS - MINUTE_MS);
+    account.windows_read_at_ms = Some(FIXTURE_NOW_MS - MINUTE_MS);
+    match state {
+        FixtureState::Normal => {
+            account.windows = vec![
                 session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
                 weekly(41.0, 3 * DAY_MS),
-            ],
-            None,
-        ),
-        FixtureState::WarnAndLimit => (
-            UsageState::Ok,
-            vec![session(96.0, 38 * MINUTE_MS), weekly(84.0, 3 * DAY_MS)],
-            None,
-        ),
-        FixtureState::OneWindow => (UsageState::Ok, vec![weekly(35.0, 4 * DAY_MS)], None),
-        FixtureState::OverLimit => (
-            UsageState::Ok,
-            vec![
+            ];
+        }
+        FixtureState::WarnAndLimit => {
+            account.windows = vec![session(96.0, 38 * MINUTE_MS), weekly(84.0, 3 * DAY_MS)];
+        }
+        FixtureState::OneWindow => account.windows = vec![weekly(35.0, 4 * DAY_MS)],
+        FixtureState::OverLimit => {
+            account.windows = vec![
                 UsageWindow {
                     limited: true,
                     ..session(100.0, 12 * MINUTE_MS)
                 },
                 weekly(96.0, 3 * DAY_MS),
-            ],
-            None,
-        ),
-        FixtureState::ManyWindows => (
-            UsageState::Ok,
-            vec![
+            ];
+        }
+        FixtureState::ManyWindows => {
+            account.windows = vec![
                 session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
                 weekly(41.0, 3 * DAY_MS),
                 other(30.0, 2 * DAY_MS),
                 other(12.0, 3 * DAY_MS),
                 other(50.0, 2 * HOUR_MS),
                 other(9.0, 4 * DAY_MS),
-            ],
-            None,
-        ),
-        FixtureState::Loading => (UsageState::Pending, Vec::new(), None),
-        FixtureState::Error => (
-            UsageState::Error,
-            Vec::new(),
-            Some("the log folder is locked"),
-        ),
-        FixtureState::Unavailable => (UsageState::Unknown, Vec::new(), None),
-        FixtureState::NotReported => (UsageState::NoData, Vec::new(), None),
-    };
-    let account = AccountUsage {
-        state: account_state,
-        windows,
-        error: error.map(str::to_owned),
-        fetched_at_ms: (account_state != UsageState::Pending).then_some(FIXTURE_NOW_MS - MINUTE_MS),
-        ..AccountUsage::pending("claude", "a-1", "work")
-    };
-    rings(
-        true,
-        true,
-        Some(&UsageList::on(vec![account])),
-        FIXTURE_NOW_MS,
-    )
+            ];
+        }
+        FixtureState::Loading => {
+            account.state = UsageState::Pending;
+            account.fetched_at_ms = None;
+            account.windows_read_at_ms = None;
+        }
+        FixtureState::Error => {
+            account.state = UsageState::Error;
+            account.error = Some("the log folder is locked".into());
+            account.windows_read_at_ms = None;
+        }
+        FixtureState::ErrorKept => {
+            account.state = UsageState::Error;
+            account.error = Some("the log folder is locked".into());
+            account.windows_read_at_ms = Some(FIXTURE_NOW_MS - 12 * MINUTE_MS);
+            account.windows = vec![
+                session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
+                weekly(41.0, 3 * DAY_MS),
+            ];
+        }
+        FixtureState::Unavailable => account.state = UsageState::Unknown,
+        FixtureState::NotReported => {
+            account.state = UsageState::NoData;
+            account.windows_read_at_ms = None;
+        }
+        FixtureState::CodexPlan => {
+            account.kind = "codex".into();
+            account.account = "a-2".into();
+            account.plan = Some("plus".into());
+            account.reset_credits_available = Some(2);
+            account.windows = vec![session(85.0, 38 * MINUTE_MS), weekly(40.0, 3 * DAY_MS)];
+        }
+        FixtureState::NamedWindows => {
+            account.kind = "gemini".into();
+            account.account = "a-3".into();
+            account.windows = vec![
+                named_bucket("Gemini 2.5 Pro", 40.0),
+                named_bucket("Gemini 2.5 Flash", 12.0),
+                named_bucket("Gemini 2.0 Flash", 70.0),
+                named_bucket("Gemini 2.5 Flash Lite", 5.0),
+                named_bucket("Gemini Embedding", 0.0),
+            ];
+        }
+        FixtureState::Extra => {
+            account.windows = vec![
+                session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
+                weekly(41.0, 3 * DAY_MS),
+                named_weekly("Fable", 20.0, 3 * DAY_MS),
+            ];
+            account.extra_usage = Some(ExtraUsage {
+                currency: "USD".into(),
+                exponent: 2,
+                spent_minor: Some(1240),
+                limit_minor: Some(5000),
+                balance_minor: None,
+            });
+        }
+        FixtureState::TokenOnly => {
+            account.windows = vec![
+                session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
+                weekly_tokens(297_000, 3 * DAY_MS),
+            ];
+        }
+        FixtureState::AllTokenOnly => {
+            account.windows = vec![
+                session_tokens(0, 2 * HOUR_MS + 10 * MINUTE_MS),
+                weekly_tokens(297_000, 3 * DAY_MS),
+            ];
+        }
+    }
+    account
+}
+
+/// A bucket a provider names, such as one model's allowance, with its percentage used.
+fn named_bucket(name: &str, percent: f64) -> UsageWindow {
+    UsageWindow {
+        name: Some(name.to_owned()),
+        used_percent: Some(percent),
+        resets_at_ms: Some(FIXTURE_NOW_MS + 2 * DAY_MS),
+        ..UsageWindow::new(WindowKind::Unknown)
+    }
+}
+
+/// A weekly window of one model, such as "Fable".
+fn named_weekly(name: &str, percent: f64, resets_in_ms: i64) -> UsageWindow {
+    UsageWindow {
+        name: Some(name.to_owned()),
+        ..weekly(percent, resets_in_ms)
+    }
+}
+
+/// A 5-hour window that counts tokens and reports no percentage.
+fn session_tokens(tokens: u64, resets_in_ms: i64) -> UsageWindow {
+    UsageWindow {
+        window_minutes: Some(300),
+        tokens: Some(tokens),
+        resets_at_ms: Some(FIXTURE_NOW_MS + resets_in_ms),
+        ..UsageWindow::new(WindowKind::Session)
+    }
+}
+
+/// A weekly window that counts tokens and reports no percentage.
+fn weekly_tokens(tokens: u64, resets_in_ms: i64) -> UsageWindow {
+    UsageWindow {
+        tokens: Some(tokens),
+        resets_at_ms: Some(FIXTURE_NOW_MS + resets_in_ms),
+        ..UsageWindow::new(WindowKind::Weekly)
+    }
 }
 
 /// A 5-hour session window, with its percent and when it resets.
@@ -492,6 +713,42 @@ const USAGE_FIXTURE_SHOTS: &[Shot] = &[
         name: "usage-popover-many-windows",
         width: WIDTH,
         data: Data::UsageFixture(FixtureState::ManyWindows),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-error-kept",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::ErrorKept),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-plan-credits",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::CodexPlan),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-named-windows",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::NamedWindows),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-extra-usage",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::Extra),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-token-only",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::TokenOnly),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-all-token-only",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::AllTokenOnly),
         reach: usage_popover,
     },
     Shot {

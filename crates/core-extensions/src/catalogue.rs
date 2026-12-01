@@ -28,8 +28,10 @@ impl CatalogueEntry {
     }
 }
 
+/// An agent package: its manifest, its agent kind, and its listing logo. The logo is the desktop's agent mark, embedded
+/// from the same UI asset under the package path the manifest names, so the two never drift apart.
 macro_rules! agent_package {
-    ($id:literal, $kind:literal) => {
+    ($id:literal, $kind:literal, $logo:literal, $mark:literal) => {
         CatalogueEntry {
             id: concat!("massorca.", $id),
             files: &[
@@ -51,12 +53,14 @@ macro_rules! agent_package {
                         ".json"
                     )),
                 ),
+                ($logo, include_bytes!($mark)),
             ],
         }
     };
 }
 
-/// A tool package: one manifest naming its host program (decision 0151).
+/// A tool package: one manifest naming its host program (decision 0151). `icon` also embeds its official mark and the
+/// note that records where the mark came from.
 macro_rules! tool_package {
     ($id:literal) => {
         CatalogueEntry {
@@ -71,16 +75,67 @@ macro_rules! tool_package {
             )],
         }
     };
+    ($id:literal, icon) => {
+        CatalogueEntry {
+            id: concat!("massorca.", $id),
+            files: &[
+                (
+                    "extension.json",
+                    include_bytes!(concat!(
+                        "../../../packages/tools/massorca.",
+                        $id,
+                        "/extension.json"
+                    )),
+                ),
+                (
+                    "media/icon.svg",
+                    include_bytes!(concat!(
+                        "../../../packages/tools/massorca.",
+                        $id,
+                        "/media/icon.svg"
+                    )),
+                ),
+                (
+                    "media/ICON-SOURCE.md",
+                    include_bytes!(concat!(
+                        "../../../packages/tools/massorca.",
+                        $id,
+                        "/media/ICON-SOURCE.md"
+                    )),
+                ),
+            ],
+        }
+    };
 }
 
 static ENTRIES: [CatalogueEntry; 7] = [
-    agent_package!("claude", "claude"),
-    agent_package!("codex", "codex"),
-    agent_package!("antigravity", "antigravity"),
-    agent_package!("gentle-shell", "gentle-shell"),
-    tool_package!("git"),
-    tool_package!("gh"),
-    tool_package!("node"),
+    agent_package!(
+        "claude",
+        "claude",
+        "media/icon.svg",
+        "../../ui/assets/agents/claude.svg"
+    ),
+    agent_package!(
+        "codex",
+        "codex",
+        "media/icon.svg",
+        "../../ui/assets/agents/codex.svg"
+    ),
+    agent_package!(
+        "antigravity",
+        "antigravity",
+        "media/icon.png",
+        "../../ui/assets/agents/antigravity.png"
+    ),
+    agent_package!(
+        "gentle-shell",
+        "gentle-shell",
+        "media/icon.png",
+        "../../ui/assets/agents/gentle-shell.png"
+    ),
+    tool_package!("git", icon),
+    tool_package!("gh", icon),
+    tool_package!("node", icon),
 ];
 
 /// Every catalogue entry, in display order.
@@ -125,6 +180,8 @@ mod tests {
     use massorca_ext_package::manifest::{self, check_files_present};
 
     use super::*;
+    use crate::item::MAX_ASSET_BYTES;
+    use crate::logo_check::logo_problem;
 
     #[test]
     fn every_catalogue_package_is_valid_and_complete() {
@@ -268,6 +325,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    fn declared_logo(entry: &CatalogueEntry) -> Option<String> {
+        let bytes = entry.file("extension.json").expect("manifest");
+        manifest::load(bytes)
+            .expect("valid")
+            .listing
+            .and_then(|listing| listing.logo)
+    }
+
+    #[test]
+    fn every_catalogue_package_declares_an_embedded_static_logo() {
+        for entry in entries() {
+            let path = declared_logo(entry)
+                .unwrap_or_else(|| panic!("{} declares no listing.logo", entry.id));
+            let bytes = entry
+                .file(&path)
+                .unwrap_or_else(|| panic!("{} does not embed {path}", entry.id));
+            assert!(!bytes.is_empty(), "{} embeds an empty {path}", entry.id);
+            assert!(
+                u64::try_from(bytes.len()).is_ok_and(|size| size <= MAX_ASSET_BYTES),
+                "{} embeds {path} above MAX_ASSET_BYTES",
+                entry.id
+            );
+            assert_eq!(logo_problem(&path, bytes), None, "{} logo {path}", entry.id);
         }
     }
 

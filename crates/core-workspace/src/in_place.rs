@@ -25,6 +25,15 @@ impl Workspaces {
         if row.in_place {
             workspace.branch = self.git.current_branch(Path::new(&row.path)).ok().flatten();
         }
+        // A failed flag read shows them off; the listing reads them with its own errors (decision 0187).
+        let flags = self
+            .store
+            .workspace_flags(&row.id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        workspace.archived = flags.archived;
+        workspace.pinned = flags.pinned;
         workspace
     }
 

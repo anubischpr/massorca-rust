@@ -21,6 +21,7 @@ mod forwards;
 mod git;
 mod glab_login;
 mod host;
+mod hosted_review;
 mod hosted_services;
 mod orchestration;
 mod port_urls;
@@ -110,6 +111,10 @@ const FEATURES: &[(Register, Descriptors)] = &[
         hosted_services::commands::descriptors,
     ),
     (git::register, git::commands::descriptors),
+    (
+        hosted_review::register,
+        hosted_review::commands::descriptors,
+    ),
     (files::register, files::commands::descriptors),
     (secrets::register, secrets::commands::descriptors),
     (teams::register, teams::commands::descriptors),

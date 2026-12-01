@@ -204,7 +204,7 @@ This report compares the desktop shell and the UI gallery with the design artboa
 - Known gap against X-CH-06: it draws the delegation as a card in the transcript, with a "Runs in" choice for each child. The desktop opens a modal dialog and offers a read-only switch instead. The service decides where a writing child runs.
 
 **No artboard**
-- The Delegate dialog. `ws-delegation` draws the card and the tree, not this form.
+- None since 2026-11-30: `ws-delegate-dialog` draws the Delegate dialog (prompt, Agent and model field, Runs in Picker, name and title, Read only Switch; blocked, refused and started states). `ws-delegation` draws the card and the tree.
 
 ## Bring back (X-CH-08)
 

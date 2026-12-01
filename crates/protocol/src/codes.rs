@@ -111,6 +111,14 @@ pub const GIT_PATH_OUTSIDE_WORKTREE: &str = "git.path_outside_worktree";
 pub const GIT_UNSAFE_FOR_CALLER: &str = "git.unsafe_for_caller";
 /// A revision does not resolve to a commit.
 pub const GIT_REVISION_NOT_FOUND: &str = "git.revision_not_found";
+/// `hosted_review.*`: the provider's command-line tool is not installed on the host the service runs on.
+pub const HOSTED_REVIEW_PROVIDER_CLI_MISSING: &str = "hosted_review.provider_cli_missing";
+/// `hosted_review.*`: the provider's command-line tool is not logged in on the host; log it in there, then retry.
+pub const HOSTED_REVIEW_NOT_AUTHENTICATED: &str = "hosted_review.not_authenticated";
+/// `hosted_review.*`: the provider could not answer (timeout, network, rate limit, unreadable answer); retry later.
+pub const HOSTED_REVIEW_UNAVAILABLE: &str = "hosted_review.unavailable";
+/// `hosted_review.create`: the provider refused to create the review for a reason this build does not name.
+pub const HOSTED_REVIEW_CREATE_FAILED: &str = "hosted_review.create_failed";
 /// A discard named untracked files without `delete_untracked`; `data.paths` lists them.
 pub const GIT_DISCARD_UNTRACKED: &str = "git.discard_untracked";
 /// A discard named files whose only changes are staged, without `include_staged`; `data.paths` lists them.
@@ -175,6 +183,12 @@ pub const AUTH_REQUIRED: &str = "auth.required";
 /// The client certificate belongs to no paired device.
 pub const AUTH_UNKNOWN_DEVICE: &str = "auth.unknown_device";
 pub const AUTH_DEVICE_REVOKED: &str = "auth.device_revoked";
+/// A local `hello.auth` named an agent run whose token does not match a live run of that session (decision 0191).
+pub const AUTH_RUN_TOKEN_INVALID: &str = "auth.run_token_invalid";
+/// An agent run asked for something outside its own project (decision 0191); `data` names what it may use instead.
+pub const PERMISSION_RUN_SCOPE: &str = "permission.run_scope";
+/// `agent.delegate` from an agent run's connection without the parent run's token (decision 0191).
+pub const AGENT_DELEGATE_TOKEN_REQUIRED: &str = "agent.delegate_token_required";
 /// A wrong, unknown or already used pairing secret.
 pub const PAIRING_INVALID: &str = "pairing.invalid";
 pub const PAIRING_EXPIRED: &str = "pairing.expired";

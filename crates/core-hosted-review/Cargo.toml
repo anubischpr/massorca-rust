@@ -1,0 +1,40 @@
+[package]
+name = "massorca-core-hosted-review"
+description = "The hosted review service: a branch's pull or merge request, creating one, and whether one can be created (decision 0186)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+massorca-core-git.workspace = true
+massorca-process.workspace = true
+massorca-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+# Enabled only by the crate's own dev-dependency below, so `cargo test` builds the fake and a normal build never does.
+[features]
+test-support = []
+
+# A stand-in `gh` for the tests, run through `CARGO_BIN_EXE_fake-gh`; never shipped in a normal build.
+[[bin]]
+name = "fake-gh"
+path = "tests/support/fake_gh.rs"
+required-features = ["test-support"]
+
+# A stand-in `glab` for the provider status tests (decision 0188), run through `CARGO_BIN_EXE_fake-glab`.
+[[bin]]
+name = "fake-glab"
+path = "tests/support/fake_glab.rs"
+required-features = ["test-support"]
+
+[dev-dependencies]
+massorca-core-hosted-review = { path = ".", features = ["test-support"] }
+massorca-process = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

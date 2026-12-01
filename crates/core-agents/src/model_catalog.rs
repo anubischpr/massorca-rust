@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
@@ -138,15 +138,22 @@ fn claude_row(entry: &serde_json::Value) -> Option<Listed> {
     } else {
         Some(Vec::new())
     };
+    let resolved = entry["resolvedModel"]
+        .as_str()
+        .map(str::trim)
+        .filter(|resolved| !resolved.is_empty());
+    if let Some(shape) = resolved.filter(|resolved| versioned_label(resolved).is_none()) {
+        tracing::debug!(
+            alias = id,
+            resolved_model = shape,
+            "a listed model's resolved id reads as no version; its display name or the declared label stands"
+        );
+    }
     Some(Listed {
         id: id.to_owned(),
         label: clean_label(entry["displayName"].as_str().unwrap_or(""), id),
         efforts,
-        resolved: entry["resolvedModel"]
-            .as_str()
-            .map(str::trim)
-            .filter(|resolved| !resolved.is_empty())
-            .map(str::to_owned),
+        resolved: resolved.map(str::to_owned),
     })
 }
 
@@ -191,14 +198,28 @@ pub fn versioned_label(resolved: &str) -> Option<String> {
     Some(format!("{first}{} {}", chars.as_str(), version.join(".")))
 }
 
-/// The label a declared choice shows: the versioned label of the model the listing resolves its id to, else its own.
+/// The label a declared choice shows: the versioned label of the model the listing resolves its id to; else the listing
+/// row's own label when it reads as the declared family and a version; else the declared label (decision 0166, amendment).
 fn declared_label(id: &str, label: &str, listed: &[Listed]) -> String {
-    listed
-        .iter()
-        .find(|item| item.id == id)
-        .and_then(|item| item.resolved.as_deref())
+    let Some(item) = listed.iter().find(|item| item.id == id) else {
+        return label.to_owned();
+    };
+    item.resolved
+        .as_deref()
         .and_then(versioned_label)
+        .or_else(|| display_version(label, &item.label))
         .unwrap_or_else(|| label.to_owned())
+}
+
+/// The listing row's own label when it is the declared family word and a plain dotted version, such as `Fable 5.2` for
+/// `Fable`. Any other label, such as `Default (recommended)`, `Opus 5.5` or `Fable 5.2 (legacy)`, is not a version of it.
+fn display_version(family: &str, display: &str) -> Option<String> {
+    let (word, version) = display.split_once(' ')?;
+    let number = |text: &str| {
+        (1..=3).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    (word.eq_ignore_ascii_case(family) && version.split('.').all(number))
+        .then(|| display.to_owned())
 }
 
 /// Gives `agent.kinds`' model choices the versioned labels of a listing (decision 0166, amendment); only labels change.
@@ -898,22 +919,20 @@ fn run_listing(
     timeout: Duration,
 ) -> Result<String, ModelListingError> {
     let mut command = massorca_process::command(program);
-    command
-        .args(&discover.args)
-        .stdin(if discover.stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(&discover.args);
     if let Some((name, path)) = home {
         command.env(name, path);
     }
     for name in strip {
         command.env_remove(name);
     }
-    let (mut child, mut tree) = process_tree::spawn(&mut command).map_err(|error| {
+    let run = run_capped(
+        &mut command,
+        discover.stdin.as_deref(),
+        timeout,
+        LISTING_OUTPUT_LIMIT,
+    )
+    .map_err(|error| {
         let code = if error.kind() == io::ErrorKind::NotFound {
             ModelListingFailure::CliMissing
         } else {
@@ -921,40 +940,77 @@ fn run_listing(
         };
         listing_error(code, "the vendor CLI could not be started")
     })?;
-    if let (Some(mut pipe), Some(text)) = (child.stdin.take(), discover.stdin.clone()) {
-        // Written on a thread of its own, so a CLI that never reads its stdin cannot hold up the deadline; dropping the
-        // pipe closes it.
+    if run.timed_out {
+        return Err(listing_error(
+            ModelListingFailure::TimedOut,
+            "the vendor CLI did not list its models in time",
+        ));
+    }
+    if run.exit != Some(0) {
+        return Err(listing_error(
+            ModelListingFailure::Failed,
+            "the vendor CLI exited without listing its models",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
+}
+
+/// What a capped run of a program printed, and how it ended.
+#[derive(Debug)]
+pub(crate) struct CappedRun {
+    /// The exit code; `None` when the program was stopped at its time limit, or ended with no code.
+    pub(crate) exit: Option<i32>,
+    /// Whether the program was still running at its time limit, and was stopped there.
+    pub(crate) timed_out: bool,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+/// Runs `command` for at most `timeout`, with `stdin` written to it when set, and reads each output stream to `limit`
+/// bytes. The process tree is stopped before this returns; output a process outside the tree still holds is read for a
+/// short grace only.
+pub(crate) fn run_capped(
+    command: &mut Command,
+    stdin: Option<&str>,
+    timeout: Duration,
+    limit: u64,
+) -> io::Result<CappedRun> {
+    command
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (mut child, mut tree) = process_tree::spawn(command)?;
+    if let (Some(mut pipe), Some(text)) = (child.stdin.take(), stdin) {
+        // Written on a thread of its own, so a program that never reads its stdin cannot hold up the deadline;
+        // dropping the pipe closes it.
+        let text = text.to_owned();
         thread::spawn(move || {
             let _ = pipe.write_all(text.as_bytes());
         });
     }
-    let stdout = read_capped(child.stdout.take());
-    drop(read_capped(child.stderr.take()));
+    let stdout = read_capped(child.stdout.take(), limit);
+    let stderr = read_capped(child.stderr.take(), limit);
     let exit = wait_until(&mut child, timeout);
     tree.stop();
-    match exit {
-        None => Err(listing_error(
-            ModelListingFailure::TimedOut,
-            "the vendor CLI did not list its models in time",
-        )),
-        Some(Some(0)) => Ok(stdout
-            .recv_timeout(OUTPUT_GRACE)
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default()),
-        Some(_) => Err(listing_error(
-            ModelListingFailure::Failed,
-            "the vendor CLI exited without listing its models",
-        )),
-    }
+    Ok(CappedRun {
+        exit: exit.flatten(),
+        timed_out: exit.is_none(),
+        stdout: stdout.recv_timeout(OUTPUT_GRACE).unwrap_or_default(),
+        stderr: stderr.recv_timeout(OUTPUT_GRACE).unwrap_or_default(),
+    })
 }
 
-/// Reads a stream to its end, or to [`LISTING_OUTPUT_LIMIT`], on a thread of its own. The bytes arrive on the channel.
-fn read_capped<R: Read + Send + 'static>(stream: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+/// Reads a stream to its end, or to `limit` bytes, on a thread of its own. The bytes arrive on the channel.
+fn read_capped<R: Read + Send + 'static>(stream: Option<R>, limit: u64) -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(stream) = stream {
-            let _ = stream.take(LISTING_OUTPUT_LIMIT).read_to_end(&mut bytes);
+            let _ = stream.take(limit).read_to_end(&mut bytes);
         }
         let _ = sender.send(bytes);
     });
@@ -1161,6 +1217,51 @@ mod tests {
             ["Opus 5.5", "Haiku", "Sonnet", "Opus 4.1 (legacy)"],
             "an unknown shape or no listing keeps the declared label; a discovered row keeps the vendor's own label"
         );
+    }
+
+    /// A recorded `list_models` answer whose picker rows are `rows`, in the shape Claude's control response takes.
+    fn recorded_picker_answer(rows: &str) -> String {
+        let head = r#"{"type":"control_response","response":{"subtype":"success","request_id":"massorca-model-discovery","response":{"models":["#;
+        [head, rows, "]}}}\n"].concat()
+    }
+
+    /// The labels a declared `fable` alias gets from a recorded answer whose picker rows are `rows`.
+    fn fable_labels(rows: &str) -> Vec<String> {
+        let listed = parse_listing(ListingFormat::ClaudeControl, &recorded_picker_answer(rows));
+        merge(&[choice("fable", "Fable", false, None)], &listed)
+            .into_iter()
+            .map(|model| model.label)
+            .collect()
+    }
+
+    #[test]
+    fn a_fable_row_whose_resolved_model_is_missing_or_unreadable_reads_its_display_version() {
+        for row in [
+            r#"{"value":"fable","displayName":"Fable 5.2","supportsEffort":false}"#,
+            r#"{"value":"fable","displayName":"Fable 5.2","resolvedModel":"","supportsEffort":false}"#,
+            r#"{"value":"fable","displayName":"Fable 5.2","resolvedModel":"claude-fable-5-2-preview","supportsEffort":false}"#,
+        ] {
+            assert_eq!(fable_labels(row), ["Fable 5.2"], "{row}");
+        }
+    }
+
+    #[test]
+    fn a_display_name_that_is_not_the_family_and_a_version_keeps_the_declared_label() {
+        for row in [
+            r#"{"value":"fable","displayName":"Default (recommended)"}"#,
+            r#"{"value":"fable","displayName":"Opus 5.5"}"#,
+            r#"{"value":"fable","displayName":"Fable 5.2 (legacy)"}"#,
+            r#"{"value":"fable","displayName":"Fable"}"#,
+            r#"{"value":"fable","displayName":"Fable 5.x"}"#,
+        ] {
+            assert_eq!(fable_labels(row), ["Fable"], "{row}");
+        }
+    }
+
+    #[test]
+    fn a_parseable_resolved_model_keeps_its_label_over_the_display_name() {
+        let row = r#"{"value":"fable","displayName":"Fable 5.1","resolvedModel":"claude-fable-5-2","supportsEffort":false}"#;
+        assert_eq!(fable_labels(row), ["Fable 5.2"]);
     }
 
     #[test]

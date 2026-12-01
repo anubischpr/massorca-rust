@@ -12,17 +12,14 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, KeyBinding, Pixels,
-    Point, SharedString, Window, actions, point, px,
+    App, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, Pixels, Point,
+    SharedString, Window, actions, point, px,
 };
 
 use super::input::{self, InputHost, impl_input_handler};
-use super::keymap::{self, EditShortcut};
 use super::layout::Shaped;
-use super::{
-    DeleteWordBackward, DeleteWordForward, MoveWordLeft, MoveWordRight, Redo, SelectWordLeft,
-    SelectWordRight, TextBuffer, Undo, normalize_line_breaks,
-};
+use super::{TextBuffer, normalize_line_breaks};
+use crate::key_table::{self, KeyGroup};
 use crate::tokens::{SIZE_COMPOSER_MAX_HEIGHT, SIZE_COMPOSER_MIN_HEIGHT};
 
 actions!(
@@ -57,64 +54,11 @@ actions!(
     ]
 );
 
-const KEY_CONTEXT: &str = "TextArea";
+pub(crate) const KEY_CONTEXT: &str = "TextArea";
 
 /// Binds the text area keys under its key context; apps call this once at startup.
 pub fn bind_keys(cx: &mut App) {
-    let context = Some(KEY_CONTEXT);
-    // `KeyBinding::new` cannot resolve `secondary-`, so Mod is spelled out per OS.
-    let [select_all, copy, cut, paste, submit_with_modifier] = if cfg!(target_os = "macos") {
-        ["cmd-a", "cmd-c", "cmd-x", "cmd-v", "cmd-enter"]
-    } else {
-        ["ctrl-a", "ctrl-c", "ctrl-x", "ctrl-v", "ctrl-enter"]
-    };
-    let mut bindings = vec![
-        KeyBinding::new("backspace", Backspace, context),
-        KeyBinding::new("delete", Delete, context),
-        KeyBinding::new("left", MoveLeft, context),
-        KeyBinding::new("right", MoveRight, context),
-        KeyBinding::new("up", MoveUp, context),
-        KeyBinding::new("down", MoveDown, context),
-        KeyBinding::new("shift-left", SelectLeft, context),
-        KeyBinding::new("shift-right", SelectRight, context),
-        KeyBinding::new("shift-up", SelectUp, context),
-        KeyBinding::new("shift-down", SelectDown, context),
-        KeyBinding::new("home", MoveRowStart, context),
-        KeyBinding::new("end", MoveRowEnd, context),
-        KeyBinding::new("shift-home", SelectRowStart, context),
-        KeyBinding::new("shift-end", SelectRowEnd, context),
-        KeyBinding::new(select_all, SelectAll, context),
-        KeyBinding::new(copy, CopySelection, context),
-        KeyBinding::new(cut, CutSelection, context),
-        KeyBinding::new(paste, PasteText, context),
-        KeyBinding::new("enter", Submit, context),
-        KeyBinding::new(submit_with_modifier, SubmitWithModifier, context),
-        KeyBinding::new("shift-enter", InsertNewline, context),
-        KeyBinding::new("escape", Cancel, context),
-    ];
-    bindings.extend(keymap::shortcuts(cfg!(target_os = "macos")).iter().map(
-        |&(keys, shortcut)| match shortcut {
-            EditShortcut::Undo => KeyBinding::new(keys, Undo, context),
-            EditShortcut::Redo => KeyBinding::new(keys, Redo, context),
-            EditShortcut::WordLeft => KeyBinding::new(keys, MoveWordLeft, context),
-            EditShortcut::WordRight => KeyBinding::new(keys, MoveWordRight, context),
-            EditShortcut::SelectWordLeft => KeyBinding::new(keys, SelectWordLeft, context),
-            EditShortcut::SelectWordRight => KeyBinding::new(keys, SelectWordRight, context),
-            EditShortcut::DeleteWordBackward => KeyBinding::new(keys, DeleteWordBackward, context),
-            EditShortcut::DeleteWordForward => KeyBinding::new(keys, DeleteWordForward, context),
-            EditShortcut::LineStart => KeyBinding::new(keys, MoveRowStart, context),
-            EditShortcut::LineEnd => KeyBinding::new(keys, MoveRowEnd, context),
-            EditShortcut::SelectLineStart => KeyBinding::new(keys, SelectRowStart, context),
-            EditShortcut::SelectLineEnd => KeyBinding::new(keys, SelectRowEnd, context),
-            EditShortcut::DocumentStart => KeyBinding::new(keys, MoveDocumentStart, context),
-            EditShortcut::DocumentEnd => KeyBinding::new(keys, MoveDocumentEnd, context),
-            EditShortcut::SelectDocumentStart => {
-                KeyBinding::new(keys, SelectDocumentStart, context)
-            }
-            EditShortcut::SelectDocumentEnd => KeyBinding::new(keys, SelectDocumentEnd, context),
-        },
-    ));
-    cx.bind_keys(bindings);
+    key_table::bind_group(cx, KeyGroup::TextArea);
 }
 
 /// A key the owner decides about: sending, queueing or leaving the editor.
@@ -370,7 +314,7 @@ impl_input_handler!(TextArea);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::text_editing::keymap::{REDO_KEYS, UNDO_KEYS, platform_keys};
+    use crate::key_table::{REDO_KEYS, UNDO_KEYS, platform_keys};
     use gpui::{
         ClipboardItem, Entity, EntityInputHandler, Modifiers, MouseButton, MouseDownEvent,
         TestAppContext, VisualTestContext,

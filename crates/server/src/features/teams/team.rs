@@ -15,7 +15,7 @@ use crate::features::NoParams;
 use crate::features::agent_redaction::is_host_admin;
 use crate::features::workspace_domain::publish;
 use crate::owner::Owner;
-use crate::permission::Permission;
+use crate::permission::{Permission, Principal};
 use crate::registry::RegistrationHandle;
 
 use super::task;
@@ -73,9 +73,10 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 }
 
 async fn create(ctx: RequestCtx, mut params: TeamCreateParams) -> Result<Team, ErrorBody> {
-    // Only a host-admin caller makes a full-access team; another caller's team defaults to `default`.
+    // Only a host-admin caller, never an agent run, makes a full-access team; another caller's team defaults to
+    // `default`.
     params.access = Some(match params.access {
-        None if !is_host_admin(&ctx) => TeamAccess::Default,
+        None if !is_host_admin(&ctx) || ctx.principal.run().is_some() => TeamAccess::Default,
         access => checked_access(&ctx, access.unwrap_or_default())?,
     });
     let team = blocking(&ctx, move |store, _agents| create_team(store, params)).await?;
@@ -208,7 +209,29 @@ fn character_of(name: &str) -> TeamCharacter {
 /// Refuses full access to a caller below host-admin scope: a full-access team's bots skip permission prompts, and runs
 /// of routines a host-admin set up also hold vault secrets (decisions 0071 and 0083).
 fn checked_access(ctx: &RequestCtx, access: TeamAccess) -> Result<TeamAccess, ErrorBody> {
-    if access == TeamAccess::Full && !is_host_admin(ctx) {
+    full_access_by(&ctx.principal, access, is_host_admin(ctx))
+}
+
+/// [`checked_access`] for `principal`. An agent run holds host-admin, yet never chooses full access, which is a bypass
+/// mode for every bot of the team (decision 0191, 0083 R1).
+fn full_access_by(
+    principal: &Principal,
+    access: TeamAccess,
+    host_admin: bool,
+) -> Result<TeamAccess, ErrorBody> {
+    if access == TeamAccess::Full
+        && let Some(run) = principal.run()
+    {
+        return Err(ErrorBody::new(
+            codes::AGENT_MODE_UNAVAILABLE,
+            format!(
+                "agent run {} cannot give a team full access, which runs its bots in bypass mode; use --access default, \
+                 or ask the owner to choose full access from their own client",
+                run.session
+            ),
+        ));
+    }
+    if access == TeamAccess::Full && !host_admin {
         return Err(ErrorBody::new(
             codes::PERMISSION_DENIED,
             "full team access needs a host-admin caller, because the team's bots then run without asking for permission; use --access default, or ask the host's owner",
@@ -246,5 +269,32 @@ fn team_view(row: &TeamRow) -> Team {
         access: access_of(&row.access),
         workspaces: row.workspaces,
         created_at_ms: row.created_at,
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::*;
+    use crate::permission::tests::run_principal;
+
+    #[test]
+    fn an_agent_run_never_gives_a_team_full_access() {
+        let refused = full_access_by(&run_principal(), TeamAccess::Full, true).unwrap_err();
+        assert_eq!(refused.code, codes::AGENT_MODE_UNAVAILABLE);
+        assert!(
+            refused.message.contains("--access default"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(
+            full_access_by(&run_principal(), TeamAccess::Default, true),
+            Ok(TeamAccess::Default)
+        );
+        // The owner's own client may; a device below host-admin may not, as before.
+        assert_eq!(
+            full_access_by(&Principal::Owner, TeamAccess::Full, true),
+            Ok(TeamAccess::Full)
+        );
+        assert!(full_access_by(&Principal::Owner, TeamAccess::Full, false).is_err());
     }
 }

@@ -63,13 +63,66 @@ impl fmt::Debug for Secret {
 ///     let _: massorca_core_agents::account_credential::Credential = credential.clone();
 /// }
 /// ```
-#[derive(Debug)]
 pub struct Credential {
     token: Secret,
     account_id: Option<Secret>,
+    expires_at_ms: Option<i64>,
+    fingerprint: Fingerprint,
+}
+
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credential")
+            .field("token", &self.token)
+            .field("account_id", &self.account_id)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Which access token a credential holds, without holding it: a keyed hash of the token, its keys random for each run of
+/// the service, so it says nothing outside this process and cannot be checked against a guess (decision 0056, amendment
+/// of 2026-11-30). Equal for the same token, so a caller can tell that a token was rotated, or that it is one the vendor
+/// already refused. `Debug` prints no value.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Fingerprint(u64);
+
+impl fmt::Debug for Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Fingerprint")
+    }
+}
+
+impl Fingerprint {
+    /// The fingerprint of `bytes`, under this run's keys.
+    pub fn of(bytes: &[u8]) -> Self {
+        use std::hash::BuildHasher;
+        static KEYS: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
+        Self(
+            KEYS.get_or_init(std::hash::RandomState::new)
+                .hash_one(bytes),
+        )
+    }
 }
 
 impl Credential {
+    /// When the access token expires, in epoch milliseconds, when the kind records it (decision 0056, amendment of
+    /// 2026-11-30): `claudeAiOauth.expiresAt` in Claude Code's file, the `exp` claim of Codex's token. `None` when it is
+    /// not known; the token is then sent and the vendor's answer decides.
+    pub fn expires_at_ms(&self) -> Option<i64> {
+        self.expires_at_ms
+    }
+
+    /// Whether the access token has expired at `now_ms`. A token with no known expiry has not.
+    pub fn expired(&self, now_ms: i64) -> bool {
+        self.expires_at_ms.is_some_and(|expiry| expiry <= now_ms)
+    }
+
+    /// Which token this is, without the token (see [`Fingerprint`]).
+    pub fn fingerprint(&self) -> Fingerprint {
+        self.fingerprint
+    }
+
     /// The access token. Use it only in the request to the [`CheckedUrl`] it was lent with.
     pub fn token(&self) -> &Secret {
         &self.token
@@ -172,6 +225,8 @@ impl Agents {
         let credential = Credential {
             token: Secret(Zeroizing::new(token.to_owned())),
             account_id: account_id.map(|id| Secret(Zeroizing::new(id.to_owned()))),
+            expires_at_ms: access_token::expiry_ms(kind, text, token),
+            fingerprint: Fingerprint::of(token.as_bytes()),
         };
         drop(bytes);
         Ok(use_credential(&checked, &credential))
@@ -335,6 +390,44 @@ mod tests {
         let direct = Secret(Zeroizing::new("fake-access-token".to_owned()));
         assert_eq!(format!("{direct:?}"), "[redacted]");
         assert_eq!(format!("{direct:#?}"), "[redacted]");
+    }
+
+    #[test]
+    fn the_expiry_and_fingerprint_are_lent_and_the_fingerprint_follows_the_token() {
+        let (agents, profile) = fixture();
+        let lend = |agents: &Agents| {
+            agents
+                .with_account_credential("claude", ACCOUNT, URL, |_, credential| {
+                    let printed = format!("{credential:?}");
+                    assert!(!printed.contains("fake"), "{printed}");
+                    (
+                        credential.expires_at_ms(),
+                        credential.expired(2),
+                        credential.expired(0),
+                        credential.fingerprint(),
+                    )
+                })
+                .unwrap()
+        };
+        let (expiry, expired_later, expired_before, first) = lend(&agents);
+        assert_eq!(expiry, Some(1), "the fake file expires at 1 ms");
+        assert!(expired_later);
+        assert!(!expired_before);
+        assert_eq!(
+            lend(&agents).3,
+            first,
+            "the same token, the same fingerprint"
+        );
+        fs::write(
+            claude_file(&profile),
+            r#"{"claudeAiOauth":{"accessToken":"fake-rotated-token","refreshToken":"fake-refresh-token"}}"#,
+        )
+        .unwrap();
+        let (expiry, expired, _, rotated) = lend(&agents);
+        assert_eq!(expiry, None, "no expiry is unknown");
+        assert!(!expired, "an unknown expiry is sent");
+        assert_ne!(rotated, first, "a rotated token has another fingerprint");
+        assert_eq!(format!("{rotated:?}"), "Fingerprint");
     }
 
     #[test]
