@@ -210,6 +210,7 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "project.show",
             "project.trust-scripts",
             "project.update",
+            "review.budget",
             "review.can-create",
             "review.create",
             "review.providers",

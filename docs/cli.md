@@ -562,12 +562,17 @@ The service runs on the host the workspace is on, so an SSH host uses its own `g
 | `review can-create [-w <WORKSPACE>]` | Says whether a review can be created now, and what blocks it: detached HEAD, the base branch itself, local changes, no upstream, behind or ahead of the upstream, a base missing on the remote, an existing review, or the provider's tool missing or not logged in. |
 | `review create [-w <WORKSPACE>] --base <BRANCH> --title <TITLE> [--body <TEXT> \| --body-file <FILE>] [--draft]` | Creates the review of the branch into `--base`. `--body-file -` reads the body from standard input. A refusal says why and shows the existing review when there is one. |
 | `review providers [-w <WORKSPACE>]` | Shows, one line per provider, whether the host's `gh` and `glab` are installed (with their version) and signed in, the accounts and hosts they report, and what to do next, such as ``not signed in: run `gh auth login` on this host``. Read-only: it never signs in and never shows a token. With `-w`, that workspace's provider comes first. `--json` prints each provider's `program`, `version`, `signed_in`, `accounts` (with `scopes` when the tool prints them), `diagnostic` and `unparsed_lines`. Works with `--host`. A host too old for `hosted-review-status/1` is refused with `service.capability_missing`. |
+| `review budget [--force]` | Shows the request budget of the host's `gh` identity, one line per bucket (`core 4999/5000  resets at unix time ...`, then `search` and `graphql`), whether branch lookups are paused after a rate-limit refusal and until when, and a diagnostic. The budget is kept for 30 seconds, a failed read too; `--force` reads it again. `--json` prints `state`, `buckets`, `read_at`, `paused_until` and `diagnostic`. Works with `--host`. A host too old for `hosted-review-pacing/1` is refused with `service.capability_missing`. |
 
 The provider's tool is not given a token. `GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN` and the other token variables are
 removed from its environment, so a host that logs in with one of them must run `gh auth login` or `glab auth login`
 on that host. `review providers` runs the tools in the temporary folder with only a short list of system, login-folder
 and proxy variables, and at most once a minute per host (decision 0188); `MASSORCA_GLAB`
 names the `glab` program when it is an absolute path, like `MASSORCA_GH`.
+
+When GitHub refuses a lookup for its rate limit, the host pauses lookups until the core budget resets (or for a minute
+when the budget does not say), and `review show` prints the last known review with a line saying why it was not asked
+again (decision 0189).
 
 ### Orchestration
 

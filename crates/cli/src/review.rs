@@ -1,5 +1,5 @@
 //! `massorca review ...`: the pull or merge request of a workspace's branch, its checks, and creating one (decision 0186),
-//! and the sign-in status of the host's provider tools (decision 0188).
+//! the sign-in status of the host's provider tools (decision 0188), and the host's `gh` request budget (decision 0189).
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -8,11 +8,12 @@ use clap::{Args, Subcommand};
 use massorca_client::Client;
 use massorca_protocol::methods::git::remotes::Provider;
 use massorca_protocol::methods::hosted_review::{
-    HostedReview, HostedReviewBlockedReason, HostedReviewChecks, HostedReviewCreateParams,
-    HostedReviewCreated, HostedReviewCreationEligibility, HostedReviewForBranch,
-    HostedReviewLookup, HostedReviewProgram, HostedReviewProviderStatusList,
-    HostedReviewProviderStatusParams, HostedReviewSignedIn, HostedReviewStale,
-    HostedReviewStaleReason, HostedReviewState, HostedReviewWorkspaceParams,
+    HostedReview, HostedReviewBlockedReason, HostedReviewBucketName, HostedReviewChecks,
+    HostedReviewCreateParams, HostedReviewCreated, HostedReviewCreationEligibility,
+    HostedReviewForBranch, HostedReviewLookup, HostedReviewProgram, HostedReviewProviderStatusList,
+    HostedReviewProviderStatusParams, HostedReviewRateLimit, HostedReviewRateLimitParams,
+    HostedReviewSignedIn, HostedReviewStale, HostedReviewStaleReason, HostedReviewState,
+    HostedReviewWorkspaceParams,
 };
 
 use crate::connect::connect;
@@ -32,6 +33,17 @@ pub enum ReviewCommand {
     /// Shows whether this host's gh and glab are installed and signed in, one line per provider. Read-only: it never
     /// signs in. With --workspace, that workspace's provider comes first. Works with --host.
     Providers(ProvidersArgs),
+    /// Shows this host's gh request budget (core, search and GraphQL: remaining of limit, and the reset time) and
+    /// whether branch lookups are paused after a rate-limit refusal. Kept for 30 seconds; --force reads it again. Works
+    /// with --host.
+    Budget(BudgetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BudgetArgs {
+    /// Reads the budget again instead of the kept one.
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -83,7 +95,42 @@ pub async fn execute(
         ReviewCommand::Create(args) => create(&client, args, output).await,
         ReviewCommand::CanCreate(args) => can_create(&client, args, output).await,
         ReviewCommand::Providers(args) => providers(&client, args, output).await,
+        ReviewCommand::Budget(args) => budget(&client, args, output).await,
     }
+}
+
+async fn budget(client: &Client, args: BudgetArgs, output: Output) -> Result<(), CliError> {
+    let params = HostedReviewRateLimitParams { force: args.force };
+    let budget = client.hosted_review_rate_limit(&params).await?;
+    output.success(&budget, &budget_lines(&budget));
+    Ok(())
+}
+
+/// One line per bucket (`core 4999/5000 resets at unix time ...`), then the pause, then the diagnostic.
+fn budget_lines(budget: &HostedReviewRateLimit) -> Vec<String> {
+    let mut lines: Vec<String> = budget
+        .buckets
+        .iter()
+        .map(|bucket| {
+            let name = match bucket.name {
+                HostedReviewBucketName::Core => "core",
+                HostedReviewBucketName::Search => "search",
+                HostedReviewBucketName::Graphql => "graphql",
+                HostedReviewBucketName::Unknown => "unknown",
+            };
+            format!(
+                "{name} {}/{}  resets at unix time {}",
+                bucket.remaining, bucket.limit, bucket.reset_at
+            )
+        })
+        .collect();
+    if let Some(until) = budget.paused_until {
+        lines.push(format!(
+            "branch lookups paused until unix time {until}; the last known answers are shown"
+        ));
+    }
+    lines.push(budget.diagnostic.clone());
+    lines
 }
 
 async fn providers(client: &Client, args: ProvidersArgs, output: Output) -> Result<(), CliError> {
