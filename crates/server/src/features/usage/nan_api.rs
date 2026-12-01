@@ -14,10 +14,12 @@
 //!   `periodEnd` (on the entry, else on the answer) is an ISO time or an epoch number.
 //! - Windows are sorted most used first. An answer with no metered entry is not an error: the row reads as not reported.
 //!
-//! The key is never in an error, a log line or the wire.
+//! A key the gateway refuses (HTTP 401 or 403) is [`HostRead::Refused`] with its fingerprint, and it is not sent again
+//! until it changes. The key is never in an error, a log line or the wire.
 
 use std::time::Duration;
 
+use massorca_core_agents::account_credential::Fingerprint;
 use massorca_core_agents::usual_key::{UsualKey, UsualKeyError};
 use massorca_core_agents::vendor_endpoint;
 use massorca_protocol::methods::usage::{UsageSource, UsageWindow, WindowKind};
@@ -42,6 +44,8 @@ const BAD_COUNT: &str = "the gateway's usage answer has an unusable token count"
 /// What the request inside the lend gave.
 enum Answer {
     Body(Vec<u8>),
+    /// The key is refused now, or it is the key already refused, which is not sent again.
+    Refused(Fingerprint),
     Failed(&'static str),
 }
 
@@ -52,22 +56,26 @@ pub(super) fn read(ctx: &Ctx) -> HostRead {
         return HostRead::NotConfigured;
     };
     let url = format!("{origin}{PATH}");
-    let lent =
-        ctx.agents
-            .with_usual_key(KIND, &url, &ctx.keys, |checked, key| match official::fetch(
-                checked,
-                &headers(key),
-                TIMEOUT,
-            ) {
+    let lent = ctx
+        .agents
+        .with_usual_key(KIND, &url, &ctx.keys, |checked, key| {
+            let fingerprint = key.fingerprint();
+            if ctx.refused == Some(fingerprint) {
+                return Answer::Refused(fingerprint);
+            }
+            match official::fetch(checked, &headers(key), TIMEOUT) {
                 Ok(Fetched::Body(body)) => Answer::Body(body),
+                Ok(Fetched::Status(401 | 403)) => Answer::Refused(fingerprint),
                 Ok(Fetched::Status(status)) => Answer::Failed(status_reason(status)),
                 Err(failure) => Answer::Failed(failure.reason()),
-            });
+            }
+        });
     match lent {
         Err(UsualKeyError::Missing { .. } | UsualKeyError::Refused(_)) => HostRead::NotConfigured,
         Err(UsualKeyError::Endpoint(_) | UsualKeyError::Unsupported { .. }) => {
             HostRead::Failed("the gateway's usage endpoint was refused")
         }
+        Ok(Answer::Refused(fingerprint)) => HostRead::Refused(fingerprint),
         Ok(Answer::Failed(reason)) => HostRead::Failed(reason),
         Ok(Answer::Body(body)) => match parse(&body) {
             Ok(Some(reading)) => HostRead::Reading(reading),

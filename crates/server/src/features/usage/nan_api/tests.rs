@@ -9,7 +9,7 @@ use std::path::Path;
 use massorca_core_agents::usual_key::KeySource;
 use massorca_core_agents::vendor_endpoint::test_hooks;
 use massorca_core_agents::{Agents, built_ins};
-use massorca_protocol::methods::usage::{UsageSource, WindowKind};
+use massorca_protocol::methods::usage::{UsageSource, UsageState, WindowKind};
 use serde_json::{Value, json};
 
 use super::super::fake_endpoint::{Fake, reply};
@@ -43,6 +43,7 @@ fn ctx(agents: &Agents, profile: &Path, keys: KeySource) -> Ctx {
         program: None,
         profile_dir: profile.to_path_buf(),
         agents: agents.clone(),
+        refused: None,
         keys,
     }
 }
@@ -70,6 +71,7 @@ fn name(read: &HostRead) -> String {
         HostRead::Failed(reason) => format!("failed: {reason}"),
         HostRead::SignedOut => "signed out".to_owned(),
         HostRead::Absent => "absent".to_owned(),
+        HostRead::Refused(_) => "refused".to_owned(),
     }
 }
 
@@ -179,6 +181,69 @@ fn one_unusable_token_count_fails_the_whole_read() {
 }
 
 #[test]
+fn an_answer_without_models_fails() {
+    let _lock = gateway_lock();
+    for body in [json!({}), json!({ "models": {} }), json!([1, 2])] {
+        let fake = fake_json(&body);
+        assert!(matches!(read_from(&fake), HostRead::Failed(_)), "{body}");
+    }
+}
+
+#[test]
+fn a_refused_key_is_sent_once_and_not_again_until_it_changes() {
+    let _lock = gateway_lock();
+    for status in ["401 Unauthorized", "403 Forbidden"] {
+        let fake = Fake::serve(reply(status, "", KEY.as_bytes()));
+        let profile = tempfile::tempdir().unwrap();
+        let agents = host::test_agents(profile.path());
+        let _gateway = test_hooks::override_origin("gentle-shell", &fake.origin);
+        let mut ctx = ctx(&agents, profile.path(), keys(Some(KEY)));
+        let HostRead::Refused(fingerprint) = read(&ctx) else {
+            panic!("{status}: the key is refused");
+        };
+        assert!(matches!(
+            host::outcome(HostRead::Refused(fingerprint)),
+            Outcome::KeyRefused
+        ));
+        assert_eq!(fake.heads().len(), 1, "{status}");
+        ctx.refused = Some(fingerprint);
+        assert!(matches!(read(&ctx), HostRead::Refused(again) if again == fingerprint));
+        assert_eq!(
+            fake.heads().len(),
+            1,
+            "{status}: the same key is not sent again"
+        );
+        ctx.keys = keys(Some("fake-nan-key-rotated"));
+        assert!(matches!(read(&ctx), HostRead::Refused(_)));
+        assert_eq!(fake.heads().len(), 2, "{status}: a changed key is sent");
+    }
+}
+
+#[test]
+fn a_refused_key_reads_key_refused_and_is_kept_without_an_error() {
+    let _lock = gateway_lock();
+    let fake = Fake::serve(reply("401 Unauthorized", "", b""));
+    let read = read_from(&fake);
+    let HostRead::Refused(fingerprint) = read else {
+        panic!("refused");
+    };
+    let marks = host::marks(&HostRead::Refused(fingerprint), Default::default());
+    assert_eq!(marks.refused, Some(fingerprint));
+    let book = super::super::UsageBook::default();
+    let row = host::test_row("gentle-shell");
+    book.store_read(
+        &row,
+        host::outcome(HostRead::Refused(fingerprint)),
+        marks,
+        1_000,
+    );
+    let shown = book.snapshot(&row, 1_001);
+    assert_eq!(shown.state, UsageState::KeyRefused);
+    assert_eq!(shown.error, None);
+    assert!(shown.windows.is_empty());
+}
+
+#[test]
 fn a_redirect_is_never_followed() {
     let _lock = gateway_lock();
     let elsewhere = Fake::serve(reply("200 OK", "", br#"{"models":[]}"#));
@@ -220,4 +285,21 @@ fn without_a_fake_origin_nothing_is_read_or_sent() {
     let untouched = KeySource::new(|_| panic!("the key source is not read"), None);
     let read = read(&ctx(&agents, profile.path(), untouched));
     assert!(matches!(read, HostRead::NotConfigured), "{}", name(&read));
+}
+
+#[test]
+fn the_key_is_in_no_failure_text() {
+    let _lock = gateway_lock();
+    for status in [
+        "500 Internal Server Error",
+        "429 Too Many Requests",
+        "418 I'm a teapot",
+    ] {
+        let fake = Fake::serve(reply(status, "", KEY.as_bytes()));
+        let read = read_from(&fake);
+        let HostRead::Failed(reason) = read else {
+            panic!("{status}: {}", name(&read));
+        };
+        assert!(!reason.contains(KEY), "{reason}");
+    }
 }

@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use massorca_core_agents::account_credential::Fingerprint;
 use massorca_core_agents::antigravity_usage::{self, AgyProgram, UsageOutcome, host_programs};
 use massorca_core_agents::resolve::{SearchEnv, VendorSearch, resolve_first};
 use massorca_core_agents::usual_key::KeySource;
@@ -15,6 +16,7 @@ use massorca_core_agents::{Agents, KindDecl, built_ins};
 use massorca_core_store::AgentAccountRow;
 use massorca_protocol::methods::usage::{HOST_ACCOUNT, UsageSource, UsageState};
 
+use super::recovery::AuthMarks;
 use super::{Outcome, Reading, nan_api};
 
 /// The file that records the agy versions which billed a turn for `/usage`, in the host's profile folder.
@@ -34,21 +36,31 @@ pub(super) enum HostRead {
     SignedOut,
     /// The agent's program is no longer a file on this host: its row keeps a backoff until detection drops it.
     Absent,
+    /// The vendor refused the key the agent uses on this host (HTTP 401 or 403), or it is the key it already refused,
+    /// which is not sent again. The fingerprint says which key, without it.
+    Refused(Fingerprint),
 }
 
 /// What a reader reads with: the kind's declaration, the program it runs on this host, the host's profile folder,
 /// where a reader keeps what it needs between runs, the agent service, which knows the kinds and lends a usual key
-/// (decision 0176, amendment for Gentle Shell), and where that key is looked for.
+/// (decision 0176, amendment for Gentle Shell), where that key is looked for, and a key the vendor already refused.
 pub(super) struct Ctx {
     pub(super) decl: KindDecl,
     pub(super) program: Option<PathBuf>,
     pub(super) profile_dir: PathBuf,
     pub(super) agents: Agents,
     pub(super) keys: KeySource,
+    pub(super) refused: Option<Fingerprint>,
 }
 
 impl Ctx {
-    fn new(decl: KindDecl, search: &SearchEnv, profile_dir: &Path, agents: &Agents) -> Self {
+    fn new(
+        decl: KindDecl,
+        search: &SearchEnv,
+        profile_dir: &Path,
+        agents: &Agents,
+        refused: Option<Fingerprint>,
+    ) -> Self {
         let program = program_of(&decl, search);
         Self {
             decl,
@@ -56,6 +68,7 @@ impl Ctx {
             profile_dir: profile_dir.to_path_buf(),
             agents: agents.clone(),
             keys: KeySource::process(),
+            refused,
         }
     }
 }
@@ -152,6 +165,20 @@ pub(super) fn outcome(read: HostRead) -> Outcome {
         HostRead::Failed(reason) => Outcome::Failed(reason.to_owned()),
         HostRead::SignedOut => Outcome::Parked(UsageState::SignedOut),
         HostRead::Absent => Outcome::Failed(ABSENT.to_owned()),
+        HostRead::Refused(_) => Outcome::KeyRefused,
+    }
+}
+
+/// The sign-in marks a host read leaves: a refused key's fingerprint, so it is not sent again until it changes;
+/// none after a read that worked or found nothing to read; `previous` otherwise.
+pub(super) fn marks(read: &HostRead, previous: AuthMarks) -> AuthMarks {
+    match read {
+        HostRead::Refused(fingerprint) => AuthMarks {
+            refused: Some(*fingerprint),
+            ..AuthMarks::default()
+        },
+        HostRead::NotConfigured | HostRead::Reading(_) => AuthMarks::default(),
+        _ => previous,
     }
 }
 
@@ -195,7 +222,7 @@ fn rows_of(
         .iter()
         .filter_map(|reader| {
             let decl = decls.iter().find(|decl| decl.id == reader.kind)?;
-            let ctx = Ctx::new(decl.clone(), search, profile_dir, agents);
+            let ctx = Ctx::new(decl.clone(), search, profile_dir, agents, None);
             (reader.detect)(&ctx).then(|| row(&ctx))
         })
         .collect()
@@ -215,9 +242,21 @@ fn row(ctx: &Ctx) -> AgentAccountRow {
     }
 }
 
-/// Reads `reader` on this host with its kind's declaration, resolved here.
-pub(super) fn read(reader: &HostReader, agents: &Agents, profile_dir: &Path) -> HostRead {
-    read_with(reader, agents, &VendorSearch::host().env(), profile_dir)
+/// Reads `reader` on this host with its kind's declaration, resolved here; `refused` is a key the vendor already
+/// refused, which is not sent again.
+pub(super) fn read(
+    reader: &HostReader,
+    agents: &Agents,
+    profile_dir: &Path,
+    refused: Option<Fingerprint>,
+) -> HostRead {
+    read_with(
+        reader,
+        agents,
+        &VendorSearch::host().env(),
+        profile_dir,
+        refused,
+    )
 }
 
 /// [`read`] with the search path given.
@@ -226,9 +265,10 @@ fn read_with(
     agents: &Agents,
     search: &SearchEnv,
     profile_dir: &Path,
+    refused: Option<Fingerprint>,
 ) -> HostRead {
     match built_ins().into_iter().find(|decl| decl.id == reader.kind) {
-        Some(decl) => (reader.read)(&Ctx::new(decl, search, profile_dir, agents)),
+        Some(decl) => (reader.read)(&Ctx::new(decl, search, profile_dir, agents, refused)),
         None => HostRead::NotConfigured,
     }
 }
@@ -263,6 +303,20 @@ pub(super) fn test_agents(profile: &Path) -> Agents {
         vendor_search: VendorSearch::fixed(SearchEnv::default()),
         kind_settings: None,
     })
+}
+
+/// The host row of `kind`, for the readers' tests.
+#[cfg(test)]
+pub(super) fn test_row(kind: &str) -> AgentAccountRow {
+    AgentAccountRow {
+        id: HOST_ACCOUNT.to_owned(),
+        kind: kind.to_owned(),
+        label: kind.to_owned(),
+        created_at: 0,
+        identity: None,
+        state: "signed_in".to_owned(),
+        origin: "host".to_owned(),
+    }
 }
 
 /// The tests that point `gentle-shell` at a fake gateway, or list the host rows, take this lock: the fake origin is one
@@ -401,7 +455,7 @@ mod tests {
         for reader in READERS {
             assert!(
                 matches!(
-                    read_with(reader, &agents, &search, &profile),
+                    read_with(reader, &agents, &search, &profile, None),
                     HostRead::NotConfigured
                 ),
                 "{}",
@@ -426,7 +480,7 @@ mod tests {
         let _registration = host_programs::register_program("antigravity", &fake);
         assert_eq!(rows_with(&agents, &search, &profile).len(), 1);
         assert!(matches!(
-            read_with(&READERS[0], &agents, &search, &profile),
+            read_with(&READERS[0], &agents, &search, &profile, None),
             HostRead::Reading(_)
         ));
         assert!(fake_marker.exists(), "the registered program ran");
@@ -523,6 +577,28 @@ mod tests {
             outcome(HostRead::Absent),
             Outcome::Failed(text) if text == ABSENT
         ));
+        let refused = Fingerprint::of(b"fake-refused-key");
+        assert!(matches!(
+            outcome(HostRead::Refused(refused)),
+            Outcome::KeyRefused
+        ));
+    }
+
+    #[test]
+    fn a_refused_key_is_remembered_until_a_read_works_or_finds_no_key() {
+        let refused = Fingerprint::of(b"fake-refused-key");
+        let kept = AuthMarks {
+            refused: Some(refused),
+            ..AuthMarks::default()
+        };
+        assert_eq!(
+            marks(&HostRead::Refused(refused), AuthMarks::default()),
+            kept
+        );
+        assert_eq!(marks(&HostRead::Failed("the read failed"), kept), kept);
+        assert_eq!(marks(&HostRead::NotConfigured, kept), AuthMarks::default());
+        let reading = HostRead::Reading(Reading::default());
+        assert_eq!(marks(&reading, kept), AuthMarks::default());
     }
 
     #[test]
