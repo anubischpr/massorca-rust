@@ -69,6 +69,7 @@ mod terminal_secrets;
 mod terminal_wait;
 mod tools;
 mod usage;
+mod usage_host;
 mod usage_official;
 mod workspace_archive;
 mod workspace_children;
