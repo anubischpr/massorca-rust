@@ -267,6 +267,35 @@ mod tests {
     }
 
     #[test]
+    fn with_no_kind_default_level_a_model_starts_on_the_first_level_its_listing_gives() {
+        // antigravity declares no default level, so each grouped model preselects its first listed level.
+        let mut kind = claude();
+        let mut effort = kind.effort.take().expect("the claude kind takes an effort");
+        effort.default = None;
+        kind.effort = Some(effort);
+        kind.model = Some(KindModel {
+            listing: None,
+            choices: vec![
+                choice(
+                    "gemini-4-carbon",
+                    "Gemini 4 Carbon",
+                    true,
+                    Some(&["medium", "high", "low"]),
+                ),
+                choice(
+                    "gemini-4-neon",
+                    "Gemini 4 Neon",
+                    false,
+                    Some(&["high", "xhigh"]),
+                ),
+            ],
+        });
+        let models = declared_models(&kind);
+        assert_eq!(models[0].efforts[models[0].default_effort].id, "medium");
+        assert_eq!(models[1].efforts[models[1].default_effort].id, "high");
+    }
+
+    #[test]
     fn the_effort_ids_are_the_declared_ids_whatever_their_labels() {
         let mut kind = claude();
         kind.effort = Some(KindEffort {

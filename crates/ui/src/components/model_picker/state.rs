@@ -438,7 +438,7 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::sample;
+    use super::fixtures::{agent, model, sample};
     use super::*;
 
     fn names(state: &PickerState) -> Vec<String> {
@@ -500,6 +500,44 @@ mod tests {
         assert_eq!(state.shortcut_row(4), state.locate("opus-old"));
         assert_eq!(state.shortcut_row(5), None);
         assert_eq!(state.shortcut_row(0), None);
+    }
+
+    #[test]
+    fn a_model_with_no_levels_after_a_leveled_one_at_high_sends_no_effort() {
+        let grouped = agent(
+            AgentKind::Antigravity,
+            vec![
+                model(
+                    "gemini-4-neon",
+                    "Gemini 4 Neon",
+                    &["High", "Extra high", "Medium", "Low"],
+                    0,
+                    false,
+                ),
+                model(
+                    "gemini-pro-orchestrator-neon",
+                    "Orchestrator (Neon)",
+                    &[],
+                    0,
+                    false,
+                ),
+            ],
+        );
+        let mut state = PickerState::new(
+            vec![grouped],
+            Choice {
+                model: "gemini-4-neon".into(),
+                effort: Some(0),
+                fast: false,
+            },
+        );
+        let orchestrator = state.locate("gemini-pro-orchestrator-neon").unwrap();
+        assert!(state.select_model(orchestrator));
+        assert_eq!(
+            state.choice().effort,
+            None,
+            "the previous model's High is not carried to a model with no levels"
+        );
     }
 
     #[test]
