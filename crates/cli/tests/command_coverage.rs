@@ -201,6 +201,7 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "pair.cancel",
             "pair.offer",
             "project.add",
+            "project.clone",
             "project.init-git",
             "project.inspect",
             "project.list",
