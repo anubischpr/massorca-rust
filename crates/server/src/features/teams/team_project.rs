@@ -62,15 +62,28 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 
 async fn list(ctx: RequestCtx, params: TeamRef) -> Result<TeamProjectList, ErrorBody> {
     let workspaces = shared(&ctx);
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, _agents| {
-        let team = selectors::team(store, &params.team)?;
-        let rows = store.list_team_projects(&team.id).map_err(store_error)?;
         let linked = workspace_projects(&workspaces)?;
-        Ok(TeamProjectList {
-            projects: rows.iter().map(|row| project_view(row, &linked)).collect(),
-        })
+        list_projects(store, &principal, &params.team, &linked)
     })
     .await
+}
+
+/// `team.project_list`: an agent run sees only the team projects whose place is in its scope (decision 0191, G-d), as
+/// the run guard reads `team.project_show`.
+pub(super) fn list_projects(
+    store: &Store,
+    principal: &Principal,
+    team: &str,
+    linked: &[WorkspaceProject],
+) -> Result<TeamProjectList, ErrorBody> {
+    let team = selectors::team(store, team)?;
+    let rows = store.list_team_projects(&team.id).map_err(store_error)?;
+    let rows = super::run_lists::team_projects_in_scope(store, principal, rows)?;
+    Ok(TeamProjectList {
+        projects: rows.iter().map(|row| project_view(row, linked)).collect(),
+    })
 }
 
 /// `team.project_show`: one project of a team, by id or exact name. Reads need no Workspaces.

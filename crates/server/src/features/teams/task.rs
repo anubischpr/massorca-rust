@@ -16,7 +16,7 @@ use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::features::workspace_domain::publish;
 use crate::owner::Owner;
-use crate::permission::Permission;
+use crate::permission::{Permission, Principal};
 use crate::registry::RegistrationHandle;
 
 use super::task_start::start_gate;
@@ -92,7 +92,11 @@ async fn create(ctx: RequestCtx, params: TaskCreateParams) -> Result<Task, Error
 }
 
 async fn list(ctx: RequestCtx, params: TaskListParams) -> Result<TaskList, ErrorBody> {
-    blocking(&ctx, move |store, agents| list_tasks(store, agents, params)).await
+    let principal = ctx.principal.clone();
+    blocking(&ctx, move |store, agents| {
+        list_tasks(store, agents, &principal, params)
+    })
+    .await
 }
 
 async fn show(ctx: RequestCtx, params: TaskRef) -> Result<Task, ErrorBody> {
@@ -224,9 +228,11 @@ pub(super) fn new_task_row(store: &Store, params: TaskCreateParams) -> Result<Ta
     Ok(row)
 }
 
-fn list_tasks(
+/// `task.list`: an agent run sees only tasks whose place is in its scope (decision 0191, G-d).
+pub(super) fn list_tasks(
     store: &Store,
     agents: &Agents,
+    principal: &Principal,
     params: TaskListParams,
 ) -> Result<TaskList, ErrorBody> {
     let team = optional_text(params.team)
@@ -243,6 +249,7 @@ fn list_tasks(
     let rows = store
         .list_tasks(team.as_ref().map(|team| team.id.as_str()))
         .map_err(store_error)?;
+    let rows = super::run_lists::tasks_in_scope(store, agents, principal, rows)?;
     let mut tasks = Vec::new();
     for row in rows {
         if project

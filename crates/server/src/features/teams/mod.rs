@@ -18,6 +18,7 @@ mod room_typing;
 mod routine_run;
 mod routine_timer;
 pub(crate) mod routines;
+mod run_lists;
 mod selectors;
 mod task;
 mod task_outcome;
@@ -288,6 +289,9 @@ pub(crate) fn optional_text(value: Option<String>) -> Option<String> {
 
 #[cfg(test)]
 mod record_scope_tests;
+
+#[cfg(test)]
+mod run_list_tests;
 
 #[cfg(test)]
 mod scope_tests {

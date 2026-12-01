@@ -9,7 +9,7 @@ use massorca_protocol::{ErrorBody, capabilities};
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::owner::Owner;
-use crate::permission::Permission;
+use crate::permission::{Permission, Principal};
 use crate::registry::RegistrationHandle;
 
 use super::task_state;
@@ -26,11 +26,21 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 }
 
 async fn board(ctx: RequestCtx, params: BoardParams) -> Result<Board, ErrorBody> {
-    blocking(&ctx, move |store, agents| board_of(store, agents, params)).await
+    let principal = ctx.principal.clone();
+    blocking(&ctx, move |store, agents| {
+        board_of(store, agents, &principal, params)
+    })
+    .await
 }
 
-/// The Board of one team, or of one of its projects: every column, in order, with its cards oldest first.
-fn board_of(store: &Store, agents: &Agents, params: BoardParams) -> Result<Board, ErrorBody> {
+/// The Board of one team, or of one of its projects: every column, in order, with its cards oldest first. An agent run
+/// sees only the cards whose place is in its scope (decision 0191, G-d).
+pub(super) fn board_of(
+    store: &Store,
+    agents: &Agents,
+    principal: &Principal,
+    params: BoardParams,
+) -> Result<Board, ErrorBody> {
     let team = selectors::team(store, &params.team)?;
     let project = params
         .project
@@ -45,7 +55,8 @@ fn board_of(store: &Store, agents: &Agents, params: BoardParams) -> Result<Board
             cards: Vec::new(),
         })
         .collect();
-    for row in store.list_tasks(Some(&team.id)).map_err(store_error)? {
+    let rows = store.list_tasks(Some(&team.id)).map_err(store_error)?;
+    for row in super::run_lists::tasks_in_scope(store, agents, principal, rows)? {
         if project
             .as_ref()
             .is_some_and(|project| row.project_id.as_deref() != Some(project.id.as_str()))
@@ -110,6 +121,7 @@ mod tests {
         let shown = board_of(
             &store,
             &agents,
+            &Principal::Owner,
             BoardParams {
                 team: "a".to_owned(),
                 project: None,
