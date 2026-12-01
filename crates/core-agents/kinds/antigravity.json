@@ -52,6 +52,7 @@
       "args": ["models"],
       "format": "lines",
       "group_levels": true,
+      "group_variants": true,
       "featured_prefix": "gemini-"
     }
   },

@@ -496,6 +496,13 @@ pub(super) fn picked_options(
 ) -> StartOptions {
     let chosen = picker.choice().effort;
     if let Some((_, model)) = declared_model(kinds, &picker.choice().model) {
+        if model.variants {
+            // A variant is a whole model id: the start names the chosen one in place of the model, and sends no effort.
+            let variant = chosen
+                .and_then(|index| model.efforts.get(index))
+                .map_or(model.id.as_str(), |variant| variant.id.as_str());
+            return start_options(offered, Some(variant), None);
+        }
         let effort = chosen
             .and_then(|index| model.efforts.get(index))
             .map(|effort| effort.id.as_str());

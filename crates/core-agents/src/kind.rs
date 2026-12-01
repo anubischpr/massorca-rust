@@ -280,6 +280,11 @@ pub struct DiscoverDecl {
     /// model and no effort flag. Every other row takes no effort.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub group_levels: bool,
+    /// Whether listed labels `Name (Variant)` that share a `Name` group under it, one row whose id is the first listed
+    /// variant's and whose variants are each listed variant's whole id and name. The launch sends the chosen variant's
+    /// id as the model and no effort flag. A `Name (Variant)` row that no other row shares stays its own row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_variants: bool,
     /// The id prefix of the vendor's own models, which the picker shows first in the order listed (the rest follow).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub featured_prefix: Option<String>,

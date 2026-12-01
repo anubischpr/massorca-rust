@@ -78,6 +78,8 @@ fn table_row(line: &str, columns: usize, thinking: usize) -> Option<Listed> {
         return None;
     }
     Some(Listed {
+        default_effort: None,
+        variants: Vec::new(),
         label: clean_label(model, &id),
         id,
         efforts,
