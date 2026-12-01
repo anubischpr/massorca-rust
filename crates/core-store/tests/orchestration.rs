@@ -175,6 +175,17 @@ fn our_step_id() -> String {
     name.split('_').next().expect("the id").to_owned()
 }
 
+/// The orchestration messages step's id, from the migrations folder.
+fn messages_step_id() -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let name = std::fs::read_dir(dir)
+        .expect("the migrations folder")
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .find(|name| name.ends_with("_orchestration_messages.sql"))
+        .expect("the orchestration messages step");
+    name.split('_').next().expect("the id").to_owned()
+}
+
 #[test]
 fn the_step_applies_on_a_store_that_already_has_a_later_step() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -185,7 +196,7 @@ fn the_step_applies_on_a_store_that_already_has_a_later_step() {
         let connection = rusqlite::Connection::open(&path).expect("open");
         connection
             .execute_batch(
-                "DROP TABLE orchestration_requests; DROP TABLE orchestration_bindings; DROP TABLE orchestration_tasks; DROP TABLE orchestration_runs; INSERT INTO store_migrations (id, applied_at) VALUES ('9990-209912312359', 0);",
+                "DROP TABLE orchestration_messages; DROP TABLE orchestration_requests; DROP TABLE orchestration_bindings; DROP TABLE orchestration_tasks; DROP TABLE orchestration_runs; INSERT INTO store_migrations (id, applied_at) VALUES ('9990-209912312359', 0);",
             )
             .expect("strip the step");
         connection
@@ -194,6 +205,12 @@ fn the_step_applies_on_a_store_that_already_has_a_later_step() {
                 [our_step_id()],
             )
             .expect("forget the step");
+        connection
+            .execute(
+                "DELETE FROM store_migrations WHERE id = ?1",
+                [messages_step_id()],
+            )
+            .expect("forget the messages step");
     }
 
     let store = Store::open(&path).expect("the store reopens");
