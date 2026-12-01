@@ -101,6 +101,14 @@ fn read_with(runner: &dyn AgyRunner, program: &AgyProgram, latch: &Path) -> Usag
         Ok(run) => run,
         Err(error) => return start_failure(program, &error),
     };
+    // The probe's shape only, never its output: enough to tell a slow, failed or silent probe apart on a real host.
+    tracing::debug!(
+        exit = ?probe.exit,
+        timed_out = probe.timed_out,
+        stdout_bytes = probe.stdout.len(),
+        stderr_bytes = probe.stderr.len(),
+        "agy version probe ended"
+    );
     // A probe that did not answer says nothing about the version: it is a failure that backs off, never a request to
     // update. Only a version agy printed can be below the floor.
     if probe.timed_out {
