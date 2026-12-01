@@ -2185,6 +2185,8 @@ mod tests {
 
     fn model_choice(id: &str, label: &str, efforts: Option<Vec<&str>>) -> KindModelChoice {
         KindModelChoice {
+            default_effort: None,
+            variants: Vec::new(),
             id: id.into(),
             label: label.into(),
             efforts: efforts.map(|ids| ids.into_iter().map(str::to_owned).collect()),

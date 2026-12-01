@@ -80,6 +80,10 @@ pub struct KindDecl {
     /// Absent means the kind has no fast mode, and a start that asks for it is refused with `agent.option_unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast: Option<FastDecl>,
+    /// Launch options a start passes as one JSON flag, such as the Orchestrator's planner and executor models (decision
+    /// 0176). Absent means the kind declares none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_settings: Option<LaunchSettingsDecl>,
     /// Inherited variables that no run of the kind and none of its account commands may see (decision 0160): markers
     /// that a process above the service left, such as another agent's session stamp. Names compare without case on
     /// Windows. A name the launch itself sets is set, not stripped.
@@ -280,6 +284,11 @@ pub struct DiscoverDecl {
     /// model and no effort flag. Every other row takes no effort.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub group_levels: bool,
+    /// Whether listed labels `Name (Variant)` that share a `Name` group under it, one row whose id is the first listed
+    /// variant's and whose variants are each listed variant's whole id and name. The launch sends the chosen variant's
+    /// id as the model and no effort flag. A `Name (Variant)` row that no other row shares stays its own row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_variants: bool,
     /// The id prefix of the vendor's own models, which the picker shows first in the order listed (the rest follow).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub featured_prefix: Option<String>,
@@ -572,6 +581,99 @@ fn launch_args(flag: Option<&str>, args: Option<&[String]>, value: &str) -> Vec<
             .map(|arg| arg.replace(VALUE_PLACEHOLDER, value))
             .collect(),
         (None, None) => Vec::new(),
+    }
+}
+
+/// The launch options a kind takes through one JSON flag (decision 0211): a start whose model starts with
+/// `when_model_prefix` gets `<flag> {"<json_path>":{"<field id>":"<value>"}}` with the fields the service's settings set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchSettingsDecl {
+    /// The long flag that carries the JSON, such as `--settings`.
+    pub flag: String,
+    /// The top-level key the fields sit under, such as `orchestrator`.
+    pub json_path: String,
+    /// The fields, in declared order: 1 to [`MAX_LAUNCH_FIELDS`].
+    pub fields: Vec<LaunchFieldDecl>,
+    /// The start's model must start with this for the fields to be passed, such as `gemini-pro-orchestrator`.
+    pub when_model_prefix: String,
+}
+
+/// One launch field: its id, the label and the help the settings show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchFieldDecl {
+    pub id: String,
+    pub label: String,
+    pub help: String,
+}
+
+/// Most launch fields a kind may declare.
+pub const MAX_LAUNCH_FIELDS: usize = 8;
+
+/// Longest label or help text of a launch field.
+pub const MAX_LAUNCH_TEXT_LEN: usize = 200;
+
+impl LaunchSettingsDecl {
+    /// The declared field `id` names, if any.
+    #[must_use]
+    pub fn field(&self, id: &str) -> Option<&LaunchFieldDecl> {
+        self.fields.iter().find(|field| field.id == id)
+    }
+
+    /// Whether a start of `model` passes the settings: the model starts with the declared prefix.
+    #[must_use]
+    pub fn applies_to(&self, model: Option<&str>) -> bool {
+        model.is_some_and(|model| model.starts_with(&self.when_model_prefix))
+    }
+}
+
+fn launch_settings_problems(launch: &LaunchSettingsDecl, problems: &mut Vec<String>) {
+    let flag = &launch.flag;
+    if !flag.starts_with("--")
+        || flag.len() > MAX_OPTION_VALUE_LEN
+        || flag.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        problems.push(format!(
+            "launch_settings.flag {flag:?} must be a long flag such as --settings"
+        ));
+    }
+    if !valid_id(&launch.json_path) {
+        problems.push(format!(
+            "launch_settings.json_path {:?} must be 1 to {MAX_ID_LEN} characters of a-z, 0-9 and -",
+            launch.json_path
+        ));
+    }
+    if !valid_option_value(&launch.when_model_prefix) {
+        problems.push(format!(
+            "launch_settings.when_model_prefix {:?} must be a model id prefix",
+            launch.when_model_prefix
+        ));
+    }
+    if launch.fields.is_empty() || launch.fields.len() > MAX_LAUNCH_FIELDS {
+        problems.push(format!(
+            "launch_settings.fields must list 1 to {MAX_LAUNCH_FIELDS} fields"
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for field in &launch.fields {
+        if !valid_id(&field.id) || !seen.insert(field.id.as_str()) {
+            problems.push(format!(
+                "launch_settings field {:?} must have a unique id of a-z, 0-9 and -",
+                field.id
+            ));
+        }
+        for (name, text) in [("label", &field.label), ("help", &field.help)] {
+            if text.trim().is_empty()
+                || text.len() > MAX_LAUNCH_TEXT_LEN
+                || text.chars().any(char::is_control)
+            {
+                problems.push(format!(
+                    "launch_settings field {:?} {name} must be one line of text, 1 to {MAX_LAUNCH_TEXT_LEN} bytes",
+                    field.id
+                ));
+            }
+        }
     }
 }
 
@@ -978,6 +1080,9 @@ impl KindDecl {
         sign_in_problems(self, &mut problems);
         self.mode_problems(&mut problems);
         self.model_problems(&mut problems);
+        if let Some(launch) = &self.launch_settings {
+            launch_settings_problems(launch, &mut problems);
+        }
         self.effort_problems(&mut problems);
         self.fast_problems(&mut problems);
         self.inherited_env_problems(&mut problems);

@@ -52,8 +52,18 @@
       "args": ["models"],
       "format": "lines",
       "group_levels": true,
+      "group_variants": true,
       "featured_prefix": "gemini-"
     }
+  },
+  "launch_settings": {
+    "flag": "--settings",
+    "json_path": "orchestrator",
+    "when_model_prefix": "gemini-pro-orchestrator",
+    "fields": [
+      { "id": "planner", "label": "Orchestrator model", "help": "Plans the work, makes design decisions and reviews the result." },
+      { "id": "executor", "label": "Executor model", "help": "Carries out the plan: searches, edits, builds and tests." }
+    ]
   },
   "effort": {
     "flag": "--effort",

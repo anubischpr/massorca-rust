@@ -380,6 +380,21 @@ pub struct KindModelChoice {
     /// Whether the model takes fast mode (decision 0165). Omitted when it does not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fast: bool,
+    /// The variants the model groups, each a whole model id the picker sends in place of the model and no effort. Omitted
+    /// when the model has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<ModelVariant>,
+    /// The effort level the picker preselects when the model is chosen, by id. Absent: the kind's default level, else the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+}
+
+/// One variant of a model the vendor groups under its name, such as `Neon` of `Orchestrator`: the whole model id a start
+/// sends and the name the picker shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelVariant {
+    pub id: String,
+    pub label: String,
 }
 
 /// The `effort` option of a kind (decision 0094), as `agent.kinds` lists it: the levels its picker shows.
@@ -987,7 +1002,9 @@ pub struct KindSettingsRef {
 
 /// Params of `agent.settings.set` (decision 0174). What is left out keeps its stored value. `program` replaces the stored
 /// program, and an empty one removes it; `args` replaces the stored arguments, and an empty list removes them; `env` sets
-/// or replaces those variables, and `remove_env` removes the names it lists. `Debug` never shows an `env` value.
+/// or replaces those variables, and `remove_env` removes the names it lists. `options` sets the kind's launch options by
+/// field id (a value is a model id the kind lists), and `remove_options` removes the fields it lists. `Debug` never shows an
+/// `env` value.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KindSettingsSetParams {
     pub kind: String,
@@ -999,6 +1016,10 @@ pub struct KindSettingsSetParams {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_env: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_options: Vec<String>,
 }
 
 impl std::fmt::Debug for AgentStartParams {
@@ -1050,6 +1071,21 @@ pub struct KindSettings {
     /// decision 0174 amendment A5), so a reader can show the override; never a value.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoint_overrides: Vec<String>,
+    /// The launch options the kind declares (`launch_settings`): their ids, labels and help, in declared order. Empty when
+    /// the kind declares none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_fields: Vec<KindLaunchField>,
+    /// The launch options set, by field id, with the model id each takes. Values are model ids, not secrets.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, String>,
+}
+
+/// One launch option a kind declares (decision 0211): the field's id, its label and the help the picker shows under it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KindLaunchField {
+    pub id: String,
+    pub label: String,
+    pub help: String,
 }
 
 /// Result of `agent.settings.clear`: whether the kind had settings.
@@ -1624,6 +1660,12 @@ pub struct AgentModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub efforts: Option<Vec<String>>,
     pub source: ModelSource,
+    /// The variants the vendor groups under this model's name; a start sends the chosen variant's id as the model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<ModelVariant>,
+    /// The effort level the picker preselects when the model is chosen, by id. Absent: the kind's default level, else the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
 }
 
 /// Where a model came from: the kind's declaration, or its vendor CLI's listing.

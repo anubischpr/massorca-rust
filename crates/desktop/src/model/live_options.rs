@@ -26,6 +26,19 @@ pub fn session_options(kind: &AgentKind, record: &AgentSession) -> SessionOption
     let fast = record.fast.as_ref().is_some_and(|fast| fast.on);
     let declared = declared_models(kind);
     let stored_effort = record.meta.effort.as_deref();
+    // A stored variant id runs its row with that variant selected, the same way the picker's effort bar shows it.
+    if let Some(stored) = record.meta.model.as_deref() {
+        let owner = declared
+            .iter()
+            .find(|model| model.variants && model.efforts.iter().any(|effort| effort.id == stored));
+        if let Some(owner) = owner {
+            return SessionOptions {
+                model: owner.id.clone(),
+                effort: Some(stored.to_owned()),
+                fast,
+            };
+        }
+    }
     if declared.is_empty() {
         let levels = kind_levels(kind);
         let effort = pick_effort(&levels, stored_effort, kind_default_level(kind, &levels));
@@ -79,6 +92,12 @@ pub fn options_to_set(
 ) -> Option<AgentSetOptionsParams> {
     let current = session_options(kind, record);
     let declared = declared_models(kind);
+    if let Some(owner) = declared
+        .iter()
+        .find(|model| model.variants && model.id == choice.model.as_ref())
+    {
+        return variant_options_to_set(owner, &current, record, choice);
+    }
     let picked_model = if declared.is_empty() {
         (choice.model.as_ref() == kind.id).then(|| kind.id.clone())?
     } else {
@@ -99,6 +118,24 @@ pub fn options_to_set(
         fast: (choice.fast != current.fast).then_some(choice.fast),
     };
     (params.model.is_some() || params.effort.is_some() || params.fast.is_some()).then_some(params)
+}
+
+/// A pick of a variant sends the variant's whole id as the model and no effort: the session then runs that model.
+fn variant_options_to_set(
+    owner: &DeclaredModel,
+    current: &SessionOptions,
+    record: &AgentSession,
+    choice: &Choice,
+) -> Option<AgentSetOptionsParams> {
+    let variant = choice.effort.and_then(|index| owner.efforts.get(index))?;
+    let runs = current.model == owner.id && current.effort.as_deref() == Some(variant.id.as_str());
+    let params = AgentSetOptionsParams {
+        session: record.id.clone(),
+        model: (!runs).then(|| variant.id.clone()),
+        effort: None,
+        fast: (choice.fast != current.fast).then_some(choice.fast),
+    };
+    (params.model.is_some() || params.fast.is_some()).then_some(params)
 }
 
 /// The note for the options the service kept for the next resume, e.g. "Model and effort apply when the session
@@ -183,11 +220,14 @@ mod tests {
     use super::*;
     use crate::service::fixtures::{agent, agent_kind, base_kind_model_choice};
     use massorca_protocol::methods::agents::{
-        KindEffort, KindEffortLevel, KindModel, KindModelChoice, PackageState, SessionFast,
+        KindEffort, KindEffortLevel, KindModel, KindModelChoice, ModelVariant, PackageState,
+        SessionFast,
     };
 
     fn choice(id: &str, default: bool, fast: bool) -> KindModelChoice {
         KindModelChoice {
+            default_effort: None,
+            variants: Vec::new(),
             id: id.into(),
             label: id.to_uppercase(),
             default,
@@ -249,6 +289,70 @@ mod tests {
         assert_eq!(
             session_choice(&claude(), &running(None, None)),
             pick("sonnet", Some(1), false)
+        );
+    }
+
+    fn orchestrator() -> AgentKind {
+        let variant = |id: &str, label: &str| ModelVariant {
+            id: id.into(),
+            label: label.into(),
+        };
+        let mut kind = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
+        kind.model = Some(KindModel {
+            listing: None,
+            choices: vec![KindModelChoice {
+                id: "gemini-pro-orchestrator-neon".into(),
+                label: "Orchestrator".into(),
+                variants: vec![
+                    variant("gemini-pro-orchestrator-neon", "Neon"),
+                    variant("gemini-pro-orchestrator", "Carbon"),
+                    variant("gemini-pro-orchestrator-argon", "Argon"),
+                ],
+                ..base_kind_model_choice()
+            }],
+        });
+        kind
+    }
+
+    #[test]
+    fn a_resumed_variant_session_shows_its_row_with_the_variant_selected() {
+        assert_eq!(
+            session_choice(
+                &orchestrator(),
+                &running(Some("gemini-pro-orchestrator-argon"), None)
+            ),
+            pick("gemini-pro-orchestrator-neon", Some(2), false)
+        );
+        assert_eq!(
+            session_choice(
+                &orchestrator(),
+                &running(Some("gemini-pro-orchestrator"), None)
+            ),
+            pick("gemini-pro-orchestrator-neon", Some(1), false)
+        );
+    }
+
+    #[test]
+    fn a_pick_of_a_variant_sends_its_whole_id_and_no_effort() {
+        let on_neon = running(Some("gemini-pro-orchestrator-neon"), None);
+        let set = options_to_set(
+            &orchestrator(),
+            &on_neon,
+            &pick("gemini-pro-orchestrator-neon", Some(1), false),
+        )
+        .expect("a change");
+        assert_eq!(set.model.as_deref(), Some("gemini-pro-orchestrator"));
+        assert_eq!((set.effort, set.fast), (None, None));
+
+        let on_argon = running(Some("gemini-pro-orchestrator-argon"), None);
+        assert_eq!(
+            options_to_set(
+                &orchestrator(),
+                &on_argon,
+                &pick("gemini-pro-orchestrator-neon", Some(2), false)
+            ),
+            None,
+            "the variant that runs asks for nothing"
         );
     }
 
