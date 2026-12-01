@@ -21,6 +21,9 @@ use massorca_protocol::methods::chat;
 use massorca_protocol::methods::commands::{self, CommandTable};
 use massorca_protocol::methods::config::{self, ConfigKey, ConfigList, ConfigSet, ConfigValue};
 use massorca_protocol::methods::events;
+use massorca_protocol::methods::history::{
+    self, HistoryList, HistoryListParams, HistoryShow, HistoryShowParams,
+};
 use massorca_protocol::methods::host::{self, HostMemory, HostPorts};
 use massorca_protocol::methods::projects::{
     self, Project, ProjectAddParams, ProjectList, ProjectRef,
@@ -54,6 +57,12 @@ fn require_offered(offered: bool, capability: &str, what: &str) -> Result<(), Cl
             capability: capability.to_owned(),
         })
     }
+}
+
+/// Whether a delegate call names the child's model, effort or fast mode. A service without `agent-delegate-options/1` would
+/// ignore them and start the child with its defaults, so such a call is refused before it is sent (decision 0055).
+fn carries_delegate_options(params: &AgentDelegateParams) -> bool {
+    params.model.is_some() || params.effort.is_some() || params.fast.is_some()
 }
 
 /// Refuses a settings call to a service that does not offer `agent-settings/1` (decision 0174).
@@ -121,6 +130,33 @@ impl Client {
             usage::REFRESH,
         )?;
         self.call(usage::REFRESH, params).await
+    }
+
+    /// `history.list`: the Claude Code and Codex conversations this host kept, newest first (capability `history/1`,
+    /// decision 0157). Refused before anything is sent to a service that does not offer the capability.
+    pub async fn history_list(
+        &self,
+        params: &HistoryListParams,
+    ) -> Result<HistoryList, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::HISTORY),
+            capabilities::HISTORY,
+            history::LIST,
+        )?;
+        self.call(history::LIST, params).await
+    }
+
+    /// `history.show`: one page of a conversation's messages (capability `history/1`, decision 0157).
+    pub async fn history_show(
+        &self,
+        params: &HistoryShowParams,
+    ) -> Result<HistoryShow, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::HISTORY),
+            capabilities::HISTORY,
+            history::SHOW,
+        )?;
+        self.call(history::SHOW, params).await
     }
 
     /// `events.subscribe`: the change events the service publishes.
@@ -770,11 +806,19 @@ impl Client {
         self.call(agents::SET_OPTIONS, params).await
     }
 
-    /// `agent.delegate`: starts a child session of a parent session; the child's record and an optional note.
+    /// `agent.delegate`: starts a child session of a parent session; the child's record and an optional note. A call that
+    /// names the child's `model`, `effort` or `fast` needs capability `agent-delegate-options/1` (decision 0055).
     pub async fn agent_delegate(
         &self,
         params: &AgentDelegateParams,
     ) -> Result<AgentDelegated, ClientError> {
+        if carries_delegate_options(params) {
+            require_offered(
+                self.has_capability(capabilities::AGENT_DELEGATE_OPTIONS),
+                capabilities::AGENT_DELEGATE_OPTIONS,
+                "a model, effort or fast mode for a delegated child",
+            )?;
+        }
         self.call(agents::DELEGATE, params).await
     }
 
@@ -970,6 +1014,57 @@ fn session_ref(session: &str) -> AgentSessionRef {
 fn terminal_ref(terminal: &str) -> TerminalRef {
     TerminalRef {
         terminal: terminal.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod delegate_options_tests {
+    use massorca_protocol::methods::agents::AgentDelegateParams;
+
+    use super::carries_delegate_options;
+
+    fn plain() -> AgentDelegateParams {
+        AgentDelegateParams {
+            parent: "parent".to_owned(),
+            prompt: "go".to_owned(),
+            kind: None,
+            name: None,
+            title: None,
+            read_only: false,
+            same_workspace: false,
+            token: None,
+            request_id: None,
+            permission_mode: None,
+            model: None,
+            effort: None,
+            fast: None,
+        }
+    }
+
+    #[test]
+    fn a_delegate_that_names_no_option_needs_no_capability() {
+        assert!(!carries_delegate_options(&plain()));
+    }
+
+    #[test]
+    fn a_delegate_that_names_an_option_needs_the_capability() {
+        let named = [
+            AgentDelegateParams {
+                model: Some("big".to_owned()),
+                ..plain()
+            },
+            AgentDelegateParams {
+                effort: Some("low".to_owned()),
+                ..plain()
+            },
+            AgentDelegateParams {
+                fast: Some(true),
+                ..plain()
+            },
+        ];
+        for params in &named {
+            assert!(carries_delegate_options(params), "{params:?}");
+        }
     }
 }
 

@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::credentials;
 use crate::fast_mode;
 use massorca_core_store::{
     AgentSessionRow, RunExit, RunExitReason, RunMode, SessionDetails, SessionOrigin, Store,
@@ -766,6 +765,8 @@ impl Agents {
         if let Some(request_id) = &params.request_id
             && let Some(row) = self.store().find_agent_session_by_request_id(request_id)?
         {
+            // A run gets a repeated start's session only inside its scope (decision 0191).
+            self.check_caller_at(&row.workspace_id, "repeating a start")?;
             return self.view(row);
         }
         let chosen = match params.workspace.as_deref() {
@@ -775,7 +776,7 @@ impl Agents {
         // An agent run starts sessions only in its own scope (decision 0191).
         self.check_caller_scope(chosen.as_ref())?;
         self.check_caller_args(&params.args)?;
-        self.check_caller_env(&params.env)?;
+        self.check_caller_env(&params.kind, &params.env)?;
         let (decl, program, standing) = self.installed_kind_with(&params.kind, true)?;
         // The kind's standing arguments come before the start's, and its standing variables under the start's (decision
         // 0174): what a start names wins. The variables reach a host-admin caller's run only, which then holds secrets.
@@ -855,13 +856,10 @@ impl Agents {
         let token = new_token();
         let new_ref = uuid::Uuid::new_v4().to_string();
         // The gate holds from the account's resolution until the run is registered, so a removal of the account sees it.
-        let gate = credentials::lock_homes();
-        let access = self.resolve_home(
-            &gate,
-            &decl,
-            &workspace.project_id,
-            params.account.as_deref(),
-        )?;
+        // A delegated usage refresh of the account is waited for, or stopped, first: the launch always wins (decision 0056,
+        // amendment of 2026-11-30).
+        let (gate, access) =
+            self.resolve_home_waiting(&decl, &workspace.project_id, params.account.as_deref())?;
         // Only at a session's start, under the homes gate: its exact folder is trusted in the account home's vendor
         // store (decision 0099, amended 2026-11-28). A store that cannot take it only loses the trust, with a note.
         let trust_note = crate::folder_trust::trust_folder(
@@ -1088,7 +1086,7 @@ impl Agents {
     ) -> Result<AgentSession, AgentError> {
         let row = self.resolve(selector)?;
         // An agent run resumes only sessions of its own scope (decision 0191).
-        self.check_caller_at(&row.workspace_id)?;
+        self.check_caller_at(&row.workspace_id, "resuming a session")?;
         // A chat session resumes as a chat (decision 0101, D9), never as a terminal run; it needs the same support as a chat
         // start. A caller may hold a gate, so the support is read from the cache with no wait: the caller waits for a
         // pending probe before its gates with `prepare_chat_resume`, as `resume` does.
@@ -1223,8 +1221,7 @@ impl Agents {
             !provided.is_empty() || parent_holds || row.holds_secrets || standing_env.holds_secrets;
         let token = new_token();
         // The gate holds from the account's resolution until the run is registered (see `start`).
-        let gate = credentials::lock_homes();
-        let access = self.resolve_home(&gate, &decl, &workspace.project_id, None)?;
+        let (gate, access) = self.resolve_home_waiting(&decl, &workspace.project_id, None)?;
         // What the session records is kept (decision 0168): the model and the effort it names, where the kind still takes
         // them. The fast mode is the one `agent.set_options` chose for it (decision 0171).
         let origin = self
@@ -2947,7 +2944,7 @@ fn kept_options(decl: &KindDecl, origin: &SessionOrigin) -> KeptOptions {
             kept.model = Some(model.to_owned());
         } else {
             kept.notes.push(format!(
-                "The model {model} is no longer accepted by {}, so this run did not use it.",
+                "The model {model} is not among the declared models of {}, so this run did not use it.",
                 decl.name
             ));
         }
@@ -3798,6 +3795,56 @@ pub(crate) mod tests {
         assert_ne!(owner.code, codes::PERMISSION_RUN_SCOPE, "{}", owner.message);
     }
 
+    /// A repeated start's answer is the session it made first, so a run gets it only inside its scope (decision 0191): a
+    /// run that names the request id of an owner's start elsewhere is refused, not shown that session. The owner is not.
+    #[test]
+    fn a_run_handle_reads_no_repeated_start_outside_its_scope() {
+        let (agents, workspace, profile) = service();
+        let other_project = scope_project(&agents, ProjectKind::Folder, false);
+        let elsewhere = scope_workspace(
+            &agents,
+            profile.path(),
+            &other_project,
+            WorkspaceKind::Folder,
+        );
+        let owners = |workspace: &str, request: &str| {
+            let id = scope_run(&agents, workspace, &format!("{request}-token"));
+            let mut row = agents.store().get_agent_session(&id).unwrap().unwrap();
+            agents.store().delete_agent_session(&id).unwrap();
+            row.request_id = Some(request.to_owned());
+            agents.store().insert_agent_session(&row).unwrap();
+            id
+        };
+        let outside = owners(&elsewhere, "owner-request");
+        let inside = owners(&workspace, "own-request");
+        let session = scope_run(&agents, &workspace, "run-token");
+        let identity = agents.run_identity(&session, "run-token").unwrap().unwrap();
+        let run = agents.for_caller(Some(Arc::new(identity)));
+        let repeat = |workspace: &str, request: &str| AgentStartParams {
+            request_id: Some(request.to_owned()),
+            ..start_in(Some(workspace), None)
+        };
+
+        let refused = run
+            .start(repeat(&workspace, "owner-request"), SecretGrant::Provide)
+            .unwrap_err();
+        assert_eq!(
+            refused.code,
+            codes::PERMISSION_RUN_SCOPE,
+            "{}",
+            refused.message
+        );
+        assert!(!refused.message.contains(&outside), "{}", refused.message);
+        let own = run
+            .start(repeat(&workspace, "own-request"), SecretGrant::Provide)
+            .unwrap();
+        assert_eq!(own.id, inside);
+        let owner = agents
+            .start(repeat(&elsewhere, "owner-request"), SecretGrant::Provide)
+            .unwrap();
+        assert_eq!(owner.id, outside);
+    }
+
     /// A run passes no launch arguments of its own at all (decision 0191): it picks model, effort and mode through the
     /// typed options, which are checked. Long flags, short flags and `-c key=value` alike; the owner's start goes on.
     #[test]
@@ -3910,15 +3957,102 @@ pub(crate) mod tests {
             assert!(error.message.contains(name), "{name}: {}", error.message);
             assert!(error.message.contains("owner"), "{name}: {}", error.message);
         }
-        // A harmless name goes on to the kind check, and so does the owner's start with a refused one.
-        let plain = run
-            .start(start("MY_FEATURE_FLAG"), SecretGrant::Provide)
-            .unwrap_err();
-        assert_eq!(plain.code, codes::AGENT_KIND_NOT_FOUND, "{}", plain.message);
+        // The owner's start with a refused name goes on to the kind check.
         let owner = agents
             .start(start("CLAUDE_CONFIG_DIR"), SecretGrant::Provide)
             .unwrap_err();
         assert_eq!(owner.code, codes::AGENT_KIND_NOT_FOUND, "{}", owner.message);
+    }
+
+    /// A run sets only the env names its kind lists in `run_env` (decision 0191, G-h): a listed name goes on, any other
+    /// is refused naming the allowed ones, a kind with none says so, and the owner is unchanged.
+    #[test]
+    fn a_run_handle_sets_only_the_env_names_its_kind_allows() {
+        let (agents, _workspace, profile) = service();
+        let kinds = crate::paths::kinds_dir(profile.path());
+        std::fs::create_dir_all(&kinds).unwrap();
+        let kind = |id: &str, run_env: serde_json::Value| {
+            serde_json::json!({
+                "id": id,
+                "name": id,
+                "program": ["massorca-absent-test-program"],
+                "run_env": run_env,
+            })
+            .to_string()
+        };
+        std::fs::write(
+            kinds.join("allows.json"),
+            kind("allows", serde_json::json!(["MY_FEATURE_FLAG"])),
+        )
+        .unwrap();
+        std::fs::write(
+            kinds.join("plain.json"),
+            kind("plain", serde_json::json!([])),
+        )
+        .unwrap();
+        let project = scope_project(&agents, ProjectKind::Folder, false);
+        let own = scope_workspace(&agents, profile.path(), &project, WorkspaceKind::Folder);
+        let session = scope_run(&agents, &own, "run-token");
+        let identity = agents.run_identity(&session, "run-token").unwrap().unwrap();
+        let run = agents.for_caller(Some(Arc::new(identity)));
+        let start = |kind: &str, name: &str| AgentStartParams {
+            kind: kind.to_owned(),
+            env: [(name.to_owned(), "value".to_owned())].into(),
+            ..start_in(Some(&own), None)
+        };
+
+        // A listed name passes the env check and goes on to the program lookup; case does not matter.
+        for name in ["MY_FEATURE_FLAG", "my_feature_flag"] {
+            let listed = run
+                .start(start("allows", name), SecretGrant::Provide)
+                .unwrap_err();
+            assert_ne!(
+                listed.code,
+                codes::REQUEST_INVALID_PARAMS,
+                "{}",
+                listed.message
+            );
+        }
+
+        let unlisted = run
+            .start(start("allows", "OTHER_FLAG"), SecretGrant::Provide)
+            .unwrap_err();
+        assert_eq!(
+            unlisted.code,
+            codes::REQUEST_INVALID_PARAMS,
+            "{}",
+            unlisted.message
+        );
+        for named in ["OTHER_FLAG", "MY_FEATURE_FLAG", "allows", "owner"] {
+            assert!(
+                unlisted.message.contains(named),
+                "{named}: {}",
+                unlisted.message
+            );
+        }
+
+        for kind in ["plain", "not-installed"] {
+            let none = run
+                .start(start(kind, "MY_FEATURE_FLAG"), SecretGrant::Provide)
+                .unwrap_err();
+            assert_eq!(none.code, codes::REQUEST_INVALID_PARAMS, "{}", none.message);
+            assert!(
+                none.message.contains("no variable"),
+                "{kind}: {}",
+                none.message
+            );
+            assert!(none.message.contains("owner"), "{kind}: {}", none.message);
+        }
+
+        let owner = agents
+            .start(start("allows", "OTHER_FLAG"), SecretGrant::Provide)
+            .unwrap_err();
+        assert_ne!(
+            owner.code,
+            codes::REQUEST_INVALID_PARAMS,
+            "{}",
+            owner.message
+        );
     }
 
     /// A run never asks for a bypass mode itself (decision 0083, R1); the owner may, and a run may ask for another mode.
@@ -4080,6 +4214,11 @@ pub(crate) mod tests {
         let note = |what: &str, value: &str| {
             format!("The {what} {value} is no longer accepted by Fake, so this run did not use it.")
         };
+        let not_declared = |value: &str| {
+            format!(
+                "The model {value} is not among the declared models of Fake, so this run did not use it."
+            )
+        };
 
         assert_eq!(
             kept_options(&decl, &origin("other", "low")),
@@ -4098,7 +4237,7 @@ pub(crate) mod tests {
                 model: None,
                 effort: Some("high".to_owned()),
                 args: ["--effort", "high"].map(str::to_owned).to_vec(),
-                notes: vec![note("model", "retired")],
+                notes: vec![not_declared("retired")],
             },
             "a model no choice lists is left out, and the effort is kept"
         );
@@ -4106,6 +4245,34 @@ pub(crate) mod tests {
             kept_options(&decl, &origin("kept", "high")).notes,
             vec![note("effort", "high")],
             "the kept model lists only low"
+        );
+    }
+
+    /// A codex session's stored model is passed again only while the declaration names it (decision 0168): a model the
+    /// declared families no longer include is left out with a note, and the effort it had is still passed.
+    #[test]
+    fn a_resume_of_a_codex_session_drops_a_model_the_declaration_no_longer_lists() {
+        let decl = KindDecl::from_json(include_str!("../kinds/codex.json")).expect("codex parses");
+        let origin = |model: &str| SessionOrigin {
+            model: Some(model.to_owned()),
+            effort: Some("high".to_owned()),
+            forked_from: None,
+        };
+        let kept = kept_options(&decl, &origin("gpt-6.2-sol"));
+        assert_eq!(kept.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(
+            kept.args,
+            ["-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=high"]
+        );
+        let retired = kept_options(&decl, &origin("gpt-5.6-sol"));
+        assert_eq!(retired.model, None);
+        assert_eq!(retired.effort.as_deref(), Some("high"));
+        assert_eq!(retired.args, ["-c", "model_reasoning_effort=high"]);
+        assert_eq!(
+            retired.notes,
+            [
+                "The model gpt-5.6-sol is not among the declared models of Codex, so this run did not use it."
+            ]
         );
     }
 

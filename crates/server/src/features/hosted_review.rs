@@ -1,26 +1,36 @@
 //! The `hosted-review/1` capability (decision 0186): a branch's pull or merge request, creating one, and whether one can be
-//! created. It runs on the host the service runs on, through that host's provider command-line tool.
+//! created. It runs on the host the service runs on, through that host's provider command-line tool. `hosted-review-pacing/1`
+//! (decision 0189) adds the request budget of the host's `gh`; `hosted-review-refresh/1` (decision 0200) adds the paced
+//! background refresh and the `hosted_review.changed` topic.
 
 pub(super) mod commands;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
-use massorca_core_hosted_review::{HostedReviews, ReviewError};
+use massorca_core_hosted_review::refresh_queue::BACKGROUND_GAP;
+use massorca_core_hosted_review::{HostedReviews, RefreshQueue, ReviewError};
+use massorca_core_workspace::Workspaces;
+use massorca_protocol::methods::events::{ChangeEvent, TOPIC_HOSTED_REVIEW_CHANGED};
 use massorca_protocol::methods::hosted_review::{
     self, HostedReviewCreateParams, HostedReviewCreated, HostedReviewCreationEligibility,
     HostedReviewForBranch, HostedReviewProviderStatusList, HostedReviewProviderStatusParams,
-    HostedReviewWorkspaceParams,
+    HostedReviewRateLimit, HostedReviewRateLimitParams, HostedReviewRefreshParams,
+    HostedReviewRefreshQueued, HostedReviewWorkspaceParams,
 };
+use massorca_protocol::methods::workspaces::WorkspaceState;
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
-use super::git::{blocking, git_error, repository};
-use crate::context::{Registries, RequestCtx};
+use super::git::{Repository, blocking, git_error, repository};
+use crate::context::{AppState, Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::owner::Owner;
 use crate::permission::Permission;
 use crate::registry::RegistrationHandle;
+use crate::shutdown::ShutdownSignal;
 
 /// Names the provider's command-line program; unset, `gh` is found on the PATH.
 const GH_ENV: &str = "MASSORCA_GH";
@@ -31,6 +41,15 @@ const GLAB_ENV: &str = "MASSORCA_GLAB";
 static REVIEWS: LazyLock<HostedReviews> = LazyLock::new(|| {
     HostedReviews::new(gh_program()).with_glab(program_from(std::env::var_os(GLAB_ENV), "glab"))
 });
+
+/// Workspaces waiting for a background refresh, each with the repository its refresh reads (decision 0200).
+static QUEUE: LazyLock<Mutex<RefreshQueue<Repository>>> =
+    LazyLock::new(|| Mutex::new(RefreshQueue::default()));
+/// The last answer announced per workspace, so `hosted_review.changed` goes out only when the answer changed.
+static ANNOUNCED: LazyLock<Mutex<HashMap<String, HostedReviewForBranch>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The most workspaces whose announced answer is kept; past it the record starts again.
+const MAX_ANNOUNCED: usize = 256;
 
 fn gh_program() -> PathBuf {
     gh_program_from(std::env::var_os(GH_ENV))
@@ -86,7 +105,141 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             Permission::Read,
             provider_status,
         )?,
+        registries
+            .capabilities
+            .register(capabilities::HOSTED_REVIEW_PACING, Owner::Core)?,
+        registries.methods.register(
+            Owner::Core,
+            hosted_review::RATE_LIMIT,
+            capabilities::HOSTED_REVIEW_PACING,
+            Permission::Read,
+            rate_limit,
+        )?,
+        registries
+            .capabilities
+            .register(capabilities::HOSTED_REVIEW_REFRESH, Owner::Core)?,
+        registries.methods.register(
+            Owner::Core,
+            hosted_review::ENQUEUE_REFRESH,
+            capabilities::HOSTED_REVIEW_REFRESH,
+            Permission::Read,
+            enqueue_refresh,
+        )?,
+        registries.methods.register(
+            Owner::Core,
+            hosted_review::REFRESH_NOW,
+            capabilities::HOSTED_REVIEW_REFRESH,
+            Permission::Read,
+            refresh_now,
+        )?,
     ])
+}
+
+/// Queues a background refresh of the workspace's branch review; an active workspace is refreshed first (decision 0200).
+async fn enqueue_refresh(
+    ctx: RequestCtx,
+    params: HostedReviewRefreshParams,
+) -> Result<HostedReviewRefreshQueued, ErrorBody> {
+    let repository = repository(&ctx, params.workspace).await?;
+    let workspace = repository.workspace_id.clone();
+    let mut queue = queue();
+    let queued = queue.enqueue(&workspace, params.active, repository);
+    Ok(HostedReviewRefreshQueued {
+        queued,
+        waiting: u32::try_from(queue.len()).unwrap_or(u32::MAX),
+    })
+}
+
+/// The workspace's branch review asked of the provider now, within a burst of three in 30 seconds; past the burst it
+/// is the kept answer, as `hosted_review.for_branch` gives it.
+async fn refresh_now(
+    ctx: RequestCtx,
+    params: HostedReviewWorkspaceParams,
+) -> Result<HostedReviewForBranch, ErrorBody> {
+    let repository = repository(&ctx, params.workspace).await?;
+    let fresh = queue().try_burst(Instant::now());
+    let workspace = repository.workspace_id.clone();
+    let answer = blocking(move || {
+        let answer = if fresh {
+            REVIEWS.refresh(&repository.git, &repository.dir)
+        } else {
+            REVIEWS.for_branch(&repository.git, &repository.dir)
+        };
+        answer.map_err(review_error)
+    })
+    .await?;
+    announce(&ctx.state, &workspace, &answer);
+    Ok(answer)
+}
+
+/// Refreshes the queued workspaces in the background, at most one per tick and only as the pacing allows, until
+/// shutdown (decision 0200). A refresh that fails is dropped; the workspace is refreshed again when it is queued again.
+pub(crate) async fn follow_review_refresh(state: Arc<AppState>, mut signal: ShutdownSignal) {
+    let mut ticks = tokio::time::interval(BACKGROUND_GAP);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            () = signal.wait() => return,
+            _ = ticks.tick() => {}
+        }
+        let Some((workspace, repository)) = queue().next_due(Instant::now()) else {
+            continue;
+        };
+        let workspaces = Arc::clone(&state.workspaces);
+        let id = workspace.clone();
+        let refreshed = tokio::task::spawn_blocking(move || {
+            still_there(&workspaces, &id, &repository)
+                .then(|| REVIEWS.refresh(&repository.git, &repository.dir))
+        })
+        .await;
+        if let Ok(Some(Ok(answer))) = refreshed {
+            announce(&state, &workspace, &answer);
+        }
+    }
+}
+
+/// Whether the queued workspace is still the one at the queued folder: not removed, not being removed, not missing.
+fn still_there(workspaces: &Workspaces, id: &str, repository: &Repository) -> bool {
+    workspaces.show_workspace(id).is_ok_and(|workspace| {
+        workspace.state != WorkspaceState::Removing
+            && !workspace.missing
+            && repository.dir.as_path() == Path::new(&workspace.path)
+    })
+}
+
+/// Publishes `hosted_review.changed` for `workspace` when `answer` differs from the last one announced for it.
+fn announce(state: &AppState, workspace: &str, answer: &HostedReviewForBranch) {
+    let mut announced = announced();
+    if announced.get(workspace) == Some(answer) {
+        return;
+    }
+    if announced.len() >= MAX_ANNOUNCED && !announced.contains_key(workspace) {
+        announced.clear();
+    }
+    announced.insert(workspace.to_owned(), answer.clone());
+    drop(announced);
+    state.events.publish(ChangeEvent {
+        topic: TOPIC_HOSTED_REVIEW_CHANGED.to_owned(),
+        id: workspace.to_owned(),
+    });
+}
+
+fn queue() -> MutexGuard<'static, RefreshQueue<Repository>> {
+    QUEUE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn announced() -> MutexGuard<'static, HashMap<String, HostedReviewForBranch>> {
+    ANNOUNCED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The request budget of this host's `gh` and the pause after a rate-limit refusal (decision 0189). `gh` runs in the
+/// neutral temporary folder; the answer never carries a token or the tool's output.
+async fn rate_limit(
+    _ctx: RequestCtx,
+    params: HostedReviewRateLimitParams,
+) -> Result<HostedReviewRateLimit, ErrorBody> {
+    blocking(move || Ok(REVIEWS.rate_limit(params.force))).await
 }
 
 /// The sign-in status of this host's `gh` and `glab` (decision 0188). The tools always run in the neutral temporary
@@ -173,6 +326,10 @@ fn review_error(error: ReviewError) -> ErrorBody {
         ReviewError::NotAuthenticated => ErrorBody::new(
             codes::HOSTED_REVIEW_NOT_AUTHENTICATED,
             "the provider's command-line tool is not logged in on this host; log it in there, then retry",
+        ),
+        ReviewError::RateLimited => ErrorBody::new(
+            codes::HOSTED_REVIEW_UNAVAILABLE,
+            "the provider's rate limit is reached; try again after it resets",
         ),
         ReviewError::Unavailable(message) => {
             ErrorBody::new(codes::HOSTED_REVIEW_UNAVAILABLE, message)

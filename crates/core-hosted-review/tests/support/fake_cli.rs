@@ -1,8 +1,8 @@
 //! The stand-in provider tool shared by `fake-gh` and `fake-glab`. It records its call, the names of the variables it
 //! sees and the body file of a create, then answers from scenario files (see [`run`] for where they are):
 //! `<kind>.out` (stdout), `<kind>.stderr` (also printed to stderr), `<kind>.fail` with `<kind>.err` (exit 1 and
-//! stderr), or `<kind>.auth` (exit 4, not logged in). `kind` is `list`, `create`, `auth` (`auth status`), `version`
-//! (`--version`) or `other`.
+//! stderr), or `<kind>.auth` (exit 4, not logged in). `kind` is `list`, `create`, `auth` (`auth status`), `rate`
+//! (`api rate_limit`), `version` (`--version`) or `other`.
 
 use std::fs;
 use std::io::Write;
@@ -33,6 +33,7 @@ pub fn run(folder: &str) {
         (Some("pr"), Some("list")) => "list",
         (Some("pr"), Some("create")) => "create",
         (Some("auth"), Some("status")) => "auth",
+        (Some("api"), Some("rate_limit")) => "rate",
         (Some("--version"), _) => "version",
         _ => "other",
     };

@@ -411,6 +411,11 @@ These rules recur across the features. They are the ones the owner's plan calls 
   - An unexpected exit is reported with its reason. Removing a forward is explicit.
   - The browser pane uses a separate SOCKS-style dynamic forward through the host for its
     network route (BRW-19). That is not a user feature.
+- **Here (decision 0138):** `massorca host saved-forward add|ls|rm|restore` keeps forwards in
+  the host's folder. `restore` opens them on each connect and reconnect and prints `active`,
+  `port_in_use`, `failed` (with its reason) or `waiting`. A saved forward needs a local port
+  above 0, so a restore keeps the same port; the reference's free port is not saved. The
+  restore runs while its command runs; the desktop UI is not built.
 - **Depends on:** REM-06, REM-07; BRW-19.
 
 ### REM-17 Remote port detection and advertised URLs (later)

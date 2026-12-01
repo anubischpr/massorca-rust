@@ -62,6 +62,8 @@ pub struct AppState {
     pub(crate) skills: crate::features::skills::SkillScans,
     /// The binary an update replaces, its supervisor, and the upload in progress (decision 0132).
     pub(crate) self_update: Arc<crate::features::self_update::SelfUpdate>,
+    /// The vendor folders the conversation history reads when nothing else is set (decision 0157).
+    pub(crate) usual_homes: massorca_core_agents::history::UsualHomes,
     /// Keeps the agents' remove guard registered on `extensions` while the service runs: a package whose kind a live or
     /// resumable session uses is not removed, disabled or updated away.
     pub(crate) _kind_guard: massorca_core_extensions::hooks::HookHandle,
