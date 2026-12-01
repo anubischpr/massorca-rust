@@ -352,7 +352,12 @@ fn a_kind_with_choices_lists_them_in_json_and_in_text() {
     assert_eq!(choices[2]["efforts"], json!([]));
     assert_eq!(tuned["effort"]["levels"][2]["label"], "High");
     assert_eq!(tuned["effort"]["default"], "high");
-    assert!(kind(&kinds, "gentle-shell", "core").get("model").is_none());
+    let gentle = kind(&kinds, "gentle-shell", "core");
+    assert!(
+        gentle["model"].get("choices").is_none(),
+        "gentle-shell takes a free model, with no listed choices: {gentle}"
+    );
+    assert!(gentle["effort"]["levels"].is_array(), "{gentle}");
 
     sandbox
         .run("default", &["agent", "kinds"])
