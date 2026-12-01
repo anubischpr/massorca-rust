@@ -44,6 +44,9 @@ pub enum ClientError {
         "the service does not support {what}: it offers no {capability} capability; update the service"
     )]
     CapabilityMissing { what: String, capability: String },
+    /// The host predates `what` (REM-27): it offers no capability for it, or answers `method.not_found`. Update the host.
+    #[error("{what} needs a newer host: this host predates it; update the host")]
+    HostTooOld { what: String },
     #[error("the connection to the service was lost")]
     Disconnected,
     #[error("unexpected data from the service: {0}")]
@@ -146,6 +149,7 @@ impl ClientError {
                 what: what.clone(),
                 capability: capability.clone(),
             },
+            Self::HostTooOld { what } => Self::HostTooOld { what: what.clone() },
             Self::Disconnected => Self::Disconnected,
             Self::Protocol(text) => Self::Protocol(text.clone()),
             Self::Io(error) => Self::Io(io(error)),
@@ -178,7 +182,8 @@ impl ClientError {
             | Self::InvalidHostName(_)
             | Self::StartRefused(_)
             | Self::ProfileRefused(_)
-            | Self::CapabilityMissing { .. } => 1,
+            | Self::CapabilityMissing { .. }
+            | Self::HostTooOld { .. } => 1,
             Self::Unavailable(_)
             | Self::StartFailed(_)
             | Self::UntrustedEndpoint(_)

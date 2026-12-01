@@ -162,6 +162,8 @@ pub const SELF_UPDATE: &str = "self-update/1";
 pub const PORT_FORWARD: &str = "port-forward/1";
 /// A workspace's files, read-only and held inside its root (`file.list`, `file.read`, decision 0136).
 pub const FILES: &str = "files/1";
+/// Reads of a file a chat's journal records as written by one of its tools (`file.read_recorded`, REM-27).
+pub const FILES_RECORDED: &str = "files-recorded/1";
 /// The command table: `commands.describe`, which lists every command with its method, permission and parameters.
 pub const COMMANDS: &str = "commands/1";
 /// Scheduled automation definitions (`automation.*`, decision 0123). Not offered by a service that predates them.
