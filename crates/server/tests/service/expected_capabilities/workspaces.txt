@@ -9,3 +9,4 @@ workspace-stop-runs/1
 workspace-startup-agent/1
 workspace-archive/1
 workspace-pin/1
+workspace-lineage/1
