@@ -594,3 +594,56 @@ fn a_live_switch_into_an_agent_that_reports_nothing_needs_force() {
     wait_for_line(&sandbox, &terminal, "fake-agent: mode switched wild");
     stop(&sandbox, &session);
 }
+
+/// Declares `fake-gs`, a profile kind with the readiness marker and switch-only modes of Gentle Shell (decision 0083,
+/// amended). Only the built-in declaration may use a marker, so this kind's modes are refused at start.
+fn declare_gentle_copy(sandbox: &Sandbox) {
+    let switch = |id: &str, label: &str| {
+        json!({
+            "id": id, "label": id,
+            "live_switch": {
+                "type": "input", "text": format!("/gentle:mode {id}"),
+                "confirm": format!("Permissions: {label}")
+            }
+        })
+    };
+    let kind = json!({
+        "id": "fake-gs",
+        "name": "Fake Gentle Shell copy",
+        "program": [env!("CARGO_BIN_EXE_massorca-fake-agent")],
+        "args": ["gentle-shell"],
+        "prompt": { "mode": "none" },
+        "status": { "mechanism": "none" },
+        "ready_screen": "✿ waiting for input",
+        "permission_modes": [switch("normal", "NORMAL"), switch("yolo", "YOLO")],
+        "default_permission_mode": "normal"
+    });
+    let dir = sandbox.profile_dir("default").join("agents").join("kinds");
+    sandbox.prepare_profile("default");
+    std::fs::create_dir_all(&dir).expect("create the kinds directory");
+    std::fs::write(dir.join("fake-gs.json"), kind.to_string()).expect("write a kind file");
+}
+
+#[test]
+fn a_profile_kind_that_declares_a_ready_screen_refuses_its_switch_only_mode_at_start() {
+    let sandbox = sandbox();
+    declare_gentle_copy(&sandbox);
+    let error = error_of(
+        &sandbox,
+        &[
+            "agent",
+            "start",
+            "fake-gs",
+            "--workspace",
+            "main",
+            "--mode",
+            "yolo",
+        ],
+    );
+    assert_eq!(error["code"], "agent.mode_unavailable", "{error}");
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(message.contains("ready_screen"), "{message}");
+    let started = start(&sandbox, "fake-gs", &[]);
+    assert_eq!(started["mode_source"], "vendor_default", "{started}");
+    stopped(&sandbox, &id_of(&started));
+}
