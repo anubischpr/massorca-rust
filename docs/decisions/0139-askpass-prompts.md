@@ -27,10 +27,14 @@ constraints bound the design:
 
 **Option A: keep the system OpenSSH, and add an askpass program MassOrca owns.**
 The helper is a mode of the `massorca` binary. `massorca_cli::run` checks first,
-before any argument parsing, whether `MASSORCA_ASKPASS_ENDPOINT` is set; if so,
-the process is the helper: it reads the prompt from `argv[1]`, answers it through
-the run's broker, prints only the answer on stdout, and exits. The prompt text is
-data: the helper never prints it, and the broker shows it escaped.
+before any argument parsing, whether `MASSORCA_ASKPASS_ENDPOINT` is set **and**
+argv has ssh's askpass shape: exactly one argument after the program. Only then
+is the process the helper: it reads the prompt from `argv[1]` and the prompt type
+from `SSH_ASKPASS_PROMPT`, answers through the run's broker, prints only the
+answer on stdout, and exits. The variable alone is not enough, because ssh's own
+children (`ProxyCommand`, `LocalCommand`, `KnownHostsCommand`, `Match exec`)
+inherit it; a `massorca` they run with any other argv is the normal CLI. The
+prompt text is data: the helper never prints it, and the broker shows it escaped.
 
 The conditions set by the orchestrator, and how this decision meets each:
 
@@ -59,16 +63,32 @@ The conditions set by the orchestrator, and how this decision meets each:
    CLI's terminal (`secret_input::prompt_hidden`), held in a zeroizing buffer
    (`zeroize`), and dropped as soon as it is written to the helper. The helper
    holds it only while writing the reply. It never goes on argv, into the
-   environment, or into a log. Two copies are not zeroized: the crossterm input
-   buffer inside `prompt_hidden`, and the serde buffers of the JSON reply. Both
-   are in-process memory of the same user.
+   environment, or into a log. The helper reads the reply line into a zeroizing
+   buffer sized up front (no reallocation, no `BufReader`), through a zeroizing
+   chunk, and writes the answer and its newline as one write from a zeroizing
+   buffer. Copies that are not zeroized: the crossterm input buffer inside
+   `prompt_hidden`; the serde buffers of the JSON reply on both sides (the
+   broker's serializer and the helper's parser scratch); the kernel's socket or
+   pipe buffers; and std's stdout `LineWriter`, which passes a write ending in a
+   newline straight to the descriptor while its buffer is empty, as it is here,
+   but that is std's behaviour, not a documented guarantee. All are memory of the
+   same user.
 3. **The IPC.** The endpoint is owner-only: on Unix a socket in a folder created
    with mode 0700 in the temporary directory, checked after creation; on Windows
-   a named pipe whose DACL is `D:P(A;;GA;;;OW)` (owner rights only) and which is
-   created first-instance. The helper refuses an endpoint that is not owned by
-   its effective user (Unix: socket and folder uid; Windows: the pipe server's
-   process user, checked before anything is sent), and refuses a folder other
-   users can enter. A missing endpoint is refused at once, with no wait.
+   a named pipe created first-instance, with one instance, whose descriptor is
+   `O:<user SID>D:P(A;;GA;;;<user SID>)`: the owner is set explicitly to the
+   current user's SID, and the one ACE grants that SID only. An owner-rights
+   (`OW`) ACE is not used, because an elevated administrator's objects are owned
+   by the Administrators group, so `OW` would admit every elevated administrator
+   process. The client opens the pipe with `SECURITY_SQOS_PRESENT |
+   SECURITY_IDENTIFICATION`, so the server can identify it but never impersonate
+   it. The helper refuses an endpoint that is not owned by its effective user
+   (Unix: socket and folder uid; Windows: the pipe server's process user, checked
+   before anything is sent), and refuses a folder other users can enter. A
+   missing endpoint is refused at once, with no wait. Every read and write on
+   either side is bounded (Unix: socket timeouts; Windows: overlapped I/O that
+   is cancelled with `CancelIoEx` at its bound and waited for), so a silent peer
+   cannot hold the endpoint.
 4. **The nonce, and why it is per run, not single-use.** Each ssh run gets a
    fresh nonce (244 random bits, two UUIDs) and a fresh endpoint. The endpoint
    path and the nonce reach ssh's environment as `MASSORCA_ASKPASS_ENDPOINT` and
@@ -84,22 +104,49 @@ The conditions set by the orchestrator, and how this decision meets each:
    user, and refuses a wrong nonce without a prompt. The broker deletes the
    endpoint and forgets the nonce when its ssh run ends (`PromptBroker::drop`).
    The nonce is never logged.
-5. **The host-key question.** A host-key question is recognised by its text: it
-   contains both "continue connecting" and "(yes/no". The CLI shows the escaped
-   prompt, which carries ssh's fingerprint line, and asks an explicit question
-   whose default is no. Only the word `yes` (after trimming) gets `yes`; every
-   other answer, including Enter, gets `no`. The broker sends `no` for an empty
-   answer, because OpenSSH's `ask_permission()` treats an empty answer as yes
-   (`readpass.c`); whether a host-key question uses that function is not
-   confirmed, so the broker never relies on it. Any other prompt is a secret. Whether OpenSSH sends its host-key question
-   through askpass under `force` is not confirmed by the sources read (the man
-   page is silent, and `readpass.c` does not show the `confirm()` caller). The
+5. **The prompt type, and the owner's rule for each.** ssh tells its askpass
+   program what it asks in `SSH_ASKPASS_PROMPT`; the helper sends that value to
+   the broker with the prompt. Two OpenSSH callers matter, and they read an
+   empty answer in opposite ways (`sshconnect.c` and `readpass.c`, portable
+   master; not re-fetched for this correction, which the fake-ssh tests cover):
+   - The host-key question goes through `confirm()` in `sshconnect.c`, which
+     calls `read_passphrase` without the ask-permission flag, so
+     `SSH_ASKPASS_PROMPT` is **unset**. There an empty answer means **no**.
+   - `ask_permission()` in `readpass.c` sets `SSH_ASKPASS_PROMPT=confirm` (for
+     example an agent key marked for confirmation). There an empty answer, or
+     `yes`, means **yes**.
+   - A notice, such as a security-key touch, runs the askpass program with
+     `SSH_ASKPASS_PROMPT=none`; ssh reads nothing from it and later stops it.
+
+   The owner's rule, as the broker applies it:
+   - **Unset: a secret.** Read without echo, never shown.
+   - **`confirm`: a yes-or-no question.** Answered `yes` only when the person
+     types the word `yes` (after trimming). Enter, an empty answer, any other
+     text, a closed dialog (`Declined`), a timeout or any error is a refusal:
+     the helper prints nothing and exits non-zero, which both callers read as
+     no. Never an empty answer, which `ask_permission()` would read as yes.
+   - **`none`: a notice.** The broker replies at once that it was shown, lets
+     the helper go (and with it the only Windows pipe instance), then shows the
+     escaped text on the terminal. Nothing is read, the terminal is not held,
+     and it is never treated as a question. The helper exits 0 with no output.
+   - **Any other value: treated as `confirm`,** so an unknown type fails closed.
+   - **The host-key question keeps its earlier rule.** It is recognised by its
+     text, "continue connecting" and "(yes/no", whether the type is unset or
+     `confirm` (or unknown). The escaped prompt, which carries ssh's fingerprint
+     line, is shown with an explicit question whose default is no: only `yes`
+     gets `yes`, everything else, Enter included, gets an explicit `no`.
+
+   Whether OpenSSH sends its host-key question through askpass under `force` is
+   not confirmed against a real ssh (point 8 and "What a fake ssh proves"). The
    design works either way: if askpass is used, the broker answers; if not, ssh
    asks on the terminal itself, which is still safe.
 6. **Display.** ssh's prompt text is shown as data. Control characters and
    bidirectional marks become `\u{..}` escapes (`ssh_prompt::escape_for_display`),
    so a prompt cannot move the cursor, repaint the screen or reorder the text.
-   A prompt is cut to 1024 characters before it is shown or classified.
+   A prompt is classified on its whole text (up to the 16 KiB request bound) and
+   cut to 1024 characters only for display, so padding cannot push the host-key
+   question past the cut and turn it into a secret. A yes-or-no answer is echoed
+   as it is typed, escaped the same way; a secret is not echoed.
 7. **Dialog.** The terminal answerer is the only UI in this PR. The desktop
    dialog, which uses the existing dialog component (A112) and no new control,
    is a later PR.
@@ -119,13 +166,26 @@ The conditions set by the orchestrator, and how this decision meets each:
 check call Win32 directly, so they need `unsafe`. Decision 0007 allows `unsafe`
 in named Windows modules, and this one is `ssh_pipe_windows.rs`, with a
 module-level `#![allow(unsafe_code)]` as `windows_job.rs` has. Every block states
-its invariant. No other module in the crate allows `unsafe`.
+its invariant. No other module in the crate allows `unsafe`. The pipe is opened
+for overlapped I/O on both sides so each read, write and wait for the peer can
+be bounded: an operation still pending at its bound is cancelled with
+`CancelIoEx` and then waited for, so neither its `OVERLAPPED` nor its buffer is
+used after the call returns. A server connection no longer calls
+`FlushFileBuffers` on drop, which could wait forever for a client that never
+reads; it reads, bounded by the write timeout, until the client closes, then
+disconnects.
 
-**A prompt still on screen when its ssh run ends.** The broker answers each
-prompt on a thread of its own and waits at most 300 seconds for the user. When
-the run ends first, the endpoint and nonce are gone, so any later request is
-refused, but a prompt already on the screen stays until the user answers or the
-CLI exits. Its answer is then discarded.
+**A question that times out.** The broker asks each prompt on a thread of its
+own and waits at most 300 seconds for the user. The terminal reader polls a
+cancel token (`AnswerCancel`) and stops at the deadline, or as soon as the
+broker gives up, without taking another key; its raw-mode guard then restores
+the terminal, so echo is never left off. The broker gives the cancelled reader
+5 seconds to finish, and a lock held by the reading thread makes the next
+prompt wait until the previous reader has returned, so a line typed late can
+never answer a later prompt; whatever the late reader returns is discarded. A
+timeout is a refusal, never a yes. When the run ends first, the endpoint and
+nonce are gone, so any later request is refused, and a prompt still on screen
+ends at its own deadline.
 
 ## Rejected: option B, an embedded SSH library in place of the system OpenSSH
 
@@ -152,6 +212,9 @@ answer prompts itself, with no askpass program at all. It is rejected:
 - **ssh's environment** is readable by processes of the same user, and by ssh's
   own children (a `ProxyCommand`, for example). The nonce is visible to them.
   That is the cost of the per-run nonce, and it is accepted for the reason above.
+  Those children also inherit `MASSORCA_ASKPASS_ENDPOINT`; a `massorca` they run
+  with ordinary arguments stays the CLI, because the helper also needs ssh's
+  argv shape (one argument).
 - **A squatter** that creates a socket or pipe under the expected name is refused
   by the owner check on the helper's side, and cannot receive the answer.
 
@@ -172,7 +235,21 @@ Proven by the tests (`crates/cli/tests/host_askpass.rs`, unit tests in
   the log of the fake's run.
 - A password reaches the helper and the fake receives the answer; a wrong nonce is
   refused and the user is never asked; a declined prompt is refused.
-- A host-key question is answered `no` on Enter and `yes` only on the typed word.
+- A host-key question is answered `no` on Enter and `yes` only on the typed word,
+  and one longer than 1024 characters is still a host-key question.
+- The fake passes `SSH_ASKPASS_PROMPT` as ssh does. Unset asks for a secret (read
+  hidden); `confirm` answers `yes` only on the typed word, while Enter, a closed
+  dialog, a timeout or an error makes the helper exit non-zero with no answer;
+  `none` returns at once, reads nothing and is shown; an unknown value behaves as
+  `confirm`.
+- A question that times out is refused, its reader finishes before the next
+  prompt is asked, and its late answer is discarded; a cancelled terminal read
+  leaves the next line unread.
+- `massorca` with the endpoint variable set and ordinary CLI arguments runs the
+  CLI.
+- On Windows (where CI runs there): the descriptor names the user's SID as owner
+  and only ACE, with no `OW`; a read from a silent peer ends at its bound, and a
+  server connection whose client stays open lets go of the pipe.
 - A prompt's escape sequences are shown escaped.
 - A missing endpoint refuses at once; a folder other users can enter is refused
   (Unix).
@@ -204,3 +281,7 @@ Not proven, because it needs real OpenSSH, real hardware or a real Windows host:
 - Each interactive ssh step starts its own broker, with its own endpoint and nonce.
 - The `massorca` binary, not a new one, is the helper, so the installers are
   unchanged.
+- On Unix, a CLI killed with SIGKILL (or any end that skips `PromptBroker::drop`)
+  leaves its `/tmp/massorca-askpass-*` folder and socket behind. The folder is
+  owner-only and the nonce died with the process, so nothing answers through it;
+  nothing removes it automatically, and it can be deleted by hand.
