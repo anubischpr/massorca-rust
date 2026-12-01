@@ -137,6 +137,13 @@ pub struct StatusColors {
     pub info_border: Color,
 }
 
+/// Colour tokens named `review.*`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReviewColors {
+    /// `review.merged.fg`
+    pub merged_fg: Color,
+}
+
 /// Colour tokens named `agent.*`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentColors {
@@ -390,6 +397,7 @@ pub struct Palette {
     pub border: BorderColors,
     pub accent: AccentColors,
     pub status: StatusColors,
+    pub review: ReviewColors,
     pub agent: AgentColors,
     pub diff: DiffColors,
     pub terminal: TerminalColors,
@@ -468,6 +476,9 @@ impl Palette {
             info_on: Color::rgba8(255, 255, 255, 1.0),
             info_bg: Color::rgba8(16, 34, 47, 1.0),
             info_border: Color::rgba8(31, 77, 107, 1.0),
+        },
+        review: ReviewColors {
+            merged_fg: Color::rgba8(197, 138, 249, 1.0),
         },
         agent: AgentColors {
             running: Color::rgba8(79, 195, 214, 1.0),
@@ -650,6 +661,9 @@ impl Palette {
             info_bg: Color::rgba8(229, 242, 250, 1.0),
             info_border: Color::rgba8(156, 203, 230, 1.0),
         },
+        review: ReviewColors {
+            merged_fg: Color::rgba8(138, 63, 184, 1.0),
+        },
         agent: AgentColors {
             running: Color::rgba8(10, 114, 133, 1.0),
             waiting: Color::rgba8(168, 79, 0, 1.0),
@@ -820,6 +834,7 @@ impl Palette {
             "status.info.on" => self.status.info_on,
             "status.info.bg" => self.status.info_bg,
             "status.info.border" => self.status.info_border,
+            "review.merged.fg" => self.review.merged_fg,
             "agent.running" => self.agent.running,
             "agent.waiting" => self.agent.waiting,
             "agent.idle" => self.agent.idle,
@@ -966,6 +981,7 @@ pub const PALETTE_NAMES: &[&str] = &[
     "status.info.on",
     "status.info.bg",
     "status.info.border",
+    "review.merged.fg",
     "agent.running",
     "agent.waiting",
     "agent.idle",
