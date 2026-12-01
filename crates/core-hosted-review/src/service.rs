@@ -239,6 +239,16 @@ impl HostedReviews {
         }
     }
 
+    /// The review of the branch checked out in `dir`, asked of the provider again instead of the kept answer (decision
+    /// 0200). The pause after a rate-limit refusal still applies, and so does the last known answer.
+    ///
+    /// # Errors
+    /// The same as [`Self::for_branch`].
+    pub fn refresh(&self, git: &Git, dir: &Path) -> Result<HostedReviewForBranch, ReviewError> {
+        self.cache().forget(dir);
+        self.for_branch(git, dir)
+    }
+
     /// Whether a review can be created from the branch checked out in `dir`, into the repository's default base.
     ///
     /// # Errors
