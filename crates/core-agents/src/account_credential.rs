@@ -555,7 +555,15 @@ mod tests {
             Err(CredentialAccessError::Endpoint(EndpointRefused::NoOfficialOrigin { kind }))
                 if kind == "antigravity"
         ));
-        // `gentle-shell` has an origin for its usual key only (0176, amendment for Gentle Shell): no account token.
+    }
+
+    /// `gentle-shell` has an official origin for its usual key only (0176, amendment for Gentle Shell): an account of
+    /// it has no access token path, so no account credential is ever lent for it, even to its own origin. Giving it a
+    /// token path would lend account files to the Nan gateway and needs a separate decision.
+    #[test]
+    fn gentle_shell_has_an_origin_but_no_account_token() {
+        let (agents, _profile) = fixture();
+        assert_eq!(access_token::token_path("gentle-shell"), None);
         assert!(matches!(
             agents.with_account_credential(
                 "gentle-shell",
