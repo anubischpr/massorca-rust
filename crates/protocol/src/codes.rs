@@ -534,3 +534,12 @@ pub const ORCHESTRATION_TERMINAL_UNKNOWN: &str = "orchestration.terminal_unknown
 pub const ORCHESTRATION_REQUEST_REUSED: &str = "orchestration.request_reused";
 /// The host does not offer `orchestration/1`, so a CLI sent no orchestration mutation and nothing changed (CLI-03).
 pub const ORCHESTRATION_MIGRATION_REQUIRED: &str = "orchestration.migration_required";
+/// No message of the Run has the id given, or the caller is not its recipient, so it may not read or answer it (decision
+/// 0194).
+pub const ORCHESTRATION_MESSAGE_UNKNOWN: &str = "orchestration.message_unknown";
+/// A message type that needs dispatch settlement this build does not have yet (AUTO-16, AUTO-17; decision 0194).
+pub const ORCHESTRATION_MESSAGE_TYPE_DEFERRED: &str = "orchestration.message_type_deferred";
+/// A run named a `from` in a message: a run's messages are sent as its own session, and the field is refused (0194).
+pub const ORCHESTRATION_SENDER_NOT_ALLOWED: &str = "orchestration.sender_not_allowed";
+/// Only the Run's coordinator may read its whole inbox; a task's agent reads its own messages with `check` (decision 0194).
+pub const ORCHESTRATION_NOT_COORDINATOR: &str = "orchestration.not_coordinator";

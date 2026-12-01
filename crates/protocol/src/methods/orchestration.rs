@@ -8,6 +8,10 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use messages::*;
+
+mod messages;
+
 /// Params: [`RunCreateParams`]. Result: [`RunMutation`].
 pub const RUN_CREATE: &str = "orchestration.run_create";
 /// Params: [`RunUseParams`]. Result: [`RunMutation`].
