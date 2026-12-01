@@ -808,6 +808,7 @@ impl Agents {
         let mode_args = [
             mode.args.clone(),
             decl.option_args(params.model.as_deref(), params.effort.as_deref())?,
+            decl.launch_settings_args(params.model.as_deref(), &standing),
         ]
         .concat();
         // Fast mode, refused before anything starts when the kind or its model does not take it (decision 0165).

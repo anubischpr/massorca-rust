@@ -68,6 +68,12 @@ pub struct SettingsSetArgs {
     /// Remove a standing variable, repeatable.
     #[arg(long = "unset-env", value_name = "KEY")]
     pub unset_env: Vec<String>,
+    /// Set a launch option the kind declares, as FIELD=MODEL, repeatable. The model must be one the kind lists.
+    #[arg(long = "set", value_name = "FIELD=MODEL")]
+    pub set: Vec<String>,
+    /// Remove a launch option the kind declares, repeatable.
+    #[arg(long = "clear", value_name = "FIELD")]
+    pub clear: Vec<String>,
 }
 
 /// One `--env KEY=VALUE` option. `Debug` shows the name only: the value may be a secret.
@@ -184,25 +190,47 @@ fn set_params(args: SettingsSetArgs) -> Result<KindSettingsSetParams, CliError> 
         let value = secret_input::read_hidden_or_stdin(&format!("Value for {name}: "))?;
         env.insert(name, value);
     }
+    let options = parse_options(args.set)?;
     let params = KindSettingsSetParams {
         kind: args.kind,
         program,
         args: args_change,
         env,
         remove_env: args.unset_env,
+        options,
+        remove_options: args.clear,
     };
     if params.program.is_none()
         && params.args.is_none()
         && params.env.is_empty()
         && params.remove_env.is_empty()
+        && params.options.is_empty()
+        && params.remove_options.is_empty()
     {
         return Err(CliError::new(
             "request.invalid_params",
-            "name something to change: --program, --no-program, --arg, --no-args, --env, --secret-env or --unset-env",
+            "name something to change: --program, --no-program, --arg, --no-args, --env, --secret-env, --unset-env, --set or --clear",
             exit::USAGE,
         ));
     }
     Ok(params)
+}
+
+/// The launch options of repeated `--set FIELD=MODEL` options; a later one of the same field wins.
+fn parse_options(pairs: Vec<String>) -> Result<BTreeMap<String, String>, CliError> {
+    pairs
+        .into_iter()
+        .map(|pair| match pair.split_once('=') {
+            Some((field, model)) if !field.is_empty() && !model.is_empty() => {
+                Ok((field.to_owned(), model.to_owned()))
+            }
+            _ => Err(CliError::new(
+                "request.invalid_params",
+                "--set takes FIELD=MODEL, such as planner=gemini-4-neon-high",
+                exit::USAGE,
+            )),
+        })
+        .collect()
 }
 
 fn settings_lines(settings: &KindSettings) -> Vec<String> {
@@ -233,6 +261,14 @@ fn settings_lines(settings: &KindSettings) -> Vec<String> {
             .iter()
             .map(|name| format!("endpoint override: {name}")),
     );
+    // A launch option the kind declares, with the model it takes, or none (decision 0211).
+    lines.extend(settings.launch_fields.iter().map(|field| {
+        let value = settings
+            .options
+            .get(&field.id)
+            .map_or("not set", String::as_str);
+        format!("option {} ({}): {value}", field.id, field.label)
+    }));
     lines
 }
 

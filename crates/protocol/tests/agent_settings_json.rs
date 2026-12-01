@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use massorca_protocol::capabilities;
 use massorca_protocol::methods::agents::{
-    self, AgentStartParams, KindSettings, KindSettingsCleared, KindSettingsRef,
+    self, AgentStartParams, KindLaunchField, KindSettings, KindSettingsCleared, KindSettingsRef,
     KindSettingsSetParams,
 };
 use serde_json::json;
@@ -39,13 +39,17 @@ fn set_params_name_only_what_they_change() {
         args: Some(vec!["--verbose".to_owned()]),
         env: BTreeMap::from([("PROXY_REGION".to_owned(), "placeholder-eu".to_owned())]),
         remove_env: vec!["OLD_NAME".to_owned()],
+        options: BTreeMap::from([("planner".to_owned(), "gemini-4-neon-high".to_owned())]),
+        remove_options: vec!["executor".to_owned()],
     };
     let wire = json!({
         "kind": "claude",
         "program": "/opt/agents/claude-wrapper",
         "args": ["--verbose"],
         "env": { "PROXY_REGION": "placeholder-eu" },
-        "remove_env": ["OLD_NAME"]
+        "remove_env": ["OLD_NAME"],
+        "options": { "planner": "gemini-4-neon-high" },
+        "remove_options": ["executor"]
     });
     assert_eq!(serde_json::to_value(&all).expect("encodes"), wire);
     let decoded: KindSettingsSetParams = serde_json::from_value(wire).expect("decodes");
@@ -108,6 +112,32 @@ fn settings_carry_env_names_and_never_values() {
         empty.endpoint_overrides.is_empty(),
         "an older service sends none"
     );
+}
+
+#[test]
+fn settings_carry_the_launch_options_their_fields_and_values() {
+    let settings = KindSettings {
+        kind: "antigravity".to_owned(),
+        launch_fields: vec![KindLaunchField {
+            id: "planner".to_owned(),
+            label: "Orchestrator model".to_owned(),
+            help: "Plans the work.".to_owned(),
+        }],
+        options: BTreeMap::from([("planner".to_owned(), "gemini-4-neon-high".to_owned())]),
+        ..Default::default()
+    };
+    let wire = json!({
+        "kind": "antigravity",
+        "launch_fields": [
+            { "id": "planner", "label": "Orchestrator model", "help": "Plans the work." }
+        ],
+        "options": { "planner": "gemini-4-neon-high" }
+    });
+    assert_eq!(serde_json::to_value(&settings).expect("encodes"), wire);
+    let decoded: KindSettings = serde_json::from_value(wire).expect("decodes");
+    assert_eq!(decoded, settings);
+    let older: KindSettings = serde_json::from_value(json!({ "kind": "claude" })).expect("decodes");
+    assert!(older.launch_fields.is_empty() && older.options.is_empty());
 }
 
 #[test]

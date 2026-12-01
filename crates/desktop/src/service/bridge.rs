@@ -15,7 +15,8 @@ use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
     AgentBringBackParams, AgentDelegateParams, AgentDelegated, AgentMarkSeenParams, AgentModeSet,
     AgentOptionsSet, AgentPromptParams, AgentResumeParams, AgentSession, AgentSetModeParams,
-    AgentSetOptionsParams, AgentStartParams, BringBackResult, PromptReceipt,
+    AgentSetOptionsParams, AgentStartParams, BringBackResult, KindSettings, KindSettingsSetParams,
+    PromptReceipt,
 };
 use massorca_protocol::methods::automations::TOPIC_AUTOMATION_CHANGED;
 use massorca_protocol::methods::config::{ConfigKey, ConfigList, ConfigSet, ConfigValue};
@@ -281,6 +282,16 @@ pub(crate) enum Command {
     AgentSetOptions {
         params: AgentSetOptionsParams,
         reply: oneshot::Sender<Result<AgentOptionsSet, Refusal>>,
+    },
+    /// `agent.settings.get` (decision 0174): a kind's standing launch settings, with the launch fields it declares.
+    AgentSettingsGet {
+        kind: String,
+        reply: oneshot::Sender<Result<KindSettings, Refusal>>,
+    },
+    /// `agent.settings.set` (decision 0174), answered with the kind's settings as the service keeps them.
+    AgentSettingsSet {
+        params: KindSettingsSetParams,
+        reply: oneshot::Sender<Result<KindSettings, Refusal>>,
     },
     /// A prompt queue call (decision 0084), answered on its oneshot.
     AgentQueue(QueueCommand),
@@ -1093,6 +1104,9 @@ impl Link {
         self.emit(StoreUpdate::AgentOptionsLiveOffered(client.has_capability(
             massorca_protocol::capabilities::AGENT_OPTIONS_LIVE,
         )));
+        self.emit(StoreUpdate::AgentSettingsOffered(
+            client.has_capability(massorca_protocol::capabilities::AGENT_SETTINGS),
+        ));
         self.emit(StoreUpdate::WorkspaceUniqueNameOffered(
             client.has_capability(massorca_protocol::capabilities::WORKSPACE_UNIQUE_NAME),
         ));
@@ -1768,6 +1782,12 @@ fn spawn_call(
         Command::AgentSetOptions { params, reply } => {
             agents::spawn_set_options(&client, params, reply, updates);
         }
+        Command::AgentSettingsGet { kind, reply } => {
+            agents::spawn_settings_get(&client, kind, reply)
+        }
+        Command::AgentSettingsSet { params, reply } => {
+            agents::spawn_settings_set(&client, params, reply);
+        }
         Command::MarkSeen { params, reply } => agents::spawn_mark_seen(&client, params, reply),
         Command::BringBack { params, reply } => {
             agents::spawn_bring_back(&client, params, reply, updates);
@@ -1899,6 +1919,12 @@ fn refuse_while_down(command: Command) {
             let _ = reply.send(Err(refusal));
         }
         Command::AgentSetOptions { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        Command::AgentSettingsGet { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        Command::AgentSettingsSet { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         Command::Delegate { reply, .. } => {

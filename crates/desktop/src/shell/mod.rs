@@ -367,6 +367,8 @@ pub struct Shell {
     marketplace_add: Option<marketplace::AddFolderDialog>,
     /// The last refused change to an installed package, with the item it concerns.
     marketplace_item_error: Option<(crate::model::marketplace::MarketplaceItemId, String)>,
+    /// The launch settings of agent kinds, for the Marketplace item page (decision 0211).
+    pub(in crate::shell) marketplace_launch: marketplace::launch_settings::LaunchSettings,
     /// The update checks of the installed packages, and the review each checked package returned (decision 0062).
     marketplace_updates: marketplace::UpdateChecks,
     /// What the Connection part knows beyond the service's account lists.
@@ -784,6 +786,7 @@ impl Shell {
             marketplace_service_error: None,
             marketplace_add: None,
             marketplace_item_error: None,
+            marketplace_launch: Default::default(),
             marketplace_updates: marketplace::UpdateChecks::default(),
             marketplace_accounts: marketplace::AccountsUi::default(),
             marketplace_pick: marketplace::HostPick::restored(
@@ -986,6 +989,7 @@ impl Render for Shell {
             .set_window_width(f32::from(window.viewport_size().width));
         self.drive_debug_page(window, cx);
         self.ensure_automations_loaded(cx);
+        self.ensure_launch_settings(cx);
         self.ensure_calendar_loaded(cx);
         self.focus_started_terminal(window, cx);
         self.focus_started_chat(window, cx);

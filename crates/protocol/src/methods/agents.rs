@@ -1002,7 +1002,9 @@ pub struct KindSettingsRef {
 
 /// Params of `agent.settings.set` (decision 0174). What is left out keeps its stored value. `program` replaces the stored
 /// program, and an empty one removes it; `args` replaces the stored arguments, and an empty list removes them; `env` sets
-/// or replaces those variables, and `remove_env` removes the names it lists. `Debug` never shows an `env` value.
+/// or replaces those variables, and `remove_env` removes the names it lists. `options` sets the kind's launch options by
+/// field id (a value is a model id the kind lists), and `remove_options` removes the fields it lists. `Debug` never shows an
+/// `env` value.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KindSettingsSetParams {
     pub kind: String,
@@ -1014,6 +1016,10 @@ pub struct KindSettingsSetParams {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remove_env: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_options: Vec<String>,
 }
 
 impl std::fmt::Debug for AgentStartParams {
@@ -1065,6 +1071,21 @@ pub struct KindSettings {
     /// decision 0174 amendment A5), so a reader can show the override; never a value.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoint_overrides: Vec<String>,
+    /// The launch options the kind declares (`launch_settings`): their ids, labels and help, in declared order. Empty when
+    /// the kind declares none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_fields: Vec<KindLaunchField>,
+    /// The launch options set, by field id, with the model id each takes. Values are model ids, not secrets.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, String>,
+}
+
+/// One launch option a kind declares (decision 0211): the field's id, its label and the help the picker shows under it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KindLaunchField {
+    pub id: String,
+    pub label: String,
+    pub help: String,
 }
 
 /// Result of `agent.settings.clear`: whether the kind had settings.
