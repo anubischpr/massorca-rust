@@ -69,7 +69,9 @@ service lends no credential, and 0176 does not apply.
   - the version probe `agy --version` runs first (15 seconds: a busy host can take seconds to start a program). A
     printed version below 1.1.11 is `update_required`, and `/usage` never runs. A probe that times out, fails or prints
     no version says nothing about the version: it is `error` with a fixed text and the usual backoff, never
-    `update_required` (amendment of 2026-12-01: a slow probe of agy 1.5.20 had read as an update request);
+    `update_required` (amendment of 2026-12-01: a slow probe of agy 1.5.20 had read as an update request). A refresh
+    the person asks for reads a host row in `error` or `update_required` again once its interval has passed, without
+    waiting out its backoff; the background refresher still waits it out;
   - `--disable-slash-commands` is never passed: with it, `/usage` is sent to the model as a prompt, which is a billed
     turn;
   - a usage read that times out is retried once after 1.5 seconds, then reported as `error`, unless the timed-out run
