@@ -829,16 +829,27 @@ mod tests {
         assert!(listed(&run("other", false)).is_empty());
         assert!(listed(&run(&project, true)).is_empty());
         assert_eq!(listed(&Principal::Owner), vec![row.id.clone()]);
-        let read = |principal: &Principal| {
-            readable_automation(&store, principal, "automation.runs", &row.id).map(|row| row.id)
+        // `automation.runs` through its handler's function, and `automation.show` through the check it reads by.
+        let runs = |principal: &Principal| {
+            let params = massorca_protocol::methods::automations::AutomationRunsParams {
+                automation: row.id.clone(),
+                limit: None,
+                before: None,
+            };
+            super::super::run_calls::automation_runs(&store, principal, &params, 10).map(|_| ())
         };
-        assert!(read(&run(&project, false)).is_ok());
-        for outside in [run("other", false), run(&project, true)] {
-            assert_eq!(
-                read(&outside).unwrap_err().code,
-                codes::PERMISSION_RUN_SCOPE
-            );
+        let show = |principal: &Principal| {
+            readable_automation(&store, principal, "automation.show", &row.id).map(|_| ())
+        };
+        for read in [&runs as &dyn Fn(&Principal) -> Result<(), ErrorBody>, &show] {
+            assert!(read(&run(&project, false)).is_ok());
+            for outside in [run("other", false), run(&project, true)] {
+                assert_eq!(
+                    read(&outside).unwrap_err().code,
+                    codes::PERMISSION_RUN_SCOPE
+                );
+            }
+            assert!(read(&Principal::Owner).is_ok());
         }
-        assert!(read(&Principal::Owner).is_ok());
     }
 }

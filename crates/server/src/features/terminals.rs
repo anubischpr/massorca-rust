@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use massorca_core_agents::sign_in::SIGN_IN_SCOPE;
+use massorca_core_store::Store;
 use massorca_core_terminal::pty::PtySize;
 use massorca_core_terminal::terminal_path::PathSource;
 use massorca_core_terminal::{
@@ -154,20 +155,18 @@ async fn list(ctx: RequestCtx, params: TerminalListParams) -> Result<TerminalLis
         }
         None => None,
     };
-    let terminals = ctx
-        .state
-        .terminals
-        .list(workspace_id.as_deref())
-        .into_iter()
-        .map(|info| terminal_for(&ctx.principal, info))
-        .collect();
-    let list = TerminalList { terminals };
-    if ctx.principal.run().is_none() {
-        return Ok(list);
-    }
-    // An agent run sees only its scope's terminals (decision 0191, G-d); the scope reads the store.
+    let infos = ctx.state.terminals.list(workspace_id.as_deref());
     let (principal, store) = (ctx.principal.clone(), ctx.state.store.clone());
-    blocking(move || Ok(scope_terminal_list(&principal, &store, list))).await
+    blocking(move || Ok(terminal_list(&principal, &store, infos))).await
+}
+
+/// `terminal.list` for `principal`: an agent run sees only its scope's terminals (decision 0191, G-d), by the store.
+fn terminal_list(principal: &Principal, store: &Store, infos: Vec<TerminalInfo>) -> TerminalList {
+    let terminals = infos
+        .into_iter()
+        .map(|info| terminal_for(principal, info))
+        .collect();
+    scope_terminal_list(principal, store, TerminalList { terminals })
 }
 
 async fn show(ctx: RequestCtx, params: TerminalRef) -> Result<TerminalDetails, ErrorBody> {
@@ -384,6 +383,101 @@ fn wait_timeout(requested_ms: Option<u64>) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// `terminal.list` keeps a run's terminals in its scope, by the workspace's project in the store; a workspace the
+    /// store no longer has is in no scope (decision 0191, G-d).
+    #[test]
+    fn a_run_lists_only_its_scopes_terminals_through_the_handler_function() {
+        use std::sync::Arc;
+
+        use massorca_core_agents::RunIdentity;
+        use massorca_core_store::{
+            ProjectKind, ProjectRow, Store, WorkspaceKind, WorkspaceRow, WorkspaceState,
+        };
+        use massorca_core_terminal::terminal_path::PathSource;
+        use massorca_core_terminal::{TerminalInfo, TerminalState};
+
+        use super::terminal_list;
+        use crate::permission::Principal;
+
+        let store = Store::open_in_memory().unwrap();
+        for project in ["proj-1", "proj-2"] {
+            store
+                .insert_project(&ProjectRow {
+                    id: project.to_owned(),
+                    kind: ProjectKind::Folder,
+                    path: format!("/p/{project}"),
+                    path_key: format!("/p/{project}"),
+                    name: project.to_owned(),
+                    workspaces_root: format!("/p/{project}-ws"),
+                    added_at: 0,
+                    base_ref: None,
+                    icon: None,
+                })
+                .unwrap();
+        }
+        for (id, project) in [("ws-1", "proj-1"), ("ws-2", "proj-1"), ("ws-3", "proj-2")] {
+            store
+                .insert_workspace(&WorkspaceRow {
+                    in_place: false,
+                    id: id.to_owned(),
+                    project_id: project.to_owned(),
+                    kind: WorkspaceKind::Folder,
+                    name: id.to_owned(),
+                    path: format!("/w/{id}"),
+                    path_key: format!("/w/{id}"),
+                    branch: None,
+                    base_ref: None,
+                    created_branch: false,
+                    state: WorkspaceState::Ready,
+                    request_id: None,
+                    created_at: 0,
+                    comment: None,
+                    name_generated: false,
+                })
+                .unwrap();
+        }
+        let info = |id: &str, workspace: &str| TerminalInfo {
+            id: id.to_owned(),
+            workspace_id: workspace.to_owned(),
+            state: TerminalState::Live,
+            title: None,
+            cols: 80,
+            rows: 24,
+            pid: None,
+            shell: "sh".to_owned(),
+            cwd: String::new(),
+            created_at_ms: 0,
+            exit: None,
+            holds_secrets: false,
+            git_credential_guard: false,
+            path_source: PathSource::Inherited,
+        };
+        let run = |workspace_only: bool| {
+            Principal::Run(Arc::new(RunIdentity {
+                session: "run-1".to_owned(),
+                workspace: "ws-1".to_owned(),
+                project: "proj-1".to_owned(),
+                workspace_only,
+            }))
+        };
+        let listed = |principal: &Principal, workspace_gone: &str| {
+            let infos = vec![
+                info("t-1", "ws-1"),
+                info("t-2", "ws-2"),
+                info("t-3", "ws-3"),
+                info("t-gone", workspace_gone),
+            ];
+            terminal_list(principal, &store, infos)
+                .terminals
+                .into_iter()
+                .map(|terminal| terminal.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&run(false), "ws-removed"), vec!["t-1", "t-2"]);
+        assert_eq!(listed(&run(true), "ws-removed"), vec!["t-1"]);
+        assert_eq!(listed(&Principal::Owner, "ws-removed").len(), 4);
+    }
+
     use std::time::Duration;
 
     use massorca_protocol::methods::terminals::MAX_WAIT_MS;

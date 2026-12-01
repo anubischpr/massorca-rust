@@ -61,12 +61,12 @@ pub(crate) fn scope_terminal_list(
 ) -> TerminalList {
     TerminalList {
         terminals: retain_in_scope(principal, list.terminals, |run, terminal: &Terminal| {
-            let project = store
+            // A workspace the store no longer has is in no scope, a workspace-only run's included (fail closed).
+            store
                 .get_workspace(&terminal.workspace_id)
                 .ok()
                 .flatten()
-                .map(|row| row.project_id);
-            run.permits(Some(&terminal.workspace_id), project.as_deref())
+                .is_some_and(|row| run.permits(Some(&terminal.workspace_id), Some(&row.project_id)))
         }),
     }
 }
@@ -363,6 +363,9 @@ mod tests {
 
     #[test]
     fn a_run_lists_only_the_terminals_of_its_scope() {
+        // A workspace the store no longer has is out of scope even when its id is the run's own (N2).
+        let gone = Store::open_in_memory().unwrap();
+        assert!(scoped_terminals(&contained_run_principal(), &gone).is_empty());
         let store = store_with_workspaces();
         assert_eq!(
             scoped_terminals(&run_principal(), &store),
