@@ -40,8 +40,7 @@ impl StoreKind {
     }
 }
 
-/// One read of an OS store.
-#[derive(Debug)]
+/// One read of an OS store. Its Debug never prints the blob, only its length.
 pub enum StoreRead {
     /// The entry's blob, zeroed when dropped.
     Entry(Zeroizing<Vec<u8>>),
@@ -49,6 +48,34 @@ pub enum StoreRead {
     NoEntry,
     /// The store could not be read (denied, timed out, or an unexpected error).
     Failed,
+}
+
+impl std::fmt::Debug for StoreRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Entry(blob) => write!(f, "Entry(<{} bytes>)", blob.len()),
+            Self::NoEntry => f.write_str("NoEntry"),
+            Self::Failed => f.write_str("Failed"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_debug_of_a_read_names_its_length_and_never_its_bytes() {
+        let read = StoreRead::Entry(Zeroizing::new(b"placeholder-secret".to_vec()));
+        let shown = format!("{read:?}");
+        assert_eq!(shown, "Entry(<18 bytes>)");
+        assert!(
+            !shown.contains("placeholder") && !shown.contains("112"),
+            "{shown}"
+        );
+        assert_eq!(format!("{:?}", StoreRead::NoEntry), "NoEntry");
+        assert_eq!(format!("{:?}", StoreRead::Failed), "Failed");
+    }
 }
 
 /// Reads agy's entry from `kind`'s store. Production builds read the real store.

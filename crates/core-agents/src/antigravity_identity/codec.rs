@@ -45,29 +45,35 @@ pub(crate) fn decode(blob: &[u8]) -> Option<SignIn> {
 /// The JSON text inside one of the accepted shapes, as zeroed bytes.
 fn unwrap_shape(text: &str) -> Option<Zeroizing<Vec<u8>>> {
     if let Some(encoded) = text.strip_prefix(BASE64_PREFIX) {
-        return STANDARD.decode(encoded).ok().map(Zeroizing::new);
+        return base64_decode(&STANDARD, encoded);
     }
     if let Some(encoded) = text.strip_prefix(HEX_PREFIX) {
-        return hex_decode(encoded).map(Zeroizing::new);
+        return hex_decode(encoded);
     }
     text.starts_with('{')
         .then(|| Zeroizing::new(text.as_bytes().to_vec()))
 }
 
-/// Lower- or upper-case hex, two digits per byte.
-fn hex_decode(text: &str) -> Option<Vec<u8>> {
+/// Base64 decoded into one buffer allocated at full size, so no reallocation leaves an unzeroed copy behind.
+fn base64_decode(engine: &GeneralPurpose, encoded: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(encoded.len().div_ceil(4) * 3));
+    engine.decode_vec(encoded, &mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Lower- or upper-case hex, two digits per byte, into one buffer allocated at full size.
+fn hex_decode(text: &str) -> Option<Zeroizing<Vec<u8>>> {
     let (pairs, rest) = text.as_bytes().as_chunks::<2>();
     if !rest.is_empty() {
         return None;
     }
-    pairs
-        .iter()
-        .map(|[high, low]| {
-            let high = char::from(*high).to_digit(16)?;
-            let low = char::from(*low).to_digit(16)?;
-            u8::try_from(high * 16 + low).ok()
-        })
-        .collect()
+    let mut bytes = Zeroizing::new(Vec::with_capacity(pairs.len()));
+    for [high, low] in pairs {
+        let high = char::from(*high).to_digit(16)?;
+        let low = char::from(*low).to_digit(16)?;
+        bytes.push(u8::try_from(high * 16 + low).ok()?);
+    }
+    Some(bytes)
 }
 
 fn sign_in_of(json: &str) -> Option<SignIn> {
@@ -115,7 +121,7 @@ fn jwt_claims(token: &str) -> Option<Zeroizing<Vec<u8>>> {
     if parts.next().is_some() {
         return None;
     }
-    JWT_PAYLOAD.decode(payload).ok().map(Zeroizing::new)
+    base64_decode(&JWT_PAYLOAD, payload)
 }
 
 fn plain_email(email: &str) -> Option<String> {
