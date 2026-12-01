@@ -14,6 +14,20 @@ const STATUSES: [&str; 6] = [
     "blocked",
 ];
 
+const MESSAGE_TYPES: [&str; 9] = [
+    "status",
+    "dispatch",
+    "worker_done",
+    "merge_ready",
+    "escalation",
+    "handoff",
+    "decision_gate",
+    "question",
+    "heartbeat",
+];
+
+const PRIORITIES: [&str; 3] = ["normal", "high", "urgent"];
+
 fn object(required: &[&str], properties: Value) -> Value {
     json!({ "type": "object", "required": required, "properties": properties })
 }
@@ -98,6 +112,58 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 &["scope"],
                 json!({ "scope": { "type": "string", "enum": ["all", "tasks", "messages"] }, "request_id": text }),
             ),
+        ),
+        command(
+            "orchestration.send",
+            "Send a message to the orchestration run's coordinator or to one of its tasks",
+            "orchestration.send",
+            object(
+                &["to", "type", "subject", "body"],
+                json!({
+                    "run": text,
+                    "terminal": text,
+                    "to": text,
+                    "type": { "type": "string", "enum": MESSAGE_TYPES },
+                    "subject": text,
+                    "body": text,
+                    "priority": { "type": "string", "enum": PRIORITIES },
+                    "thread": text,
+                    "payload": {},
+                    "request_id": text
+                }),
+            ),
+        ),
+        command(
+            "orchestration.check",
+            "Read the caller's unread orchestration messages and mark them read",
+            "orchestration.check",
+            object(
+                &[],
+                json!({ "run": text, "terminal": text, "request_id": text }),
+            ),
+        ),
+        command(
+            "orchestration.reply",
+            "Answer an orchestration message by id, on its thread",
+            "orchestration.reply",
+            object(
+                &["message", "body"],
+                json!({
+                    "message": text,
+                    "body": text,
+                    "type": { "type": "string", "enum": MESSAGE_TYPES },
+                    "priority": { "type": "string", "enum": PRIORITIES },
+                    "subject": text,
+                    "payload": {},
+                    "request_id": text
+                }),
+            ),
+        ),
+        command(
+            "orchestration.inbox",
+            "List the orchestration run's messages, oldest first; coordinator only",
+            "orchestration.inbox",
+            object(&[], json!({ "run": text, "terminal": text, "to": text })),
         ),
     ]
 }
