@@ -7,6 +7,8 @@ mod discover;
 mod frontmatter;
 mod placement;
 mod placement_agents;
+#[cfg(test)]
+mod placement_crash_tests;
 mod placement_error;
 mod placement_journal;
 mod placement_link;
