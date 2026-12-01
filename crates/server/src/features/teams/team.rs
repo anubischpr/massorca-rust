@@ -213,8 +213,8 @@ fn refuse_name_taken_ignoring_case(
         Some(taken) => Err(ErrorBody::new(
             codes::TEAM_NAME_IN_USE,
             format!(
-                "team {} has a name the room reads as this one, ignoring case, quotes, dots and stars; choose \
-                 another name",
+                "another team has this name: {} reads the same in the room, ignoring case, quotes, dots and \
+                 stars; choose another name",
                 taken.name
             ),
         )),
