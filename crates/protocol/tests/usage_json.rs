@@ -1,5 +1,5 @@
 use massorca_protocol::methods::usage::{
-    AccountUsage, ExtraUsage, UsageState, UsageWindow, WindowKind,
+    AccountUsage, ExtraUsage, UsageSource, UsageState, UsageWindow, WindowKind,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -205,4 +205,55 @@ fn a_current_host_answers_on_and_an_old_host_off_still_decodes() {
     let old: UsageList = serde_json::from_value(json!({ "collection": "off" })).unwrap();
     assert_eq!(old.collection, Collection::Off);
     assert!(old.accounts.is_empty());
+}
+
+#[test]
+fn the_official_api_source_has_its_wire_name_and_an_unknown_source_still_decodes() {
+    assert_wire(&UsageSource::LocalLogs, &json!("local_logs"));
+    assert_wire(&UsageSource::OfficialApi, &json!("official_api"));
+    // An older client reads a source it does not know as unknown; the unknown example is not `official_api`.
+    let decoded: UsageSource = serde_json::from_value(json!("a_future_source")).unwrap();
+    assert_eq!(decoded, UsageSource::Unknown);
+    let usage = AccountUsage {
+        state: UsageState::Ok,
+        source: UsageSource::OfficialApi,
+        ..AccountUsage::pending("claude", "a-4", "work")
+    };
+    assert_wire(
+        &usage,
+        &json!({
+            "kind": "claude", "account": "a-4", "label": "work", "state": "ok",
+            "windows": [], "source": "official_api"
+        }),
+    );
+}
+
+#[test]
+fn refreshing_has_its_wire_name_and_an_older_client_reads_it_as_unknown() {
+    assert_wire(&UsageState::Refreshing, &json!("refreshing"));
+    let usage = AccountUsage {
+        state: UsageState::Refreshing,
+        ..AccountUsage::pending("claude", "a-5", "home")
+    };
+    assert_wire(
+        &usage,
+        &json!({
+            "kind": "claude", "account": "a-5", "label": "home", "state": "refreshing",
+            "windows": [], "source": "local_logs"
+        }),
+    );
+    /// The state as a client built before `refreshing` existed declares it.
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum OlderUsageState {
+        Pending,
+        Ok,
+        NoData,
+        Error,
+        SignedOut,
+        #[serde(other)]
+        Unknown,
+    }
+    let older: OlderUsageState = serde_json::from_value(json!("refreshing")).unwrap();
+    assert_eq!(older, OlderUsageState::Unknown);
 }

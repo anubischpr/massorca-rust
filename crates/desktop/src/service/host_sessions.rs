@@ -172,7 +172,10 @@ async fn follow_connection<C: HostConnection>(
 async fn read(client: &Client) -> Option<HostAgents> {
     let (sessions, workspaces) = tokio::join!(
         list_sessions(client),
-        client.workspace_list(&WorkspaceListParams { project: None })
+        client.workspace_list(&WorkspaceListParams {
+            project: None,
+            include_archived: false,
+        })
     );
     let sessions = sessions.ok()?;
     let workspaces = workspaces

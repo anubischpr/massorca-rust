@@ -377,6 +377,9 @@ These rules recur across the features. They are the ones the owner's plan calls 
   - Terminal artifacts can be written and read through the same channel.
   - Without a relay, file browsing is the SFTP path of REM-09 mode D, which is not planned.
 - **Depends on:** REM-08. File explorer UI is outside this inventory.
+- **MassOrca:** read-only first (decision 0136): `file.list` and `file.read` under `files/1`, with
+  `massorca file ls|cat`, held inside the workspace root unlike pv96. Writes, rename, delete,
+  search, watch and upload are a later decision.
 
 ### REM-14 Remote git and worktrees on the host
 

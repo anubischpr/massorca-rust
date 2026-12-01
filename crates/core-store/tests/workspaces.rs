@@ -2,7 +2,7 @@ mod common;
 
 use common::{assert_conflict, project_row, workspace_row};
 use massorca_core_store::{
-    ProjectRow, Store, StoreError, WorkspaceKind, WorkspaceRow, WorkspaceState,
+    ProjectRow, Store, StoreError, WorkspaceFlags, WorkspaceKind, WorkspaceRow, WorkspaceState,
 };
 
 fn store_with_project() -> (Store, ProjectRow) {
@@ -320,4 +320,57 @@ fn renaming_sets_the_name_and_branch_and_keeps_the_path() {
     assert_eq!(found.path, row.path);
     assert!(!found.name_generated, "the flag is written with the name");
     assert!(!store.rename_workspace("missing", "x", None, false).unwrap());
+}
+
+#[test]
+fn a_new_workspace_is_neither_archived_nor_pinned() {
+    let (store, project) = store_with_project();
+    let row = workspace_row(&project.id, "feature", "ws-feature");
+    store.insert_workspace(&row).unwrap();
+
+    assert_eq!(
+        store.workspace_flags(&row.id).unwrap(),
+        Some(WorkspaceFlags::default())
+    );
+}
+
+#[test]
+fn archive_and_pin_set_their_own_flag_and_report_a_missing_row() {
+    let (store, project) = store_with_project();
+    let row = workspace_row(&project.id, "feature", "ws-feature");
+    store.insert_workspace(&row).unwrap();
+
+    assert!(store.set_workspace_archived(&row.id, true).unwrap());
+    assert_eq!(
+        store.workspace_flags(&row.id).unwrap(),
+        Some(WorkspaceFlags {
+            archived: true,
+            pinned: false,
+        })
+    );
+    assert!(store.set_workspace_pinned(&row.id, true).unwrap());
+    assert!(store.set_workspace_archived(&row.id, false).unwrap());
+    assert_eq!(
+        store.workspace_flags(&row.id).unwrap(),
+        Some(WorkspaceFlags {
+            archived: false,
+            pinned: true,
+        })
+    );
+
+    assert!(!store.set_workspace_archived("missing", true).unwrap());
+    assert!(!store.set_workspace_pinned("missing", true).unwrap());
+    assert_eq!(store.workspace_flags("missing").unwrap(), None);
+}
+
+#[test]
+fn archiving_and_pinning_leave_the_rest_of_the_row_alone() {
+    let (store, project) = store_with_project();
+    let row = workspace_row(&project.id, "feature", "ws-feature");
+    store.insert_workspace(&row).unwrap();
+    let before = store.get_workspace(&row.id).unwrap();
+
+    assert!(store.set_workspace_archived(&row.id, true).unwrap());
+    assert!(store.set_workspace_pinned(&row.id, true).unwrap());
+    assert_eq!(store.get_workspace(&row.id).unwrap(), before);
 }

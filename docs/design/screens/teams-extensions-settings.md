@@ -111,7 +111,7 @@ Message blocks, in order of use:
 - **Delegation** block (X-DL-01): header "Delegation, 2 child bots"; the lead as the first row, then one row per child with a left rule, its status dot and word, the agent icon (14 px, name as tooltip and accessible label; A17), the part it owns, and the elapsed time.
 - **Routine created** card: repeat glyph, overline "Routine created", title, meta with the schedule, the host and the next run, and "View routine" (repeat glyph).
 
-Composer: the session Composer body (A33, A34), 720 px column, 12 px corners, light shadow: placeholder "Ask anything, @ to mention files, / for commands"; bottom row +, the access chip "Workspace write", the lead-bot selector (Mara's character, "Mara", lead) in place of the model picker, microphone and a round Send.
+Composer: the session Composer body (A33, A34), 720 px column, 12 px corners, light shadow: placeholder "Ask anything, @ to mention, / for commands"; bottom row +, the access chip "Workspace write", the lead-bot selector (Mara's character, "Mara", lead) in place of the model picker, microphone and a round Send.
 
 **Content.** The example conversation shows: "We need magic link sign-in for oppm. Keep the admin password login as it is." Mara answers that it is a composite requirement, delegates the API part to Bruno and the copy part to Iris, and later schedules "Check staging sign-up errors" every Monday at 09:00 on VPS.
 
@@ -159,7 +159,7 @@ Composer: the session Composer body (A33, A34), 720 px column, 12 px corners, li
 
 **New team dialog** (Dialog, 440 px, one-field form pattern extended): Name (required, up to 40 characters), Purpose (one line, optional), Lead bot (Select, from the bots added in this dialog or existing ones), Host (Select, default This PC when only one host exists), and a Switch "Turn on Workspaces in this team" (off by default; "A Development team can use Workspaces depth. You can change this later." in `body-sm`). Buttons: Cancel, Create team. Errors: "Name is already used in this host." (`status.danger.fg`).
 
-**Add-bot dialog** (D-AG-33, 560 px): Name (required, up to 40), Role (one line, "What this bot is responsible for"), Agent (Select: Claude, Codex, Gemini, and any agent the user installed), Host (picker, default the team's host), Skills (chips with a picker; none by default). "Advanced options" disclosure, collapsed by default: Model and Effort Selects, using the model picker's values (X-AG-02). Owner to validate the collapsed default (pv96 note). Buttons: Cancel, Add bot.
+**Add-bot dialog** (D-AG-33, 560 px): Name (required, up to 40), Role (one line, "What this bot is responsible for"), Agent and model (the Model picker's field trigger, X-AG-02, A109): one button that opens the shared Model picker to choose the agent, model and effort, with the agents the user installed; a new bot starts with the team's lead agent and "Picked from the job" for model and effort, and the popover's "Picked from the job" row clears back to it. Host (picker, default the team's host), Skills (chips with a picker; none by default). No "Advanced options" disclosure and no separate Model and Effort selects: the two unlabelled selects that read "Picked from the job" are gone (owner 2026-11-29). Buttons: Cancel, Add bot. Artboard: `bt-add-bot.dc.html`.
 
 **States.** No teams: EmptyState with "No teams yet", a sentence and New team. Saving: spinner in the primary button after 200 ms; fields read-only. Host unreachable: Banner "Can't reach VPS. Nothing can be created there until it is back." and the primary disabled; fields stay editable.
 
@@ -334,11 +334,21 @@ Each section below lists purpose, rows, states and where its artboard is. Row ty
 2. Name in `heading`, with the state chip (for an agent with an active account: "Connected" when signed in, else the account's state; otherwise the item's state) and a Copy link button. The meta line reads publisher, Marketplace, version (`mono-sm`).
 3. Host: a selector that reads "This computer, Connected". Choosing another host needs the service, so the selector shows the host without opening.
 4. Banner: three example prompts tagged with the item, then "Type @Name in any chat or room to ask it directly." Shown only when the item has examples.
-5. Connection, for agents only: one row per account with its state word, where it is signed in, what uses it, and Active or Make active, Check now and Remove. Add account sits under the list, with the note that sign-in tokens stay in the secret vault.
+5. Connection, for agents only (agents that sign in on their own: see A115 below): one row per account with its state word, where it is signed in, what uses it, and Active or Make active, Check now and Remove. Add account sits under the list, with the note that sign-in tokens stay in the secret vault.
 6. Information: the description, then Developer, Category, Permissions and "Found on this PC" when present. A tool found on this PC is information; it does not install anything.
 7. Settings: the item's settings. An agent's default agent shows "Not available yet" until the service has `agents.default_kind`. Before install, the part says that settings appear after install.
 8. Advanced Options, collapsed, for installed items: versions, source URL and who can use it ("Only you").
 9. Danger Zone: Uninstall, behind a destructive confirm (X-DLG-01). Disconnect for connected services is not built yet. An item that is not installed has nothing to remove, and the zone says so.
+
+**Agents that sign in on their own (A115, 2026-11-30).** Some agent kinds report that MassOrca supports no credentials for them (`credentials.supported = false`; today Gentle Shell and Antigravity). They sign in with their own configuration on the host, for example an API key in their own settings, and their sessions already work. MassOrca stores nothing for them, so the page does not ask for anything:
+- Header chip (part 2): the item's own state ("Installed", "Disabled", "Update available", "Not installed" and the rest), never "Not set up" and never "Ready": MassOrca cannot see whether that configuration works, so it claims nothing. When the item is installed but the agent's program is not found on the picked host, the chip reads "Not found".
+- Connection (part 5): no account list, no Add account, no Import and no vault note. The part holds two lines. The first, in `body` `text.primary`, is "Signs in with its own configuration on This computer.", with the picked host's name in place of "This computer" for another host ("on build-01"). The second, in `caption` `text.secondary`, is "MassOrca keeps no account or key for Gentle Shell, so there is nothing to add here."
+- Not found on the picked host: one line, "Gentle Shell was not found on build-01. Once it is installed there, it signs in with its own configuration." Installing it is the Review and install control at the host row, not an action in this part.
+- Host unreachable: one line, "Can't check build-01 while it is unreachable."; the chip keeps the item's state.
+- Actions: none. A link such as "Open settings file" is left out: the file's place differs per kind and per host, and opening a file on a remote host is not built.
+- Claude, Codex and every kind with credentials supported keep the account list described in part 5.
+- D-AC-01 lists no row for these kinds, and D-ST-02 shows them as detected or missing, never as signed out.
+Artboard: `ex-item-own-signin`.
 
 For an item that is not installed, Review and install sits at the right of the host row. It is disabled with "Not available yet", because installing needs the extension runtime (decision 0059).
 

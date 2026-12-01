@@ -29,6 +29,8 @@ pub(super) struct RailState {
     handles: Vec<FocusHandle>,
     /// The link at the foot of a usage popover, which Enter or Space on a ring moves focus to (A102).
     usage_link: FocusHandle,
+    /// The refresh button at the foot of a usage popover, which Tab reaches before the link (A104).
+    usage_refresh: FocusHandle,
     /// The item with the tab stop; the arrow keys move it.
     roving: usize,
     morph: Option<ModeMorph>,
@@ -53,6 +55,20 @@ impl RailState {
         &self.handles[self.roving]
     }
 
+    /// The refresh button of a usage popover, for tests that drive it from the keyboard.
+    #[cfg(test)]
+    pub(super) fn usage_refresh_focus(&self) -> &FocusHandle {
+        &self.usage_refresh
+    }
+
+    /// The popover's two tab stops, in the order Tab visits them: Refresh, then the footer link (A104).
+    #[cfg(test)]
+    pub(super) fn popover_focus_order(&self) -> Vec<FocusHandle> {
+        let mut order = vec![self.usage_refresh.clone(), self.usage_link.clone()];
+        order.sort_by_key(|handle| handle.tab_index);
+        order
+    }
+
     pub(super) fn new(usage_rings: usize, cx: &mut App) -> Self {
         let handles = rail_items(usage_rings)
             .iter()
@@ -60,7 +76,9 @@ impl RailState {
             .collect();
         Self {
             handles,
-            usage_link: cx.focus_handle(),
+            // Popover tab order (A104): Refresh (0), then the link (1). gpui sorts by tab_index before paint order.
+            usage_link: cx.focus_handle().tab_index(1).tab_stop(true),
+            usage_refresh: cx.focus_handle().tab_index(0).tab_stop(true),
             roving: 0,
             morph: None,
             morph_count: 0,
@@ -238,12 +256,14 @@ fn rail_item(
         RailItem::Usage(position) => {
             let usage = &model.snapshot().usage[position];
             let popover = usage_popover_state(model, position);
+            let refreshing = model.usage_refreshing(usage.refresh_params().as_ref());
             let focus = RingFocus {
                 ring: handle,
+                refresh: &state.usage_refresh,
                 link: &state.usage_link,
                 tab_stop,
             };
-            usage_ring(usage, position, popover, focus, shell, theme)
+            usage_ring(usage, position, popover, refreshing, focus, shell, theme)
         }
     }
 }
