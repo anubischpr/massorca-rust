@@ -702,13 +702,14 @@ fn start_host_fetch(
     });
 }
 
-/// Runs the delegated refresh of `account` (decision 0056, amendment of 2026-11-30); `Ok` once its run completed. Only
-/// the kind and whether it ran are logged, at debug.
+/// Runs the delegated refresh of `account` (decision 0056, amendment of 2026-11-30); `Ok` with how its run ended. Only
+/// the kind and how it ended are logged, at debug.
 fn refresh_sign_in(
     agents: &massorca_core_agents::Agents,
     kind: &str,
     account: &str,
-) -> Result<(), ()> {
+) -> Result<recovery::Ran, ()> {
+    use massorca_core_agents::usage_refresh::Refreshed;
     match agents.refresh_usage_credential(kind, account) {
         Ok(refreshed) => {
             tracing::debug!(
@@ -716,7 +717,11 @@ fn refresh_sign_in(
                 ?refreshed,
                 "a delegated sign-in refresh ran for usage"
             );
-            Ok(())
+            Ok(match refreshed {
+                Refreshed::Rotated | Refreshed::Unchanged => recovery::Ran::Completed,
+                Refreshed::PromptNotFound => recovery::Ran::PromptNotFound,
+                Refreshed::Stopped => recovery::Ran::Stopped,
+            })
         }
         Err(error) => {
             tracing::debug!(kind, %error, "no delegated sign-in refresh ran for usage");
@@ -1084,7 +1089,7 @@ mod tests {
                     live: &|| false,
                     refresh: &mut || {
                         refreshes.set(refreshes.get() + 1);
-                        Ok(())
+                        Ok(super::recovery::Ran::Completed)
                     },
                     read_again: &mut |_| expired(),
                     logs: &mut || Ok(None),
