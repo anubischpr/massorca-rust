@@ -1,6 +1,7 @@
 //! Parent links between workspaces (decision 0202): set and cleared by selector, refused for a self-parent, a loop or an
 //! unknown workspace, cleared when the parent is removed, and listed as the children of one workspace.
 
+use massorca_core_workspace::RemovalWaivers;
 use massorca_protocol::codes;
 use massorca_protocol::methods::workspaces::{LinkOrigin, WorkspaceKind, WorkspaceParent};
 
@@ -206,4 +207,135 @@ fn the_parent_filter_lists_the_children_of_one_workspace_under_the_archive_rule(
             .list_visible_workspaces(None, false, Some("nowhere")),
         codes::WORKSPACE_NOT_FOUND,
     );
+}
+
+#[test]
+fn finishing_a_parents_removal_reports_the_children_it_released_and_no_others() {
+    let fx = Fixture::new();
+    let project = fx.repo_project();
+    fx.create(&project.name, "base");
+    let first = fx.create(&project.name, "first");
+    let second = fx.create(&project.name, "second");
+    fx.create(&project.name, "loner");
+    fx.workspaces
+        .set_workspace_parent("first", Some("base"))
+        .expect("first");
+    fx.workspaces
+        .set_workspace_parent("second", Some("base"))
+        .expect("second");
+    let begun = fx
+        .workspaces
+        .begin_remove("base", RemovalWaivers::NONE)
+        .expect("begin");
+
+    let (removed, mut released) = fx
+        .workspaces
+        .finish_remove_releasing(&begun.id, RemovalWaivers::NONE)
+        .expect("finish");
+
+    assert_eq!(removed.workspace.name, "base");
+    released.sort();
+    let mut expected = vec![first.id.clone(), second.id.clone()];
+    expected.sort();
+    assert_eq!(released, expected);
+}
+
+#[test]
+fn forgetting_a_project_reports_the_children_its_workspaces_released() {
+    let fx = Fixture::new();
+    let repo = fx.repo_project();
+    let notes = fx.folder_project("notes");
+    let base = fx.create(&repo.name, "base");
+    let own = fx.create(&repo.name, "own");
+    let main = fx.create(&notes.name, "main");
+    fx.workspaces
+        .set_workspace_parent("main", Some("base"))
+        .expect("a child in another project");
+    fx.workspaces
+        .set_workspace_parent("own", Some("base"))
+        .expect("a child in the same project");
+
+    let removed = fx
+        .workspaces
+        .remove_project(&repo.name, true)
+        .expect("forget the project");
+
+    assert!(removed.workspaces.contains(&base.id));
+    assert!(removed.workspaces.contains(&own.id));
+    assert_eq!(removed.released_children, vec![main.id.clone()]);
+}
+
+#[test]
+fn two_opposite_links_set_at_once_store_at_most_one_and_never_a_loop() {
+    let fx = Fixture::new();
+    let project = fx.repo_project();
+    fx.create(&project.name, "a");
+    fx.create(&project.name, "b");
+    for _ in 0..200 {
+        fx.workspaces
+            .set_workspace_parent("a", None)
+            .expect("clear a");
+        fx.workspaces
+            .set_workspace_parent("b", None)
+            .expect("clear b");
+        let barrier = std::sync::Barrier::new(2);
+        let (left, right) = std::thread::scope(|scope| {
+            let left = scope.spawn(|| {
+                barrier.wait();
+                fx.workspaces.set_workspace_parent("a", Some("b"))
+            });
+            let right = scope.spawn(|| {
+                barrier.wait();
+                fx.workspaces.set_workspace_parent("b", Some("a"))
+            });
+            (left.join().expect("left"), right.join().expect("right"))
+        });
+        let stored = [&left, &right]
+            .iter()
+            .filter(|result| result.is_ok())
+            .count();
+        assert_eq!(stored, 1, "one of two opposite links: {left:?} / {right:?}");
+        for result in [&left, &right] {
+            if let Err(error) = result {
+                assert_eq!(error.code(), codes::WORKSPACE_PARENT_CYCLE);
+            }
+        }
+        assert!(
+            parent_of(&fx, "a").is_none() || parent_of(&fx, "b").is_none(),
+            "both links are stored: a loop"
+        );
+    }
+}
+
+#[test]
+fn a_link_racing_its_parents_removal_never_fails_internally_and_never_survives() {
+    let fx = Fixture::new();
+    let repo = fx.repo_project();
+    let notes = fx.folder_project("notes");
+    fx.create(&repo.name, "child");
+    for _ in 0..40 {
+        fx.create(&notes.name, "parent");
+        let barrier = std::sync::Barrier::new(2);
+        let (linked, removed) = std::thread::scope(|scope| {
+            let linked = scope.spawn(|| {
+                barrier.wait();
+                fx.workspaces.set_workspace_parent("child", Some("parent"))
+            });
+            let removed = scope.spawn(|| {
+                barrier.wait();
+                let begun = fx.workspaces.begin_remove("parent", RemovalWaivers::NONE)?;
+                fx.workspaces.finish_remove(&begun.id, RemovalWaivers::NONE)
+            });
+            (
+                linked.join().expect("link"),
+                removed.join().expect("removal"),
+            )
+        });
+        // Either the link lands first and the removal clears it, or the removal comes first and the link names nothing.
+        if let Err(error) = &linked {
+            assert_eq!(error.code(), codes::WORKSPACE_NOT_FOUND, "{error:?}");
+        }
+        assert!(removed.is_ok(), "the removal succeeds: {removed:?}");
+        assert_eq!(parent_of(&fx, "child"), None, "no link survives its parent");
+    }
 }

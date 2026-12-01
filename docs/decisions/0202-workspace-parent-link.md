@@ -20,6 +20,11 @@ data and the wire, so a later change writes them without a new step.
   did; the store reads the link with `workspace_parent` and writes it with `set_workspace_parent`.
 - The parent is a workspace id, never a path. Removing a parent clears its children's links, so no child keeps an id that
   names nothing. A workspace made later at the same path has a new id and inherits no link.
+- Removal: removing a workspace, or forgetting a project with its workspaces, publishes `workspace.updated` once for
+  each child whose parent link that removal released. The children are read under the mutation lock before the row goes,
+  so a child linked to another parent, or unlinked earlier, gets nothing. `workspace.set_parent` takes the same lock, so
+  no link can appear between that read and the delete. The origin of each released link is cleared with it, in the same
+  transaction as the delete.
 - Origin: `manual` is written by this build. `orchestration` and `cli` are reserved and not written yet. `unknown` is what
   a value a newer build wrote reads as. On the wire the origin is `manual`, `orchestration`, `cli` or `unknown`.
 - Protocol: a workspace view carries `parent` (`{"id", "origin"}`) only when it has a parent. Capability
@@ -47,8 +52,8 @@ data and the wire, so a later change writes them without a new step.
 
 - Full struct literals of the workspace view and of `WorkspaceListParams` set the new fields: `parent: None`. The PR
   lists them under "Breaks literals of". Literals that use struct update are unchanged.
-- A child whose parent is removed loses its link silently. The removal publishes `workspace.removed` for the parent, as it
-  always did, but no `workspace.updated` for the child. A client sees the cleared link on its next read of the child.
+- A child whose parent is removed gets one `workspace.updated`, so a client reads its link again. The parent's own
+  `workspace.removed` is unchanged. A child whose link the removal did not release gets nothing.
 - Only `manual` links are written in this version. Orchestration and CLI links need their own decisions for who may set
   them and what a run may change.
 - Desktop and mobile show no lineage yet. The sidebar nesting that WS-35 describes is a later change.

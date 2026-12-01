@@ -476,3 +476,148 @@ fn an_origin_this_build_does_not_know_reads_as_unknown() {
     assert_eq!(read.parent_id, parent.id);
     assert_eq!(read.origin, WorkspaceParentOrigin::Unknown);
 }
+
+#[test]
+fn the_children_of_a_workspace_are_the_workspaces_linked_to_it() {
+    let (store, project) = store_with_project();
+    let parent = workspace_row(&project.id, "parent", "ws-parent");
+    let first = workspace_row(&project.id, "first", "ws-first");
+    let second = workspace_row(&project.id, "second", "ws-second");
+    let loner = workspace_row(&project.id, "loner", "ws-loner");
+    for row in [&parent, &first, &second, &loner] {
+        store.insert_workspace(row).unwrap();
+    }
+    let link = WorkspaceParentLink {
+        parent_id: parent.id.clone(),
+        origin: WorkspaceParentOrigin::Manual,
+    };
+    store.set_workspace_parent(&first.id, Some(&link)).unwrap();
+    store.set_workspace_parent(&second.id, Some(&link)).unwrap();
+
+    let mut children = store.workspace_child_ids(&parent.id).unwrap();
+    children.sort();
+    let mut expected = vec![first.id.clone(), second.id.clone()];
+    expected.sort();
+    assert_eq!(children, expected);
+    assert!(store.workspace_child_ids(&loner.id).unwrap().is_empty());
+}
+
+#[test]
+fn a_child_listing_filters_by_project_and_archive_in_one_query() {
+    let (store, project) = store_with_project();
+    let beta = project_row("beta", "key-beta");
+    store.insert_project(&beta).unwrap();
+    let parent = workspace_row(&project.id, "parent", "ws-parent");
+    let kept = workspace_row(&project.id, "kept", "ws-kept");
+    let archived = workspace_row(&project.id, "archived", "ws-archived");
+    let elsewhere = workspace_row(&beta.id, "elsewhere", "ws-elsewhere");
+    for row in [&parent, &kept, &archived, &elsewhere] {
+        store.insert_workspace(row).unwrap();
+    }
+    let link = WorkspaceParentLink {
+        parent_id: parent.id.clone(),
+        origin: WorkspaceParentOrigin::Manual,
+    };
+    for child in [&kept, &archived, &elsewhere] {
+        store.set_workspace_parent(&child.id, Some(&link)).unwrap();
+    }
+    store.set_workspace_archived(&archived.id, true).unwrap();
+
+    let names = |rows: Vec<WorkspaceRow>| {
+        let mut names: Vec<String> = rows.into_iter().map(|row| row.name).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        names(
+            store
+                .list_child_workspaces(&parent.id, Some(&project.id), false)
+                .unwrap()
+        ),
+        ["kept"]
+    );
+    assert_eq!(
+        names(
+            store
+                .list_child_workspaces(&parent.id, Some(&project.id), true)
+                .unwrap()
+        ),
+        ["archived", "kept"]
+    );
+    assert_eq!(
+        names(
+            store
+                .list_child_workspaces(&parent.id, None, false)
+                .unwrap()
+        ),
+        ["elsewhere", "kept"]
+    );
+}
+
+#[test]
+fn deleting_a_parent_clears_its_children_origin_with_their_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite3");
+    let store = Store::open(&path).unwrap();
+    let project = project_row("alpha", "key-alpha");
+    store.insert_project(&project).unwrap();
+    let parent = workspace_row(&project.id, "parent", "ws-parent");
+    let child = workspace_row(&project.id, "child", "ws-child");
+    store.insert_workspace(&parent).unwrap();
+    store.insert_workspace(&child).unwrap();
+    let link = WorkspaceParentLink {
+        parent_id: parent.id.clone(),
+        origin: WorkspaceParentOrigin::Manual,
+    };
+    store.set_workspace_parent(&child.id, Some(&link)).unwrap();
+
+    assert!(store.delete_workspace(&parent.id).unwrap());
+
+    assert_eq!(store.workspace_parent(&child.id).unwrap(), None);
+    assert_eq!(
+        origin_column(&path, &child.id),
+        None,
+        "the origin goes with the link"
+    );
+}
+
+#[test]
+fn forgetting_a_project_clears_the_origin_of_children_in_other_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite3");
+    let store = Store::open(&path).unwrap();
+    let app = project_row("app", "key-app");
+    let notes = project_row("notes", "key-notes");
+    store.insert_project(&app).unwrap();
+    store.insert_project(&notes).unwrap();
+    let parent = workspace_row(&app.id, "parent", "ws-parent");
+    let child = workspace_row(&notes.id, "child", "ws-child");
+    store.insert_workspace(&parent).unwrap();
+    store.insert_workspace(&child).unwrap();
+    let link = WorkspaceParentLink {
+        parent_id: parent.id.clone(),
+        origin: WorkspaceParentOrigin::Manual,
+    };
+    store.set_workspace_parent(&child.id, Some(&link)).unwrap();
+
+    assert!(store.forget_project(&app.id).unwrap().is_some());
+
+    assert_eq!(store.workspace_parent(&child.id).unwrap(), None);
+    assert_eq!(
+        origin_column(&path, &child.id),
+        None,
+        "the origin goes with the link"
+    );
+}
+
+/// The raw `parent_origin` column of workspace `id`, which the store reads only together with a parent.
+fn origin_column(path: &std::path::Path, id: &str) -> Option<String> {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT parent_origin FROM workspaces WHERE id = ?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .unwrap()
+}

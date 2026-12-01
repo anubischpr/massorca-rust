@@ -395,6 +395,44 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// The ids of the workspaces whose parent is `parent`, oldest first (decision 0202).
+    pub fn workspace_child_ids(&self, parent: &str) -> Result<Vec<String>, StoreError> {
+        self.query_all(
+            "SELECT id FROM workspaces WHERE parent_workspace_id = ?1 ORDER BY created_at, id",
+            [parent],
+            |row| row.get::<_, String>("id"),
+        )
+    }
+
+    /// The workspaces whose parent is `parent`, oldest first: only those of project `project` when one is given, and
+    /// the archived ones only when `include_archived` asks (decision 0202). One query.
+    pub fn list_child_workspaces(
+        &self,
+        parent: &str,
+        project: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<WorkspaceRow>, StoreError> {
+        self.query_all(
+            &format!(
+                "{SELECT_WORKSPACES} WHERE parent_workspace_id = ?1 AND (?2 IS NULL OR project_id = ?2) \
+                 AND (?3 OR archived = 0) ORDER BY created_at, id"
+            ),
+            params![parent, project, include_archived],
+            workspace_from_row,
+        )
+    }
+
+    /// The ids of the workspaces of other projects whose parent is a workspace of project `project`, oldest first: the
+    /// children that forgetting that project releases (decision 0202).
+    pub fn child_ids_outside_project(&self, project: &str) -> Result<Vec<String>, StoreError> {
+        self.query_all(
+            "SELECT id FROM workspaces WHERE project_id <> ?1 AND parent_workspace_id IN \
+             (SELECT id FROM workspaces WHERE project_id = ?1) ORDER BY created_at, id",
+            [project],
+            |row| row.get::<_, String>("id"),
+        )
+    }
+
     /// Sets a workspace's name, comment and generated-name flag in one write; a `None` comment clears it. Returns
     /// whether a row changed. A name another workspace of the project holds is `StoreError::Conflict`.
     pub fn update_workspace(
@@ -448,11 +486,17 @@ impl Store {
             .unwrap_or(false))
     }
 
-    /// Returns whether a row was removed.
+    /// Returns whether a row was removed. The workspaces linked to it lose their link, and its origin with it, in the
+    /// same transaction (decision 0202).
     pub fn delete_workspace(&self, id: &str) -> Result<bool, StoreError> {
-        let removed = self
-            .lock()
-            .execute("DELETE FROM workspaces WHERE id = ?1", [id])?;
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "UPDATE workspaces SET parent_origin = NULL WHERE parent_workspace_id = ?1",
+            [id],
+        )?;
+        let removed = transaction.execute("DELETE FROM workspaces WHERE id = ?1", [id])?;
+        transaction.commit()?;
         Ok(removed > 0)
     }
 

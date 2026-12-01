@@ -130,27 +130,31 @@ impl Workspaces {
             Some(selector) => Some(self.resolve_project(selector)?.id),
             None => None,
         };
-        let parent_id = match parent {
-            Some(selector) => Some(self.resolve_workspace(selector)?.id),
-            None => None,
-        };
-        let mut rows = Vec::new();
-        for row in self.store.list_workspaces(project_id.as_deref())? {
-            let archived = self
-                .store
-                .workspace_flags(&row.id)?
-                .is_some_and(|flags| flags.archived);
-            let is_child = match &parent_id {
-                Some(parent_id) => self
-                    .store
-                    .workspace_parent(&row.id)?
-                    .is_some_and(|link| &link.parent_id == parent_id),
-                None => true,
-            };
-            if (include_archived || !archived) && is_child {
-                rows.push(row);
+        let rows = match parent {
+            // The children of one workspace come from one query, which filters by project and archive too
+            // (decision 0202).
+            Some(selector) => {
+                let parent_id = self.resolve_workspace(selector)?.id;
+                self.store.list_child_workspaces(
+                    &parent_id,
+                    project_id.as_deref(),
+                    include_archived,
+                )?
             }
-        }
+            None => {
+                let mut rows = Vec::new();
+                for row in self.store.list_workspaces(project_id.as_deref())? {
+                    let archived = self
+                        .store
+                        .workspace_flags(&row.id)?
+                        .is_some_and(|flags| flags.archived);
+                    if include_archived || !archived {
+                        rows.push(row);
+                    }
+                }
+                rows
+            }
+        };
         self.workspaces_with_git_state(&rows)
     }
 
