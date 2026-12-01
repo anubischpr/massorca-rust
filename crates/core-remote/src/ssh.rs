@@ -7,7 +7,10 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::process::{self, CaptureError, StderrTo};
+use crate::ssh_askpass::{ENDPOINT_ENV, NONCE_ENV};
 use crate::ssh_program::resolve_ssh;
+use crate::ssh_prompt::PromptSetup;
+use crate::ssh_prompt_broker::{PromptBroker, PromptWiring};
 
 /// One remote command may run this long before its ssh process is stopped.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
@@ -58,6 +61,8 @@ pub struct SystemSsh {
     extra_args: Vec<String>,
     program: PathBuf,
     mode: SshMode,
+    /// Who answers this run's prompts. Used only by an interactive run (decision 0139).
+    prompts: Option<PromptSetup>,
 }
 
 /// Why a remote command could not complete.
@@ -87,6 +92,24 @@ impl SystemSsh {
             extra_args,
             program,
             mode: SshMode::Batch,
+            prompts: None,
+        })
+    }
+
+    /// The same host, reached through `program` rather than the resolved ssh. A stand-in ssh in tests uses it;
+    /// production code resolves the program with `new`.
+    pub fn with_program(
+        destination: &str,
+        extra_args: Vec<String>,
+        program: PathBuf,
+    ) -> Result<Self, SshError> {
+        check_destination(destination)?;
+        Ok(Self {
+            destination: destination.to_owned(),
+            extra_args,
+            program,
+            mode: SshMode::Batch,
+            prompts: None,
         })
     }
 
@@ -94,6 +117,14 @@ impl SystemSsh {
     #[must_use]
     pub fn with_mode(mut self, mode: SshMode) -> Self {
         self.mode = mode;
+        self
+    }
+
+    /// The same host, with `setup` answering its prompts. Only an interactive run uses it; `None` keeps the user's own
+    /// `SSH_ASKPASS`, if any, and lets ssh ask on the terminal.
+    #[must_use]
+    pub fn with_prompts(mut self, setup: Option<PromptSetup>) -> Self {
+        self.prompts = setup;
         self
     }
 
@@ -109,12 +140,22 @@ impl SystemSsh {
 
 impl RemoteShell for SystemSsh {
     fn run(&self, command: &str, stdin: Option<&[u8]>) -> Result<RemoteOutput, SshError> {
+        // The broker lives as long as this ssh run: its endpoint and nonce are gone when the run ends (decision 0139).
+        let broker = match (self.mode, &self.prompts) {
+            (SshMode::Interactive, Some(setup)) => {
+                Some(PromptBroker::start(setup).map_err(broker_failure)?)
+            }
+            _ => None,
+        };
         // An interactive ssh shares this console on Windows: a hidden one of its own would swallow its prompts.
         let (mut ssh_command, stderr_to) = match self.mode {
             SshMode::Batch => (massorca_process::command(&self.program), StderrTo::Capture),
             SshMode::Interactive => {
                 let mut ssh_command = massorca_process::command_sharing_console(&self.program);
-                interactive_prompt_wiring(&mut ssh_command);
+                interactive_prompt_wiring(
+                    &mut ssh_command,
+                    broker.as_ref().map(PromptBroker::wiring),
+                );
                 (ssh_command, StderrTo::Terminal)
             }
         };
@@ -140,11 +181,24 @@ impl RemoteShell for SystemSsh {
     }
 }
 
-/// The one seam where an interactive ssh's prompts are wired (decision 0137). Today it changes nothing: the user's own
-/// `SSH_ASKPASS` and `SSH_ASKPASS_REQUIRE`, if any, pass through, and OpenSSH asks on the terminal. A later askpass
-/// program MassOrca owns (REM-03) is set here; no secret is ever put on argv or into the environment.
-fn interactive_prompt_wiring(command: &mut std::process::Command) {
-    let _ = command;
+/// The one seam where an interactive ssh's prompts are wired (decisions 0137 and 0139). With no broker, nothing changes:
+/// the user's own `SSH_ASKPASS` and `SSH_ASKPASS_REQUIRE`, if any, pass through, and OpenSSH asks on the terminal. With
+/// a broker, ssh runs the `massorca` helper as its askpass program, forced on, and the helper finds the run's endpoint
+/// and nonce in the environment. The nonce is an environment value only: never an argument, never logged.
+fn interactive_prompt_wiring(command: &mut std::process::Command, wiring: Option<&PromptWiring>) {
+    let Some(wiring) = wiring else {
+        return;
+    };
+    command
+        .env("SSH_ASKPASS", &wiring.helper)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env(ENDPOINT_ENV, &wiring.endpoint)
+        .env(NONCE_ENV, wiring.nonce.as_str());
+}
+
+/// Why a broker could not be started, as the run's error. Its text names no secret.
+fn broker_failure(error: crate::ssh_askpass::AskpassError) -> SshError {
+    SshError::Spawn(io::Error::other(error.to_string()))
 }
 
 /// The arguments of `ssh -W <forward> <destination>`, OpenSSH's stdio forward, which a client dials a paired host
@@ -281,6 +335,7 @@ mod tests {
             extra_args: vec!["-p".to_owned(), "2222".to_owned()],
             program: PathBuf::from("ssh"),
             mode: SshMode::Batch,
+            prompts: None,
         };
         assert_eq!(
             ssh.arguments("uname -sm"),
@@ -305,6 +360,7 @@ mod tests {
             extra_args: vec!["-p".to_owned(), "2222".to_owned()],
             program: PathBuf::from("ssh"),
             mode: SshMode::Batch,
+            prompts: None,
         }
         .with_mode(SshMode::Interactive);
         assert_eq!(
@@ -435,6 +491,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn with_no_broker_the_environment_is_left_as_the_user_has_it() {
+        let mut command = massorca_process::command("ssh");
+        interactive_prompt_wiring(&mut command, None);
+        assert!(
+            command.get_envs().next().is_none(),
+            "nothing is set, so the user's own SSH_ASKPASS passes through"
+        );
+    }
+
+    #[test]
+    fn with_a_broker_ssh_runs_the_helper_forced_on_and_the_nonce_is_never_an_argument() {
+        let wiring = PromptWiring {
+            helper: PathBuf::from("/opt/massorca/bin/massorca"),
+            endpoint: "/tmp/massorca-askpass-0123/prompt.sock".to_owned(),
+            nonce: zeroize::Zeroizing::new("0123456789abcdef0123456789abcdef".to_owned()),
+        };
+        let mut command = massorca_process::command("ssh");
+        interactive_prompt_wiring(&mut command, Some(&wiring));
+        let envs: std::collections::HashMap<String, String> = command
+            .get_envs()
+            .filter_map(|(name, value)| {
+                Some((
+                    name.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        let value = |name: &str| envs.get(name).map(String::as_str).map(str::to_owned);
+        assert_eq!(
+            value("SSH_ASKPASS").as_deref(),
+            Some("/opt/massorca/bin/massorca")
+        );
+        assert_eq!(value("SSH_ASKPASS_REQUIRE").as_deref(), Some("force"));
+        assert_eq!(value(ENDPOINT_ENV), Some(wiring.endpoint.clone()));
+        assert_eq!(value(NONCE_ENV).as_deref(), Some(wiring.nonce.as_str()));
+        assert!(
+            command.get_args().next().is_none(),
+            "the nonce is an environment value, never an argument"
+        );
+    }
+
     #[cfg(unix)]
     mod with_fake_ssh {
         use super::*;
@@ -464,6 +562,7 @@ cat
                 extra_args: Vec::new(),
                 program: fake_ssh(dir),
                 mode: SshMode::Batch,
+                prompts: None,
             }
         }
 
