@@ -1,6 +1,7 @@
-//! Paints the reasoning track from its own bounds: the halo, the brand fill, the top effects, the stops
-//! and the thumb. Layout rounds every child to whole device pixels, so a thumb laid out as a child can land
-//! off the track's axis at 125 or 150 percent; placing each one from the track's bounds keeps them on it.
+//! Paints the reasoning track from its own bounds: the halo, the brand fill and the shimmer band below the
+//! particles, and the stops and the thumb above them. Layout rounds every child to whole device pixels, so
+//! a thumb laid out as a child can land off the track's axis at 125 or 150 percent; placing each one from
+//! the track's bounds keeps them on it.
 
 #[cfg(test)]
 use std::cell::{Cell, RefCell};
@@ -51,6 +52,7 @@ pub(super) struct TrackPaint {
     pub stop_on: Hsla,
     pub stop_off: Hsla,
     pub thumb_shadows: Vec<BoxShadow>,
+    /// Seconds on the effects clock, frozen under reduced motion.
     pub elapsed: f32,
     pub reduced: bool,
     /// How far the top effects have faded in, 0 to 1.
@@ -89,8 +91,9 @@ impl Frame {
     }
 }
 
-/// Paints the track into `bounds`, the rectangle the track itself was laid out in.
-pub(super) fn paint_track(bounds: Bounds<Pixels>, paint: &TrackPaint, window: &mut Window) {
+/// Paints the track's back layer into `bounds`: the halo at the top level, the brand fill, then the
+/// shimmer band over it. The particles are drawn over this layer, and the front layer over them.
+pub(super) fn paint_track_base(bounds: Bounds<Pixels>, paint: &TrackPaint, window: &mut Window) {
     let frame = Frame::of(bounds);
     #[cfg(test)]
     PAINTED_HALO_RINGS.with(|cell| cell.set(if paint.top { effects::HALO_RINGS } else { 0 }));
@@ -107,6 +110,11 @@ pub(super) fn paint_track(bounds: Bounds<Pixels>, paint: &TrackPaint, window: &m
             window,
         );
     }
+}
+
+/// Paints the track's front layer into `bounds`: the stops, then the thumb.
+pub(super) fn paint_track_front(bounds: Bounds<Pixels>, paint: &TrackPaint, window: &mut Window) {
+    let frame = Frame::of(bounds);
     paint_stops(frame, paint, window);
     paint_thumb(frame, paint, window);
 }

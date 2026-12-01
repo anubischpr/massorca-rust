@@ -4,6 +4,7 @@
 
 mod brand;
 pub(super) mod effects;
+mod effect_sprites;
 mod stops;
 mod track_paint;
 
@@ -18,6 +19,7 @@ use gpui::{
 };
 
 pub use brand::{AgentBrand, BrandColours, brand_colours, name_colour};
+use effects::TrackSpan;
 use stops::{STOP_INSET, Slide, nearest_stop, stop_fraction, value_text};
 pub use stops::{has_slider, is_top_level};
 use track_paint::TrackPaint;
@@ -29,6 +31,9 @@ use crate::key_table::{self, KeyGroup};
 use crate::theme::{ActiveTheme, TextStyled, box_shadows};
 use crate::tokens::Color;
 use crate::tokens::{RADIUS_FULL, SIZE_REASONING_SLIDER_TRACK, TYPE_BODY, TYPE_BODY_STRONG};
+
+/// The track's height before its first paint measures it: the picker's column leaves this much for it.
+const EFFECTS_TRACK_HEIGHT: f32 = 220.0;
 
 /// The key context of the slider. Its keys are bound here, so they win over the picker's list keys.
 pub const KEY_CONTEXT: &str = "ReasoningSlider";
@@ -66,7 +71,8 @@ pub struct ReasoningSlider {
     /// The level the thumb and fill are moving from, and how far the move has got (0 to 1).
     pub moving_from: Option<usize>,
     pub progress: f32,
-    /// How far the top effects have faded in (0 to 1): particles, shimmer, thumb rings and sparkle.
+    /// How far the top effects have faded in (0 to 1): the band, the particles, the thumb rings and the
+    /// sparkle.
     pub effects_fade: f32,
     /// How far the halo has faded in (0 to 1), over a longer fade than the effects.
     pub halo_fade: f32,
@@ -129,6 +135,18 @@ fn pick_at(
     }
 }
 
+impl ReasoningSlider {
+    /// The track's width and straight part, from its last paint. Before the first paint the picker's
+    /// own height stands in, and the next draw measures the track.
+    fn track_span(&self) -> TrackSpan {
+        let (width, height) = self.track.get().map_or(
+            (SIZE_REASONING_SLIDER_TRACK, EFFECTS_TRACK_HEIGHT),
+            |bounds| (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+        );
+        TrackSpan::new(width, height)
+    }
+}
+
 impl RenderOnce for ReasoningSlider {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
@@ -155,7 +173,7 @@ impl RenderOnce for ReasoningSlider {
         if top {
             thumb_shadows.extend(top_rings(self.brand.second, self.effects_fade));
         }
-        let paint = TrackPaint {
+        let paint = Rc::new(TrackPaint {
             fraction,
             count,
             selected,
@@ -171,21 +189,34 @@ impl RenderOnce for ReasoningSlider {
             reduced: self.reduced,
             effects_fade: self.effects_fade,
             halo_fade: self.halo_fade,
-        };
+        });
         // The fill, stops and thumb are painted from the track's own bounds, not laid out as children.
+        // The particles sit between the two canvases: over the fill and band, under the stops and thumb.
+        let back = canvas(
+            |_, _, _| {},
+            {
+                let paint = Rc::clone(&paint);
+                move |bounds, _, window, _| track_paint::paint_track_base(bounds, &paint, window)
+            },
+        )
+        .size_full();
+        let front = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| track_paint::paint_track_front(bounds, &paint, window),
+        )
+        .size_full();
+        let top_layer = top.then(|| {
+            effect_sprites::top_effects(self.track_span(), self.effects_fade, self.reduced)
+        });
         let painted = div()
             .debug_selector(|| "reasoning-paint".to_owned())
             .absolute()
             .top_0()
             .left_0()
             .size_full()
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| track_paint::paint_track(bounds, &paint, window),
-                )
-                .size_full(),
-            );
+            .child(back)
+            .children(top_layer)
+            .child(front);
 
         let track = div()
             .id(self.id.clone())

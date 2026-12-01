@@ -1,7 +1,8 @@
-//! The reasoning slider's effects: the particles and the shimmer band that rise inside the track at the
-//! top level, the rule that decides when a frame is requested, and the bounded move of the thumb and
-//! the fill to a new stop. Nothing loops below the top level, and nothing loops while the popover is
-//! closed.
+//! The reasoning slider's effects: the particles' timing and geometry, the shimmer band that climbs the
+//! fill, the rule that decides when a frame is requested, and the bounded move of the thumb and the fill
+//! to a new stop. The particles are sprites the window moves between frames (`effect_sprites.rs`); the
+//! band is still drawn row by row. Nothing loops below the top level, and nothing loops while the popover
+//! is closed.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -9,7 +10,7 @@ use std::f32::consts::TAU;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use gpui::{Bounds, Corners, Pixels, Window, fill, hsla, point, px, size};
+use gpui::{Bounds, Pixels, Window, fill, hsla, point, px, size};
 
 use crate::tokens::{
     DURATION_MODERATE, DURATION_SLIDER_MOVE, DURATION_SLIDER_SHIMMER, DURATION_SLOW,
@@ -18,41 +19,72 @@ use crate::tokens::{
 /// The shimmer band's peak opacity: 55 percent white at its middle.
 const SHIMMER_ALPHA: f32 = 0.55;
 
+/// The height of the shimmer band that climbs the fill, in px.
+const SHIMMER_BAND: f32 = 46.0;
+
+/// How many particles rise inside the track at the top level.
+const PARTICLE_COUNT: usize = 46;
+
+/// The particles' horizontal span inside the 28 px track, in px.
+const PARTICLE_LANE: (f32, f32) = (3.0, 25.0);
+
+/// The largest particle radius, in px. Each particle's sprite box is sized for it.
+pub const PARTICLE_MAX_RADIUS: f32 = 2.0;
+
+/// How far below the straight part a particle may start, in px. The starts spread the particles out.
+const PARTICLE_DEPTH: f32 = 12.0;
+
 thread_local! {
     /// Frames the picker has asked for, counted in tests so they can check that a closed picker asks for none.
     #[cfg(test)]
     pub static FRAME_REQUESTS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// How many particles rise inside the fill at the top level.
-pub const PARTICLE_COUNT: usize = 46;
+/// The track's width and its straight part: the height between the two rounded ends, which the top
+/// effects stay inside. Both in px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackSpan {
+    pub width: f32,
+    pub straight: f32,
+}
 
-/// The height of the shimmer band that climbs the fill, in px.
-pub const SHIMMER_BAND: f32 = 46.0;
+impl TrackSpan {
+    pub fn new(width: f32, height: f32) -> Self {
+        Self {
+            width,
+            straight: (height - width).max(0.0),
+        }
+    }
 
-/// The particles' horizontal span inside the 28 px track, in px.
-const PARTICLE_LANE: (f32, f32) = (3.0, 25.0);
+    /// The radius of each rounded end: half the width.
+    pub fn cap(&self) -> f32 {
+        self.width / 2.0
+    }
+}
 
-/// One particle inside the fill.
+/// One particle inside the track.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Particle {
-    /// Its place across the fill, in px from the fill's left edge.
+    /// Its place across the track, in px from the track's left edge.
     pub x: f32,
-    /// Its starting height as a fraction of the fill's height.
+    /// Its start, as a fraction of `PARTICLE_DEPTH` below the straight part.
     pub start: f32,
     /// Its radius, in px.
     pub radius: f32,
     /// How fast it rises, in px per second.
     pub rise: f32,
-    /// How fast it twinkles, in radians per second.
-    pub twinkle: f32,
-    /// Where its twinkle starts, in radians.
+    /// Where its brightness sits in the sine, in radians.
     pub phase: f32,
 }
 
 /// The particles, the same on every build: a fixed-seed generator spreads them over the ranges the
-/// spec gives (radius 0.7 to 2 px, rise 4 to 14 px a second, a twinkle cycle of 2.6 to 7.9 s).
-pub fn particles() -> Vec<Particle> {
+/// spec gives (radius 0.7 to 2 px, rise 4 to 14 px a second). Built once.
+pub fn particles() -> &'static [Particle] {
+    static PARTICLES: OnceLock<Vec<Particle>> = OnceLock::new();
+    PARTICLES.get_or_init(generate_particles)
+}
+
+fn generate_particles() -> Vec<Particle> {
     let mut seed: u32 = 0x9E37_79B9;
     let mut unit = move || {
         seed ^= seed << 13;
@@ -67,21 +99,44 @@ pub fn particles() -> Vec<Particle> {
             start: unit(),
             radius: 0.7 + 1.3 * unit(),
             rise: 4.0 + 10.0 * unit(),
-            twinkle: 0.8 + 1.6 * unit(),
             phase: TAU * unit(),
         })
         .collect()
 }
 
-/// The particle's height in px from the bottom of a fill `fill` px tall, `elapsed` seconds in. It rises
-/// and re-enters at the bottom when it leaves the top.
-pub fn particle_offset(particle: &Particle, fill: f32, elapsed: f32) -> f32 {
-    (particle.start * fill + particle.rise * elapsed).rem_euclid(fill.max(f32::EPSILON))
+/// The particle's brightness, 35 to 100 percent. It is fixed rather than twinkling: a sprite moves on
+/// one period, and its rise takes that period, so its brightness cannot pulse on its own rhythm.
+pub fn particle_brightness(particle: &Particle) -> f32 {
+    0.35 + 0.65 * (0.5 + 0.5 * particle.phase.sin())
 }
 
-/// The particle's opacity: it twinkles between 35 and 100 percent.
-pub fn particle_alpha(particle: &Particle, elapsed: f32) -> f32 {
-    0.35 + 0.65 * (0.5 + 0.5 * (particle.twinkle * elapsed + particle.phase).sin())
+/// How far a particle rises in one pass, in px: from below the straight part to above it.
+pub fn particle_travel(span: TrackSpan) -> f32 {
+    span.straight + PARTICLE_DEPTH + 2.0 * PARTICLE_MAX_RADIUS + 2.0
+}
+
+/// The seconds one pass of a particle takes at its own rise.
+pub fn particle_period(particle: &Particle, span: TrackSpan) -> f32 {
+    particle_travel(span) / particle.rise
+}
+
+/// Where a particle starts its pass, in px from the top of the straight part: just below it.
+pub fn particle_start(particle: &Particle, span: TrackSpan) -> f32 {
+    span.straight + particle.start * PARTICLE_DEPTH
+}
+
+/// A particle under reduced motion: spread over the whole track, where the frame at elapsed 0 drew it.
+pub fn particle_held_top(particle: &Particle, span: TrackSpan) -> f32 {
+    let height = span.straight + 2.0 * span.cap();
+    (height - particle.start * height - span.cap()) - particle.radius
+}
+
+/// A particle's top edge, `elapsed` seconds into its pass, in px from the top of the straight part.
+/// The sprite follows this motion, so the tests check its start and its end.
+#[cfg(test)]
+pub fn particle_top(particle: &Particle, span: TrackSpan, elapsed: f32) -> f32 {
+    let phase = (elapsed / particle_period(particle, span)).rem_euclid(1.0);
+    particle_start(particle, span) - phase * particle_travel(span)
 }
 
 /// The shimmer's period, `duration.slider-shimmer`, in seconds.
@@ -101,8 +156,8 @@ pub fn held_shimmer_offset(fill: f32) -> f32 {
     fill - SHIMMER_BAND
 }
 
-/// Whether the top effects request frames: only while the popover is open, the top level is selected
-/// and motion is not reduced.
+/// Whether the top effects request frames: only while the popover is open on the top level and motion
+/// is not reduced.
 pub fn effect_frames(open: bool, top: bool, reduced: bool) -> bool {
     open && top && !reduced
 }
@@ -239,29 +294,6 @@ impl Pill {
         let half = (radius * radius - depth * depth).max(0.0).sqrt();
         (self.width / 2.0 - half, self.width / 2.0 + half)
     }
-
-    /// The centre of a disc of radius `r` at (`x`, `y`), moved the least it takes to lie wholly inside.
-    pub fn inset_centre(&self, x: f32, y: f32, r: f32) -> (f32, f32) {
-        let radius = self.radius();
-        let cap = if y < radius {
-            radius
-        } else if y > self.height - radius {
-            self.height - radius
-        } else {
-            return (x.max(r).min(self.width - r), y);
-        };
-        let (dx, dy) = (x - self.width / 2.0, y - cap);
-        let limit = (radius - r).max(0.0);
-        let distance = (dx * dx + dy * dy).sqrt();
-        if distance <= limit {
-            (x, y)
-        } else {
-            (
-                self.width / 2.0 + dx * limit / distance,
-                cap + dy * limit / distance,
-            )
-        }
-    }
 }
 
 /// One device pixel row of the shimmer band, from `top` to `bottom` px down the track, between `left`
@@ -317,15 +349,9 @@ fn band_alpha(y: f32, band_top: f32) -> f32 {
     }
 }
 
-/// The particle's centre at `elapsed`, pulled inside the rounded ends where it would cross them.
-pub fn particle_centre(pill: Pill, particle: &Particle, elapsed: f32) -> (f32, f32) {
-    let y = pill.height - particle_offset(particle, pill.height, elapsed);
-    pill.inset_centre(particle.x, y, particle.radius)
-}
-
-/// Paints the top level's shimmer band and particles inside the rounded track `track`. Every row and
-/// particle stays inside the outline, so no square corner shows at any frame. Under reduced motion the
-/// clock is frozen at 0 and the band rests at the top of the track, so the frame holds still.
+/// Paints the top level's shimmer band inside the rounded track `track`. Every row stays inside the
+/// outline, so no square corner shows at any frame. Under reduced motion the clock is frozen at 0 and the
+/// band rests at the top of the track, so the frame holds still.
 pub fn paint_top(
     track: Bounds<Pixels>,
     elapsed: f32,
@@ -348,18 +374,6 @@ pub fn paint_top(
         );
         window.paint_quad(fill(at, hsla(0.0, 0.0, 1.0, stripe.alpha * fade)));
     }
-    for particle in particles() {
-        let (x, y) = particle_centre(pill, &particle, elapsed);
-        let radius = particle.radius;
-        let at = Bounds::new(
-            point(origin.x + px(x - radius), origin.y + px(y - radius)),
-            size(px(2.0 * radius), px(2.0 * radius)),
-        );
-        let alpha = particle_alpha(&particle, elapsed) * fade;
-        window.paint_quad(
-            fill(at, hsla(0.0, 0.0, 1.0, alpha)).corner_radii(Corners::all(px(radius))),
-        );
-    }
 }
 
 #[cfg(test)]
@@ -374,8 +388,8 @@ mod tests {
         }
     }
 
-    fn distance(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-        ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt()
+    fn span() -> TrackSpan {
+        TrackSpan::new(28.0, 220.0)
     }
 
     #[test]
@@ -452,34 +466,15 @@ mod tests {
     }
 
     #[test]
-    fn a_particle_at_a_rounded_end_is_pulled_inside_the_track() {
-        let pill = outline();
-        let radius = pill.radius();
-        for step in 0..200 {
-            let elapsed = step as f32 * 0.07;
-            for particle in particles() {
-                let (x, y) = particle_centre(pill, &particle, elapsed);
-                let r = particle.radius;
-                let inside = if y < radius {
-                    distance(x, y, radius, radius) <= radius - r + 1e-3
-                } else if y > pill.height - radius {
-                    distance(x, y, radius, pill.height - radius) <= radius - r + 1e-3
-                } else {
-                    x >= r - 1e-3 && x <= pill.width - r + 1e-3
-                };
-                assert!(
-                    inside,
-                    "a particle at ({x}, {y}) of radius {r} crosses the rounded end at {elapsed} s"
-                );
-            }
-        }
+    fn the_particles_are_the_same_on_every_build() {
+        assert_eq!(particles(), particles());
     }
 
     #[test]
     fn the_top_level_has_46_particles_in_the_spec_ranges() {
         let particles = particles();
         assert_eq!(particles.len(), PARTICLE_COUNT);
-        for particle in &particles {
+        for particle in particles {
             assert!(
                 (0.7..=2.0).contains(&particle.radius),
                 "radius {}",
@@ -490,53 +485,39 @@ mod tests {
                 "rise {}",
                 particle.rise
             );
-            let cycle = TAU / particle.twinkle;
-            assert!((2.6..=7.9).contains(&cycle), "cycle {cycle}");
             assert!((3.0..=25.0).contains(&particle.x), "x {}", particle.x);
         }
     }
 
     #[test]
-    fn the_particles_are_the_same_on_every_build() {
-        assert_eq!(particles(), particles());
+    fn a_particle_is_between_35_and_100_percent_bright() {
+        for particle in particles() {
+            let brightness = particle_brightness(particle);
+            assert!((0.35..=1.0).contains(&brightness), "brightness {brightness}");
+        }
     }
 
     #[test]
-    fn a_particle_rises_and_re_enters_at_the_bottom() {
-        let particle = Particle {
-            x: 10.0,
-            start: 0.0,
-            radius: 1.0,
-            rise: 10.0,
-            twinkle: 1.0,
-            phase: 0.0,
-        };
-        assert_eq!(particle_offset(&particle, 100.0, 0.0), 0.0);
-        assert_eq!(particle_offset(&particle, 100.0, 3.0), 30.0);
-        assert_eq!(
-            particle_offset(&particle, 100.0, 10.5),
-            5.0,
-            "it leaves the top and comes back at the bottom"
-        );
+    fn each_particle_enters_below_and_leaves_above_the_straight_part() {
+        for particle in particles() {
+            let entering = particle_top(particle, span(), 0.0);
+            assert!(entering >= span().straight, "x {}", particle.x);
+            let leaving = particle_top(particle, span(), particle_period(particle, span()) - 1e-3)
+                + 2.0 * particle.radius;
+            assert!(leaving <= 0.0, "x {}", particle.x);
+        }
     }
 
     #[test]
-    fn a_particle_twinkles_between_35_and_100_percent() {
-        let particle = Particle {
-            x: 10.0,
-            start: 0.0,
-            radius: 1.0,
-            rise: 4.0,
-            twinkle: 1.0,
-            phase: 0.0,
-        };
-        let alphas: Vec<f32> = (0..200)
-            .map(|step| particle_alpha(&particle, step as f32 * 0.05))
-            .collect();
-        let low = alphas.iter().copied().fold(f32::MAX, f32::min);
-        let high = alphas.iter().copied().fold(f32::MIN, f32::max);
-        assert!((low - 0.35).abs() < 0.01, "low {low}");
-        assert!((high - 1.0).abs() < 0.01, "high {high}");
+    fn reduced_motion_holds_the_particles_across_the_track() {
+        for particle in particles() {
+            let top = particle_held_top(particle, span());
+            assert!(
+                top >= -span().cap() - particle.radius && top <= span().straight + span().cap(),
+                "x {} rests at {top}",
+                particle.x
+            );
+        }
     }
 
     #[test]

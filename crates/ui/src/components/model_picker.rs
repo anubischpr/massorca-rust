@@ -921,6 +921,23 @@ mod tests {
     }
 
     #[gpui::test]
+    fn only_the_top_level_draws_the_shimmer_and_particles(cx: &mut TestAppContext) {
+        let (picker, cx) = picker_in(cx);
+        open_and_draw(&picker, cx);
+        assert!(
+            cx.debug_bounds("reasoning-effects").is_none(),
+            "Medium is not the top level, so nothing shimmers"
+        );
+        click(cx, "reasoning-level-3");
+        assert!(
+            cx.debug_bounds("reasoning-effects").is_some(),
+            "Max draws its band and particles"
+        );
+        click(cx, "reasoning-level-0");
+        assert!(cx.debug_bounds("reasoning-effects").is_none());
+    }
+
+    #[gpui::test]
     fn the_top_effects_start_their_fade_when_the_top_level_is_shown(cx: &mut TestAppContext) {
         let (picker, cx) = picker_in(cx);
         open_and_draw(&picker, cx);
@@ -987,7 +1004,10 @@ mod tests {
         FRAME_REQUESTS.with(|count| count.set(0));
         picker.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
-        assert!(frames() > 0, "the fade-in still asks for frames until it ends");
+        assert!(
+            frames() > 0,
+            "the fade-in still asks for frames until it ends"
+        );
     }
 
     #[gpui::test]
