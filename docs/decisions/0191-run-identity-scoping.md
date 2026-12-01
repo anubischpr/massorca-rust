@@ -191,6 +191,9 @@ Named gaps, each a follow-up row:
   project's `source_project` to another project and then `team.delegate`, which made the child's worktree there
   before the core refused the spawn. These methods are now checked by their handlers where the change takes effect
   (D4), and `team.delegate` checks a writing child's place before the child is stored or anything is made.
+- G-j (open) `team.delegate` from a bot run into another team is refused with `permission.run_scope`, but the message
+  says to leave out `team` or post in the other team's room, with no `ask the owner` way out (D5). The test
+  `a_bot_run_is_refused_into_another_team` in `crates/cli/tests/run_scope_live/teams.rs` stays `#[ignore]` until it does.
 
 ## Consequences
 
@@ -198,3 +201,26 @@ Named gaps, each a follow-up row:
   message says the run has ended and to run the command from the owner's own terminal.
 - The checks resolve the target's project only for a Run principal, so owner connections pay nothing. Each local
   handshake checks its `hello.auth` on the blocking pool.
+
+## Evidence
+
+`crates/cli/tests/run_scope_live.rs` runs these cases through the real `massorca` and service on a temporary home, with the
+fake agent as the run. Each run's session and token are read from its own terminal screen (`FAKE_AGENT_SHOW_ENV`), and each
+`massorca` call carries them as the run's agent would. Run them with `cargo test -p massorca-cli --test run_scope_live`.
+
+- D4, in scope: `agents::a_run_starts_a_child_of_another_kind_in_its_project_and_waits_for_its_result`, and
+  `agents::a_run_starts_a_child_of_another_kind_with_a_model_and_an_effort_in_its_project`, which uses `agent start`
+  because `agent delegate` takes no model or effort here.
+- D4, outside the project: `agents::a_run_cannot_start_a_session_in_another_project_and_the_refusal_says_what_to_do`,
+  `automations::a_run_runs_an_automation_of_its_own_project_and_is_refused_for_another`, and
+  `orchestration::a_coordinator_run_binds_its_own_terminal_to_a_run_and_not_another_projects`.
+- D4, teams: `teams::a_bot_run_delegates_within_its_team` and
+  `teams::a_coordinator_run_manages_its_own_teams_board_task_that_never_started`. The refusal into another team is ignored
+  until G-j is fixed.
+- D6: `agents::a_run_cannot_pass_launch_arguments_of_its_own` and
+  `agents::a_run_cannot_redirect_its_home_but_a_harmless_variable_reaches_its_child`.
+- D2: `agents::a_stale_run_token_fails_the_handshake_once_the_run_has_ended`.
+- The owner keeps access: `agents::the_owner_keeps_the_commands_a_run_is_refused`, and the owner halves of the automation,
+  orchestration and team cases.
+- Child sessions from a mention: `mentions::a_mention_starts_nothing_and_the_parent_run_starts_the_child_with_massorca`. The
+  sentence names `@fakeb`, a fake kind; the run then starts `fakeb` with `agent delegate`.
