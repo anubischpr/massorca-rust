@@ -273,7 +273,10 @@ mod tests {
                 255,
                 "ssh: connect to host vps.example.ts.net port 22: Connection refused",
             ),
-            ssh_failed(1, "deploy@vps.example.ts.net: Permission denied (publickey)."),
+            ssh_failed(
+                1,
+                "deploy@vps.example.ts.net: Permission denied (publickey).",
+            ),
         ] {
             assert_eq!(error.code, "host.unreachable");
             assert_eq!(error.exit_code, exit::UNAVAILABLE);

@@ -101,7 +101,7 @@ fn remote_command(args: &[String]) -> ExitCode {
 /// A logged-in run of `command`.
 fn answer(command: &str) -> ExitCode {
     if command == "uname -sm" {
-        println!("Darwin arm64");
+        let _ = writeln!(io::stdout().lock(), "Darwin arm64");
         return ExitCode::SUCCESS;
     }
     refused("fake ssh: no such remote command")

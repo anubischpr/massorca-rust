@@ -119,13 +119,11 @@ impl RemoteShell for SystemSsh {
             }
         };
         ssh_command.args(self.arguments(command));
-        let captured =
-            process::run_captured_with(ssh_command, stdin, COMMAND_TIMEOUT, stderr_to).map_err(
-                |err| match err {
-                    CaptureError::Spawn(err) | CaptureError::Wait(err) => SshError::Spawn(err),
-                    CaptureError::TimedOut => SshError::TimedOut(COMMAND_TIMEOUT),
-                },
-            )?;
+        let captured = process::run_captured_with(ssh_command, stdin, COMMAND_TIMEOUT, stderr_to)
+            .map_err(|err| match err {
+            CaptureError::Spawn(err) | CaptureError::Wait(err) => SshError::Spawn(err),
+            CaptureError::TimedOut => SshError::TimedOut(COMMAND_TIMEOUT),
+        })?;
         let status = captured.status.code().unwrap_or(-1);
         if status == SSH_OWN_FAILURE {
             let stderr = match self.mode {
@@ -480,9 +478,13 @@ cat
                 }
                 other => panic!("expected an ssh failure, got {other:?}"),
             }
-            let output = ssh.run("cat > file", Some(b"x")).expect("the fake ssh runs");
+            let output = ssh
+                .run("cat > file", Some(b"x"))
+                .expect("the fake ssh runs");
             assert!(
-                output.stdout.starts_with(b"args: [-o] [ConnectTimeout=15] [--] [vps]"),
+                output
+                    .stdout
+                    .starts_with(b"args: [-o] [ConnectTimeout=15] [--] [vps]"),
                 "{}",
                 String::from_utf8_lossy(&output.stdout)
             );
