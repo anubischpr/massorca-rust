@@ -91,7 +91,12 @@ async fn start(ctx: RequestCtx, params: AgentChatStartParams) -> Result<AgentSes
         }
     }
     let grant = secret_grant(&ctx);
-    let session = on_agents(&ctx, move |agents| agents.start_chat_session(start, grant)).await?;
+    let session = on_agents(&ctx, move |agents| {
+        // A run never picks a bypass mode itself; where it starts is checked by the agents core (decision 0191).
+        agents.refuse_requested_bypass(&start.kind, start.permission_mode.as_deref())?;
+        agents.start_chat_session(start, grant)
+    })
+    .await?;
     Ok(for_caller(&ctx, session))
 }
 

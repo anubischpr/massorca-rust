@@ -27,7 +27,7 @@ use crate::error::ServiceError;
 use crate::features::sees_account_details;
 use crate::features::workspace_domain::{blocking, shared};
 use crate::owner::Owner;
-use crate::permission::{Permission, Principal, authorize};
+use crate::permission::{Permission, Principal, authorize, require_run_scope};
 use crate::registry::RegistrationHandle;
 
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
@@ -97,10 +97,17 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
     ])
 }
 
+/// Whether `principal` may open a terminal in `workspace` of `project`: an agent run only in its scope (decision 0191).
+/// The run guard checked the selector already; this checks the workspace the handler resolved.
+fn terminal_scope(principal: &Principal, workspace: &str, project: &str) -> Result<(), ErrorBody> {
+    require_run_scope(principal, terminals::CREATE, Some(workspace), Some(project))
+}
+
 async fn create(ctx: RequestCtx, params: TerminalCreateParams) -> Result<Terminal, ErrorBody> {
     let domain = shared(&ctx);
     let selector = params.workspace;
     let workspace = blocking(move || domain.show_workspace(&selector)).await?;
+    terminal_scope(&ctx.principal, &workspace.id, &workspace.project_id)?;
     // Its removal stops the terminals it finds, so none may start once it has begun.
     if workspace.state == WorkspaceState::Removing {
         return Err(ErrorBody::new(
@@ -375,7 +382,25 @@ mod tests {
 
     use massorca_protocol::methods::terminals::MAX_WAIT_MS;
 
-    use super::wait_timeout;
+    use super::{terminal_scope, wait_timeout};
+    use crate::permission::Principal;
+    use crate::permission::tests::{contained_run_principal, run_principal};
+
+    #[test]
+    fn a_run_opens_terminals_only_in_its_scope() {
+        assert!(terminal_scope(&run_principal(), "ws-9", "proj-1").is_ok());
+        let refused = terminal_scope(&run_principal(), "ws-2", "proj-2").unwrap_err();
+        assert_eq!(refused.code, massorca_protocol::codes::PERMISSION_RUN_SCOPE);
+        assert!(
+            refused.message.starts_with("terminal.create"),
+            "{}",
+            refused.message
+        );
+        // A conversation or team-folder run only in its own workspace.
+        assert!(terminal_scope(&contained_run_principal(), "ws-1", "proj-1").is_ok());
+        assert!(terminal_scope(&contained_run_principal(), "ws-9", "proj-1").is_err());
+        assert!(terminal_scope(&Principal::Owner, "ws-2", "proj-2").is_ok());
+    }
 
     #[test]
     fn a_wait_call_is_capped_at_the_service_cap_and_defaults_to_it() {
