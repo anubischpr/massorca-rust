@@ -92,6 +92,19 @@ pub(super) fn identity_of(path: &Path) -> Option<Identity> {
     }
 }
 
+/// A fresh name for a folder moved aside before its removal: `.<name>.removing-<pid>-<nanos>`.
+pub(super) fn tombstone_name(name: &str) -> String {
+    format!(".{name}.removing-{}-{}", process::id(), now_nanos())
+}
+
+/// Whether `tombstone` is a name a folder moved aside for the skill `name` could have taken.
+pub(super) fn tombstone_is_of(name: &str, tombstone: &str) -> bool {
+    tombstone
+        .strip_prefix(&format!(".{name}.removing-"))
+        .and_then(staging_stamp)
+        .is_some()
+}
+
 /// A digest of a skill folder: every directory and file, by its path and bytes. Two folders with the same digest hold the
 /// same skill.
 pub(super) fn tree_digest(root: &Path) -> Result<String, PlacementError> {
@@ -277,18 +290,22 @@ fn io_at(message: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Placem
 /// `.<name>.placing-<pid>-<nanos>` go, and only once older than `STALE_STAGING`, so another process's copy in progress,
 /// a link and a folder the user made are never touched.
 pub(super) fn sweep_staging(folder: &Path, name: &str) {
-    let prefix = format!(".{name}.placing-");
+    let prefixes = [
+        format!(".{name}.placing-"),
+        format!(".{name}.removing-"),
+    ];
     let now = now_nanos();
     let Ok(entries) = fs::read_dir(folder) else {
         return;
     };
     for entry in entries.flatten() {
         let file_name = entry.file_name();
-        let Some(stamp) = file_name
-            .to_str()
-            .and_then(|text| text.strip_prefix(&prefix))
-            .and_then(staging_stamp)
-        else {
+        let Some(stamp) = file_name.to_str().and_then(|text| {
+            prefixes
+                .iter()
+                .find_map(|prefix| text.strip_prefix(prefix.as_str()))
+                .and_then(staging_stamp)
+        }) else {
             continue;
         };
         // A stamp ahead of the clock counts as young.

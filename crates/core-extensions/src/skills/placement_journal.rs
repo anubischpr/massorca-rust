@@ -23,7 +23,8 @@ use super::placement_lock::Caller;
 use super::placement_model::{ManagedSkill, PlacementScope, PlacementStore};
 use super::placement_record;
 use super::placement_tree::{
-    Identity, identity_of, is_link, is_plain_folder, staging_is_of, tree_digest,
+    Identity, identity_of, is_link, is_plain_folder, staging_is_of, tombstone_is_of,
+    tombstone_name, tree_digest,
 };
 use crate::lockfile::write_atomic;
 
@@ -80,6 +81,20 @@ impl Placing {
     }
 }
 
+/// A folder moved aside before its removal: recorded before the rename, deleted after it, so a crash in between is finished
+/// by recovery.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Tombstone {
+    /// The agent whose folder it was, or `None` for the canonical copy's folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    /// The name it was moved to, in the folder it was in.
+    name: String,
+    /// The identity of the folder that was moved, when it was known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<Identity>,
+}
+
 /// One journaled write, as the journal file holds it.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Journal {
@@ -99,6 +114,9 @@ pub(super) struct Journal {
     /// What the write creates, once known: a refresh knows it only after its removals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     placing: Option<Placing>,
+    /// The folders moved aside and not yet deleted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tombstones: Vec<Tombstone>,
     /// Each change completed so far, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     completed: Vec<String>,
@@ -129,6 +147,7 @@ impl Journal {
             digest: digest.to_owned(),
             removing,
             placing: None,
+            tombstones: Vec::new(),
             completed: Vec::new(),
             committed: None,
         }
@@ -205,18 +224,77 @@ impl<'a> Transaction<'a> {
         self.retire(owner, path, identity)
     }
 
-    /// Removes a folder MassOrca placed. Moving it aside through a recorded tombstone comes in the next change.
+    /// Removes a folder MassOrca placed, by moving it aside first. The tombstone is recorded before the rename and deleted
+    /// after it, so a crash in between is finished by recovery, and a folder left half-deleted is never the skill's own name.
     pub(super) fn retire(
         &mut self,
-        _owner: Option<&str>,
+        owner: Option<&str>,
         path: &Path,
-        _identity: Option<Identity>,
+        identity: Option<Identity>,
     ) -> Result<(), PlacementError> {
-        fs::remove_dir_all(path).map_err(|source| PlacementError::Io {
-            message: "cannot remove a folder MassOrca placed",
-            path: path.to_path_buf(),
-            source,
-        })
+        let Some(parent) = path.parent() else {
+            return Err(PlacementError::Io {
+                message: "cannot remove a folder without a parent",
+                path: path.to_path_buf(),
+                source: io::Error::from(io::ErrorKind::InvalidInput),
+            });
+        };
+        let tombstone = tombstone_name(&self.journal.name);
+        self.journal.tombstones.push(Tombstone {
+            agent: owner.map(str::to_owned),
+            name: tombstone.clone(),
+            identity,
+        });
+        write(self.store, &self.journal)?;
+        checkpoint("tombstone-rename");
+        if let Err(source) = fs::rename(path, parent.join(&tombstone)) {
+            self.forget_tombstone(&tombstone)?;
+            return Err(PlacementError::Io {
+                message: "cannot move a folder aside before removing it",
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+        checkpoint("tombstone-delete");
+        // Why: a folder that cannot be deleted now stays under its tombstone name, which the sweep removes later.
+        let _ = fs::remove_dir_all(parent.join(&tombstone));
+        self.forget_tombstone(&tombstone)
+    }
+
+    fn forget_tombstone(&mut self, tombstone: &str) -> Result<(), PlacementError> {
+        self.journal
+            .tombstones
+            .retain(|entry| entry.name != tombstone);
+        write(self.store, &self.journal)
+    }
+
+    /// Finishes the folders a crash left moved aside: each is deleted only where it is the folder the journal recorded.
+    pub(super) fn resume_tombstones(&mut self) -> Result<(), PlacementError> {
+        for entry in self.journal.tombstones.clone() {
+            let Some(folder) = tombstone_folder(
+                &self.journal.root,
+                &self.journal.name,
+                entry.agent.as_deref(),
+            )?
+            else {
+                continue;
+            };
+            let path = folder.join(&entry.name);
+            let proven = tombstone_is_of(&self.journal.name, &entry.name)
+                && is_plain_folder(&path)
+                && entry
+                    .identity
+                    .is_none_or(|identity| identity_of(&path) == Some(identity));
+            if proven {
+                fs::remove_dir_all(&path).map_err(|source| PlacementError::Io {
+                    message: "cannot finish removing a folder an interrupted write moved aside",
+                    path: path.clone(),
+                    source,
+                })?;
+            }
+        }
+        self.journal.tombstones.clear();
+        write(self.store, &self.journal)
     }
 
     /// Undoes what the write placed, keeping the journal, so the write can still record its commit. Each folder or link is
@@ -285,12 +363,14 @@ impl<'a> Transaction<'a> {
 
     /// Ends a placement that failed in-process: finishes what it moved aside, undoes what it placed, removes the journal.
     pub(super) fn abandon(mut self) -> Result<(), PlacementError> {
+        self.resume_tombstones()?;
         self.undo_placing()?;
         remove(self.store)
     }
 
     /// Commits the write: every change is final and `skills` is the record. Writes it, then removes the journal.
     pub(super) fn commit(mut self, skills: &[ManagedSkill]) -> Result<(), PlacementError> {
+        self.resume_tombstones()?;
         let record = placement_record::to_value(skills)?;
         checkpoint("commit");
         self.journal.committed = Some(record.clone());
@@ -312,6 +392,7 @@ pub(super) fn recover_locked(
     };
     check_caller(&journal, caller)?;
     let mut tx = Transaction::resume(store, journal);
+    tx.resume_tombstones()?;
     if let Some(record) = tx.journal.committed.clone() {
         // Why: every change is final, so only the record is left to write.
         placement_record::save_value(store, &record)?;
@@ -425,7 +506,28 @@ fn check(journal: &Journal) -> Result<(), PlacementError> {
             }
         }
     }
+    for tombstone in &journal.tombstones {
+        if let Some(agent) = &tombstone.agent {
+            agent_of(agent)?;
+        }
+        if !tombstone_is_of(&journal.name, &tombstone.name) {
+            return Err(refused("names a folder moved aside under a name it could not have taken"));
+        }
+    }
     Ok(())
+}
+
+/// The folder a tombstone was moved within: the canonical root, or the agent's own folder.
+fn tombstone_folder(
+    root: &Path,
+    name: &str,
+    owner: Option<&str>,
+) -> Result<Option<PathBuf>, PlacementError> {
+    match owner {
+        None => Ok(canonical_path(root, name).parent().map(Path::to_path_buf)),
+        Some(id) => Ok(agent_folder(root, agent_of(id)?, name)
+            .and_then(|path| path.parent().map(Path::to_path_buf))),
+    }
 }
 
 /// Removes the staging folder a write named beside `target`, if one is there. A name the skill could not have made is refused.

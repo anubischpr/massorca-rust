@@ -677,3 +677,25 @@ fn a_placed_copy_edited_before_recovery_survives() {
     assert!(!fixture.canonical().exists());
 }
 
+#[test]
+fn a_delete_interrupted_after_its_tombstone_rename_is_completed_by_recovery() {
+    let fixture = Fixture::new(SKILL);
+    fixture
+        .place(&[PlacementAgent::Claude, PlacementAgent::Cursor])
+        .expect("placed");
+    crash_at(&fixture.store, "tombstone-delete", || {
+        let _ = fixture.unplace(&[]);
+    });
+    let moved_aside = fs::read_dir(fixture.home.join(".agents").join("skills"))
+        .expect("the canonical root")
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().contains(".removing-"));
+    assert!(moved_aside, "the canonical copy was moved aside before the crash");
+
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
+
+    assert!(managed_placements(&fixture.home, &fixture.store)
+        .expect("read")
+        .is_empty());
+    assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+}
