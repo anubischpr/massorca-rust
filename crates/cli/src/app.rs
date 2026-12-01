@@ -16,6 +16,7 @@ use crate::args::{
     Cli, Commands, HostCommand, PairCommand, ProfileCommand, ServerCommand, ServiceCommand,
     ServiceLogCommand,
 };
+use crate::askpass_helper;
 use crate::cli_install;
 use crate::config;
 use crate::device;
@@ -42,6 +43,10 @@ where
     T: Into<OsString> + Clone,
 {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    // ssh runs this binary as its askpass program for one run's prompts, before anything else (decision 0139).
+    if askpass_helper::requested() {
+        return askpass_helper::run(&args);
+    }
     let json_requested = args.iter().any(|arg| arg == "--json");
     let cli = match Cli::try_parse_from(args.iter().cloned()) {
         Ok(cli) => cli,

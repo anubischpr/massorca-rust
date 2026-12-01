@@ -156,6 +156,9 @@ pub const SSH_SECURITY_KEY_REQUIRED: &str = "ssh.security_key_required";
 pub const SSH_KERBEROS_FAILED: &str = "ssh.kerberos_failed";
 /// The SSH host refused the login: no key was accepted and a batch ssh cannot ask for a password (decision 0137).
 pub const SSH_LOGIN_REFUSED: &str = "ssh.login_refused";
+/// `host add-ssh --interactive` needs OpenSSH 8.4 or later to answer ssh's prompts through SSH_ASKPASS_REQUIRE; this ssh
+/// is older, or its version could not be read. Nothing was installed (decision 0139).
+pub const SSH_ASKPASS_UNSUPPORTED: &str = "ssh.askpass_unsupported";
 /// The remote host could not be reached: name resolution, connection or timeout.
 pub const GIT_REMOTE_UNREACHABLE: &str = "git.remote_unreachable";
 /// The remote answered that the repository does not exist, or the remote is not configured.

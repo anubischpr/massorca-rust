@@ -9,6 +9,7 @@ pub mod records;
 pub mod route;
 pub mod self_test;
 pub mod ssh_info;
+pub mod ssh_terminal_prompt;
 pub mod status;
 pub mod status_watch;
 pub mod update;

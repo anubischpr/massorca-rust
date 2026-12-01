@@ -79,6 +79,7 @@ const ERROR_CODES: &[(&str, &str)] = &[
     ),
     (codes::SSH_KERBEROS_FAILED, "ssh.kerberos_failed"),
     (codes::SSH_LOGIN_REFUSED, "ssh.login_refused"),
+    (codes::SSH_ASKPASS_UNSUPPORTED, "ssh.askpass_unsupported"),
     (codes::GIT_REMOTE_UNREACHABLE, "git.remote_unreachable"),
     (codes::GIT_REMOTE_NOT_FOUND, "git.remote_not_found"),
     (codes::GIT_NO_UPSTREAM, "git.no_upstream"),

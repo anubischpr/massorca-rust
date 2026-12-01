@@ -175,7 +175,7 @@ impl Drop for RawMode {
 }
 
 /// Reads one line from the terminal in raw mode, so typed characters are never echoed.
-fn prompt_hidden(prompt: &str) -> Result<String, CliError> {
+pub(crate) fn prompt_hidden(prompt: &str) -> Result<String, CliError> {
     let mut stderr = io::stderr();
     write!(stderr, "{prompt}")?;
     stderr.flush()?;

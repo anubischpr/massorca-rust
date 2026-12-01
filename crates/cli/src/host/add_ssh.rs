@@ -1,22 +1,27 @@
 //! `massorca host add-ssh`: installs or upgrades the service on a Linux host over SSH, then pairs with it (decision 0044).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use massorca_client::{
     Client, HostRecord, Hosts, SshInstall, SshRoute, default_device_name, validate_host_name,
 };
-use massorca_core_remote::bootstrap::{BootstrapPlan, BootstrapReport, install_over_ssh_in};
-use massorca_core_remote::ssh::SshMode;
+use massorca_core_remote::bootstrap::{BootstrapPlan, BootstrapReport, install_over_ssh_with};
+use massorca_core_remote::ssh::{SshMode, find_system_ssh};
+use massorca_core_remote::ssh_prompt::PromptSetup;
+use massorca_core_remote::ssh_version::{AskpassBrokering, MIN_ASKPASS_REQUIRE, probe};
 use massorca_profile::Profile;
+use massorca_protocol::codes;
 use massorca_protocol::pairing::Offer;
 use serde::Serialize;
 
 use crate::args::HostAddSshArgs;
 use crate::connect::peer;
 use crate::cwd_path;
-use crate::error::CliError;
+use crate::error::{CliError, exit};
 use crate::host::records::record_lines;
 use crate::host::route;
+use crate::host::ssh_terminal_prompt::TerminalPrompts;
 use crate::host::status::{self, HostStatus};
 use crate::output::Output;
 use crate::service::unit::listen_addresses;
@@ -58,6 +63,7 @@ pub async fn execute(
     );
     let installed = run_bootstrap(
         ssh_mode(args),
+        args.interactive,
         args.target.clone(),
         args.ssh_arg.clone(),
         plan,
@@ -178,20 +184,57 @@ fn ssh_mode(args: &HostAddSshArgs) -> SshMode {
     }
 }
 
+/// The prompt setup of `host add-ssh --interactive` (decisions 0137 and 0139). OpenSSH's version is read before any
+/// install step runs: a version that cannot read SSH_ASKPASS_REQUIRE, or one that cannot be read, is refused with
+/// nothing changed on the host.
+fn interactive_prompts() -> Result<PromptSetup, CliError> {
+    let program = find_system_ssh()?;
+    let report = probe(&program)?;
+    match report.brokering {
+        AskpassBrokering::Available => {}
+        AskpassBrokering::TooOld => {
+            return Err(askpass_unsupported(format!(
+                "this ssh is {}, and SSH_ASKPASS_REQUIRE needs OpenSSH {MIN_ASKPASS_REQUIRE} or later to answer ssh's prompts; upgrade OpenSSH, or run without --interactive if your key is loaded in ssh-agent",
+                report.banner
+            )));
+        }
+        AskpassBrokering::Unknown => {
+            return Err(askpass_unsupported(format!(
+                "the ssh version could not be read from {:?}, so MassOrca cannot tell that SSH_ASKPASS_REQUIRE works; install OpenSSH {MIN_ASKPASS_REQUIRE} or later, or run without --interactive",
+                report.banner
+            )));
+        }
+    }
+    Ok(PromptSetup {
+        helper: std::env::current_exe()?,
+        answerer: Arc::new(TerminalPrompts),
+    })
+}
+
+fn askpass_unsupported(message: String) -> CliError {
+    CliError::new(codes::SSH_ASKPASS_UNSUPPORTED, message, exit::UNAVAILABLE)
+}
+
 /// Installs or upgrades the service on the host, on a blocking thread. Progress goes to stderr in text mode.
 async fn run_bootstrap(
     mode: SshMode,
+    interactive: bool,
     target: String,
     ssh_args: Vec<String>,
     plan: BootstrapPlan,
     output: Output,
 ) -> Result<BootstrapReport, CliError> {
     tokio::task::spawn_blocking(move || {
+        let prompts = if interactive {
+            Some(interactive_prompts()?)
+        } else {
+            None
+        };
         let mut progress = |line: &str| output.progress(line);
-        install_over_ssh_in(mode, &target, ssh_args, &plan, &mut progress)
+        install_over_ssh_with(mode, prompts, &target, ssh_args, &plan, &mut progress)
+            .map_err(CliError::from)
     })
     .await?
-    .map_err(CliError::from)
 }
 
 fn install_lines(installed: &BootstrapReport, target: &str) -> Vec<String> {
