@@ -1,4 +1,4 @@
-//! The file commands (decision 0136): one per `files/1` method, ids are the CLI paths.
+//! The file commands (decisions 0136, 0185): one per `files/1` and `file-search/1` method, ids are the CLI paths.
 
 use serde_json::json;
 
@@ -45,6 +45,20 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 "properties": {
                     "session": { "type": "string" },
                     "path": { "type": "string" }
+                }
+            }),
+        },
+        CommandDescriptor {
+            id: "file.search".to_owned(),
+            title: "Find files and folders of a workspace by name or path, best first".to_owned(),
+            method: "file.search".to_owned(),
+            args_schema: json!({
+                "type": "object",
+                "required": ["workspace", "query"],
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "query": { "type": "string", "minLength": 1 },
+                    "limit": { "type": "integer", "minimum": 1 }
                 }
             }),
         },

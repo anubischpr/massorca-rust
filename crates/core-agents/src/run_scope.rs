@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use massorca_protocol::codes;
+use massorca_protocol::methods::agents::AgentSession;
 use massorca_protocol::methods::workspaces::Workspace;
 use serde_json::json;
 
 use crate::catalog::Catalog;
 use crate::kind::KindDecl;
-use crate::provided_env::{kind_env_names, run_refuses_env_name};
+use crate::provided_env::{kind_allows_run_env, kind_env_names, run_refuses_env_name};
 use crate::sessions::{AgentError, Agents};
 
 /// The live run a connection proved with its token (decision 0191).
@@ -185,7 +186,11 @@ impl Agents {
     }
 
     /// The check every resume passes: the session's workspace `workspace_id` lies in the run's scope. Read only for a run.
-    pub(crate) fn check_caller_at(&self, workspace_id: &str) -> Result<(), AgentError> {
+    pub(crate) fn check_caller_at(
+        &self,
+        workspace_id: &str,
+        action: &str,
+    ) -> Result<(), AgentError> {
         let Some(run) = self.caller() else {
             return Ok(());
         };
@@ -196,7 +201,7 @@ impl Agents {
         if run.permits(Some(workspace_id), project.as_deref()) {
             Ok(())
         } else {
-            Err(run.refusal("resuming a session", project.as_deref()))
+            Err(run.refusal(action, project.as_deref()))
         }
     }
 }
@@ -209,7 +214,7 @@ impl Agents {
             Some(run) if !args.is_empty() => Err(AgentError::new(
                 codes::REQUEST_INVALID_PARAMS,
                 format!(
-                    "agent run {} cannot pass launch arguments of its own; choose the model with --model, the effort                      with --effort and the mode with --permission-mode (permission_mode), a mode that is not a bypass                      mode, and drop the arguments after --, or ask the owner to start it from their own client",
+                    "agent run {} cannot pass launch arguments of its own; choose the model with --model, the effort with --effort and the mode with --permission-mode (permission_mode), a mode that is not a bypass mode, and drop the arguments after --, or ask the owner to start it from their own client",
                     run.session
                 ),
             )),
@@ -217,11 +222,13 @@ impl Agents {
         }
     }
 
-    /// Refuses a variable a run sets in its own start's env that redirects a home, a credential, a vendor endpoint or
-    /// config, or names the run (decision 0191, G-b): the fixed core set, and every variable any declared kind names,
-    /// so a run cannot point one kind's CLI at another kind's home either. The owner passes.
+    /// Refuses a variable a run sets in its own start's env for `kind` unless the kind lists it in `run_env` (decision
+    /// 0191, G-h): an allowlist. The floor stays inside it: no name that redirects a home, a credential, a vendor endpoint
+    /// or config, names the run, or that any declared kind names, so a run cannot point one kind's CLI at another kind's
+    /// home either. An unknown or invalid kind allows none. The owner passes.
     pub(crate) fn check_caller_env(
         &self,
+        kind: &str,
         env: &BTreeMap<String, String>,
     ) -> Result<(), AgentError> {
         let Some(run) = self.caller() else {
@@ -231,29 +238,38 @@ impl Agents {
             return Ok(());
         }
         let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
+        let decl = catalog.find(kind).and_then(|entry| entry.valid());
         let declared: Vec<&str> = catalog
             .entries
             .iter()
             .filter_map(|entry| entry.valid())
             .flat_map(kind_env_names)
             .collect();
-        match env
-            .keys()
-            .find(|name| run_refuses_env_name(name, declared.iter().copied()))
-        {
-            Some(name) => Err(AgentError::new(
-                codes::REQUEST_INVALID_PARAMS,
-                format!(
-                    concat!(
-                        "agent run {} cannot set {} in its env: a run never redirects a home, a credential, ",
-                        "a vendor endpoint or config, or sets a MASSORCA_ variable; leave it out and the run gets the ",
-                        "profile's own, or ask the owner to start it from their own client"
-                    ),
-                    run.session, name
+        let Some(name) = env.keys().find(|name| {
+            !kind_allows_run_env(decl, name) || run_refuses_env_name(name, declared.iter().copied())
+        }) else {
+            return Ok(());
+        };
+        let allowed = decl.map(|decl| decl.run_env.as_slice()).unwrap_or_default();
+        let lets = if allowed.is_empty() {
+            format!("kind {kind} lets an agent run set no variable, so leave --env out")
+        } else {
+            format!(
+                "kind {kind} lets an agent run set only {}",
+                allowed.join(", ")
+            )
+        };
+        Err(AgentError::new(
+            codes::REQUEST_INVALID_PARAMS,
+            format!(
+                concat!(
+                    "agent run {} cannot set {} in its env: {}; a run never redirects a home, a credential, a vendor ",
+                    "endpoint or config, or sets a MASSORCA_ variable, and the run gets the profile's own; ask the owner ",
+                    "to start it from their own client"
                 ),
-            )),
-            None => Ok(()),
-        }
+                run.session, name, lets
+            ),
+        ))
     }
 }
 
@@ -283,9 +299,96 @@ pub(crate) fn refuse_run_bypass(
     }
 }
 
+/// The items of `items` that `run` may see, each by its workspace; `project_of` gives that workspace's project (decision
+/// 0191, G-d). It is the guard's predicate, so a list and the guard agree.
+pub fn in_run_scope<T>(
+    run: &RunIdentity,
+    items: Vec<T>,
+    workspace_of: impl Fn(&T) -> &str,
+    mut project_of: impl FnMut(&str) -> Result<Option<String>, AgentError>,
+) -> Result<Vec<T>, AgentError> {
+    let mut projects: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut kept = Vec::with_capacity(items.len());
+    for item in items {
+        let workspace = workspace_of(&item).to_owned();
+        if !projects.contains_key(&workspace) {
+            let project = project_of(&workspace)?;
+            projects.insert(workspace.clone(), project);
+        }
+        let project = projects.get(&workspace).and_then(|found| found.as_deref());
+        if run.permits(Some(&workspace), project) {
+            kept.push(item);
+        }
+    }
+    Ok(kept)
+}
+
+impl Agents {
+    /// The sessions the caller may see in a list or a watch (decision 0191, G-d): the owner sees all, and a run sees the
+    /// sessions whose workspace its scope permits, by the guard's own predicate.
+    pub fn visible_to_caller(
+        &self,
+        sessions: Vec<AgentSession>,
+    ) -> Result<Vec<AgentSession>, AgentError> {
+        let Some(run) = self.caller() else {
+            return Ok(sessions);
+        };
+        in_run_scope(
+            run,
+            sessions,
+            |session| session.workspace_id.as_str(),
+            |workspace| {
+                Ok(self
+                    .store()
+                    .get_workspace(workspace)?
+                    .map(|row| row.project_id))
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ws-1` and `ws-2` lie in `proj-1`, `ws-3` in `proj-2`; `ws-gone` has no row.
+    fn project_of(workspace: &str) -> Result<Option<String>, AgentError> {
+        Ok(match workspace {
+            "ws-1" | "ws-2" => Some("proj-1".to_owned()),
+            "ws-3" => Some("proj-2".to_owned()),
+            _ => None,
+        })
+    }
+
+    /// Sessions `s-1`..`s-3` in `ws-1`..`ws-3`, and `s-gone` in a workspace with no row.
+    fn sessions() -> Vec<(String, String)> {
+        [
+            ("s-1", "ws-1"),
+            ("s-2", "ws-2"),
+            ("s-3", "ws-3"),
+            ("s-gone", "ws-gone"),
+        ]
+        .map(|(session, workspace)| (session.to_owned(), workspace.to_owned()))
+        .into()
+    }
+
+    fn names(items: &[(String, String)]) -> Vec<&str> {
+        items.iter().map(|(session, _)| session.as_str()).collect()
+    }
+
+    #[test]
+    fn a_project_run_lists_only_the_sessions_of_its_project() {
+        let kept =
+            in_run_scope(&run(false), sessions(), |item| item.1.as_str(), project_of).unwrap();
+        assert_eq!(names(&kept), vec!["s-1", "s-2"]);
+    }
+
+    #[test]
+    fn a_workspace_only_run_lists_only_the_sessions_of_its_workspace() {
+        let kept =
+            in_run_scope(&run(true), sessions(), |item| item.1.as_str(), project_of).unwrap();
+        assert_eq!(names(&kept), vec!["s-1"]);
+    }
 
     fn run(workspace_only: bool) -> RunIdentity {
         RunIdentity {

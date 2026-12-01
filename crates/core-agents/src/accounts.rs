@@ -8,8 +8,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::MutexGuard;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use massorca_core_store::{AgentAccountRow, StoreError, new_id, now_ms};
 use massorca_protocol::codes;
@@ -18,11 +20,13 @@ use massorca_protocol::methods::agents::{
     AccountsRemoved, CredentialsImported, CredentialsRemoved, CredentialsShown, ImportResult,
     PackageState,
 };
+use massorca_protocol::methods::usage::HOST_ACCOUNT;
 
 use crate::account_check::{
     CheckOutcome, MAX_TEXT_CHARS, Verdict, account_strip_names, normalized_identity, outcome,
     parse_state, run_program, state_name, unknown,
 };
+use crate::antigravity_identity;
 use crate::credentials::{self, ImportFrom};
 use crate::kind::{KindDecl, valid_id};
 use crate::packages::{BuiltInPackages, FIRST_PARTY_PREFIX, KindPackages};
@@ -57,7 +61,81 @@ pub struct AccountUse {
 pub(crate) struct AccountBusy {
     pub(crate) pending: HashMap<String, String>,
     pub(crate) removing: HashSet<String>,
-    pub(crate) refreshing: HashSet<String>,
+    pub(crate) refreshing: HashMap<String, Arc<RefreshRun>>,
+    /// Session launches waiting for a usage refresh of the account, by count: no refresh starts on it meanwhile.
+    pub(crate) launching: HashMap<String, usize>,
+}
+
+/// A running delegated usage refresh, as a launch sees it (decision 0056, amendment of 2026-11-30): when it must have
+/// ended, a request to stop it, and its end. A launch waits for it, and stops it if it would run past its bound.
+#[derive(Debug)]
+pub(crate) struct RefreshRun {
+    /// When the refresh ends at the latest, by its own time limit.
+    deadline: Instant,
+    /// Set by a launch that will not wait any longer: the refresh stops its CLI at its next look.
+    stop: AtomicBool,
+    ended: Mutex<bool>,
+    ended_signal: Condvar,
+}
+
+/// How long before a refresh's own deadline a waiting launch stops it, so the launch always wins.
+const LAUNCH_MARGIN: Duration = Duration::from_millis(500);
+/// How long a launch waits for a refresh it stopped to let go of the account: its CLI's tree is killed by then.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+impl RefreshRun {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + timeout,
+            stop: AtomicBool::new(false),
+            ended: Mutex::new(false),
+            ended_signal: Condvar::new(),
+        }
+    }
+
+    /// Whether a launch asked the refresh to stop.
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    fn finish(&self) {
+        *self.ended.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.ended_signal.notify_all();
+    }
+
+    /// Waits for the end until `until`; whether it ended.
+    fn wait_until(&self, until: Instant) -> bool {
+        let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*ended {
+            let now = Instant::now();
+            if now >= until {
+                return false;
+            }
+            ended = self
+                .ended_signal
+                .wait_timeout(ended, until - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+
+    /// What a launch does with a refresh of its account: it waits for its end, until just before the refresh's own
+    /// deadline, then asks it to stop and waits for that, at most [`STOP_GRACE`]. The caller holds no lock the refresh
+    /// needs to end: neither the homes gate nor the busy lock.
+    fn yield_to_launch(&self) {
+        if self.wait_until(
+            self.deadline
+                .checked_sub(LAUNCH_MARGIN)
+                .unwrap_or(self.deadline),
+        ) {
+            return;
+        }
+        self.stop.store(true, Ordering::SeqCst);
+        if !self.wait_until(Instant::now() + STOP_GRACE) {
+            tracing::warn!("a usage refresh did not stop for a launch in time; the launch goes on");
+        }
+    }
 }
 
 /// What a decision did with a new account its check reports signed in (decisions 0059 and 0098).
@@ -90,11 +168,47 @@ impl Drop for RemovalMark {
 pub(crate) struct RefreshMark {
     agents: Agents,
     account: String,
+    run: Arc<RefreshRun>,
+}
+
+/// Records a session launch waiting for a usage refresh of its account until dropped, so no new refresh starts on the
+/// account before the launch's run is registered.
+struct LaunchMark {
+    agents: Agents,
+    account: String,
+}
+
+impl Drop for LaunchMark {
+    fn drop(&mut self) {
+        let mut busy_set = self.agents.account_busy();
+        if let Some(count) = busy_set.launching.get_mut(&self.account) {
+            *count -= 1;
+            if *count == 0 {
+                busy_set.launching.remove(&self.account);
+            }
+        }
+    }
+}
+
+impl RefreshMark {
+    /// The run this mark holds, which a launch may ask to stop.
+    pub(crate) fn run(&self) -> &RefreshRun {
+        &self.run
+    }
 }
 
 impl Drop for RefreshMark {
     fn drop(&mut self) {
-        self.agents.account_busy().refreshing.remove(&self.account);
+        let mut busy_set = self.agents.account_busy();
+        if busy_set
+            .refreshing
+            .get(&self.account)
+            .is_some_and(|run| Arc::ptr_eq(run, &self.run))
+        {
+            busy_set.refreshing.remove(&self.account);
+        }
+        drop(busy_set);
+        self.run.finish();
     }
 }
 
@@ -222,11 +336,15 @@ impl Agents {
             return Err(kind_not_found(kind));
         }
         let active = self.store().get_active_agent_account(kind)?;
-        self.store()
+        let mut listed = self
+            .store()
             .list_agent_accounts(kind)?
             .iter()
             .map(|row| self.summary(row, active.as_deref()))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        // A kind whose sign-in is the agent's own lists it as its `host` account, read now (decision 0159).
+        listed.extend(self.native_account(kind, false));
+        Ok(listed)
     }
 
     /// Imports the kind's declared files from `from` into a new account (decision 0059), then decides it with its check. The
@@ -341,6 +459,10 @@ impl Agents {
         project: Option<&str>,
     ) -> Result<AccountSummary, AgentError> {
         self.require_enabled_kind(kind)?;
+        // The agent's own sign-in is always the active account: nothing to change (decision 0159).
+        if let Some(host) = self.host_account(kind, account, false) {
+            return Ok(host);
+        }
         let summary = self.activate_under_gate(kind, account, project)?;
         // Announced once, after the gate is released: the account made active, or chosen by the project (decision 0059).
         self.notify_account(kind, account, summary.state);
@@ -404,6 +526,7 @@ impl Agents {
         kind: &str,
         account: &str,
     ) -> Result<AccountsRemoved, AgentError> {
+        antigravity_identity::refuse_host_removal(kind, account)?;
         let row = self.account_of(kind, account)?;
         let mark = {
             let _gate = credentials::lock_homes();
@@ -445,7 +568,7 @@ impl Agents {
             if self.used_by_live_run(account) {
                 return Err(busy(account, "in use by a live session"));
             }
-            if busy_set.refreshing.contains(account) {
+            if busy_set.refreshing.contains_key(account) {
                 return Err(busy(account, REFRESHING));
             }
             busy_set.removing.insert(account.to_owned());
@@ -457,9 +580,13 @@ impl Agents {
     }
 
     /// Marks `account` as running a delegated usage refresh (decision 0056, amendment of 2026-11-30), under the busy lock,
-    /// until the returned guard drops. Refused with `agent.busy` while it is being removed, signing in or decided, already
-    /// refreshing, or used by a live run, whose CLI rotates the credential itself.
-    pub(crate) fn begin_usage_refresh(&self, account: &str) -> Result<RefreshMark, AgentError> {
+    /// until the returned guard drops. Refused with `agent.busy` while it is being removed, signing in or decided, a
+    /// session launch waits for it, already refreshing, or used by a live run, whose CLI rotates the credential itself.
+    pub(crate) fn begin_usage_refresh(
+        &self,
+        account: &str,
+        timeout: Duration,
+    ) -> Result<RefreshMark, AgentError> {
         let mut busy_set = self.account_busy();
         if busy_set.removing.contains(account) {
             return Err(busy(account, "being removed"));
@@ -467,16 +594,23 @@ impl Agents {
         if let Some(mark) = busy_set.pending.get(account) {
             return Err(pending_busy(account, mark));
         }
-        if busy_set.refreshing.contains(account) {
+        if busy_set.launching.contains_key(account) {
+            return Err(busy(account, "starting a session"));
+        }
+        if busy_set.refreshing.contains_key(account) {
             return Err(busy(account, REFRESHING));
         }
         if self.used_by_live_run(account) {
             return Err(busy(account, "in use by a live session"));
         }
-        busy_set.refreshing.insert(account.to_owned());
+        let run = Arc::new(RefreshRun::new(timeout));
+        busy_set
+            .refreshing
+            .insert(account.to_owned(), Arc::clone(&run));
         Ok(RefreshMark {
             agents: self.clone(),
             account: account.to_owned(),
+            run,
         })
     }
 
@@ -511,7 +645,7 @@ impl Agents {
         if self.used_by_live_run(account) {
             return Err(busy(account, "in use by a live session"));
         }
-        if busy_set.refreshing.contains(account) {
+        if busy_set.refreshing.contains_key(account) {
             return Err(busy(account, REFRESHING));
         }
         if self.store_pending(account)? {
@@ -548,8 +682,15 @@ impl Agents {
             None => self
                 .store()
                 .get_active_agent_account(kind)?
+                .or_else(|| {
+                    antigravity_identity::has_native_identity(kind).then(|| HOST_ACCOUNT.to_owned())
+                })
                 .ok_or_else(|| account_not_found(kind, "active"))?,
         };
+        // The agent's own sign-in is read again now, past the cache (decision 0159).
+        if let Some(host) = self.host_account(kind, &id, true) {
+            return Ok(host);
+        }
         let (summary, timed_out) = self.check_once(kind, &id, None)?;
         if timed_out {
             self.schedule_check_retry(kind, &id);
@@ -724,7 +865,7 @@ impl Agents {
             if let Some(mark) = busy_set.pending.get(account) {
                 return Err(pending_busy(account, mark));
             }
-            if busy_set.refreshing.contains(account) {
+            if busy_set.refreshing.contains_key(account) {
                 return Err(busy(account, REFRESHING));
             }
             busy_set.pending.insert(account.to_owned(), String::new());
@@ -1010,6 +1151,10 @@ impl Agents {
         named: Option<&str>,
     ) -> Result<AccountUse, AgentError> {
         let kind = decl.id.as_str();
+        // The agent's own sign-in (decision 0159): no home, and never the kind's account history.
+        if let Some(host) = antigravity_identity::host_use(kind, named) {
+            return Ok(host);
+        }
         self.migrate_legacy(gate, kind)?;
         let chosen = match named {
             Some(account) => match self.store().get_agent_account(account)? {
@@ -1022,6 +1167,10 @@ impl Agents {
             },
         };
         let Some(account) = chosen else {
+            // With no stored account, a kind whose sign-in is the agent's own runs on it (decision 0159).
+            if let Some(host) = antigravity_identity::host_use(kind, Some(HOST_ACCOUNT)) {
+                return Ok(host);
+            }
             // A kind that had an account, and has none now, is not sent back to the vendor's usual home: its login may be
             // the person's own (decision 0059). Only a kind that never had an account keeps the usual home.
             if self.store().kind_has_had_account(kind)? {
@@ -1032,15 +1181,8 @@ impl Agents {
             }
             return Ok(AccountUse::default());
         };
-        {
-            let busy_set = self.account_busy();
-            if busy_set.removing.contains(&account) {
-                return Err(busy(&account, "being removed"));
-            }
-            // A session would rotate the same credential the refresh's CLI is rotating: refused, as for a removal.
-            if busy_set.refreshing.contains(&account) {
-                return Err(busy(&account, REFRESHING));
-            }
+        if self.account_busy().removing.contains(&account) {
+            return Err(busy(&account, "being removed"));
         }
         let home = credentials::usable_account_home(self.profile_dir(), kind, &account)?
             .ok_or_else(|| {
@@ -1056,6 +1198,42 @@ impl Agents {
             home: Some(home),
             account: Some(account),
         })
+    }
+
+    /// [`Agents::resolve_home`] for a session launch, under the homes gate it returns, held until the run is registered.
+    /// The launch always wins over a delegated usage refresh of its account (decision 0056, amendment of 2026-11-30): it
+    /// lets go of the gate, waits for the refresh to end (rotating the credential the launch then uses), stopping it
+    /// just before its own deadline, and resolves again. A removal or a sign-in again still refuses a refreshing account.
+    pub(crate) fn resolve_home_waiting(
+        &self,
+        decl: &KindDecl,
+        project: &str,
+        named: Option<&str>,
+    ) -> Result<(MutexGuard<'static, ()>, AccountUse), AgentError> {
+        let gate = credentials::lock_homes();
+        let access = self.resolve_home(&gate, decl, project, named)?;
+        let waiting = access.account.as_ref().and_then(|account| {
+            let mut busy_set = self.account_busy();
+            let refresh = busy_set.refreshing.get(account).cloned()?;
+            // Recorded under the gate, before it is let go: no new refresh starts on the account until this launch's run
+            // is registered, which the caller does under the gate it gets back. So one wait is enough.
+            *busy_set.launching.entry(account.clone()).or_default() += 1;
+            Some((
+                refresh,
+                LaunchMark {
+                    agents: self.clone(),
+                    account: account.clone(),
+                },
+            ))
+        });
+        let Some((refresh, _launching)) = waiting else {
+            return Ok((gate, access));
+        };
+        drop(gate);
+        refresh.yield_to_launch();
+        let gate = credentials::lock_homes();
+        let access = self.resolve_home(&gate, decl, project, named)?;
+        Ok((gate, access))
     }
 
     /// Whether the kind's active account has a usable home (decision 0059), for the kinds listing. A read: no migration.
@@ -1612,7 +1790,7 @@ impl Agents {
         let busy_set = self.account_busy();
         busy_set.removing.contains(account)
             || busy_set.pending.contains_key(account)
-            || busy_set.refreshing.contains(account)
+            || busy_set.refreshing.contains_key(account)
             || self.used_by_live_run(account)
     }
 

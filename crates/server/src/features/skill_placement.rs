@@ -312,6 +312,7 @@ pub(crate) fn core_agents(
                 wire::PlacementAgent::Aug => core::PlacementAgent::Aug,
                 wire::PlacementAgent::Muse => core::PlacementAgent::Muse,
                 wire::PlacementAgent::Zcode => core::PlacementAgent::Zcode,
+                wire::PlacementAgent::Antigravity => core::PlacementAgent::Antigravity,
                 wire::PlacementAgent::Unknown => {
                     return Err(ErrorBody::new(
                         codes::REQUEST_INVALID_PARAMS,
@@ -336,6 +337,7 @@ pub(crate) fn wire_agent(agent: core::PlacementAgent) -> wire::PlacementAgent {
         core::PlacementAgent::Aug => wire::PlacementAgent::Aug,
         core::PlacementAgent::Muse => wire::PlacementAgent::Muse,
         core::PlacementAgent::Zcode => wire::PlacementAgent::Zcode,
+        core::PlacementAgent::Antigravity => wire::PlacementAgent::Antigravity,
     }
 }
 

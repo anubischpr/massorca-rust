@@ -222,7 +222,7 @@ fn the_usage_command_is_sent_only_once_the_prompt_shows() {
 #[test]
 fn a_prompt_that_never_shows_gets_nothing_and_ends_unchanged() {
     let (agents, _profile, home) = fixture(true, 2_500, "never");
-    assert_eq!(refresh(&agents).unwrap(), Refreshed::Unchanged);
+    assert_eq!(refresh(&agents).unwrap(), Refreshed::PromptNotFound);
     assert!(!home.join(EARLY).exists(), "nothing was typed");
     assert!(!home.join(SEEN).exists(), "nothing was typed");
     assert_eq!(fs::read_to_string(home.join(FILE)).unwrap(), BEFORE);
@@ -262,7 +262,7 @@ fn the_account_is_busy_for_removal_sign_in_again_and_another_refresh_while_it_ru
     let running = agents.clone();
     let run = thread::spawn(move || refresh(&running));
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !agents.account_busy().refreshing.contains(ACCOUNT) {
+    while !agents.account_busy().refreshing.contains_key(ACCOUNT) {
         assert!(
             Instant::now() < deadline,
             "the refresh never marked the account"
@@ -280,6 +280,167 @@ fn the_account_is_busy_for_removal_sign_in_again_and_another_refresh_while_it_ru
     };
     assert_eq!(second.code, codes::AGENT_BUSY);
     assert_eq!(run.join().unwrap().unwrap(), Refreshed::Unchanged);
+    assert_not_refreshing(&agents);
+}
+
+/// Starts a refresh of the fixture's account on a thread, and returns once the account is marked refreshing.
+fn refresh_in_background(
+    agents: &Agents,
+) -> thread::JoinHandle<Result<Refreshed, UsageRefreshError>> {
+    let running = agents.clone();
+    let run = thread::spawn(move || refresh(&running));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !agents.account_busy().refreshing.contains_key(ACCOUNT) {
+        assert!(
+            Instant::now() < deadline,
+            "the refresh never marked the account"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    run
+}
+
+/// What a session launch on the fixture's account does: resolve its home, waiting for a refresh of it.
+fn launch(agents: &Agents) -> Result<Option<PathBuf>, AgentError> {
+    let (decl, _) = agents.runnable_kind("fake").unwrap();
+    let (_gate, access) = agents.resolve_home_waiting(&decl, "fake-project", Some(ACCOUNT))?;
+    Ok(access.home)
+}
+
+#[test]
+fn a_launch_waits_for_the_refresh_and_starts_with_the_rotated_credential() {
+    let (agents, _profile, home) = fixture(true, 20_000, "late");
+    let run = refresh_in_background(&agents);
+    let started = Instant::now();
+    let launched = launch(&agents).expect("the launch is not refused");
+    assert_eq!(launched.as_deref(), Some(home.as_path()));
+    assert_eq!(
+        fs::read_to_string(home.join(FILE)).unwrap(),
+        AFTER,
+        "the launch starts once the credential is rotated"
+    );
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(run.join().unwrap().unwrap(), Refreshed::Rotated);
+    assert_not_refreshing(&agents);
+    assert_stopped(&home);
+}
+
+/// Waits until a launch of the fixture's account is recorded as waiting.
+fn wait_for_launching(agents: &Agents) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !agents.account_busy().launching.contains_key(ACCOUNT) {
+        assert!(
+            Instant::now() < deadline,
+            "the launch never recorded its wait"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn no_refresh_starts_while_a_launch_waits_and_the_launch_waits_once() {
+    let (agents, _profile, home) = fixture(true, 4_000, "silent");
+    let refresh_started = Instant::now();
+    let run = refresh_in_background(&agents);
+    let launching = agents.clone();
+    let launched = thread::spawn(move || launch(&launching));
+    wait_for_launching(&agents);
+    let refused = agents
+        .begin_usage_refresh(ACCOUNT, Duration::from_secs(1))
+        .err()
+        .expect("a refresh is refused while a launch waits");
+    assert_eq!(refused.code, codes::AGENT_BUSY);
+    assert!(
+        refused.message.contains("starting a session"),
+        "refused for the launch: {}",
+        refused.message
+    );
+    assert_eq!(
+        launched.join().unwrap().unwrap().as_deref(),
+        Some(home.as_path())
+    );
+    assert!(
+        refresh_started.elapsed() < Duration::from_millis(4_000 + 1_500),
+        "one wait, within the refresh's bound"
+    );
+    assert!(
+        agents.account_busy().launching.is_empty(),
+        "cleared after the start"
+    );
+    assert_eq!(run.join().unwrap().unwrap(), Refreshed::Stopped);
+    assert_not_refreshing(&agents);
+}
+
+#[test]
+fn the_launching_mark_is_cleared_when_the_launch_fails() {
+    let (agents, _profile, _home) = fixture(true, 4_000, "silent");
+    let run = refresh_in_background(&agents);
+    let launching = agents.clone();
+    let launched = thread::spawn(move || launch(&launching));
+    wait_for_launching(&agents);
+    // The account is gone by the time the launch resolves it again.
+    agents.store().delete_agent_account(ACCOUNT).unwrap();
+    let error = launched.join().unwrap().unwrap_err();
+    assert_eq!(
+        error.code,
+        codes::AGENT_ACCOUNT_NOT_FOUND,
+        "{}",
+        error.message
+    );
+    assert!(agents.account_busy().launching.is_empty());
+    let _ = run.join();
+}
+
+#[test]
+fn a_refresh_that_panics_still_lets_the_waiting_launch_go_at_once() {
+    let (agents, _profile, home) = fixture(true, 30_000, "rotate");
+    let mark = agents
+        .begin_usage_refresh(ACCOUNT, Duration::from_secs(30))
+        .unwrap();
+    let launching = agents.clone();
+    let started = Instant::now();
+    let launched = thread::spawn(move || launch(&launching));
+    wait_for_launching(&agents);
+    let panicked = thread::spawn(move || {
+        let _mark = mark;
+        panic!("a fake refresh fails");
+    })
+    .join();
+    assert!(panicked.is_err());
+    assert_eq!(
+        launched.join().unwrap().unwrap().as_deref(),
+        Some(home.as_path())
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the launch did not wait the refresh's whole bound: {:?}",
+        started.elapsed()
+    );
+    assert_not_refreshing(&agents);
+    assert!(agents.account_busy().launching.is_empty());
+}
+
+#[test]
+fn a_launch_stops_a_refresh_that_would_outlast_its_bound_and_starts_within_it() {
+    let (agents, _profile, home) = fixture(true, 4_000, "silent");
+    let refresh_started = Instant::now();
+    let run = refresh_in_background(&agents);
+    let launched = launch(&agents).expect("the launch is not refused");
+    assert_eq!(launched.as_deref(), Some(home.as_path()));
+    assert!(
+        refresh_started.elapsed() < Duration::from_millis(4_000 + 1_500),
+        "the launch waited past the refresh's bound: {:?}",
+        refresh_started.elapsed()
+    );
+    assert_eq!(run.join().unwrap().unwrap(), Refreshed::Stopped);
+    assert_not_refreshing(&agents);
+    assert_stopped(&home);
+    // Removal still refuses a running refresh; only a launch waits for it.
+    let run = refresh_in_background(&agents);
+    let removal = agents.accounts_remove("fake", ACCOUNT).unwrap_err();
+    assert_eq!(removal.code, codes::AGENT_BUSY, "{}", removal.message);
+    drop(launch(&agents));
+    let _ = run.join();
     assert_not_refreshing(&agents);
 }
 

@@ -17,6 +17,16 @@ pub const CREATION_ELIGIBILITY: &str = "hosted_review.creation_eligibility";
 /// `hosted-review-status/1` (decision 0188).
 pub const PROVIDER_STATUS: &str = "hosted_review.provider_status";
 
+/// Params: [`HostedReviewRateLimitParams`]. Result: [`HostedReviewRateLimit`]. Capability `hosted-review-pacing/1`
+/// (decision 0189).
+pub const RATE_LIMIT: &str = "hosted_review.rate_limit";
+
+/// Params: [`HostedReviewRefreshParams`]. Result: [`HostedReviewRefreshQueued`]. Capability `hosted-review-refresh/1`
+/// (decision 0200).
+pub const ENQUEUE_REFRESH: &str = "hosted_review.enqueue_refresh";
+/// Params: [`HostedReviewWorkspaceParams`]. Result: [`HostedReviewForBranch`]. Capability `hosted-review-refresh/1`.
+pub const REFRESH_NOW: &str = "hosted_review.refresh_now";
+
 /// Params of the methods that only name a workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedReviewWorkspaceParams {
@@ -68,9 +78,15 @@ pub enum HostedReviewForBranch {
     Review {
         provider: Provider,
         review: HostedReview,
+        /// Present when the provider could not be asked and this is its last answer (decision 0189).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stale: Option<HostedReviewStale>,
     },
     NoReview {
         provider: Provider,
+        /// Present when the provider could not be asked and this is its last answer (decision 0189).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stale: Option<HostedReviewStale>,
     },
     Unsupported {
         provider: Provider,
@@ -231,4 +247,101 @@ pub struct HostedReviewProviderStatus {
     /// How many lines of the tool's status output were not understood; the lines themselves are never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unparsed_lines: Option<u32>,
+}
+
+/// Why a branch's answer is the last known one rather than a fresh one (decision 0189).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostedReviewStaleReason {
+    /// The provider's rate limit is reached; the service waits for its reset before asking again.
+    RateLimited,
+    /// The provider could not answer: a timeout, a network failure or an unreadable answer.
+    Unavailable,
+    /// A value from a newer peer that this build does not know; never sent by this build.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The mark on a last known answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReviewStale {
+    pub reason: HostedReviewStaleReason,
+    /// When the provider last answered, in Unix seconds.
+    pub answered_at: u64,
+    /// When the service asks the provider again at the earliest, in Unix seconds, when it knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<u64>,
+}
+
+/// Params of `hosted_review.rate_limit`. `force` reads the budget again instead of the kept snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReviewRateLimitParams {
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Whether the budget could be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostedReviewBudgetState {
+    Available,
+    /// The tool is missing, not signed in, or did not answer; `diagnostic` says which.
+    Unavailable,
+    /// A value from a newer peer that this build does not know; never sent by this build.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One of the provider's request budgets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostedReviewBucketName {
+    Core,
+    Search,
+    Graphql,
+    /// A value from a newer peer that this build does not know; never sent by this build.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One budget: how many requests it allows, how many are left, and when it fills again (Unix seconds).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReviewBucket {
+    pub name: HostedReviewBucketName,
+    pub limit: u64,
+    pub remaining: u64,
+    pub reset_at: u64,
+}
+
+/// The request budget of the host's `gh` identity (decision 0189). It never carries a token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReviewRateLimit {
+    pub provider: Provider,
+    pub state: HostedReviewBudgetState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buckets: Vec<HostedReviewBucket>,
+    /// When the budget was read, in Unix seconds.
+    pub read_at: u64,
+    /// When the service stops asking for branch reviews until, in Unix seconds, after the provider refused one for its
+    /// rate limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_until: Option<u64>,
+    /// A short sentence for a person. Never the tool's own output.
+    pub diagnostic: String,
+}
+
+/// Params of `hosted_review.enqueue_refresh`. `active` marks a workspace a person is looking at; it is refreshed first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReviewRefreshParams {
+    pub workspace: String,
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// Result of `hosted_review.enqueue_refresh`. `queued` is false when the queue is full of active workspaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReviewRefreshQueued {
+    pub queued: bool,
+    /// How many workspaces wait, this one included when queued.
+    pub waiting: u32,
 }

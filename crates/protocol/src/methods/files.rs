@@ -1,6 +1,6 @@
 //! `file.list` and `file.read` (decision 0136): a workspace's files, read-only and held inside its root. Offered with
 //! [`crate::capabilities::FILES`]. `file.read_recorded` (REM-27) reads a file a chat's journal records as written, offered
-//! with [`crate::capabilities::FILES_RECORDED`].
+//! with [`crate::capabilities::FILES_RECORDED`]. `file.search` (decision 0185) is offered with [`crate::capabilities::FILE_SEARCH`].
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,12 @@ pub const LIST: &str = "file.list";
 pub const READ: &str = "file.read";
 /// Params: [`FileReadRecordedParams`]. Result: [`FileRead`].
 pub const READ_RECORDED: &str = "file.read_recorded";
+/// Params: [`FileSearchParams`]. Result: [`FileSearch`].
+pub const SEARCH: &str = "file.search";
+
+/// Matches returned when the caller sets no limit.
+pub const DEFAULT_SEARCH_LIMIT: u32 = 20;
+pub const MAX_SEARCH_LIMIT: u32 = 200;
 
 /// Entries listed when the caller sets no limit.
 pub const DEFAULT_LIST_LIMIT: u32 = 1_000;
@@ -127,6 +133,37 @@ impl FileRead {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSearchParams {
+    pub workspace: String,
+    /// Matched without case against names and workspace-relative paths; empty or blank is refused.
+    pub query: String,
+    /// Clamped to [`MAX_SEARCH_LIMIT`]; `None` means [`DEFAULT_SEARCH_LIMIT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Files and folders of a workspace whose name or path holds the query, best first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSearch {
+    /// At most the limit: a name equal to the query, then one starting with it, then one holding it, then a path
+    /// holding it; ties by shorter path, then byte order.
+    pub matches: Vec<FileMatch>,
+    /// The limit or the walk's budget cut the results.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMatch {
+    /// Workspace-relative, with `/` separators.
+    pub path: String,
+    /// The name is not valid UTF-8 and was shown with replacement characters.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub path_lossy: bool,
+    pub kind: FileKind,
+}
+
 /// Whether `bytes` look binary: they hold a NUL byte.
 pub fn looks_binary(bytes: &[u8]) -> bool {
     bytes.contains(&0)
@@ -145,9 +182,38 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        FileEntry, FileKind, FileList, FileListParams, FileRead, FileReadParams,
-        FileReadRecordedParams, READ_RECORDED,
+        FileEntry, FileKind, FileList, FileListParams, FileMatch, FileRead, FileReadParams,
+        FileReadRecordedParams, FileSearch, FileSearchParams, READ_RECORDED,
     };
+
+    #[test]
+    fn search_keeps_its_wire_shape() {
+        let params: FileSearchParams =
+            serde_json::from_value(json!({ "workspace": "w", "query": "main" })).unwrap();
+        assert_eq!(params.limit, None);
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            json!({ "workspace": "w", "query": "main" })
+        );
+        let found = FileSearch {
+            matches: vec![FileMatch {
+                path: "src/main.rs".to_owned(),
+                path_lossy: false,
+                kind: FileKind::File,
+            }],
+            truncated: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&found).unwrap(),
+            json!({ "matches": [{ "path": "src/main.rs", "kind": "file" }] })
+        );
+        let newer: FileSearch = serde_json::from_value(
+            json!({ "matches": [{ "path": "x", "kind": "socket_v2" }], "truncated": true }),
+        )
+        .unwrap();
+        assert!(newer.truncated);
+        assert_eq!(newer.matches[0].kind, FileKind::Unknown);
+    }
 
     #[test]
     fn params_decode_without_their_optional_fields() {

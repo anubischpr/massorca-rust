@@ -1,0 +1,174 @@
+{
+  "note": "Recorded: captured from codex-cli 0.172.0 on 2026-11-30 (ids and fields only, no account data). Descriptions are blank.",
+  "data": [
+    {
+      "id": "gpt-6.2-sol",
+      "model": "gpt-6.2-sol",
+      "displayName": "GPT-6.2-Sol",
+      "description": "",
+      "hidden": false,
+      "defaultReasoningEffort": "low",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "low", "description": "" },
+        { "reasoningEffort": "medium", "description": "" },
+        { "reasoningEffort": "high", "description": "" },
+        { "reasoningEffort": "xhigh", "description": "" },
+        { "reasoningEffort": "max", "description": "" },
+        { "reasoningEffort": "ultra", "description": "" }
+      ],
+      "isDefault": true
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "model": "gpt-6.2-astra",
+      "displayName": "GPT-6.2-Astra",
+      "description": "",
+      "hidden": false,
+      "defaultReasoningEffort": "low",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "low", "description": "" },
+        { "reasoningEffort": "medium", "description": "" },
+        { "reasoningEffort": "high", "description": "" },
+        { "reasoningEffort": "xhigh", "description": "" },
+        { "reasoningEffort": "max", "description": "" },
+        { "reasoningEffort": "ultra", "description": "" }
+      ],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-6.1-terra",
+      "model": "gpt-6.1-terra",
+      "displayName": "GPT-6.1 Terra",
+      "description": "",
+      "hidden": false,
+      "defaultReasoningEffort": "low",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "low", "description": "" },
+        { "reasoningEffort": "medium", "description": "" },
+        { "reasoningEffort": "high", "description": "" },
+        { "reasoningEffort": "xhigh", "description": "" },
+        { "reasoningEffort": "max", "description": "" },
+        { "reasoningEffort": "ultra", "description": "" }
+      ],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-6.1-sol",
+      "model": "gpt-6.1-sol",
+      "displayName": "GPT-6.1-Sol",
+      "description": "",
+      "hidden": false,
+      "defaultReasoningEffort": "low",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "low", "description": "" },
+        { "reasoningEffort": "medium", "description": "" },
+        { "reasoningEffort": "high", "description": "" },
+        { "reasoningEffort": "xhigh", "description": "" },
+        { "reasoningEffort": "max", "description": "" },
+        { "reasoningEffort": "ultra", "description": "" }
+      ],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-6-astra",
+      "model": "gpt-6-astra",
+      "displayName": "GPT-6-Astra",
+      "description": "",
+      "hidden": false,
+      "defaultReasoningEffort": "medium",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "low", "description": "" },
+        { "reasoningEffort": "medium", "description": "" },
+        { "reasoningEffort": "high", "description": "" },
+        { "reasoningEffort": "xhigh", "description": "" },
+        { "reasoningEffort": "max", "description": "" },
+        { "reasoningEffort": "ultra", "description": "" }
+      ],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-6-sol",
+      "model": "gpt-6-sol",
+      "displayName": "GPT-6-Sol",
+      "description": "",
+      "hidden": false,
+      "defaultReasoningEffort": "medium",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "low", "description": "" },
+        { "reasoningEffort": "medium", "description": "" },
+        { "reasoningEffort": "high", "description": "" },
+        { "reasoningEffort": "xhigh", "description": "" },
+        { "reasoningEffort": "max", "description": "" },
+        { "reasoningEffort": "ultra", "description": "" }
+      ],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-6-luna",
+      "model": "gpt-6-luna",
+      "displayName": "GPT-6-Luna",
+      "description": "",
+      "hidden": false,
+      "defaultReasoningEffort": "medium",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "low", "description": "" },
+        { "reasoningEffort": "medium", "description": "" },
+        { "reasoningEffort": "high", "description": "" },
+        { "reasoningEffort": "xhigh", "description": "" },
+        { "reasoningEffort": "max", "description": "" }
+      ],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-5.6-sol",
+      "model": "gpt-5.6-sol",
+      "displayName": "GPT-5.6-Sol",
+      "description": "",
+      "hidden": false,
+      "defaultReasoningEffort": "low",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "low", "description": "" },
+        { "reasoningEffort": "medium", "description": "" },
+        { "reasoningEffort": "high", "description": "" },
+        { "reasoningEffort": "xhigh", "description": "" },
+        { "reasoningEffort": "max", "description": "" },
+        { "reasoningEffort": "ultra", "description": "" }
+      ],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-5.6-terra",
+      "model": "gpt-5.6-terra",
+      "displayName": "GPT-5.6-Terra",
+      "description": "",
+      "hidden": false,
+      "defaultReasoningEffort": "medium",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "low", "description": "" },
+        { "reasoningEffort": "medium", "description": "" },
+        { "reasoningEffort": "high", "description": "" },
+        { "reasoningEffort": "xhigh", "description": "" },
+        { "reasoningEffort": "max", "description": "" },
+        { "reasoningEffort": "ultra", "description": "" }
+      ],
+      "isDefault": false
+    },
+    {
+      "id": "gpt-5.6-luna",
+      "model": "gpt-5.6-luna",
+      "displayName": "GPT-5.6-Luna",
+      "description": "",
+      "hidden": false,
+      "defaultReasoningEffort": "medium",
+      "supportedReasoningEfforts": [
+        { "reasoningEffort": "low", "description": "" },
+        { "reasoningEffort": "medium", "description": "" },
+        { "reasoningEffort": "high", "description": "" },
+        { "reasoningEffort": "xhigh", "description": "" },
+        { "reasoningEffort": "max", "description": "" }
+      ],
+      "isDefault": false
+    }
+  ],
+  "nextCursor": null
+}
