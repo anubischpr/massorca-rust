@@ -15,6 +15,9 @@ pub const REFRESH: &str = "usage.refresh";
 /// Event topic: an account's usage reading changed, or was dropped because the account is gone. The id is
 /// `<kind>/<account id>`.
 pub const TOPIC_USAGE_CHANGED: &str = "usage.changed";
+/// The reserved account id of a host-level row: a kind with no MassOrca account reads its usage on this host as one row
+/// under this id, which no account can take (decision 0158).
+pub const HOST_ACCOUNT: &str = "host";
 
 /// Selects accounts: every account of every kind with a usage reader when both are absent. An account id the host does
 /// not know is refused with an error, never answered with an empty list.
@@ -22,7 +25,7 @@ pub const TOPIC_USAGE_CHANGED: &str = "usage.changed";
 pub struct UsageParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    /// An account id; the kind is then optional.
+    /// An account id, or [`HOST_ACCOUNT`] for a host-level row; the kind is then optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
 }
@@ -71,6 +74,7 @@ impl UsageList {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AccountUsage {
     pub kind: String,
+    /// An account id, or [`HOST_ACCOUNT`] for a host-level row.
     pub account: String,
     pub label: String,
     pub state: UsageState,
@@ -126,7 +130,18 @@ pub enum UsageState {
     /// `windows_read_at_ms`. The service tries again later, backing off.
     Error,
     /// The account's vendor sign-in is missing, so its usage is not read at all; it is read again once it is signed in.
+    /// Also the state of a signed-in account whose sign-in the vendor's usage endpoint still refuses after its own CLI
+    /// was run to refresh it (decision 0056, amendment of 2026-11-30); the account's own state is not changed by that,
+    /// and its usage is read again once its credential changes.
     SignedOut,
+    /// The account's sign-in expired, or the vendor's usage endpoint refused it, while a live session of the account
+    /// runs: that session's CLI refreshes the sign-in itself, and the service reads again on its next cycle (decision
+    /// 0056, amendment of 2026-11-30). Not an error. Windows still shown are those of an earlier `ok` reading, as of
+    /// `windows_read_at_ms`, kept as an `error` keeps them. A client that does not know it reads it as `Unknown`.
+    Refreshing,
+    /// The agent's version cannot report usage: update the agent. The service keeps the row and checks again later,
+    /// without retrying the read (decision 0158).
+    UpdateRequired,
     /// A state this client does not know.
     #[serde(other)]
     Unknown,
@@ -141,6 +156,9 @@ pub enum UsageSource {
     LocalLogs,
     /// The vendor's official usage endpoint, asked with the account's own credential (decisions 0154 and 0176).
     OfficialApi,
+    /// The vendor CLI's own usage command, run on this host with the CLI's own sign-in; no credential is lent (decision
+    /// 0158).
+    Cli,
     #[serde(other)]
     Unknown,
 }
@@ -249,7 +267,9 @@ impl UsageWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccountUsage, UsageList, UsageSource, UsageState, UsageWindow, WindowKind};
+    use super::{
+        AccountUsage, HOST_ACCOUNT, UsageList, UsageSource, UsageState, UsageWindow, WindowKind,
+    };
     use serde_json::json;
 
     #[test]
@@ -280,6 +300,27 @@ mod tests {
             usage
         );
         assert_eq!(usage.event_id(), "codex/a-1");
+    }
+
+    #[test]
+    fn the_host_row_and_the_new_names_have_their_wire_names() {
+        assert_eq!(HOST_ACCOUNT, "host");
+        assert_eq!(
+            serde_json::to_value(UsageState::UpdateRequired).unwrap(),
+            json!("update_required")
+        );
+        assert_eq!(
+            serde_json::to_value(UsageSource::Cli).unwrap(),
+            json!("cli")
+        );
+        assert_eq!(
+            serde_json::from_value::<UsageState>(json!("update_required")).unwrap(),
+            UsageState::UpdateRequired
+        );
+        assert_eq!(
+            serde_json::from_value::<UsageSource>(json!("cli")).unwrap(),
+            UsageSource::Cli
+        );
     }
 
     #[test]

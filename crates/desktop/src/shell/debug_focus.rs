@@ -31,6 +31,8 @@ fn sample_start_records() -> Vec<StoreUpdate> {
         workspaces: vec![Workspace {
             startup_agent: None,
             in_place: false,
+            archived: false,
+            pinned: false,
             id: SAMPLE_WORKSPACE.into(),
             project_id: SAMPLE_PROJECT.into(),
             kind: WorkspaceKind::Worktree,

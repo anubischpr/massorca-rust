@@ -235,6 +235,11 @@ impl SidebarRow {
         self.map_row(|r| r.tooltip(text))
     }
 
+    /// A hover card of lines for a session row: its title, agent and model, place and last activity (A101).
+    pub fn tooltip_lines(self, lines: Vec<crate::components::row_tooltip::RowTooltipLine>) -> Self {
+        self.map_row(|r| r.tooltip_lines(lines))
+    }
+
     /// Forces a visual state (gallery and visual checks only).
     pub fn preview(self, state: StatePreview) -> Self {
         self.map_row(|r| r.preview(state))

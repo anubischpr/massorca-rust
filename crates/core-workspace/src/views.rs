@@ -53,6 +53,9 @@ pub(crate) fn workspace(row: &WorkspaceRow) -> Workspace {
         setup: None,
         name_generated: row.name_generated,
         in_place: row.in_place,
+        // Set by `Workspaces::view`, which reads them from the store (decision 0187).
+        archived: false,
+        pinned: false,
     }
 }
 

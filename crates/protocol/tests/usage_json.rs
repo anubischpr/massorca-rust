@@ -227,3 +227,33 @@ fn the_official_api_source_has_its_wire_name_and_an_unknown_source_still_decodes
         }),
     );
 }
+
+#[test]
+fn refreshing_has_its_wire_name_and_an_older_client_reads_it_as_unknown() {
+    assert_wire(&UsageState::Refreshing, &json!("refreshing"));
+    let usage = AccountUsage {
+        state: UsageState::Refreshing,
+        ..AccountUsage::pending("claude", "a-5", "home")
+    };
+    assert_wire(
+        &usage,
+        &json!({
+            "kind": "claude", "account": "a-5", "label": "home", "state": "refreshing",
+            "windows": [], "source": "local_logs"
+        }),
+    );
+    /// The state as a client built before `refreshing` existed declares it.
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum OlderUsageState {
+        Pending,
+        Ok,
+        NoData,
+        Error,
+        SignedOut,
+        #[serde(other)]
+        Unknown,
+    }
+    let older: OlderUsageState = serde_json::from_value(json!("refreshing")).unwrap();
+    assert_eq!(older, OlderUsageState::Unknown);
+}
