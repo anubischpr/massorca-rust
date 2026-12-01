@@ -58,9 +58,11 @@ pub fn status_of(account: &AccountUsage) -> UsageStatus {
         // A signed-out account is never read, so it shows as signed out, not as unavailable.
         UsageState::SignedOut => UsageStatus::SignedOut,
         // Drawn as an older client would until the refreshing look (A114) and an update state land in the desktop.
-        UsageState::Refreshing | UsageState::UpdateRequired | UsageState::Unknown => {
-            UsageStatus::Unavailable
-        }
+        // A refused API key is drawn as unavailable too until its own look (A116) lands in the desktop.
+        UsageState::Refreshing
+        | UsageState::UpdateRequired
+        | UsageState::KeyRefused
+        | UsageState::Unknown => UsageStatus::Unavailable,
     }
 }
 
@@ -489,6 +491,12 @@ mod tests {
         assert_eq!(status_of(&unknown), UsageStatus::Unavailable);
         let signed_out = account("claude", "a-4", UsageState::SignedOut);
         assert_eq!(status_of(&signed_out), UsageStatus::SignedOut);
+    }
+
+    #[test]
+    fn a_refused_api_key_shows_as_unavailable_until_its_own_look() {
+        let gentle = account("gentle-shell", "host", UsageState::KeyRefused);
+        assert_eq!(status_of(&gentle), UsageStatus::Unavailable);
     }
 
     #[test]
