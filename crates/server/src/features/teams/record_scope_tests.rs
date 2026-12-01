@@ -456,17 +456,17 @@ fn a_run_creates_no_team_and_renames_only_a_team_in_its_scope() {
     );
     assert_eq!(store.get_team("a").unwrap().unwrap().name, "a");
 
-    // Its own team it renames, and a purpose is no name: those go on, as before.
+    // Its own team it renames, and a shape is not read by the router: those go on.
     let rename_b = TeamUpdateParams {
         name: Some("b-renamed".to_owned()),
         ..team_change("b")
     };
     assert!(super::team::update_team(&store, &in_folder_b, rename_b).is_ok());
-    let purpose = TeamUpdateParams {
-        purpose: Some("ships the parser".to_owned()),
+    let shape = TeamUpdateParams {
+        character: Some(massorca_protocol::methods::teams::TeamCharacter::Star),
         ..team_change("a")
     };
-    assert!(super::team::update_team(&store, &in_folder_b, purpose).is_ok());
+    assert!(super::team::update_team(&store, &in_folder_b, shape).is_ok());
 
     // The owner creates and renames any team.
     assert!(create(&Principal::Owner, "a-twin").is_ok());
@@ -525,4 +525,80 @@ fn a_run_delegating_into_another_team_is_refused_with_the_run_scope_shape() {
         super::team_delegate::plan_child(&store, &Principal::Owner, &params, &parent, &caller)
             .is_ok()
     );
+}
+
+/// The room router reads every team's purpose and workspaces decide where its work runs, so a run changes those only
+/// for a team whose every place is in its scope (decision 0191, G-i). The owner changes any.
+#[test]
+fn a_run_changes_the_purpose_or_workspaces_only_of_a_team_in_its_scope() {
+    let store = board();
+    let in_folder_b = run("b-lead", "folder-b", "bot-teams", true);
+    let purpose = |team: &str| TeamUpdateParams {
+        purpose: Some("routes every request here".to_owned()),
+        ..team_change(team)
+    };
+    let workspaces = |team: &str| TeamUpdateParams {
+        workspaces: Some(false),
+        ..team_change(team)
+    };
+
+    for change in [purpose("a"), workspaces("a")] {
+        let refused = super::team::update_team(&store, &in_folder_b, change).unwrap_err();
+        assert_eq!(
+            refused.code,
+            codes::PERMISSION_RUN_SCOPE,
+            "{}",
+            refused.message
+        );
+    }
+    let a = store.get_team("a").unwrap().unwrap();
+    assert!(a.purpose.is_empty() && a.workspaces, "{a:?}");
+    assert!(super::team::update_team(&store, &in_folder_b, purpose("b")).is_ok());
+    assert!(super::team::update_team(&store, &in_folder_b, workspaces("b")).is_ok());
+    assert!(super::team::update_team(&store, &Principal::Owner, purpose("a")).is_ok());
+    assert!(super::team::update_team(&store, &Principal::Owner, workspaces("a")).is_ok());
+}
+
+/// The room router matches a team's name without case, so two teams never share a name that differs only in case: a
+/// run's rename of its own team to `A` would take the owner's `@team:a` lines (decision 0191, G-i). The owner is held
+/// to the same rule; a team may still change the case of its own name.
+#[test]
+fn a_team_name_that_differs_from_another_only_in_case_is_refused() {
+    let store = board();
+    let in_folder_b = run("b-lead", "folder-b", "bot-teams", true);
+    let rename = |team: &str, name: &str| TeamUpdateParams {
+        name: Some(name.to_owned()),
+        ..team_change(team)
+    };
+    let create = |name: &str| {
+        super::team::create_team(
+            &store,
+            &Principal::Owner,
+            TeamCreateParams {
+                name: name.to_owned(),
+                purpose: None,
+                character: None,
+                access: None,
+                workspaces: None,
+            },
+        )
+    };
+
+    let by_run = super::team::update_team(&store, &in_folder_b, rename("b", "A")).unwrap_err();
+    assert_eq!(by_run.code, codes::TEAM_NAME_IN_USE, "{}", by_run.message);
+    let by_owner =
+        super::team::update_team(&store, &Principal::Owner, rename("b", "A")).unwrap_err();
+    assert_eq!(
+        by_owner.code,
+        codes::TEAM_NAME_IN_USE,
+        "{}",
+        by_owner.message
+    );
+    let created = create("A").unwrap_err();
+    assert_eq!(created.code, codes::TEAM_NAME_IN_USE, "{}", created.message);
+    assert_eq!(store.get_team("b").unwrap().unwrap().name, "b");
+    assert_eq!(store.list_teams().unwrap().len(), 2);
+
+    assert!(super::team::update_team(&store, &in_folder_b, rename("b", "B")).is_ok());
+    assert!(create("c").is_ok());
 }

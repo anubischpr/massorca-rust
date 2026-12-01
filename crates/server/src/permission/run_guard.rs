@@ -329,7 +329,7 @@ const HANDLER: &[(&str, &str)] = &[
     ),
     (
         "team.update",
-        "the handler refuses full access and checks a rename by every place the team uses (G-i)",
+        "the handler refuses full access and checks a name, purpose or workspaces change by every place the team uses (G-i)",
     ),
 ];
 

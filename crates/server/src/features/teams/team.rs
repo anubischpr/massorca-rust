@@ -146,9 +146,11 @@ pub(super) fn create_team(
         );
         return Err(refusal.into());
     }
+    let name = non_blank(&params.name, "the team name")?;
+    refuse_name_taken_ignoring_case(store, None, &name)?;
     let row = TeamRow {
         id: new_id(),
-        name: non_blank(&params.name, "the team name")?,
+        name,
         purpose: optional_text(params.purpose).unwrap_or_default(),
         character: character_name(params.character.unwrap_or_default())?.to_owned(),
         access: access_name(params.access.unwrap_or_default())?.to_owned(),
@@ -159,19 +161,21 @@ pub(super) fn create_team(
     Ok(team_view(&row))
 }
 
-/// Changes a team. A run renames only a team whose every place is in its scope (decision 0191, G-i), as a bot's rename:
-/// a room line names a team, so a run never changes what a name points to elsewhere.
+/// Changes a team. A run changes what the room router reads (the name, the purpose) or where work runs (the workspaces
+/// flag) only for a team whose every place is in its scope (decision 0191, G-i), as a bot's rename: a run never changes
+/// where an owner's room line goes elsewhere.
 pub(super) fn update_team(
     store: &Store,
     principal: &Principal,
     params: TeamUpdateParams,
 ) -> Result<Team, ErrorBody> {
     let mut row = selectors::team(store, &params.team)?;
-    if params.name.is_some() {
+    if params.name.is_some() || params.purpose.is_some() || params.workspaces.is_some() {
         super::require_team_in_scope(store, principal, teams::UPDATE, &row)?;
     }
     if let Some(name) = params.name {
         row.name = non_blank(&name, "the team name")?;
+        refuse_name_taken_ignoring_case(store, Some(&row.id), &row.name)?;
     }
     if let Some(purpose) = params.purpose {
         row.purpose = purpose.trim().to_owned();
@@ -189,6 +193,30 @@ pub(super) fn update_team(
         return Err(removed_meanwhile("team"));
     }
     Ok(team_view(&row))
+}
+
+/// Refuses `name` when another team's name differs from it only in case (decision 0191, G-i): the room router matches
+/// team names without case, so such a name would take the other team's `@team:` lines. `own` is the team being renamed.
+fn refuse_name_taken_ignoring_case(
+    store: &Store,
+    own: Option<&str>,
+    name: &str,
+) -> Result<(), ErrorBody> {
+    let teams = store.list_teams().map_err(store_error)?;
+    match teams
+        .iter()
+        .find(|team| Some(team.id.as_str()) != own && team.name.eq_ignore_ascii_case(name))
+    {
+        Some(taken) => Err(ErrorBody::new(
+            codes::TEAM_NAME_IN_USE,
+            format!(
+                "team {} already has this name, ignoring case; the room matches team names without case, so choose \
+                 another name",
+                taken.name
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Refused while a task of the team runs, unless `force` is given. Returns the team and the ids of its removed tasks.
