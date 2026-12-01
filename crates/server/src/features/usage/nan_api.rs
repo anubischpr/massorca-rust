@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 use super::Reading;
 use super::claude_api::reset_time;
 use super::host::{Ctx, HostRead};
-use super::official::{self, Fetched, Header, NOT_EXPECTED};
+use super::official::{self, Fetched, Header, NOT_EXPECTED, key_names, unused};
 
 /// The kind this reader reads.
 pub(super) const KIND: &str = "gentle-shell";
@@ -54,9 +54,6 @@ const BAD_COUNT: &str = "the gateway's usage answer has an unusable token count"
 const TOP_KEYS: &[&str] = &["models", "periodEnd"];
 /// An entry's keys the mapping reads.
 const ENTRY_KEYS: &[&str] = &["model", "fullCap", "cap", "tokensUsed", "periodEnd"];
-/// How many unused key names the debug line names; the others are counted.
-const NAMED_KEYS: usize = 20;
-
 /// What the request inside the lend gave.
 enum Answer {
     Body(Vec<u8>),
@@ -161,33 +158,6 @@ fn log_shape(status: Option<u16>, shape: Option<&Shape>) {
         unused_entry_keys = %key_names(&shape.entry_unused),
         "read the gateway's usage"
     );
-}
-
-/// The key names a log line may hold: those matching `[A-Za-z0-9_]{1,40}`, at most [`NAMED_KEYS`], then how many
-/// others there were.
-fn key_names(keys: &BTreeSet<String>) -> String {
-    let plain = |key: &&String| {
-        (1..=40).contains(&key.len())
-            && key
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    };
-    let named: Vec<&str> = keys
-        .iter()
-        .filter(plain)
-        .take(NAMED_KEYS)
-        .map(String::as_str)
-        .collect();
-    let others = keys.len() - named.len();
-    let mut text = if named.is_empty() {
-        "none".to_owned()
-    } else {
-        named.join(", ")
-    };
-    if others > 0 {
-        text.push_str(&format!(" and {others} other keys"));
-    }
-    text
 }
 
 /// The reading of an answer (`None` when no entry is metered), or why it is not one, with its shape.
@@ -304,15 +274,6 @@ fn positive(value: Option<&Value>) -> Option<f64> {
     value?
         .as_f64()
         .filter(|number| number.is_finite() && *number > 0.0)
-}
-
-/// The keys of `object` that are not in `used`.
-fn unused(object: &Map<String, Value>, used: &[&str]) -> BTreeSet<String> {
-    object
-        .keys()
-        .filter(|key| !used.contains(&key.as_str()))
-        .cloned()
-        .collect()
 }
 
 #[cfg(test)]
