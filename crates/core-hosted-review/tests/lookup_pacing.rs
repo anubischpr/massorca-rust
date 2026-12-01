@@ -24,6 +24,14 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
+/// A `gh api rate_limit` answer whose GraphQL budget, the one `gh pr list --json` spends, is spent until `reset` while
+/// core still has requests left.
+fn graphql_spent(reset: u64) -> String {
+    format!(
+        r#"{{"resources":{{"core":{{"limit":5000,"used":1,"remaining":4999,"reset":{reset}}},"graphql":{{"limit":5000,"used":5000,"remaining":0,"reset":{reset}}}}}}}"#
+    )
+}
+
 /// A `gh api rate_limit` answer whose core budget has `remaining` requests left until `reset`.
 fn budget(remaining: u64, reset: u64) -> String {
     format!(
@@ -295,4 +303,21 @@ fn a_missing_gh_reports_an_unavailable_budget_without_a_token_or_its_output() {
     let budget = HostedReviews::new(missing).rate_limit(false);
     assert_eq!(budget.state, HostedReviewBudgetState::Unavailable);
     assert!(budget.diagnostic.contains("not installed"), "{budget:?}");
+}
+
+#[test]
+fn a_spent_graphql_budget_pauses_until_its_reset_even_with_core_left() {
+    let fixture = Fixture::new();
+    let service = fixture.service();
+    let reset = unix_now() + 900;
+    fixture.answer("list.fail", "");
+    fixture.answer("list.err", RATE_REFUSAL);
+    fixture.answer("rate.out", &graphql_spent(reset));
+
+    fixture.for_branch(&service).expect_err("no answer to keep");
+    fixture.for_branch(&service).expect_err("still paused");
+
+    assert_eq!(service.rate_limit(false).paused_until, Some(reset));
+    assert_eq!(fixture.calls("list"), 1, "no lookup runs while paused");
+    assert_eq!(fixture.calls("rate"), 1, "a running pause reads no budget");
 }

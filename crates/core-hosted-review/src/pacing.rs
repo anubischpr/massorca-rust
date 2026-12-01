@@ -85,13 +85,16 @@ impl Pause {
     }
 
     /// Pauses until `reset_at` (Unix seconds) when it is in the future, else for the fallback; never past the longest
-    /// pause.
+    /// pause, and never shorter than a pause already running.
     pub(crate) fn start(&mut self, now: Instant, unix: u64, reset_at: Option<u64>) {
         let wait = reset_at
             .filter(|reset| *reset > unix)
             .map_or(FALLBACK_PAUSE, |reset| Duration::from_secs(reset - unix))
             .min(MAX_PAUSE);
-        self.until = Some((now + wait, unix + wait.as_secs()));
+        let next = (now + wait, unix + wait.as_secs());
+        if self.until.is_none_or(|(until, _)| until < next.0) {
+            self.until = Some(next);
+        }
     }
 }
 
@@ -120,14 +123,20 @@ impl KeptBudget {
         self.kept = Some((now, budget));
     }
 
-    /// The core bucket's reset time when the kept budget says it is spent.
-    pub(crate) fn core_reset(&self) -> Option<u64> {
+    /// The latest reset among the spent budgets a lookup uses: core, and GraphQL, which `gh pr list --json` calls.
+    pub(crate) fn spent_reset(&self) -> Option<u64> {
         let (_, budget) = self.kept.as_ref()?;
         budget
             .buckets
             .iter()
-            .find(|bucket| bucket.name == HostedReviewBucketName::Core && bucket.remaining == 0)
+            .filter(|bucket| {
+                matches!(
+                    bucket.name,
+                    HostedReviewBucketName::Core | HostedReviewBucketName::Graphql
+                ) && bucket.remaining == 0
+            })
             .map(|bucket| bucket.reset_at)
+            .max()
     }
 }
 
@@ -206,7 +215,14 @@ mod tests {
         assert_eq!(pause.active(now), Some(1300));
         assert_eq!(pause.active(now + Duration::from_secs(301)), None);
         pause.start(now, 1000, Some(900));
-        assert_eq!(pause.active(now), Some(1000 + FALLBACK_PAUSE.as_secs()));
+        assert_eq!(
+            pause.active(now),
+            Some(1300),
+            "a shorter pause never cuts one short"
+        );
+        let mut fallback = Pause::default();
+        fallback.start(now, 1000, Some(900));
+        assert_eq!(fallback.active(now), Some(1000 + FALLBACK_PAUSE.as_secs()));
         pause.start(now, 1000, Some(1000 + 10 * MAX_PAUSE.as_secs()));
         assert_eq!(pause.active(now), Some(1000 + MAX_PAUSE.as_secs()));
     }
@@ -230,7 +246,7 @@ mod tests {
         assert!(kept.fresh(ttl, now, 1000).is_some());
         assert!(kept.fresh(ttl, now + ttl, 1000).is_none());
         assert!(kept.fresh(ttl, now, 1060).is_none());
-        assert_eq!(kept.core_reset(), Some(1300));
+        assert_eq!(kept.spent_reset(), Some(1300));
     }
 
     #[test]

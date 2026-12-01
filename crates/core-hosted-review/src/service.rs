@@ -357,11 +357,15 @@ impl HostedReviews {
         }
     }
 
-    /// Pauses lookups after a rate-limit refusal, until the core budget resets as one fresh budget read says, else for
-    /// the fallback pause. Returns the Unix second the pause ends at.
+    /// Pauses lookups after a rate-limit refusal, until the spent core or GraphQL budget resets as one fresh budget read
+    /// says, else for the fallback pause. A pause already running is kept without another read. Returns the Unix second
+    /// the pause ends at.
     fn pause_for_rate_limit(&self) -> u64 {
+        if let Some(until) = self.pause().active(Instant::now()) {
+            return until;
+        }
         let _ = self.rate_limit(true);
-        let reset = self.budget().core_reset();
+        let reset = self.budget().spent_reset();
         let mut pause = self.pause();
         let now = Instant::now();
         pause.start(now, unix_now(), reset);

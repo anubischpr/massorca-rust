@@ -30,8 +30,10 @@ with the token variables removed, like every 0186 command, and the service never
   from before its reset is expired), or when the caller passes `force`.
 - **Pause.** When `gh` refuses a branch lookup for GitHub's primary or secondary rate limit (its `API rate limit
   exceeded` or `secondary rate limit` message, or HTTP 429), the service reads the budget once with `force` and pauses
-  every branch lookup on the host until the core bucket's reset, when that bucket is spent; otherwise for 60 seconds.
-  No pause lasts longer than an hour, whatever the clock or the answer says. While paused, no lookup runs `gh`.
+  every branch lookup on the host until the latest reset of the spent budgets a lookup uses (core, and GraphQL, which
+  `gh pr list --json` calls); with neither spent, for 60 seconds. No pause lasts longer than an hour, whatever the clock
+  or the answer says, and a later refusal never shortens a running pause or reads the budget again. While paused, no
+  lookup runs `gh`.
 - **Last known answer.** The service keeps the last answer the provider gave for each branch (at most 128 branches, the
   oldest dropped first, all in memory). When the provider is rate-limited, paused, or cannot answer (a timeout, a
   network failure, an unreadable answer), `hosted_review.for_branch` returns that answer with a `stale` mark: `reason`
