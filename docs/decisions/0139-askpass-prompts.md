@@ -36,9 +36,9 @@ The conditions set by the orchestrator, and how this decision meets each:
 
 1. **OpenSSH version and `SSH_ASKPASS_REQUIRE`.** `SSH_ASKPASS_REQUIRE` first
    appears in OpenSSH 8.4, released 2020-09-27. The 8.4 release notes list it as
-   a new variable "to allow some additional control over the use of ssh-askpass",
-   "including forcibly enabling and disabling its use". Sources read on
-   2026-11-30:
+   the variable that "allow[s] some additional control over the use of ssh-askpass
+   via a new $SSH_ASKPASS_REQUIRE environment variable", "including forcibly
+   enabling and disabling its use". Sources read on 2026-11-30:
    - ssh(1) man page, https://man.openbsd.org/ssh.1: `force` uses the askpass
      program for passphrase input "regardless of whether DISPLAY is set";
      `prefer` and `never` are the other values. The page does not say whether a
@@ -89,8 +89,9 @@ The conditions set by the orchestrator, and how this decision meets each:
    prompt, which carries ssh's fingerprint line, and asks an explicit question
    whose default is no. Only the word `yes` (after trimming) gets `yes`; every
    other answer, including Enter, gets `no`. The broker sends `no` for an empty
-   answer, because OpenSSH treats an empty answer to its own yes/no question as
-   yes. Any other prompt is a secret. Whether OpenSSH sends its host-key question
+   answer, because OpenSSH's `ask_permission()` treats an empty answer as yes
+   (`readpass.c`); whether a host-key question uses that function is not
+   confirmed, so the broker never relies on it. Any other prompt is a secret. Whether OpenSSH sends its host-key question
    through askpass under `force` is not confirmed by the sources read (the man
    page is silent, and `readpass.c` does not show the `confirm()` caller). The
    design works either way: if askpass is used, the broker answers; if not, ssh

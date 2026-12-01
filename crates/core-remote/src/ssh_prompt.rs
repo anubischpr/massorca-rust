@@ -74,8 +74,8 @@ impl fmt::Debug for PromptSetup {
     }
 }
 
-/// The answer a host-key question gets: `yes` only when the user typed it. Never empty, never a guess: OpenSSH's own
-/// yes-or-no question treats an empty answer as yes, so an empty one is refused here.
+/// The answer a host-key question gets: `yes` only when the user typed it. Never empty, never a guess: OpenSSH's
+/// `ask_permission()` treats an empty answer as yes, so an empty one is refused here.
 pub fn host_key_reply(typed: &str) -> &'static str {
     if typed.trim() == "yes" { "yes" } else { "no" }
 }
