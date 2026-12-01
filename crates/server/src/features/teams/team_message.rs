@@ -10,13 +10,12 @@ use massorca_core_store::{
 };
 use massorca_protocol::methods::events::{TOPIC_TASK_CHANGED, TOPIC_TEAM_ROOM_CHANGED};
 use massorca_protocol::methods::team_room::{
-    self, MAX_MESSAGE_BODY_BYTES, MAX_MESSAGE_SUBJECT_CHARS, MessageDelivery, MessagePriority,
-    MessageType, TO_PARENT, TeamInbox, TeamInboxParams, TeamMessage, TeamMessageReplyParams,
-    TeamMessageSendParams, TeamMessageSent, WorkerOutcome,
+    self, MAX_MESSAGE_SUBJECT_CHARS, MessageDelivery, MessagePriority, MessageType, TO_PARENT,
+    TeamInbox, TeamInboxParams, TeamMessage, TeamMessageReplyParams, TeamMessageSendParams,
+    TeamMessageSent, WorkerOutcome,
 };
 use massorca_protocol::methods::teams::ChildReport;
 use massorca_protocol::{ErrorBody, capabilities, codes};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::context::{Registries, RequestCtx};
@@ -29,7 +28,11 @@ use crate::registry::RegistrationHandle;
 use super::task_outcome::outcome_word;
 use super::task_state::{self, Session};
 use super::team_delegate::bot_run;
+use crate::features::message_text::{checked_body, checked_subject, wire_name};
+// The test module reads the body limit through this module.
 use super::{blocking, invalid, non_blank, optional_text, store_error};
+#[cfg(test)]
+use massorca_protocol::methods::team_room::MAX_MESSAGE_BODY_BYTES;
 
 /// The request id a message's prompt is queued under, so a retried wake queues it once.
 const QUEUE_REQUEST_PREFIX: &str = "team-message-";
@@ -588,38 +591,6 @@ fn checked_outcome(
     }
 }
 
-fn checked_subject(subject: &str) -> Result<String, ErrorBody> {
-    let subject = non_blank(subject, "the subject")?;
-    if subject.chars().count() > MAX_MESSAGE_SUBJECT_CHARS {
-        return Err(invalid(format!(
-            "a subject holds at most {MAX_MESSAGE_SUBJECT_CHARS} characters"
-        )));
-    }
-    if subject.chars().any(char::is_control) {
-        return Err(invalid("a subject is one line without control characters"));
-    }
-    Ok(subject)
-}
-
-/// A body fits one agent prompt and holds no control character a terminal could act on (decision 0058).
-fn checked_body(body: &str) -> Result<String, ErrorBody> {
-    let body = non_blank(body, "the body")?;
-    if body.len() > MAX_MESSAGE_BODY_BYTES {
-        return Err(invalid(format!(
-            "a body holds at most {MAX_MESSAGE_BODY_BYTES} bytes"
-        )));
-    }
-    if body
-        .chars()
-        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
-    {
-        return Err(invalid(
-            "a body holds no control characters other than tab and line breaks",
-        ));
-    }
-    Ok(body)
-}
-
 fn task_outcome(outcome: WorkerOutcome) -> TaskOutcome {
     match outcome {
         WorkerOutcome::Succeeded => TaskOutcome::Success,
@@ -699,14 +670,6 @@ fn bot_name(store: &Store, id: Option<&str>) -> Result<Option<String>, ErrorBody
         return Ok(None);
     };
     Ok(store.get_bot(id).map_err(store_error)?.map(|bot| bot.name))
-}
-
-/// The protocol's name of a unit enum value, as the store keeps it.
-fn wire_name<T: Serialize>(value: &T) -> String {
-    match serde_json::to_value(value) {
-        Ok(serde_json::Value::String(name)) => name,
-        _ => String::new(),
-    }
 }
 
 /// A stored name read back; a name this build does not know is the enum's `Unknown`.

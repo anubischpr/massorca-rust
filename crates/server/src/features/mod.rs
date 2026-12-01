@@ -24,6 +24,7 @@ mod history;
 mod host;
 mod hosted_review;
 mod hosted_services;
+mod message_text;
 mod orchestration;
 mod port_urls;
 mod projects;
