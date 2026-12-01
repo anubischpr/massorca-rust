@@ -227,7 +227,7 @@ fn open_no_follow(path: &str) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     #[cfg(windows)]
     {
@@ -598,19 +598,41 @@ mod recorded_tests {
         assert_eq!(error.code, codes::FILE_NOT_A_FILE);
     }
 
+    /// A file symbolic link on Windows. It needs the symlink privilege or Developer Mode, so it is ignored by default and
+    /// proves nothing when skipped: run `--ignored` where the privilege is granted. The junction test is the default check.
     #[cfg(windows)]
     #[test]
+    #[ignore = "needs the symlink privilege or Developer Mode; run with --ignored where it is granted"]
     fn a_symlink_at_the_final_component_is_refused() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let target = written(dir.path(), "secret.txt", b"not for the chat");
         let link = dir.path().join("report.html");
-        // Creating a file symbolic link needs the symlink privilege or Developer Mode; without it there is no link to test.
-        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
-            return;
-        }
+        std::os::windows::fs::symlink_file(&target, &link).expect("create the file symlink");
         let error = read_within(&link.display().to_string(), Duration::from_secs(10))
             .expect_err("a link at the final component");
         assert_eq!(error.code, codes::FILE_NOT_A_FILE);
+    }
+
+    /// A junction at the final component is a reparse point and needs no privilege, so this runs on every Windows host.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_at_the_final_component_is_refused() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let folder = dir.path().join("real");
+        std::fs::create_dir(&folder).expect("a real folder");
+        let link = dir.path().join("report.html");
+        let made = massorca_process::command("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&folder)
+            .status()
+            .expect("run mklink");
+        assert!(made.success(), "mklink /J makes the junction");
+        let error = read_within(&link.display().to_string(), Duration::from_secs(10))
+            .expect_err("a junction at the final component");
+        assert_eq!(error.code, codes::FILE_NOT_A_FILE);
+        // Remove the junction itself, never the folder it points to.
+        std::fs::remove_dir(&link).expect("remove the junction");
     }
 
     #[cfg(unix)]

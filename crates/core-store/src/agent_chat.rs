@@ -381,16 +381,33 @@ impl Store {
         )
     }
 
-    /// The tool-call and diff items of a session's journal, oldest first: the items that can record a file as written
-    /// (REM-27). Only this session's journal is read.
-    pub fn chat_write_items(&self, session: &str) -> Result<Vec<ChatItemRow>, StoreError> {
+    /// The tool-call and diff items of a session's journal whose body contains `needle`, oldest first: a prefilter for
+    /// the items that can record a file as written (REM-27). `needle` is literal; `%` and `_` are not wildcards.
+    pub fn chat_write_items(
+        &self,
+        session: &str,
+        needle: &str,
+    ) -> Result<Vec<ChatItemRow>, StoreError> {
         self.query_all(
             &format!(
-                "{SELECT_ITEMS} WHERE session_id = ?1 AND type IN ('tool_use', 'diff') ORDER BY position"
+                "{SELECT_ITEMS} WHERE session_id = ?1 AND type IN ('tool_use', 'diff') \
+                 AND body LIKE ?2 ESCAPE '\\' ORDER BY position"
             ),
-            params![session],
+            params![session, format!("%{}%", Self::escape_like(needle))],
             item_from_row,
         )
+    }
+
+    /// `text` with the LIKE escape character and both wildcards escaped.
+    fn escape_like(text: &str) -> String {
+        let mut escaped = String::with_capacity(text.len());
+        for ch in text.chars() {
+            if matches!(ch, '\\' | '%' | '_') {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+        escaped
     }
 
     /// The items of one turn whose body is of `item_type`, oldest first.

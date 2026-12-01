@@ -1008,15 +1008,16 @@ mod tests {
 
     #[test]
     fn a_recorded_write_is_found_in_its_own_chats_journal_only() {
+        use crate::chat::recorded_writes::{json_needle, records_write};
         let (store, session) = chat_session();
         let mut state = JournalState::open(&store, &session).unwrap();
-        let tool_call = |id: &str, name: &str| JournalOp::Add {
+        let tool_call = |id: &str, name: &str, input: &str| JournalOp::Add {
             key: Some(format!("tool:{id}")),
             parent: None,
             body: ChatItemBody::ToolUse(ToolUse {
                 tool_use_id: id.to_owned(),
                 name: name.to_owned(),
-                input_summary: "/work/out/report.html".to_owned(),
+                input_summary: input.to_owned(),
                 status: ToolStatus::Completed,
                 output_summary: None,
                 truncated: false,
@@ -1024,25 +1025,46 @@ mod tests {
         };
         let mut writer = JournalWriter::new(&store, &session, &mut state);
         writer.start_turn("go").unwrap();
-        writer.apply(tool_call("w", "Write")).unwrap();
-        writer.apply(tool_call("r", "Read")).unwrap();
+        writer
+            .apply(tool_call("w", "Write", "/work/out/report.html"))
+            .unwrap();
+        writer
+            .apply(tool_call("r", "Read", "/work/out/report.html"))
+            .unwrap();
+        writer
+            .apply(tool_call("a", "Write", "/work/out/a_b%c.html"))
+            .unwrap();
+        writer
+            .apply(tool_call("x", "Write", "/work/out/aXb%c.html"))
+            .unwrap();
         writer.finish();
-        let recorded = |chat: &str| {
+        let recorded = |chat: &str, path: &str| {
             store
-                .chat_write_items(chat)
+                .chat_write_items(chat, &json_needle(path))
                 .unwrap()
                 .into_iter()
                 .map(item_of)
-                .any(|item| {
-                    crate::chat::recorded_writes::records_write(&item.body, "/work/out/report.html")
-                })
+                .any(|item| records_write(&item.body, path))
         };
-        assert_eq!(store.chat_write_items(&session).unwrap().len(), 2);
-        assert!(recorded(&session), "the chat's own Write is recorded");
-        assert!(
-            !recorded("another-chat"),
-            "another chat's journal is never read"
+        // The prefilter keeps the Read as a candidate; the exact rule rejects it.
+        assert_eq!(
+            store
+                .chat_write_items(&session, &json_needle("/work/out/report.html"))
+                .unwrap()
+                .len(),
+            2
         );
+        assert!(recorded(&session, "/work/out/report.html"));
+        assert!(!recorded("another-chat", "/work/out/report.html"));
+        // `_` and `%` in the path are literal: the needle for a_b%c matches one row, not the aXb%c row.
+        assert_eq!(
+            store
+                .chat_write_items(&session, &json_needle("/work/out/a_b%c.html"))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(recorded(&session, "/work/out/a_b%c.html"));
     }
 
     #[test]

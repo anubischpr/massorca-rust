@@ -4,8 +4,8 @@
 use clap::{Args, Subcommand};
 use massorca_client::Client;
 use massorca_protocol::methods::files::{
-    FileEntry, FileKind, FileList, FileListParams, FileRead, FileReadParams, FileReadRecordedParams,
-    FileSearch, FileSearchParams, MAX_RANGE_BYTES, MAX_READ_BYTES,
+    FileEntry, FileKind, FileList, FileListParams, FileRead, FileReadParams,
+    FileReadRecordedParams, FileSearch, FileSearchParams, MAX_RANGE_BYTES, MAX_READ_BYTES,
 };
 
 use crate::connect::connect;

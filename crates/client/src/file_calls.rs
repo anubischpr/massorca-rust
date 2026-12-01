@@ -7,7 +7,6 @@ use massorca_protocol::methods::files::{
     self, FileList, FileListParams, FileRead, FileReadParams, FileReadRecordedParams, FileSearch,
     FileSearchParams,
 };
-};
 
 use crate::client::Client;
 use crate::error::ClientError;

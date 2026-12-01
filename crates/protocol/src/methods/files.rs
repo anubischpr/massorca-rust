@@ -96,7 +96,8 @@ impl FileReadParams {
 }
 
 /// Params of `file.read_recorded`: a chat session's journal must record the absolute `path` as written by one of its
-/// file-writing tools (REM-27). The host opens only the path spelled exactly as the journal spells it.
+/// file-writing tools (REM-27). The host opens only the path spelled exactly as the journal spells it. The rule is that
+/// the chat recorded the path as written at some point: it is not proof of the file's current content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileReadRecordedParams {
     /// The chat session whose journal is searched.

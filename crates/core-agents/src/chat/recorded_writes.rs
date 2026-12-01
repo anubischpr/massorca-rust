@@ -1,19 +1,31 @@
 //! What a chat's journal records as written by a file-writing tool (REM-27): the paths `file.read_recorded` may serve.
 //! Reads, searches, shell commands, user and assistant text prove nothing about a file, so they never match.
 
-use massorca_protocol::methods::chat::{ChatItemBody, ToolStatus, ToolUse};
+use massorca_protocol::methods::chat::{ChatItemBody, DiffStatus, ToolStatus, ToolUse};
 
 /// The tools whose completed call writes the file its input names (`input_summary` is that path for each).
 const WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
 
-/// Whether `body` records the file at the absolute `path` as written: a completed call of a write tool naming it, or a
-/// provider's diff of it.
+/// Whether `body` records the file at the absolute `path` as written at some point: a completed call of a write tool
+/// naming it, or a provider's diff of it that did not delete it. It is not proof of the file's current content.
 pub(crate) fn records_write(body: &ChatItemBody, path: &str) -> bool {
     match body {
         ChatItemBody::ToolUse(tool) => writes_file(tool, path),
-        ChatItemBody::Diff { path: diffed, .. } => diffed == path,
+        ChatItemBody::Diff {
+            path: diffed,
+            status,
+            ..
+        } => diffed == path && *status != DiffStatus::Deleted,
         _ => false,
     }
+}
+
+/// The path as a journal body spells it inside a JSON string, the literal the store's prefilter searches for. Bodies
+/// are stored as JSON, so a backslash or a quote in the path is escaped there.
+pub(crate) fn json_needle(path: &str) -> String {
+    serde_json::to_string(path)
+        .map(|quoted| quoted.trim_matches('"').to_owned())
+        .unwrap_or_default()
 }
 
 /// A completed write-tool call whose input is exactly `path`. A truncated input cannot name the file, so it proves nothing.
@@ -30,7 +42,7 @@ mod tests {
         ChatItemBody, DiffStatus, MessageState, ToolStatus, ToolUse,
     };
 
-    use super::records_write;
+    use super::{json_needle, records_write};
 
     const PATH: &str = "/home/person/out/report.html";
 
@@ -109,6 +121,27 @@ mod tests {
         };
         assert!(records_write(&diff, PATH));
         assert!(!records_write(&diff, "/home/person/out/other.html"));
+    }
+
+    #[test]
+    fn a_deleted_file_is_not_recorded_as_written() {
+        let body = ChatItemBody::Diff {
+            path: PATH.to_owned(),
+            status: DiffStatus::Deleted,
+            old_path: None,
+            patch: String::new(),
+            truncated: false,
+        };
+        assert!(!records_write(&body, PATH));
+    }
+
+    #[test]
+    fn the_needle_is_the_path_spelled_inside_a_json_string() {
+        assert_eq!(json_needle(PATH), PATH);
+        assert_eq!(
+            json_needle(r#"C:\work\a "b".html"#),
+            r#"C:\\work\\a \"b\".html"#
+        );
     }
 
     #[test]

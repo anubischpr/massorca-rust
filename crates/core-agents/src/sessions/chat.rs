@@ -895,9 +895,10 @@ impl Agents {
     /// (REM-27). Another chat's journal is never read.
     pub fn chat_records_write(&self, session: &str, path: &str) -> Result<bool, AgentError> {
         let session = self.chat_session(session)?;
+        let needle = recorded_writes::json_needle(path);
         Ok(self
             .store()
-            .chat_write_items(&session)?
+            .chat_write_items(&session, &needle)?
             .into_iter()
             .map(journal::item_of)
             .any(|item| recorded_writes::records_write(&item.body, path)))

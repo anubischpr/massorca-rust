@@ -9,7 +9,9 @@ use interprocess::local_socket::ListenerOptions;
 use interprocess::local_socket::traits::tokio::Listener as _;
 use massorca_client::{Client, ClientError, ConnectOptions};
 use massorca_profile::{Profile, ensure_dir, local_socket_name};
-use massorca_protocol::methods::files::{FileListParams, FileReadParams, FileReadRecordedParams, FileSearchParams};
+use massorca_protocol::methods::files::{
+    FileListParams, FileReadParams, FileReadRecordedParams, FileSearchParams,
+};
 use massorca_protocol::{
     ErrorBody, Frame, MAX_FRAME_LEN_LOCAL, Message, PROTOCOL_VERSION, PeerInfo, capabilities,
     codes, read_frame, write_frame,
