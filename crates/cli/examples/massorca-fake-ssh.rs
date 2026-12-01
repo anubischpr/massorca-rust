@@ -7,7 +7,8 @@
 //! - It then waits up to a minute instead of exiting, so a test sees whether the client killed it.
 //! - Without `-W` it answers only the probes that run before an install, and only when a test scripts them (REM-23):
 //!   `uname -sm` prints `FAKE_SSH_UNAME`, and a PowerShell probe prints `FAKE_SSH_POWERSHELL` or fails as a missing
-//!   program when unset. Any other command, and `uname -sm` without `FAKE_SSH_UNAME`, fails as a refused login does.
+//!   program when unset. `FAKE_SSH_GUI_SESSION` (`yes` or `no`) answers the desktop session probe of a macOS install
+//!   (decision 0220). Any other command, and `uname -sm` without `FAKE_SSH_UNAME`, fails as a refused login does.
 
 use std::env;
 use std::fs::OpenOptions;
@@ -81,8 +82,18 @@ fn answer_command(args: &[String]) -> ExitCode {
             }
         };
     }
+    if command.starts_with("launchctl print \"gui/$(id -u)\"") {
+        return match env::var("FAKE_SSH_GUI_SESSION").as_deref() {
+            Ok("yes") => ExitCode::SUCCESS,
+            Ok(_) => ExitCode::from(LAUNCHCTL_NO_DOMAIN),
+            Err(_) => unscripted(command),
+        };
+    }
     unscripted(command)
 }
+
+/// What `launchctl print` exits with for a domain that does not exist, such as `gui/<uid>` with no desktop session.
+const LAUNCHCTL_NO_DOMAIN: u8 = 113;
 
 /// Prints a scripted reply, as the remote command's output.
 fn print_reply(reply: &str) -> ExitCode {

@@ -147,23 +147,77 @@ fn elf_program() -> Vec<u8> {
 }
 
 #[test]
-fn macos_on_arm64_is_refused_before_anything_is_uploaded() {
+fn macos_on_arm64_without_a_desktop_session_is_refused_and_nothing_is_uploaded() {
     let fake = Throwaway::new();
     let program = fake.program_file(
         "massorca-darwin-aarch64",
         &macho_program(CPU_TYPE_ARM64, MH_EXECUTE),
     );
-    let output = fake.add_ssh(&program, &[("FAKE_SSH_UNAME", "Darwin arm64")]);
+    let output = fake.add_ssh(
+        &program,
+        &[
+            ("FAKE_SSH_UNAME", "Darwin arm64"),
+            ("FAKE_SSH_GUI_SESSION", "no"),
+        ],
+    );
     let (code, message) = error_of(&output);
-    assert_eq!(code, "host.unsupported_system", "{message}");
+    assert_eq!(code, "host.macos_no_gui_session", "{message}");
     assert!(
-        message.contains("macOS") && message.contains("darwin-aarch64"),
+        message.contains("desktop") && message.contains("system daemon"),
         "{message}"
     );
-    assert_eq!(
-        fake.remote_commands(),
-        ["uname -sm"],
-        "nothing may change on a macOS host yet"
+    let commands = fake.remote_commands();
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(commands[0], "uname -sm");
+    assert!(
+        commands[1].starts_with("launchctl print \"gui/"),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn macos_on_arm64_with_a_desktop_session_starts_the_launch_agent_install() {
+    let fake = Throwaway::new();
+    let program = fake.program_file(
+        "massorca-darwin-aarch64",
+        &macho_program(CPU_TYPE_ARM64, MH_EXECUTE),
+    );
+    // The fake answers no install step, so the run ends at the first one it is not scripted for: the log shows it.
+    let output = fake.add_ssh(
+        &program,
+        &[
+            ("FAKE_SSH_UNAME", "Darwin arm64"),
+            ("FAKE_SSH_GUI_SESSION", "yes"),
+        ],
+    );
+    assert!(!output.status.success(), "the fake answers no upload");
+    let commands = fake.remote_commands();
+    assert_eq!(commands.len(), 3, "{commands:?}");
+    assert_eq!(commands[0], "uname -sm");
+    assert!(
+        commands[1].starts_with("launchctl print \"gui/"),
+        "{commands:?}"
+    );
+    assert!(
+        commands[2].contains("\"$HOME/Library/LaunchAgents\""),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn linux_x86_64_install_asks_for_no_desktop_session() {
+    let fake = Throwaway::new();
+    let program = fake.program_file("massorca-linux-x86_64", &elf_program());
+    let _ = fake.add_ssh(&program, &[("FAKE_SSH_UNAME", "Linux x86_64")]);
+    let commands = fake.remote_commands();
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(commands[0], "uname -sm");
+    assert!(commands[1].contains(".config/systemd/user"), "{commands:?}");
+    assert!(
+        commands
+            .iter()
+            .all(|command| !command.contains("launchctl")),
+        "{commands:?}"
     );
 }
 

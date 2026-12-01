@@ -728,7 +728,7 @@ pub enum HostCommand {
     },
     /// Lists the online Tailscale peers, and which of them run massorca.
     Discover,
-    /// Installs or upgrades massorca on a Linux host over SSH, then pairs with it.
+    /// Installs or upgrades massorca on a Linux or macOS host over SSH, then pairs with it.
     AddSsh(HostAddSshArgs),
     /// Updates a paired host's service over its connection: shows the current version and the one to install, asks
     /// for confirmation, uploads the binary, and waits for the restarted service. Needs host-admin on the host.
@@ -841,7 +841,7 @@ pub struct HostRouteArgs {
 pub struct HostAddSshArgs {
     /// SSH destination, as ssh takes it: [user@]host.
     pub target: String,
-    /// Linux massorca binary to install: an ELF file for x86_64 or aarch64.
+    /// massorca binary to install: an ELF file for Linux x86_64 or aarch64, or an arm64 Mach-O file for macOS.
     #[arg(long, value_name = "PATH")]
     pub binary: PathBuf,
     /// Host name to store the server as. Defaults to the server's name in the pairing offer.

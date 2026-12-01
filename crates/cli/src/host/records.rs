@@ -176,12 +176,14 @@ fn removal_lines(removal: &Removal) -> Vec<String> {
     lines
 }
 
-/// Stops the service on the SSH host and removes its install directory (decision 0045).
+/// Stops the service on the SSH host and removes its install directory (decision 0045): the systemd unit on Linux, the
+/// LaunchAgent on macOS (decision 0220). The host's OS is probed first, as the install does.
 async fn uninstall_over_ssh(target: &str) -> Result<(), CliError> {
     let target = target.to_owned();
     tokio::task::spawn_blocking(move || -> Result<(), CliError> {
         let shell = SystemSsh::new(&target, Vec::new())?;
-        bootstrap::uninstall(&shell, DEFAULT_REMOTE_DIR)?;
+        let host = bootstrap::probe_target(&shell)?;
+        bootstrap::uninstall_service(&shell, DEFAULT_REMOTE_DIR, host)?;
         Ok(())
     })
     .await?

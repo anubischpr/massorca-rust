@@ -1,4 +1,5 @@
-//! `massorca host add-ssh`: installs or upgrades the service on a Linux host over SSH, then pairs with it (decision 0044).
+//! `massorca host add-ssh`: installs or upgrades the service on a Linux or macOS host over SSH, then pairs with it
+//! (decisions 0044, 0220).
 
 use std::path::PathBuf;
 
