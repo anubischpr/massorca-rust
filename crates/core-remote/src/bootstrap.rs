@@ -1,5 +1,7 @@
-//! Installs, upgrades and removes the MassOrca service on a Linux host over SSH (decisions 0044, 0045).
+//! Installs, upgrades and removes the MassOrca service on a Linux host over SSH (decisions 0044, 0045). A macOS host is
+//! probed and its program checked, but not installed yet (REM-23).
 
+use std::fmt::Write;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -44,6 +46,16 @@ const ELF_CLASS_64: u8 = 2;
 const ELF_DATA_LSB: u8 = 1;
 const EM_X86_64: u16 = 0x3E;
 const EM_AARCH64: u16 = 0xB7;
+
+/// The Mach-O header bytes checked here: magic (0..4), cputype (4..8), filetype (12..16).
+const MACHO_HEADER_LEN: usize = 16;
+/// `MH_MAGIC_64` (0xFEEDFACF) as the bytes of a 64-bit little-endian Mach-O file.
+const MACHO_MAGIC_64: [u8; 4] = [0xCF, 0xFA, 0xED, 0xFE];
+const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+const MH_EXECUTE: u32 = 2;
+/// Asked only when `uname` does not name the host (REM-23); its reply goes into the error.
+pub const POWERSHELL_PROBE: &str = "powershell -NoProfile -NonInteractive -Command \"[System.Environment]::OSVersion.VersionString\"";
 
 /// What to install and how the service listens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,11 +201,14 @@ pub fn bootstrap(
     let binary = std::fs::read(&plan.binary)?;
 
     progress("Checking the remote system");
-    let RemoteMachine {
-        os: remote_os,
-        arch: remote_arch,
-    } = probe_machine(shell)?;
-    check_elf(&binary, &remote_arch)?;
+    let target = probe_target(shell)?;
+    check_host_binary(&binary, target)?;
+    if target == HostTarget::DarwinAarch64 {
+        return Err(BootstrapError::UnsupportedSystem(format!(
+            "installing massorca on a macOS host is not available yet ({}): nothing was changed on the host",
+            target.name()
+        )));
+    }
 
     progress("Uploading the binary");
     checked(
@@ -227,8 +242,8 @@ pub fn bootstrap(
     let offer = offer_from(&shell.run(&offer_command, None)?)?;
 
     Ok(BootstrapReport {
-        remote_os,
-        remote_arch,
+        remote_os: target.os().to_owned(),
+        remote_arch: target.arch().to_owned(),
         remote_binary: format!("~/{rest}/bin/massorca"),
         unit_path: unit_path_display(),
         offer,
@@ -248,20 +263,81 @@ pub fn install_over_ssh(
     bootstrap(&shell, plan, progress)
 }
 
-/// The machine an SSH host reports for `uname -sm`, once it is one MassOrca runs on (decision 0044).
+/// The machine an SSH host reports for `uname -sm`, once it is one MassOrca runs on (decision 0044, REM-23).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteMachine {
-    /// The host's system, `Linux`.
+    /// The host's system: `Linux` or `Darwin`.
     pub os: String,
-    /// The host's machine, `x86_64` or `aarch64`.
+    /// The host's machine: `x86_64` or `aarch64` (macOS runs on arm64 only).
     pub arch: String,
+}
+
+/// A host MassOrca runs on, and the program the release builds for it (`massorca-<name>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostTarget {
+    LinuxX86_64,
+    LinuxAarch64,
+    DarwinAarch64,
+}
+
+impl HostTarget {
+    /// The system `uname -s` names for this host.
+    pub fn os(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 | Self::LinuxAarch64 => "Linux",
+            Self::DarwinAarch64 => "Darwin",
+        }
+    }
+
+    /// The machine `uname -m` names for this host.
+    pub fn arch(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 => "x86_64",
+            Self::LinuxAarch64 | Self::DarwinAarch64 => "aarch64",
+        }
+    }
+
+    /// The name of this host's program in the release.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 => "linux-x86_64",
+            Self::LinuxAarch64 => "linux-aarch64",
+            Self::DarwinAarch64 => "darwin-aarch64",
+        }
+    }
 }
 
 /// Checks the host with `uname -sm` and names its machine. Installs nothing, so a UI can test a host with it.
 pub fn probe_machine(shell: &dyn RemoteShell) -> Result<RemoteMachine, BootstrapError> {
-    let uname = checked(shell.run("uname -sm", None)?, "checking the remote system")?;
-    let (os, arch) = parse_uname(&uname.stdout)?;
-    Ok(RemoteMachine { os, arch })
+    let target = probe_target(shell)?;
+    Ok(RemoteMachine {
+        os: target.os().to_owned(),
+        arch: target.arch().to_owned(),
+    })
+}
+
+/// The target of the host. `uname -sm` decides when it names one MassOrca runs on; otherwise the PowerShell probe is
+/// asked too and the error carries both replies (REM-23). Darwin on x86_64 is refused at once: there is no such build.
+fn probe_target(shell: &dyn RemoteShell) -> Result<HostTarget, BootstrapError> {
+    let uname = shell.run("uname -sm", None)?;
+    if uname.status == 0 {
+        if let Some(target) = target_of_uname(&uname.stdout) {
+            return Ok(target);
+        }
+        let (system, machine) = uname_words(&uname.stdout);
+        if system == "Darwin" && machine == "x86_64" {
+            return Err(BootstrapError::UnsupportedSystem(
+                "macOS on x86_64 is not supported: there is no x86_64 build of MassOrca for macOS"
+                    .to_owned(),
+            ));
+        }
+    }
+    let powershell = shell.run(POWERSHELL_PROBE, None)?;
+    Err(BootstrapError::UnsupportedSystem(format!(
+        "checking the remote system found no MassOrca machine: `uname -sm` replied {}; the PowerShell probe replied {}. MassOrca runs on Linux (x86_64, aarch64) and macOS (arm64)",
+        reply_of(&uname),
+        reply_of(&powershell)
+    )))
 }
 
 /// Probes the SSH host `target` (`[user@]host`) with `ssh_args`, as `probe_machine` does. It blocks while ssh runs.
@@ -334,19 +410,59 @@ fn invalid_remote_dir() -> BootstrapError {
     )
 }
 
-/// The host must be Linux on one of the two supported machines; returns its name and machine.
-fn parse_uname(stdout: &[u8]) -> Result<(String, String), BootstrapError> {
+/// The system and machine words of a `uname -sm` reply; empty where the reply has none.
+fn uname_words(stdout: &[u8]) -> (String, String) {
     let text = String::from_utf8_lossy(stdout);
     let mut words = text.split_whitespace();
-    match (words.next(), words.next()) {
-        (Some("Linux"), Some(arch @ ("x86_64" | "aarch64"))) => {
-            Ok(("Linux".to_owned(), arch.to_owned()))
-        }
-        _ => Err(BootstrapError::UnsupportedSystem(format!(
-            "the host reports `{}`; MassOrca needs Linux on x86_64 or aarch64",
-            excerpt(stdout)
-        ))),
+    (
+        words.next().unwrap_or_default().to_owned(),
+        words.next().unwrap_or_default().to_owned(),
+    )
+}
+
+/// The target a `uname -sm` reply names, when it is one MassOrca runs on.
+fn target_of_uname(stdout: &[u8]) -> Option<HostTarget> {
+    let (system, machine) = uname_words(stdout);
+    match (system.as_str(), machine.as_str()) {
+        ("Linux", "x86_64") => Some(HostTarget::LinuxX86_64),
+        ("Linux", "aarch64") => Some(HostTarget::LinuxAarch64),
+        ("Darwin", "arm64" | "aarch64") => Some(HostTarget::DarwinAarch64),
+        _ => None,
     }
+}
+
+/// A probe's reply as an error shows it: the text it printed, or its error output when it printed none, with its control
+/// characters visible and capped by `excerpt`, then its status.
+fn reply_of(output: &RemoteOutput) -> String {
+    let raw = if output.stdout.iter().all(u8::is_ascii_whitespace) {
+        &output.stderr
+    } else {
+        &output.stdout
+    };
+    let visible = visible_text(String::from_utf8_lossy(raw).trim());
+    format!(
+        "`{}` (exit status {})",
+        excerpt(visible.as_bytes()),
+        output.status
+    )
+}
+
+/// The text with every control character written as a visible escape (`\r`, `\n`, `\t`, or `\xNN`), so a remote reply
+/// cannot move the cursor or hide text in an error.
+fn visible_text(text: &str) -> String {
+    let mut visible = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => visible.push_str("\\n"),
+            '\r' => visible.push_str("\\r"),
+            '\t' => visible.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(visible, "\\x{:02x}", u32::from(c));
+            }
+            c => visible.push(c),
+        }
+    }
+    visible
 }
 
 /// Checks the ELF header of `bytes` against the host's machine type.
@@ -383,6 +499,45 @@ fn check_elf(bytes: &[u8], arch: &str) -> Result<(), BootstrapError> {
         )));
     }
     Ok(())
+}
+
+/// Checks the program for `target` against its header: an ELF executable on Linux, an arm64 Mach-O one on macOS.
+fn check_host_binary(bytes: &[u8], target: HostTarget) -> Result<(), BootstrapError> {
+    match target {
+        HostTarget::LinuxX86_64 | HostTarget::LinuxAarch64 => check_elf(bytes, target.arch()),
+        HostTarget::DarwinAarch64 => check_macho(bytes),
+    }
+}
+
+/// Checks the Mach-O header of `bytes`: a 64-bit little-endian arm64 executable, the program a macOS host runs (REM-23).
+fn check_macho(bytes: &[u8]) -> Result<(), BootstrapError> {
+    if bytes.len() < MACHO_HEADER_LEN || !bytes.starts_with(&MACHO_MAGIC_64) {
+        return Err(BootstrapError::BinaryMismatch(
+            "the file is not a 64-bit Mach-O executable".to_owned(),
+        ));
+    }
+    let cpu_type = u32_at(bytes, 4);
+    if cpu_type != CPU_TYPE_ARM64 {
+        let built_for = if cpu_type == CPU_TYPE_X86_64 {
+            "x86_64".to_owned()
+        } else {
+            format!("cpu type 0x{cpu_type:x}")
+        };
+        return Err(BootstrapError::BinaryMismatch(format!(
+            "the binary is built for {built_for}, the remote host is aarch64"
+        )));
+    }
+    if u32_at(bytes, 12) != MH_EXECUTE {
+        return Err(BootstrapError::BinaryMismatch(
+            "the Mach-O file is not an executable".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The little-endian `u32` at `at`; the caller has checked that the header is long enough.
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
 fn machine_name(machine: u16) -> String {
