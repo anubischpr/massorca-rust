@@ -1896,6 +1896,7 @@ pub(crate) mod fixtures {
             version: String::new(),
             state: massorca_protocol::methods::skill_bundled::BundledSkillState::NotPlaced,
             agents: Vec::new(),
+            icon: None,
         }
     }
 
