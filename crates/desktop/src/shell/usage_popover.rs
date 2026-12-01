@@ -578,7 +578,7 @@ fn popover_footer(
     shell: &WeakEntity<Shell>,
     theme: &Theme,
 ) -> impl IntoElement {
-    // Signed out sends the person to the accounts page instead of the usage page (A102).
+    // Both links open Settings at Agents, where the accounts are: no usage page exists yet (D-AC-06).
     let link_label = if signed_out {
         "Open accounts"
     } else {
@@ -626,12 +626,10 @@ fn popover_footer(
                     }
                 })
                 .on_click(move |_, _, cx| {
-                    if signed_out {
-                        let _ = accounts.update(cx, |shell, cx| {
-                            shell.model.close_usage_popover();
-                            shell.open_settings(SettingsSection::Agents, cx);
-                        });
-                    }
+                    let _ = accounts.update(cx, |shell, cx| {
+                        shell.model.close_usage_popover();
+                        shell.open_settings(SettingsSection::Agents, cx);
+                    });
                 })
                 .child(link_label),
         )
@@ -931,3 +929,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod link_tests;
