@@ -304,14 +304,14 @@ The Activity rail shows one ring per agent provider. The ring colour belongs to 
 
 | Token | Dark | Light | Use |
 |---|---|---|---|
-| `usage.ring.1` | `#5aa2ff` | `#1f5fd0` | Usage ring, provider slot 1. |
+| `usage.ring.1` | `#5aa2ff` | `#1f5fd0` | Usage ring, fallback slot 1, for an agent with no declared or icon-derived colour (A119). |
 | `usage.ring.2` | `#ff9f5a` | `#b85a00` | Usage ring, provider slot 2. |
 | `usage.ring.3` | `#4fd1a5` | `#0b7d5c` | Usage ring, provider slot 3. |
 | `usage.ring.4` | `#e58ac0` | `#b53d88` | Usage ring, provider slot 4. |
 | `usage.ring.5` | `#e6d45a` | `#8a7400` | Usage ring, provider slot 5. |
 | `usage.ring.6` | `#a98bff` | `#6a46d8` | Usage ring, provider slot 6. |
 | `usage.ring.track` | `#3a3a40` | `#cfcfd8` | Unfilled part of a usage ring. |
-| `usage.ring.warn` | `#f2bd4a` | `#8a5700` | Arc colour once usage is at or above 80 percent, with a warning dot on the icon. |
+| `usage.ring.warn` | `#f2bd4a` | `#8a5700` | Warning dot on the ring once usage is at or above 80 percent; the arc keeps the agent's colour (A119). |
 | `usage.ring.limit` | `#ff7b7b` | `#b42323` | Arc colour once usage is at or above 95 percent, with a limit mark on the icon. |
 
 Project group colours (A113). Used only on a project group's `folders` icon and its swatch dot in the Colour submenu; never on text, row fills or states.
@@ -325,7 +325,7 @@ Project group colours (A113). Used only on a project group's `folders` icon and 
 | `group.color.rose` | `#ee6f9d` | `#bb2f66` | Project group colour "Rose". |
 | `group.color.violet` | `#a78bf5` | `#6a4bd0` | Project group colour "Violet". |
 
-Ring anatomy: `size.usage.ring` (32 px), stroke 2 px, track `usage.ring.track`, arc from 12 o'clock clockwise, provider icon 16 px centred. At 80 percent usage the arc becomes `usage.ring.warn` and a warning dot (`size.indicator.dot`, 6 px) shows at the icon's top right; at 95 percent it becomes `usage.ring.limit` with a limit dot of the same size. The accessible name carries the numbers: "Claude usage 62 percent, resets in 2 days".
+Ring anatomy: `size.usage.ring` (32 px), stroke 2 px, track `usage.ring.track`, arc from 12 o'clock clockwise, provider icon 16 px centred. The arc takes the agent's own colour: declared brand colour, else one derived from the icon, else slots 1 to 6 (A119, see components/UsageRing.md). At 80 percent usage a warning dot (`usage.ring.warn`, `size.indicator.dot`, 6 px) shows at the icon's top right while the arc keeps its colour; at 95 percent the arc becomes `usage.ring.limit` with a limit dot of the same size. The accessible name carries the numbers: "Claude usage 62 percent, resets in 2 days".
 
 ### 2.12.1 Banner palette (Ruling R-IB1, 2026-11-25)
 
