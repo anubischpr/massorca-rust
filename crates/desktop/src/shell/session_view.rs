@@ -8,12 +8,13 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, SharedString, Subscription, WeakEntity, div, px};
 use massorca_protocol::methods::agents::{
     AgentKind, AgentModeSet, AgentPromptParams, AgentQueueEditParams, AgentQueueParams,
-    AgentSession, AgentSetModeParams, QueuedPrompt,
+    AgentSession, AgentSetModeParams, PromptAttachment, QueuedPrompt,
 };
 use massorca_protocol::methods::chat::{
     self, ApprovalDecision, ApprovalScope, ApprovalState, ChatApprovalAnswerParams,
     ChatHistoryParams, ChatItem, ChatItemBody, RunType,
 };
+use massorca_protocol::methods::files::{FileMatch, FileSearchParams};
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_ui::components::agent_icon::AgentIcon;
 use massorca_ui::components::agent_status::{
@@ -47,7 +48,7 @@ use crate::model::agent_sessions::{agent_of_kind, session_state, sessions_by_wor
 use crate::model::canvas::Canvas;
 use crate::model::chat_transcript::ChatTranscript;
 use crate::model::mentions::{
-    MentionRow, MentionTarget, SessionCandidate, agent_rows, session_rows,
+    MentionRow, MentionTarget, SessionCandidate, agent_rows, file_rows, session_rows,
 };
 use crate::model::pairing::now_ms;
 use crate::model::parent_wait::{child_wait, elapsed_words};
@@ -842,11 +843,13 @@ impl Shell {
                 .model_picker(false)
                 .queueing(queueing)
         });
-        // Agents and sessions now; the Files section waits for the service's file search, which
-        // this shell does not reach yet.
         entity.update(cx, |composer, cx| {
             composer.set_mention_menu(
-                &[MentionSection::Agents, MentionSection::Sessions],
+                &[
+                    MentionSection::Agents,
+                    MentionSection::Files,
+                    MentionSection::Sessions,
+                ],
                 "agents, files or sessions",
                 cx,
             )
@@ -860,8 +863,8 @@ impl Shell {
                 ComposerEvent::Queue(text) => {
                     shell.queue_prompt(&id, text.clone(), composer.clone(), cx);
                 }
-                ComposerEvent::MentionQuery(_) => {
-                    shell.answer_mention_query(&id, composer.clone(), cx);
+                ComposerEvent::MentionQuery(query) => {
+                    shell.answer_mention_query(&id, query.clone(), composer.clone(), cx);
                 }
                 ComposerEvent::RetrySend => {
                     let text = composer.read(cx).draft(cx);
@@ -904,7 +907,7 @@ impl Shell {
             session: session.to_owned(),
             text,
             force: false,
-            attachments: Vec::new(),
+            attachments: Self::file_attachments(&composer, cx),
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();
@@ -917,48 +920,119 @@ impl Shell {
         .detach();
     }
 
-    /// Answers the session composer's `@` query with the agent kinds that have a usable sign-in,
-    /// then the sessions of the session's workspace, newest first. The menu filters them as the
-    /// query grows.
+    /// Answers the session composer's `@` query: at once with the agent kinds that have a usable sign-in and the
+    /// sessions of the session's workspace, then, for a query that is not blank, with the files the host's search
+    /// finds. A host without file search refuses the search, so no file rows appear and the Files section stays out.
     fn answer_mention_query(
         &mut self,
         session: &str,
+        query: SharedString,
         composer: Entity<Composer>,
         cx: &mut Context<Self>,
     ) {
-        let items = Self::mention_items(self.store.read(cx).state(), session);
+        const MENTION_FILE_LIMIT: u32 = 5;
+        let items = Self::mention_items(self.store.read(cx).state(), session, &[]);
         composer.update(cx, |composer, cx| composer.set_mention_items(items, cx));
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let Some(workspace) = Self::workspace_of(self.store.read(cx).state(), session) else {
+            return;
+        };
+        if query.trim().is_empty() {
+            return;
+        }
+        let params = FileSearchParams {
+            workspace,
+            query: query.to_string(),
+            limit: Some(MENTION_FILE_LIMIT),
+        };
+        let (session, shell) = (session.to_owned(), cx.entity().downgrade());
+        cx.spawn(async move |_, cx| {
+            let files = service
+                .file_search(params)
+                .await
+                .map(|found| found.matches)
+                .unwrap_or_default();
+            let _ = shell.update(cx, |shell, cx| {
+                let items = Self::mention_items(shell.store.read(cx).state(), &session, &files);
+                composer.update(cx, |composer, cx| {
+                    if composer.mention_query() == Some(query.as_ref()) {
+                        composer.set_mention_items(items, cx);
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
-    /// The menu's rows for `session`: its agent kinds, then its workspace's sessions.
-    fn mention_items(state: &StoreState, session: &str) -> Vec<MentionItem> {
+    /// The menu's rows for `session`: its agent kinds, its workspace's sessions and the files a search found.
+    fn mention_items(state: &StoreState, session: &str, files: &[FileMatch]) -> Vec<MentionItem> {
         let agents = agent_rows(&state.agent_kinds)
             .into_iter()
             .map(|row| Self::mention_item(row, MentionSection::Agents));
         let sessions = session_rows(&Self::workspace_sessions(state, session), session)
             .into_iter()
             .map(|row| Self::mention_item(row, MentionSection::Sessions));
-        agents.chain(sessions).collect()
+        let found = file_rows(files)
+            .into_iter()
+            .map(|row| Self::mention_item(row, MentionSection::Files));
+        agents.chain(sessions).chain(found).collect()
+    }
+
+    /// The workspace `session` runs in, from its row among the sessions the store lists.
+    fn workspace_of(state: &StoreState, session: &str) -> Option<String> {
+        sessions_by_workspace(state).into_values().find_map(|rows| {
+            Self::flatten_sessions(&rows)
+                .into_iter()
+                .find(|row| row.id == session)
+                .map(|row| row.workspace_id.clone())
+        })
+    }
+
+    /// The file chips of the draft, sent as prompt attachments in order.
+    fn file_attachments(composer: &Entity<Composer>, cx: &App) -> Vec<PromptAttachment> {
+        composer
+            .read(cx)
+            .mention_attachments(cx)
+            .into_iter()
+            .map(|path| PromptAttachment {
+                path: path.to_string(),
+            })
+            .collect()
     }
 
     /// One menu row as an inline token: an agent wears its own icon and sends its kind id; a
-    /// session sends its title.
+    /// session sends its title; a file travels as an attachment, not as text.
     fn mention_item(row: MentionRow, section: MentionSection) -> MentionItem {
         let label = row.label.clone();
-        let (wire, icon) = match &row.target {
+        let (wire, copy, attachment, icon) = match &row.target {
             MentionTarget::Agent(kind) => {
                 let agent = super::rail::agent_kind(agent_of_kind(kind));
                 (
                     format!("@{kind}"),
+                    format!("@{label}"),
+                    None,
                     TokenIcon::new(move || AgentIcon::new(agent).into_any_element()),
                 )
             }
             MentionTarget::Session(_) => (
                 format!("@{label}"),
+                format!("@{label}"),
+                None,
                 TokenIcon::new(|| Icon::new(IconName::MessageSquare).into_any_element()),
             ),
+            MentionTarget::File(path) => (
+                String::new(),
+                format!("@{path}"),
+                Some(path.clone()),
+                TokenIcon::new(|| Icon::new(IconName::File).into_any_element()),
+            ),
         };
-        let token = InlineToken::new(label.clone(), wire, format!("@{label}")).icon(icon);
+        let mut token = InlineToken::new(label.clone(), wire, copy).icon(icon);
+        if let Some(path) = attachment {
+            token = token.attachment(path);
+        }
         let item = MentionItem::new(section, label, token);
         match row.detail {
             Some(detail) => item.detail(detail),
@@ -1030,7 +1104,7 @@ impl Shell {
             session: session.to_owned(),
             text,
             request_id: None,
-            attachments: Vec::new(),
+            attachments: Self::file_attachments(&composer, cx),
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();

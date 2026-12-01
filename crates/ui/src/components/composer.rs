@@ -557,6 +557,11 @@ impl Composer {
         self.mention.is_some()
     }
 
+    /// The query of the open `@` menu, so an owner can drop an answer that came for an older query.
+    pub fn mention_query(&self) -> Option<&str> {
+        self.mention.as_ref().map(MentionMenu::query)
+    }
+
     /// Replaces the open menu's rows. The owner answers `ComposerEvent::MentionQuery` with them.
     pub fn set_mention_items(&mut self, items: Vec<MentionItem>, cx: &mut Context<Self>) {
         if let Some(menu) = self.mention.as_mut() {

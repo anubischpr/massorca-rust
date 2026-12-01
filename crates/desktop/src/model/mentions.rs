@@ -1,8 +1,9 @@
-//! The rows the composer's `@` menu offers, as plain data: the agent kinds with a usable sign-in
-//! and the sessions of the same workspace. The shell turns each row into a menu item with its icon.
-//! Files wait for the service's file search, which the shell does not reach yet.
+//! The rows the composer's `@` menu offers, as plain data: the agent kinds with a usable sign-in,
+//! the sessions of the same workspace and the files a workspace search finds. The shell turns each
+//! row into a menu item with its icon.
 
 use massorca_protocol::methods::agents::AgentKind;
+use massorca_protocol::methods::files::{FileKind, FileMatch};
 
 use super::agent_kinds::session_kind_choices;
 
@@ -13,6 +14,8 @@ pub enum MentionTarget {
     Agent(String),
     /// A session, by its id.
     Session(String),
+    /// A workspace-relative file path, which travels as an attachment.
+    File(String),
 }
 
 /// One row of the menu as data: what it points at, its name and its secondary text.
@@ -54,13 +57,36 @@ pub fn session_rows(candidates: &[SessionCandidate], current: &str) -> Vec<Menti
         .iter()
         .filter(|candidate| candidate.id != current && !candidate.archived)
         .collect();
-    found.sort_by(|a, b| b.last_activity_ms.cmp(&a.last_activity_ms));
+    found.sort_by_key(|candidate| std::cmp::Reverse(candidate.last_activity_ms));
     found
         .into_iter()
         .map(|candidate| MentionRow {
             target: MentionTarget::Session(candidate.id.clone()),
             label: candidate.title.clone(),
             detail: Some(candidate.agent_name.clone()),
+        })
+        .collect()
+}
+
+/// The files a workspace search found: each named by its file name, with its folder as the secondary text.
+/// Folders and other entries are left out.
+pub fn file_rows(matches: &[FileMatch]) -> Vec<MentionRow> {
+    matches
+        .iter()
+        .filter(|found| matches!(found.kind, FileKind::File))
+        .map(|found| {
+            let (folder, name) = match found.path.rfind('/') {
+                Some(at) => (
+                    Some(found.path[..at].to_owned()),
+                    found.path[at + 1..].to_owned(),
+                ),
+                None => (None, found.path.clone()),
+            };
+            MentionRow {
+                target: MentionTarget::File(found.path.clone()),
+                label: name,
+                detail: folder,
+            }
         })
         .collect()
 }
@@ -115,5 +141,36 @@ mod tests {
     fn no_declared_kinds_means_no_agent_rows() {
         let rows = agent_rows(&[]);
         assert!(rows.is_empty(), "no kinds, no rows");
+    }
+
+    #[test]
+    fn a_file_is_named_by_its_name_with_its_folder_as_the_detail() {
+        let found = [
+            FileMatch {
+                path: "docs/design/components/Composer.md".to_owned(),
+                path_lossy: false,
+                kind: FileKind::File,
+            },
+            FileMatch {
+                path: "docs/design".to_owned(),
+                path_lossy: false,
+                kind: FileKind::Dir,
+            },
+            FileMatch {
+                path: "README.md".to_owned(),
+                path_lossy: false,
+                kind: FileKind::File,
+            },
+        ];
+        let rows = file_rows(&found);
+        assert_eq!(rows.len(), 2, "folders are left out");
+        assert_eq!(rows[0].label, "Composer.md");
+        assert_eq!(rows[0].detail.as_deref(), Some("docs/design/components"));
+        assert_eq!(rows[1].label, "README.md");
+        assert_eq!(rows[1].detail, None, "a file at the root has no folder");
+        assert_eq!(
+            rows[0].target,
+            MentionTarget::File("docs/design/components/Composer.md".to_owned())
+        );
     }
 }

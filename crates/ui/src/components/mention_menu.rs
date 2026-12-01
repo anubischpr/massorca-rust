@@ -245,13 +245,16 @@ pub fn mention_query(before_caret: &str) -> Option<&str> {
         .strip_prefix('@')
 }
 
+/// What a row does when it is picked: it receives the item's index in the menu.
+pub type MentionPick = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
 /// The panel of the menu: its overlines and rows, or `no_match` when nothing matches. A row
 /// calls `pick` with its item's index.
 pub fn mention_panel(
     id: impl Into<ElementId>,
     views: Vec<MentionRowView>,
     no_match: Option<SharedString>,
-    pick: Rc<dyn Fn(usize, &mut Window, &mut App)>,
+    pick: MentionPick,
     cx: &App,
 ) -> impl IntoElement {
     let p = cx.theme().palette;
