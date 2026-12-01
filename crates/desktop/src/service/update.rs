@@ -15,6 +15,7 @@ use massorca_protocol::methods::devices::{DeviceInfo, NetworkStatus};
 use massorca_protocol::methods::extensions::ExtensionItem;
 use massorca_protocol::methods::git::log::GitLog;
 use massorca_protocol::methods::git::status::GitStatus;
+use massorca_protocol::methods::hosted_review::HostedReviewForBranch;
 use massorca_protocol::methods::projects::Project;
 use massorca_protocol::methods::secrets::{SecretEntry, SecretRequest, SecretStatus};
 use massorca_protocol::methods::service::GitStatus as ServiceGitStatus;
@@ -151,6 +152,13 @@ pub enum StoreUpdate {
     Network(Result<NetworkStatus, Refusal>),
     /// This computer's service's Git, read on each connect; `Ok(None)` from a service that predates the report.
     ServiceGit(Result<Option<ServiceGitStatus>, Refusal>),
+    /// Whether this computer's service answers branch reviews (`hosted-review/1`), as each connect reads it (SCM-07).
+    HostedReviewOffered(bool),
+    /// The review of a workspace's branch, as `hosted_review.for_branch` answered it; keyed by the workspace id (SCM-07).
+    HostedReview {
+        workspace: String,
+        answer: Box<HostedReviewForBranch>,
+    },
     /// What the vault reads learned; each part replaces what it names.
     Secrets(SecretsUpdate),
     /// One kind's accounts, or why they could not be listed. Replaces what was held for that kind.
@@ -324,6 +332,10 @@ pub struct StoreState {
     pub network: Option<Result<NetworkStatus, Refusal>>,
     /// What this computer's service said about Git on the last connect; `None` until that read answered.
     pub service_git: Option<Result<Option<ServiceGitStatus>, Refusal>>,
+    /// Whether this computer's service answers branch reviews, as the last connect read it (SCM-07).
+    pub hosted_review_offered: bool,
+    /// The last answer for each workspace's branch review, by workspace id (SCM-07).
+    pub hosted_reviews: BTreeMap<String, HostedReviewForBranch>,
     /// The secret vault: its status and every name it lists.
     pub secrets: SecretsState,
     /// The number of the newest extension read applied; an older late answer changes nothing.
@@ -434,6 +446,8 @@ impl Default for StoreState {
             devices: None,
             network: None,
             service_git: None,
+            hosted_review_offered: false,
+            hosted_reviews: BTreeMap::new(),
             secrets: SecretsState::default(),
             extension_read: 0,
             extensions: None,
@@ -514,6 +528,8 @@ impl StoreState {
                     .retain(|id, _| self.workspaces.iter().any(|w| &w.id == id));
                 self.awaiting_session
                     .retain(|id, _| self.workspaces.iter().any(|w| &w.id == id));
+                self.hosted_reviews
+                    .retain(|id, _| self.workspaces.iter().any(|w| &w.id == id));
                 self.loaded = true;
             }
             StoreUpdate::ProjectChanged(project) => {
@@ -545,6 +561,7 @@ impl StoreState {
                 self.workspaces.retain(|w| w.id != id);
                 self.git.remove(&id);
                 self.awaiting_session.remove(&id);
+                self.hosted_reviews.remove(&id);
             }
             StoreUpdate::TerminalsResync(mut terminals) => {
                 terminals.sort_by(terminal_order);
@@ -680,6 +697,15 @@ impl StoreState {
             StoreUpdate::Devices(result) => self.devices = Some(result),
             StoreUpdate::Network(result) => self.network = Some(result),
             StoreUpdate::ServiceGit(result) => self.service_git = Some(result),
+            StoreUpdate::HostedReviewOffered(offered) => {
+                self.hosted_review_offered = offered;
+                if !offered {
+                    self.hosted_reviews.clear();
+                }
+            }
+            StoreUpdate::HostedReview { workspace, answer } => {
+                self.hosted_reviews.insert(workspace, *answer);
+            }
             StoreUpdate::Secrets(SecretsUpdate::Status(result)) => {
                 self.secrets.status = Some(result);
             }

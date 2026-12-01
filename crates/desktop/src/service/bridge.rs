@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,17 +26,20 @@ use massorca_protocol::methods::devices::{
 use massorca_protocol::methods::events::{
     ChangeEvent, TOPIC_ACCOUNTS_CHANGED, TOPIC_AGENT_CHANGED, TOPIC_AGENT_QUEUE_CHANGED,
     TOPIC_CONFIG_CHANGED, TOPIC_EXTENSION_DISABLED, TOPIC_EXTENSION_ENABLED,
-    TOPIC_EXTENSION_INSTALLED, TOPIC_EXTENSION_REMOVED, TOPIC_PROJECT_ADDED, TOPIC_PROJECT_CHANGED,
-    TOPIC_PROJECT_REMOVED, TOPIC_SECRET_CHANGED, TOPIC_SECRET_REQUEST_CHANGED,
-    TOPIC_SECRET_REQUESTED, TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED,
-    TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED, TOPIC_WORKSPACE_REMOVING,
-    TOPIC_WORKSPACE_UPDATED,
+    TOPIC_EXTENSION_INSTALLED, TOPIC_EXTENSION_REMOVED, TOPIC_HOSTED_REVIEW_CHANGED,
+    TOPIC_PROJECT_ADDED, TOPIC_PROJECT_CHANGED, TOPIC_PROJECT_REMOVED, TOPIC_SECRET_CHANGED,
+    TOPIC_SECRET_REQUEST_CHANGED, TOPIC_SECRET_REQUESTED, TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED,
+    TOPIC_TEAM_ROOM_CHANGED, TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED,
+    TOPIC_WORKSPACE_REMOVING, TOPIC_WORKSPACE_UPDATED,
 };
 use massorca_protocol::methods::git::commit::{GitCommitParams, GitCommitted};
 use massorca_protocol::methods::git::diff::{GitDiffFile, GitDiffFileParams};
 use massorca_protocol::methods::git::index::{GitDiscardParams, GitDiscarded, GitPathsParams};
 use massorca_protocol::methods::git::remote::{
     GitFetchParams, GitFetched, GitPullParams, GitPulled, GitPushParams, GitPushed,
+};
+use massorca_protocol::methods::hosted_review::{
+    HostedReviewForBranch, HostedReviewWorkspaceParams,
 };
 use massorca_protocol::methods::projects::{
     self, Project, ProjectAddParams, ProjectInspectParams, ProjectInspection, ProjectRef,
@@ -105,6 +108,11 @@ pub(crate) enum Command {
     GitProjectBranches {
         project: String,
         reply: oneshot::Sender<Result<Vec<String>, Refusal>>,
+    },
+    /// `hosted_review.for_branch` for one workspace; the answer also lands in the store (SCM-07).
+    HostedReviewForBranch {
+        workspace: String,
+        reply: oneshot::Sender<Result<HostedReviewForBranch, Refusal>>,
     },
     /// `git.file_content`: one side of a file, as bytes when they fit the cap (GIT-06 image previews).
     GitFileContent {
@@ -477,6 +485,16 @@ impl ServiceHandle {
             .await
     }
 
+    /// `hosted_review.for_branch` for a workspace: the review of its branch, or that there is none (SCM-07). The answer
+    /// also lands in the store, as a background ask does.
+    pub async fn hosted_review_for_branch(
+        &self,
+        workspace: String,
+    ) -> Result<HostedReviewForBranch, Refusal> {
+        self.ask(|reply| Command::HostedReviewForBranch { workspace, reply })
+            .await
+    }
+
     /// `git.file_content`: one side of a file, as bytes when they fit the cap (GIT-06 image previews).
     pub async fn git_file_content(
         &self,
@@ -730,6 +748,7 @@ impl ServiceBridge {
             extension_reads: Arc::new(Sequence::default()),
             secrets_order: Arc::new(SecretsFreshness::default()),
             accounts_order: Arc::new(AccountsFreshness::default()),
+            reviews_asked: Mutex::new(BTreeSet::new()),
             closing: closing.subscribe(),
             live_hosts,
         };
@@ -841,6 +860,8 @@ struct Link {
     secrets_order: Arc<SecretsFreshness>,
     /// Orders the account reads, per kind, across the connections of this bridge.
     accounts_order: Arc<AccountsFreshness>,
+    /// The workspaces whose branch review was asked since the last load, so each is asked once per load (SCM-07).
+    reviews_asked: Mutex<BTreeSet<String>>,
     /// Turns to `true` when the bridge is closed or dropped; every loop then stops.
     closing: watch::Receiver<bool>,
     /// One live link per paired host, kept whatever this computer's service is doing (REM-07).
@@ -980,6 +1001,25 @@ impl Link {
         self.emit(StoreUpdate::Connection(state));
     }
 
+    /// Asks a workspace's branch review in the background; the answer lands in the store (SCM-07).
+    fn ask_review(&self, client: &Client, workspace: String) {
+        if client.has_capability(massorca_protocol::capabilities::HOSTED_REVIEW) {
+            spawn_review(client, workspace, self.updates.clone(), None);
+        }
+    }
+
+    /// Asks a workspace's branch review the first time a load or a session shows its workspace (SCM-07).
+    fn ask_review_once(&self, client: &Client, workspace: &str) {
+        let first = self
+            .reviews_asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(workspace.to_owned());
+        if first {
+            self.ask_review(client, workspace.to_owned());
+        }
+    }
+
     fn emit(&self, update: StoreUpdate) {
         // A closed channel means the UI is gone; the loops notice that and stop.
         let _ = self.updates.send(update);
@@ -1063,6 +1103,11 @@ impl Link {
         let terminals = terminals::list_terminals(client).await?;
         self.emit(StoreUpdate::TerminalsResync(terminals));
         let sessions = agents::list_sessions(client).await?;
+        // The workspaces with a session, each asked once for its branch review (SCM-07).
+        let review_workspaces: BTreeSet<String> = sessions
+            .iter()
+            .map(|session| session.workspace_id.clone())
+            .collect();
         let queues = agent_queue::read_all(client, &sessions).await?;
         self.emit(StoreUpdate::AgentsResync(sessions));
         self.emit(StoreUpdate::AgentQueuesResync(queues));
@@ -1126,6 +1171,17 @@ impl Link {
         self.emit(StoreUpdate::ProgramReinstallOffered(client.has_capability(
             massorca_protocol::capabilities::EXTENSIONS_REINSTALL,
         )));
+        self.emit(StoreUpdate::HostedReviewOffered(
+            client.has_capability(massorca_protocol::capabilities::HOSTED_REVIEW),
+        ));
+        // A new load asks each session's workspace once more; the answers arrive beside the rest of the connect (SCM-07).
+        self.reviews_asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        for workspace in review_workspaces {
+            self.ask_review_once(client, &workspace);
+        }
         // Usage is read from the service's cache, which never fetches (decision 0154). A failed read is left for the next
         // change to answer, so it never fails the connect.
         if client.has_capability(massorca_protocol::capabilities::USAGE)
@@ -1336,6 +1392,10 @@ impl Link {
     /// only a topic and an id, and topics this build does not know are ignored (0002).
     async fn on_event(&self, client: &Client, event: ChangeEvent) -> Outcome {
         let ChangeEvent { topic, id } = event;
+        // A review that changed, or a workspace that did (its branch may have moved), is asked again (SCM-07).
+        if topic == TOPIC_HOSTED_REVIEW_CHANGED || topic == TOPIC_WORKSPACE_UPDATED {
+            self.ask_review(client, id.clone());
+        }
         let refetched = match topic.as_str() {
             TOPIC_SECRET_CHANGED | TOPIC_SECRET_REQUESTED | TOPIC_SECRET_REQUEST_CHANGED => {
                 // The event names a secret or a request; the store takes the vault again, names and requests only.
@@ -1432,7 +1492,11 @@ impl Link {
             TOPIC_AGENT_CHANGED => client
                 .agent_show(&id)
                 .await
-                .map(|session| StoreUpdate::AgentChanged(Box::new(session)))
+                .map(|session| {
+                    // A session that first shows its workspace asks that workspace's review once (SCM-07).
+                    self.ask_review_once(client, &session.workspace_id);
+                    StoreUpdate::AgentChanged(Box::new(session))
+                })
                 .or_else(|error| {
                     gone_if_missing(error, codes::AGENT_NOT_FOUND, || {
                         StoreUpdate::AgentGone(id.clone())
@@ -1479,6 +1543,32 @@ fn gone_if_missing(
         ClientError::Remote(body) if body.code == missing_code => Ok(gone()),
         _ => Err(error),
     }
+}
+
+/// Asks `hosted_review.for_branch` for a workspace on its own task. The answer goes to the store, and a caller who asked
+/// gets it too; a failed ask changes nothing, so the store keeps the answer it had (SCM-07).
+fn spawn_review(
+    client: &Client,
+    workspace: String,
+    updates: mpsc::UnboundedSender<StoreUpdate>,
+    reply: Option<oneshot::Sender<Result<HostedReviewForBranch, Refusal>>>,
+) {
+    let client = client.clone();
+    tokio::spawn(async move {
+        let params = HostedReviewWorkspaceParams {
+            workspace: workspace.clone(),
+        };
+        let result = client.hosted_review_for_branch(&params).await;
+        if let Ok(answer) = &result {
+            let _ = updates.send(StoreUpdate::HostedReview {
+                workspace,
+                answer: Box::new(answer.clone()),
+            });
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
+        }
+    });
 }
 
 /// Runs `git.branches` on its own task and answers with the local branch names.
@@ -1558,6 +1648,9 @@ fn spawn_call(
                     });
                 let _ = reply.send(result);
             });
+        }
+        Command::HostedReviewForBranch { workspace, reply } => {
+            spawn_review(&client, workspace, updates.clone(), Some(reply));
         }
         Command::GitFileContent { params, reply } => {
             tokio::spawn(async move {
