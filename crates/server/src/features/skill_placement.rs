@@ -20,9 +20,6 @@ use crate::owner::Owner;
 use crate::permission::{Permission, authorize};
 use crate::registry::RegistrationHandle;
 
-/// The placement record: a file in the profile, beside its other state.
-const RECORD: [&str; 2] = ["skills", "placements.json"];
-
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
     let cap = capabilities::SKILLS_PLACE;
     let scopes = capabilities::SKILLS_PLACE_SCOPES;
@@ -236,8 +233,9 @@ async fn resolve(ctx: &RequestCtx, skill_id: &str, refresh: bool) -> Result<Path
     Ok(skill.directory_path.clone())
 }
 
+/// The placement record of the profile, a file beside the skills it places.
 pub(crate) fn record(ctx: &RequestCtx) -> PlacementStore {
-    PlacementStore::new(ctx.state.profile.dir().join(RECORD[0]).join(RECORD[1]))
+    PlacementStore::in_profile(ctx.state.profile.dir())
 }
 
 /// Runs one placement call on the blocking pool and maps its refusal to the protocol error.

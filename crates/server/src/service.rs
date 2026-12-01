@@ -11,7 +11,7 @@ use massorca_core_agents::{
     Agents, AgentsConfig, Change, EnvProvider, Listener as ChangeListener, ProvidedEnv,
     ProviderError,
 };
-use massorca_core_extensions::skills::SkillRootEnv;
+use massorca_core_extensions::skills::{PlacementStore, SkillRootEnv, recover_placements};
 use massorca_core_extensions::{Extensions, HookError};
 use massorca_core_git::Git;
 use massorca_core_store::{Store, now_ms};
@@ -389,6 +389,15 @@ impl Service {
                 .remove_package_accounts(&removed.id, &removed.agent_kinds)
                 .map_err(|error| HookError::new(error.code, error.message))
         });
+        // An interrupted skill placement is recovered before any placement state is read (decision 0150).
+        let placements = PlacementStore::in_profile(profile.dir());
+        match tokio::task::spawn_blocking(move || recover_placements(&placements)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "an interrupted skill placement was not recovered")
+            }
+            Err(error) => tracing::warn!(%error, "the skill placement recovery did not finish"),
+        }
         // No run survives the previous service (0051); nothing has started one yet in this service.
         let marker = agents.clone();
         tokio::task::spawn_blocking(move || marker.mark_stale_on_startup())
