@@ -283,6 +283,9 @@ pub enum ListingFormat {
     ClaudeControl,
     /// The `model/list` reply of `app-server`, asked over the chat client's handshake (decision 0166, amendment).
     CodexAppServer,
+    /// The table `--list-models` prints after a preamble: a `provider model … thinking …` header, then one row per model
+    /// (decision 0166, amendment).
+    PiTable,
 }
 
 impl ModelDecl {

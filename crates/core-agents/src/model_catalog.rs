@@ -28,6 +28,7 @@ use crate::resolve::{SearchEnv, resolve_first};
 use crate::sessions::{AgentError, Agents, Change};
 
 mod app_server;
+mod pi_table;
 
 /// The most output a listing may print that is read; a longer one is cut off.
 const LISTING_OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
@@ -73,6 +74,7 @@ pub fn parse_listing(format: ListingFormat, stdout: &str) -> Vec<Listed> {
         ListingFormat::Lines => lines_rows(stdout),
         ListingFormat::ClaudeControl => claude_control_rows(stdout),
         ListingFormat::CodexAppServer => app_server::codex_app_server_rows(stdout),
+        ListingFormat::PiTable => pi_table::pi_table_rows(stdout).unwrap_or_default(),
     };
     let mut seen = HashSet::new();
     rows.into_iter()
