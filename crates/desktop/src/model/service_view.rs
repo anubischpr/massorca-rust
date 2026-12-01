@@ -978,11 +978,16 @@ mod tests {
             })
             .collect();
         assert_eq!(sessions, vec![("Plan", 0), ("feat/two", 1), ("Check", 2)]);
-        let child_tooltip = tree.iter().find_map(|row| match row {
-            TreeRow::Session { id, tooltip, .. } if id == "c" => tooltip.clone(),
+        let child_place = tree.iter().find_map(|row| match row {
+            TreeRow::Session { id, tooltip, .. } if id == "c" => tooltip.place.clone(),
             _ => None,
         });
-        assert_eq!(child_tooltip.as_deref(), Some("feat/two · /repos/two"));
+        assert_eq!(
+            child_place,
+            Some(crate::model::session_tooltip::SessionPlace::Branch(
+                "feat/two".to_owned()
+            ))
+        );
     }
 
     #[test]

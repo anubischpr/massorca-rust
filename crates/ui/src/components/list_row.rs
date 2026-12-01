@@ -9,6 +9,7 @@ use crate::a11y;
 use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind, NameTooltip};
 use crate::components::agent_status::{AgentState, AgentStatus, AgentStatusSize};
 use crate::components::button::StatePreview;
+use crate::components::row_tooltip::{RowTooltip, RowTooltipLine};
 use crate::components::skeleton::{LineWidth, Skeleton, SkeletonShape};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::style::Surface;
@@ -287,6 +288,7 @@ pub struct ListRow {
     title_strong: bool,
     title_colour: Option<Color>,
     tooltip: Option<SharedString>,
+    tooltip_lines: Option<Vec<RowTooltipLine>>,
     preview: Option<StatePreview>,
     tab_stop: bool,
     focus: Option<FocusHandle>,
@@ -332,6 +334,7 @@ impl ListRow {
             title_strong: false,
             title_colour: None,
             tooltip: None,
+            tooltip_lines: None,
             preview: None,
             tab_stop: true,
             focus: None,
@@ -464,6 +467,12 @@ impl ListRow {
     /// The full name, shown on hover when a long title is truncated.
     pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
         self.tooltip = Some(text.into());
+        self
+    }
+
+    /// A hover card of lines, each in its own tone, for a row that carries more than its name (SidebarRow, A101).
+    pub fn tooltip_lines(mut self, lines: Vec<RowTooltipLine>) -> Self {
+        self.tooltip_lines = Some(lines);
         self
     }
 
@@ -660,6 +669,11 @@ impl RenderOnce for ListRow {
             root = root
                 .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
                 .tooltip(move |_, cx| cx.new(|_| NameTooltip(text.clone())).into());
+        }
+        if let Some(lines) = self.tooltip_lines {
+            root = root
+                .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+                .tooltip(move |_, cx| cx.new(|_| RowTooltip(lines.clone())).into());
         }
 
         // An error's reason replaces the secondary line, and its icon with it.
