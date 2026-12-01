@@ -91,7 +91,7 @@ async fn create(ctx: RequestCtx, mut params: TeamCreateParams) -> Result<Team, E
 }
 
 async fn list(ctx: RequestCtx, _params: NoParams) -> Result<TeamList, ErrorBody> {
-    blocking(&ctx, |store, agents| list_teams(store, agents)).await
+    blocking(&ctx, list_teams).await
 }
 
 async fn show(ctx: RequestCtx, params: TeamRef) -> Result<Team, ErrorBody> {
