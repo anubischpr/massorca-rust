@@ -78,6 +78,7 @@ fn row(usage: &AccountUsage) -> Vec<String> {
         UsageState::Error => format!("error: {}", usage.error.as_deref().unwrap_or("unknown")),
         UsageState::SignedOut => "signed out".to_owned(),
         UsageState::Refreshing => "waiting for the agent to refresh its sign-in".to_owned(),
+        UsageState::UpdateRequired => "update the agent to read usage".to_owned(),
         UsageState::Unknown => "unknown".to_owned(),
     };
     let cell = |kind: WindowKind| {

@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
@@ -919,22 +919,20 @@ fn run_listing(
     timeout: Duration,
 ) -> Result<String, ModelListingError> {
     let mut command = massorca_process::command(program);
-    command
-        .args(&discover.args)
-        .stdin(if discover.stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(&discover.args);
     if let Some((name, path)) = home {
         command.env(name, path);
     }
     for name in strip {
         command.env_remove(name);
     }
-    let (mut child, mut tree) = process_tree::spawn(&mut command).map_err(|error| {
+    let run = run_capped(
+        &mut command,
+        discover.stdin.as_deref(),
+        timeout,
+        LISTING_OUTPUT_LIMIT,
+    )
+    .map_err(|error| {
         let code = if error.kind() == io::ErrorKind::NotFound {
             ModelListingFailure::CliMissing
         } else {
@@ -942,40 +940,77 @@ fn run_listing(
         };
         listing_error(code, "the vendor CLI could not be started")
     })?;
-    if let (Some(mut pipe), Some(text)) = (child.stdin.take(), discover.stdin.clone()) {
-        // Written on a thread of its own, so a CLI that never reads its stdin cannot hold up the deadline; dropping the
-        // pipe closes it.
+    if run.timed_out {
+        return Err(listing_error(
+            ModelListingFailure::TimedOut,
+            "the vendor CLI did not list its models in time",
+        ));
+    }
+    if run.exit != Some(0) {
+        return Err(listing_error(
+            ModelListingFailure::Failed,
+            "the vendor CLI exited without listing its models",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
+}
+
+/// What a capped run of a program printed, and how it ended.
+#[derive(Debug)]
+pub(crate) struct CappedRun {
+    /// The exit code; `None` when the program was stopped at its time limit, or ended with no code.
+    pub(crate) exit: Option<i32>,
+    /// Whether the program was still running at its time limit, and was stopped there.
+    pub(crate) timed_out: bool,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+/// Runs `command` for at most `timeout`, with `stdin` written to it when set, and reads each output stream to `limit`
+/// bytes. The process tree is stopped before this returns; output a process outside the tree still holds is read for a
+/// short grace only.
+pub(crate) fn run_capped(
+    command: &mut Command,
+    stdin: Option<&str>,
+    timeout: Duration,
+    limit: u64,
+) -> io::Result<CappedRun> {
+    command
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (mut child, mut tree) = process_tree::spawn(command)?;
+    if let (Some(mut pipe), Some(text)) = (child.stdin.take(), stdin) {
+        // Written on a thread of its own, so a program that never reads its stdin cannot hold up the deadline;
+        // dropping the pipe closes it.
+        let text = text.to_owned();
         thread::spawn(move || {
             let _ = pipe.write_all(text.as_bytes());
         });
     }
-    let stdout = read_capped(child.stdout.take());
-    drop(read_capped(child.stderr.take()));
+    let stdout = read_capped(child.stdout.take(), limit);
+    let stderr = read_capped(child.stderr.take(), limit);
     let exit = wait_until(&mut child, timeout);
     tree.stop();
-    match exit {
-        None => Err(listing_error(
-            ModelListingFailure::TimedOut,
-            "the vendor CLI did not list its models in time",
-        )),
-        Some(Some(0)) => Ok(stdout
-            .recv_timeout(OUTPUT_GRACE)
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default()),
-        Some(_) => Err(listing_error(
-            ModelListingFailure::Failed,
-            "the vendor CLI exited without listing its models",
-        )),
-    }
+    Ok(CappedRun {
+        exit: exit.flatten(),
+        timed_out: exit.is_none(),
+        stdout: stdout.recv_timeout(OUTPUT_GRACE).unwrap_or_default(),
+        stderr: stderr.recv_timeout(OUTPUT_GRACE).unwrap_or_default(),
+    })
 }
 
-/// Reads a stream to its end, or to [`LISTING_OUTPUT_LIMIT`], on a thread of its own. The bytes arrive on the channel.
-fn read_capped<R: Read + Send + 'static>(stream: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+/// Reads a stream to its end, or to `limit` bytes, on a thread of its own. The bytes arrive on the channel.
+fn read_capped<R: Read + Send + 'static>(stream: Option<R>, limit: u64) -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(stream) = stream {
-            let _ = stream.take(LISTING_OUTPUT_LIMIT).read_to_end(&mut bytes);
+            let _ = stream.take(limit).read_to_end(&mut bytes);
         }
         let _ = sender.send(bytes);
     });
