@@ -63,7 +63,7 @@ fn manifest_bytes() -> Vec<u8> {
         "publisher": "massorca",
         "description": "Notes on a wall.",
         "api": "1.0",
-        "requires": { "massorca": ">=0.6.0" },
+        "requires": { "massorca": ">=0.1.0" },
         "views": 1,
         "surfaces": ["desktop"],
         "modes": ["workspaces"],

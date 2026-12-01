@@ -214,3 +214,13 @@ The published JSON Schema export is deferred. The Rust types and rules are the s
   "needs only themes or iconThemes" the owner may want to tighten.
 - Commands in `listing.banner.examples` match literally, so an example text `/review` needs a command whose `keys` or `id`
   is `/review`.
+
+## Amendment 2026-12-01: minimum host (`requires.massorca`)
+
+`requires.massorca` is checked before the strict shape check, inside `manifest::parse`, so install, update, rollback, the
+lockfile read at start and the built-in catalogue all inherit it. A package this build does not meet is refused with
+`extension.min_host_not_met` and the message "this package needs MassOrca <req>; this host runs <version>", never as an
+invalid manifest, so a field a newer MassOrca added is reported as the version need. An unreadable or missing requirement
+falls through to the strict parse, which reports it. A package installed before a downgrade is listed with that message
+as its `problem`, and its agent kinds are listed with the same error and no path, so no kind file is read. Unknown fields
+stay refused in a package whose requirement is met. The host version is the workspace version (`CARGO_PKG_VERSION`).
