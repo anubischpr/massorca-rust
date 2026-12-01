@@ -82,6 +82,7 @@ const HOST_INVALID_NAME: &str = "host.invalid_name";
 const HOST_IDENTITY_MISMATCH: &str = "host.identity_mismatch";
 const HOST_UNREADABLE: &str = "host.unreadable";
 const HOST_BUSY: &str = "host.busy";
+const HOST_TOO_OLD: &str = "host.too_old";
 
 impl From<&ClientError> for Refusal {
     fn from(error: &ClientError) -> Self {
@@ -115,6 +116,12 @@ impl From<&ClientError> for Refusal {
             ClientError::InvalidHostName(_) => host_failure(HOST_INVALID_NAME, error),
             ClientError::HostUnreadable { .. } => host_failure(HOST_UNREADABLE, error),
             ClientError::HostsBusy(_) => host_failure(HOST_BUSY, error),
+            // The host's build predates the request (REM-27): nothing was done there.
+            ClientError::HostTooOld { .. } => Self::Failed {
+                code: HOST_TOO_OLD.to_owned(),
+                message: "This host runs an older MassOrca that cannot do this. Update MassOrca on that host."
+                    .to_owned(),
+            },
             // The service predates what the request needs (decision 0094): nothing was sent, and the CLI's code says so.
             ClientError::CapabilityMissing { .. } => Self::Failed {
                 code: "service.capability_missing".to_owned(),
@@ -429,6 +436,21 @@ mod tests {
             Refusal::from(&remote(codes::WORKSPACE_PATH_TOO_LONG)),
             Refusal::PathTooLong {
                 message: "the service says no".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_host_too_old_for_the_request_says_to_update_massorca_on_it() {
+        let error = ClientError::HostTooOld {
+            what: "file.read_recorded".to_owned(),
+        };
+        assert_eq!(
+            Refusal::from(&error),
+            Refusal::Failed {
+                code: "host.too_old".to_owned(),
+                message: "This host runs an older MassOrca that cannot do this. Update MassOrca on that host."
+                    .to_owned(),
             }
         );
     }
