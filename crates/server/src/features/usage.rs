@@ -4,7 +4,8 @@
 //! when that read fails, the last good endpoint reading is kept within its limit, else the account's local logs are
 //! read instead and the answer says `error`. No setting gates it (owner ruling of 2026-11-28); the cost stays bounded
 //! instead: the cache, one read a minute per account, a doubling backoff after a failed read, and no read at all of an
-//! account that is signed out. `usage.list` never fetches.
+//! account that is signed out. `usage.list` never fetches. A kind with no account reads on this host as one row under the
+//! reserved id `host` (decision 0158), through the same cache.
 
 pub(super) mod commands;
 
@@ -34,6 +35,7 @@ use crate::store_blocking;
 
 mod claude_api;
 mod codex_api;
+mod host;
 mod official;
 mod recovery;
 
@@ -45,6 +47,9 @@ const INTERVAL_MS: i64 = 60_000;
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
 /// A refresh this soon after a fetch answers the cache.
 const MIN_GAP_MS: i64 = 5_000;
+/// The failure count that waits the longest: [`wait_ms`] reaches its cap at this count. A host row parked in
+/// update-required or signed-out waits that long between reads, so it never loops.
+const PARKED_FAILURES: u32 = 4;
 /// How long an error keeps the windows of its last good read: 30 minutes (ACC-15).
 const KEPT_MS: i64 = 30 * 60_000;
 /// How long an error keeps windows that show the limit reached: 24 hours (ACC-15).
@@ -114,6 +119,9 @@ enum Outcome {
     /// The endpoint still refuses the sign-in after the account's CLI ran to refresh it: read as signed out, while the
     /// account's own state stays the account check's.
     SignInRefused,
+    /// A host-level row that its agent cannot fix by a retry: `state` is update-required or signed out. Kept without
+    /// figures, and read again only after the longest wait.
+    Parked(UsageState),
 }
 
 impl From<Result<Option<Reading>, String>> for Outcome {
@@ -151,7 +159,9 @@ impl UsageBook {
         }
         let mut entries = self.entries();
         if let Some(entry) = entries.get_mut(&key)
-            && (entry.usage.state != UsageState::SignedOut || entry.auth.refused.is_some())
+            && (entry.usage.state != UsageState::SignedOut
+                || entry.auth.refused.is_some()
+                || host::is_host_row(row))
         {
             entry.usage.label.clone_from(&row.label);
             let mut answer = entry.usage.clone();
@@ -210,6 +220,11 @@ impl UsageBook {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|key, _| keep.contains(key));
         dropped
+    }
+
+    /// Drops `key`'s reading, a host-level row whose agent is gone; returns whether there was one.
+    fn forget(&self, key: &Key) -> bool {
+        self.entries().remove(key).is_some()
     }
 
     /// Drops the kept readings past their limit at `now`, returning the ids of the accounts whose shown reading changed.
@@ -346,6 +361,12 @@ impl UsageBook {
                 usage.error = None;
                 stand_in(usage, logs, now);
                 entry.failures = 0;
+            }
+            Outcome::Parked(state) => {
+                usage.state = state;
+                usage.error = None;
+                drop_reading(usage);
+                entry.failures = PARKED_FAILURES;
             }
             Outcome::SignInRefused => {
                 usage.state = UsageState::SignedOut;
@@ -488,7 +509,15 @@ async fn selected(
     state: &AppState,
     params: &UsageParams,
 ) -> Result<Vec<AgentAccountRow>, ErrorBody> {
-    let rows = accounts(state).await?;
+    select_rows(accounts(state).await?, params)
+}
+
+/// The rows of the kind and account `params` names; an account it names must be one of them. The reserved id `host`
+/// names a host-level row (decision 0158).
+fn select_rows(
+    rows: Vec<AgentAccountRow>,
+    params: &UsageParams,
+) -> Result<Vec<AgentAccountRow>, ErrorBody> {
     let picked: Vec<AgentAccountRow> = rows
         .into_iter()
         .filter(|row| params.kind.as_ref().is_none_or(|kind| *kind == row.kind))
@@ -516,6 +545,12 @@ async fn accounts(state: &AppState) -> Result<Vec<AgentAccountRow>, ErrorBody> {
         .into_iter()
         .filter(|row| usage::supports(&row.kind))
         .collect();
+    // The host rows, listed where their agent is found on this host (decision 0158).
+    let profile_dir = state.profile.dir().to_path_buf();
+    let hosted = tokio::task::spawn_blocking(move || host::rows(&profile_dir))
+        .await
+        .unwrap_or_default();
+    rows.extend(hosted);
     rows.sort_by(|a, b| (&a.kind, a.created_at, &a.id).cmp(&(&b.kind, b.created_at, &b.id)));
     Ok(rows)
 }
@@ -535,6 +570,9 @@ async fn fetch(state: &AppState, row: &AgentAccountRow, gap: i64) {
     let _held = gate.lock().await;
     if state.usage.skips_fetch(&key, now_ms(), gap) {
         return;
+    }
+    if let Some(reader) = host::reader_of(row) {
+        return fetch_host(state, row, reader).await;
     }
     let home = valid_account_home(state.profile.dir(), &row.kind, &row.id);
     let kind = row.kind.clone();
@@ -580,6 +618,32 @@ async fn fetch(state: &AppState, row: &AgentAccountRow, gap: i64) {
         )
     });
     if state.usage.store_read(row, outcome, marks, now_ms()) {
+        publish(state, format!("{}/{}", row.kind, row.id));
+    }
+}
+
+/// Reads a host-level row: its reader runs on the blocking path with the host's declaration, and what it found is stored
+/// as an account's read is. A host row has no credential to refresh, so it never waits for a sign-in (decision 0158).
+async fn fetch_host(state: &AppState, row: &AgentAccountRow, reader: &'static host::HostReader) {
+    let key = (row.kind.clone(), row.id.clone());
+    let profile_dir = state.profile.dir().to_path_buf();
+    let work = state.activity.enter();
+    let read = tokio::task::spawn_blocking(move || {
+        let _work = work;
+        host::read(reader, &profile_dir)
+    })
+    .await
+    .unwrap_or(host::HostRead::Failed("the usage read did not finish"));
+    let Some(outcome) = host::outcome(read) else {
+        if state.usage.forget(&key) {
+            publish(state, format!("{}/{}", row.kind, row.id));
+        }
+        return;
+    };
+    if state
+        .usage
+        .store_read(row, outcome, AuthMarks::default(), now_ms())
+    {
         publish(state, format!("{}/{}", row.kind, row.id));
     }
 }
@@ -669,7 +733,9 @@ mod tests {
     use std::collections::HashSet;
 
     use massorca_core_store::AgentAccountRow;
-    use massorca_protocol::methods::usage::{UsageSource, UsageState, UsageWindow, WindowKind};
+    use massorca_protocol::methods::usage::{
+        HOST_ACCOUNT, UsageParams, UsageSource, UsageState, UsageWindow, WindowKind,
+    };
 
     use super::{
         AuthMarks, INTERVAL_MS, KEPT_LIMITED_MS, KEPT_MS, MAX_BACKOFF_MS, MIN_GAP_MS, Outcome,
@@ -1131,5 +1197,96 @@ mod tests {
         assert_eq!(shown.source, UsageSource::OfficialApi);
         assert_eq!(shown.windows[0].used_percent, Some(30.0));
         assert_eq!(shown.plan.as_deref(), Some("plus"));
+    }
+
+    /// The row a host-level reader lists as: the reserved id under the agent's kind.
+    fn host_row(state: &str) -> AgentAccountRow {
+        AgentAccountRow {
+            id: HOST_ACCOUNT.to_owned(),
+            kind: "antigravity".to_owned(),
+            label: "Antigravity".to_owned(),
+            ..row(state)
+        }
+    }
+
+    fn host_key() -> (String, String) {
+        ("antigravity".to_owned(), HOST_ACCOUNT.to_owned())
+    }
+
+    #[test]
+    fn the_host_id_selects_a_host_row_and_names_no_account_when_there_is_none() {
+        let by_host = UsageParams {
+            kind: None,
+            account: Some(HOST_ACCOUNT.to_owned()),
+        };
+        let found = select_rows(vec![host_row("signed_in"), row("signed_in")], &by_host)
+            .expect("the host row is selected");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, HOST_ACCOUNT);
+        let refused =
+            select_rows(vec![row("signed_in")], &by_host).expect_err("no row has the host id");
+        assert_eq!(
+            refused.code,
+            massorca_protocol::codes::REQUEST_INVALID_PARAMS
+        );
+    }
+
+    #[test]
+    fn an_agent_too_old_to_report_usage_is_kept_and_read_only_after_the_longest_wait() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.record(&host, Outcome::Parked(UsageState::UpdateRequired), READ_AT);
+        let shown = book.snapshot(&host, READ_AT + MINUTE);
+        assert_eq!(shown.state, UsageState::UpdateRequired);
+        assert_eq!(shown.error, None);
+        assert!(!book.due(&host_key(), READ_AT + INTERVAL_MS));
+        assert!(!book.due(&host_key(), READ_AT + MAX_BACKOFF_MS - 1));
+        assert!(book.due(&host_key(), READ_AT + MAX_BACKOFF_MS));
+    }
+
+    #[test]
+    fn a_host_row_with_no_declaration_reads_no_data_and_no_error() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.record(&host, Outcome::Read(None), READ_AT);
+        let shown = book.snapshot(&host, READ_AT);
+        assert_eq!(shown.state, UsageState::NoData);
+        assert_eq!(shown.error, None);
+        assert!(shown.windows.is_empty());
+    }
+
+    #[test]
+    fn a_signed_out_host_row_is_answered_as_signed_out_and_not_read_again_at_once() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.record(&host, Outcome::Parked(UsageState::SignedOut), READ_AT);
+        assert_eq!(
+            book.snapshot(&host, READ_AT + MINUTE).state,
+            UsageState::SignedOut
+        );
+        assert!(!book.due(&host_key(), READ_AT + INTERVAL_MS));
+    }
+
+    #[test]
+    fn a_failed_host_read_backs_off_like_an_account_read() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.record(
+            &host,
+            Outcome::Failed("the read failed".to_owned()),
+            READ_AT,
+        );
+        assert!(!book.due(&host_key(), READ_AT + wait_ms(1) - 1));
+        assert!(book.due(&host_key(), READ_AT + wait_ms(1)));
+    }
+
+    #[test]
+    fn a_host_row_that_is_gone_is_forgotten_and_pending_again_when_listed_again() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.record(&host, Outcome::Read(None), READ_AT);
+        assert!(book.forget(&host_key()));
+        assert!(!book.forget(&host_key()));
+        assert_eq!(book.snapshot(&host, READ_AT).state, UsageState::Pending);
     }
 }
