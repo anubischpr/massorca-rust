@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use super::MarketplaceFrame;
-use super::catalogue::{card_state, empty_copy};
-use super::item_icon::{self, ItemIcon};
+use super::catalogue::{ItemIcon, card_state, empty_copy, identity_mark, item_mark};
+use super::item_images;
 use super::more_menu::{self, MoreMenu};
 use super::skills::{SkillsPanel, SkillsSection};
 use crate::model::marketplace::{
@@ -244,7 +244,11 @@ fn manager_row(
     .version(item.version.clone())
     .contribution(item.adds.join(", "))
     .status_word(status_word(&item.state).unwrap_or_default());
-    row = match item_icon::of_item(frame, item, cx) {
+    row = match identity_mark(
+        item_images::logo(frame, item, cx),
+        item_mark(item),
+        item.kind,
+    ) {
         ItemIcon::Logo(logo) => row.logo(logo),
         ItemIcon::Agent(mark) => row.agent(mark),
         ItemIcon::Kind(icon) => row.icon(icon),
@@ -299,6 +303,23 @@ fn manager_row(
     })
 }
 
+/// The listing an installed skill or service joins to: the one whose package id is the app's id, without its `skill:` or
+/// `service:` prefix. Service ids are provider names, so most apps join no listing.
+pub(super) fn listing_of_app<'a>(
+    items: &'a [MarketplaceItem],
+    app: &AppRow,
+) -> Option<&'a MarketplaceItem> {
+    let id = app
+        .key
+        .split_once(':')
+        .map_or(app.key.as_str(), |(_, id)| id);
+    items.iter().find(|item| {
+        item.extension
+            .as_deref()
+            .is_some_and(|entry| entry.id.as_str() == id)
+    })
+}
+
 /// One installed skill or hosted service: its name opens its category, and its More button offers the one action it has.
 fn app_row(
     frame: &MarketplaceFrame,
@@ -320,7 +341,9 @@ fn app_row(
     .contribution(app.detail.clone())
     .status_word(app.status)
     .without_switch();
-    row = match item_icon::of_app(frame, app, cx) {
+    let listing = listing_of_app(&frame.snapshot.items, app);
+    let logo = listing.and_then(|item| item_images::logo(frame, item, cx));
+    row = match identity_mark(logo, listing.and_then(item_mark), app.kind) {
         ItemIcon::Logo(logo) => row.logo(logo),
         ItemIcon::Agent(mark) => row.agent(mark),
         ItemIcon::Kind(icon) => row.icon(icon),

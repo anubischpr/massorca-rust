@@ -2,9 +2,8 @@
 //! 0059). Parts 1 to 3 are the header; the rest follow it in the order the model gives.
 
 use super::MarketplaceFrame;
-use super::catalogue::kind_icon;
+use super::catalogue::{ItemIcon, identity_mark, item_mark, kind_icon};
 use super::host_pick::host_picker_row;
-use super::item_icon::{self, ItemIcon};
 use super::item_images;
 use crate::model::home_start::HOME_START;
 use crate::model::marketplace::{
@@ -144,7 +143,11 @@ fn header(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &mut App) -> Any
     ))
     .copy_link(copy)
     .host(host_picker_row(frame, cx));
-    header = match item_icon::of_item(frame, item, cx) {
+    header = match identity_mark(
+        item_images::logo(frame, item, cx),
+        item_mark(item),
+        item.kind,
+    ) {
         ItemIcon::Logo(logo) => header.logo(logo),
         ItemIcon::Agent(mark) => header.agent(mark),
         ItemIcon::Kind(_) => header,
@@ -222,7 +225,11 @@ fn banner(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &mut App) -> Opt
             shell.start_chat_with_prompt(&prompt, window, cx)
         });
     });
-    banner = match item_icon::of_item(frame, item, cx) {
+    banner = match identity_mark(
+        item_images::logo(frame, item, cx),
+        item_mark(item),
+        item.kind,
+    ) {
         ItemIcon::Logo(logo) => banner.logo(logo),
         ItemIcon::Agent(mark) => banner.agent(mark),
         ItemIcon::Kind(_) => banner,

@@ -5,7 +5,7 @@
 use super::extension_tests::{
     agent_package, catalogue_package, installed_agent, installed_package,
 };
-use super::item_icon::listing_of_app;
+use super::installed::listing_of_app;
 use super::item_images_tests::{asset, catalogue, discover, open_notes_page, package, png};
 use crate::model::marketplace::{AppRow, ItemKind};
 use crate::model::navigation::MarketplacePage;

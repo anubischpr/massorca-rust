@@ -34,5 +34,4 @@ menu shell/teams/routine_menu.rs 1
 menu shell/teams/team_switch.rs 1
 menu shell/workspace_dialogs.rs 1
 kind-icon shell/marketplace/catalogue.rs 3
-kind-icon shell/marketplace/installed.rs 2
 kind-icon shell/marketplace/item.rs 2

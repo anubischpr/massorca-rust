@@ -5,7 +5,7 @@ use super::MarketplaceFrame;
 use super::host_pick::host_picker_row;
 use super::installed;
 use super::item::problem_banner;
-use super::item_icon::{self, ItemIcon};
+use super::item_images;
 use super::more_menu::{self, MoreMenu};
 use super::skills;
 use crate::model::agent_sessions::agent_of_kind;
@@ -17,8 +17,8 @@ use crate::model::navigation::MarketplacePage;
 use crate::shell::Shell;
 use crate::shell::rail;
 use gpui::{
-    AnyElement, App, IntoElement, ParentElement, Role, SharedString, Styled, WeakEntity, Window,
-    div, prelude::*, px,
+    AnyElement, App, ImageSource, IntoElement, ParentElement, Role, SharedString, Styled,
+    WeakEntity, Window, div, prelude::*, px,
 };
 use massorca_ui::components::agent_icon::AgentKind;
 use massorca_ui::components::badge::Badge;
@@ -451,6 +451,30 @@ pub(super) fn item_mark(item: &MarketplaceItem) -> Option<AgentKind> {
     agent_mark(item.agent_kind.as_deref())
 }
 
+/// The icon an item draws in a card, a plate, a row or a chip: exactly one of the three.
+pub(super) enum ItemIcon {
+    /// The logo the listing sends, once the service has answered for it.
+    Logo(ImageSource),
+    /// The agent's own mark, drawn in its own colours and never tinted.
+    Agent(AgentKind),
+    /// The Lucide icon of the item's kind.
+    Kind(IconName),
+}
+
+/// The one resolver of an item's icon: its listed logo, else its agent's own mark, else the icon of its kind. The caller
+/// looks the logo up, because only the caller holds the service that sends it.
+pub(super) fn identity_mark(
+    logo: Option<ImageSource>,
+    mark: Option<AgentKind>,
+    kind: ItemKind,
+) -> ItemIcon {
+    match (logo, mark) {
+        (Some(logo), _) => ItemIcon::Logo(logo),
+        (None, Some(mark)) => ItemIcon::Agent(mark),
+        (None, None) => ItemIcon::Kind(kind_icon(kind)),
+    }
+}
+
 /// One item as a card. Its Switch changes the sample; every other press opens the item's page,
 /// where its actions live (Review and install is not available yet).
 fn card(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &mut App) -> ExtensionCard {
@@ -466,7 +490,11 @@ fn card(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &mut App) -> Exten
     .version(item.version.clone())
     .description(item.description.clone())
     .settings(item.has_settings);
-    card = match item_icon::of_item(frame, item, cx) {
+    card = match identity_mark(
+        item_images::logo(frame, item, cx),
+        item_mark(item),
+        item.kind,
+    ) {
         ItemIcon::Logo(logo) => card.logo(logo),
         ItemIcon::Agent(mark) => card.agent(mark),
         ItemIcon::Kind(icon) => card.icon(icon),
@@ -486,7 +514,20 @@ fn card(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &mut App) -> Exten
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use gpui::{Image, ImageFormat};
+
     use super::*;
+
+    /// A one-pixel SVG as a listed logo.
+    fn logo() -> ImageSource {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Svg,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/>".to_vec(),
+        ))
+        .into()
+    }
 
     #[test]
     fn an_agent_with_a_desktop_mark_draws_that_mark() {
@@ -504,5 +545,45 @@ mod tests {
     fn a_kind_without_a_mark_and_a_non_agent_have_none() {
         assert_eq!(agent_mark(Some("my-own-kind")), None);
         assert_eq!(agent_mark(None), None);
+    }
+
+    #[test]
+    fn a_plain_tool_with_a_logo_draws_the_logo() {
+        assert!(matches!(
+            identity_mark(Some(logo()), None, ItemKind::Tool),
+            ItemIcon::Logo(_)
+        ));
+    }
+
+    #[test]
+    fn an_agent_with_a_logo_draws_the_logo_before_its_mark() {
+        assert!(matches!(
+            identity_mark(Some(logo()), Some(AgentKind::Claude), ItemKind::Agent),
+            ItemIcon::Logo(_)
+        ));
+    }
+
+    #[test]
+    fn an_agent_without_a_logo_draws_its_own_mark() {
+        assert!(matches!(
+            identity_mark(None, Some(AgentKind::Claude), ItemKind::Agent),
+            ItemIcon::Agent(AgentKind::Claude)
+        ));
+    }
+
+    #[test]
+    fn a_plain_tool_without_a_logo_draws_the_icon_of_its_kind() {
+        assert!(matches!(
+            identity_mark(None, None, ItemKind::Tool),
+            ItemIcon::Kind(IconName::Terminal)
+        ));
+    }
+
+    #[test]
+    fn an_app_with_nothing_listed_draws_the_icon_of_its_kind() {
+        assert!(matches!(
+            identity_mark(None, None, ItemKind::Service),
+            ItemIcon::Kind(IconName::Server)
+        ));
     }
 }
