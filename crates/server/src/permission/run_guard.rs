@@ -182,6 +182,7 @@ const READS: &[&str] = &[
     "hosted_review.refresh_now",
     "host.memory",
     "host.ports",
+    "marketplace.catalog.audit",
     "marketplace.service.status",
     "network.status",
     "orchestration.request_show",
