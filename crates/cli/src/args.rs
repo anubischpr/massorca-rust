@@ -450,7 +450,8 @@ pub enum WorkspaceCommand {
     /// Creates a worktree on a new branch (git project), or registers a folder (folder project). With `--in-place`,
     /// registers the project's own checkout instead (decision 0112).
     Create(Box<WorkspaceCreateArgs>),
-    /// Lists every workspace that is not archived, or only those of one project; `--archived` adds the archived ones.
+    /// Lists every workspace that is not archived, or only those of one project; `--archived` adds the archived ones,
+    /// and `--parent` only the children of one workspace.
     List(WorkspaceListArgs),
     /// Shows one workspace, selected by id, name or path.
     Show {
@@ -476,6 +477,11 @@ pub enum WorkspaceCommand {
     Unpin {
         /// Workspace id, name or path.
         workspace: String,
+    },
+    /// Sets or clears the parent of a workspace (decision 0202).
+    Parent {
+        #[command(subcommand)]
+        command: WorkspaceParentCommand,
     },
     /// Shows the workspace that contains the current directory, or the one that contains --path.
     Current(WorkspaceCurrentArgs),
@@ -532,6 +538,23 @@ pub enum WorkspaceCommand {
     /// Lists a workspace's agent sessions and terminals, or with --stop ends every live run and terminal in it; the
     /// workspace itself stays.
     Sessions(WorkspaceSessionsArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceParentCommand {
+    /// Makes PARENT the parent of WORKSPACE, which `workspace list --parent PARENT` then lists. A workspace cannot be its
+    /// own parent, and no loop of parents is allowed.
+    Set {
+        /// Workspace id, name or path of the child.
+        workspace: String,
+        /// Workspace id, name or path of the parent.
+        parent: String,
+    },
+    /// Clears the parent of a workspace.
+    Clear {
+        /// Workspace id, name or path.
+        workspace: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -621,6 +644,9 @@ pub struct WorkspaceListArgs {
     /// Lists the archived workspaces too, among the others (decision 0187).
     #[arg(long)]
     pub archived: bool,
+    /// Only the children of this workspace, those whose parent it is (id, name or path, decision 0202).
+    #[arg(long, value_name = "WORKSPACE")]
+    pub parent: Option<String>,
 }
 
 #[derive(Debug, Args)]
