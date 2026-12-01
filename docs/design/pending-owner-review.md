@@ -36,27 +36,6 @@ Two cases still prompt for folder trust. Both stay untrusted under option A. The
 - **Sessions with no MassOrca account** (Claude or Codex). Option A, today: nothing is written, the session notes "Folder not trusted for <agent>: no MassOrca account home", and the vendor may ask. Option B edits the person's own vendor home. For Claude, it is `<home>/.claude.json`, setting `projects["<folder>"].hasTrustDialogAccepted` to `true` and keeping every other key. For Codex, it is `<home>/.codex/config.toml`, adding `[projects."<folder>"]` with `trust_level = "trusted"` and keeping the rest of the file as written.
 - **Antigravity sessions.** Option A, today: nothing is written, with the same note. Option B adds the session's exact folder to the `trustedWorkspaces` entry of `<home>/.gemini/antigravity-cli/settings.json`. No vendor document confirms that entry's format or how it spells a folder. The inventory (`docs/inventory/agents.md`) describes one exact-folder entry per worktree, but that is not a vendor source.
 
-## Board columns (2026-11-30, A121)
-
-The team Board (D-WS-30, BoardColumn) needs column names. pv96 shows its seven task states (AUTO-14: Not started, Unknown, Working, Waiting for you, Stopped, Stuck, Done) in Todo, In Progress, In Review and Done. The design drew Open, Running, Waiting for you and Done as a proposal. The owner decides.
-
-All three options sort the states into columns the same way. The columns follow the task's state, and the card's status word says which state it is:
-
-| Column | States | What the card shows |
-|---|---|---|
-| 1 | Not started | Unassigned or the bot; a failed start shows its error and can be started again |
-| 2 | Working, Unknown | "Running"; Unknown shows "Last known state, 5 min ago" |
-| 3 | Waiting for you, Stopped, Stuck | "Waiting for you", "Stopped" or "Error": each needs the person, so they sit together |
-| 4 | Done | The finish time |
-
-| Option | Column names | For | Against |
-|---|---|---|---|
-| **B1 (recommended)** | To do, Running, Waiting for you, Done | "To do" is a plain noun phrase. Columns 2 and 3 reuse the status words the cards already show (AgentStatus), so the Board has one vocabulary. "Waiting for you" says what the column asks of the person. | "Waiting for you" is the longest title (it fits the 280 px column). Stopped and Stuck tasks sit under it, although the bot is not waiting; the card's word says which. |
-| B2 | Todo, In Progress, In Review, Done (pv96) | Familiar kanban names; matches the pv96 build. | "In Review" is wrong for Stopped and Stuck, which need action, not review. "In Progress" and the cards' "Running" are two words for one thing. "Todo" is not standard English. |
-| B3 | Open, Running, Waiting for you, Done (drawn today) | Already in the artboard and specs. | "Open" reads as the verb on a board whose cards open, and as the opposite of "closed" issues on the Tasks page next to it (D-WS-24). |
-
-Unaffected either way: a manual move still changes the column only, and does not start or stop a bot (BoardColumn open point). Once the owner chooses, the artboard `bt-board` and the copy in BoardColumn and teams-extensions-settings.md 4.3 change to the chosen names.
-
 ## Smaller decisions (confirm in one pass)
 
 Navigation and pages
