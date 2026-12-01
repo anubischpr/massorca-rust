@@ -774,7 +774,7 @@ mod tests {
     use super::host::{self, HostRead};
     use super::{
         AuthMarks, INTERVAL_MS, KEPT_LIMITED_MS, KEPT_MS, MAX_BACKOFF_MS, MIN_GAP_MS, Outcome,
-        Reading, UsageBook, gap_of, wait_ms,
+        Reading, UsageBook, gap_of, select_rows, wait_ms,
     };
 
     const MINUTE: i64 = 60_000;
