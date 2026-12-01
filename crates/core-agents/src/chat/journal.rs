@@ -590,7 +590,7 @@ pub(crate) fn replay(
 #[cfg(test)]
 mod tests {
     use massorca_core_store::{AgentSessionRow, RunMode, SessionOrigin};
-    use massorca_protocol::methods::chat::{NoticeLevel, ResetReason};
+    use massorca_protocol::methods::chat::{NoticeLevel, ResetReason, ToolStatus, ToolUse};
 
     use super::*;
 
@@ -1004,6 +1004,45 @@ mod tests {
         assert!(page.has_older);
         assert_eq!(page.latest_turn.map(|item| item.id), turn);
         assert_eq!(page.cursor.seq, 2);
+    }
+
+    #[test]
+    fn a_recorded_write_is_found_in_its_own_chats_journal_only() {
+        let (store, session) = chat_session();
+        let mut state = JournalState::open(&store, &session).unwrap();
+        let tool_call = |id: &str, name: &str| JournalOp::Add {
+            key: Some(format!("tool:{id}")),
+            parent: None,
+            body: ChatItemBody::ToolUse(ToolUse {
+                tool_use_id: id.to_owned(),
+                name: name.to_owned(),
+                input_summary: "/work/out/report.html".to_owned(),
+                status: ToolStatus::Completed,
+                output_summary: None,
+                truncated: false,
+            }),
+        };
+        let mut writer = JournalWriter::new(&store, &session, &mut state);
+        writer.start_turn("go").unwrap();
+        writer.apply(tool_call("w", "Write")).unwrap();
+        writer.apply(tool_call("r", "Read")).unwrap();
+        writer.finish();
+        let recorded = |chat: &str| {
+            store
+                .chat_write_items(chat)
+                .unwrap()
+                .into_iter()
+                .map(item_of)
+                .any(|item| {
+                    crate::chat::recorded_writes::records_write(&item.body, "/work/out/report.html")
+                })
+        };
+        assert_eq!(store.chat_write_items(&session).unwrap().len(), 2);
+        assert!(recorded(&session), "the chat's own Write is recorded");
+        assert!(
+            !recorded("another-chat"),
+            "another chat's journal is never read"
+        );
     }
 
     #[test]

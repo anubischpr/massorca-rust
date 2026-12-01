@@ -14,6 +14,7 @@ pub mod claude;
 pub mod codex;
 pub(crate) mod journal;
 pub(crate) mod pipe;
+pub(crate) mod recorded_writes;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_adapter;
 pub mod version;

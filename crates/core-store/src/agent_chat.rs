@@ -381,6 +381,18 @@ impl Store {
         )
     }
 
+    /// The tool-call and diff items of a session's journal, oldest first: the items that can record a file as written
+    /// (REM-27). Only this session's journal is read.
+    pub fn chat_write_items(&self, session: &str) -> Result<Vec<ChatItemRow>, StoreError> {
+        self.query_all(
+            &format!(
+                "{SELECT_ITEMS} WHERE session_id = ?1 AND type IN ('tool_use', 'diff') ORDER BY position"
+            ),
+            params![session],
+            item_from_row,
+        )
+    }
+
     /// The items of one turn whose body is of `item_type`, oldest first.
     pub fn chat_turn_items(
         &self,
