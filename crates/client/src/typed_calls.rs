@@ -35,7 +35,7 @@ use massorca_protocol::methods::usage::{self, UsageList, UsageParams};
 use massorca_protocol::methods::workspaces::{
     self, Workspace, WorkspaceCheck, WorkspaceCreateParams, WorkspaceCurrentParams, WorkspaceList,
     WorkspaceListParams, WorkspaceRef, WorkspaceRemoveParams, WorkspaceRemoved,
-    WorkspaceRenameParams, WorkspaceRunsStopped, WorkspaceUpdateParams,
+    WorkspaceRenameParams, WorkspaceRunsStopped, WorkspaceSetParentParams, WorkspaceUpdateParams,
 };
 
 use crate::client::Client;
@@ -185,7 +185,9 @@ impl Client {
     }
 
     /// `workspace.list`: every workspace that is not archived, or only those of one project. Archived ones are asked for
-    /// with `include_archived`, which is never sent to a service without `workspace-archive/1` (decision 0187).
+    /// with `include_archived`, which is never sent to a service without `workspace-archive/1` (decision 0187). The
+    /// children of a parent are asked for with `parent`, never sent without `workspace-lineage/1` (decision 0202): an
+    /// older service would ignore the filter and list every workspace.
     pub async fn workspace_list(
         &self,
         params: &WorkspaceListParams,
@@ -195,6 +197,13 @@ impl Client {
                 self.has_capability(capabilities::WORKSPACE_ARCHIVE),
                 capabilities::WORKSPACE_ARCHIVE,
                 "archived workspaces",
+            )?;
+        }
+        if params.parent.is_some() {
+            require_offered(
+                self.has_capability(capabilities::WORKSPACE_LINEAGE),
+                capabilities::WORKSPACE_LINEAGE,
+                "the children of a workspace",
             )?;
         }
         self.call(workspaces::LIST, params).await
@@ -294,6 +303,19 @@ impl Client {
             "unpinning a workspace",
         )?;
         self.call(workspaces::UNPIN, params).await
+    }
+
+    /// `workspace.set_parent`: sets or clears a workspace's parent (decision 0202).
+    pub async fn workspace_set_parent(
+        &self,
+        params: &WorkspaceSetParentParams,
+    ) -> Result<Workspace, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::WORKSPACE_LINEAGE),
+            capabilities::WORKSPACE_LINEAGE,
+            "setting a workspace's parent",
+        )?;
+        self.call(workspaces::SET_PARENT, params).await
     }
 
     /// `terminal.create`: starts a terminal in a workspace.

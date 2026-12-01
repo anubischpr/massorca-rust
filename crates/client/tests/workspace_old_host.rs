@@ -1,6 +1,6 @@
-//! A host whose service predates archive and pin (decision 0187): it offers neither `workspace-archive/1` nor
-//! `workspace-pin/1`, so the archive, pin and archived-listing calls are refused on the client with `CapabilityMissing`,
-//! and no such request reaches the host.
+//! A host whose service predates archive, pin and parent links (decisions 0187 and 0202): it offers none of
+//! `workspace-archive/1`, `workspace-pin/1` or `workspace-lineage/1`, so the archive, pin, archived-listing, parent and
+//! children calls are refused on the client with `CapabilityMissing`, and no such request reaches the host.
 
 use std::path::Path;
 use std::time::Duration;
@@ -9,7 +9,9 @@ use interprocess::local_socket::ListenerOptions;
 use interprocess::local_socket::traits::tokio::Listener as _;
 use massorca_client::{Client, ClientError, ConnectOptions};
 use massorca_profile::{Profile, ensure_dir, local_socket_name};
-use massorca_protocol::methods::workspaces::{WorkspaceListParams, WorkspaceRef};
+use massorca_protocol::methods::workspaces::{
+    WorkspaceListParams, WorkspaceRef, WorkspaceSetParentParams,
+};
 use massorca_protocol::{
     Frame, MAX_FRAME_LEN_LOCAL, Message, PROTOCOL_VERSION, PeerInfo, capabilities, read_frame,
     write_frame,
@@ -124,6 +126,28 @@ async fn a_host_without_archive_or_pin_refuses_those_calls_before_sending() {
         missing(unpin.expect_err("refused")),
         capabilities::WORKSPACE_PIN
     );
+    let set_parent = client
+        .workspace_set_parent(&WorkspaceSetParentParams {
+            workspace: "feature".to_owned(),
+            parent: Some("base".to_owned()),
+            no_parent: false,
+        })
+        .await;
+    assert_eq!(
+        missing(set_parent.expect_err("refused")),
+        capabilities::WORKSPACE_LINEAGE
+    );
+    let children = client
+        .workspace_list(&WorkspaceListParams {
+            project: None,
+            include_archived: false,
+            parent: Some("base".to_owned()),
+        })
+        .await;
+    assert_eq!(
+        missing(children.expect_err("refused")),
+        capabilities::WORKSPACE_LINEAGE
+    );
 
     let _: serde_json::Value = client
         .call("service.info", &())
@@ -137,6 +161,6 @@ async fn a_host_without_archive_or_pin_refuses_those_calls_before_sending() {
     assert_eq!(
         methods,
         ["service.info"],
-        "no archive or pin request reached the host"
+        "no archive, pin or parent request reached the host"
     );
 }
