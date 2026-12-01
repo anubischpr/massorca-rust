@@ -326,6 +326,8 @@ pub enum ConfigCommand {
 pub enum ProjectCommand {
     /// Registers a git repository, or a folder with --folder. Without a kind, a directory inside a repository is a git project.
     Add(ProjectAddArgs),
+    /// Clones a git URL into a new folder on the service's host, then registers it as a git project.
+    Clone(ProjectCloneArgs),
     /// Lists every project, ordered by name.
     List,
     /// Shows one project, selected by id, name or path.
@@ -421,6 +423,24 @@ pub struct ProjectAddArgs {
     #[arg(long, value_name = "DIR")]
     pub workspaces_root: Option<PathBuf>,
     /// The icon the project shows: `emoji:<emoji>`, `lucide:<name>` or `image:<PNG file>`. Unset, the icon the repository's files hold is used, if any.
+    #[arg(long, value_name = "ICON")]
+    pub icon: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectCloneArgs {
+    /// The repository: an https, http, ssh, git or file URL, an scp-like `user@host:path`, or a local path.
+    pub url: String,
+    /// Folder to clone into, missing or empty. Defaults to the URL's last path segment without `.git`, under the
+    /// current directory. On a remote host it must be absolute.
+    pub dir: Option<PathBuf>,
+    /// Name of the project. Defaults to the folder's name.
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+    /// Directory that holds this project's workspaces, as for `project add`.
+    #[arg(long, value_name = "DIR")]
+    pub workspaces_root: Option<PathBuf>,
+    /// The icon the project shows, as for `project add`.
     #[arg(long, value_name = "ICON")]
     pub icon: Option<String>,
 }
