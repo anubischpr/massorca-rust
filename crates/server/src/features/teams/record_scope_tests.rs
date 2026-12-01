@@ -602,3 +602,44 @@ fn a_team_name_that_differs_from_another_only_in_case_is_refused() {
     assert!(super::team::update_team(&store, &in_folder_b, rename("b", "B")).is_ok());
     assert!(create("c").is_ok());
 }
+
+/// The router strips quotes, dots and stars from the ends of its answer before it matches a team name without case, so
+/// two names that read alike to it collide as well: `Alpha` beside `Alpha.`, and `` `Beta` `` beside `beta` (decision
+/// 0191, G-i). A genuinely different name still goes on.
+#[test]
+fn a_team_name_the_router_would_read_as_another_is_refused() {
+    let store = board();
+    let in_folder_b = run("b-lead", "folder-b", "bot-teams", true);
+    let create = |name: &str| {
+        super::team::create_team(
+            &store,
+            &Principal::Owner,
+            TeamCreateParams {
+                name: name.to_owned(),
+                purpose: None,
+                character: None,
+                access: None,
+                workspaces: None,
+            },
+        )
+    };
+    let rename = |principal: &Principal, name: &str| {
+        super::team::update_team(
+            &store,
+            principal,
+            TeamUpdateParams {
+                name: Some(name.to_owned()),
+                ..team_change("b")
+            },
+        )
+    };
+
+    create("Alpha.").expect("the owner's team");
+    let refused = rename(&in_folder_b, "Alpha").unwrap_err();
+    assert_eq!(refused.code, codes::TEAM_NAME_IN_USE, "{}", refused.message);
+    assert!(rename(&Principal::Owner, "beta").is_ok());
+    let refused = create("`Beta`").unwrap_err();
+    assert_eq!(refused.code, codes::TEAM_NAME_IN_USE, "{}", refused.message);
+    assert!(create("Alphabet").is_ok());
+    assert!(rename(&in_folder_b, "Gamma").is_ok());
+}

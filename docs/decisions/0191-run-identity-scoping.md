@@ -213,7 +213,7 @@ point at something outside its scope.
 
 | Entity | How the owner addresses it | Run can create | Run can rename | Rule now |
 |---|---|---|---|---|
-| Team | `@team:Name` in a room line, matched without case; `--team NAME` (id, then exact name) | No | Only a team whose every place is in its scope | `team.create` refused; the router-visible fields (name, purpose) and `workspaces` check `require_team_in_scope`; a name equal to another team's ignoring case is refused, owner included (G-i) |
+| Team | `@team:Name` in a room line, matched without case; `--team NAME` (id, then exact name) | No | Only a team whose every place is in its scope | `team.create` refused; the router-visible fields (name, purpose) and `workspaces` check `require_team_in_scope`; a name the router reads as another team's (`team_route_key`: ignoring ASCII case and the quotes, dots and stars it trims) is refused, owner included (G-i) |
 | Bot | `@Name` in a room line; `--bot NAME` within its team | Only in a team in its scope | Only in a team in its scope | `team.bot_add`, `team.bot_update` by every place the team uses (G-c) |
 | Team project | `@project:Name` in a room line; `--project NAME` within its team | Only where it runs in its scope | Only where it runs in its scope, before and after | `team.project_add`, `team.project_update` by where it runs (G-c); `team.project_rm` is open and makes the name unknown |
 | File | `@file:path` inside a team project's folder | Not a record | Not a record | Resolved inside its project's folder; leaving it is `team.room_file_outside` |

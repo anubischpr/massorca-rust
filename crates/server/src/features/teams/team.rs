@@ -18,6 +18,7 @@ use crate::owner::Owner;
 use crate::permission::{Permission, Principal};
 use crate::registry::RegistrationHandle;
 
+use super::room_route::team_route_key;
 use super::task;
 use super::{blocking, invalid, non_blank, optional_text, selectors, store_error};
 
@@ -195,22 +196,24 @@ pub(super) fn update_team(
     Ok(team_view(&row))
 }
 
-/// Refuses `name` when another team's name differs from it only in case (decision 0191, G-i): the room router matches
-/// team names without case, so such a name would take the other team's `@team:` lines. `own` is the team being renamed.
+/// Refuses `name` when another team's name reads the same to the room router ([`team_route_key`]: no surrounding
+/// quotes, dots, stars or spaces, no ASCII case), since such a name would take the other team's `@team:` lines
+/// (decision 0191, G-i). `own` is the team being renamed.
 fn refuse_name_taken_ignoring_case(
     store: &Store,
     own: Option<&str>,
     name: &str,
 ) -> Result<(), ErrorBody> {
+    let key = team_route_key(name);
     let teams = store.list_teams().map_err(store_error)?;
     match teams
         .iter()
-        .find(|team| Some(team.id.as_str()) != own && team.name.eq_ignore_ascii_case(name))
+        .find(|team| Some(team.id.as_str()) != own && team_route_key(&team.name) == key)
     {
         Some(taken) => Err(ErrorBody::new(
             codes::TEAM_NAME_IN_USE,
             format!(
-                "team {} already has this name, ignoring case; the room matches team names without case, so choose \
+                "team {} has a name the room reads as this one, ignoring case, quotes, dots and stars; choose \
                  another name",
                 taken.name
             ),
