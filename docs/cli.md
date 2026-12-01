@@ -434,7 +434,10 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   runs in the parent's workspace and does not hold its writing slot. `--same-workspace` (not with
   `--name`) runs a writing child in the parent's own worktree, the person's manual pick; its `note`
   and `notes` say "The child works in its parent's worktree, and the parent waits until it
-  finishes." (decision 0170). A second writing `--same-workspace` child, while another writing
+  finishes." (decision 0170). A run's `agent delegate` may not pass `--same-workspace` for a writing
+  child: it fails with `permission.run_scope`, and the message says to delegate without
+  `--same-workspace`, or with `--read-only`, or to ask the owner (decision 0195). A second writing
+  `--same-workspace` child, while another writing
   session of the tree (a sibling or a grandchild) works unfinished in that worktree, or an ancestor
   of the delegating session has a live run there, fails with `agent.workspace_busy` naming it in
   `data.session`; `agent resume` of such a child is refused the same way. While a writing child works unfinished in the

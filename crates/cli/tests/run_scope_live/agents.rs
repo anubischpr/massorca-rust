@@ -127,6 +127,116 @@ fn a_run_cannot_start_a_session_in_another_project_and_the_refusal_says_what_to_
 }
 
 #[test]
+fn a_run_cannot_share_its_workspace_with_a_writing_child_and_the_refusal_says_what_to_do() {
+    let sandbox = sandbox();
+    git_project(&sandbox, "repo");
+    workspace(&sandbox, "repo", "lead");
+    let parent = start_run(&sandbox, KIND, "lead");
+    let before = session_ids(&sandbox);
+
+    let error = run_refused(
+        &sandbox,
+        &parent,
+        &[
+            "agent",
+            "delegate",
+            "--prompt",
+            "change the file",
+            "--same-workspace",
+            "--title",
+            "Sharer",
+        ],
+    );
+
+    assert_scope_refusal(&error, &parent);
+    assert!(
+        message_of(&error).contains("without --same-workspace"),
+        "{error}"
+    );
+    assert!(message_of(&error).contains("with --read-only"), "{error}");
+    assert_eq!(
+        session_ids(&sandbox),
+        before,
+        "the refused delegation made no session"
+    );
+}
+
+#[test]
+fn a_run_may_share_its_workspace_only_with_a_read_only_child() {
+    let sandbox = sandbox();
+    git_project(&sandbox, "repo");
+    workspace(&sandbox, "repo", "lead");
+    let parent = start_run(&sandbox, KIND, "lead");
+    let lead = sandbox.json_ok("default", &["workspace", "show", "lead"]);
+
+    let child = run_ok(
+        &sandbox,
+        &parent,
+        &[
+            "agent",
+            "delegate",
+            "--prompt",
+            "look around",
+            "--read-only",
+            "--same-workspace",
+            "--title",
+            "Reader",
+        ],
+    );
+    assert_eq!(child["read_only"], true, "{child}");
+    assert_eq!(child["workspace_id"], lead["id"], "{child}");
+    run_ok(
+        &sandbox,
+        &parent,
+        &[
+            "agent",
+            "status",
+            &id_of(&child),
+            "--until",
+            "done",
+            "--timeout",
+            UNTIL_SECS,
+        ],
+    );
+}
+
+#[test]
+fn a_run_writing_child_without_the_pick_gets_a_worktree_of_its_own() {
+    let sandbox = sandbox();
+    git_project(&sandbox, "repo");
+    workspace(&sandbox, "repo", "lead");
+    let parent = start_run(&sandbox, KIND, "lead");
+    let lead = sandbox.json_ok("default", &["workspace", "show", "lead"]);
+
+    let child = run_ok(
+        &sandbox,
+        &parent,
+        &[
+            "agent",
+            "delegate",
+            "--prompt",
+            "change the file",
+            "--title",
+            "Writer",
+        ],
+    );
+    assert_ne!(child["workspace_id"], lead["id"], "{child}");
+    run_ok(
+        &sandbox,
+        &parent,
+        &[
+            "agent",
+            "status",
+            &id_of(&child),
+            "--until",
+            "done",
+            "--timeout",
+            UNTIL_SECS,
+        ],
+    );
+}
+
+#[test]
 fn a_run_cannot_pass_launch_arguments_of_its_own() {
     let sandbox = sandbox();
     git_project(&sandbox, "repo");
