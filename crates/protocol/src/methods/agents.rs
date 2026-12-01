@@ -380,6 +380,21 @@ pub struct KindModelChoice {
     /// Whether the model takes fast mode (decision 0165). Omitted when it does not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fast: bool,
+    /// The variants the model groups, each a whole model id the picker sends in place of the model and no effort. Omitted
+    /// when the model has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<ModelVariant>,
+    /// The effort level the picker preselects when the model is chosen, by id. Absent: the kind's default level, else the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+}
+
+/// One variant of a model the vendor groups under its name, such as `Neon` of `Orchestrator`: the whole model id a start
+/// sends and the name the picker shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelVariant {
+    pub id: String,
+    pub label: String,
 }
 
 /// The `effort` option of a kind (decision 0094), as `agent.kinds` lists it: the levels its picker shows.
@@ -1624,6 +1639,12 @@ pub struct AgentModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub efforts: Option<Vec<String>>,
     pub source: ModelSource,
+    /// The variants the vendor groups under this model's name; a start sends the chosen variant's id as the model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<ModelVariant>,
+    /// The effort level the picker preselects when the model is chosen, by id. Absent: the kind's default level, else the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
 }
 
 /// Where a model came from: the kind's declaration, or its vendor CLI's listing.

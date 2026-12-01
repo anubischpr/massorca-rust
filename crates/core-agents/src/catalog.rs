@@ -369,6 +369,8 @@ fn model_view(model: &ModelDecl) -> wire::KindModel {
             .choices
             .iter()
             .map(|choice| wire::KindModelChoice {
+                default_effort: None,
+                variants: Vec::new(),
                 id: choice.id.clone(),
                 label: choice.label.clone(),
                 default: choice.default,
