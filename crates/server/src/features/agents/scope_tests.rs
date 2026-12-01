@@ -4,19 +4,21 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use massorca_core_agents::{Agents, AgentsConfig, BuiltInPackages, RunIdentity, SearchEnv, VendorSearch};
+use massorca_core_agents::{
+    Agents, AgentsConfig, BuiltInPackages, RunIdentity, SearchEnv, VendorSearch,
+};
 use massorca_core_git::Git;
 use massorca_core_store::{
-    AgentSessionRow, ProjectKind, ProjectRow, RunMode, Store, WorkspaceKind, WorkspaceRow, WorkspaceState,
-    now_ms,
+    AgentSessionRow, ProjectKind, ProjectRow, RunMode, Store, WorkspaceKind, WorkspaceRow,
+    WorkspaceState, now_ms,
 };
 use massorca_core_terminal::shell::EnvSnapshot;
 use massorca_core_terminal::{ManagerConfig, TerminalManager};
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::codes;
-use massorca_protocol::methods::agents::AgentSession;
+use massorca_protocol::methods::agents::{AgentSession, AgentWatchEvent};
 
-use super::session_tree;
+use super::{Selection, changed_event, session_list, session_tree, snapshot_after_lag};
 
 /// Projects `proj-1` (workspaces `ws-1`, `ws-2`) and `proj-2` (workspace `ws-3`). Session `s-1` in `ws-1` is the root;
 /// `s-2` (in `ws-2`) and `s-3` (in `ws-1`) are its children; `s-5` (in `ws-3`) is another child of it.
@@ -119,7 +121,13 @@ fn fixture() -> Fixture {
 }
 
 /// The owner's service, as seen by a run of `session` in `workspace` of `project`.
-fn as_run(fixture: &Fixture, session: &str, workspace: &str, project: &str, workspace_only: bool) -> Agents {
+fn as_run(
+    fixture: &Fixture,
+    session: &str,
+    workspace: &str,
+    project: &str,
+    workspace_only: bool,
+) -> Agents {
     fixture.agents.for_caller(Some(Arc::new(RunIdentity {
         session: session.to_owned(),
         workspace: workspace.to_owned(),
@@ -159,4 +167,73 @@ fn the_owner_reads_the_whole_tree() {
     let tree = session_tree(&fixture.agents, "s-2").unwrap();
     assert_eq!(tree.root.id, "s-1");
     assert_eq!(sorted_ids(&tree.children), vec!["s-2", "s-3", "s-5"]);
+}
+
+/// A watch over every session, which the run's scope narrows.
+fn every_session() -> Selection {
+    Selection {
+        workspace_id: None,
+        session_id: None,
+    }
+}
+
+#[test]
+fn agent_list_shows_a_run_only_the_sessions_its_scope_permits() {
+    let fixture = fixture();
+    let project_run = as_run(&fixture, "s-1", "ws-1", "proj-1", false);
+    let listed = session_list(&project_run, None, false).unwrap();
+    assert_eq!(sorted_ids(&listed), vec!["s-1", "s-2", "s-3"]);
+    let conversation = as_run(&fixture, "s-2", "ws-2", "proj-1", true);
+    let listed = session_list(&conversation, None, false).unwrap();
+    assert_eq!(sorted_ids(&listed), vec!["s-2"]);
+    let listed = session_list(&fixture.agents, None, false).unwrap();
+    assert_eq!(sorted_ids(&listed), vec!["s-1", "s-2", "s-3", "s-5"]);
+}
+
+#[test]
+fn a_watch_snapshot_holds_only_the_sessions_the_run_may_see() {
+    let fixture = fixture();
+    let conversation = as_run(&fixture, "s-2", "ws-2", "proj-1", true);
+    let AgentWatchEvent::Snapshot { sessions } = every_session().snapshot(&conversation).unwrap()
+    else {
+        panic!("a watch opens with a snapshot");
+    };
+    assert_eq!(sorted_ids(&sessions), vec!["s-2"]);
+}
+
+#[tokio::test]
+async fn a_watch_snapshot_after_a_lag_holds_only_the_sessions_the_run_may_see() {
+    let fixture = fixture();
+    let conversation = as_run(&fixture, "s-2", "ws-2", "proj-1", true);
+    let Some(AgentWatchEvent::Snapshot { sessions }) =
+        snapshot_after_lag(&every_session(), &conversation).await
+    else {
+        panic!("a lagged watch is sent a snapshot");
+    };
+    assert_eq!(sorted_ids(&sessions), vec!["s-2"]);
+}
+
+#[tokio::test]
+async fn a_changed_session_reaches_a_watch_only_when_its_run_may_see_it() {
+    let fixture = fixture();
+    let conversation = as_run(&fixture, "s-2", "ws-2", "proj-1", true);
+    let outside = Box::new(fixture.agents.show("s-3").unwrap());
+    assert!(
+        changed_event(&every_session(), &conversation, outside)
+            .await
+            .is_none()
+    );
+    let own = Box::new(fixture.agents.show("s-2").unwrap());
+    let Some(AgentWatchEvent::Changed { session }) =
+        changed_event(&every_session(), &conversation, own).await
+    else {
+        panic!("a change to its own session reaches the run");
+    };
+    assert_eq!(session.id, "s-2");
+    let owner_sees = Box::new(fixture.agents.show("s-5").unwrap());
+    assert!(
+        changed_event(&every_session(), &fixture.agents, owner_sees)
+            .await
+            .is_some()
+    );
 }

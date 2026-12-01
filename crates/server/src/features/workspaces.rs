@@ -33,7 +33,7 @@ use crate::features::agents::on_agents;
 use crate::features::workspace_domain::{blocking, for_mutation, publish, shared};
 use crate::features::{workspace_archive, workspace_setup, workspace_startup_agent};
 use crate::owner::Owner;
-use crate::permission::{Permission, unregistered_in_scope, workspaces_in_scope};
+use crate::permission::{Permission, scope_workspace_list};
 use crate::registry::RegistrationHandle;
 
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
@@ -227,10 +227,13 @@ async fn list(ctx: RequestCtx, params: WorkspaceListParams) -> Result<WorkspaceL
     };
     let unregistered = blocking(move || domain.unregistered_worktrees(project.as_deref())).await?;
     // A run sees only what its scope permits (decision 0191, G-d); the owner's and devices' lists are unchanged.
-    Ok(WorkspaceList {
-        workspaces: workspaces_in_scope(&ctx.principal, workspaces),
-        unregistered: unregistered_in_scope(&ctx.principal, unregistered),
-    })
+    Ok(scope_workspace_list(
+        &ctx.principal,
+        WorkspaceList {
+            workspaces,
+            unregistered,
+        },
+    ))
 }
 
 /// How many passes stop the runs of a workspace being removed. A run that started just before the removal began can

@@ -449,10 +449,7 @@ async fn start(ctx: RequestCtx, params: AgentStartParams) -> Result<AgentSession
 
 async fn list(ctx: RequestCtx, params: AgentListParams) -> Result<AgentSessionList, ErrorBody> {
     let sessions = on_agents(&ctx, move |agents| {
-        // A run sees only the sessions its scope permits (decision 0191, G-d).
-        agents
-            .list_visible(params.workspace.as_deref(), params.include_archived)
-            .and_then(|sessions| agents.visible_to_caller(sessions))
+        session_list(agents, params.workspace.as_deref(), params.include_archived)
     })
     .await?;
     Ok(AgentSessionList {
@@ -817,7 +814,10 @@ pub(crate) fn session_tree(agents: &Agents, session: &str) -> Result<AgentTree, 
     let Some(run) = agents.caller() else {
         return Ok(tree);
     };
-    if agents.visible_to_caller(vec![tree.root.clone()])?.is_empty() {
+    if agents
+        .visible_to_caller(vec![tree.root.clone()])?
+        .is_empty()
+    {
         return Err(run.refusal("reading an agent tree", None));
     }
     Ok(AgentTree {
@@ -952,6 +952,40 @@ impl Selection {
     }
 }
 
+/// The sessions of `workspace` the caller may list (decision 0191, G-d): the owner's list, or a run's, which keeps only the
+/// sessions its scope permits.
+pub(crate) fn session_list(
+    agents: &Agents,
+    workspace: Option<&str>,
+    include_archived: bool,
+) -> Result<Vec<AgentSession>, AgentError> {
+    agents.visible_to_caller(agents.list_visible(workspace, include_archived)?)
+}
+
+/// The event for a session that changed, when the watcher selects it and the caller may see it (decision 0191, G-d).
+async fn changed_event(
+    selection: &Selection,
+    agents: &Agents,
+    session: Box<AgentSession>,
+) -> Option<AgentWatchEvent> {
+    if !selection.selects(&session) {
+        return None;
+    }
+    visible_change(agents, session)
+        .await
+        .map(|session| AgentWatchEvent::Changed { session })
+}
+
+/// The selected sessions after a watcher fell behind, read off the async task; `None` when the read fails, so the watch
+/// ends.
+async fn snapshot_after_lag(selection: &Selection, agents: &Agents) -> Option<AgentWatchEvent> {
+    let (selection, agents) = (selection.clone(), agents.clone());
+    tokio::task::spawn_blocking(move || selection.snapshot(&agents))
+        .await
+        .ok()?
+        .ok()
+}
+
 /// The changed session when the watcher's run may see it (decision 0191, G-d). The owner's watcher sees every change, and
 /// a run's check reads the store off the async task.
 async fn visible_change(agents: &Agents, session: Box<AgentSession>) -> Option<Box<AgentSession>> {
@@ -1000,18 +1034,12 @@ async fn watch(ctx: RequestCtx, params: AgentWatchParams) -> Result<StreamSource
                 change = changes.recv() => change,
             };
             next = match change {
-                Ok(Change::Updated(session)) if selection.selects(&session) => {
-                    visible_change(&agents, session)
-                        .await
-                        .map(|session| AgentWatchEvent::Changed { session })
-                }
+                Ok(Change::Updated(session)) => changed_event(&selection, &agents, session).await,
                 Ok(_) => None,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let agents = agents.clone();
-                    let selection = selection.clone();
-                    match tokio::task::spawn_blocking(move || selection.snapshot(&agents)).await {
-                        Ok(Ok(snapshot)) => Some(snapshot),
-                        _ => break,
+                    match snapshot_after_lag(&selection, &agents).await {
+                        Some(snapshot) => Some(snapshot),
+                        None => break,
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
