@@ -4,7 +4,8 @@ use massorca_protocol::methods::git::remotes::Provider;
 use massorca_protocol::methods::hosted_review::{
     HostedReview, HostedReviewBucket, HostedReviewBucketName, HostedReviewBudgetState,
     HostedReviewChecks, HostedReviewForBranch, HostedReviewRateLimit, HostedReviewRateLimitParams,
-    HostedReviewStale, HostedReviewStaleReason, HostedReviewState,
+    HostedReviewRefreshParams, HostedReviewRefreshQueued, HostedReviewStale,
+    HostedReviewStaleReason, HostedReviewState,
 };
 use serde_json::json;
 
@@ -95,4 +96,23 @@ fn the_rate_limit_lists_its_buckets_and_force_defaults_to_false() {
     assert_eq!(unknown, HostedReviewBucketName::Unknown);
     let state: HostedReviewBudgetState = serde_json::from_value(json!("partial")).expect("parse");
     assert_eq!(state, HostedReviewBudgetState::Unknown);
+}
+
+#[test]
+fn a_refresh_request_defaults_to_inactive_and_its_answer_counts_the_waiting_workspaces() {
+    let params: HostedReviewRefreshParams =
+        serde_json::from_value(json!({ "workspace": "ws-1" })).expect("parse");
+    assert!(!params.active);
+    assert_eq!(
+        serde_json::to_value(HostedReviewRefreshQueued {
+            queued: true,
+            waiting: 2
+        })
+        .expect("serialize"),
+        json!({ "queued": true, "waiting": 2 })
+    );
+    assert_eq!(
+        massorca_protocol::methods::events::TOPIC_HOSTED_REVIEW_CHANGED,
+        "hosted_review.changed"
+    );
 }
