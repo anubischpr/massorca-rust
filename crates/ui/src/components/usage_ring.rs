@@ -145,6 +145,8 @@ pub enum UsageReading {
     /// The sign-in is refreshing (A114): the last percentage left keeps its arc in the colour it was read with, with its
     /// warning or limit dot, and no danger dot. Nothing kept draws the track only.
     Refreshing { last: Option<f32> },
+    /// The agent is too old to report usage: track only, with no dot. The name says to update the agent (A118).
+    UpdateRequired,
 }
 
 /// The accessible name and tooltip (UsageRing.md copy), such as "Claude usage 62 percent,
@@ -181,6 +183,7 @@ pub fn usage_name(
             whole_percent(last)
         ),
         UsageReading::Refreshing { last: None } => format!("{agent} refreshing sign-in"),
+        UsageReading::UpdateRequired => format!("{agent} usage: update {agent} to read usage"),
     }
 }
 
@@ -221,7 +224,8 @@ pub fn arc_for(
         | UsageReading::Unavailable
         | UsageReading::SignedOut
         | UsageReading::Failed { last: None }
-        | UsageReading::Refreshing { last: None } => None,
+        | UsageReading::Refreshing { last: None }
+        | UsageReading::UpdateRequired => None,
     }
 }
 
@@ -274,7 +278,8 @@ pub fn corner_dot(reading: UsageReading, dimmed: bool) -> Option<CornerDot> {
         | UsageReading::TokensOnly
         | UsageReading::Unavailable
         | UsageReading::SignedOut
-        | UsageReading::Refreshing { last: None } => None,
+        | UsageReading::Refreshing { last: None }
+        | UsageReading::UpdateRequired => None,
     }
 }
 
@@ -824,6 +829,25 @@ mod tests {
             corner_dot(UsageReading::Refreshing { last: None }, false),
             None
         );
+    }
+
+    #[test]
+    fn an_agent_that_cannot_report_usage_is_named_for_its_update_and_draws_only_the_track() {
+        assert_eq!(
+            usage_name("Antigravity", UsageReading::UpdateRequired, None, None),
+            "Antigravity usage: update Antigravity to read usage"
+        );
+        assert_eq!(
+            arc_for(
+                UsageReading::UpdateRequired,
+                false,
+                UsageSlot::default(),
+                &Palette::DARK,
+                0.0
+            ),
+            None
+        );
+        assert_eq!(corner_dot(UsageReading::UpdateRequired, false), None);
     }
 
     #[test]

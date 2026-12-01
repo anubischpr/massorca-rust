@@ -273,6 +273,9 @@ fn status_body(
             );
             vec![usage_text(text, theme).into_any_element()]
         }
+        UsageStatus::UpdateRequired => {
+            vec![usage_text(update_required_text(kind.label()), theme)]
+        }
         UsageStatus::Unavailable | UsageStatus::NeedsNewerService => {
             vec![usage_text("Usage unavailable".to_owned(), theme).into_any_element()]
         }
@@ -470,7 +473,8 @@ fn checked_text(status: UsageStatus, read_text: &str) -> Option<String> {
         | UsageStatus::TokensOnly
         | UsageStatus::NotReported
         | UsageStatus::Failed { .. }
-        | UsageStatus::Refreshing { .. } => read_text,
+        | UsageStatus::Refreshing { .. }
+        | UsageStatus::UpdateRequired => read_text,
         UsageStatus::Loading
         | UsageStatus::Unavailable
         | UsageStatus::NeedsNewerService
@@ -577,6 +581,11 @@ fn error_row(showing_last: bool, theme: &Theme) -> impl IntoElement {
                 .color(theme.palette.status.danger_fg),
         )
         .child(div().flex_1().min_w_0().child(error_text(showing_last)))
+}
+
+/// The update-required copy (A118): this version of the agent cannot report usage, so the person updates the agent.
+fn update_required_text(agent: &str) -> String {
+    format!("This version of {agent} can't report usage. Update {agent} to read it.")
 }
 
 /// The refreshing row's words: the last value is kept under them, or it is gone (A114).
@@ -808,6 +817,7 @@ fn usage_reading(status: UsageStatus) -> UsageReading {
         UsageStatus::Failed { last } => UsageReading::Failed {
             last: last.map(f32::from),
         },
+        UsageStatus::UpdateRequired => UsageReading::UpdateRequired,
         UsageStatus::Refreshing { last } => UsageReading::Refreshing {
             last: last.map(f32::from),
         },
@@ -1032,6 +1042,18 @@ mod tests {
         assert_eq!(
             usage_reading(UsageStatus::Refreshing { last: None }),
             UsageReading::Refreshing { last: None }
+        );
+    }
+
+    #[test]
+    fn an_agent_too_old_to_report_usage_says_to_update_it_and_shows_when_it_was_checked() {
+        assert_eq!(
+            update_required_text("Antigravity"),
+            "This version of Antigravity can't report usage. Update Antigravity to read it."
+        );
+        assert_eq!(
+            checked_text(UsageStatus::UpdateRequired, "1 min ago"),
+            Some("Checked 1 min ago".into())
         );
     }
 }

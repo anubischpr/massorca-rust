@@ -23,7 +23,7 @@ use massorca_desktop::service::{ConnectionState, ServiceHandle};
 use massorca_desktop::shell::{self, Shell};
 use massorca_desktop::store::ClientDataSource;
 use massorca_protocol::methods::usage::{
-    AccountUsage, ExtraUsage, UsageList, UsageState, UsageWindow, WindowKind,
+    AccountUsage, ExtraUsage, HOST_ACCOUNT, UsageList, UsageState, UsageWindow, WindowKind,
 };
 use massorca_protocol::methods::workspaces::Workspace;
 use massorca_ui::{Appearance, Assets, Theme};
@@ -123,6 +123,7 @@ enum FixtureState {
     AllTokenOnly,
     RefreshingKept,
     RefreshingDropped,
+    UpdateRequired,
 }
 
 impl Data {
@@ -430,6 +431,12 @@ fn fixture_account(state: FixtureState) -> AccountUsage {
             account.state = UsageState::Refreshing;
             account.windows_read_at_ms = None;
         }
+        FixtureState::UpdateRequired => {
+            account.kind = "antigravity".into();
+            account.account = HOST_ACCOUNT.into();
+            account.state = UsageState::UpdateRequired;
+            account.windows_read_at_ms = None;
+        }
         FixtureState::Unavailable => account.state = UsageState::Unknown,
         FixtureState::NotReported => {
             account.state = UsageState::NoData;
@@ -651,6 +658,12 @@ const USAGE_FIXTURE_SHOTS: &[Shot] = &[
         name: "usage-popover-refreshing-dropped",
         width: WIDTH,
         data: Data::UsageFixture(FixtureState::RefreshingDropped),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-update-required",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::UpdateRequired),
         reach: usage_popover,
     },
     Shot {

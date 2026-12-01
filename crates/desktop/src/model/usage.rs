@@ -60,8 +60,10 @@ pub fn status_of(account: &AccountUsage) -> UsageStatus {
         UsageState::Refreshing => UsageStatus::Refreshing {
             last: ring_window(account).and_then(window_left),
         },
-        // Drawn as an older client would until the update state (A118) lands; an unknown state is never an error.
-        UsageState::UpdateRequired | UsageState::Unknown => UsageStatus::Unavailable,
+        // The agent is too old to report usage until it is updated: its row says so, and is not an error (A118).
+        UsageState::UpdateRequired => UsageStatus::UpdateRequired,
+        // An unknown state is never an error: it reads as the neutral unavailable state (A103).
+        UsageState::Unknown => UsageStatus::Unavailable,
     }
 }
 
@@ -267,7 +269,7 @@ fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
 /// shows its last attempt.
 fn read_at(account: &AccountUsage) -> Option<i64> {
     account.windows_read_at_ms.or(match account.state {
-        UsageState::Ok | UsageState::NoData => account.fetched_at_ms,
+        UsageState::Ok | UsageState::NoData | UsageState::UpdateRequired => account.fetched_at_ms,
         _ => None,
     })
 }
@@ -502,6 +504,25 @@ mod tests {
             dropped.read_text, "",
             "no Checked line once the values are dropped"
         );
+    }
+
+    #[test]
+    fn an_agent_too_old_to_report_usage_shows_when_it_was_checked_and_no_values() {
+        let mut antigravity = account(
+            "antigravity",
+            massorca_protocol::methods::usage::HOST_ACCOUNT,
+            UsageState::UpdateRequired,
+        );
+        antigravity.error = Some("a reason that is not shown".into());
+        antigravity.fetched_at_ms = Some(NOW - 60_000);
+        let ring = &rings(true, true, Some(&UsageList::on(vec![antigravity])), NOW)[0];
+        assert_eq!(ring.status, UsageStatus::UpdateRequired);
+        assert_eq!(ring.error, None, "an update state is not an error");
+        assert_eq!(
+            ring.read_text, "1 min ago",
+            "the footer shows when the check succeeded"
+        );
+        assert!(ring.windows.is_empty());
     }
 
     #[test]
