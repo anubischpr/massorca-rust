@@ -4,7 +4,7 @@
 
 A 32 px circular meter that shows one agent provider's usage, with the provider's mark inside it. On desktop it sits in the Activity rail and opens a usage popover. On Android it sits on the host card as a read-only meter.
 
-Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104, A106 (2026-11-29), A114, A116, A118, A119, A120 (2026-11-30), A122 (2026-12-01).
+Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104, A106 (2026-11-29), A114, A116, A118, A119, A120 (2026-11-30), A122, A123 (2026-12-01).
 
 ## Anatomy
 
@@ -130,6 +130,7 @@ Antigravity's credential lives in the OS keyring, so MassOrca reads usage by run
 - Version too old: older versions can only report usage by spending the person's allowance, and MassOrca never does that. The ring is track only, with no dot, and its name is "Antigravity usage: update Antigravity to read usage". The popover shows "This version of Antigravity can't report usage. Update Antigravity to read it." in `body-sm` `text.secondary`, with no bars and no update button. The check succeeded, so the footer shows "Checked 1 min ago"; Refresh usage stays enabled, for after the update; the link is "Open usage page".
 - Signed out: the shared Signed out state, with "Signed out. Sign in to Antigravity on This computer to see usage." Until Antigravity accounts are built, the footer link is "Open usage page", not "Open accounts", and Refresh usage stays shown and enabled, because the person signs in outside MassOrca. Once accounts are built, it follows the shared Signed out row.
 - Error, Disconnected host, Warning and Over the limit follow the shared rules above.
+- Account label (A123): once phase 1 accounts ship, the host usage entry (account id `host`) takes the email of Antigravity's sign-in as its account label on the usage page and in overflow rows, and A120 merges the same email across hosts. Until the email is known, it stays "on This computer".
 
 Artboard: `sh-usage-popover`, cases "Antigravity: 5-hour, weekly and a named bucket" and "Antigravity: version too old".
 

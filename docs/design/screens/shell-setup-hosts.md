@@ -171,6 +171,7 @@ The wizard is a full Canvas page. The Sidebar is hidden, the Title bar reads "Se
 - Row: the agent icon in a 28 px plate (never a letter, A16), name in `body-strong`, a secondary line with the state, and a tag with the state word.
 - State words: Signed in; Expired; Needs sign-in; Not set up; Migrated; Conflict; Not found on this PC.
 - Actions: Sign in (secondary) for Needs sign-in and Expired; Retry for failed checks; Remove through X-DLG-01 (D-AC-03).
+- Antigravity, phase 1 (A123): one read-only row per host with a readable sign-in, with Check now as its only action and no Sign in button (teams-extensions-settings.md 7.2).
 - Absorbs D-OB-02 (default agent) and the Accounts pane.
 
 **D-AC-02 Provider sign-in flow.** Merged into D-AC-01. One generic flow inside a Dialog opened from the row: starting; waiting for the browser or a code (the code is a TextField, masked only where the provider needs it); done; failed (ErrorState inline with Retry). A Codex warning becomes the "Expired" state.
