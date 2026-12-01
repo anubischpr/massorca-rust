@@ -295,6 +295,7 @@ impl UsageBook {
     /// the last read failed and its backoff has not run out. A signed-in account whose entry still says `signed_out` is
     /// never skipped, unless its usage read it signed out (its sign-in refused, see [`recovery`]); a host-level row is
     /// skipped through its backoff instead, since it is parked signed out and waits its wait.
+    #[cfg(test)]
     fn skips_fetch(&self, key: &Key, now: i64, gap: i64) -> bool {
         self.skips_fetch_for(key, now, gap, false)
     }
