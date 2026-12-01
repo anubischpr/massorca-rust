@@ -860,4 +860,8 @@ pub struct HostAddSshArgs {
     /// ssh reaches (`host route`).
     #[arg(long)]
     pub tunnel: bool,
+    /// Runs the install's ssh steps without batch mode, so ssh can ask on this terminal: a security key touch or PIN,
+    /// a password or passphrase, a new host key. Every step is one ssh run and may ask again.
+    #[arg(long)]
+    pub interactive: bool,
 }

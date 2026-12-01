@@ -146,6 +146,16 @@ pub const GIT_CHECKOUT_WOULD_OVERWRITE: &str = "git.checkout_would_overwrite";
 pub const GIT_AUTH_REQUIRED: &str = "git.auth_required";
 /// SSH does not know the remote host's key; accept it once in a terminal, then retry.
 pub const GIT_HOST_KEY_UNKNOWN: &str = "git.host_key_unknown";
+/// The SSH host's key changed since known_hosts recorded it; its owner must confirm the new key (decision 0137).
+pub const SSH_HOST_KEY_CHANGED: &str = "ssh.host_key_changed";
+/// A batch ssh to an SSH host stopped at an unknown host key; `host add-ssh --interactive` lets ssh ask (decision 0137).
+pub const SSH_HOST_KEY_UNKNOWN: &str = "ssh.host_key_unknown";
+/// A batch ssh needed a FIDO2 security key touch or PIN it cannot ask for (decision 0137).
+pub const SSH_SECURITY_KEY_REQUIRED: &str = "ssh.security_key_required";
+/// The SSH host offered only GSSAPI, or GSSAPI failed: no Kerberos ticket, or a refused one (decision 0137).
+pub const SSH_KERBEROS_FAILED: &str = "ssh.kerberos_failed";
+/// The SSH host refused the login: no key was accepted and a batch ssh cannot ask for a password (decision 0137).
+pub const SSH_LOGIN_REFUSED: &str = "ssh.login_refused";
 /// The remote host could not be reached: name resolution, connection or timeout.
 pub const GIT_REMOTE_UNREACHABLE: &str = "git.remote_unreachable";
 /// The remote answered that the repository does not exist, or the remote is not configured.

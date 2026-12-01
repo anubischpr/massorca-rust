@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use massorca_client::{
     Client, HostRecord, Hosts, SshInstall, SshRoute, default_device_name, validate_host_name,
 };
-use massorca_core_remote::bootstrap::{BootstrapPlan, BootstrapReport, install_over_ssh};
+use massorca_core_remote::bootstrap::{BootstrapPlan, BootstrapReport, install_over_ssh_in};
+use massorca_core_remote::ssh::SshMode;
 use massorca_profile::Profile;
 use massorca_protocol::pairing::Offer;
 use serde::Serialize;
@@ -55,7 +56,14 @@ pub async fn execute(
         listen,
         device_name.clone(),
     );
-    let installed = run_bootstrap(args.target.clone(), args.ssh_arg.clone(), plan, output).await?;
+    let installed = run_bootstrap(
+        ssh_mode(args),
+        args.target.clone(),
+        args.ssh_arg.clone(),
+        plan,
+        output,
+    )
+    .await?;
     let offer = Offer::decode(installed.offer.expose())?;
     let name = args.name.clone().unwrap_or_else(|| offer.server.clone());
     let hosts = Hosts::of(profile);
@@ -161,8 +169,18 @@ fn note_install(hosts: &Hosts, name: &str, args: &HostAddSshArgs, output: Output
     }
 }
 
+/// Batch unless `--interactive` (decision 0137): only the install may ask; the route dial never does.
+fn ssh_mode(args: &HostAddSshArgs) -> SshMode {
+    if args.interactive {
+        SshMode::Interactive
+    } else {
+        SshMode::Batch
+    }
+}
+
 /// Installs or upgrades the service on the host, on a blocking thread. Progress goes to stderr in text mode.
 async fn run_bootstrap(
+    mode: SshMode,
     target: String,
     ssh_args: Vec<String>,
     plan: BootstrapPlan,
@@ -170,7 +188,7 @@ async fn run_bootstrap(
 ) -> Result<BootstrapReport, CliError> {
     tokio::task::spawn_blocking(move || {
         let mut progress = |line: &str| output.progress(line);
-        install_over_ssh(&target, ssh_args, &plan, &mut progress)
+        install_over_ssh_in(mode, &target, ssh_args, &plan, &mut progress)
     })
     .await?
     .map_err(CliError::from)
@@ -229,6 +247,7 @@ mod tests {
             ssh_arg: ssh_arg.iter().map(|arg| (*arg).to_owned()).collect(),
             device_name: None,
             tunnel: true,
+            interactive: false,
         }
     }
 
