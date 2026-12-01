@@ -521,6 +521,13 @@ impl StoreState {
                 self.projects.sort_by(project_order);
             }
             StoreUpdate::ProjectGone(id) => self.projects.retain(|p| p.id != id),
+            // An archived workspace leaves the store, as the resync leaves it out (WS-44). A read after
+            // workspace.updated must not put it back.
+            StoreUpdate::WorkspaceChanged(workspace) if workspace.archived => {
+                self.workspaces.retain(|w| w.id != workspace.id);
+                self.git.remove(&workspace.id);
+                self.awaiting_session.remove(&workspace.id);
+            }
             StoreUpdate::WorkspaceChanged(workspace) => {
                 // Only a workspace that appears after the first list was created while this app runs (A97).
                 if self.loaded
@@ -2266,6 +2273,27 @@ mod tests {
         state.apply(StoreUpdate::ProjectGone("p2".into()), Instant::now());
         assert_eq!(state.workspaces.len(), 1);
         assert_eq!(state.projects.len(), 1);
+    }
+
+    #[test]
+    fn an_archived_workspace_update_does_not_bring_the_workspace_back() {
+        let mut state = resynced();
+        let mut archived = workspace("w1", "p1", "first", 10);
+        archived.archived = true;
+        state.apply(StoreUpdate::WorkspaceChanged(archived), Instant::now());
+        assert!(state.workspace("w1").is_none());
+        assert_eq!(state.workspaces.len(), 1);
+    }
+
+    #[test]
+    fn a_normal_workspace_update_still_applies() {
+        let mut state = resynced();
+        state.apply(
+            StoreUpdate::WorkspaceChanged(workspace("w1", "p1", "renamed", 10)),
+            Instant::now(),
+        );
+        assert!(state.workspace("w1").is_some_and(|w| w.name == "renamed"));
+        assert_eq!(state.workspaces.len(), 2);
     }
 
     #[test]
