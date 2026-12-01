@@ -42,6 +42,8 @@ pub const PROJECT_NOT_GIT: &str = "project.not_git";
 /// The folder is already a git repository, or inside one, or already a git project (decision 0115).
 pub const PROJECT_ALREADY_GIT: &str = "project.already_git";
 pub const PROJECT_HAS_WORKSPACES: &str = "project.has_workspaces";
+/// The destination of `project.clone` exists and is not an empty folder (decision 0201).
+pub const PROJECT_CLONE_TARGET_EXISTS: &str = "project.clone_target_exists";
 pub const WORKSPACE_NOT_FOUND: &str = "workspace.not_found";
 pub const WORKSPACE_NAME_TAKEN: &str = "workspace.name_taken";
 pub const WORKSPACE_NAME_INVALID: &str = "workspace.name_invalid";

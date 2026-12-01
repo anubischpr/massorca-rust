@@ -299,6 +299,30 @@ impl Workspaces {
         }))
     }
 
+    /// The checks `add_project` makes of a new project's name, icon and workspaces root, for a caller that must refuse
+    /// them before slow work such as a clone (decision 0201). The folder itself is checked by `add_project`.
+    pub fn check_new_project(
+        &self,
+        name: &str,
+        icon: Option<&ProjectIcon>,
+        workspaces_root: Option<&str>,
+    ) -> Result<(), DomainError> {
+        names::project_name(name)?;
+        if let Some(icon) = icon {
+            icon.clone().normalized().map_err(invalid_icon)?;
+        }
+        if self.store.find_project_by_name(name)?.is_some() {
+            return Err(DomainError::new(
+                codes::PROJECT_EXISTS,
+                format!("a project named {name:?} already exists"),
+            ));
+        }
+        if let Some(root) = workspaces_root {
+            paths::absolute(root)?;
+        }
+        Ok(())
+    }
+
     /// Sets (`Some`), clears (`Some(None)`) or keeps (`None`) a project's icon. An invalid icon keeps the stored one.
     pub fn update_project(&self, params: ProjectUpdateParams) -> Result<Project, DomainError> {
         let _guard = self.lock_mutations();
