@@ -94,6 +94,8 @@ pub enum ComposerEvent {
     OpenMarketplace,
     /// The user asked for an agent's models to be read again.
     RefreshModels(AgentKind),
+    /// The model picker opened on an agent, whose models its owner asks for when the listing runs on demand.
+    ListingOpened(AgentKind),
     /// Files dropped on the composer.
     DroppedFiles(Vec<PathBuf>),
 }
@@ -241,6 +243,9 @@ impl Composer {
                     ModelPickerAction::OpenMarketplace => cx.emit(ComposerEvent::OpenMarketplace),
                     ModelPickerAction::RefreshModels(agent) => {
                         cx.emit(ComposerEvent::RefreshModels(*agent));
+                    }
+                    ModelPickerAction::ListingOpened(agent) => {
+                        cx.emit(ComposerEvent::ListingOpened(*agent));
                     }
                 },
             ),
@@ -597,6 +602,7 @@ mod tests {
                 list: ModelList::Loaded,
                 brand: None,
                 listing_reason: None,
+                featured_rows: None,
                 models: vec![ModelOption {
                     id: "opus".into(),
                     name: "Opus 5.5".into(),
@@ -1077,6 +1083,7 @@ mod tests {
             list: ModelList::Loaded,
             brand: None,
             listing_reason: None,
+            featured_rows: None,
             models: vec![ModelOption {
                 id: model.into(),
                 name: model.into(),

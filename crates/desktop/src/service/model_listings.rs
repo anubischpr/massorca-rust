@@ -1,6 +1,6 @@
 //! Each agent kind's model listing, read with `agent.models` for the model picker (decision 0166). A read runs in the
-//! background and sends its answer to the store as one update. A refused read sends nothing, so the picker keeps the
-//! models it holds. The picker's refresh asks for a listing again, past the service's cache.
+//! background: it marks the kind as being read, then sends its answer to the store as one update. A refused read sends
+//! no listing, so the picker keeps the models it holds. The picker's refresh asks for a listing again, past the cache.
 
 use massorca_client::Client;
 use massorca_protocol::methods::agents::AgentModelsParams;
@@ -19,15 +19,18 @@ pub(super) fn refresh_in_background(
     let (client, updates) = (client.clone(), updates.clone());
     let kind = kind.to_owned();
     tokio::spawn(async move {
+        let _ = updates.send(StoreUpdate::AgentModelsReading { kind: kind.clone() });
         let params = AgentModelsParams {
             kind: kind.clone(),
             account: None,
             refresh: false,
         };
-        if let Ok(listing) = client.agent_models(&params).await {
-            // A closed channel means the UI is gone; the session notices that and stops.
-            let _ = updates.send(StoreUpdate::AgentModelsRead { kind, listing });
-        }
+        let update = match client.agent_models(&params).await {
+            Ok(listing) => StoreUpdate::AgentModelsRead { kind, listing },
+            Err(_) => StoreUpdate::AgentModelsReadFailed { kind },
+        };
+        // A closed channel means the UI is gone; the session notices that and stops.
+        let _ = updates.send(update);
     });
 }
 
@@ -51,6 +54,7 @@ pub(super) fn spawn_call(
         ModelListingCommand::Refresh { kind, reply } => {
             let (client, updates) = (client.clone(), updates.clone());
             tokio::spawn(async move {
+                let _ = updates.send(StoreUpdate::AgentModelsReading { kind: kind.clone() });
                 let params = AgentModelsParams {
                     kind: kind.clone(),
                     account: None,
@@ -61,7 +65,10 @@ pub(super) fn spawn_call(
                         let _ = updates.send(StoreUpdate::AgentModelsRead { kind, listing });
                         Ok(())
                     }
-                    Err(error) => Err(Refusal::from(&error)),
+                    Err(error) => {
+                        let _ = updates.send(StoreUpdate::AgentModelsReadFailed { kind });
+                        Err(Refusal::from(&error))
+                    }
                 };
                 let _ = reply.send(answer);
             });

@@ -18,12 +18,15 @@ use massorca_protocol::methods::agents::{
     AccountState, AgentKind, AgentModel, AgentModels, KindModelChoice, ModelListingError,
     ModelListingFailure, ModelSource,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::account_check::account_strip_names;
 use crate::accounts::repair_state;
+use crate::antigravity_usage::latch::write_atomically;
 use crate::catalog::Catalog;
 use crate::credentials;
 use crate::kind::{DiscoverDecl, KindDecl, ListingFormat, ModelChoiceDecl, valid_option_value};
+use crate::paths::model_listing_file;
 use crate::process_tree;
 use crate::resolve::{SearchEnv, resolve_first};
 use crate::sessions::{AgentError, Agents, Change};
@@ -42,6 +45,11 @@ const POLL: Duration = Duration::from_millis(20);
 pub const LISTING_TIMEOUT: Duration = Duration::from_secs(15);
 /// The environment variable that replaces [`LISTING_TIMEOUT`], in whole milliseconds, for tests.
 pub const LISTING_TIMEOUT_ENV: &str = "MASSORCA_MODEL_LISTING_TIMEOUT_MS";
+/// How long an on-demand listing (a `pi-table` one) may run before it is stopped. Its program may provision the agent home
+/// before it prints its table, which can take about a minute (decision 0166, amendment).
+pub const ON_DEMAND_LISTING_TIMEOUT: Duration = Duration::from_secs(120);
+/// The environment variable that replaces [`ON_DEMAND_LISTING_TIMEOUT`], in whole milliseconds, for tests.
+pub const ON_DEMAND_LISTING_TIMEOUT_ENV: &str = "MASSORCA_MODEL_ON_DEMAND_TIMEOUT_MS";
 /// How long a fetched listing is served from the cache before the vendor CLI is asked again.
 pub const LISTING_FRESH_MS: u64 = 10 * 60 * 1000;
 /// How long a failed listing is served from the cache, so a burst of requests does not start the vendor CLI each time.
@@ -54,7 +62,7 @@ const MAX_LABEL_CHARS: usize = 120;
 const MAX_LISTED_EFFORTS: usize = 16;
 
 /// One model a listing named, before it is merged with the declaration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listed {
     pub id: String,
     pub label: String,
@@ -439,8 +447,12 @@ fn featured_rows(models: &[AgentModel], declared: &[ModelChoiceDecl]) -> Vec<usi
 /// amendment), then the rest in order. A declared model keeps its default. Its label is the listing's where a listing that
 /// replaces the declaration names its id, and otherwise the declaration's, with the label a versioned id gives; its levels
 /// are those `offered_levels` gives (decision 0166, amendment). A listed model is never the default and keeps the vendor's
-/// own label.
-pub fn merge(declared: &[ModelChoiceDecl], listed: &[Listed]) -> Vec<AgentModel> {
+/// own label. The rows whose id starts with `featured_prefix` (the vendor's own models) are featured too, in order.
+pub fn merge(
+    declared: &[ModelChoiceDecl],
+    listed: &[Listed],
+    featured_prefix: Option<&str>,
+) -> Vec<AgentModel> {
     let mut models: Vec<AgentModel> = declared
         .iter()
         .map(|choice| AgentModel {
@@ -463,7 +475,14 @@ pub fn merge(declared: &[ModelChoiceDecl], listed: &[Listed]) -> Vec<AgentModel>
             });
         }
     }
-    let featured = featured_rows(&models, declared);
+    let mut featured = featured_rows(&models, declared);
+    if let Some(prefix) = featured_prefix {
+        for (index, model) in models.iter().enumerate() {
+            if model.id.starts_with(prefix) && !featured.contains(&index) {
+                featured.push(index);
+            }
+        }
+    }
     let mut slots: Vec<Option<AgentModel>> = models.into_iter().map(Some).collect();
     let mut ordered: Vec<AgentModel> = featured
         .iter()
@@ -496,11 +515,21 @@ pub struct Failed {
 
 /// The program file a `pi-table` listing ran from: its resolved path, size and modified time (decision 0166, amendment). Its
 /// listing runs once per stamp, so an installed version of the program is run at most once.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramStamp {
     path: PathBuf,
     len: u64,
     modified_ms: u64,
+}
+
+/// A `pi-table` listing as it is kept on disk (decision 0166, amendment): the account it is for, the program version it ran
+/// from, when it answered and its rows. A restart reads it back, so an installed version of the program runs once.
+#[derive(Serialize, Deserialize)]
+struct StoredListing {
+    account: Option<String>,
+    stamp: ProgramStamp,
+    at_ms: u64,
+    models: Vec<Listed>,
 }
 
 impl ProgramStamp {
@@ -535,10 +564,13 @@ impl Entry {
     }
 }
 
-/// The listings the service keeps, shared by every call, behind one lock. Held in memory only (decision 0166).
+/// The listings the service keeps, shared by every call, behind one lock. Held in memory, and a `pi-table` listing also on
+/// disk in its profile, so a restart does not run the program again (decisions 0166, amendment).
 #[derive(Debug, Default)]
 pub struct ModelCache {
     state: Mutex<CacheState>,
+    /// The profile the on-disk listings are kept in; `None` keeps every listing in memory only.
+    profile: Option<PathBuf>,
 }
 
 /// What the cache holds: the latest answer per listing, and the listings running now.
@@ -680,6 +712,14 @@ impl Drop for Leader<'_> {
 }
 
 impl ModelCache {
+    /// A cache that keeps the `pi-table` listings of `profile` on disk as well as in memory.
+    pub fn in_profile(profile: PathBuf) -> Self {
+        Self {
+            state: Mutex::default(),
+            profile: Some(profile),
+        }
+    }
+
     /// What a call gets for `key` at `now_ms`: the cached answer while it is fresh (unless `refresh` asks again), the answer
     /// of a listing already running for the key, or the lead of a new listing. Concurrent first requests share one listing.
     pub fn claim(&self, key: &ListingKey, now_ms: u64, refresh: bool) -> Claim<'_> {
@@ -701,6 +741,7 @@ impl ModelCache {
         now_ms: u64,
     ) -> Claim<'_> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.adopt_stored(&mut state, key);
         if let Some(stamp) = stamp
             && let Some(entry) = state
                 .entries
@@ -737,6 +778,7 @@ impl ModelCache {
 
     /// Drops the answer for `key`. A listing running for it still answers its own callers, but caches nothing.
     pub fn invalidate(&self, key: &ListingKey) {
+        self.forget_stored(&key.kind);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.entries.remove(key);
         state.refused.remove(key);
@@ -767,6 +809,7 @@ impl ModelCache {
 
     /// Drops every answer and every running listing of `kind`, whatever its account: its package was removed (decision 0166).
     pub fn invalidate_kind(&self, kind: &str) {
+        self.forget_stored(kind);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.entries.retain(|key, _| key.kind != kind);
         state.refused.retain(|key, _| key.kind != kind);
@@ -808,9 +851,71 @@ impl ModelCache {
     /// The models of the last listing the vendor CLI answered for `key`, however old; `None` when none answered. Reading
     /// it never starts a listing.
     pub fn last_listing(&self, key: &ListingKey) -> Option<Vec<Listed>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.adopt_stored(&mut state, key);
         let listed = state.entries.get(key)?.listed.as_ref()?;
         Some(listed.models.clone())
+    }
+
+    /// The file a `pi-table` listing of `kind` is kept in, when the cache is bound to a profile and the kind id is valid.
+    fn stored_path(&self, kind: &str) -> Option<PathBuf> {
+        model_listing_file(self.profile.as_deref()?, kind)
+    }
+
+    /// Reads the `pi-table` listing kept on disk for `key` into the cache, when the cache holds no entry for it: a restart
+    /// then answers from it, and a failed run keeps it as the last good list (decision 0166, amendment). A file of another
+    /// account, or one that does not read, is no listing.
+    fn adopt_stored(&self, state: &mut CacheState, key: &ListingKey) {
+        if state.entries.contains_key(key) {
+            return;
+        }
+        let Some(path) = self.stored_path(&key.kind) else {
+            return;
+        };
+        let Some(stored) = fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<StoredListing>(&bytes).ok())
+        else {
+            return;
+        };
+        if stored.account != key.account {
+            return;
+        }
+        state.entries.insert(
+            key.clone(),
+            Entry {
+                listed: Some(Fetched {
+                    at_ms: stored.at_ms,
+                    models: stored.models,
+                }),
+                failed: None,
+                stamp: Some(stored.stamp),
+            },
+        );
+        evict_oldest(&mut state.entries);
+    }
+
+    /// Keeps a `pi-table` answer on disk for its program version. A file that cannot be written costs one more run later.
+    fn store_listing(&self, key: &ListingKey, stamp: &ProgramStamp, fetched: &Fetched) {
+        let Some(path) = self.stored_path(&key.kind) else {
+            return;
+        };
+        let record = StoredListing {
+            account: key.account.clone(),
+            stamp: stamp.clone(),
+            at_ms: fetched.at_ms,
+            models: fetched.models.clone(),
+        };
+        if let Ok(text) = serde_json::to_string(&record) {
+            let _ = write_atomically(&path, &text);
+        }
+    }
+
+    /// Removes the file a kind's listing is kept in, so a restart does not read back a listing that was dropped.
+    fn forget_stored(&self, kind: &str) {
+        if let Some(path) = self.stored_path(kind) {
+            let _ = fs::remove_file(path);
+        }
     }
 
     /// Stores the outcome of a listing unless the listing was superseded, and returns the answer for its callers.
@@ -838,7 +943,8 @@ impl ModelCache {
                 stamp,
             },
         };
-        if !running.superseded.load(Ordering::SeqCst) {
+        let superseded = running.superseded.load(Ordering::SeqCst);
+        if !superseded {
             state.entries.insert(key.clone(), entry.clone());
             evict_oldest(&mut state.entries);
         }
@@ -850,6 +956,13 @@ impl ModelCache {
             state.running.remove(key);
         }
         drop(state);
+        if let (true, Some(stamp), Some(fetched)) = (
+            entry.failed.is_none() && !superseded,
+            entry.stamp.as_ref(),
+            entry.listed.as_ref(),
+        ) {
+            self.store_listing(key, stamp, fetched);
+        }
         running.settle(&entry);
         entry
     }
@@ -921,6 +1034,52 @@ fn evict_oldest(entries: &mut HashMap<ListingKey, Entry>) {
     }
 }
 
+/// Groups the variants of a listing whose labels name their level (`group_levels`, decision 0166, amendment): `Name (Level)`
+/// with `Level` one of the kind's effort `levels`, and an id ending in `-<level>`. The variants become one row, with the
+/// id before that suffix, the label `Name`, and the levels in listed order. Every other row names no level and takes none.
+fn group_variants(rows: Vec<Listed>, levels: &[String]) -> Vec<Listed> {
+    let mut grouped: Vec<Listed> = Vec::new();
+    let mut position: HashMap<String, usize> = HashMap::new();
+    for row in rows {
+        let Some((base, name, level)) = variant_of(&row, levels) else {
+            grouped.push(Listed {
+                efforts: Some(Vec::new()),
+                ..row
+            });
+            continue;
+        };
+        match position.get(&base) {
+            Some(&index) => {
+                let known = grouped[index].efforts.get_or_insert_with(Vec::new);
+                if !known.contains(&level) {
+                    known.push(level);
+                }
+            }
+            None => {
+                position.insert(base.clone(), grouped.len());
+                grouped.push(Listed {
+                    id: base,
+                    label: name,
+                    efforts: Some(vec![level]),
+                    resolved: None,
+                    replaces_declared: false,
+                });
+            }
+        }
+    }
+    grouped
+}
+
+/// The base id, the name and the level of a variant row, when its label is `Name (Level)` and its id ends in `-<level>`.
+fn variant_of(row: &Listed, levels: &[String]) -> Option<(String, String, String)> {
+    let (name, level) = row.label.strip_suffix(')')?.rsplit_once(" (")?;
+    let level = level.to_ascii_lowercase();
+    let base = row.id.strip_suffix(format!("-{level}").as_str())?;
+    let name = name.trim();
+    (levels.contains(&level) && !base.is_empty() && !name.is_empty())
+        .then(|| (base.to_owned(), name.to_owned(), level))
+}
+
 /// The listed rows with only the effort levels the kind declares. A run that names a level the kind does not declare is
 /// refused (decision 0094), so such a level is not offered (decision 0166, amendment). A kind that declares no levels keeps
 /// every level a listing gives.
@@ -942,28 +1101,52 @@ fn within_declared_levels(mut listed: Vec<Listed>, decl: &KindDecl) -> Vec<Liste
 
 /// The result of `agent.models` for a kind: the merged models, the time of the listing they come from, and the latest
 /// failure. `entry` is `None` when nothing has been listed for the account yet.
-pub fn view(declared: &[ModelChoiceDecl], entry: Option<&Entry>) -> AgentModels {
+pub fn view(
+    declared: &[ModelChoiceDecl],
+    entry: Option<&Entry>,
+    featured_prefix: Option<&str>,
+) -> AgentModels {
     let listed = entry.and_then(|entry| entry.listed.as_ref());
     let listed_models = match listed {
         Some(listing) => listing.models.as_slice(),
         None => &[],
     };
+    let models = merge(declared, listed_models, featured_prefix);
+    // The featured prefix's rows are featured and lead the list, so their count is how many a picker shows first.
+    let featured = featured_prefix.map(|prefix| {
+        models
+            .iter()
+            .filter(|model| model.id.starts_with(prefix))
+            .count() as u32
+    });
     AgentModels {
-        models: merge(declared, listed_models),
+        models,
         fetched_at_ms: listed.map(|listing| listing.at_ms),
         error: entry
             .and_then(|entry| entry.failed.as_ref())
             .map(|failed| failed.error.clone()),
+        featured,
     }
 }
 
 /// The listing time limit for a value of [`LISTING_TIMEOUT_ENV`]: whole milliseconds above zero. Any other value, or none,
 /// is [`LISTING_TIMEOUT`].
 pub(crate) fn listing_timeout_from(value: Option<&str>) -> Duration {
+    timeout_from(value, LISTING_TIMEOUT)
+}
+
+/// The on-demand listing time limit for a value of [`ON_DEMAND_LISTING_TIMEOUT_ENV`], read as [`listing_timeout_from`] reads
+/// its value (decision 0166, amendment).
+pub(crate) fn on_demand_listing_timeout_from(value: Option<&str>) -> Duration {
+    timeout_from(value, ON_DEMAND_LISTING_TIMEOUT)
+}
+
+/// Whole milliseconds above zero from `value`, or `default`.
+fn timeout_from(value: Option<&str>, default: Duration) -> Duration {
     value
         .and_then(|text| text.trim().parse::<u64>().ok())
         .filter(|millis| *millis > 0)
-        .map_or(LISTING_TIMEOUT, Duration::from_millis)
+        .map_or(default, Duration::from_millis)
 }
 
 /// The error of a vendor CLI that could not be started: missing when its program is not found, else failed.
@@ -1017,7 +1200,7 @@ impl Agents {
             .as_ref()
             .and_then(|model| model.discover.as_ref())
         else {
-            return Ok(view(declared, None));
+            return Ok(view(declared, None, None));
         };
         let home = self.listing_home(&decl, kind, account)?;
         let key = ListingKey {
@@ -1054,7 +1237,11 @@ impl Agents {
                 leader.finish(outcome)
             }
         };
-        Ok(view(declared, Some(&entry)))
+        Ok(view(
+            declared,
+            Some(&entry),
+            discover.featured_prefix.as_deref(),
+        ))
     }
 
     /// Gives each kind's model choices the versioned labels of the catalog's last listing for the kind's default request
@@ -1123,6 +1310,41 @@ impl Agents {
                     }
                 }
             });
+    }
+
+    /// Refuses a start that names an effort for a model the kind's last listing gives no levels (a `group_levels` kind's
+    /// ungrouped row, such as an orchestrator): the level would become part of the id and name no model. Only a listing
+    /// the cache holds is read; a kind that was never listed passes.
+    pub(crate) fn check_grouped_effort(
+        &self,
+        decl: &KindDecl,
+        kind: &str,
+        account: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), AgentError> {
+        let grouped = decl
+            .model
+            .as_ref()
+            .and_then(|model| model.discover.as_ref())
+            .is_some_and(|discover| discover.group_levels);
+        let (true, Some(model), Some(effort)) = (grouped, model, effort) else {
+            return Ok(());
+        };
+        let key = ListingKey {
+            kind: kind.to_owned(),
+            account: account.map(str::to_owned),
+        };
+        let Some(listed) = self.model_cache().last_listing(&key) else {
+            return Ok(());
+        };
+        match listed.iter().find(|row| row.id == model) {
+            Some(row) if row.efforts.as_ref().is_some_and(Vec::is_empty) => Err(AgentError::new(
+                codes::REQUEST_INVALID_PARAMS,
+                format!("model {model} takes no effort, so effort {effort} cannot be passed"),
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Drops the cached listings a change to `account` of `kind` can make wrong (decision 0166): the account's own, and the
@@ -1195,6 +1417,16 @@ impl Agents {
         Ok(Some((id, home)))
     }
 
+    /// How long the listing of `discover` may run: an on-demand `pi-table` listing gets the longer limit (decision 0166,
+    /// amendment), every other listing the normal one.
+    fn timeout_for(&self, discover: &DiscoverDecl) -> Duration {
+        if discover.format == ListingFormat::PiTable {
+            self.on_demand_listing_timeout()
+        } else {
+            self.listing_timeout()
+        }
+    }
+
     /// Runs the kind's listing with the account's home variable set (decision 0166), then reads it. A listing that fails
     /// on an account its check says needs a sign-in is `not_signed_in`, so the picker can offer the sign-in command.
     fn list_models(
@@ -1218,7 +1450,7 @@ impl Agents {
             discover,
             home_for_run,
             &strip,
-            self.listing_timeout(),
+            self.timeout_for(discover),
         )
         .and_then(|stdout| {
             let rows = match discover.format {
@@ -1229,6 +1461,14 @@ impl Agents {
                     )
                 })?,
                 format => parse_listing(format, &stdout),
+            };
+            let rows = if discover.group_levels {
+                let levels: Vec<String> = decl.effort.as_ref().map_or_else(Vec::new, |effort| {
+                    effort.levels.iter().map(|level| level.id.clone()).collect()
+                });
+                group_variants(rows, &levels)
+            } else {
+                rows
             };
             let listed = within_declared_levels(rows, decl);
             if listed.is_empty() {
@@ -1461,6 +1701,87 @@ mod tests {
         );
     }
 
+    /// A captured `agy models` listing: the header line, then one id and one label per model, tab-separated.
+    const AGY_LISTING: &str = "Fetching available models...\n\
+        gemini-4-neon-high\tGemini 4 Neon (High)\n\
+        gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n\
+        gemini-4-neon-medium\tGemini 4 Neon (Medium)\n\
+        gemini-4-neon-low\tGemini 4 Neon (Low)\n\
+        gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n\
+        gemini-4-carbon-high\tGemini 4 Carbon (High)\n\
+        gemini-4-carbon-low\tGemini 4 Carbon (Low)\n\
+        gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n\
+        gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n\
+        gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n\
+        gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n\
+        gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
+        gemini-pro-orchestrator\tOrchestrator (Carbon)\n\
+        gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n\
+        claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n\
+        claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n\
+        claude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
+        claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n\
+        claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n\
+        claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n";
+
+    #[test]
+    fn a_capture_groups_each_models_levels_under_its_name_and_keeps_the_others_apart() {
+        let levels: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
+            .map(str::to_owned)
+            .to_vec();
+        let rows = group_variants(parse_listing(ListingFormat::Lines, AGY_LISTING), &levels);
+        let models = merge(&[], &rows, Some("gemini-"));
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-pro-orchestrator-neon",
+                "gemini-pro-orchestrator",
+                "gemini-pro-orchestrator-argon",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+            ]
+        );
+        let labels: Vec<&str> = models.iter().map(|model| model.label.as_str()).collect();
+        assert_eq!(labels[0], "Gemini 4 Neon");
+        assert_eq!(labels[3], "Orchestrator (Neon)");
+        assert_eq!(labels[6], "Claude Opus 5.5");
+        let levels_of = |index: usize| -> Option<Vec<&str>> {
+            models[index]
+                .efforts
+                .as_ref()
+                .map(|list| list.iter().map(String::as_str).collect())
+        };
+        // The vendor's order, so the first listed level is the one a picker preselects.
+        assert_eq!(levels_of(0), Some(vec!["high", "xhigh", "medium", "low"]));
+        assert_eq!(levels_of(1), Some(vec!["medium", "high", "low"]));
+        assert_eq!(levels_of(2), Some(vec!["high", "xhigh", "medium", "low"]));
+        for index in [3, 4, 5] {
+            assert_eq!(levels_of(index), Some(Vec::new()), "{}", models[index].id);
+        }
+        assert_eq!(levels_of(6), Some(vec!["low", "medium", "high"]));
+        assert!(
+            models
+                .iter()
+                .all(|model| model.source == ModelSource::Discovered && !model.default)
+        );
+    }
+
+    #[test]
+    fn a_variant_whose_id_does_not_end_in_its_label_level_is_not_grouped() {
+        let listing =
+            "gemini-4-neon-xhigh\tGemini 4 Neon (High)\ngemini-4-neon-high\tGemini 4 Neon (High)\n";
+        let levels: Vec<String> = ["high", "xhigh"].map(str::to_owned).to_vec();
+        let rows = group_variants(parse_listing(ListingFormat::Lines, listing), &levels);
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["gemini-4-neon-xhigh", "gemini-4-neon"]);
+        assert_eq!(rows[0].efforts, Some(Vec::new()));
+        assert_eq!(rows[1].efforts, Some(vec!["high".to_owned()]));
+    }
+
     #[test]
     fn claude_control_lists_the_picker_rows_with_the_efforts_they_take() {
         let stdout = concat!(
@@ -1575,7 +1896,7 @@ mod tests {
                 replaces_declared: false,
             },
         ];
-        let labels: Vec<String> = merge(&declared, &listed)
+        let labels: Vec<String> = merge(&declared, &listed, None)
             .into_iter()
             .map(|model| model.label)
             .collect();
@@ -1595,7 +1916,7 @@ mod tests {
     /// The labels a declared `fable` alias gets from a recorded answer whose picker rows are `rows`.
     fn fable_labels(rows: &str) -> Vec<String> {
         let listed = parse_listing(ListingFormat::ClaudeControl, &recorded_picker_answer(rows));
-        merge(&[choice("fable", "Fable", false, None)], &listed)
+        merge(&[choice("fable", "Fable", false, None)], &listed, None)
             .into_iter()
             .map(|model| model.label)
             .collect()
@@ -1696,7 +2017,7 @@ mod tests {
         ]
         .map(listed_id)
         .to_vec();
-        let models = merge(&declared, &listed);
+        let models = merge(&declared, &listed, None);
         assert_eq!(
             order_of(&models),
             [
@@ -1731,7 +2052,7 @@ mod tests {
         ]
         .map(listed_id)
         .to_vec();
-        let models = merge(&declared, &listed);
+        let models = merge(&declared, &listed, None);
         assert_eq!(
             order_of(&models),
             [
@@ -1763,7 +2084,7 @@ mod tests {
             resolved: None,
             replaces_declared: true,
         }];
-        let models = merge(&declared, &listed);
+        let models = merge(&declared, &listed, None);
         assert_eq!(models[0].label, "GPT-6.2 Sol (listed)");
         assert_eq!(
             models[0].efforts,
@@ -1813,7 +2134,7 @@ mod tests {
             resolved: None,
             replaces_declared: false,
         }];
-        let models = merge(&declared, &not_replacing);
+        let models = merge(&declared, &not_replacing, None);
         assert_eq!(models[0].label, "Sonnet");
         assert_eq!(models[0].efforts, declared_levels);
         // A replacing listing that names no levels for the model leaves the declared levels in place.
@@ -1824,7 +2145,7 @@ mod tests {
             resolved: None,
             replaces_declared: true,
         }];
-        let models = merge(&declared, &no_levels);
+        let models = merge(&declared, &no_levels, None);
         assert_eq!(models[0].efforts, declared_levels);
         // A listing that names other models only leaves the declared model as it is.
         let other = vec![Listed {
@@ -1834,7 +2155,7 @@ mod tests {
             resolved: None,
             replaces_declared: true,
         }];
-        let models = merge(&declared, &other);
+        let models = merge(&declared, &other, None);
         assert_eq!(models[0].label, "Sonnet");
         assert_eq!(models[0].efforts, declared_levels);
     }
@@ -1854,7 +2175,7 @@ mod tests {
             resolved: None,
             replaces_declared: true,
         }];
-        let models = merge(&declared, &listed);
+        let models = merge(&declared, &listed, None);
         assert_eq!(
             models[0].efforts,
             Some(vec!["low".to_owned()]),
@@ -1930,7 +2251,7 @@ mod tests {
                 replaces_declared: false,
             },
         ];
-        let models = merge(&declared, &listed);
+        let models = merge(&declared, &listed, None);
         let shape: Vec<(&str, ModelSource, bool)> = models
             .iter()
             .map(|model| (model.id.as_str(), model.source, model.default))
@@ -2021,7 +2342,7 @@ mod tests {
     #[test]
     fn the_view_carries_the_fetch_time_and_the_latest_failure_beside_the_models() {
         let declared = [choice("sonnet", "Sonnet", true, None)];
-        let nothing = view(&declared, None);
+        let nothing = view(&declared, None, None);
         assert_eq!(nothing.models.len(), 1);
         assert_eq!((nothing.fetched_at_ms, nothing.error), (None, None));
 
@@ -2036,7 +2357,7 @@ mod tests {
             }),
             stamp: None,
         };
-        let shown = view(&declared, Some(&entry));
+        let shown = view(&declared, Some(&entry), None);
         assert_eq!(shown.fetched_at_ms, Some(7));
         assert_eq!(
             shown.error.map(|error| error.code),
@@ -2348,5 +2669,109 @@ mod tests {
         assert_eq!(listing_timeout_from(Some("0")), LISTING_TIMEOUT);
         assert_eq!(listing_timeout_from(Some("soon")), LISTING_TIMEOUT);
         assert_eq!(listing_timeout_from(None), LISTING_TIMEOUT);
+    }
+
+    #[test]
+    fn the_on_demand_listing_time_limit_is_two_minutes_unless_a_test_sets_it() {
+        assert_eq!(ON_DEMAND_LISTING_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(
+            on_demand_listing_timeout_from(None),
+            ON_DEMAND_LISTING_TIMEOUT
+        );
+        assert_eq!(
+            on_demand_listing_timeout_from(Some("0")),
+            ON_DEMAND_LISTING_TIMEOUT
+        );
+        assert_eq!(
+            on_demand_listing_timeout_from(Some("soon")),
+            ON_DEMAND_LISTING_TIMEOUT
+        );
+        assert_eq!(
+            on_demand_listing_timeout_from(Some(" 250 ")),
+            Duration::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn a_pi_table_listing_is_kept_on_disk_and_read_back_for_its_program_version() {
+        let profile = tempfile::tempdir().expect("a profile");
+        let usual = key("gentle-shell", None);
+        let first = program_stamp("gentle-shell", 10, 1_000);
+        let cache = ModelCache::in_profile(profile.path().to_path_buf());
+        let Claim::Lead(leader) = cache.claim_stamped(&usual, Some(&first), 5) else {
+            panic!("the first request runs the listing");
+        };
+        leader.finish(Ok(listed("nan/glm5.3")));
+
+        let restarted = ModelCache::in_profile(profile.path().to_path_buf());
+        match restarted.claim_stamped(&usual, Some(&first), 60 * 60 * 1000) {
+            Claim::Fresh(entry) => assert_eq!(
+                entry.listed.map(|fetched| fetched.models),
+                Some(listed("nan/glm5.3")),
+                "a restarted cache answers from the listing on disk"
+            ),
+            other => panic!("a listing kept on disk is not run again for its version: {other:?}"),
+        }
+        let newer = program_stamp("gentle-shell", 11, 1_000);
+        assert!(
+            matches!(
+                restarted.claim_stamped(&usual, Some(&newer), 60 * 60 * 1000),
+                Claim::Lead(_)
+            ),
+            "a new program version runs the listing once more"
+        );
+    }
+
+    #[test]
+    fn a_failed_run_keeps_the_last_good_list_kept_on_disk() {
+        let profile = tempfile::tempdir().expect("a profile");
+        let usual = key("gentle-shell", None);
+        let first = program_stamp("gentle-shell", 10, 1_000);
+        let cache = ModelCache::in_profile(profile.path().to_path_buf());
+        let Claim::Lead(leader) = cache.claim_stamped(&usual, Some(&first), 5) else {
+            panic!("the first request runs the listing");
+        };
+        leader.finish(Ok(listed("nan/glm5.3")));
+
+        let restarted = ModelCache::in_profile(profile.path().to_path_buf());
+        let newer = program_stamp("gentle-shell", 11, 2_000);
+        let Claim::Lead(leader) = restarted.claim_stamped(&usual, Some(&newer), 10) else {
+            panic!("a new program version runs the listing");
+        };
+        let entry = leader.finish(Err(failure(
+            ModelListingFailure::TimedOut,
+            "the vendor CLI did not list its models in time",
+        )));
+        assert_eq!(
+            entry.listed.map(|fetched| fetched.models),
+            Some(listed("nan/glm5.3")),
+            "the last good list stays with the failure"
+        );
+        assert_eq!(
+            entry.failed.map(|failed| failed.error.code),
+            Some(ModelListingFailure::TimedOut)
+        );
+    }
+
+    #[test]
+    fn a_listing_that_was_dropped_is_not_read_back_from_disk() {
+        let profile = tempfile::tempdir().expect("a profile");
+        let usual = key("gentle-shell", None);
+        let first = program_stamp("gentle-shell", 10, 1_000);
+        let cache = ModelCache::in_profile(profile.path().to_path_buf());
+        let Claim::Lead(leader) = cache.claim_stamped(&usual, Some(&first), 5) else {
+            panic!("the first request runs the listing");
+        };
+        leader.finish(Ok(listed("nan/glm5.3")));
+
+        let restarted = ModelCache::in_profile(profile.path().to_path_buf());
+        restarted.invalidate(&usual);
+        assert!(
+            matches!(
+                restarted.claim_stamped(&usual, Some(&first), 10),
+                Claim::Lead(_)
+            ),
+            "a dropped listing runs again, whatever its file says"
+        );
     }
 }

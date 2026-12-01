@@ -722,10 +722,18 @@ const PI_RUNS_ENV: &str = "FAKE_AGENT_PI_RUNS";
 const PI_OUTPUT_ENV: &str = "FAKE_AGENT_PI_OUTPUT";
 /// Set to any value, `--list-models` exits 1 after its output: a setup that failed.
 const PI_EXIT_FAIL_ENV: &str = "FAKE_AGENT_PI_EXIT_FAIL";
+/// Set to a number of milliseconds, `--list-models` waits that long before it prints, as a run that provisions first does.
+const PI_DELAY_ENV: &str = "FAKE_AGENT_PI_DELAY_MS";
 
 /// `--list-models`: prints the output file's text and counts the run (decision 0166, amendment).
 fn pi_models() -> ExitCode {
     append_to(PI_RUNS_ENV, "run");
+    if let Some(millis) = env::var(PI_DELAY_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        thread::sleep(Duration::from_millis(millis));
+    }
     if let Some(text) = env::var_os(PI_OUTPUT_ENV).and_then(|path| fs::read_to_string(path).ok()) {
         let _ = io::stdout().lock().write_all(text.as_bytes());
     }

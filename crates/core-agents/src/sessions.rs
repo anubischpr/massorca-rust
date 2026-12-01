@@ -367,6 +367,8 @@ struct Inner {
     started: Mutex<HashMap<String, ChosenOptions>>,
     /// How long a model listing may run before it is stopped (decision 0166).
     listing_timeout: Duration,
+    /// How long an on-demand model listing (a `pi-table` one) may run before it is stopped (decision 0166, amendment).
+    on_demand_listing_timeout: Duration,
     /// The chat runs whose end has not been recorded, by session (decision 0101). Taken after the status lock when both
     /// are held.
     chat_runs: Mutex<HashMap<String, Arc<ChatRun>>>,
@@ -480,11 +482,19 @@ impl Agents {
     pub(crate) fn listing_timeout(&self) -> Duration {
         self.inner.listing_timeout
     }
+
+    /// How long an on-demand model listing (a `pi-table` one) may run (decision 0166, amendment).
+    pub(crate) fn on_demand_listing_timeout(&self) -> Duration {
+        self.inner.on_demand_listing_timeout
+    }
 }
 
 impl Agents {
     /// The service, with its exit sweep running every [`SWEEP_INTERVAL`] for as long as the service exists.
     pub fn new(config: AgentsConfig) -> Self {
+        let models = Arc::new(crate::model_catalog::ModelCache::in_profile(
+            config.profile_dir.clone(),
+        ));
         let agents = Self {
             inner: Arc::new(Inner {
                 config,
@@ -496,11 +506,16 @@ impl Agents {
                 bring_back_gate: Mutex::new(()),
                 merging: Mutex::new(HashSet::new()),
                 found_transcripts: resume_state::FoundTranscripts::default(),
-                models: Arc::default(),
+                models,
                 chosen_fast: Mutex::new(HashMap::new()),
                 started: Mutex::new(HashMap::new()),
                 listing_timeout: crate::model_catalog::listing_timeout_from(
                     std::env::var(crate::model_catalog::LISTING_TIMEOUT_ENV)
+                        .ok()
+                        .as_deref(),
+                ),
+                on_demand_listing_timeout: crate::model_catalog::on_demand_listing_timeout_from(
+                    std::env::var(crate::model_catalog::ON_DEMAND_LISTING_TIMEOUT_ENV)
                         .ok()
                         .as_deref(),
                 ),
@@ -861,6 +876,13 @@ impl Agents {
         // amendment of 2026-11-30).
         let (gate, access) =
             self.resolve_home_waiting(&decl, &workspace.project_id, params.account.as_deref())?;
+        self.check_grouped_effort(
+            &decl,
+            &params.kind,
+            access.account.as_deref(),
+            params.model.as_deref(),
+            params.effort.as_deref(),
+        )?;
         // Only at a session's start, under the homes gate: its exact folder is trusted in the account home's vendor
         // store (decision 0099, amended 2026-11-28). A store that cannot take it only loses the trust, with a note.
         let trust_note = crate::folder_trust::trust_folder(

@@ -28,7 +28,7 @@ use massorca_ui::tokens::{
     TYPE_HEADING,
 };
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use super::Shell;
@@ -37,7 +37,8 @@ use super::workspace_dialogs::{MenuTarget, project_menu};
 use crate::launch_options::DebugFocus;
 use crate::model::agent_kinds::{KindChoice, session_kind_choices};
 use crate::model::agent_models::{
-    choice_kind, declared_model, declared_models, listing_reasons, preselected_model,
+    choice_kind, declared_model, declared_models, featured_rows, is_on_demand, listing_reasons,
+    preselected_model,
 };
 use crate::model::agent_sessions::agent_of_kind;
 use crate::model::home_start::{ADD_A_PROJECT, HOME_START, home_choice};
@@ -361,13 +362,16 @@ pub(super) fn access_tags(choices: &[ModeChoice]) -> Vec<Option<SharedString>> {
 /// The installed kinds as the picker's rail offers them: each kind's declared models with the levels each accepts. A
 /// kind that declares no models is its own one row, with the levels the kind declares. Each agent carries the brand
 /// colours its Marketplace listing gives. A model takes Fast only while the service offers `agent-fast/1` and the model
-/// declares it (decision 0165); otherwise the model names why, when its kind says so.
+/// declares it (decision 0165); otherwise the model names why, when its kind says so. An on-demand listing that is being
+/// read is `Loading` (decision 0166, amendment).
 pub(super) fn picker_agents(
     kinds: &[AgentKind],
     installed: &[KindChoice],
     brands: &BTreeMap<String, AgentBrand>,
     fast_offered: bool,
     reasons: &BTreeMap<String, String>,
+    reading: &BTreeSet<String>,
+    featured: &BTreeMap<String, usize>,
 ) -> Vec<AgentOption> {
     installed
         .iter()
@@ -409,15 +413,21 @@ pub(super) fn picker_agents(
                     })
                     .collect()
             };
+            let listing_runs = reading.contains(&choice.id) && kind.is_some_and(is_on_demand);
             AgentOption {
                 kind: super::rail::agent_kind(agent_of_kind(&choice.id)),
                 availability: AgentAvailability::Ready,
-                list: ModelList::Loaded,
+                list: if listing_runs {
+                    ModelList::Loading
+                } else {
+                    ModelList::Loaded
+                },
                 models,
                 brand: brands.get(&choice.id).copied(),
                 listing_reason: reasons
                     .get(&choice.id)
                     .map(|reason| SharedString::from(reason.clone())),
+                featured_rows: featured.get(&choice.id).copied(),
             }
         })
         .collect()
@@ -763,6 +773,9 @@ impl Shell {
                             ComposerEvent::RefreshModels(agent) => {
                                 shell.refresh_agent_models(*agent, cx);
                             }
+                            ComposerEvent::ListingOpened(agent) => {
+                                shell.open_agent_listing(*agent, cx);
+                            }
                             ComposerEvent::ModelChanged(_) => {
                                 // Chat follows the picked agent: the page refreshes it, the composer redraws.
                                 composer.update(cx, |_, cx| cx.notify());
@@ -844,10 +857,15 @@ impl Shell {
             .cloned()
             .collect();
         let preselect = preselected_model(&installed_kinds).map(SharedString::from);
-        let reasons = listing_reasons(&self.store.read(cx).state().agent_model_listings);
+        let listings = &self.store.read(cx).state().agent_model_listings;
+        let reasons = listing_reasons(listings);
+        let featured = featured_rows(listings);
+        let reading = self.store.read(cx).state().agent_model_reading.clone();
         composer.update(cx, |composer, cx| {
             composer.set_picker_agents(
-                picker_agents(&kinds, &choices, &brands, agent_fast, &reasons),
+                picker_agents(
+                    &kinds, &choices, &brands, agent_fast, &reasons, &reading, &featured,
+                ),
                 preselect,
                 cx,
             );

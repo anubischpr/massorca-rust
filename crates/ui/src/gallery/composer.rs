@@ -239,6 +239,7 @@ fn sample_state() -> PickerState {
         list: ModelList::Loaded,
         brand: None,
         listing_reason: None,
+        featured_rows: None,
         models: vec![
             model("opus", "Opus 5.5", &levels, 1, true),
             model("sonnet", "Sonnet 5", &levels[..3], 0, false),
@@ -252,6 +253,7 @@ fn sample_state() -> PickerState {
         list: ModelList::Loaded,
         brand: None,
         listing_reason: None,
+        featured_rows: None,
         models: vec![model("gpt", "GPT-5 Codex", &["Low", "High"], 0, true)],
     };
     PickerState::new(

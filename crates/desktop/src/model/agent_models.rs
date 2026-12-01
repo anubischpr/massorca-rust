@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 
 use massorca_protocol::methods::agents::{
-    AgentKind, AgentModels, KindEffortLevel, KindModelChoice, ModelListingError, ModelSource,
+    AgentKind, AgentModels, KindEffortLevel, KindModelChoice, ModelListing, ModelListingError,
+    ModelSource,
 };
 
 /// One reasoning level of a declared model: the id `agent.start` takes and the name the picker shows.
@@ -123,9 +124,26 @@ pub fn preselected_model(kinds: &[AgentKind]) -> Option<String> {
         .map(|model| model.id)
 }
 
+/// Whether a kind's model listing runs only when a picker asks for it (decision 0166, amendment): such a listing runs
+/// the vendor CLI, which a client never does in the background. A value from a newer service counts as on demand.
+pub fn is_on_demand(kind: &AgentKind) -> bool {
+    matches!(
+        kind.model.as_ref().and_then(|model| model.listing),
+        Some(ModelListing::OnDemand | ModelListing::Unknown)
+    )
+}
+
 /// The reason a kind's model listing failed, as the picker shows it under the kind's rows (decision 0166).
 pub fn listing_reason(error: &ModelListingError) -> String {
     format!("Could not list models: {}", error.message)
+}
+
+/// The featured row count each kind's listing gives, by kind id (`AgentModels::featured`). A kind without a count has none.
+pub fn featured_rows(listings: &BTreeMap<String, AgentModels>) -> BTreeMap<String, usize> {
+    listings
+        .iter()
+        .filter_map(|(kind, listing)| listing.featured.map(|count| (kind.clone(), count as usize)))
+        .collect()
 }
 
 /// The reasons of the kinds whose model listing failed, by kind id. A listing that answered has none.
@@ -267,6 +285,35 @@ mod tests {
     }
 
     #[test]
+    fn with_no_kind_default_level_a_model_starts_on_the_first_level_its_listing_gives() {
+        // antigravity declares no default level, so each grouped model preselects its first listed level.
+        let mut kind = claude();
+        let mut effort = kind.effort.take().expect("the claude kind takes an effort");
+        effort.default = None;
+        kind.effort = Some(effort);
+        kind.model = Some(KindModel {
+            listing: None,
+            choices: vec![
+                choice(
+                    "gemini-4-carbon",
+                    "Gemini 4 Carbon",
+                    true,
+                    Some(&["medium", "high", "low"]),
+                ),
+                choice(
+                    "gemini-4-neon",
+                    "Gemini 4 Neon",
+                    false,
+                    Some(&["high", "xhigh"]),
+                ),
+            ],
+        });
+        let models = declared_models(&kind);
+        assert_eq!(models[0].efforts[models[0].default_effort].id, "medium");
+        assert_eq!(models[1].efforts[models[1].default_effort].id, "high");
+    }
+
+    #[test]
     fn the_effort_ids_are_the_declared_ids_whatever_their_labels() {
         let mut kind = claude();
         kind.effort = Some(KindEffort {
@@ -335,6 +382,7 @@ mod tests {
             models,
             fetched_at_ms: Some(1),
             error: None,
+            featured: None,
         }
     }
 
@@ -377,6 +425,7 @@ mod tests {
                 code: ModelListingFailure::NotSignedIn,
                 message: "the account is not signed in".to_owned(),
             }),
+            featured: None,
         };
         let listings = BTreeMap::from([
             ("claude".to_owned(), failed),
@@ -421,7 +470,44 @@ mod tests {
         assert_eq!(with_listed_models(&claude(), None), claude());
     }
 
+    #[test]
+    fn the_featured_count_of_each_kind_is_its_listings_own() {
+        let featured = AgentModels {
+            featured: Some(3),
+            ..listing(Vec::new())
+        };
+        let listings = BTreeMap::from([
+            ("antigravity".to_owned(), featured),
+            ("claude".to_owned(), listing(Vec::new())),
+        ]);
+        assert_eq!(
+            featured_rows(&listings),
+            BTreeMap::from([("antigravity".to_owned(), 3)])
+        );
+    }
+
     fn listing_for_plain() -> AgentModels {
         listing(vec![listed("gpt-x", ModelSource::Discovered, None)])
+    }
+
+    #[test]
+    fn a_listing_that_runs_on_demand_is_one_a_picker_asks_for_when_it_opens() {
+        let with_listing = |listing: Option<ModelListing>| {
+            let mut kind = claude();
+            if let Some(model) = kind.model.as_mut() {
+                model.listing = listing;
+            }
+            kind
+        };
+        assert!(is_on_demand(&with_listing(Some(ModelListing::OnDemand))));
+        assert!(
+            is_on_demand(&with_listing(Some(ModelListing::Unknown))),
+            "a value from a newer service is on demand too"
+        );
+        assert!(!is_on_demand(&with_listing(Some(ModelListing::Background))));
+        assert!(
+            !is_on_demand(&with_listing(None)),
+            "a kind that lists no models is not on demand"
+        );
     }
 }
