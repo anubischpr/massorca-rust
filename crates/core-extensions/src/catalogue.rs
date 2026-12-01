@@ -177,11 +177,19 @@ pub(crate) fn is_unvouched_first_party(entry: &crate::lockfile::LockEntry) -> bo
 
 #[cfg(test)]
 mod tests {
-    use massorca_ext_package::manifest::{self, check_files_present};
+    use massorca_ext_package::manifest::{self, check_files_present, check_min_host, host_version};
 
     use super::*;
     use crate::item::MAX_ASSET_BYTES;
     use crate::logo_check::logo_problem;
+
+    #[test]
+    fn every_bundled_package_is_met_by_this_build() {
+        for entry in entries() {
+            let bytes = entry.file("extension.json").expect("manifest");
+            check_min_host(bytes, &host_version()).expect(entry.id);
+        }
+    }
 
     #[test]
     fn every_catalogue_package_is_valid_and_complete() {
