@@ -623,6 +623,14 @@ used by another mutation, or with other parameters, is refused with `orchestrati
 at most 128 characters and a title 512. A host that does not offer `orchestration/1` is refused with
 `orchestration.migration_required` before any request is sent.
 
+### Marketplace
+
+`massorca marketplace audit` lists every catalogue entry and every installed package on the host (`--host` picks it).
+Each row names whether its item page opens and, when it does not, the code and why. It also says which of the nine page
+parts apply and why the others are left out, whether the row is `native` or `external`, the agent CLIs and host programs
+it needs that MassOrca did not install, and where its state is recorded. It reads only. `--strict` exits 1 after the
+rows when any page does not open. The rows come from `marketplace.catalog.audit` (`marketplace-audit/1`).
+
 ### Hosts and pairing
 
 A server is `massorca service run --listen <ADDR>` on another machine. `--listen` takes
