@@ -66,8 +66,10 @@ service lends no credential, and 0176 does not apply.
 - **Gentle Shell, next.** It is detected always, and its reader reads its gateway's usage with the key the agents
   session holds. The table takes it as one more entry; no loop or cache changes.
 - **Antigravity's reader.** It calls `antigravity_usage::read_usage` in core-agents:
-  - the version probe `agy --version` runs first (5 seconds). A version below 1.1.11, or one that cannot be read, is
-    `update_required`, and `/usage` never runs;
+  - the version probe `agy --version` runs first (15 seconds: a busy host can take seconds to start a program). A
+    printed version below 1.1.11 is `update_required`, and `/usage` never runs. A probe that times out, fails or prints
+    no version says nothing about the version: it is `error` with a fixed text and the usual backoff, never
+    `update_required` (amendment of 2026-12-01: a slow probe of agy 1.5.20 had read as an update request);
   - `--disable-slash-commands` is never passed: with it, `/usage` is sent to the model as a prompt, which is a billed
     turn;
   - a usage read that times out is retried once after 1.5 seconds, then reported as `error`, unless the timed-out run

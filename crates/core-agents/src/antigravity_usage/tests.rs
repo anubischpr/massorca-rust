@@ -179,18 +179,39 @@ fn the_floor_itself_is_read() {
 }
 
 #[test]
-fn an_unreadable_or_failed_version_probe_never_runs_the_usage_read() {
+fn an_unreadable_or_failed_version_probe_is_a_failure_and_never_runs_the_usage_read() {
     let dir = tempfile::tempdir().expect("a temporary folder");
     let unreadable = Scripted::answering([answered(0, "agy version unknown\n", "")]);
     let failed = Scripted::answering([answered(1, "", "boom")]);
-    let timed_out_probe = Scripted::answering([timed_out()]);
-    for runner in [&unreadable, &failed, &timed_out_probe] {
+    for runner in [&unreadable, &failed] {
         assert_eq!(
             read_with(runner, &program(), &latch_in(&dir)),
-            UsageOutcome::UpdateRequired { version: None }
+            UsageOutcome::Failed(FailureReason::VersionUnreadable)
         );
         assert_eq!(runner.argvs().len(), 1);
     }
+}
+
+#[test]
+fn a_version_probe_past_its_time_limit_is_a_failure_not_an_update() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let runner = Scripted::answering([timed_out()]);
+    assert_eq!(
+        read_with(&runner, &program(), &latch_in(&dir)),
+        UsageOutcome::Failed(FailureReason::VersionTimedOut)
+    );
+    assert_eq!(runner.argvs().len(), 1);
+}
+
+#[test]
+fn a_bare_version_line_above_the_floor_is_read() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let runner = Scripted::answering([answered(0, "1.5.20\n", ""), answered(0, USAGE, "")]);
+    assert!(matches!(
+        read_with(&runner, &program(), &latch_in(&dir)),
+        UsageOutcome::Reading { .. }
+    ));
+    assert_eq!(runner.argvs().len(), 2);
 }
 
 #[test]

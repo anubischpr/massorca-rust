@@ -37,8 +37,8 @@ pub enum UsageOutcome {
     },
     /// No agy program starts at the path.
     NotInstalled,
-    /// agy is below [`version::MIN_VERSION`], prints no readable version, or its version latched a billed turn before,
-    /// so `/usage` was not run. `version` is the version agy printed, when it printed one.
+    /// agy printed a version below [`version::MIN_VERSION`], one the latch cannot store, or one that latched a billed
+    /// turn before, so `/usage` was not run. `version` is the version agy printed, when the latch can store it.
     UpdateRequired { version: Option<String> },
     /// No account is signed in to agy.
     SignedOut,
@@ -63,6 +63,10 @@ pub enum FailureReason {
     ServerError,
     /// agy answered, but with no quota reading and no known cause.
     NoReading,
+    /// The version probe was still running at its time limit.
+    VersionTimedOut,
+    /// The version probe failed or printed no version.
+    VersionUnreadable,
 }
 
 impl FailureReason {
@@ -75,6 +79,12 @@ impl FailureReason {
             Self::RateLimited => "Antigravity usage is rate limited for this account.",
             Self::ServerError => "Antigravity usage is not available: the service failed.",
             Self::NoReading => "Antigravity usage is not available: no quota was reported.",
+            Self::VersionTimedOut => {
+                "Antigravity usage is not available: the CLI did not report its version in time."
+            }
+            Self::VersionUnreadable => {
+                "Antigravity usage is not available: the CLI's version could not be read."
+            }
         }
     }
 }
@@ -91,12 +101,17 @@ fn read_with(runner: &dyn AgyRunner, program: &AgyProgram, latch: &Path) -> Usag
         Ok(run) => run,
         Err(error) => return start_failure(program, &error),
     };
+    // A probe that did not answer says nothing about the version: it is a failure that backs off, never a request to
+    // update. Only a version agy printed can be below the floor.
+    if probe.timed_out {
+        return UsageOutcome::Failed(FailureReason::VersionTimedOut);
+    }
     let Some(version) = probe
         .succeeded()
         .then(|| AgyVersion::read(&probe.stdout, &probe.stderr))
         .flatten()
     else {
-        return UsageOutcome::UpdateRequired { version: None };
+        return UsageOutcome::Failed(FailureReason::VersionUnreadable);
     };
     let label = version.label().to_owned();
     // A label the latch cannot store could not record a billed turn, so this version is never read.
