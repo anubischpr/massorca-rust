@@ -123,6 +123,7 @@ const SCOPED: &[&str] = &[
     "workspace.pin",
     "workspace.remove",
     "workspace.rename",
+    "workspace.set_parent",
     "workspace.stop_runs",
     "workspace.unarchive",
     "workspace.unpin",
@@ -457,6 +458,10 @@ const PLACE_KEYS: &[(&str, PlaceOf)] = &[
     ("project", Place::Project),
 ];
 
+/// Methods whose `parent` names a workspace, not a session: a workspace's parent link (decision 0202) and the children
+/// filter of `workspace.list`. Elsewhere `parent` is `agent.delegate`'s session.
+const WORKSPACE_PARENT_KEYED: &[&str] = &["workspace.list", "workspace.set_parent"];
+
 /// Every place a request of `method` names, one per key it sends (decision 0191): a caller cannot hide a second place
 /// behind its own session. A Board read's `project` is a project of the team it names.
 fn places_of(method: &str, params: &Value) -> Vec<Place> {
@@ -476,6 +481,7 @@ fn places_of(method: &str, params: &Value) -> Vec<Place> {
                     team: text("team").unwrap_or_default(),
                     project: named,
                 },
+                "parent" if WORKSPACE_PARENT_KEYED.contains(&method) => Place::Workspace(named),
                 _ => place(named),
             })
         })
@@ -911,6 +917,65 @@ mod tests {
                 serde_json::json!({ "session": "own", "workspace": "ws-9" })
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_run_links_a_parent_and_lists_children_only_within_its_scope() {
+        // For these methods `parent` names a workspace, so the parent is checked like the child (decision 0202).
+        assert!(
+            guard(
+                "workspace.set_parent",
+                serde_json::json!({ "workspace": "ws-1", "parent": "ws-9" })
+            )
+            .is_ok()
+        );
+        for params in [
+            serde_json::json!({ "workspace": "ws-1", "parent": "ws-2" }),
+            serde_json::json!({ "workspace": "ws-2", "parent": "ws-1" }),
+        ] {
+            assert_eq!(
+                refused("workspace.set_parent", params).code,
+                codes::PERMISSION_RUN_SCOPE
+            );
+        }
+        assert!(
+            guard(
+                "workspace.set_parent",
+                serde_json::json!({ "workspace": "ws-9", "no_parent": true })
+            )
+            .is_ok()
+        );
+        let read = |params: Value| {
+            guard_with(
+                &run_principal(),
+                "workspace.list",
+                Permission::Read,
+                &params,
+                host,
+            )
+        };
+        assert!(read(serde_json::json!({ "parent": "ws-9" })).is_ok());
+        assert_eq!(
+            read(serde_json::json!({ "parent": "ws-2" }))
+                .unwrap_err()
+                .code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+        assert_eq!(
+            places_of(
+                "workspace.set_parent",
+                &serde_json::json!({ "workspace": "ws-1", "parent": "ws-9" })
+            ),
+            [
+                Place::Workspace("ws-9".to_owned()),
+                Place::Workspace("ws-1".to_owned()),
+            ]
+        );
+        // Elsewhere `parent` still names a session, as `agent.delegate`'s does.
+        assert_eq!(
+            places_of("agent.delegate", &serde_json::json!({ "parent": "own" })),
+            [Place::Session("own".to_owned())]
         );
     }
 
