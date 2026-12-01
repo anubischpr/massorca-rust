@@ -99,6 +99,8 @@ pub enum StoreUpdate {
     AgentFastOffered(bool),
     /// Whether the service changes a session's model, effort and fast mode while it runs (`agent-options-live/1`).
     AgentOptionsLiveOffered(bool),
+    /// Whether the service keeps an agent kind's launch settings (`agent-settings/1`), read on each connect.
+    AgentSettingsOffered(bool),
     /// Whether the service makes a taken workspace name unique itself (`workspace-unique-name/1`), read on each connect.
     WorkspaceUniqueNameOffered(bool),
     /// Whether the service renames a name it chose (`workspace-rename/1`), read on each connect.
@@ -379,6 +381,8 @@ pub struct StoreState {
     pub agent_fast: bool,
     /// Whether the service offers `agent.set_options` (`agent-options-live/1`); without it a session has no picker.
     pub agent_options_live: bool,
+    /// Whether the service offers `agent.settings.get` and `set` (`agent-settings/1`); without it no item shows launch settings.
+    pub agent_settings: bool,
     /// Whether the service makes a taken workspace name unique itself (`workspace-unique-name/1`); without it a derived
     /// name is retried with a suffix on the client.
     pub workspace_unique_name: bool,
@@ -468,6 +472,7 @@ impl Default for StoreState {
             agent_chat: false,
             agent_fast: false,
             agent_options_live: false,
+            agent_settings: false,
             workspace_unique_name: false,
             workspace_rename: false,
             workspace_in_place: false,
@@ -626,6 +631,7 @@ impl StoreState {
             StoreUpdate::AgentChatOffered(offered) => self.agent_chat = offered,
             StoreUpdate::AgentFastOffered(offered) => self.agent_fast = offered,
             StoreUpdate::AgentOptionsLiveOffered(offered) => self.agent_options_live = offered,
+            StoreUpdate::AgentSettingsOffered(offered) => self.agent_settings = offered,
             StoreUpdate::WorkspaceUniqueNameOffered(offered) => {
                 self.workspace_unique_name = offered;
             }

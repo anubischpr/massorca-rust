@@ -15,6 +15,7 @@ mod install_review;
 mod installed_offers;
 mod item_images;
 mod item_page;
+mod launch_settings;
 mod package_problem;
 mod program_reinstall;
 mod program_update;
@@ -57,6 +58,7 @@ pub use item_page::{
     banner_tag, information, information_links, offers_cli_removal, settings_rows, state_chip,
     uninstall_body, uninstall_body_for,
 };
+pub use launch_settings::{SECTION_TITLE, choice_of_option, clear_params, option_id, set_params};
 pub use package_problem::{
     PackageAction, ProblemAlert, ProblemTone, package_refusal, problem_alert,
 };
