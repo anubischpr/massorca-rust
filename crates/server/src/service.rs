@@ -501,6 +501,10 @@ impl Service {
             signal.clone(),
         ));
         let usage_stop = tokio::spawn(features::follow_usage(Arc::clone(&state), signal.clone()));
+        let review_refresh_stop = tokio::spawn(features::follow_review_refresh(
+            Arc::clone(&state),
+            signal.clone(),
+        ));
         let listeners = network::spawn_listeners(&network, acceptor, &state, &signal);
         let accept_state = Arc::clone(&state);
         let task = tokio::spawn(async move {
@@ -518,6 +522,7 @@ impl Service {
             let _ = routines_stop.await;
             let _ = automations_stop.await;
             let _ = usage_stop.await;
+            let _ = review_refresh_stop.await;
         });
         timings.mark("serving");
         timings.report();
