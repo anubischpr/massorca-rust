@@ -13,6 +13,7 @@ mod calendar;
 mod chat;
 mod connection;
 mod extensions;
+mod file_search;
 mod git;
 mod host_sessions;
 mod host_terminal;

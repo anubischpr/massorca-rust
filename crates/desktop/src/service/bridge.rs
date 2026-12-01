@@ -65,6 +65,7 @@ use super::git::{self, Freshness, Watches};
 use super::model_listings::{self, ModelListingCommand};
 use massorca_core_remote::bootstrap::RemoteMachine;
 
+use super::file_search::{self, FileSearchCommand};
 use super::host_sessions;
 use super::host_terminal::{self, HostAttach};
 use super::hosted_services::{self, ServicesCommand};
@@ -162,6 +163,8 @@ pub(crate) enum Command {
     Team(TeamCommand),
     /// A team's Conference room: a read, or a post answered on its oneshot (decision 0102).
     Room(RoomCommand),
+    /// A workspace's file search for the `@` menu, answered on its oneshot.
+    FileSearch(FileSearchCommand),
     /// A team routine call: a write answered on its oneshot, or a run history read.
     Routine(RoutineCommand),
     /// A Marketplace extension call, answered on its oneshot.
@@ -1239,6 +1242,9 @@ impl Link {
                             Some(Command::Room(command)) => {
                                 team_room::spawn_call(client, command, &self.updates, &self.room_reads);
                             }
+                            Some(Command::FileSearch(command)) => {
+                                file_search::spawn_call(client, command);
+                            }
                             Some(Command::Extension(command)) => {
                                 extensions::spawn_call(
                                     client,
@@ -1851,6 +1857,7 @@ fn refuse_while_down(command: Command) {
         }
         Command::Team(command) => teams::refuse(command, refusal),
         Command::Room(command) => team_room::refuse(command, refusal),
+        Command::FileSearch(command) => file_search::refuse(command, refusal),
         Command::Routine(command) => team_routines::refuse(command, refusal),
         Command::Extension(command) => extensions::refuse_while_down(command, refusal),
         Command::Automation(command) => automations::refuse(command, refusal),
