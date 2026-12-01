@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use massorca_core_hosted_review::refresh_queue::BACKGROUND_GAP;
 use massorca_core_hosted_review::{HostedReviews, RefreshQueue, ReviewError};
+use massorca_core_workspace::Workspaces;
 use massorca_protocol::methods::events::{ChangeEvent, TOPIC_HOSTED_REVIEW_CHANGED};
 use massorca_protocol::methods::hosted_review::{
     self, HostedReviewCreateParams, HostedReviewCreated, HostedReviewCreationEligibility,
@@ -20,6 +21,7 @@ use massorca_protocol::methods::hosted_review::{
     HostedReviewRateLimit, HostedReviewRateLimitParams, HostedReviewRefreshParams,
     HostedReviewRefreshQueued, HostedReviewWorkspaceParams,
 };
+use massorca_protocol::methods::workspaces::WorkspaceState;
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
 use super::git::{Repository, blocking, git_error, repository};
@@ -184,13 +186,26 @@ pub(crate) async fn follow_review_refresh(state: Arc<AppState>, mut signal: Shut
         let Some((workspace, repository)) = queue().next_due(Instant::now()) else {
             continue;
         };
-        let refreshed =
-            tokio::task::spawn_blocking(move || REVIEWS.refresh(&repository.git, &repository.dir))
-                .await;
-        if let Ok(Ok(answer)) = refreshed {
+        let workspaces = Arc::clone(&state.workspaces);
+        let id = workspace.clone();
+        let refreshed = tokio::task::spawn_blocking(move || {
+            still_there(&workspaces, &id, &repository)
+                .then(|| REVIEWS.refresh(&repository.git, &repository.dir))
+        })
+        .await;
+        if let Ok(Some(Ok(answer))) = refreshed {
             announce(&state, &workspace, &answer);
         }
     }
+}
+
+/// Whether the queued workspace is still the one at the queued folder: not removed, not being removed, not missing.
+fn still_there(workspaces: &Workspaces, id: &str, repository: &Repository) -> bool {
+    workspaces.show_workspace(id).is_ok_and(|workspace| {
+        workspace.state != WorkspaceState::Removing
+            && !workspace.missing
+            && PathBuf::from(&workspace.path) == repository.dir
+    })
 }
 
 /// Publishes `hosted_review.changed` for `workspace` when `answer` differs from the last one announced for it.
