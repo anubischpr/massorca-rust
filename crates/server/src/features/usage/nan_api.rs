@@ -12,7 +12,10 @@
 //! - A window's percent is `tokensUsed / allowance * 100`, never clamped, and reaches the limit at 100. Nan bills
 //!   monthly and the answer has no period length, so each window is monthly (43200 minutes), named by its model.
 //!   `periodEnd` (on the entry, else on the answer) is an ISO time or an epoch number.
-//! - Windows are sorted most used first. An answer with no metered entry is not an error: the row reads as not reported.
+//! - A percent that is not finite (a tiny allowance) fails the whole read too. A model name loses its control
+//!   characters and is cut to 64 characters.
+//! - Windows are sorted most used first, and at most 24 are kept. An answer with no metered entry is not an error: the
+//!   row reads as not reported.
 //!
 //! A key the gateway refuses (HTTP 401 or 403) is [`HostRead::Refused`] with its fingerprint, and it is not sent again
 //! until it changes. The key is never in an error, a log line or the wire. After each read one debug line gives its
@@ -41,6 +44,10 @@ const PATH: &str = "/api/usage/quota";
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// Nan's billing period, as a window length: 30 days.
 const MONTH_MINUTES: u32 = 43_200;
+/// The most windows a read keeps: the most used.
+const MAX_WINDOWS: usize = 24;
+/// The longest model name a window shows.
+const MAX_NAME_CHARS: usize = 64;
 /// The reason of a metered entry whose token count is not a finite non-negative number.
 const BAD_COUNT: &str = "the gateway's usage answer has an unusable token count";
 /// The answer's keys the mapping reads.
@@ -223,6 +230,7 @@ fn parse(body: &[u8]) -> (Result<Option<Reading>, &'static str>, Shape) {
             .unwrap_or(0.0)
             .total_cmp(&a.used_percent.unwrap_or(0.0))
     });
+    windows.truncate(MAX_WINDOWS);
     let reading = Reading {
         source: UsageSource::OfficialApi,
         windows,
@@ -240,7 +248,7 @@ fn window(
     let Some(model) = entry
         .get("model")
         .and_then(Value::as_str)
-        .map(str::trim)
+        .map(model_name)
         .filter(|model| !model.is_empty())
     else {
         return Ok(None);
@@ -254,15 +262,31 @@ fn window(
         .and_then(Value::as_f64)
         .filter(|used| used.is_finite() && *used >= 0.0)
         .ok_or(BAD_COUNT)?;
-    let percent = used / allowance * 100.0;
+    // A tiny allowance can overflow the percent to infinity, which the wire carries as null: not a usable count.
+    let percent = Some(used / allowance * 100.0)
+        .filter(|percent| percent.is_finite())
+        .ok_or(BAD_COUNT)?;
     Ok(Some(UsageWindow {
-        name: Some(model.to_owned()),
+        name: Some(model),
         window_minutes: Some(MONTH_MINUTES),
         used_percent: Some(percent),
         resets_at_ms: entry.get("periodEnd").and_then(reset_time).or(period_end),
         limited: percent >= 100.0,
         ..UsageWindow::new(WindowKind::Monthly)
     }))
+}
+
+/// A model name as a window shows it: trimmed, without control characters (an escape's ESC or CSI cannot start), and
+/// at most [`MAX_NAME_CHARS`] characters.
+fn model_name(model: &str) -> String {
+    model
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_NAME_CHARS)
+        .collect()
 }
 
 /// A positive finite number.

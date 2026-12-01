@@ -161,6 +161,56 @@ fn an_answer_with_no_metered_entry_is_not_reported_and_no_error() {
     assert!(matches!(read_from(&empty), HostRead::NotConfigured));
 }
 
+/// A tiny allowance can make the percent overflow to infinity, which the wire would carry as null with the limit
+/// reached: the whole read fails instead.
+#[test]
+fn a_percent_that_overflows_fails_the_whole_read() {
+    let _lock = gateway_lock();
+    let fake = fake_json(&json!({ "models": [
+        { "model": "fake-good", "fullCap": 100, "tokensUsed": 10 },
+        { "model": "fake-tiny", "fullCap": 1e-300, "tokensUsed": 1e10 },
+    ] }));
+    let read = read_from(&fake);
+    assert!(
+        matches!(read, HostRead::Failed(reason) if reason == BAD_COUNT),
+        "{}",
+        name(&read)
+    );
+}
+
+/// A model name is shown as a window's name: control characters (an escape's ESC or CSI, a bell, a C1 line break) are
+/// dropped, and it is cut to 64 characters; a name with nothing left is no model.
+#[test]
+fn model_names_are_cleaned_and_cut() {
+    let _lock = gateway_lock();
+    let long = "m".repeat(80);
+    let fake = fake_json(&json!({ "models": [
+        { "model": "fake\u{1b}[31mred\u{9b}txt\u{7}", "fullCap": 100, "tokensUsed": 50 },
+        { "model": long, "fullCap": 100, "tokensUsed": 40 },
+        { "model": "\u{1b}\u{7}\u{85}", "fullCap": 100, "tokensUsed": 90 },
+    ] }));
+    let reading = reading(read_from(&fake));
+    let names: Vec<_> = reading
+        .windows
+        .iter()
+        .map(|window| window.name.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(names, ["fake[31mredtxt".to_owned(), "m".repeat(64)]);
+}
+
+#[test]
+fn at_most_twenty_four_windows_are_kept_the_most_used() {
+    let _lock = gateway_lock();
+    let models: Vec<Value> = (0..30)
+        .map(|index| json!({ "model": format!("fake-{index:02}"), "fullCap": 100, "tokensUsed": index }))
+        .collect();
+    let fake = fake_json(&json!({ "models": models }));
+    let reading = reading(read_from(&fake));
+    assert_eq!(reading.windows.len(), 24);
+    assert_eq!(reading.windows[0].name.as_deref(), Some("fake-29"));
+    assert_eq!(reading.windows[23].name.as_deref(), Some("fake-06"));
+}
+
 #[test]
 fn one_unusable_token_count_fails_the_whole_read() {
     let _lock = gateway_lock();

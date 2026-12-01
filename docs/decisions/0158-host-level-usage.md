@@ -122,7 +122,9 @@ production, only with a fake loopback origin in a build with test hooks, so the 
 - **Mapping.** Each `models[]` entry with a non-empty `model` and an allowance (`fullCap` when positive, else `cap`) is a
   monthly window (43200 minutes) named by its model, at `tokensUsed / allowance * 100`, unclamped, limited at 100,
   resetting at `periodEnd`; most used first. A metered entry whose `tokensUsed` is not a finite non-negative number fails
-  the whole read. No metered entry is not reported (`no_data`, no error).
+  the whole read, and so does a percent that is not finite (a tiny allowance). A model name loses its control
+  characters and is cut to 64 characters; at most 24 windows are kept, the most used. No metered entry is not reported
+  (`no_data`, no error).
 - **No key** reads as not configured: the row is kept as `no_data`, with no error and no ring, and nothing is sent.
 - **A refused key.** HTTP 401 or 403 is the new `HostRead::Refused`, stored as the new state `key_refused`
   (`UsageState::KeyRefused`, additive; an older client reads it as unknown). The key's fingerprint is kept in the row's
