@@ -581,9 +581,8 @@ fn the_open_accounts_link_opens_agents_and_accounts_and_closes_the_popover(
     cx: &mut TestAppContext,
 ) {
     setup(cx);
-    let (shell, cx) = cx.add_window_view(|window, cx| {
-        Shell::new(&SignedOutUsage, &SampleTeamsSource, window, cx)
-    });
+    let (shell, cx) = cx
+        .add_window_view(|window, cx| Shell::new(&SignedOutUsage, &SampleTeamsSource, window, cx));
     click(cx, "rail-usage-0");
     draw(cx);
     assert_eq!(usage_popover(&shell, cx), Some(0));
@@ -593,7 +592,10 @@ fn the_open_accounts_link_opens_agents_and_accounts_and_closes_the_popover(
     let page = shell.read_with(cx, |shell, _| shell.model().navigation().page);
     assert_eq!(page, crate::model::navigation::Page::Settings);
     let section = shell.read_with(cx, |shell, _| shell.settings.section);
-    assert_eq!(section, crate::model::settings_sections::SettingsSection::Agents);
+    assert_eq!(
+        section,
+        crate::model::settings_sections::SettingsSection::Agents
+    );
 }
 
 #[gpui::test]
@@ -612,7 +614,10 @@ fn the_agent_accounts_setup_row_opens_agents_and_accounts(cx: &mut TestAppContex
     let page = shell.read_with(cx, |shell, _| shell.model().navigation().page);
     assert_eq!(page, crate::model::navigation::Page::Settings);
     let section = shell.read_with(cx, |shell, _| shell.settings.section);
-    assert_eq!(section, crate::model::settings_sections::SettingsSection::Agents);
+    assert_eq!(
+        section,
+        crate::model::settings_sections::SettingsSection::Agents
+    );
 }
 
 /// The rows of the open Status bar menu: `None` for the heading, the item for each other row.
