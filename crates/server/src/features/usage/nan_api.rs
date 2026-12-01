@@ -276,17 +276,27 @@ fn window(
     }))
 }
 
-/// A model name as a window shows it: trimmed, without control characters (an escape's ESC or CSI cannot start), and
+/// A model name as a window shows it: trimmed, without control characters (an escape's ESC or CSI cannot start) or
+/// invisible format characters, and
 /// at most [`MAX_NAME_CHARS`] characters.
 fn model_name(model: &str) -> String {
     model
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|&c| !c.is_control() && !is_format(c))
         .collect::<String>()
         .trim()
         .chars()
         .take(MAX_NAME_CHARS)
         .collect()
+}
+
+/// Invisible format characters that hide or reorder text: zero-width, bidirectional embeddings, overrides and isolates,
+/// the byte order mark. `massorca_ext_package::display_chars::is_format` is the fuller check the server can't reach yet.
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+    )
 }
 
 /// A positive finite number.

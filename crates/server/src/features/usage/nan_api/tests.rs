@@ -198,6 +198,23 @@ fn model_names_are_cleaned_and_cut() {
     assert_eq!(names, ["fake[31mredtxt".to_owned(), "m".repeat(64)]);
 }
 
+/// Bidirectional overrides and isolates, zero-width characters and the byte order mark would hide or reorder a name.
+#[test]
+fn invisible_format_characters_are_dropped_from_model_names() {
+    let _lock = gateway_lock();
+    let fake = fake_json(&json!({ "models": [
+        { "model": "fake\u{202e}lmth\u{2066}.exe\u{2069}\u{200b}\u{feff}", "fullCap": 100, "tokensUsed": 5 },
+        { "model": "\u{202e}\u{2066}\u{200f}", "fullCap": 100, "tokensUsed": 9 },
+    ] }));
+    let reading = reading(read_from(&fake));
+    let names: Vec<_> = reading
+        .windows
+        .iter()
+        .map(|window| window.name.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(names, ["fakelmth.exe"]);
+}
+
 #[test]
 fn at_most_twenty_four_windows_are_kept_the_most_used() {
     let _lock = gateway_lock();
