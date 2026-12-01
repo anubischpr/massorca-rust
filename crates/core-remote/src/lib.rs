@@ -7,6 +7,7 @@ pub mod self_update;
 pub mod ssh;
 pub mod ssh_failure;
 pub mod ssh_program;
+pub mod ssh_version;
 pub mod tailscale;
 
 mod process;

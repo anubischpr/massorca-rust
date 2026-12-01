@@ -14,6 +14,7 @@
 //!   - `changedkey@`: a known host whose key changed, which ssh refuses in either mode.
 //!   - anyone else: `no -W forward`, exit 255.
 //! - The only remote command it answers is `uname -sm`, with `Darwin arm64`.
+//! - `-V` prints its banner to stderr, as OpenSSH does: `FAKE_SSH_VERSION`, else OpenSSH 9.6.
 
 use std::env;
 use std::fs::OpenOptions;
@@ -29,6 +30,12 @@ const SSH_OWN_FAILURE: u8 = 255;
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     log(&args);
+    if args == ["-V"] {
+        let banner = env::var("FAKE_SSH_VERSION")
+            .unwrap_or_else(|_| "OpenSSH_9.6p1, OpenSSL 3.0.13".to_owned());
+        say(&banner);
+        return ExitCode::SUCCESS;
+    }
     let forward = args
         .iter()
         .position(|arg| arg == "-W")

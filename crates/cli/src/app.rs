@@ -159,10 +159,10 @@ fn dispatch(cli: Cli, output: Output) -> Result<(), CliError> {
         }
         // Names this computer's ssh program only: no profile, no service, and no ssh is run.
         Commands::Host {
-            command: HostCommand::SshInfo,
+            command: HostCommand::SshInfo(info_args),
         } => {
             globals.local_only("host ssh-info")?;
-            host::ssh_info::execute(output)
+            host::ssh_info::execute(info_args.version, output)
         }
         // The host is NAME, so `--host` is refused as for the other `host` commands.
         Commands::Host {

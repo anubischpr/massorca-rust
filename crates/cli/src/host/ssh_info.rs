@@ -1,8 +1,9 @@
 //! `massorca host ssh-info`: which `ssh` program SSH routes and installs run, and where it came from (decision 0135).
-//! It spawns nothing and reads no ssh configuration.
+//! It spawns nothing and reads no ssh configuration, unless `--version` asks for `ssh -V` (decision 0139).
 
 use massorca_core_remote::ssh::{SshError, SshMode, mode_options};
 use massorca_core_remote::ssh_program::{ResolvedSsh, SshSource, resolve_ssh};
+use massorca_core_remote::ssh_version::{MIN_ASKPASS_REQUIRE, VersionReport, probe};
 use serde::Serialize;
 
 use crate::error::CliError;
@@ -19,6 +20,27 @@ pub struct SshInfo {
     pub batch_options: Vec<&'static str>,
     /// `host add-ssh --interactive`: ssh may ask on the terminal.
     pub interactive_options: Vec<&'static str>,
+    /// Only with `--version`: the `ssh -V` banner and the askpass brokering it allows (decision 0139).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openssh: Option<OpensshInfo>,
+}
+
+/// The answer of `ssh -V`: its banner, its version (`null` when unreadable) and whether brokering is available.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct OpensshInfo {
+    pub banner: String,
+    pub version: Option<String>,
+    pub askpass_brokering: &'static str,
+}
+
+impl From<VersionReport> for OpensshInfo {
+    fn from(report: VersionReport) -> Self {
+        Self {
+            banner: report.banner,
+            version: report.version.map(|version| version.to_string()),
+            askpass_brokering: report.brokering.name(),
+        }
+    }
 }
 
 impl SshInfo {
@@ -29,14 +51,22 @@ impl SshInfo {
             source,
             batch_options: mode_options(SshMode::Batch).to_vec(),
             interactive_options: mode_options(SshMode::Interactive).to_vec(),
+            openssh: None,
         }
     }
 }
 
 /// `host ssh-info`: prints the `ssh` program and its source, or `not found`. Exits 0 either way, as `service tools`
-/// reports a missing tool; a relative `MASSORCA_SSH` is refused with `usage.invalid_ssh_target`.
-pub fn execute(output: Output) -> Result<(), CliError> {
-    let info = info_from(resolve_ssh())?;
+/// reports a missing tool; a relative `MASSORCA_SSH` is refused with `usage.invalid_ssh_target`. `version` also runs
+/// `ssh -V` on a program that was found.
+pub fn execute(version: bool, output: Output) -> Result<(), CliError> {
+    let resolved = resolve_ssh();
+    let openssh = match (&resolved, version) {
+        (Ok(resolved), true) => Some(OpensshInfo::from(probe(&resolved.program)?)),
+        _ => None,
+    };
+    let mut info = info_from(resolved)?;
+    info.openssh = openssh;
     let lines = info_lines(&info);
     output.success(&info, &lines);
     Ok(())
@@ -73,6 +103,12 @@ fn info_lines(info: &SshInfo) -> Vec<String> {
         "interactive: {} (host add-ssh --interactive; ssh may ask on this terminal)",
         info.interactive_options.join(" ")
     ));
+    if let Some(openssh) = &info.openssh {
+        lines.push(format!(
+            "openssh: {} (askpass brokering: {}; needs OpenSSH {MIN_ASKPASS_REQUIRE} or later)",
+            openssh.banner, openssh.askpass_brokering
+        ));
+    }
     lines
 }
 

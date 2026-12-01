@@ -737,8 +737,8 @@ pub enum HostCommand {
     /// Makes no connection.
     Route(HostRouteArgs),
     /// Shows the `ssh` program that SSH routes and installs run, and where it came from: `MASSORCA_SSH`, a fixed
-    /// OpenSSH location or `PATH`. Spawns nothing and reads no ssh configuration.
-    SshInfo,
+    /// OpenSSH location or `PATH`. Spawns nothing unless `--version` asks for `ssh -V`, and reads no ssh configuration.
+    SshInfo(SshInfoArgs),
     /// Shows the memory of the service and of its terminals, read on the host that runs them. Works with --host.
     Memory,
     /// Shows the TCP ports that the processes of each live terminal listen on, read on the host that runs them, with the
@@ -835,6 +835,14 @@ pub struct HostRouteArgs {
     /// Dials the host directly again and forgets its SSH route.
     #[arg(long)]
     pub direct: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SshInfoArgs {
+    /// Also runs `ssh -V` and prints its banner and whether SSH_ASKPASS brokering is available (OpenSSH 8.4 or later).
+    /// Runs nothing else: no connection and no prompt.
+    #[arg(long)]
+    pub version: bool,
 }
 
 #[derive(Debug, Args)]

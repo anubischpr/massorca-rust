@@ -40,7 +40,7 @@ pub fn command_path(command: &HostCommand) -> &'static str {
         HostCommand::AddSsh(_) => "host add-ssh",
         HostCommand::Update(_) => "host update",
         HostCommand::Route(_) => "host route",
-        HostCommand::SshInfo => "host ssh-info",
+        HostCommand::SshInfo(_) => "host ssh-info",
         HostCommand::Memory => "host memory",
         HostCommand::Ports => "host ports",
         HostCommand::Forward(_) => "host forward",
@@ -71,7 +71,7 @@ pub async fn execute(
         HostCommand::AddSsh(args) => add_ssh::execute(profile, &args, output).await,
         HostCommand::Update(args) => update::execute(profile, &args, output).await,
         HostCommand::Route(args) => route::execute(profile, &args, output),
-        HostCommand::SshInfo => Err(CliError::new(
+        HostCommand::SshInfo(_) => Err(CliError::new(
             "internal",
             "host ssh-info names this computer's ssh program; it does not run on the hosts list",
             crate::error::exit::ERROR,
