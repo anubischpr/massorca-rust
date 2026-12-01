@@ -205,6 +205,15 @@ fn hit_summary(hits: &[Hit], selected: SettingsSection, theme: &Theme) -> impl I
         .child(hit_line(hits, selected))
 }
 
+impl Shell {
+    /// Opens Settings at `section`: the page, and the section its navigation shows.
+    pub(super) fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.model.open_page(Page::Settings);
+        self.settings.section = section;
+        cx.notify();
+    }
+}
+
 /// The groups on the page: the chosen section, or every section with a hit while searching.
 fn sections(frame: &SettingsFrame<'_>, hits: &[Hit], cx: &mut App) -> Vec<AnyElement> {
     if frame.model.query.trim().is_empty() {

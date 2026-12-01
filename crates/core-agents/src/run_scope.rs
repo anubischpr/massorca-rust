@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::catalog::Catalog;
 use crate::kind::KindDecl;
-use crate::provided_env::{kind_env_names, run_refuses_env_name};
+use crate::provided_env::{kind_allows_run_env, kind_env_names, run_refuses_env_name};
 use crate::sessions::{AgentError, Agents};
 
 /// The live run a connection proved with its token (decision 0191).
@@ -185,7 +185,11 @@ impl Agents {
     }
 
     /// The check every resume passes: the session's workspace `workspace_id` lies in the run's scope. Read only for a run.
-    pub(crate) fn check_caller_at(&self, workspace_id: &str) -> Result<(), AgentError> {
+    pub(crate) fn check_caller_at(
+        &self,
+        workspace_id: &str,
+        action: &str,
+    ) -> Result<(), AgentError> {
         let Some(run) = self.caller() else {
             return Ok(());
         };
@@ -196,7 +200,7 @@ impl Agents {
         if run.permits(Some(workspace_id), project.as_deref()) {
             Ok(())
         } else {
-            Err(run.refusal("resuming a session", project.as_deref()))
+            Err(run.refusal(action, project.as_deref()))
         }
     }
 }
@@ -209,7 +213,7 @@ impl Agents {
             Some(run) if !args.is_empty() => Err(AgentError::new(
                 codes::REQUEST_INVALID_PARAMS,
                 format!(
-                    "agent run {} cannot pass launch arguments of its own; choose the model with --model, the effort                      with --effort and the mode with --permission-mode (permission_mode), a mode that is not a bypass                      mode, and drop the arguments after --, or ask the owner to start it from their own client",
+                    "agent run {} cannot pass launch arguments of its own; choose the model with --model, the effort with --effort and the mode with --permission-mode (permission_mode), a mode that is not a bypass mode, and drop the arguments after --, or ask the owner to start it from their own client",
                     run.session
                 ),
             )),
@@ -217,11 +221,13 @@ impl Agents {
         }
     }
 
-    /// Refuses a variable a run sets in its own start's env that redirects a home, a credential, a vendor endpoint or
-    /// config, or names the run (decision 0191, G-b): the fixed core set, and every variable any declared kind names,
-    /// so a run cannot point one kind's CLI at another kind's home either. The owner passes.
+    /// Refuses a variable a run sets in its own start's env for `kind` unless the kind lists it in `run_env` (decision
+    /// 0191, G-h): an allowlist. The floor stays inside it: no name that redirects a home, a credential, a vendor endpoint
+    /// or config, names the run, or that any declared kind names, so a run cannot point one kind's CLI at another kind's
+    /// home either. An unknown or invalid kind allows none. The owner passes.
     pub(crate) fn check_caller_env(
         &self,
+        kind: &str,
         env: &BTreeMap<String, String>,
     ) -> Result<(), AgentError> {
         let Some(run) = self.caller() else {
@@ -231,29 +237,38 @@ impl Agents {
             return Ok(());
         }
         let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
+        let decl = catalog.find(kind).and_then(|entry| entry.valid());
         let declared: Vec<&str> = catalog
             .entries
             .iter()
             .filter_map(|entry| entry.valid())
             .flat_map(kind_env_names)
             .collect();
-        match env
-            .keys()
-            .find(|name| run_refuses_env_name(name, declared.iter().copied()))
-        {
-            Some(name) => Err(AgentError::new(
-                codes::REQUEST_INVALID_PARAMS,
-                format!(
-                    concat!(
-                        "agent run {} cannot set {} in its env: a run never redirects a home, a credential, ",
-                        "a vendor endpoint or config, or sets a MASSORCA_ variable; leave it out and the run gets the ",
-                        "profile's own, or ask the owner to start it from their own client"
-                    ),
-                    run.session, name
+        let Some(name) = env.keys().find(|name| {
+            !kind_allows_run_env(decl, name) || run_refuses_env_name(name, declared.iter().copied())
+        }) else {
+            return Ok(());
+        };
+        let allowed = decl.map(|decl| decl.run_env.as_slice()).unwrap_or_default();
+        let lets = if allowed.is_empty() {
+            format!("kind {kind} lets an agent run set no variable, so leave --env out")
+        } else {
+            format!(
+                "kind {kind} lets an agent run set only {}",
+                allowed.join(", ")
+            )
+        };
+        Err(AgentError::new(
+            codes::REQUEST_INVALID_PARAMS,
+            format!(
+                concat!(
+                    "agent run {} cannot set {} in its env: {}; a run never redirects a home, a credential, a vendor ",
+                    "endpoint or config, or sets a MASSORCA_ variable, and the run gets the profile's own; ask the owner ",
+                    "to start it from their own client"
                 ),
-            )),
-            None => Ok(()),
-        }
+                run.session, name, lets
+            ),
+        ))
     }
 }
 

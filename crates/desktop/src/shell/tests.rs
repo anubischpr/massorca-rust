@@ -520,6 +520,18 @@ impl DataSource for UsageStates {
     }
 }
 
+/// Sample data whose one ring reads signed out.
+struct SignedOutUsage;
+
+impl DataSource for SignedOutUsage {
+    fn snapshot(&self) -> ShellSnapshot {
+        let mut snapshot = SampleDataSource.snapshot();
+        let ring = UsageModel::new(Agent::Claude, 1, UsageStatus::SignedOut, String::new());
+        snapshot.usage = vec![ring];
+        snapshot
+    }
+}
+
 fn usage_popover(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<usize> {
     shell.read_with(cx, |shell, _| shell.model().usage_popover())
 }
@@ -562,6 +574,50 @@ fn a_ring_without_a_percentage_still_opens_its_popover(cx: &mut TestAppContext) 
     draw(cx);
     assert_eq!(usage_popover(&shell, cx), Some(2));
     assert!(cx.debug_bounds("popover-panel").is_some());
+}
+
+#[gpui::test]
+fn the_open_accounts_link_opens_agents_and_accounts_and_closes_the_popover(
+    cx: &mut TestAppContext,
+) {
+    setup(cx);
+    let (shell, cx) = cx
+        .add_window_view(|window, cx| Shell::new(&SignedOutUsage, &SampleTeamsSource, window, cx));
+    click(cx, "rail-usage-0");
+    draw(cx);
+    assert_eq!(usage_popover(&shell, cx), Some(0));
+    click(cx, "usage-link");
+    draw(cx);
+    assert_eq!(usage_popover(&shell, cx), None, "the popover closes");
+    let page = shell.read_with(cx, |shell, _| shell.model().navigation().page);
+    assert_eq!(page, crate::model::navigation::Page::Settings);
+    let section = shell.read_with(cx, |shell, _| shell.settings.section);
+    assert_eq!(
+        section,
+        crate::model::settings_sections::SettingsSection::Agents
+    );
+}
+
+#[gpui::test]
+fn the_agent_accounts_setup_row_opens_agents_and_accounts(cx: &mut TestAppContext) {
+    setup(cx);
+    let (shell, cx) = cx.add_window_view(|window, cx| {
+        Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+    });
+    shell.update(cx, |shell, cx| {
+        shell.model.open_page(crate::model::navigation::Page::Setup);
+        cx.notify();
+    });
+    draw(cx);
+    click(cx, "setup-step-0");
+    draw(cx);
+    let page = shell.read_with(cx, |shell, _| shell.model().navigation().page);
+    assert_eq!(page, crate::model::navigation::Page::Settings);
+    let section = shell.read_with(cx, |shell, _| shell.settings.section);
+    assert_eq!(
+        section,
+        crate::model::settings_sections::SettingsSection::Agents
+    );
 }
 
 /// The rows of the open Status bar menu: `None` for the heading, the item for each other row.

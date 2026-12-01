@@ -115,7 +115,11 @@ impl Fixture {
 
 fn review_of(for_branch: HostedReviewForBranch) -> (Provider, HostedReview) {
     match for_branch {
-        HostedReviewForBranch::Review { provider, review } => (provider, review),
+        HostedReviewForBranch::Review {
+            provider,
+            review,
+            stale: None,
+        } => (provider, review),
         other => panic!("expected a review, got {other:?}"),
     }
 }
@@ -215,7 +219,8 @@ fn a_branch_without_a_pr_has_no_review() {
     assert_eq!(
         answer,
         HostedReviewForBranch::NoReview {
-            provider: Provider::Github
+            provider: Provider::Github,
+            stale: None,
         }
     );
 }

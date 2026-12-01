@@ -4,9 +4,9 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, AppContext, ClickEvent, Context, ExternalPaths, InteractiveElement,
+    AnyElement, App, AppContext, ClickEvent, Context, Entity, ExternalPaths, InteractiveElement,
     IntoElement, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, px,
+    Window, div, px, relative,
 };
 
 use super::policy::{PrimaryAction, primary_action, truncate_name, visible_attachments};
@@ -19,9 +19,9 @@ use crate::icon::{Icon, IconName, IconSize};
 use crate::style::FocusRing;
 use crate::theme::{ActiveTheme, TextStyled, box_shadows};
 use crate::tokens::{
-    LAYOUT_CONVERSATION_READING, RADIUS_FULL, RADIUS_XL, SIZE_CONTROL_COMPACT,
-    SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_CAPTION,
-    TYPE_CHAT, TYPE_LABEL,
+    DURATION_TOOLTIP_DELAY, LAYOUT_CONVERSATION_READING, RADIUS_FULL, RADIUS_XL,
+    SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_ICON_XS, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+    TYPE_BODY_SM, TYPE_CAPTION, TYPE_CHAT, TYPE_LABEL,
 };
 
 const CHIP_NAME_MAX: usize = 24;
@@ -561,65 +561,13 @@ impl Composer {
         lines
     }
 
-    /// The send-failed line, drawn above the text (Composer.md States, error).
+    /// The send-failed line, drawn above the text (Composer.md States, error; A117). See [`error_row`].
     fn error_line(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let p = cx.theme().palette;
-        self.error.as_ref().map(|reason| {
-            let composer = cx.entity();
-            let action_composer = composer.clone();
-            div()
-                .debug_selector(|| "composer-error".into())
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(SPACE_2))
-                .text_style(TYPE_BODY_SM)
-                .text_color(p.status.danger_fg)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_1))
-                        .child(
-                            Icon::new(IconName::OctagonAlert)
-                                .size(IconSize::XSmall)
-                                .color(p.status.danger_fg),
-                        )
-                        .child(format!("Message not sent: {reason}")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_2))
-                        .when_some(self.error_action.clone(), |row, label| {
-                            let action = action_composer.clone();
-                            row.child(
-                                div()
-                                    .debug_selector(|| "composer-error-action".into())
-                                    .child(
-                                        Button::new("composer-error-action", label)
-                                            .variant(ButtonVariant::Secondary)
-                                            .size(ButtonSize::Compact)
-                                            .on_click(move |_, cx| {
-                                                action.update(cx, |_, cx| {
-                                                    cx.emit(ComposerEvent::ErrorAction)
-                                                });
-                                            }),
-                                    ),
-                            )
-                        })
-                        .child(
-                            Button::new("composer-retry", "Retry")
-                                .variant(ButtonVariant::Secondary)
-                                .size(ButtonSize::Compact)
-                                .on_click(move |_, cx| {
-                                    composer.update(cx, |_, cx| cx.emit(ComposerEvent::RetrySend));
-                                }),
-                        ),
-                )
-                .into_any_element()
-        })
+        let composer = cx.entity();
+        let action = self.error_action.clone();
+        self.error
+            .as_ref()
+            .map(|reason| error_row(&composer, reason, action.as_ref(), cx).into_any_element())
     }
 
     /// The hint under the text while Escape is armed.
@@ -754,6 +702,96 @@ impl Render for Composer {
         }
         root
     }
+}
+
+/// The send-failed row (A117): the message clamps at three lines with an ellipsis, as Banner clamps its message. Its full
+/// text is in a tooltip and in the row's label. Retry stays at the trailing edge of the first line; when the row is too
+/// narrow, the actions drop under the message, aligned after the icon, and the message keeps at least half the row.
+pub(super) fn error_row(
+    composer: &Entity<Composer>,
+    reason: &SharedString,
+    action: Option<&SharedString>,
+    cx: &App,
+) -> impl IntoElement {
+    let p = cx.theme().palette;
+    let full = SharedString::from(format!("Message not sent: {reason}"));
+    let action_composer = composer.clone();
+    let retry_composer = composer.clone();
+    div()
+        .id("composer-error")
+        .debug_selector(|| "composer-error".into())
+        .role(Role::Alert)
+        .aria_label(full.clone())
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_2))
+        .text_style(TYPE_BODY_SM)
+        .text_color(p.status.danger_fg)
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(relative(0.5))
+                .items_start()
+                .gap(px(SPACE_1))
+                .child(
+                    div().flex_none().child(
+                        Icon::new(IconName::OctagonAlert)
+                            .size(IconSize::XSmall)
+                            .color(p.status.danger_fg),
+                    ),
+                )
+                .child(
+                    div()
+                        .id("composer-error-message")
+                        .flex_1()
+                        .min_w_0()
+                        .debug_selector(|| "composer-error-text".into())
+                        .line_clamp(3)
+                        // line_clamp alone cuts the text with no ellipsis.
+                        .text_ellipsis()
+                        .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+                        .tooltip(tooltip_view(Tooltip::new(full.clone())))
+                        .child(full.clone()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(SPACE_2))
+                .pl(px(SIZE_ICON_XS + SPACE_1))
+                .when_some(action.cloned(), |row, label| {
+                    let action = action_composer.clone();
+                    row.child(
+                        div()
+                            .debug_selector(|| "composer-error-action".into())
+                            .child(
+                                Button::new("composer-error-action", label)
+                                    .variant(ButtonVariant::Secondary)
+                                    .size(ButtonSize::Compact)
+                                    .on_click(move |_, cx| {
+                                        action.update(cx, |_, cx| {
+                                            cx.emit(ComposerEvent::ErrorAction)
+                                        });
+                                    }),
+                            ),
+                    )
+                })
+                .child(
+                    Button::new("composer-retry", "Retry")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ButtonSize::Compact)
+                        .on_click(move |_, cx| {
+                            retry_composer.update(cx, |_, cx| cx.emit(ComposerEvent::RetrySend));
+                        }),
+                ),
+        )
 }
 
 /// The composer's top corner radius: square under a placement card that joins its top edge.

@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::ResumeState;
+use massorca_protocol::methods::usage::HOST_ACCOUNT;
 
 use crate::credentials::is_link;
 use crate::kind::{KindDecl, REF_PLACEHOLDER, ResumeTranscriptDecl};
@@ -279,7 +280,10 @@ fn transcript_folder(
     run_dir: &Path,
     inputs: &ResumeInputs<'_>,
 ) -> Option<PathBuf> {
-    if let Some(account) = read_mark(&run_dir.join(ACCOUNT_FILE)) {
+    // `host` is the agent's own sign-in (decision 0159): it has no account home, so the vendor's folders decide.
+    if let Some(account) = read_mark(&run_dir.join(ACCOUNT_FILE))
+        && account != HOST_ACCOUNT
+    {
         return paths::valid_account_home(inputs.profile_dir, &decl.id, &account);
     }
     let env = inputs.vendor_env?;
@@ -513,6 +517,24 @@ mod tests {
             state(&decl, Some("ref-1"), profile.path(), None).available,
             "no env: not checked"
         );
+    }
+
+    #[test]
+    fn a_run_on_the_host_account_is_checked_under_the_vendors_folder() {
+        let profile = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let decl = transcript_kind();
+        let env = home_env(user.path());
+        let run_dir = paths::run_dir(profile.path(), "s-1");
+        fs::create_dir_all(&run_dir).unwrap();
+        record_run_account(&run_dir, Some(HOST_ACCOUNT)).unwrap();
+        let missing = state(&decl, Some("ref-1"), profile.path(), Some(&env));
+        assert_eq!(missing.code.as_deref(), Some(codes::AGENT_RESUME_NOT_FOUND));
+
+        let project = user.path().join(".fake").join("projects").join("p1");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("ref-1.jsonl"), "{}").unwrap();
+        assert!(state(&decl, Some("ref-1"), profile.path(), Some(&env)).available);
     }
 
     #[test]

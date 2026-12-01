@@ -18,6 +18,7 @@ use crate::owner::Owner;
 use crate::permission::{Permission, Principal};
 use crate::registry::RegistrationHandle;
 
+use super::room_route::team_route_key;
 use super::task;
 use super::{blocking, invalid, non_blank, optional_text, selectors, store_error};
 
@@ -79,7 +80,11 @@ async fn create(ctx: RequestCtx, mut params: TeamCreateParams) -> Result<Team, E
         None if !is_host_admin(&ctx) || ctx.principal.run().is_some() => TeamAccess::Default,
         access => checked_access(&ctx, access.unwrap_or_default())?,
     });
-    let team = blocking(&ctx, move |store, _agents| create_team(store, params)).await?;
+    let principal = ctx.principal.clone();
+    let team = blocking(&ctx, move |store, _agents| {
+        create_team(store, &principal, params)
+    })
+    .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &team.id);
     Ok(team)
 }
@@ -104,7 +109,11 @@ async fn update(ctx: RequestCtx, params: TeamUpdateParams) -> Result<Team, Error
     if let Some(access) = params.access {
         checked_access(&ctx, access)?;
     }
-    let team = blocking(&ctx, move |store, _agents| update_team(store, params)).await?;
+    let principal = ctx.principal.clone();
+    let team = blocking(&ctx, move |store, _agents| {
+        update_team(store, &principal, params)
+    })
+    .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &team.id);
     Ok(team)
 }
@@ -122,10 +131,27 @@ async fn remove(ctx: RequestCtx, params: TeamRemoveParams) -> Result<Team, Error
     Ok(team)
 }
 
-fn create_team(store: &Store, params: TeamCreateParams) -> Result<Team, ErrorBody> {
+/// Makes a team. Refused for an agent run (decision 0191, G-i): the owner addresses a team by its name, so a run never
+/// makes one, which could take a name the owner means for another.
+pub(super) fn create_team(
+    store: &Store,
+    principal: &Principal,
+    params: TeamCreateParams,
+) -> Result<Team, ErrorBody> {
+    if let Some(run) = principal.run() {
+        let mut refusal = run.refusal(teams::CREATE, None);
+        refusal.message = format!(
+            "team.create from agent run {} is refused: the owner addresses a team by its name, so a run never makes \
+             one; delegate to your own team with team delegate, or ask the owner to create it from their own client",
+            run.session
+        );
+        return Err(refusal.into());
+    }
+    let name = non_blank(&params.name, "the team name")?;
+    refuse_name_taken_ignoring_case(store, None, &name)?;
     let row = TeamRow {
         id: new_id(),
-        name: non_blank(&params.name, "the team name")?,
+        name,
         purpose: optional_text(params.purpose).unwrap_or_default(),
         character: character_name(params.character.unwrap_or_default())?.to_owned(),
         access: access_name(params.access.unwrap_or_default())?.to_owned(),
@@ -136,10 +162,21 @@ fn create_team(store: &Store, params: TeamCreateParams) -> Result<Team, ErrorBod
     Ok(team_view(&row))
 }
 
-fn update_team(store: &Store, params: TeamUpdateParams) -> Result<Team, ErrorBody> {
+/// Changes a team. A run changes what the room router reads (the name, the purpose) or where work runs (the workspaces
+/// flag) only for a team whose every place is in its scope (decision 0191, G-i), as a bot's rename: a run never changes
+/// where an owner's room line goes elsewhere.
+pub(super) fn update_team(
+    store: &Store,
+    principal: &Principal,
+    params: TeamUpdateParams,
+) -> Result<Team, ErrorBody> {
     let mut row = selectors::team(store, &params.team)?;
+    if params.name.is_some() || params.purpose.is_some() || params.workspaces.is_some() {
+        super::require_team_in_scope(store, principal, teams::UPDATE, &row)?;
+    }
     if let Some(name) = params.name {
         row.name = non_blank(&name, "the team name")?;
+        refuse_name_taken_ignoring_case(store, Some(&row.id), &row.name)?;
     }
     if let Some(purpose) = params.purpose {
         row.purpose = purpose.trim().to_owned();
@@ -157,6 +194,32 @@ fn update_team(store: &Store, params: TeamUpdateParams) -> Result<Team, ErrorBod
         return Err(removed_meanwhile("team"));
     }
     Ok(team_view(&row))
+}
+
+/// Refuses `name` when another team's name reads the same to the room router ([`team_route_key`]: no surrounding
+/// quotes, dots, stars or spaces, no ASCII case), since such a name would take the other team's `@team:` lines
+/// (decision 0191, G-i). `own` is the team being renamed.
+fn refuse_name_taken_ignoring_case(
+    store: &Store,
+    own: Option<&str>,
+    name: &str,
+) -> Result<(), ErrorBody> {
+    let key = team_route_key(name);
+    let teams = store.list_teams().map_err(store_error)?;
+    match teams
+        .iter()
+        .find(|team| Some(team.id.as_str()) != own && team_route_key(&team.name) == key)
+    {
+        Some(taken) => Err(ErrorBody::new(
+            codes::TEAM_NAME_IN_USE,
+            format!(
+                "another team has this name: {} reads the same in the room, ignoring case, quotes, dots and \
+                 stars; choose another name",
+                taken.name
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Refused while a task of the team runs, unless `force` is given. Returns the team and the ids of its removed tasks.

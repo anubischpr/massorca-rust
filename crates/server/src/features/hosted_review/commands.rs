@@ -1,4 +1,5 @@
-//! The hosted review commands (decisions 0186 and 0188): one per `hosted-review/1` and `hosted-review-status/1` method.
+//! The hosted review commands (decisions 0186, 0188 and 0189): one per `hosted-review/1`, `hosted-review-status/1` and
+//! `hosted-review-pacing/1` method.
 //! Ids are the CLI paths.
 
 use serde_json::{Value, json};
@@ -42,6 +43,15 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             json!({
                 "type": "object",
                 "properties": { "workspace": { "type": "string" } }
+            }),
+        ),
+        command(
+            "review.budget",
+            "Show this host's gh request budget and whether branch lookups are paused",
+            "hosted_review.rate_limit",
+            json!({
+                "type": "object",
+                "properties": { "force": { "type": "boolean" } }
             }),
         ),
     ]

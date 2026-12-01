@@ -10,7 +10,7 @@ use std::time::Duration;
 use massorca_core_vault::{EnvClass, env_name_class, is_dangerous_env_name};
 use zeroize::Zeroizing;
 
-use crate::kind::KindDecl;
+use crate::kind::{KindDecl, valid_env_name};
 
 /// How long a launch waits for the provider before it fails with `agent.secrets_unavailable`: a slow keyring must not
 /// hold the start gate, and so every other start, for longer.
@@ -203,6 +203,39 @@ pub fn run_refuses_env_name<'a>(name: &str, declared: impl IntoIterator<Item = &
         || declared
             .into_iter()
             .any(|declared| declared.eq_ignore_ascii_case(name))
+}
+
+/// Whether a run of `decl` may set `name` in its own start's env (decision 0191, G-h): only a name the kind lists in
+/// `run_env`, compared without case. The floor ([`run_refuses_env_name`]) still applies on top.
+#[must_use]
+pub fn kind_allows_run_env(decl: Option<&KindDecl>, name: &str) -> bool {
+    decl.is_some_and(|decl| {
+        decl.run_env
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(name))
+    })
+}
+
+/// What is wrong with `decl`'s `run_env` (decision 0191, G-h): each entry is a variable name, listed once without case,
+/// and never on the run floor ([`run_refuses_env_name`], with the variables the kind itself names), so no kind can let a
+/// run set a `MASSORCA_` variable, a home, a credential, an endpoint or its own account variables.
+#[must_use]
+pub fn run_env_problems(decl: &KindDecl) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut seen = BTreeSet::new();
+    for name in &decl.run_env {
+        if !valid_env_name(name) {
+            problems.push(format!("run_env entry {name:?} is not a variable name"));
+        } else if !seen.insert(name.to_ascii_uppercase()) {
+            problems.push(format!("run_env lists {name:?} twice"));
+        } else if run_refuses_env_name(name, kind_env_names(decl)) {
+            problems.push(format!(
+                "run_env entry {name:?} redirects a home, a credential, an endpoint or config, or names the run, so no \
+                 agent run may set it"
+            ));
+        }
+    }
+    problems
 }
 
 /// Every variable `decl` names as a home, a credential, an account setting or the CLI's own session marker: its

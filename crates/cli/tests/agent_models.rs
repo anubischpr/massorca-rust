@@ -153,6 +153,198 @@ fn calls(counter: &Path) -> usize {
     fs::read_to_string(counter).map_or(0, |text| text.lines().count())
 }
 
+/// The codex kind the listing test declares: the declaration's model families and effort levels, the fake agent as its
+/// program, and the app-server listing format (decision 0166, amendment). It takes its own id, since the built-in `codex`
+/// package owns that id and a profile kind may not reuse it.
+fn codex_kind_json() -> String {
+    json!({
+        "id": "codex-listing",
+        "name": "Codex listing",
+        "icon": "bot",
+        "program": [env!("CARGO_BIN_EXE_massorca-fake-agent")],
+        "prompt": { "mode": "argv" },
+        "status": { "mechanism": "none" },
+        "credentials": { "home_env": "FAKE_AGENT_HOME", "files": ["token.json"] },
+        "accounts": {
+            "login": ["login"],
+            "logout": ["logout"],
+            "check": {
+                "args": ["whoami"],
+                "signed_in_exit": 0,
+                "identity_pattern": "signed in as (\\S+)"
+            }
+        },
+        "model": {
+            "args": ["-m", "{value}"],
+            "choices": [
+                { "id": "gpt-6.2-astra", "label": "GPT-6.2 Astra", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"] },
+                { "id": "gpt-6.2-sol", "label": "GPT-6.2 Sol", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"] },
+                { "id": "gpt-6.1-terra", "label": "GPT-6.1 Terra", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"] },
+                { "id": "gpt-6-luna", "label": "GPT-6 Luna", "efforts": ["low", "medium", "high", "xhigh", "max"] }
+            ],
+            "discover": { "args": ["app-server"], "format": "codex-app-server" }
+        },
+        "effort": {
+            "args": ["-c", "model_reasoning_effort={value}"],
+            "levels": [
+                { "id": "minimal", "label": "Minimal" },
+                { "id": "low", "label": "Low" },
+                { "id": "medium", "label": "Medium" },
+                { "id": "high", "label": "High" },
+                { "id": "xhigh", "label": "Extra high" },
+                { "id": "max", "label": "Max" },
+                { "id": "ultra", "label": "Ultra" }
+            ],
+            "default": "medium"
+        }
+    })
+    .to_string()
+}
+
+/// Declares the codex kind in the sandbox's profile.
+fn declare_codex(sandbox: &Sandbox) {
+    let dir = sandbox.profile_dir("default").join("agents").join("kinds");
+    sandbox.prepare_profile("default");
+    fs::create_dir_all(&dir).expect("create the kinds directory");
+    fs::write(dir.join("codex-listing.json"), codex_kind_json()).expect("write the codex kind");
+}
+
+/// The `model/list` reply the fake app-server answers with: a fixture written from the documented shape.
+fn codex_models_fixture() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex-model-list.json")
+}
+
+/// The ids of the recorded codex-cli 0.172.0 listing, in the order `agent models` shows them: the newest stable model of each
+/// declared family first, then the rest in the listing's order (decision 0166, amendment).
+const CAPTURED_ORDER: [&str; 10] = [
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
+    "gpt-6-luna",
+    "gpt-6.1-sol",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+];
+
+#[test]
+fn agent_models_codex_lists_the_recorded_models_with_the_newest_of_each_family_first() {
+    let sandbox = Sandbox::new();
+    declare_codex(&sandbox);
+    let fixture = codex_models_fixture();
+    let _service = start_service(&sandbox, &[("FAKE_CODEX_MODELS", path_text(&fixture))]);
+    import(&sandbox, "codex-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "codex-listing", "alpha");
+
+    let models = models_of(&sandbox, "codex-listing", &alpha, &[]);
+    assert_eq!(ids(&models), CAPTURED_ORDER, "{models}");
+    let featured: Vec<&str> = ids(&models).into_iter().take(4).collect();
+    assert_eq!(
+        featured,
+        [
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna"
+        ],
+        "the featured four lead; the other six are under More models: {models}"
+    );
+    assert_eq!(
+        models["models"][1]["label"], "GPT-6.2 Sol",
+        "a label is written in one form: {models}"
+    );
+    assert_eq!(
+        models["models"][4]["label"], "GPT-6.1 Sol",
+        "a discovered label is written in one form: {models}"
+    );
+    assert_eq!(
+        models["models"][0]["efforts"],
+        json!(["low", "medium", "high", "xhigh", "max", "ultra"]),
+        "the levels the listing names are offered for the declared model: {models}"
+    );
+    assert_eq!(
+        models["models"][3]["efforts"],
+        json!(["low", "medium", "high", "xhigh", "max"]),
+        "luna takes low to max: {models}"
+    );
+    assert_eq!(models["models"][0]["source"], "declared", "{models}");
+    assert_eq!(models["models"][4]["source"], "discovered", "{models}");
+    assert!(
+        models["models"]
+            .as_array()
+            .expect("a models array")
+            .iter()
+            .all(|model| model.get("default").is_none()),
+        "a listing's isDefault does not make a default: {models}"
+    );
+}
+
+#[test]
+fn agent_models_codex_follows_the_cursor_of_each_page() {
+    let sandbox = Sandbox::new();
+    declare_codex(&sandbox);
+    let fixture = codex_models_fixture();
+    let requests = sandbox.home().join("app-server-requests.log");
+    let _service = start_service(
+        &sandbox,
+        &[
+            ("FAKE_CODEX_MODELS", path_text(&fixture)),
+            ("FAKE_CODEX_PAGE_SIZE", "4"),
+            ("FAKE_CODEX_STDIN_LOG", path_text(&requests)),
+        ],
+    );
+    import(&sandbox, "codex-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "codex-listing", "alpha");
+
+    let models = models_of(&sandbox, "codex-listing", &alpha, &[]);
+    assert_eq!(
+        ids(&models),
+        CAPTURED_ORDER,
+        "three pages of 4, 4 and 2 make the same list: {models}"
+    );
+    let sent = fs::read_to_string(&requests).expect("the requests are logged");
+    let cursors: Vec<Value> = sent
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|message| message["method"] == "model/list")
+        .map(|page| page["params"].get("cursor").cloned().unwrap_or(Value::Null))
+        .collect();
+    assert_eq!(
+        cursors,
+        [Value::Null, json!("4"), json!("8")],
+        "each page asks for the cursor the page before it named: {sent}"
+    );
+}
+
+#[test]
+fn agent_models_codex_lists_while_the_app_server_writes_a_log_line_to_stderr() {
+    let sandbox = Sandbox::new();
+    declare_codex(&sandbox);
+    let fixture = codex_models_fixture();
+    let _service = start_service(
+        &sandbox,
+        &[
+            ("FAKE_CODEX_MODELS", path_text(&fixture)),
+            (
+                "FAKE_CODEX_STDERR",
+                "unrecognized configuration setting: features.plugins",
+            ),
+        ],
+    );
+    import(&sandbox, "codex-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "codex-listing", "alpha");
+
+    let models = models_of(&sandbox, "codex-listing", &alpha, &[]);
+    assert_eq!(
+        ids(&models),
+        CAPTURED_ORDER,
+        "a log line on stderr is not a failure: {models}"
+    );
+    assert!(models.get("error").is_none(), "{models}");
+}
+
 #[test]
 fn the_declared_models_come_first_and_the_listed_ones_follow_for_the_account() {
     let sandbox = Sandbox::new();
