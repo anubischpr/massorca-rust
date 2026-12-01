@@ -19,7 +19,10 @@ use massorca_ui::components::agent_status::{
     AgentState as GlyphState, AgentStatus, AgentStatusSize,
 };
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
+use massorca_ui::components::agent_icon::AgentIcon;
 use massorca_ui::components::composer::{Composer, ComposerEvent};
+use massorca_ui::components::mention_menu::{MentionItem, MentionSection};
+use massorca_ui::components::text_editing::text_area::{InlineToken, TokenIcon};
 use massorca_ui::components::model_picker::{Choice, PickerState};
 use massorca_ui::components::queued_message::{QueuedMessages, QueuedMessagesEvent};
 use massorca_ui::components::select::{SelectEvent, SelectView};
@@ -31,16 +34,19 @@ use massorca_ui::tokens::{
     LAYOUT_CONVERSATION_READING, SIZE_TOOLBAR, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
     TYPE_TITLE_SM,
 };
-use massorca_ui::{ActiveTheme, TextStyled};
+use massorca_ui::{ActiveTheme, Icon, IconName, TextStyled};
 
 use super::Shell;
+use crate::model::mentions::{MentionRow, MentionTarget, SessionCandidate, agent_rows, session_rows};
+use crate::model::shell::SessionRow;
+use crate::service::StoreState;
 use super::remote_session_view::RemoteSessionFrame;
 use super::session_child_wait::{ChildWaitStrip, child_wait_strip};
 use super::sidebar_rows::glyph_state;
 use super::transcript_rows::transcript_rows;
 use super::work_panel::{SESSION_ATTACH_FAILED, attach_failed_banner};
 use crate::model::agent_queue::{prompt_id, queued_items};
-use crate::model::agent_sessions::{agent_of_kind, session_state};
+use crate::model::agent_sessions::{agent_of_kind, session_state, sessions_by_workspace};
 use crate::model::canvas::Canvas;
 use crate::model::chat_transcript::ChatTranscript;
 use crate::model::pairing::now_ms;
@@ -834,6 +840,15 @@ impl Shell {
                 .model_picker(false)
                 .queueing(queueing)
         });
+        // Agents and sessions now; the Files section waits for the service's file search, which
+        // this shell does not reach yet.
+        entity.update(cx, |composer, cx| {
+            composer.set_mention_menu(
+                &[MentionSection::Agents, MentionSection::Sessions],
+                "agents, files or sessions",
+                cx,
+            )
+        });
         let events = cx.subscribe(
             &entity,
             move |shell, composer, event: &ComposerEvent, cx| match event {
@@ -842,6 +857,9 @@ impl Shell {
                 }
                 ComposerEvent::Queue(text) => {
                     shell.queue_prompt(&id, text.clone(), composer.clone(), cx);
+                }
+                ComposerEvent::MentionQuery(_) => {
+                    shell.answer_mention_query(&id, composer.clone(), cx);
                 }
                 ComposerEvent::RetrySend => {
                     let text = composer.read(cx).draft(cx);
@@ -895,6 +913,82 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// Answers the session composer's `@` query with the agent kinds that have a usable sign-in,
+    /// then the sessions of the session's workspace, newest first. The menu filters them as the
+    /// query grows.
+    fn answer_mention_query(
+        &mut self,
+        session: &str,
+        composer: Entity<Composer>,
+        cx: &mut Context<Self>,
+    ) {
+        let items = Self::mention_items(self.store.read(cx).state(), session);
+        composer.update(cx, |composer, cx| composer.set_mention_items(items, cx));
+    }
+
+    /// The menu's rows for `session`: its agent kinds, then its workspace's sessions.
+    fn mention_items(state: &StoreState, session: &str) -> Vec<MentionItem> {
+        let agents = agent_rows(&state.agent_kinds)
+            .into_iter()
+            .map(|row| Self::mention_item(row, MentionSection::Agents));
+        let sessions = session_rows(&Self::workspace_sessions(state, session), session)
+            .into_iter()
+            .map(|row| Self::mention_item(row, MentionSection::Sessions));
+        agents.chain(sessions).collect()
+    }
+
+    /// One menu row as an inline token: an agent wears its own icon and sends its kind id; a
+    /// session sends its title.
+    fn mention_item(row: MentionRow, section: MentionSection) -> MentionItem {
+        let label = row.label.clone();
+        let (wire, icon) = match &row.target {
+            MentionTarget::Agent(kind) => {
+                let agent = super::rail::agent_kind(agent_of_kind(kind));
+                (
+                    format!("@{kind}"),
+                    TokenIcon::new(move || AgentIcon::new(agent).into_any_element()),
+                )
+            }
+            MentionTarget::Session(_) => (
+                format!("@{label}"),
+                TokenIcon::new(|| Icon::new(IconName::MessageSquare).into_any_element()),
+            ),
+        };
+        let token = InlineToken::new(label.clone(), wire, format!("@{label}")).icon(icon);
+        let item = MentionItem::new(section, label, token);
+        match row.detail {
+            Some(detail) => item.detail(detail),
+            None => item,
+        }
+    }
+
+    /// The sessions of `session`'s workspace as menu candidates, children included.
+    fn workspace_sessions(state: &StoreState, session: &str) -> Vec<SessionCandidate> {
+        let Some(rows) = sessions_by_workspace(state)
+            .into_values()
+            .find(|rows| Self::flatten_sessions(rows).iter().any(|row| row.id == session))
+        else {
+            return Vec::new();
+        };
+        Self::flatten_sessions(&rows)
+            .into_iter()
+            .map(|row| SessionCandidate {
+                id: row.id.clone(),
+                title: row.title.clone(),
+                agent_name: row.agent_name.clone(),
+                archived: row.archived,
+                last_activity_ms: row.last_activity_ms,
+            })
+            .collect()
+    }
+
+    /// The rows of `rows` and of their children, each parent before its children.
+    fn flatten_sessions(rows: &[SessionRow]) -> Vec<&SessionRow> {
+        rows.iter()
+            .flat_map(|row| std::iter::once(row).chain(Self::flatten_sessions(&row.children)))
+            .collect()
     }
 
     /// The service's answer to a prompt or a queued prompt: an accepted one clears the draft; a refused one keeps it

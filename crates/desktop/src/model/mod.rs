@@ -7,6 +7,7 @@ pub mod agent_models;
 pub mod agent_queue;
 pub mod agent_sessions;
 pub mod app_theme;
+pub mod mentions;
 pub mod automations;
 pub mod calendar;
 pub mod canvas;
