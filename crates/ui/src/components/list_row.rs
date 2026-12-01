@@ -273,6 +273,7 @@ pub struct ListRow {
     leading: Vec<RowLeading>,
     trailing: Option<AnyElement>,
     hover_action: Option<AnyElement>,
+    end: Option<AnyElement>,
     surface: Surface,
     lines: RowLines,
     density: RowDensity,
@@ -319,6 +320,7 @@ impl ListRow {
             leading: Vec::new(),
             trailing: None,
             hover_action: None,
+            end: None,
             surface: Surface::default(),
             lines: RowLines::default(),
             density: default_density(),
@@ -371,6 +373,13 @@ impl ListRow {
     /// An action shown only while the row is hovered or focused (desktop).
     pub fn hover_action(mut self, element: impl IntoElement) -> Self {
         self.hover_action = Some(element.into_any_element());
+        self
+    }
+
+    /// The last element of the row, after its hover action and chevron, so it keeps the row's end column (SCM-07).
+    /// Nothing stops its clicks: a click on it selects the row, as anywhere else on the row.
+    pub fn end(mut self, element: impl IntoElement) -> Self {
+        self.end = Some(element.into_any_element());
         self
     }
 
@@ -753,6 +762,9 @@ impl RenderOnce for ListRow {
                 IconName::ChevronRight
             };
             root = root.child(Icon::new(glyph).size(IconSize::XSmall).color(chevron));
+        }
+        if let Some(end) = self.end {
+            root = root.child(end);
         }
         if self.selected {
             root = root.child(

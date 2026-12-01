@@ -4,20 +4,24 @@
 //! the shell needs: navigation entries, projects, hosts, workspaces and sessions.
 //! Expansion, keys and roving focus are ListRow's; the tree places the rows.
 
-use crate::components::agent_icon::{AgentIconSize, AgentKind};
+use crate::components::agent_icon::{AgentIconSize, AgentKind, NameTooltip};
 use crate::components::agent_status::{AgentState, AgentStatusSize};
 use crate::components::badge::{Badge, BadgeTone};
 use crate::components::button::StatePreview;
 use crate::components::list_row::{ListRow, RowDensity, RowLeading};
 use crate::components::team_character::TeamCharacterMark;
 use crate::components::usage_ring::UsageSlot;
-use crate::icon::IconName;
+use crate::icon::{Icon, IconName, IconSize};
 use crate::style::Surface;
 use crate::theme::ActiveTheme;
-use crate::tokens::{SIZE_ICON_SM, SPACE_2, TextStyleToken};
-use gpui::{
-    App, ClickEvent, ElementId, FocusHandle, IntoElement, RenderOnce, SharedString, Window,
+use crate::tokens::{
+    Color, DURATION_TOOLTIP_DELAY, Palette, SIZE_ICON_SM, SPACE_2, TextStyleToken,
 };
+use gpui::{
+    App, AppContext, ClickEvent, ElementId, FocusHandle, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div,
+};
+use std::sync::Arc;
 
 /// The indent a child session adds beyond its parent: one 16 px icon and a gap, so
 /// the child's agent mark lines up with the first letter of the parent's title (A85).
@@ -51,20 +55,81 @@ pub enum HostConnection {
     Unreachable,
 }
 
+/// The colour of a trailing glyph, by the design token it takes (SidebarRow.md, Review status).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlyphTint {
+    /// `status.danger.fg`.
+    Danger,
+    /// `status.warning.fg`.
+    Warning,
+    /// `status.success.fg`.
+    Success,
+    /// `text.tertiary`.
+    Tertiary,
+    /// `review.merged.fg`.
+    Merged,
+}
+
+impl GlyphTint {
+    fn color(self, palette: &Palette) -> Color {
+        match self {
+            Self::Danger => palette.status.danger_fg,
+            Self::Warning => palette.status.warning_fg,
+            Self::Success => palette.status.success_fg,
+            Self::Tertiary => palette.text.tertiary,
+            Self::Merged => palette.review.merged_fg,
+        }
+    }
+}
+
+/// A glyph at the trailing edge of a row: its icon, its tint and the tooltip that names it.
+#[derive(Clone, Debug)]
+struct TrailingGlyph {
+    icon: IconName,
+    tint: GlyphTint,
+    tooltip: SharedString,
+}
+
+impl TrailingGlyph {
+    /// The glyph at 12 px with the row's name tooltip. It has no click of its own, so a click on it selects the row.
+    fn element(self, row: &ElementId, palette: &Palette) -> impl IntoElement {
+        let tooltip = self.tooltip;
+        div()
+            .id(ElementId::NamedChild(
+                Arc::new(row.clone()),
+                "trailing-glyph".into(),
+            ))
+            .flex_none()
+            .debug_selector(|| "trailing-glyph".into())
+            .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+            .tooltip(move |_, cx| cx.new(|_| NameTooltip(tooltip.clone())).into())
+            .child(
+                Icon::new(self.icon)
+                    .size(IconSize::XSmall)
+                    .color(self.tint.color(palette)),
+            )
+    }
+}
+
 /// A row of the Sidebar tree. Each constructor sets the icons, emphasis and state
 /// of one kind of row; the rest of the builder is ListRow's.
 #[derive(Debug, IntoElement)]
 pub struct SidebarRow {
+    id: ElementId,
     row: ListRow,
     usage: Option<UsageSlot>,
+    glyph: Option<TrailingGlyph>,
 }
 
 impl SidebarRow {
     /// A row with a label only. The kind constructors add their icons and states.
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        let id = id.into();
         Self {
-            row: ListRow::new(id, label).surface(Surface::Frame),
+            row: ListRow::new(id.clone(), label).surface(Surface::Frame),
             usage: None,
+            glyph: None,
+            id,
         }
     }
 
@@ -190,6 +255,23 @@ impl SidebarRow {
         self.map_row(|r| r.trailing(element))
     }
 
+    /// A glyph at the trailing edge, after the row actions, tinted by its token and named by its tooltip (SCM-07).
+    pub fn trailing_glyph(
+        self,
+        icon: IconName,
+        tint: GlyphTint,
+        tooltip: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            glyph: Some(TrailingGlyph {
+                icon,
+                tint,
+                tooltip: tooltip.into(),
+            }),
+            ..self
+        }
+    }
+
     /// A row action, shown on hover or focus; the row's context menu carries it too.
     pub fn hover_action(self, element: impl IntoElement) -> Self {
         self.map_row(|r| r.hover_action(element))
@@ -277,9 +359,14 @@ impl SidebarRow {
 
 impl RenderOnce for SidebarRow {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        match self.usage {
-            Some(slot) => self.row.title_colour(slot.color(&cx.theme().palette)),
+        let palette = &cx.theme().palette;
+        let row = match self.usage {
+            Some(slot) => self.row.title_colour(slot.color(palette)),
             None => self.row,
+        };
+        match self.glyph {
+            Some(glyph) => row.end(glyph.element(&self.id, palette)),
+            None => row,
         }
     }
 }
@@ -289,7 +376,7 @@ mod tests {
     use super::*;
     use crate::components::button::test_support::{focus_and_draw, press_key};
     use crate::components::list_row::TREE_INDENT;
-    use crate::tokens::{Palette, TYPE_BODY, TYPE_BODY_STRONG};
+    use crate::tokens::{BORDER_WIDTH_THICK, Palette, TYPE_BODY, TYPE_BODY_STRONG};
     use gpui::{InteractiveElement, Modifiers, ParentElement, Render, Styled, div, px};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -389,5 +476,74 @@ mod tests {
         let plain = SidebarRow::session("s", "Feed endpoints", AgentState::Idle, AgentKind::Claude);
         assert_eq!(plain.title_style(), TYPE_BODY);
         assert_eq!(plain.title_strong(true).title_style(), TYPE_BODY_STRONG);
+    }
+
+    #[test]
+    fn each_glyph_tint_is_its_design_token() {
+        let palette = Palette::DARK;
+        assert_eq!(GlyphTint::Danger.color(&palette), palette.status.danger_fg);
+        assert_eq!(
+            GlyphTint::Warning.color(&palette),
+            palette.status.warning_fg
+        );
+        assert_eq!(
+            GlyphTint::Success.color(&palette),
+            palette.status.success_fg
+        );
+        assert_eq!(GlyphTint::Tertiary.color(&palette), palette.text.tertiary);
+        assert_eq!(GlyphTint::Merged.color(&palette), palette.review.merged_fg);
+    }
+
+    /// Hosts one session row with a trailing glyph, so the glyph's place in the row can be measured.
+    struct GlyphRow {
+        focus: FocusHandle,
+    }
+
+    impl Render for GlyphRow {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let row = SidebarRow::session(
+                "session",
+                "Feed endpoints",
+                AgentState::Idle,
+                AgentKind::Claude,
+            )
+            .focus_handle(self.focus.clone())
+            .trailing_glyph(
+                IconName::GitPullRequest,
+                GlyphTint::Danger,
+                "Pull request #128: open, checks failing",
+            );
+            div().child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .w(px(264.))
+                    .debug_selector(|| "row".into())
+                    .child(row),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_trailing_glyph_is_12_px_and_the_last_thing_in_its_row(cx: &mut gpui::TestAppContext) {
+        let (_view, cx) = cx.add_window_view(|_, cx| GlyphRow {
+            focus: cx.focus_handle(),
+        });
+        cx.run_until_parked();
+        let row = cx.debug_bounds("row").expect("the row is drawn");
+        let glyph = cx
+            .debug_bounds("trailing-glyph")
+            .expect("the glyph is drawn");
+        assert_eq!(glyph.size.width, px(IconSize::XSmall.px()));
+        assert!(
+            glyph.right() <= row.right(),
+            "the glyph stays inside the row"
+        );
+        // The row's 2 px focus border sits outside its 8 px padding, so the glyph ends 10 px from the edge.
+        assert!(
+            row.right() - glyph.right() <= px(SPACE_2 + BORDER_WIDTH_THICK),
+            "the glyph sits at the trailing edge: row {row:?}, glyph {glyph:?}"
+        );
     }
 }
