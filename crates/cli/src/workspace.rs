@@ -8,12 +8,13 @@ use massorca_protocol::methods::terminals::Terminal;
 use massorca_protocol::methods::workspaces::{
     BaseRefresh, StartupAgentOutcome, Workspace, WorkspaceCreateParams, WorkspaceCurrentParams,
     WorkspaceListParams, WorkspaceRef, WorkspaceRemoveParams, WorkspaceRenameParams,
-    WorkspaceRunsStopped, WorkspaceSetup, WorkspaceStartupAgent, WorkspaceUpdateParams,
+    WorkspaceRunsStopped, WorkspaceSetParentParams, WorkspaceSetup, WorkspaceStartupAgent,
+    WorkspaceUpdateParams,
 };
 use serde_json::json;
 
 use crate::agent_text;
-use crate::args::{WorkspaceCommand, WorkspaceCreateArgs};
+use crate::args::{WorkspaceCommand, WorkspaceCreateArgs, WorkspaceParentCommand};
 use crate::connect::connect;
 use crate::cwd_path::PathRules;
 use crate::error::{CliError, exit};
@@ -54,7 +55,11 @@ pub async fn execute(
                         .map(|text| paths.selector(text))
                         .transpose()?,
                     include_archived: args.archived,
-                    parent: None,
+                    parent: args
+                        .parent
+                        .as_deref()
+                        .map(|text| paths.selector(text))
+                        .transpose()?,
                 })
                 .await?;
             let mut lines = if list.workspaces.is_empty() {
@@ -105,6 +110,30 @@ pub async fn execute(
             let line = workspace_text::workspace_line(&unpinned, "unpinned");
             output.success(&unpinned, &[line]);
         }
+        WorkspaceCommand::Parent { command } => match command {
+            WorkspaceParentCommand::Set { workspace, parent } => {
+                let linked = client
+                    .workspace_set_parent(&WorkspaceSetParentParams {
+                        workspace: paths.selector(&workspace)?,
+                        parent: Some(paths.selector(&parent)?),
+                        no_parent: false,
+                    })
+                    .await?;
+                let line = workspace_text::workspace_line(&linked, "linked");
+                output.success(&linked, &[line]);
+            }
+            WorkspaceParentCommand::Clear { workspace } => {
+                let cleared = client
+                    .workspace_set_parent(&WorkspaceSetParentParams {
+                        workspace: paths.selector(&workspace)?,
+                        parent: None,
+                        no_parent: true,
+                    })
+                    .await?;
+                let line = workspace_text::workspace_line(&cleared, "unlinked");
+                output.success(&cleared, &[line]);
+            }
+        },
         WorkspaceCommand::Show { workspace } => {
             let workspace = paths.selector(&workspace)?;
             let shown: Workspace = client.workspace_show(&WorkspaceRef { workspace }).await?;
