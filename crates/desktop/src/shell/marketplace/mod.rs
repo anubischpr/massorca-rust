@@ -18,6 +18,9 @@ mod import;
 mod import_tests;
 mod installed;
 mod item;
+mod item_icon;
+#[cfg(test)]
+mod item_icon_tests;
 mod item_images;
 #[cfg(test)]
 mod item_images_tests;
