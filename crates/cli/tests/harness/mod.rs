@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use assert_cmd::assert::Assert;
 use massorca_cli::service::parent_watch::PARENT_PID_ENV;
 use massorca_profile::Profile;
+use massorca_server::SKILL_HOME_ENV;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -32,14 +33,25 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
 
-/// Variables a test must not inherit from the developer's shell.
-const CLEARED_ENV: [&str; 5] = [
+/// Variables a test must not inherit from the developer's shell. The vendor folder overrides would point a service at
+/// the developer's real agent folders and conversations.
+const CLEARED_ENV: [&str; 10] = [
     "MASSORCA_PROFILE",
     "MASSORCA_NO_AUTOSTART",
     "MASSORCA_LOG",
     "MASSORCA_HOST",
     "MASSORCA_LISTEN",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GROK_HOME",
+    "HERMES_HOME",
+    "PI_CODING_AGENT_DIR",
 ];
+
+/// The user home every service a test starts reads by default: a folder inside the test's home that nothing creates. On
+/// Windows the platform home ignores `USERPROFILE`, so without this a service would read the real home. A test that needs
+/// a user home sets `SKILL_HOME_ENV` itself.
+pub const FAKE_USER_HOME: &str = "no-user-home";
 
 /// How many lines of a service log a failed run prints.
 const SERVICE_LOG_TAIL_LINES: usize = 200;
@@ -53,6 +65,7 @@ pub fn massorca_in(home: &Path) -> Command {
     for name in CLEARED_ENV {
         command.env_remove(name);
     }
+    command.env(SKILL_HOME_ENV, home.join(FAKE_USER_HOME));
     // Vendor programs are searched on the service's own `PATH` alone (decision 0092), so no test finds this machine's vendor
     // CLIs through the registry's `Path`. A service started by this command inherits the setting.
     command.env("MASSORCA_VENDOR_PATH", "process");
