@@ -3,6 +3,7 @@
 //! Decisions 0043 to 0045. Everything is synchronous: the CLI calls it from `spawn_blocking`.
 
 pub mod bootstrap;
+mod launch_agent;
 pub mod self_update;
 pub mod ssh;
 pub mod ssh_program;

@@ -12,6 +12,9 @@ pub const SERVICE_SHUTTING_DOWN: &str = "service.shutting_down";
 pub const SERVICE_CAPABILITY_MISSING: &str = "service.capability_missing";
 /// `massorca open` found no desktop app beside the CLI, nor at `MASSORCA_DESKTOP_EXECUTABLE`.
 pub const DESKTOP_NOT_FOUND: &str = "desktop.not_found";
+/// `host add-ssh` on a macOS host with no desktop session for the user, so its LaunchAgent cannot load; nothing is changed
+/// on the host (REM-23, decision 0220).
+pub const HOST_MACOS_NO_GUI_SESSION: &str = "host.macos_no_gui_session";
 pub const STREAM_NOT_FOUND: &str = "stream.not_found";
 /// A subscriber fell too far behind; its stream ends with this error rather than buffering without limit.
 pub const STREAM_OVERFLOW: &str = "stream.overflow";

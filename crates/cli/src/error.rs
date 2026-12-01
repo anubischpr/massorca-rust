@@ -174,6 +174,9 @@ impl From<BootstrapError> for CliError {
             BootstrapError::UnsupportedSystem(message) => {
                 Self::new("host.unsupported_system", message, exit::ERROR)
             }
+            BootstrapError::MacosNoGuiSession(message) => {
+                Self::new(codes::HOST_MACOS_NO_GUI_SESSION, message, exit::ERROR)
+            }
             BootstrapError::BinaryMismatch(message) => {
                 Self::new("host.binary_mismatch", message, exit::ERROR)
             }

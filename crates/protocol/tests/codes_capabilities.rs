@@ -205,6 +205,10 @@ const ERROR_CODES: &[(&str, &str)] = &[
     ),
     (codes::AUTOMATION_ZONE_INVALID, "automation.zone_invalid"),
     (codes::EXTENSION_PREFIX, "extension."),
+    (
+        codes::HOST_MACOS_NO_GUI_SESSION,
+        "host.macos_no_gui_session",
+    ),
 ];
 
 #[test]

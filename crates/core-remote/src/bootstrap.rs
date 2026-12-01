@@ -1,5 +1,5 @@
-//! Installs, upgrades and removes the MassOrca service on a Linux host over SSH (decisions 0044, 0045). A macOS host is
-//! probed and its program checked, but not installed yet (REM-23).
+//! Installs, upgrades and removes the MassOrca service on a Linux or macOS host over SSH (decisions 0044, 0045, 0220).
+//! The service is a systemd user unit on Linux and a LaunchAgent on macOS (REM-23).
 
 use std::fmt::Write;
 use std::fs::File;
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::launch_agent;
 use crate::process::excerpt;
 use crate::ssh::{RemoteOutput, RemoteShell, SshError, SystemSsh};
 
@@ -27,10 +28,18 @@ fn unit_file() -> String {
     format!("$HOME/.config/systemd/user/{UNIT_NAME}")
 }
 
-/// The unit file as it is shown to people.
-fn unit_path_display() -> String {
-    format!("~/.config/systemd/user/{UNIT_NAME}")
+/// The unit file, or the LaunchAgent on macOS, as it is shown to people.
+fn unit_path_display(target: HostTarget) -> String {
+    match target {
+        HostTarget::DarwinAarch64 => launch_agent::plist_path_display(),
+        HostTarget::LinuxX86_64 | HostTarget::LinuxAarch64 => {
+            format!("~/.config/systemd/user/{UNIT_NAME}")
+        }
+    }
 }
+
+/// Said when a macOS host has no desktop session for the user; the install stops before anything changes (decision 0220).
+const NO_DESKTOP_SESSION: &str = "this Mac has no desktop session for this user, so MassOrca cannot start its LaunchAgent: log this user in at the Mac's desktop, then run the install again. MassOrca does not install a system daemon. Nothing was changed on the host.";
 
 fn enable_unit() -> String {
     format!(
@@ -122,6 +131,9 @@ pub enum BootstrapError {
     Ssh(#[from] SshError),
     #[error("unsupported system: {0}")]
     UnsupportedSystem(String),
+    /// A macOS host has no desktop session for the user, so its LaunchAgent cannot load (decision 0220).
+    #[error("{0}")]
+    MacosNoGuiSession(String),
     #[error("the binary does not fit the host: {0}")]
     BinaryMismatch(String),
     /// A remote step failed; the message names the step and the host's error output.
@@ -189,8 +201,8 @@ pub fn validate_listen(value: &str) -> Result<(), BootstrapError> {
     }
 }
 
-/// Installs or upgrades the service: checks the host and binary, uploads the binary, writes and
-/// starts the unit, waits for the service, then asks it for a pairing offer (decision 0044).
+/// Installs or upgrades the service: checks the host and binary, uploads the binary, starts the service (a systemd unit
+/// on Linux, a LaunchAgent on macOS), waits for it, then asks it for a pairing offer (decisions 0044, 0220).
 pub fn bootstrap(
     shell: &dyn RemoteShell,
     plan: &BootstrapPlan,
@@ -204,29 +216,21 @@ pub fn bootstrap(
     let target = probe_target(shell)?;
     check_host_binary(&binary, target)?;
     if target == HostTarget::DarwinAarch64 {
-        return Err(BootstrapError::UnsupportedSystem(format!(
-            "installing massorca on a macOS host is not available yet ({}): nothing was changed on the host",
-            target.name()
-        )));
+        require_desktop_session(shell)?;
     }
 
     progress("Uploading the binary");
     checked(
-        shell.run(&upload_command(rest), Some(&binary))?,
+        shell.run(&upload_command(rest, agent_dir(target)), Some(&binary))?,
         "uploading the binary",
     )?;
 
-    progress("Writing the systemd user unit");
-    let unit = systemd_unit(&UnitSpec {
-        exe: &format!("%h/{rest}/bin/massorca"),
-        home: &format!("%h/{rest}/home"),
-        listen: &plan.listen,
-    });
-    checked(
-        shell.run(&format!("cat > \"{}\"", unit_file()), Some(unit.as_bytes()))?,
-        "writing the unit file",
-    )?;
-    checked(shell.run(&enable_unit(), None)?, "starting the service")?;
+    match target {
+        HostTarget::DarwinAarch64 => install_launch_agent(shell, rest, &plan.listen, progress)?,
+        HostTarget::LinuxX86_64 | HostTarget::LinuxAarch64 => {
+            install_systemd_unit(shell, rest, &plan.listen, progress)?;
+        }
+    }
 
     progress("Waiting for the service");
     let ready = checked(
@@ -245,10 +249,82 @@ pub fn bootstrap(
         remote_os: target.os().to_owned(),
         remote_arch: target.arch().to_owned(),
         remote_binary: format!("~/{rest}/bin/massorca"),
-        unit_path: unit_path_display(),
+        unit_path: unit_path_display(target),
         offer,
         server_version: version_of(&ready.stdout),
     })
+}
+
+/// Writes the systemd user unit, then enables and restarts it (decision 0045).
+fn install_systemd_unit(
+    shell: &dyn RemoteShell,
+    rest: &str,
+    listen: &[String],
+    progress: &mut dyn FnMut(&str),
+) -> Result<(), BootstrapError> {
+    progress("Writing the systemd user unit");
+    let unit = systemd_unit(&UnitSpec {
+        exe: &format!("%h/{rest}/bin/massorca"),
+        home: &format!("%h/{rest}/home"),
+        listen,
+    });
+    checked(
+        shell.run(&format!("cat > \"{}\"", unit_file()), Some(unit.as_bytes()))?,
+        "writing the unit file",
+    )?;
+    checked(shell.run(&enable_unit(), None)?, "starting the service")?;
+    Ok(())
+}
+
+/// Writes the LaunchAgent, boots out the one already loaded, then loads and starts it (decision 0220).
+fn install_launch_agent(
+    shell: &dyn RemoteShell,
+    rest: &str,
+    listen: &[String],
+    progress: &mut dyn FnMut(&str),
+) -> Result<(), BootstrapError> {
+    progress("Writing the LaunchAgent");
+    let plist = launch_agent::service_plist(rest, listen);
+    checked(
+        shell.run(&launch_agent::write_plist_command(), Some(plist.as_bytes()))?,
+        "writing the LaunchAgent",
+    )?;
+    if is_loaded(shell)? {
+        progress("Stopping the running service");
+        checked(
+            shell.run(&launch_agent::bootout_command(), None)?,
+            "stopping the service",
+        )?;
+    }
+    progress("Starting the service");
+    checked(
+        shell.run(&launch_agent::bootstrap_command(), None)?,
+        "loading the LaunchAgent",
+    )?;
+    checked(
+        shell.run(&launch_agent::kickstart_command(), None)?,
+        "starting the service",
+    )?;
+    Ok(())
+}
+
+/// Refuses a macOS host whose user has no desktop session: the agent cannot load without one (decision 0220).
+fn require_desktop_session(shell: &dyn RemoteShell) -> Result<(), BootstrapError> {
+    if shell
+        .run(&launch_agent::desktop_session_probe(), None)?
+        .status
+        == 0
+    {
+        return Ok(());
+    }
+    Err(BootstrapError::MacosNoGuiSession(
+        NO_DESKTOP_SESSION.to_owned(),
+    ))
+}
+
+/// Whether the service's LaunchAgent is loaded for the user.
+fn is_loaded(shell: &dyn RemoteShell) -> Result<bool, BootstrapError> {
+    Ok(shell.run(&launch_agent::loaded_probe(), None)?.status == 0)
 }
 
 /// Installs or upgrades the service on the SSH host `target` (`[user@]host`) with `ssh` options such as
@@ -281,6 +357,16 @@ pub enum HostTarget {
 }
 
 impl HostTarget {
+    /// The target of a machine with these `uname -s` and `uname -m` words, when MassOrca runs on it.
+    pub fn from_machine(os: &str, arch: &str) -> Option<Self> {
+        match (os, arch) {
+            ("Linux", "x86_64") => Some(Self::LinuxX86_64),
+            ("Linux", "aarch64") => Some(Self::LinuxAarch64),
+            ("Darwin", "arm64" | "aarch64") => Some(Self::DarwinAarch64),
+            _ => None,
+        }
+    }
+
     /// The system `uname -s` names for this host.
     pub fn os(self) -> &'static str {
         match self {
@@ -318,7 +404,7 @@ pub fn probe_machine(shell: &dyn RemoteShell) -> Result<RemoteMachine, Bootstrap
 
 /// The target of the host. `uname -sm` decides when it names one MassOrca runs on; otherwise the PowerShell probe is
 /// asked too and the error carries both replies (REM-23). Darwin on x86_64 is refused at once: there is no such build.
-fn probe_target(shell: &dyn RemoteShell) -> Result<HostTarget, BootstrapError> {
+pub fn probe_target(shell: &dyn RemoteShell) -> Result<HostTarget, BootstrapError> {
     let uname = shell.run("uname -sm", None)?;
     if uname.status == 0 {
         if let Some(target) = target_of_uname(&uname.stdout) {
@@ -363,6 +449,39 @@ pub fn uninstall(shell: &dyn RemoteShell, remote_dir: &str) -> Result<(), Bootst
     checked(
         shell.run("systemctl --user daemon-reload", None)?,
         "reloading systemd",
+    )?;
+    checked(
+        shell.run(&format!("rm -rf \"$HOME/{rest}\""), None)?,
+        "removing the install directory",
+    )?;
+    Ok(())
+}
+
+/// Removes the service from a host of `target`: the systemd unit on Linux (`uninstall`), the LaunchAgent on macOS
+/// (decision 0220), then the install directory.
+pub fn uninstall_service(
+    shell: &dyn RemoteShell,
+    remote_dir: &str,
+    target: HostTarget,
+) -> Result<(), BootstrapError> {
+    match target {
+        HostTarget::DarwinAarch64 => uninstall_launch_agent(shell, remote_dir),
+        HostTarget::LinuxX86_64 | HostTarget::LinuxAarch64 => uninstall(shell, remote_dir),
+    }
+}
+
+/// Boots the LaunchAgent out when it is loaded, then removes its property list and the install directory (decision 0220).
+fn uninstall_launch_agent(shell: &dyn RemoteShell, remote_dir: &str) -> Result<(), BootstrapError> {
+    let rest = remote_rest(remote_dir)?;
+    if is_loaded(shell)? {
+        checked(
+            shell.run(&launch_agent::bootout_command(), None)?,
+            "stopping the service",
+        )?;
+    }
+    checked(
+        shell.run(&launch_agent::remove_plist_command(), None)?,
+        "removing the LaunchAgent",
     )?;
     checked(
         shell.run(&format!("rm -rf \"$HOME/{rest}\""), None)?,
@@ -423,12 +542,7 @@ fn uname_words(stdout: &[u8]) -> (String, String) {
 /// The target a `uname -sm` reply names, when it is one MassOrca runs on.
 fn target_of_uname(stdout: &[u8]) -> Option<HostTarget> {
     let (system, machine) = uname_words(stdout);
-    match (system.as_str(), machine.as_str()) {
-        ("Linux", "x86_64") => Some(HostTarget::LinuxX86_64),
-        ("Linux", "aarch64") => Some(HostTarget::LinuxAarch64),
-        ("Darwin", "arm64" | "aarch64") => Some(HostTarget::DarwinAarch64),
-        _ => None,
-    }
+    HostTarget::from_machine(&system, &machine)
 }
 
 /// A probe's reply as an error shows it: the text it printed, or its error output when it printed none, with its control
@@ -548,10 +662,18 @@ fn machine_name(machine: u16) -> String {
     }
 }
 
-/// Makes the install directories, then writes the binary as `.new` and renames it into place.
-fn upload_command(rest: &str) -> String {
+/// The per-user directory the unit or LaunchAgent is written to, as the host's shell expands it.
+fn agent_dir(target: HostTarget) -> &'static str {
+    match target {
+        HostTarget::DarwinAarch64 => "$HOME/Library/LaunchAgents",
+        HostTarget::LinuxX86_64 | HostTarget::LinuxAarch64 => "$HOME/.config/systemd/user",
+    }
+}
+
+/// Makes the install directories and the per-user directory, then writes the binary as `.new` and renames it into place.
+fn upload_command(rest: &str, dir: &str) -> String {
     format!(
-        "mkdir -p \"$HOME/{rest}/bin\" \"$HOME/{rest}/home\" \"$HOME/.config/systemd/user\" \
+        "mkdir -p \"$HOME/{rest}/bin\" \"$HOME/{rest}/home\" \"{dir}\" \
          && chmod 700 \"$HOME/{rest}\" \
          && cat > \"$HOME/{rest}/bin/massorca.new\" \
          && chmod 700 \"$HOME/{rest}/bin/massorca.new\" \

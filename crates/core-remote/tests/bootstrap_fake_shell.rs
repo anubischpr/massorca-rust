@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use massorca_core_remote::bootstrap::{
     BootstrapError, BootstrapPlan, BootstrapReport, DEFAULT_LISTEN, DEFAULT_OFFER_TTL_SECS,
     DEFAULT_REMOTE_DIR, HostTarget, POWERSHELL_PROBE, RemoteMachine, bootstrap, probe_machine,
-    uninstall, validate_listen,
+    uninstall, uninstall_service, validate_listen,
 };
 use massorca_core_remote::ssh::{RemoteOutput, RemoteShell, SshError};
 use tempfile::TempDir;
@@ -656,31 +656,209 @@ fn a_host_without_uname_is_still_asked_with_powershell() {
     assert_eq!(shell.commands(), ["uname -sm", POWERSHELL_PROBE]);
 }
 
-#[test]
-fn macos_on_arm64_is_refused_before_anything_is_uploaded() {
-    let dir = TempDir::new().expect("temp dir");
-    let binary = binary_in(&dir, &macho(CPU_TYPE_ARM64, MH_EXECUTE));
-    let shell = FakeShell::new(|command: &str| {
-        if command == "uname -sm" {
-            ok("Darwin arm64\n")
+/// The LaunchAgent steps as the host runs them, pinned so a change to them is deliberate (decision 0220).
+const MAC_DESKTOP_PROBE: &str = r#"launchctl print "gui/$(id -u)" >/dev/null 2>&1"#;
+const MAC_LOADED_PROBE: &str =
+    r#"launchctl print "gui/$(id -u)/dev.massorca.service" >/dev/null 2>&1"#;
+const MAC_BOOTOUT: &str = r#"launchctl bootout "gui/$(id -u)/dev.massorca.service""#;
+const MAC_BOOTSTRAP: &str =
+    r#"launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/dev.massorca.service.plist""#;
+const MAC_KICKSTART: &str = r#"launchctl kickstart -k "gui/$(id -u)/dev.massorca.service""#;
+const MAC_REMOVE_PLIST: &str = r#"rm -f "$HOME/Library/LaunchAgents/dev.massorca.service.plist""#;
+
+/// An arm64 Mac with a desktop session; its agent is loaded when `loaded` says so.
+fn healthy_mac(command: &str, loaded: bool) -> RemoteOutput {
+    if command == "uname -sm" {
+        ok("Darwin arm64\n")
+    } else if command == MAC_DESKTOP_PROBE {
+        ok("")
+    } else if command == MAC_LOADED_PROBE {
+        if loaded {
+            ok("")
         } else {
-            healthy(command)
+            fail(113, "Could not find service")
+        }
+    } else {
+        healthy(command)
+    }
+}
+
+#[test]
+fn macos_install_loads_a_launch_agent_after_uploading_the_program() {
+    let dir = TempDir::new().expect("temp dir");
+    let bytes = macho(CPU_TYPE_ARM64, MH_EXECUTE);
+    let shell = FakeShell::new(|command: &str| healthy_mac(command, false));
+    let (result, progress) = run(&shell, &plan(binary_in(&dir, &bytes)));
+    let report = result.expect("the macOS install succeeds");
+
+    let commands = shell.commands();
+    assert_eq!(commands.len(), 9, "{commands:#?}");
+    assert_eq!(commands[0], "uname -sm");
+    assert_eq!(commands[1], MAC_DESKTOP_PROBE);
+    assert!(commands[2].starts_with(
+        "mkdir -p \"$HOME/.massorca/bin\" \"$HOME/.massorca/home\" \"$HOME/Library/LaunchAgents\""
+    ));
+    assert_eq!(
+        commands[3],
+        "cat > \"$HOME/Library/LaunchAgents/dev.massorca.service.plist\""
+    );
+    assert_eq!(commands[4], MAC_LOADED_PROBE);
+    assert_eq!(commands[5], MAC_BOOTSTRAP);
+    assert_eq!(commands[6], MAC_KICKSTART);
+    assert!(commands[7].contains("--no-autostart --json service status"));
+    assert!(commands[8].ends_with("--no-autostart --json pair offer --admin --ttl 120"));
+
+    assert_eq!(
+        shell.stdin(2),
+        Some(bytes),
+        "the program is uploaded byte for byte"
+    );
+    let plist = String::from_utf8(shell.stdin(3).expect("the plist is sent on stdin"))
+        .expect("the plist is text");
+    assert!(plist.starts_with("<?xml"), "{plist}");
+    assert!(plist.contains("<string>/bin/sh</string>"), "{plist}");
+
+    assert_eq!(report.remote_os, "Darwin");
+    assert_eq!(report.remote_arch, "aarch64");
+    assert_eq!(
+        report.unit_path,
+        "~/Library/LaunchAgents/dev.massorca.service.plist"
+    );
+    assert_eq!(report.server_version, "0.9.0-test");
+    assert!(
+        progress.iter().all(|line| !line.contains(OFFER)),
+        "{progress:?}"
+    );
+}
+
+#[test]
+fn macos_upgrade_boots_out_the_loaded_agent_before_loading_it_again() {
+    let dir = TempDir::new().expect("temp dir");
+    let shell = FakeShell::new(|command: &str| healthy_mac(command, true));
+    let (result, _) = run(
+        &shell,
+        &plan(binary_in(&dir, &macho(CPU_TYPE_ARM64, MH_EXECUTE))),
+    );
+    result.expect("the upgrade succeeds");
+
+    let commands = shell.commands();
+    assert_eq!(commands.len(), 10, "{commands:#?}");
+    assert_eq!(commands[4], MAC_LOADED_PROBE);
+    assert_eq!(commands[5], MAC_BOOTOUT);
+    assert_eq!(commands[6], MAC_BOOTSTRAP);
+    assert_eq!(commands[7], MAC_KICKSTART);
+}
+
+#[test]
+fn macos_without_a_desktop_session_is_refused_before_anything_changes() {
+    let dir = TempDir::new().expect("temp dir");
+    let shell = FakeShell::new(|command: &str| {
+        if command == MAC_DESKTOP_PROBE {
+            fail(113, "Could not find domain for gui/501")
+        } else {
+            healthy_mac(command, false)
         }
     });
-    let (result, _) = run(&shell, &plan(binary));
-    let message = match &result {
-        Err(BootstrapError::UnsupportedSystem(message)) => message.clone(),
-        other => panic!("macOS is refused until its service install exists: {other:?}"),
-    };
-    assert!(
-        message.contains("macOS") && message.contains("darwin-aarch64"),
-        "{message}"
+    let (result, _) = run(
+        &shell,
+        &plan(binary_in(&dir, &macho(CPU_TYPE_ARM64, MH_EXECUTE))),
     );
+    match result {
+        Err(BootstrapError::MacosNoGuiSession(message)) => {
+            assert!(
+                message.contains("desktop") && message.contains("system daemon"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("gui/501"),
+                "the reply is not echoed: {message}"
+            );
+        }
+        other => panic!("expected a missing desktop session, got {other:?}"),
+    }
+    assert_eq!(shell.commands(), ["uname -sm", MAC_DESKTOP_PROBE]);
+}
+
+#[test]
+fn macos_uninstall_boots_out_a_loaded_agent_and_removes_its_files() {
+    let remove_home = "rm -rf \"$HOME/.massorca\"";
+    for (loaded, expected) in [
+        (
+            true,
+            vec![MAC_LOADED_PROBE, MAC_BOOTOUT, MAC_REMOVE_PLIST, remove_home],
+        ),
+        (false, vec![MAC_LOADED_PROBE, MAC_REMOVE_PLIST, remove_home]),
+    ] {
+        let shell = FakeShell::new(move |command: &str| healthy_mac(command, loaded));
+        uninstall_service(&shell, DEFAULT_REMOTE_DIR, HostTarget::DarwinAarch64)
+            .expect("uninstall succeeds");
+        assert_eq!(shell.commands(), expected, "loaded: {loaded}");
+    }
+}
+
+#[test]
+fn uninstall_service_on_linux_keeps_the_systemd_steps() {
+    let shell = FakeShell::new(|_: &str| ok(""));
+    uninstall_service(&shell, DEFAULT_REMOTE_DIR, HostTarget::LinuxAarch64)
+        .expect("uninstall succeeds");
     assert_eq!(
         shell.commands(),
-        ["uname -sm"],
-        "nothing may change on a macOS host yet"
+        [
+            "systemctl --user disable --now massorca.service",
+            "rm -f \"$HOME/.config/systemd/user/massorca.service\"",
+            "systemctl --user daemon-reload",
+            "rm -rf \"$HOME/.massorca\"",
+        ]
     );
+}
+
+#[test]
+fn macos_uninstall_never_removes_home_or_the_root() {
+    for remote_dir in ["~", "~/", "/", "~/..", "~/."] {
+        let shell = FakeShell::new(|_: &str| ok(""));
+        let result = uninstall_service(&shell, remote_dir, HostTarget::DarwinAarch64);
+        assert!(
+            matches!(result, Err(BootstrapError::InvalidPlan(_))),
+            "{remote_dir}: {result:?}"
+        );
+        assert!(shell.commands().is_empty(), "{remote_dir}");
+    }
+}
+
+#[test]
+fn macos_steps_never_use_the_user_domain_sudo_or_a_system_daemon() {
+    let dir = TempDir::new().expect("temp dir");
+    let binary = binary_in(&dir, &macho(CPU_TYPE_ARM64, MH_EXECUTE));
+    let mut sent = Vec::new();
+    for loaded in [false, true] {
+        let shell = FakeShell::new(move |command: &str| healthy_mac(command, loaded));
+        let (result, _) = run(&shell, &plan(binary.clone()));
+        result.expect("the install succeeds");
+        sent.extend(shell.commands());
+    }
+    let shell = FakeShell::new(|command: &str| healthy_mac(command, true));
+    uninstall_service(&shell, DEFAULT_REMOTE_DIR, HostTarget::DarwinAarch64)
+        .expect("uninstall succeeds");
+    sent.extend(shell.commands());
+    for command in &sent {
+        for forbidden in ["user/", "sudo", "LaunchDaemons"] {
+            assert!(!command.contains(forbidden), "{command}");
+        }
+    }
+}
+
+#[test]
+fn a_machine_is_a_host_target_only_when_massorca_runs_on_it() {
+    assert_eq!(
+        HostTarget::from_machine("Darwin", "arm64"),
+        Some(HostTarget::DarwinAarch64)
+    );
+    assert_eq!(
+        HostTarget::from_machine("Darwin", "aarch64"),
+        Some(HostTarget::DarwinAarch64)
+    );
+    assert_eq!(HostTarget::from_machine("Darwin", "x86_64"), None);
+    assert_eq!(HostTarget::from_machine("Linux", "armv7l"), None);
 }
 
 #[test]

@@ -15,6 +15,7 @@ use massorca_core_remote::bootstrap::{
 use massorca_core_remote::ssh::SshError;
 use massorca_profile::Profile;
 use massorca_protocol::PeerInfo;
+use massorca_protocol::codes;
 use massorca_protocol::pairing::Offer;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
@@ -474,6 +475,7 @@ fn bootstrap_refusal(error: &BootstrapError) -> Refusal {
         BootstrapError::Ssh(SshError::Spawn(_)) => "ssh.failed",
         BootstrapError::Ssh(SshError::Failed { .. } | SshError::TimedOut(_)) => "host.unreachable",
         BootstrapError::UnsupportedSystem(_) => "host.unsupported_system",
+        BootstrapError::MacosNoGuiSession(_) => codes::HOST_MACOS_NO_GUI_SESSION,
         BootstrapError::BinaryMismatch(_) => "host.binary_mismatch",
         BootstrapError::Remote(_) => "host.bootstrap_failed",
         BootstrapError::InvalidPlan(_) => "usage.invalid_plan",
