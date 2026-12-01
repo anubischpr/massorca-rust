@@ -5,12 +5,17 @@
 pub mod bootstrap;
 pub mod self_update;
 pub mod ssh;
+pub mod ssh_askpass;
 pub mod ssh_failure;
 pub mod ssh_program;
 pub mod ssh_version;
 pub mod tailscale;
 
 mod process;
+
+/// The owner-only endpoint of one run's prompts (decision 0139): a socket on Unix.
+#[cfg(unix)]
+mod ssh_endpoint;
 
 /// The suspended spawn into a kill-on-close job, shared by core-git and the service (decision 0062).
 #[cfg(windows)]
