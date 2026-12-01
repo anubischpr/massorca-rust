@@ -4,9 +4,11 @@
 use std::sync::Arc;
 
 use massorca_core_agents::RunIdentity;
+use massorca_core_store::Store;
 use massorca_protocol::{ErrorBody, codes};
 use serde_json::Value;
 
+use super::board_place::{board_place, team_project_place};
 use super::{Permission, Principal, require_run_scope};
 use crate::context::AppState;
 
@@ -275,15 +277,35 @@ const HANDLER: &[(&str, &str)] = &[
     ),
     (
         "task.stop",
-        "the handler checks the task's team and project (require_task_in_scope)",
+        "the handler checks where the task's session runs, else where the task runs (require_task_run_in_scope)",
     ),
     (
         "task.update",
         "the handler checks the task's team and project (require_task_in_scope)",
     ),
     (
+        "team.bot_add",
+        "the handler checks every place the team uses (require_team_in_scope)",
+    ),
+    (
+        "team.bot_rm",
+        "the handler checks every place the team uses (require_team_in_scope)",
+    ),
+    (
+        "team.bot_update",
+        "the handler checks every place the team uses (require_team_in_scope)",
+    ),
+    (
         "team.create",
         "a team record; the handler refuses full access",
+    ),
+    (
+        "team.project_add",
+        "the handler checks every place the team uses and the project it links",
+    ),
+    (
+        "team.project_update",
+        "the handler checks every place the team uses and the project it links",
     ),
     (
         "team.room_post",
@@ -380,18 +402,6 @@ const OPEN: &[(&str, &str)] = &[
         "a Board record; it starts nothing until task.start",
     ),
     (
-        "team.bot_add",
-        "a team record; its bot starts only through task.start, routines or the room",
-    ),
-    (
-        "team.bot_rm",
-        "a team record; its bot starts only through task.start, routines or the room",
-    ),
-    (
-        "team.bot_update",
-        "a team record; its bot starts only through task.start, routines or the room",
-    ),
-    (
         "team.inbox",
         "reads the bot messages of the run's own delegation",
     ),
@@ -405,15 +415,7 @@ const OPEN: &[(&str, &str)] = &[
         "team.message_send",
         "a message between bots of a delegation; it starts nothing",
     ),
-    (
-        "team.project_add",
-        "a team record; a task in it starts only through task.start",
-    ),
     ("team.project_rm", "a team record; it starts nothing"),
-    (
-        "team.project_update",
-        "a team record; a task in it starts only through task.start",
-    ),
     (
         "team.room_answer",
         "answers a card in the room; a start it causes passes the agents core",
@@ -430,7 +432,15 @@ enum Place {
     Terminal(String),
     Workspace(String),
     Project(String),
+    /// A team's project, named by a Board read's `team` and `project` (G-g).
+    TeamProject {
+        team: String,
+        project: String,
+    },
 }
+
+/// Board reads whose `project` names a project of the `team` they name, not a Workspaces project (decision 0191, G-g).
+const TEAM_PROJECT_KEYED: &[&str] = &["task.list", "team.board", "team.project_show"];
 
 /// Builds a place from a params value.
 type PlaceOf = fn(String) -> Place;
@@ -447,17 +457,27 @@ const PLACE_KEYS: &[(&str, PlaceOf)] = &[
     ("project", Place::Project),
 ];
 
-/// Every place a request names, one per key it sends (decision 0191): a caller cannot hide a second place behind its own
-/// session.
-fn places_of(params: &Value) -> Vec<Place> {
+/// Every place a request of `method` names, one per key it sends (decision 0191): a caller cannot hide a second place
+/// behind its own session. A Board read's `project` is a project of the team it names.
+fn places_of(method: &str, params: &Value) -> Vec<Place> {
+    let text = |key: &str| {
+        params
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+    };
     PLACE_KEYS
         .iter()
         .filter_map(|(key, place)| {
-            params
-                .get(*key)
-                .and_then(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-                .map(|text| place(text.to_owned()))
+            let named = text(key)?;
+            Some(match *key {
+                "project" if TEAM_PROJECT_KEYED.contains(&method) => Place::TeamProject {
+                    team: text("team").unwrap_or_default(),
+                    project: named,
+                },
+                _ => place(named),
+            })
         })
         .collect()
 }
@@ -490,14 +510,15 @@ fn locate(state: &AppState, place: &Place) -> Option<Located> {
             state.agents.show(selector).ok()?.workspace_id,
             false,
         )),
-        // A Board task is where its session runs; one that never ran has no place yet.
+        // A Board task is where its session runs; one that never ran is where its team runs it (G-g).
         Place::Task(id) => {
-            let session = state.store.get_task(id).ok()??.session_id?;
-            Some(in_workspace(
-                state.agents.show(&session).ok()?.workspace_id,
-                false,
-            ))
+            let started = state.store.get_task(id).ok()??.session_id;
+            match started.and_then(|session| state.agents.show(&session).ok()) {
+                Some(session) => Some(in_workspace(session.workspace_id, false)),
+                None => board_located(&state.store, place),
+            }
         }
+        Place::TeamProject { .. } => board_located(&state.store, place),
         Place::Terminal(id) => {
             let workspace = state.terminals.get(id).ok()?.workspace_id;
             let agent_terminal = state.agents.list(Some(&workspace)).is_ok_and(|sessions| {
@@ -518,6 +539,27 @@ fn locate(state: &AppState, place: &Place) -> Option<Located> {
         Place::Project(selector) => Some(Located {
             workspace: None,
             project: Some(state.workspaces.show_project(selector).ok()?.id),
+            agent_terminal: false,
+        }),
+    }
+}
+
+/// Where an unstarted Board task or a team's project runs, through its team ([`board_place`]); `None` when it does not
+/// resolve, or the team has no folder yet.
+fn board_located(store: &Store, place: &Place) -> Option<Located> {
+    let board = match place {
+        Place::Task(id) => {
+            let task = store.get_task(id).ok()??;
+            board_place(store, &task.team_id, task.project_id.as_deref()).ok()?
+        }
+        Place::TeamProject { team, project } => team_project_place(store, team, project).ok()??,
+        _ => return None,
+    };
+    match board.scope() {
+        (None, None) => None,
+        (workspace, project) => Some(Located {
+            workspace: workspace.map(str::to_owned),
+            project: project.map(str::to_owned),
             agent_terminal: false,
         }),
     }
@@ -572,7 +614,7 @@ fn guard_with(
         Some(RunGuard::Open(_) | RunGuard::Handler(_)) => return Ok(()),
         Some(RunGuard::Scoped) | None => {}
     }
-    let places = places_of(params);
+    let places = places_of(method, params);
     if places.is_empty() {
         // A read that names no place, such as a list, passes; a scoped method fails closed (G-a).
         if permission == Permission::Read {
@@ -632,6 +674,9 @@ fn refused_for_run(run: &RunIdentity, method: &str) -> ErrorBody {
 }
 
 #[cfg(test)]
+mod board_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::permission::Permission;
@@ -684,7 +729,7 @@ mod tests {
             "project": "p", "team": "not a place", "workspace_name": 1
         });
         assert_eq!(
-            places_of(&params),
+            places_of("agent.prompt", &params),
             [
                 Place::Session("s".to_owned()),
                 Place::Session("c".to_owned()),
@@ -695,7 +740,7 @@ mod tests {
                 Place::Project("p".to_owned()),
             ]
         );
-        assert!(places_of(&serde_json::json!({ "workspace": " " })).is_empty());
+        assert!(places_of("agent.prompt", &serde_json::json!({ "workspace": " " })).is_empty());
     }
 
     #[test]
@@ -895,6 +940,24 @@ mod tests {
             "{}",
             refused.message
         );
+    }
+
+    /// Team records a team starts work from later are checked by their handlers, not open (decision 0191, G-c).
+    #[test]
+    fn team_records_that_start_work_later_are_checked_by_their_handlers() {
+        for method in [
+            "team.bot_add",
+            "team.bot_rm",
+            "team.bot_update",
+            "team.project_add",
+            "team.project_update",
+            "task.stop",
+        ] {
+            assert!(
+                matches!(run_guard(method), Some(RunGuard::Handler(_))),
+                "{method}"
+            );
+        }
     }
 
     /// Every core method, reads included, is classified: scoped by its params, checked by its handler, refused, or open
