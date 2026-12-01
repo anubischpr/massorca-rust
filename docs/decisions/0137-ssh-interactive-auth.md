@@ -90,16 +90,18 @@ maps these failures to `host.unreachable`; moving it onto `auth_failure` is
 left for the desktop.
 
 **Debug entry point.** `massorca host ssh-info [--json]` also prints both
-modes' options (`batch_options`, `interactive_options` in JSON). It still spawns
-nothing.
+modes' options (`batch_options`, `interactive_options` in JSON). It spawns
+nothing unless `--version` is given, which runs `ssh -V` and nothing else
+(decision 0139).
 
 **The prompt seam.** `interactive_prompt_wiring` in
 `crates/core-remote/src/ssh.rs` is the one place where an interactive ssh
 command is set up for prompts. Today it changes nothing: the user's own
 `SSH_ASKPASS` and `SSH_ASKPASS_REQUIRE` pass through, and OpenSSH asks on the
-terminal. A later decision on password and passphrase prompts (REM-03) can set
-an askpass program MassOrca owns there. MassOrca puts no secret on ssh's argv
-or in its environment, stores no key material, and writes nothing into
+terminal. Decision 0139 sets an askpass program MassOrca owns there. MassOrca
+puts no secret on ssh's argv or in its environment, and the per-run nonce of
+0139 is the one value it does put there. It stores no key material and writes
+nothing into
 `~/.ssh`.
 
 ## What a fake ssh proves and what it does not
@@ -166,7 +168,8 @@ realm.
   Rejected for now: Windows OpenSSH does not support it, and Windows is a
   primary platform.
 - **An askpass program MassOrca ships, now.** Deferred to REM-03: it would
-  handle passwords and passphrases, which this decision does not.
+  handle passwords and passphrases, which this decision does not. Decision 0139
+  accepts it, as the `massorca` binary itself.
 - **A new `SshError` variant for login failures.** Rejected: it breaks every
   exhaustive match over `SshError`, including the desktop's.
 
