@@ -43,7 +43,13 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             "workspace.list",
             "List workspaces",
             "workspace.list",
-            json!({ "type": "object", "properties": { "project": { "type": "string" } } }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "include_archived": { "type": "boolean" }
+                }
+            }),
         ),
         command(
             "workspace.show",
@@ -120,6 +126,30 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             "workspace.stop_runs",
             "Stop every agent run and terminal of a workspace, keeping the workspace",
             "workspace.stop_runs",
+            selector("workspace"),
+        ),
+        command(
+            "workspace.archive",
+            "Archive a workspace: workspace list leaves it out until --archived asks for it",
+            "workspace.archive",
+            selector("workspace"),
+        ),
+        command(
+            "workspace.unarchive",
+            "Show an archived workspace in workspace list again",
+            "workspace.unarchive",
+            selector("workspace"),
+        ),
+        command(
+            "workspace.pin",
+            "Pin a workspace; a pin is stored and orders no listing",
+            "workspace.pin",
+            selector("workspace"),
+        ),
+        command(
+            "workspace.unpin",
+            "Unpin a workspace",
+            "workspace.unpin",
             selector("workspace"),
         ),
     ]

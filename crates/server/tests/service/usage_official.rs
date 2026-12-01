@@ -139,6 +139,8 @@ async fn refresh_one(client: &massorca_client::Client) -> AccountUsage {
     answer.accounts.into_iter().next().unwrap()
 }
 
+// In every test the credential and logs are written before the account row exists: the refresher sweeps on its first
+// tick and on a newly seen account, and a sweep that lands between the two caches a reading for a full interval.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claude_account_is_read_from_its_official_endpoint() {
     let _serial = serial().await;
@@ -147,8 +149,8 @@ async fn a_claude_account_is_read_from_its_official_endpoint() {
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
-    insert_account_in(home.path(), "claude", CLAUDE, 1, "signed_in");
     write_claude_credential(home.path());
+    insert_account_in(home.path(), "claude", CLAUDE, 1, "signed_in");
 
     let claude = refresh_one(&client).await;
     assert_eq!(claude.state, UsageState::Ok, "{claude:?}");
@@ -213,9 +215,9 @@ async fn an_endpoint_failure_falls_back_to_the_logs_with_the_error_set() {
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
-    insert_account_in(home.path(), "claude", CLAUDE, 1, "signed_in");
     write_claude_credential(home.path());
     write_fixtures(home.path());
+    insert_account_in(home.path(), "claude", CLAUDE, 1, "signed_in");
 
     let claude = refresh_one(&client).await;
     assert_eq!(claude.state, UsageState::Error, "{claude:?}");
@@ -242,8 +244,8 @@ async fn a_missing_credential_falls_back_to_the_logs() {
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
-    insert_account_in(home.path(), "claude", CLAUDE, 1, "signed_in");
     write_fixtures(home.path());
+    insert_account_in(home.path(), "claude", CLAUDE, 1, "signed_in");
 
     let claude = refresh_one(&client).await;
     assert_eq!(claude.state, UsageState::Error, "{claude:?}");
@@ -264,9 +266,9 @@ async fn an_endpoint_failure_keeps_the_last_endpoint_reading() {
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
-    insert_account_in(home.path(), "claude", CLAUDE, 1, "signed_in");
     write_claude_credential(home.path());
     write_fixtures(home.path());
+    insert_account_in(home.path(), "claude", CLAUDE, 1, "signed_in");
 
     let good = refresh_one(&client).await;
     assert_eq!(good.state, UsageState::Ok, "{good:?}");
@@ -300,8 +302,8 @@ async fn a_signed_out_account_sends_no_request() {
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
-    insert_account_in(home.path(), "claude", CLAUDE, 1, "needs_sign_in");
     write_claude_credential(home.path());
+    insert_account_in(home.path(), "claude", CLAUDE, 1, "needs_sign_in");
 
     for method in [usage::REFRESH, usage::LIST, usage::REFRESH] {
         let answer = call(&client, method, &UsageParams::default()).await;
@@ -319,9 +321,9 @@ async fn without_a_fake_origin_a_test_build_reads_the_logs_and_sends_nothing() {
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
-    insert_account_in(home.path(), "claude", CLAUDE, 1, "signed_in");
     write_claude_credential(home.path());
     write_fixtures(home.path());
+    insert_account_in(home.path(), "claude", CLAUDE, 1, "signed_in");
 
     let claude = refresh_one(&client).await;
     assert_eq!(claude.state, UsageState::Ok, "{claude:?}");
@@ -346,11 +348,11 @@ async fn a_codex_account_is_read_from_its_official_endpoint_with_its_account_id(
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
-    insert_account_in(home.path(), "codex", CODEX, 1, "signed_in");
     let file = json!({ "tokens": {
         "access_token": CODEX_TOKEN, "refresh_token": "fake-refresh", "account_id": CODEX_ACCOUNT_ID
     } });
     write_credential(home.path(), "codex", CODEX, "auth.json", &file.to_string());
+    insert_account_in(home.path(), "codex", CODEX, 1, "signed_in");
 
     let codex = refresh_one(&client).await;
     assert_eq!(codex.state, UsageState::Ok, "{codex:?}");
@@ -399,8 +401,8 @@ async fn a_codex_answer_without_a_plan_type_falls_back_to_the_logs() {
     let home = temp_home();
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
-    insert_account_in(home.path(), "codex", CODEX, 1, "signed_in");
     write_fixtures(home.path());
+    insert_account_in(home.path(), "codex", CODEX, 1, "signed_in");
     let file = json!({ "tokens": { "access_token": CODEX_TOKEN } });
     write_credential(home.path(), "codex", CODEX, "auth.json", &file.to_string());
 

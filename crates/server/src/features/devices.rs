@@ -249,6 +249,8 @@ async fn whoami(ctx: RequestCtx, _params: NoParams) -> Result<WhoAmI, ErrorBody>
     Ok(WhoAmI {
         principal: match ctx.principal {
             Principal::Owner => "owner",
+            // An agent run on the owner's pipe (decision 0191); its scope is not on the wire yet.
+            Principal::Run(_) => "run",
             _ => "device",
         }
         .to_owned(),

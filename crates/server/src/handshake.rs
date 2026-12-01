@@ -1,11 +1,14 @@
 //! The server side of the handshake (ADR 0002): `hello` in, `welcome` out. Every refusal goes through `refuse`.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
+use massorca_core_agents::RunIdentity;
 use massorca_core_store::new_id;
+use massorca_protocol::methods::agents::RunAuth;
 use massorca_protocol::{
-    ErrorBody, Frame, MIN_PROTOCOL_VERSION, Message, PROTOCOL_VERSION, ProtocolRange, codes,
+    Auth, ErrorBody, Frame, MIN_PROTOCOL_VERSION, Message, PROTOCOL_VERSION, ProtocolRange, codes,
     negotiate,
 };
 use tokio::sync::mpsc;
@@ -70,7 +73,30 @@ pub(crate) async fn accept(
     };
 
     let (principal, live) = match origin {
-        Origin::Local => (Principal::Owner, None),
+        Origin::Local => {
+            let agents = state.agents.clone();
+            let auth = auth.clone();
+            let decided = tokio::task::spawn_blocking(move || {
+                local_principal(auth.as_ref(), |session, token| {
+                    agents.run_identity(session, token).map_err(ErrorBody::from)
+                })
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(ErrorBody::new(
+                    codes::INTERNAL,
+                    "checking the run token failed",
+                ))
+            });
+            match decided {
+                Ok(principal) => (principal, None),
+                Err(error) => {
+                    tracing::info!(code = %error.code, "a local connection was refused");
+                    refuse(outbound, error).await;
+                    return None;
+                }
+            }
+        }
         Origin::Network { client_pin, peer } => {
             match network::authenticate(state, *client_pin, *peer, auth.as_ref()).await {
                 Ok(network::Authenticated { principal, live }) => (principal, Some(live)),
@@ -100,6 +126,30 @@ pub(crate) async fn accept(
         principal,
         live,
     })
+}
+
+/// Who a local connection acts as (decision 0191): the owner, or the agent run whose session and token its `hello.auth`
+/// carries. `identify` checks the token; a token that matches no live run of the session is refused, never downgraded to
+/// the owner. A connection without a run's auth (an older client, the desktop, the owner's CLI) is the owner, as before.
+fn local_principal(
+    auth: Option<&Auth>,
+    identify: impl FnOnce(&str, &str) -> Result<Option<RunIdentity>, ErrorBody>,
+) -> Result<Principal, ErrorBody> {
+    let Some(run) = RunAuth::from_auth(auth) else {
+        return Ok(Principal::Owner);
+    };
+    match identify(&run.session, &run.token)? {
+        Some(identity) => Ok(Principal::Run(Arc::new(identity))),
+        None => Err(ErrorBody::new(
+            codes::AUTH_RUN_TOKEN_INVALID,
+            format!(
+                "agent session {} has no live run with this token: the run has ended (or the token is not its own). \
+                 Run the command from the owner's own terminal, where MASSORCA_AGENT_SESSION and MASSORCA_AGENT_TOKEN \
+                 are not set",
+                run.session
+            ),
+        )),
+    }
 }
 
 /// The one place a handshake refusal is written: a `rejected` message names the range this service speaks.
@@ -134,6 +184,69 @@ async fn refuse(outbound: &mpsc::Sender<Frame>, error: ErrorBody) {
 mod tests {
     use super::*;
     use tokio::time::{Instant, sleep};
+
+    fn identity() -> RunIdentity {
+        RunIdentity {
+            session: "run-1".to_owned(),
+            workspace: "ws-1".to_owned(),
+            project: "proj-1".to_owned(),
+            workspace_only: false,
+        }
+    }
+
+    #[test]
+    fn a_connection_without_a_run_auth_acts_as_the_owner() {
+        let never = |_: &str, _: &str| -> Result<Option<RunIdentity>, ErrorBody> {
+            panic!("no token is checked without a run's auth")
+        };
+        assert_eq!(local_principal(None, never), Ok(Principal::Owner));
+        let device = Auth::from(serde_json::json!({ "method": "device" }));
+        assert_eq!(local_principal(Some(&device), never), Ok(Principal::Owner));
+    }
+
+    #[test]
+    fn a_live_run_token_makes_the_connection_that_run() {
+        let auth = RunAuth::new("run-1", "token-1").to_auth();
+        let principal = local_principal(Some(&auth), |session, token| {
+            assert_eq!((session, token), ("run-1", "token-1"));
+            Ok(Some(identity()))
+        })
+        .expect("a live run's token is accepted");
+        assert_eq!(principal, crate::permission::tests::run_principal());
+    }
+
+    #[test]
+    fn a_token_that_matches_no_live_run_is_refused_not_downgraded() {
+        let auth = RunAuth::new("run-1", "stale").to_auth();
+        let refused = local_principal(Some(&auth), |_, _| Ok(None)).unwrap_err();
+        assert_eq!(refused.code, codes::AUTH_RUN_TOKEN_INVALID);
+        assert!(refused.message.contains("run-1"), "{}", refused.message);
+        assert!(
+            !refused.message.contains("stale"),
+            "the token is never echoed"
+        );
+    }
+
+    #[test]
+    fn an_ended_run_is_told_to_use_the_owners_own_terminal() {
+        let auth = RunAuth::new("run-1", "token-of-an-ended-run").to_auth();
+        let refused = local_principal(Some(&auth), |_, _| Ok(None)).unwrap_err();
+        assert!(
+            refused.message.contains("the run has ended"),
+            "{}",
+            refused.message
+        );
+        assert!(
+            refused.message.contains("owner's own terminal"),
+            "the refusal says what to do instead: {}",
+            refused.message
+        );
+        assert!(
+            !refused.message.to_lowercase().contains("invalid token"),
+            "{}",
+            refused.message
+        );
+    }
 
     fn rejection_code(frame: Option<Frame>) -> Option<String> {
         match frame {

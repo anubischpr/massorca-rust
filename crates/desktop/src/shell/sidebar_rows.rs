@@ -5,6 +5,7 @@ use super::Shell;
 use super::change;
 use super::project_mark::decoded_image;
 use super::rail::agent_kind;
+use super::session_tooltip::row_tooltip_lines;
 use crate::model::project_icon::ProjectGlyph;
 use crate::model::shell::{Agent, AgentState, HostReach};
 use crate::model::sidebar::{HOST_INDENT, NavKind, NavRow, TreeRow, session_indent};
@@ -137,9 +138,7 @@ pub(super) fn tree_row(
             host,
         } => {
             let mut row = session_row(id, title, *agent, *state, *depth, *selected);
-            if let Some(tooltip) = tooltip {
-                row = row.tooltip(tooltip.clone());
-            }
+            row = row.tooltip_lines(row_tooltip_lines(tooltip));
             if *dimmed {
                 row = row.dimmed(true);
             }
