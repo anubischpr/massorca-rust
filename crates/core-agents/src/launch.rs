@@ -1010,9 +1010,40 @@ mod tests {
         assert!(!plan.args.iter().any(|arg| arg == "--append-system-prompt"));
 
         // A kind without a channel gets no text.
-        let mut codex = Fixture::new(built_in("codex"));
-        codex.instructions = Some("be brief".to_owned());
-        assert!(!codex.first(None).args.iter().any(|arg| arg == "be brief"));
+        let mut antigravity = Fixture::new(built_in("antigravity"));
+        antigravity.instructions = Some("be brief".to_owned());
+        assert!(
+            !antigravity
+                .first(None)
+                .args
+                .iter()
+                .any(|arg| arg.contains("be brief"))
+        );
+    }
+
+    #[test]
+    fn codex_gets_the_text_as_developer_instructions_beside_the_callers_own_settings() {
+        let mut fixture = Fixture::new(built_in("codex"));
+        fixture.instructions = Some("be brief".to_owned());
+        fixture.caller_args = ["-c", "model_reasoning_effort=high"].map(str::to_owned).to_vec();
+        let plan = fixture.first(Some("go"));
+        let settings: Vec<&str> = plan
+            .args
+            .windows(2)
+            .filter(|pair| pair[0] == "-c")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert!(
+            settings.contains(&"developer_instructions=\"be brief\""),
+            "{:?}",
+            plan.args
+        );
+        assert!(
+            settings.contains(&"model_reasoning_effort=high"),
+            "{:?}",
+            plan.args
+        );
+        assert_eq!(plan.args.last().map(String::as_str), Some("go"));
     }
 
     #[test]

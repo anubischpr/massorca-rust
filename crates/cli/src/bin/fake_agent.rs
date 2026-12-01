@@ -230,7 +230,8 @@ struct Arguments {
     /// `--model <ID>` and `--effort <LEVEL>`, the flags a kind declares for a session's model and effort (decision 0094).
     model: Option<String>,
     effort: Option<String>,
-    /// `--instructions <TEXT>`, the channel a test kind declares for MassOrca's per-launch instructions (decision 0161).
+    /// `--instructions <TEXT>` or codex's `-c developer_instructions="<TEXT>"`, the channels a test kind declares for
+    /// MassOrca's per-launch instructions (decisions 0161, 0192).
     instructions: Option<String>,
     /// `--settings <TEXT>`, the settings object a kind declares for fast mode (decision 0165), read as JSON.
     settings: Option<String>,
@@ -242,6 +243,9 @@ const QUERY_PREFIX: &str = "--query=";
 
 /// The `-c` setting codex reads the reasoning effort from (decision 0094).
 const REASONING_EFFORT_CONFIG: &str = "model_reasoning_effort=";
+/// The `-c` setting codex reads MassOrca's instructions from, as a quoted TOML string (decision 0192); read like
+/// `--instructions`.
+const DEVELOPER_INSTRUCTIONS_CONFIG: &str = "developer_instructions=";
 
 impl Arguments {
     fn parse(mut args: impl Iterator<Item = String>) -> Self {
@@ -263,12 +267,15 @@ impl Arguments {
                 // Codex's spellings of the model and the effort (decision 0094); other `-c` settings pass unread.
                 "-m" if words.is_empty() => parsed.model = args.next(),
                 "-c" if words.is_empty() => {
-                    if let Some(level) = args.next().and_then(|setting| {
-                        setting
-                            .strip_prefix(REASONING_EFFORT_CONFIG)
-                            .map(str::to_owned)
-                    }) {
-                        parsed.effort = Some(level);
+                    let setting = args.next().unwrap_or_default();
+                    if let Some(level) = setting.strip_prefix(REASONING_EFFORT_CONFIG) {
+                        parsed.effort = Some(level.to_owned());
+                    } else if let Some(text) = setting
+                        .strip_prefix(DEVELOPER_INSTRUCTIONS_CONFIG)
+                        .and_then(|value| value.strip_prefix('"'))
+                        .and_then(|value| value.strip_suffix('"'))
+                    {
+                        parsed.instructions = Some(text.to_owned());
                     }
                 }
                 text if words.is_empty() && text.starts_with(QUERY_PREFIX) => {
@@ -886,6 +893,7 @@ fn help() -> ExitCode {
   --session-id <ID>
   --resume <ID>
   --mode <ID>
+  -c, --config <KEY=VALUE>
 ",
     );
     if env::var_os(HELP_WITHOUT_INSTRUCTIONS_ENV).is_none_or(|value| value != "1") {

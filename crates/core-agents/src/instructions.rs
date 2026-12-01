@@ -113,8 +113,8 @@ pub(crate) fn withheld(run_dir: &Path) -> Option<String> {
         .filter(|note| !note.is_empty())
 }
 
-/// The instruction text. One line, without quotes, `<`, `>`, `|`, `&`, `%` or `^`, so a Windows `.cmd` shim passes it
-/// as one argument unchanged. It names the commands the CLI takes, and leaves the agent's own subagents allowed.
+/// The instruction text. One line, without quotes, `\`, `<`, `>`, `|`, `&`, `%` or `^`, so a Windows `.cmd` shim passes
+/// it as one argument unchanged and Codex's quoted TOML string (`developer_instructions="..."`) holds it as is. It names the commands the CLI takes, and leaves the agent's own subagents allowed.
 pub const DELEGATION_INSTRUCTIONS: &str = "MassOrca. The massorca command is on your PATH: massorca agent-context \
 lists every command it takes, and the massorca skill says how to use them. When the person asks for a child session, \
 a delegated session, or work in its own session or worktree, use massorca agent delegate \
@@ -137,7 +137,7 @@ mod tests {
             DELEGATION_INSTRUCTIONS.len()
         );
         assert!(!DELEGATION_INSTRUCTIONS.contains("  "));
-        for forbidden in ['\n', '\r', '"', '\'', '<', '>', '|', '&', '%', '^'] {
+        for forbidden in ['\n', '\r', '"', '\'', '\\', '<', '>', '|', '&', '%', '^'] {
             assert!(
                 !DELEGATION_INSTRUCTIONS.contains(forbidden),
                 "{forbidden:?} in the instructions"

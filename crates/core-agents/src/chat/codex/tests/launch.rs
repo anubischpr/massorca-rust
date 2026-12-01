@@ -48,6 +48,31 @@ fn the_launch_plan_becomes_app_server_with_its_overrides_and_the_threads_setting
 }
 
 #[test]
+fn the_developer_instructions_reach_the_app_server_beside_the_effort() {
+    let mut adapter = CodexAdapter::new();
+    let args = adapter.launch_args(
+        [
+            "-c",
+            "developer_instructions=\"be brief\"",
+            "-c",
+            "model_reasoning_effort=high",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    );
+    assert_eq!(
+        args,
+        [
+            "app-server",
+            "-c",
+            "developer_instructions=\"be brief\"",
+            "-c",
+            "model_reasoning_effort=high"
+        ]
+    );
+}
+
+#[test]
 fn the_bypass_and_auto_review_modes_are_the_threads_policy_and_no_mode_asks() {
     let mut adapter = CodexAdapter::new();
     adapter.launch_args(Vec::new());

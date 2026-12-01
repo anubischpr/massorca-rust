@@ -10,6 +10,10 @@
   "resume": ["resume", "{ref}"],
   "fork": ["fork", "{ref}"],
   "chat": { "adapter": "codex-app-server", "min_version": "0.172.0", "max_major": 0 },
+  "instructions": {
+    "args": ["-c", "developer_instructions=\"{text}\""],
+    "supported_when": { "args": ["--help"], "contains": "--config" }
+  },
   "usage_refresh": {
     "args": ["-c", "approval_policy=never", "-c", "features.plugins=false", "-s", "read-only", "-a", "never", "app-server"],
     "input": [
