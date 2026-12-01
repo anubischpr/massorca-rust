@@ -395,7 +395,7 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   message and `data` name the run's workspace and project, so the agent uses one of those or
   asks the owner. A run never changes the vault, devices, settings, extensions or accounts
   (`secret request` still works), never asks for a bypass mode, types only into agent runs'
-  terminals, and sees only its own `secret requests`. Its `agent start --env` sets only the
+  terminals, and sees only its own `secret requests`. Its `agent list`, `agent watch`, `workspace list` and `project list` show only what its scope permits: in a project, that project's sessions, workspaces and unregistered worktrees and the project itself; in a conversation or team folder, its own workspace's sessions and workspace, and no project. `agent tree` is refused for a run whose tree is rooted outside its scope, and omits the children outside it. Its `agent start --env` sets only the
   variables the kind lists in `run_env` (none for the built-in kinds), and never a home,
   credential, vendor endpoint, config or `MASSORCA_*` variable, nor any variable an agent kind
   declares (`request.invalid_params`, naming the allowed names). A run never makes a team
