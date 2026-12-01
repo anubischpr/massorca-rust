@@ -1602,3 +1602,19 @@ fn session_metadata_is_flat_on_the_wire() {
     }
     assert_wire(&session, &expected);
 }
+
+#[test]
+fn sign_in_is_a_snake_case_string_and_a_newer_value_decodes_as_unknown() {
+    assert_eq!(
+        serde_json::to_value(agents::SignIn::AccountsPlanned).unwrap(),
+        serde_json::json!("accounts_planned")
+    );
+    assert_eq!(
+        serde_json::from_value::<agents::SignIn>(serde_json::json!("own")).unwrap(),
+        agents::SignIn::Own
+    );
+    assert_eq!(
+        serde_json::from_value::<agents::SignIn>(serde_json::json!("sso_later")).unwrap(),
+        agents::SignIn::Unknown
+    );
+}

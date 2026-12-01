@@ -742,6 +742,23 @@ mod tests {
     }
 
     #[test]
+    fn bundled_kinds_declare_how_they_sign_in() {
+        use massorca_protocol::methods::agents::SignIn;
+
+        let sign_in = |id: &str| {
+            built_ins()
+                .into_iter()
+                .find(|kind| kind.id == id)
+                .unwrap_or_else(|| panic!("{id} is bundled"))
+                .sign_in
+        };
+        assert_eq!(sign_in("claude"), Some(SignIn::Accounts));
+        assert_eq!(sign_in("codex"), Some(SignIn::Accounts));
+        assert_eq!(sign_in("gentle-shell"), Some(SignIn::Own));
+        assert_eq!(sign_in("antigravity"), Some(SignIn::AccountsPlanned));
+    }
+
+    #[test]
     fn built_in_permission_modes_match_decision_0083() {
         let kinds = built_ins();
         let claude = &kinds[0];

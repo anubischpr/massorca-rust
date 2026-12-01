@@ -248,6 +248,20 @@ pub struct KindCredentials {
     pub imported: bool,
 }
 
+/// How a kind signs in, as its declaration states it (decision 0056, amendment). `accounts`: the account flow MassOrca
+/// runs, such as Claude and Codex. `own`: the kind signs in with its own configuration, so there is nothing to add, such
+/// as Gentle Shell. `accounts_planned`: the product has accounts that MassOrca has not built yet, such as Antigravity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignIn {
+    Accounts,
+    Own,
+    AccountsPlanned,
+    /// A value from a newer peer that this build does not know; never sent by this build.
+    #[serde(other)]
+    Unknown,
+}
+
 /// One declared agent kind, as `agent.kinds` lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "AgentKindWire")]
