@@ -798,7 +798,7 @@ async fn delegate(
 
 /// A session's delegation tree: its root and the root's children (0055).
 async fn tree(ctx: RequestCtx, params: AgentSessionRef) -> Result<AgentTree, ErrorBody> {
-    let tree = on_agents(&ctx, move |agents| agents.tree(&params.session)).await?;
+    let tree = on_agents(&ctx, move |agents| session_tree(agents, &params.session)).await?;
     Ok(AgentTree {
         root: for_caller(&ctx, tree.root),
         children: tree
@@ -808,6 +808,26 @@ async fn tree(ctx: RequestCtx, params: AgentSessionRef) -> Result<AgentTree, Err
             .collect(),
     })
 }
+
+/// The delegation tree of `session` as the caller may read it (decision 0191, G-d). A run whose tree is rooted outside its
+/// scope is refused, not cut down: the root is an ancestor's, and the answer must not name it. Children outside its
+/// scope are left out.
+pub(crate) fn session_tree(agents: &Agents, session: &str) -> Result<AgentTree, AgentError> {
+    let tree = agents.tree(session)?;
+    let Some(run) = agents.caller() else {
+        return Ok(tree);
+    };
+    if agents.visible_to_caller(vec![tree.root.clone()])?.is_empty() {
+        return Err(run.refusal("reading an agent tree", None));
+    }
+    Ok(AgentTree {
+        root: tree.root,
+        children: agents.visible_to_caller(tree.children)?,
+    })
+}
+
+#[cfg(test)]
+mod scope_tests;
 
 /// Brings a finished child back into its parent (0055). The parent workspace's git mutation lock is held for the whole
 /// call, so no git command of a client interleaves with the clean check and the merge.

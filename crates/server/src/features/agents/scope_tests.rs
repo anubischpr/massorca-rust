@@ -1,0 +1,162 @@
+//! What an agent run reads of the sessions (decision 0191, G-d). Each test drives the function the handler calls, on a
+//! real store-backed service, so removing the scope line from that function fails the test.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use massorca_core_agents::{Agents, AgentsConfig, BuiltInPackages, RunIdentity, SearchEnv, VendorSearch};
+use massorca_core_git::Git;
+use massorca_core_store::{
+    AgentSessionRow, ProjectKind, ProjectRow, RunMode, Store, WorkspaceKind, WorkspaceRow, WorkspaceState,
+    now_ms,
+};
+use massorca_core_terminal::shell::EnvSnapshot;
+use massorca_core_terminal::{ManagerConfig, TerminalManager};
+use massorca_core_workspace::Workspaces;
+use massorca_protocol::codes;
+use massorca_protocol::methods::agents::AgentSession;
+
+use super::session_tree;
+
+/// Projects `proj-1` (workspaces `ws-1`, `ws-2`) and `proj-2` (workspace `ws-3`). Session `s-1` in `ws-1` is the root;
+/// `s-2` (in `ws-2`) and `s-3` (in `ws-1`) are its children; `s-5` (in `ws-3`) is another child of it.
+struct Fixture {
+    agents: Agents,
+    _profile: tempfile::TempDir,
+}
+
+fn fixture() -> Fixture {
+    let store = Store::open_in_memory().unwrap();
+    for project in ["proj-1", "proj-2"] {
+        store
+            .insert_project(&ProjectRow {
+                id: project.to_owned(),
+                kind: ProjectKind::Folder,
+                path: format!("/p/{project}"),
+                path_key: format!("/p/{project}"),
+                name: project.to_owned(),
+                workspaces_root: format!("/p/{project}-ws"),
+                added_at: now_ms(),
+                base_ref: None,
+                icon: None,
+            })
+            .unwrap();
+    }
+    for (workspace, project) in [("ws-1", "proj-1"), ("ws-2", "proj-1"), ("ws-3", "proj-2")] {
+        store
+            .insert_workspace(&WorkspaceRow {
+                in_place: false,
+                id: workspace.to_owned(),
+                project_id: project.to_owned(),
+                kind: WorkspaceKind::Folder,
+                name: workspace.to_owned(),
+                path: format!("/w/{workspace}"),
+                path_key: format!("/w/{workspace}"),
+                branch: None,
+                base_ref: None,
+                created_branch: false,
+                state: WorkspaceState::Ready,
+                request_id: None,
+                created_at: now_ms(),
+                comment: None,
+                name_generated: false,
+            })
+            .unwrap();
+    }
+    for (id, workspace, parent, created) in [
+        ("s-1", "ws-1", None, 1),
+        ("s-2", "ws-2", Some("s-1"), 2),
+        ("s-3", "ws-1", Some("s-1"), 3),
+        ("s-5", "ws-3", Some("s-1"), 4),
+    ] {
+        store
+            .insert_agent_session(&AgentSessionRow {
+                id: id.to_owned(),
+                kind: "claude".to_owned(),
+                workspace_id: workspace.to_owned(),
+                parent_id: parent.map(str::to_owned),
+                title: None,
+                read_only: false,
+                agent_ref: None,
+                terminal_id: None,
+                request_id: None,
+                created_at: created,
+                exit: None,
+                activity: None,
+                result: None,
+                brought_back_at: None,
+                holds_secrets: false,
+                mode: RunMode::default(),
+                pending_permission_mode: None,
+                retained: false,
+                released_at: None,
+            })
+            .unwrap();
+    }
+    let profile = tempfile::tempdir().unwrap();
+    let workspaces = Arc::new(Workspaces::new(
+        store.clone(),
+        Git::with_binary("git"),
+        profile.path().join("workspaces"),
+    ));
+    let agents = Agents::new(AgentsConfig {
+        store,
+        terminals: TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test")),
+        workspaces,
+        profile_dir: profile.path().to_path_buf(),
+        massorca_bin: PathBuf::from("massorca"),
+        conversations_default: profile.path().join("Conversations"),
+        env_provider: None,
+        kind_packages: Arc::new(BuiltInPackages),
+        vendor_env: None,
+        vendor_search: VendorSearch::fixed(SearchEnv::current()),
+        kind_settings: None,
+    });
+    Fixture {
+        agents,
+        _profile: profile,
+    }
+}
+
+/// The owner's service, as seen by a run of `session` in `workspace` of `project`.
+fn as_run(fixture: &Fixture, session: &str, workspace: &str, project: &str, workspace_only: bool) -> Agents {
+    fixture.agents.for_caller(Some(Arc::new(RunIdentity {
+        session: session.to_owned(),
+        workspace: workspace.to_owned(),
+        project: project.to_owned(),
+        workspace_only,
+    })))
+}
+
+fn sorted_ids(sessions: &[AgentSession]) -> Vec<&str> {
+    let mut ids: Vec<&str> = sessions.iter().map(|session| session.id.as_str()).collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn a_workspace_only_run_cannot_read_a_tree_whose_root_lies_outside_its_scope() {
+    let fixture = fixture();
+    // S-2 in ws-2 is a child of s-1 in ws-1, which a conversation run may not see.
+    let run = as_run(&fixture, "s-2", "ws-2", "proj-1", true);
+    let error = session_tree(&run, "s-2").unwrap_err();
+    assert_eq!(error.code, codes::PERMISSION_RUN_SCOPE);
+}
+
+#[test]
+fn a_project_run_reads_only_the_children_of_its_root_that_lie_in_its_scope() {
+    let fixture = fixture();
+    let run = as_run(&fixture, "s-1", "ws-1", "proj-1", false);
+    let tree = session_tree(&run, "s-1").unwrap();
+    assert_eq!(tree.root.id, "s-1");
+    // s-5 is a child of s-1 in proj-2, outside the run's project.
+    assert_eq!(sorted_ids(&tree.children), vec!["s-2", "s-3"]);
+}
+
+#[test]
+fn the_owner_reads_the_whole_tree() {
+    let fixture = fixture();
+    let tree = session_tree(&fixture.agents, "s-2").unwrap();
+    assert_eq!(tree.root.id, "s-1");
+    assert_eq!(sorted_ids(&tree.children), vec!["s-2", "s-3", "s-5"]);
+}
