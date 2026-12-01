@@ -8,6 +8,8 @@ pub mod ssh;
 pub mod ssh_askpass;
 pub mod ssh_failure;
 pub mod ssh_program;
+pub mod ssh_prompt;
+pub mod ssh_prompt_broker;
 pub mod ssh_version;
 pub mod tailscale;
 
