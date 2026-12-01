@@ -112,6 +112,9 @@ pub const GIT_REBASE_BASE: &str = "git-rebase-base/1";
 pub const HOSTED_REVIEW: &str = "hosted-review/1";
 /// `hosted_review.provider_status`: the sign-in status of the host's `gh` and `glab`, read-only (decision 0188).
 pub const HOSTED_REVIEW_STATUS: &str = "hosted-review-status/1";
+/// `hosted_review.rate_limit` and the last known mark on `hosted_review.for_branch`: the host's `gh` request budget and
+/// the pause after a rate-limit refusal (decision 0189).
+pub const HOSTED_REVIEW_PACING: &str = "hosted-review-pacing/1";
 /// The secret vault (`secret.*`, decision 0071).
 pub const SECRETS: &str = "secrets/1";
 /// Bot Teams methods (`team.*`, `task.*`) and the `team.changed` and `task.changed` topics (decision 0072).
