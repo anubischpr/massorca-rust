@@ -4,7 +4,7 @@
 
 A 32 px circular meter that shows one agent provider's usage, with the provider's mark inside it. On desktop it sits in the Activity rail and opens a usage popover. On Android it sits on the host card as a read-only meter.
 
-Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104, A106 (2026-11-29), A114, A116, A118, A119 (2026-11-30).
+Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104, A106 (2026-11-29), A114, A116, A118, A119, A120 (2026-11-30).
 
 ## Anatomy
 
@@ -152,7 +152,7 @@ Where the colours come from: the ring knows its account's kind id (`AccountUsage
 
 **Declared colours near the state colours.** Claude's orange sits near an amber warning and Gentle Shell's pink near the red limit. Declared colours are kept because they are the brand, so the state never relies on hue alone:
 - **Warning** (20 percent or less left): the arc and the bar keep the agent's colour. The warning shows as the warning dot on the ring (`usage.ring.warn`, `size.indicator.dot`). In the popover, the trailing "18% left" turns `status.warning.fg` and is preceded by a triangle-alert glyph at 12 px (`size.icon.xs`), `space.1` before the text. Neither the arc nor the bar turns amber any more, so an orange brand can never read as a warning, and the warning never depends on telling orange from amber.
-- **Limit** (5 percent or less left): the arc and the bar turn `usage.ring.limit`, and the limit dot shows. In the popover, the trailing text turns `status.danger.fg` and is preceded by an octagon-alert glyph at 12 px. At 0 left the ring is the empty track with the limit dot, and the popover reads "Limit reached" (A106).
+- **Limit** (5 percent or less left): the arc and the bar turn `usage.ring.limit`, and the limit dot shows. In the popover, the trailing text turns `status.danger.fg` and, from 5 down to 1 percent left, is preceded by an octagon-alert glyph at 12 px; "Limit reached" at 0 left has no glyph (A120 clarification). At 0 left the ring is the empty track with the limit dot, and the popover reads "Limit reached" (A106).
 - **For people who do not tell hues apart**, the cues are shapes and words, not colour. A dot on the ring means "look at this", and the popover glyph names which state it is (triangle for warning, octagon for limit). A limit arc is also at most 5 percent long. The ring's accessible name carries the number. The dot is enough on the ring, because the popover and the name carry the level, so the arc does not change pattern. Every dot (warning, limit, danger) gets a 1.5 px outline in `surface.frame`, drawn as a slightly larger circle under it, so a red dot reads on a pink mark such as Gentle Shell's rose and an amber dot reads on an orange mark.
 
 **Bars:** the popover bars take the same colour as the ring, with the same warning and limit rules. Extras never take it: they stay `text.secondary`, as before.
@@ -167,6 +167,45 @@ Where the colours come from: the ring knows its account's kind id (`AccountUsage
 **Tokens:** `usage.ring.1` to `usage.ring.6` stay as the fallback palette. `usage.ring.warn` becomes the warning dot only, and `usage.ring.limit` stays the limit arc, bar and dot. `usage.ring.track` is unchanged. No per-agent token is added: the colour comes from the package.
 
 Artboard: `sh-usage-popover`, case "Agent colours" first in each theme. Every agent case uses its own colour, and Gemini and Cursor show the fallback.
+
+## Usage across hosts (A120, 2026-11-30)
+
+The rail shows the usage of this computer and of every connected host. An account that is the same on two hosts shows once. In server mode the server sends its usage rows to the local client, which draws them like its own.
+
+**Which hosts feed the rail.**
+- This computer, plus every paired host that is connected. It is not limited to the host selected in the sidebar: usage belongs to the account, not to the place being looked at.
+- A paired host that is unreachable keeps its rings with the Disconnected host state (arc and bars in `text.tertiary`, name ending "last known 5 min ago") while its last values are within the ACC-15 cache limit (30 min, 24 h for rate-limited data). Past that its rings go away. A host that is unpaired or removed contributes nothing.
+- A host's rows come from that host's `usage.list`. The desktop merges nothing it cannot prove.
+
+**The same account on two hosts is one ring.** The service gives each usage row a stable identity, the same on every host for the same vendor account, with no email or vendor id readable in it. Rows with the same identity are one ring.
+- What it shows: the freshest good reading among those hosts. A good reading is a successful read with windows, or a tokens-only read. If no host has a good reading within the cache limit, the ring follows Error (A103), using the newest last good value from any host. A failed or signed-out read on one host does not override a good reading from another; it shows only on the usage page.
+- Where it lives and where it was read: a merged ring has a caption under the header, "Used on This computer and build-01. Read on build-01.", in `caption` `text.tertiary` (it may wrap to two lines). The footer keeps "Checked 1 min ago", the age of that reading, so the footer never grows. An account only on another host has no caption, because its title already names the host (below).
+- Refresh usage asks every connected host that has the account to read it again; the freshest good reading wins.
+- The ring's name adds nothing for a merged account: "Claude usage 38 percent left, resets in 2 days".
+
+**Different accounts are separate rings.** Two rows with different identities are two rings, even of the same agent, with the same agent colour (A119).
+- An account that is only on another host carries the host in its popover title ("Claude usage, build-01") and in its name ("Claude usage on build-01, 38 percent left, resets in 2 days"). The ring itself gets no badge: the rail stays a row of marks and arcs, and the popover tells.
+- Two different accounts of the same agent on this computer are told apart by the account's label as the account list shows it (D-AC-01): "Claude usage, Work". If two rings would read the same, the host and then the label are both used: "Claude usage, build-01, Work".
+- No email appears in a title, name or tooltip unless the account list (D-AC-01) already shows that email as the account's label.
+- Order: rings are grouped by agent, in the order of first use (the same order slot colours use). Within an agent come accounts present on this computer first (merged or not), then accounts only on other hosts, by host name A to Z, then by label.
+
+**Host-level rows** (reserved account id `host`: Gentle Shell through its gateway, Antigravity through its CLI) are per host by nature. They merge by the same identity rule only when the service proves the key or sign-in is the same, by giving both rows the same identity. Otherwise there is one ring per host, and the one on another host carries the host as above ("Gentle Shell usage, build-01"). The one on this computer carries no label.
+
+**Overflow.** The usage rings sit in the rail's bottom group, between the theme toggle and Settings. As many rings show as fit, at least two; at the minimum window height that is four. The rest go behind one more rail button, the overflow ring:
+- It is a 32 px `usage.ring.track` circle with the count "+3" centred in `caption` tabular `text.secondary`. It has no arc.
+- It shows the warning or limit dot when any hidden ring has one, the worst one winning, so a hidden limit is never silent.
+- Which rings are hidden follows the order above. A ring never jumps ahead because it reached a threshold, so the rail does not reshuffle.
+- Hover or click opens the overflow popover (`layout.popover.width.sm`), one 32 px row per hidden ring: the 16 px mark, the title without "usage" ("Codex, build-01") in `body-sm` `text.primary`, and at the trailing edge the most used window's "38% left" in `body-strong` tabular, with the warning or limit glyph and colour as in A119. A tokens-only ring shows its token count instead.
+- A row opens that ring's own popover in place, with a back button (chevron-left, "Back") at the start of its header. Esc goes back, then closes. The footer link "Open usage page" stays.
+- The overflow ring's name: "3 more usage rings", plus ", one at its limit" or ", one in warning" when a dot shows.
+
+**Usage page (D-AC-06).** The page lists accounts per host: This computer first, then connected hosts A to Z, then unreachable hosts with their last values.
+- A merged account has one full card, under the first host section it appears in (This computer first). The card holds its bars, a line "Also on build-01", and one compact per-host line for each host: the host name, then "Checked 1 min ago", or that host's own failure ("Signed out", "Could not read usage") in `caption` `text.secondary`.
+- The other host's section has a one-line reference instead of a second card: the 16 px mark, "Claude, same account as on This computer", in `body-sm` `text.secondary`, which scrolls to the card.
+
+**Limit glyph (A119, clarified).** The octagon-alert goes before "N% left" from 5 down to 1 percent left. "Limit reached" (0 left) has no glyph: the danger colour and the word carry it, as in the approved frames.
+
+Artboard: `sh-usage-hosts`.
 
 ## Behaviour
 
