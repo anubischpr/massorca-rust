@@ -6,6 +6,8 @@ pub(super) mod commands;
 mod messages;
 mod run_scope;
 
+use run_scope::{require_run_bind, terminal_place};
+
 use massorca_core_store::{
     OrchestrationChange, OrchestrationOutcome, OrchestrationRequestRow, OrchestrationResetScope,
     OrchestrationRunRow, OrchestrationTaskRow, Store, new_id, now_ms,
@@ -343,7 +345,18 @@ async fn run_create(ctx: RequestCtx, params: RunCreateParams) -> Result<RunMutat
     let hash = params_hash(&json!({ "title": title }));
     let method = orchestration::RUN_CREATE;
     let (looked, looked_hash) = (request.clone(), hash.clone());
+    let (principal, terminals) = (ctx.principal.clone(), ctx.state.terminals.clone());
+    let named = optional_text(params.terminal.clone());
     let first = blocking(&ctx, move |store, _agents| {
+        // An agent run's binding is checked before a replay answers (decision 0194, S1).
+        require_run_bind(
+            &principal,
+            store,
+            |terminal| terminal_place(store, &terminals, terminal),
+            method,
+            None,
+            named.as_deref(),
+        )?;
         let Some(receipt) = earlier(store, &looked, method, &looked_hash)? else {
             return Ok(None);
         };
@@ -378,7 +391,21 @@ async fn run_use(ctx: RequestCtx, params: RunUseParams) -> Result<RunMutation, E
     let hash = params_hash(&json!({ "run": params.run, "terminal": terminal }));
     let method = orchestration::RUN_USE;
     let (looked, looked_hash) = (request.clone(), hash.clone());
+    let (principal, terminals) = (ctx.principal.clone(), ctx.state.terminals.clone());
+    let (named_run, named_terminal) = (params.run.clone(), terminal.clone());
     let first = blocking(&ctx, move |store, _agents| {
+        // An agent run's binding is checked before a replay answers (decision 0194, S1).
+        if principal.run().is_some() {
+            let target = stored_run(store, &named_run)?.id;
+            require_run_bind(
+                &principal,
+                store,
+                |place| terminal_place(store, &terminals, place),
+                method,
+                Some(&target),
+                Some(&named_terminal),
+            )?;
+        }
         let Some(receipt) = earlier(store, &looked, method, &looked_hash)? else {
             return Ok(None);
         };
