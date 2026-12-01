@@ -138,7 +138,7 @@ fn open_page(cx: &mut TestAppContext) -> (Rig, &mut VisualTestContext, Marketpla
 }
 
 /// The package as the service lists it once installed, on or off.
-fn installed_package(enabled: bool) -> ExtensionItem {
+pub(super) fn installed_package(enabled: bool) -> ExtensionItem {
     let mut item = catalogue_package();
     item.state = if enabled {
         ExtensionState::Enabled
@@ -807,7 +807,7 @@ fn a_cli_that_was_not_removed_is_said_under_the_item(cx: &mut TestAppContext) {
 }
 
 /// A built-in agent's package as the catalogue lists it: it names the agent kind it provides.
-fn agent_package(kind: &str, state: ExtensionState) -> ExtensionItem {
+pub(super) fn agent_package(kind: &str, state: ExtensionState) -> ExtensionItem {
     let mut item = catalogue_package();
     item.id = format!("massorca.{kind}");
     item.publisher = "massorca".to_owned();
@@ -821,7 +821,7 @@ fn agent_package(kind: &str, state: ExtensionState) -> ExtensionItem {
 }
 
 /// A built-in agent's package once installed, on or off.
-fn installed_agent(kind: &str, enabled: bool) -> ExtensionItem {
+pub(super) fn installed_agent(kind: &str, enabled: bool) -> ExtensionItem {
     let mut item = agent_package(
         kind,
         if enabled {
