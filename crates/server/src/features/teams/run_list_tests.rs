@@ -1,6 +1,6 @@
 //! What an agent run reads of Bot Teams (decision 0191, G-d), through the functions the handlers call with the request's
-//! agents handle, which carries the caller: `team.list`, `team.show`, `task.list`, `team.board` and
-//! `team.project_list`.
+//! agents handle, which carries the caller: `team.list`, `team.show`, `task.list`, `team.board`, `team.project_list`,
+//! and the reads of a team's own records (bots, memory, room, routines, delegations).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -11,7 +11,12 @@ use massorca_core_store::{AgentSessionRow, RunMode, TeamProjectRow, new_id, now_
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::codes;
 use massorca_protocol::methods::tasks::TaskListParams;
-use massorca_protocol::methods::teams::{BoardParams, TeamRef};
+use massorca_protocol::methods::team_room::{
+    TeamRoomListParams, TeamRoomMentionsParams, TeamRoomResolveParams,
+};
+use massorca_protocol::methods::teams::{
+    BoardParams, RoutineRunsParams, TeamMemoryListParams, TeamRef,
+};
 
 use super::scope_tests::{board, task};
 use super::*;
@@ -320,6 +325,142 @@ fn a_coordinator_reads_its_own_teams_tasks_and_projects_and_no_other_teams() {
     assert!(!task_ids(&store, &callers.owner, None).is_empty());
     assert!(task_ids(&store, &callers.owner, None).contains(&other_team));
 }
+
+/// A read of a team's own records over a fresh `board()` store: refused for a run of a project no place of team a lies
+/// in, and never refused by scope for the owner or a run with a team a place in its scope.
+macro_rules! team_read_test {
+    ($name:ident, |$store:ident, $agents:ident, $root:ident| $body:expr) => {
+        #[test]
+        fn $name() {
+            let $store = board();
+            let $root = tempfile::tempdir().unwrap();
+            let callers = Callers::new(&$store, $root.path());
+            let _ = $root.path();
+            assert_eq!(
+                {
+                    let $agents = callers.stranger();
+                    $body.unwrap_err().code
+                },
+                codes::PERMISSION_RUN_SCOPE
+            );
+            for $agents in [
+                callers.owner.clone(),
+                callers.app_run(),
+                callers.folder_run(),
+            ] {
+                if let Err(error) = $body {
+                    assert_ne!(error.code, codes::PERMISSION_RUN_SCOPE, "{}", error.message);
+                }
+            }
+        }
+    };
+}
+
+team_read_test!(
+    team_bot_list_is_scoped_to_the_runs_teams,
+    |store, agents, root| {
+        bot::list_bots(
+            &store,
+            &agents,
+            &TeamRef {
+                team: "a".to_owned(),
+            },
+        )
+    }
+);
+
+team_read_test!(
+    team_memory_list_is_scoped_to_the_runs_teams,
+    |store, agents, root| {
+        memory::list_lines(
+            &store,
+            &agents,
+            &TeamMemoryListParams {
+                team: "a".to_owned(),
+                bot: None,
+            },
+        )
+    }
+);
+
+team_read_test!(
+    team_room_list_is_scoped_to_the_runs_teams,
+    |store, agents, root| {
+        room::room_list(
+            &store,
+            &agents,
+            &TeamRoomListParams {
+                team: "a".to_owned(),
+                limit: None,
+            },
+        )
+    }
+);
+
+team_read_test!(
+    team_room_mentions_is_scoped_to_the_runs_teams,
+    |store, agents, root| {
+        room_mention::mentions_of(
+            &store,
+            &agents,
+            &workspaces_over(&store, root.path()),
+            &TeamRoomMentionsParams {
+                team: "a".to_owned(),
+                query: String::new(),
+                limit: None,
+            },
+        )
+    }
+);
+
+team_read_test!(
+    team_room_resolve_is_scoped_to_the_runs_teams,
+    |store, agents, root| {
+        room_mention::resolved_line(
+            &store,
+            &agents,
+            &workspaces_over(&store, root.path()),
+            &TeamRoomResolveParams {
+                team: "a".to_owned(),
+                text: "hello".to_owned(),
+            },
+        )
+    }
+);
+
+team_read_test!(
+    team_routine_list_is_scoped_to_the_runs_teams,
+    |store, agents, root| {
+        routines::list_routines(
+            &store,
+            &agents,
+            &TeamRef {
+                team: "a".to_owned(),
+            },
+            &routines::HostZone::read(),
+        )
+    }
+);
+
+team_read_test!(
+    team_routine_runs_is_scoped_to_the_runs_teams,
+    |store, agents, root| {
+        routines::list_routine_runs(
+            &store,
+            &agents,
+            &RoutineRunsParams {
+                team: "a".to_owned(),
+                routine: "none".to_owned(),
+                limit: None,
+            },
+        )
+    }
+);
+
+team_read_test!(
+    team_delegation_list_is_scoped_to_the_runs_teams,
+    |store, agents, root| { team_delegate::delegation_list(&store, &agents, "a") }
+);
 
 /// N2: a workspace the store no longer has is out of every scope, even for a workspace-only run whose own workspace id
 /// it is: a folder place and a started task's workspace both fail closed.

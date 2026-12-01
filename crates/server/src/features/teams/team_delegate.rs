@@ -437,12 +437,14 @@ fn delegation_tree(
 }
 
 /// Every delegated child of the team, with the task that delegated it, the team's tasks in creation order.
-fn delegation_list(
+/// `team.delegation_list` for the caller of `agents`: a run reads only a team with a place in its scope (decision 0191,
+/// G-d).
+pub(super) fn delegation_list(
     store: &Store,
     agents: &Agents,
     selector: &str,
 ) -> Result<DelegationList, ErrorBody> {
-    let team = selectors::team(store, selector)?;
+    let team = super::run_lists::visible_team(store, agents, teams::DELEGATION_LIST, selector)?;
     let mut links = Vec::new();
     for parent in store.list_tasks(Some(&team.id)).map_err(store_error)? {
         for child in children_of(store, agents, &parent.id)? {
