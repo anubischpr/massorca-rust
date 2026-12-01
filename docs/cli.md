@@ -617,8 +617,9 @@ again (decision 0189).
 
 ### Orchestration
 
-Runs and their tasks for coordinator agents (decision 0190). A Run is a lightweight container for coordinated work.
-It is apart from the Bot Teams Board of `massorca task`. Inside a MassOrca terminal a command reads the terminal's id
+Runs and their tasks for coordinator agents (decision 0190), and the messages between a Run's coordinator and its agents
+(decision 0194). A Run is a lightweight container for coordinated work. It is apart from the Bot Teams Board of
+`massorca task`. Inside a MassOrca terminal a command reads the terminal's id
 from `MASSORCA_TERMINAL_ID`, which the service sets in every terminal it starts. The id goes only to that service: not
 with `--host`, and not to another profile or home. Elsewhere, `--run` names the Run.
 
@@ -632,8 +633,12 @@ with `--host`, and not to another profile or home. Elsewhere, `--run` names the 
 | `orchestration task-create <TITLE> [--body <TEXT>] [--run <RUN>] [--request-id <ID>]` | Creates a `pending` task in the bound Run, or in the Run `--run` names. |
 | `orchestration task-list [--status <STATUS>] [--run <RUN>]` | Lists a Run's tasks, oldest first. |
 | `orchestration task-update <TASK> --status <STATUS> [--request-id <ID>]` | Sets a task's status: `pending`, `ready`, `dispatched`, `completed`, `failed` or `blocked`. Any other word is a usage error (exit 2). |
+| `orchestration send --to <TO> --subject <TEXT> --body <TEXT> [--type <TYPE>] [--priority <normal\|high\|urgent>] [--thread <ID>] [--payload <JSON>] [--run <RUN>] [--request-id <ID>]` | Sends a message to `coordinator` or to a task of the Run. `--type` is `status` (the default), `question`, `handoff`, `escalation`, `merge_ready`, `decision_gate` or `heartbeat`. `dispatch` and `worker_done` are refused with `orchestration.message_type_deferred` until dispatch settlement exists (AUTO-16, AUTO-17). An agent's message is sent as its own session; the owner's as `coordinator`. |
+| `orchestration check [--run <RUN>] [--request-id <ID>]` | Returns the caller's unread messages, oldest first, and marks them read. The coordinator reads the messages to `coordinator`; a worker reads those to its own session and names its Run with `--run`, since its terminal is not bound to one. A repeated request id returns the same messages. |
+| `orchestration reply <MESSAGE> --body <TEXT> [--type <TYPE>] [--priority <PRIORITY>] [--subject <TEXT>] [--payload <JSON>] [--request-id <ID>]` | Answers a message the caller received, on its thread, to the session or coordinator that wrote it. The subject defaults to `Re:` and the answered subject. Only the message's recipient may answer it. |
+| `orchestration inbox [--to <TO>] [--run <RUN>]` | Lists every message of the Run, oldest first, or only those to one recipient. Coordinator only: a worker is refused with `orchestration.not_coordinator`. It marks nothing read. |
 | `orchestration request-show <ID>` | Shows whether the mutation with this request id took effect: `applied`, with its method, Run and record, or `unknown`. An unknown id never took effect, so a retry with the same id is safe. |
-| `orchestration reset --scope all\|tasks\|messages [--request-id <ID>]` | Clears one scope. `all` clears every Run with its tasks and bindings. `tasks` clears every task and keeps the Runs. No reset forgets a request id. `messages` clears nothing until orchestration messages exist (CLI-13). |
+| `orchestration reset --scope all\|tasks\|messages [--request-id <ID>]` | Clears one scope. `all` clears every Run with its tasks and bindings. `tasks` clears every task and keeps the Runs. No reset forgets a request id. `messages` clears every message. Clearing `tasks` clears the messages addressed to those tasks. |
 | `orchestration coordinator-start`, `coordinator-stop` | Retired. Each prints that the orchestration skill is now the massorca skill's section "Starting a child session", names `run-create`, `task-create` and `task-update`, and does nothing. |
 
 Every mutation carries a request id: `--request-id`, or one the CLI generates. A retry with the same id takes effect
@@ -643,6 +648,12 @@ record since. When a mutation fails, the error names
 used by another mutation, or with other parameters, is refused with `orchestration.request_reused`. A request id is
 at most 128 characters and a title 512. A host that does not offer `orchestration/1` is refused with
 `orchestration.migration_required` before any request is sent.
+
+Messages (decision 0194) need `orchestration-messages/1`; a host without it is refused the same way, before anything is
+sent. An agent's messages are sent as its own session, which a request never names: a `from` field is refused for a run
+with `orchestration.sender_not_allowed`. A run may use only a Run whose every bound terminal is in its scope (decision
+0191); otherwise the refusal is `permission.run_scope`, and it says what to do instead. A subject holds 200 characters, a
+body 6000 bytes and a payload 64 KiB of JSON.
 
 ### Hosts and pairing
 
