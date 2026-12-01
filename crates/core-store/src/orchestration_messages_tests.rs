@@ -313,3 +313,59 @@ fn reset(store: &Store, request: &str, scope: OrchestrationResetScope) {
         OrchestrationOutcome::Applied(_)
     ));
 }
+
+#[test]
+fn the_recipient_queries_use_an_index_and_never_scan_the_table() {
+    let store = store_with_run_and_task();
+    let recipients = [
+        OrchestrationRecipient::Coordinator,
+        task("task-1"),
+        OrchestrationRecipient::Session("session-1".to_owned()),
+    ];
+    for recipient in recipients {
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT id FROM orchestration_messages WHERE run_id = ?1 AND read_at IS NULL AND {}",
+            super::recipient_predicate(&recipient)
+        );
+        let plan = store
+            .query_all(
+                &sql,
+                rusqlite::params_from_iter(super::recipient_values("run-1", &recipient)),
+                |row| row.get::<_, String>(3),
+            )
+            .expect("the plan");
+        assert!(
+            plan.iter().any(|step| step.contains("USING")),
+            "{recipient:?} uses an index: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .all(|step| !step.contains("SCAN orchestration_messages")),
+            "{recipient:?} scans every message: {plan:?}"
+        );
+    }
+}
+
+#[test]
+fn the_task_and_reply_indexes_exist() {
+    let store = store_with_run_and_task();
+    let names = store
+        .query_all(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'orchestration_messages'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .expect("the indexes");
+    assert!(
+        names
+            .iter()
+            .any(|name| name == "orchestration_messages_by_task"),
+        "{names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|name| name == "orchestration_messages_by_reply"),
+        "{names:?}"
+    );
+}

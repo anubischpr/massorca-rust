@@ -3,7 +3,7 @@
 //! [`Store::apply_orchestration_change`] with the request-id receipts of decision 0190; this module holds the row types
 //! and the reads.
 
-use rusqlite::{Row, params};
+use rusqlite::Row;
 
 use crate::error::StoreError;
 use crate::store::Store;
@@ -98,6 +98,30 @@ pub(crate) fn message_from_row(row: &Row<'_>) -> rusqlite::Result<OrchestrationM
     })
 }
 
+/// The WHERE clause that selects one recipient's messages; `?2` is the recipient's id when it has one. Each column is
+/// compared directly, with no IFNULL, so the recipient index serves the query (decision 0194, S3).
+pub(crate) fn recipient_predicate(recipient: &OrchestrationRecipient) -> &'static str {
+    match recipient {
+        OrchestrationRecipient::Coordinator => {
+            "to_kind = 'coordinator' AND to_task_id IS NULL AND to_session IS NULL"
+        }
+        OrchestrationRecipient::Task(_) => {
+            "to_kind = 'task' AND to_task_id = ?2 AND to_session IS NULL"
+        }
+        OrchestrationRecipient::Session(_) => {
+            "to_kind = 'session' AND to_task_id IS NULL AND to_session = ?2"
+        }
+    }
+}
+
+/// The values `recipient_predicate` binds after the run: the run, then the recipient's id when it has one.
+pub(crate) fn recipient_values(run: &str, recipient: &OrchestrationRecipient) -> Vec<String> {
+    match recipient {
+        OrchestrationRecipient::Coordinator => vec![run.to_owned()],
+        _ => vec![run.to_owned(), recipient.id().to_owned()],
+    }
+}
+
 impl Store {
     pub fn orchestration_message(
         &self,
@@ -116,16 +140,21 @@ impl Store {
         run: &str,
         to: Option<&OrchestrationRecipient>,
     ) -> Result<Vec<OrchestrationMessageRow>, StoreError> {
-        let (kind, id) = to.map_or((None, None), |to| {
-            (Some(to.kind()), Some(to.id().to_owned()))
-        });
-        self.query_all(
-            &format!(
-                "{SELECT_MESSAGE} WHERE run_id = ?1 AND (?2 IS NULL OR (to_kind = ?2 AND IFNULL(to_task_id, IFNULL(to_session, '')) = ?3)) ORDER BY created_at, rowid"
+        match to {
+            None => self.query_all(
+                &format!("{SELECT_MESSAGE} WHERE run_id = ?1 ORDER BY created_at, rowid"),
+                [run],
+                message_from_row,
             ),
-            params![run, kind, id],
-            message_from_row,
-        )
+            Some(to) => self.query_all(
+                &format!(
+                    "{SELECT_MESSAGE} WHERE run_id = ?1 AND {} ORDER BY created_at, rowid",
+                    recipient_predicate(to)
+                ),
+                rusqlite::params_from_iter(recipient_values(run, to)),
+                message_from_row,
+            ),
+        }
     }
 
     /// Whether `thread` is the thread of a message of `run`.

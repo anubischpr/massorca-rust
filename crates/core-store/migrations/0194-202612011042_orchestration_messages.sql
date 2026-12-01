@@ -23,3 +23,5 @@ CREATE TABLE orchestration_messages (
 );
 CREATE INDEX orchestration_messages_by_recipient ON orchestration_messages (run_id, to_kind, to_task_id, to_session, read_at);
 CREATE INDEX orchestration_messages_by_thread ON orchestration_messages (run_id, thread_id);
+CREATE INDEX orchestration_messages_by_task ON orchestration_messages (to_task_id);
+CREATE INDEX orchestration_messages_by_reply ON orchestration_messages (in_reply_to);

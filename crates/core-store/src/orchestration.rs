@@ -4,10 +4,14 @@
 //! as `workspace.create` does, and records it with the change, so a repeated id takes effect once. No reset removes a
 //! receipt, so a retried mutation never applies twice.
 
-use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
+};
 
 use crate::error::StoreError;
-use crate::orchestration_messages::{OrchestrationMessageRow, OrchestrationRecipient};
+use crate::orchestration_messages::{
+    OrchestrationMessageRow, OrchestrationRecipient, recipient_predicate, recipient_values,
+};
 use crate::store::Store;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,10 +324,11 @@ fn unread_ids(
     run: &str,
     recipient: &OrchestrationRecipient,
 ) -> Result<Vec<String>, StoreError> {
-    let mut statement = transaction.prepare(
-        "SELECT id FROM orchestration_messages WHERE run_id = ?1 AND read_at IS NULL AND to_kind = ?2 AND IFNULL(to_task_id, IFNULL(to_session, '')) = ?3 ORDER BY created_at, rowid",
-    )?;
-    let rows = statement.query_map(params![run, recipient.kind(), recipient.id()], |row| {
+    let mut statement = transaction.prepare(&format!(
+        "SELECT id FROM orchestration_messages WHERE run_id = ?1 AND read_at IS NULL AND {} ORDER BY created_at, rowid",
+        recipient_predicate(recipient)
+    ))?;
+    let rows = statement.query_map(params_from_iter(recipient_values(run, recipient)), |row| {
         row.get::<_, String>(0)
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
