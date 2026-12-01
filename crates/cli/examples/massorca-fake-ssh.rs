@@ -5,6 +5,9 @@
 //! - A target starting with `denied@` prints an authentication failure and exits 255, as ssh does.
 //! - Otherwise it connects to the `-W` address on this computer and pipes its stdin and stdout through that connection.
 //! - It then waits up to a minute instead of exiting, so a test sees whether the client killed it.
+//! - Without `-W` it answers only the probes that run before an install, and only when a test scripts them (REM-23):
+//!   `uname -sm` prints `FAKE_SSH_UNAME`, and a PowerShell probe prints `FAKE_SSH_POWERSHELL` or fails as a missing
+//!   program when unset. Any other command, and `uname -sm` without `FAKE_SSH_UNAME`, fails as a refused login does.
 
 use std::env;
 use std::fs::OpenOptions;
@@ -25,8 +28,7 @@ fn main() -> ExitCode {
         .position(|arg| arg == "-W")
         .and_then(|at| args.get(at + 1));
     let Some(forward) = forward else {
-        say("fake ssh: no -W forward");
-        return ExitCode::from(SSH_OWN_FAILURE);
+        return answer_command(&args);
     };
     if args
         .last()
@@ -48,6 +50,50 @@ fn main() -> ExitCode {
     let _ = down.join();
     thread::sleep(Duration::from_secs(60));
     ExitCode::SUCCESS
+}
+
+/// Answers the remote command of `ssh [options] -- <target> <command>` as the probes of an install expect it.
+fn answer_command(args: &[String]) -> ExitCode {
+    let Some(at) = args.iter().position(|arg| arg == "--") else {
+        say("fake ssh: no destination");
+        return ExitCode::from(SSH_OWN_FAILURE);
+    };
+    let (Some(destination), Some(command)) = (args.get(at + 1), args.get(at + 2)) else {
+        say("fake ssh: no command");
+        return ExitCode::from(SSH_OWN_FAILURE);
+    };
+    if destination.starts_with("denied@") {
+        say("denied@bastion: Permission denied (publickey).");
+        return ExitCode::from(SSH_OWN_FAILURE);
+    }
+    if command == "uname -sm" {
+        return match env::var("FAKE_SSH_UNAME") {
+            Ok(reply) => print_reply(&reply),
+            Err(_) => unscripted(command),
+        };
+    }
+    if command.starts_with("powershell ") {
+        return match env::var("FAKE_SSH_POWERSHELL") {
+            Ok(reply) => print_reply(&reply),
+            Err(_) => {
+                say("powershell: command not found");
+                ExitCode::from(127)
+            }
+        };
+    }
+    unscripted(command)
+}
+
+/// Prints a scripted reply, as the remote command's output.
+fn print_reply(reply: &str) -> ExitCode {
+    let _ = writeln!(io::stdout().lock(), "{reply}");
+    ExitCode::SUCCESS
+}
+
+/// A command no test scripted: it fails as a refused login does, so the caller sees an unreachable host.
+fn unscripted(command: &str) -> ExitCode {
+    say(&format!("fake ssh: no answer scripted for {command}"));
+    ExitCode::from(SSH_OWN_FAILURE)
 }
 
 /// Copies the connection to stdout, flushing each chunk: std's stdout buffers until a newline.

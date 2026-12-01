@@ -214,6 +214,24 @@ pub fn can_add(
         && !adding
 }
 
+/// The sentence a macOS host's check fails with: the host can be checked, but MassOrca cannot install on it yet.
+pub const MACOS_INSTALL_UNAVAILABLE: &str =
+    "Installing MassOrca on a macOS host is not available yet.";
+
+/// The check a probed machine gets: a Linux host passes with its machine, and a macOS host fails, since its install is
+/// refused, so the dialog never offers to add it.
+pub fn check_for_machine(os: &str, arch: &str) -> Check {
+    if os == "Darwin" {
+        return Check::Failed {
+            sentence: MACOS_INSTALL_UNAVAILABLE.to_owned(),
+            log: Vec::new(),
+        };
+    }
+    Check::Passed {
+        arch: arch.to_owned(),
+    }
+}
+
 /// The line for a machine the app has no program for: plain, and it names the override.
 pub fn no_program_sentence(arch: &str) -> String {
     format!(
@@ -611,6 +629,27 @@ mod tests {
             notices[0].message.starts_with("Permission denied. Nothing"),
             "{}",
             notices[0].message
+        );
+    }
+
+    #[test]
+    fn a_linux_host_passes_its_check_with_the_machine_it_runs() {
+        assert_eq!(
+            check_for_machine("Linux", "x86_64"),
+            Check::Passed {
+                arch: "x86_64".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_macos_host_fails_its_check_because_its_install_is_not_available() {
+        assert_eq!(
+            check_for_machine("Darwin", "aarch64"),
+            Check::Failed {
+                sentence: MACOS_INSTALL_UNAVAILABLE.to_owned(),
+                log: Vec::new(),
+            }
         );
     }
 }
