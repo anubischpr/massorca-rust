@@ -77,6 +77,9 @@ pub struct Listed {
     /// The variants the listing groups under this row's name (`group_variants`); empty for an ungrouped row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<ModelVariant>,
+    /// The effort level a picker preselects for the model: the vendor's first listed level, kept although `efforts` is sorted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
 }
 
 /// Reads a listing's output in its format. Only models whose id is a valid option value are kept, once each; anything
@@ -106,6 +109,7 @@ fn lines_rows(stdout: &str) -> Vec<Listed> {
                 return None;
             }
             Some(Listed {
+                default_effort: None,
                 variants: Vec::new(),
                 id: id.to_owned(),
                 label: clean_label(label, id),
@@ -172,6 +176,7 @@ fn claude_row(entry: &serde_json::Value) -> Option<Listed> {
         );
     }
     Some(Listed {
+        default_effort: None,
         variants: Vec::new(),
         id: id.to_owned(),
         label: clean_label(entry["displayName"].as_str().unwrap_or(""), id),
@@ -461,6 +466,7 @@ pub fn merge(
     let mut models: Vec<AgentModel> = declared
         .iter()
         .map(|choice| AgentModel {
+            default_effort: None,
             variants: Vec::new(),
             id: choice.id.clone(),
             label: declared_label(&choice.id, &choice.label, listed),
@@ -479,6 +485,7 @@ pub fn merge(
                 efforts: item.efforts.clone(),
                 source: ModelSource::Discovered,
                 variants: item.variants.clone(),
+                default_effort: item.default_effort.clone(),
             });
         }
     }
@@ -1050,6 +1057,7 @@ fn group_levels_of(rows: Vec<Listed>, levels: &[String]) -> Vec<Listed> {
     for row in rows {
         let Some((base, name, level)) = variant_of(&row, levels) else {
             grouped.push(Listed {
+                default_effort: None,
                 variants: Vec::new(),
                 efforts: Some(Vec::new()),
                 ..row
@@ -1066,6 +1074,7 @@ fn group_levels_of(rows: Vec<Listed>, levels: &[String]) -> Vec<Listed> {
             None => {
                 position.insert(base.clone(), grouped.len());
                 grouped.push(Listed {
+                    default_effort: Some(level.clone()),
                     variants: Vec::new(),
                     id: base,
                     label: name,
@@ -1076,7 +1085,23 @@ fn group_levels_of(rows: Vec<Listed>, levels: &[String]) -> Vec<Listed> {
             }
         }
     }
+    for row in &mut grouped {
+        if let Some(efforts) = row.efforts.as_mut() {
+            sort_by_declared(efforts, levels);
+        }
+    }
     grouped
+}
+
+/// Sorts a grouped model's levels by the kind's declared order, lowest first. A level the kind does not declare keeps its
+/// listed position after the known ones.
+fn sort_by_declared(levels: &mut [String], declared: &[String]) {
+    levels.sort_by_key(|level| {
+        declared
+            .iter()
+            .position(|known| known == level)
+            .unwrap_or(usize::MAX)
+    });
 }
 
 /// Groups the rows whose labels name a variant (`group_variants`): `Name (Variant)` rows that share `Name` become one row,
@@ -1109,6 +1134,7 @@ fn group_named_variants(rows: Vec<Listed>) -> Vec<Listed> {
             None => {
                 position.insert(name.clone(), grouped.len());
                 grouped.push(Listed {
+                    default_effort: None,
                     label: name,
                     efforts: Some(Vec::new()),
                     variants: vec![entry],
@@ -1711,6 +1737,7 @@ mod tests {
 
     fn listed(id: &str) -> Vec<Listed> {
         vec![Listed {
+            default_effort: None,
             variants: Vec::new(),
             id: id.to_owned(),
             label: id.to_owned(),
@@ -1747,6 +1774,7 @@ mod tests {
             parse_listing(ListingFormat::Lines, stdout),
             vec![
                 Listed {
+                    default_effort: None,
                     variants: Vec::new(),
                     id: "gemini-4-argon-high".to_owned(),
                     label: "Gemini 4 Argon (High)".to_owned(),
@@ -1755,6 +1783,7 @@ mod tests {
                     replaces_declared: false,
                 },
                 Listed {
+                    default_effort: None,
                     variants: Vec::new(),
                     id: "claude-x".to_owned(),
                     label: "claude-x".to_owned(),
@@ -1820,9 +1849,13 @@ mod tests {
                 .map(|list| list.iter().map(String::as_str).collect())
         };
         // The vendor's order, so the first listed level is the one a picker preselects.
-        assert_eq!(levels_of(0), Some(vec!["high", "xhigh", "medium", "low"]));
-        assert_eq!(levels_of(1), Some(vec!["medium", "high", "low"]));
-        assert_eq!(levels_of(2), Some(vec!["high", "xhigh", "medium", "low"]));
+        assert_eq!(levels_of(0), Some(vec!["low", "medium", "high", "xhigh"]));
+        assert_eq!(levels_of(1), Some(vec!["low", "medium", "high"]));
+        assert_eq!(levels_of(2), Some(vec!["low", "medium", "high", "xhigh"]));
+        let default_of = |index: usize| models[index].default_effort.as_deref();
+        assert_eq!(default_of(0), Some("high"));
+        assert_eq!(default_of(1), Some("medium"));
+        assert_eq!(default_of(2), Some("high"));
         assert_eq!(levels_of(3), Some(Vec::new()));
         assert_eq!(levels_of(4), Some(vec!["low", "medium", "high"]));
         assert!(
@@ -1830,6 +1863,16 @@ mod tests {
                 .iter()
                 .all(|model| model.source == ModelSource::Discovered && !model.default)
         );
+    }
+
+    #[test]
+    fn a_level_the_kind_does_not_declare_sorts_after_the_known_ones() {
+        let declared: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
+            .map(str::to_owned)
+            .to_vec();
+        let mut levels: Vec<String> = ["turbo", "xhigh", "low"].map(str::to_owned).to_vec();
+        sort_by_declared(&mut levels, &declared);
+        assert_eq!(levels, ["low", "xhigh", "turbo"]);
     }
 
     #[test]
@@ -1906,6 +1949,7 @@ mod tests {
             parse_listing(ListingFormat::ClaudeControl, stdout),
             vec![
                 Listed {
+                    default_effort: None,
                     variants: Vec::new(),
                     id: "opus".to_owned(),
                     label: "Opus".to_owned(),
@@ -1914,6 +1958,7 @@ mod tests {
                     replaces_declared: false,
                 },
                 Listed {
+                    default_effort: None,
                     variants: Vec::new(),
                     id: "haiku".to_owned(),
                     label: "Haiku".to_owned(),
@@ -1983,6 +2028,7 @@ mod tests {
         ];
         let listed = vec![
             Listed {
+                default_effort: None,
                 variants: Vec::new(),
                 id: "opus".to_owned(),
                 label: "Opus".to_owned(),
@@ -1991,6 +2037,7 @@ mod tests {
                 replaces_declared: false,
             },
             Listed {
+                default_effort: None,
                 variants: Vec::new(),
                 id: "haiku".to_owned(),
                 label: "Haiku".to_owned(),
@@ -1999,6 +2046,7 @@ mod tests {
                 replaces_declared: false,
             },
             Listed {
+                default_effort: None,
                 variants: Vec::new(),
                 id: "claude-opus-4-1".to_owned(),
                 label: "Opus 4.1 (legacy)".to_owned(),
@@ -2067,6 +2115,7 @@ mod tests {
     fn the_kinds_choices_take_the_versioned_label_of_the_last_listing() {
         let mut choices = vec![
             KindModelChoice {
+                default_effort: None,
                 variants: Vec::new(),
                 id: "opus".to_owned(),
                 label: "Opus".to_owned(),
@@ -2075,6 +2124,7 @@ mod tests {
                 fast: true,
             },
             KindModelChoice {
+                default_effort: None,
                 variants: Vec::new(),
                 id: "sonnet".to_owned(),
                 label: "Sonnet".to_owned(),
@@ -2084,6 +2134,7 @@ mod tests {
             },
         ];
         let listed = vec![Listed {
+            default_effort: None,
             variants: Vec::new(),
             id: "opus".to_owned(),
             label: "Opus".to_owned(),
@@ -2102,6 +2153,7 @@ mod tests {
 
     fn listed_id(id: &str) -> Listed {
         Listed {
+            default_effort: None,
             variants: Vec::new(),
             id: id.to_owned(),
             label: id.to_owned(),
@@ -2193,6 +2245,7 @@ mod tests {
             Some(&["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]),
         )];
         let listed = vec![Listed {
+            default_effort: None,
             variants: Vec::new(),
             id: "gpt-6.2-sol".to_owned(),
             label: "GPT-6.2 Sol (listed)".to_owned(),
@@ -2213,6 +2266,7 @@ mod tests {
     #[test]
     fn the_kinds_choices_take_the_levels_and_label_of_a_listing_that_replaces_them() {
         let mut choices = vec![KindModelChoice {
+            default_effort: None,
             variants: Vec::new(),
             id: "gpt-6.2-sol".to_owned(),
             label: "GPT-6.2 Sol".to_owned(),
@@ -2225,6 +2279,7 @@ mod tests {
             fast: false,
         }];
         let listed = vec![Listed {
+            default_effort: None,
             variants: Vec::new(),
             id: "gpt-6.2-sol".to_owned(),
             label: "GPT-6.2 Sol (listed)".to_owned(),
@@ -2246,6 +2301,7 @@ mod tests {
         let declared_levels = Some(vec!["low".to_owned(), "high".to_owned()]);
         // A listing that does not replace the declaration (Claude's) keeps the declared label and levels.
         let not_replacing = vec![Listed {
+            default_effort: None,
             variants: Vec::new(),
             id: "sonnet".to_owned(),
             label: "Default (recommended)".to_owned(),
@@ -2258,6 +2314,7 @@ mod tests {
         assert_eq!(models[0].efforts, declared_levels);
         // A replacing listing that names no levels for the model leaves the declared levels in place.
         let no_levels = vec![Listed {
+            default_effort: None,
             variants: Vec::new(),
             id: "sonnet".to_owned(),
             label: "Sonnet (listed)".to_owned(),
@@ -2269,6 +2326,7 @@ mod tests {
         assert_eq!(models[0].efforts, declared_levels);
         // A listing that names other models only leaves the declared model as it is.
         let other = vec![Listed {
+            default_effort: None,
             variants: Vec::new(),
             id: "haiku".to_owned(),
             label: "Haiku".to_owned(),
@@ -2290,6 +2348,7 @@ mod tests {
             Some(&["low", "medium", "high", "xhigh", "max"]),
         )];
         let listed = vec![Listed {
+            default_effort: None,
             variants: Vec::new(),
             id: "gpt-6-luna".to_owned(),
             label: "GPT-6 Luna".to_owned(),
@@ -2304,6 +2363,7 @@ mod tests {
             "ultra is not offered for luna: a start would refuse it"
         );
         let mut choices = vec![KindModelChoice {
+            default_effort: None,
             variants: Vec::new(),
             id: "gpt-6-luna".to_owned(),
             label: "GPT-6 Luna".to_owned(),
@@ -2337,6 +2397,7 @@ mod tests {
     fn a_listed_effort_the_kind_does_not_declare_is_not_offered() {
         let codex = KindDecl::from_json(include_str!("../kinds/codex.json")).expect("codex parses");
         let listed = vec![Listed {
+            default_effort: None,
             variants: Vec::new(),
             id: "gpt-6.3-sol".to_owned(),
             label: "GPT-6.3 Sol".to_owned(),
@@ -2361,6 +2422,7 @@ mod tests {
         ];
         let listed = vec![
             Listed {
+                default_effort: None,
                 variants: Vec::new(),
                 id: "sonnet".to_owned(),
                 label: "Sonnet (listed)".to_owned(),
@@ -2369,6 +2431,7 @@ mod tests {
                 replaces_declared: false,
             },
             Listed {
+                default_effort: None,
                 variants: Vec::new(),
                 id: "opus-new".to_owned(),
                 label: "Opus New".to_owned(),

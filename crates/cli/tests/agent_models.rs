@@ -1054,6 +1054,7 @@ fn a_grouped_listing_shows_one_row_per_model_with_its_levels_and_the_vendors_mod
         json!(["high", "xhigh"]),
         "{models}"
     );
+    assert_eq!(models["models"][0]["default_effort"], "high", "{models}");
     assert_eq!(
         models["models"][1]["efforts"],
         json!(["medium", "high"]),

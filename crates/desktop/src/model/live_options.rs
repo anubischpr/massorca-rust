@@ -188,6 +188,7 @@ mod tests {
 
     fn choice(id: &str, default: bool, fast: bool) -> KindModelChoice {
         KindModelChoice {
+            default_effort: None,
             variants: Vec::new(),
             id: id.into(),
             label: id.to_uppercase(),

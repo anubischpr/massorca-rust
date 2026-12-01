@@ -1634,6 +1634,7 @@ fn claude_with_models() -> AgentKind {
         label: label.into(),
     };
     let choice = |id: &str, label: &str, default: bool, efforts: Option<&[&str]>| KindModelChoice {
+        default_effort: None,
         variants: Vec::new(),
         id: id.into(),
         label: label.into(),
@@ -1907,6 +1908,7 @@ fn a_picked_variant_sends_its_whole_model_id_and_no_effort() {
     kind.model = Some(KindModel {
         listing: None,
         choices: vec![KindModelChoice {
+            default_effort: None,
             id: "gemini-pro-orchestrator-neon".into(),
             label: "Orchestrator".into(),
             variants: vec![
@@ -1933,6 +1935,49 @@ fn a_picked_variant_sends_its_whole_model_id_and_no_effort() {
         picked(0).model.as_deref(),
         Some("gemini-pro-orchestrator-neon")
     );
+}
+
+#[test]
+fn picking_a_grouped_model_preselects_the_level_its_listing_names() {
+    use massorca_protocol::methods::agents::{
+        KindEffort, KindEffortLevel, KindModel, KindModelChoice,
+    };
+    let level = |id: &str| KindEffortLevel {
+        id: id.into(),
+        label: id.into(),
+    };
+    let mut kind = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
+    kind.effort = Some(KindEffort {
+        levels: ["low", "medium", "high", "xhigh"].map(level).to_vec(),
+        default: None,
+    });
+    kind.model = Some(KindModel {
+        listing: None,
+        choices: vec![
+            KindModelChoice {
+                id: "other".into(),
+                label: "Other".into(),
+                ..crate::service::fixtures::base_kind_model_choice()
+            },
+            KindModelChoice {
+                id: "gemini-4-neon".into(),
+                label: "Gemini 4 Neon".into(),
+                efforts: Some(
+                    ["low", "medium", "high", "xhigh"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                ),
+                default_effort: Some("high".into()),
+                ..crate::service::fixtures::base_kind_model_choice()
+            },
+        ],
+    });
+    let kinds = [kind];
+    let mut picker = picker_of(&kinds, "other", None);
+    let neon = massorca_ui::components::model_picker::RowRef { agent: 0, model: 1 };
+    assert!(picker.select_model(neon));
+    assert_eq!(picker.choice().model.as_ref(), "gemini-4-neon");
+    assert_eq!(picker.choice().effort, Some(2), "High is preselected");
 }
 
 #[test]

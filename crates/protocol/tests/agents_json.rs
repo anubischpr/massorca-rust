@@ -294,6 +294,7 @@ fn a_kind_lists_its_model_choices_and_effort_levels_and_an_older_one_has_neither
             listing: None,
             choices: vec![
                 KindModelChoice {
+                    default_effort: None,
                     variants: Vec::new(),
                     id: "sonnet".to_owned(),
                     label: "Sonnet".to_owned(),
@@ -302,6 +303,7 @@ fn a_kind_lists_its_model_choices_and_effort_levels_and_an_older_one_has_neither
                     efforts: None,
                 },
                 KindModelChoice {
+                    default_effort: None,
                     variants: Vec::new(),
                     id: "haiku".to_owned(),
                     label: "Haiku".to_owned(),
@@ -1146,6 +1148,7 @@ fn a_session_says_which_children_it_could_delegate_and_an_older_one_says_nothing
 #[test]
 fn a_models_listing_names_each_models_source_and_omits_an_absent_time_and_error() {
     let declared = AgentModel {
+        default_effort: None,
         variants: Vec::new(),
         id: "sonnet".to_owned(),
         label: "Sonnet".to_owned(),
@@ -1154,6 +1157,7 @@ fn a_models_listing_names_each_models_source_and_omits_an_absent_time_and_error(
         source: ModelSource::Declared,
     };
     let discovered = AgentModel {
+        default_effort: None,
         variants: Vec::new(),
         id: "opus[1m]".to_owned(),
         label: "Opus (1M context)".to_owned(),
@@ -1452,6 +1456,7 @@ fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_sess
         listing: None,
         choices: vec![
             KindModelChoice {
+                default_effort: None,
                 variants: Vec::new(),
                 id: "opus".to_owned(),
                 label: "Opus".to_owned(),
@@ -1460,6 +1465,7 @@ fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_sess
                 fast: true,
             },
             KindModelChoice {
+                default_effort: None,
                 variants: Vec::new(),
                 id: "haiku".to_owned(),
                 label: "Haiku".to_owned(),

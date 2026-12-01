@@ -246,6 +246,7 @@ fn codex_row(entry: &Value) -> Option<Listed> {
             .collect::<Vec<String>>()
     });
     Some(Listed {
+        default_effort: None,
         variants: Vec::new(),
         id: id.to_owned(),
         label: clean_label(entry["displayName"].as_str().unwrap_or(""), id),
@@ -480,6 +481,7 @@ mod tests {
             codex_app_server_rows(&text),
             [
                 Listed {
+                    default_effort: None,
                     variants: Vec::new(),
                     id: "gpt-6.2-sol".to_owned(),
                     label: "GPT-6.2 Sol".to_owned(),
@@ -488,6 +490,7 @@ mod tests {
                     replaces_declared: true,
                 },
                 Listed {
+                    default_effort: None,
                     variants: Vec::new(),
                     id: "gpt-6-luna".to_owned(),
                     label: "gpt-6-luna".to_owned(),
@@ -496,6 +499,7 @@ mod tests {
                     replaces_declared: true,
                 },
                 Listed {
+                    default_effort: None,
                     variants: Vec::new(),
                     id: "gpt-6.1-terra".to_owned(),
                     label: "GPT-6.1 Terra".to_owned(),

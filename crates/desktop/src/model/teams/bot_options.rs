@@ -165,6 +165,7 @@ mod tests {
 
     fn choice(id: &str, label: &str, efforts: Option<&[&str]>) -> KindModelChoice {
         KindModelChoice {
+            default_effort: None,
             variants: Vec::new(),
             id: id.into(),
             label: label.into(),
