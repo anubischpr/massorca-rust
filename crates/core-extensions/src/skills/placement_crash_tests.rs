@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 use massorca_process::command;
 
 use super::bundled::{
-    BundledState, bundled_staging, bundled_status, find_bundled, refresh_bundled,
+    BundledState, bundled_staging, bundled_status, bundled_statuses, find_bundled, refresh_bundled,
     set_command_reference,
 };
 use super::placement::{
-    managed_placements, place_skill_in, place_skill_with, recover_placements, unplace_skill_in,
+    managed_placements, place_skill_in, place_skill_with, place_skill_with_in, recover_placements,
+    unplace_skill_in,
 };
 use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
@@ -642,6 +643,77 @@ fn a_crash_after_an_agent_copy_moves_into_place_is_undone_by_recovery() {
         .find(|row| row.agent == PlacementAgent::Claude)
         .expect("Claude's row");
     assert_eq!(claude.outcome, Outcome::Placed(Topology::Copy));
+}
+
+/// A write in the workspace `project-one` stopped mid-copy, leaving its journal for the store.
+fn crashed_workspace_place(fixture: &Fixture) -> PathBuf {
+    let workspace = fixture.temp.path().join("workspace");
+    let scope = PlacementScope::Workspace("project-one".to_owned());
+    crash_at(&fixture.store, "copy", || {
+        let _ = place_skill_with_in(
+            &workspace,
+            &scope,
+            &fixture.store,
+            &fixture.source,
+            &[PlacementAgent::Claude],
+            LinkMode::Unavailable,
+        );
+    });
+    workspace
+}
+
+#[test]
+fn a_workspace_journal_does_not_block_global_reads_or_startup_recovery() {
+    set_command_reference(REFERENCE);
+    let fixture = Fixture::new(SKILL);
+    crashed_workspace_place(&fixture);
+
+    assert!(
+        managed_placements(&fixture.home, &fixture.store)
+            .expect("the global list reads")
+            .is_empty()
+    );
+    bundled_statuses(&fixture.home, &fixture.store).expect("the bundled list reads");
+    recover_placements(&fixture.home, &fixture.store).expect("startup recovery skips it");
+    assert!(
+        journal_path(&fixture.store).exists(),
+        "the workspace's journal is kept for its own scope"
+    );
+}
+
+#[test]
+fn a_global_write_waits_for_a_workspace_journal_and_its_own_scope_recovers_it() {
+    let fixture = Fixture::new(SKILL);
+    let workspace = crashed_workspace_place(&fixture);
+    let scope = PlacementScope::Workspace("project-one".to_owned());
+
+    let refused = fixture.place(&[PlacementAgent::Cursor]);
+
+    assert!(
+        matches!(refused, Err(PlacementError::InvalidRecord(_))),
+        "{refused:?}"
+    );
+    assert!(
+        journal_path(&fixture.store).exists(),
+        "the refused write left the journal alone"
+    );
+
+    place_skill_with_in(
+        &workspace,
+        &scope,
+        &fixture.store,
+        &fixture.source,
+        &[PlacementAgent::Claude],
+        LinkMode::Unavailable,
+    )
+    .expect("the workspace's own write recovers its journal");
+    assert!(
+        !journal_path(&fixture.store).exists(),
+        "the journal is gone"
+    );
+    fixture
+        .place(&[PlacementAgent::Cursor])
+        .expect("the global write runs once the journal is gone");
 }
 
 /// Writes `journal` as the leftover journal of the store, as a crash or a tampered file would leave it.

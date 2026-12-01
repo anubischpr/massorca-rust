@@ -4,7 +4,8 @@
 //! commit, recovery undoes a place, and finishes an unplace or a refresh, since their removals cannot be undone. Recovery
 //! removes only what the journal proves MassOrca made: a link to the canonical copy, a folder whose identity and digest
 //! match what the journal recorded, or a folder moved aside under a name the journal holds. A journal that does not check
-//! out, or that belongs to another folder than the call's, is refused and nothing is removed.
+//! out, or that belongs to another folder than the call's, is refused and nothing is removed. A journal of another scope
+//! waits for a write in its own scope; reads skip it.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -382,15 +383,19 @@ impl<'a> Transaction<'a> {
 }
 
 /// Recovers an interrupted write for the folder and scope `caller` works under. Runs under the store's lock, before any
-/// placement state is read. A journal for another folder or scope is refused, and nothing is removed.
+/// placement state is read. A journal for another folder is refused, and nothing is removed. A journal for another scope is
+/// refused for a write, which must not replace it, and skipped by a read, which changes nothing (decision 0150).
 pub(super) fn recover_locked(
     store: &PlacementStore,
     caller: &Caller<'_>,
+    writing: bool,
 ) -> Result<(), PlacementError> {
     let Some(journal) = read(store)? else {
         return Ok(());
     };
-    check_caller(&journal, caller)?;
+    if !check_caller(&journal, caller, writing)? {
+        return Ok(());
+    }
     let mut tx = Transaction::resume(store, journal);
     tx.resume_tombstones()?;
     if let Some(record) = tx.journal.committed.clone() {
@@ -441,12 +446,23 @@ fn refused(why: &str) -> PlacementError {
     ))
 }
 
-/// Refuses a journal for another folder or scope than the call's: its paths would not be the call's to change.
-fn check_caller(journal: &Journal, caller: &Caller<'_>) -> Result<(), PlacementError> {
-    if journal.root.as_path() != caller.root || scope_of(journal) != *caller.scope {
-        return Err(refused("belongs to another folder or scope than this call"));
+/// Whether the call recovers `journal`. A journal for another folder is refused: its paths would not be the call's to change.
+/// A journal for another scope is refused for a write, and skipped by a read until its own scope's write recovers it.
+fn check_caller(
+    journal: &Journal,
+    caller: &Caller<'_>,
+    writing: bool,
+) -> Result<bool, PlacementError> {
+    if scope_of(journal) != *caller.scope {
+        if writing {
+            return Err(refused("belongs to another scope than this call"));
+        }
+        return Ok(false);
     }
-    Ok(())
+    if journal.root.as_path() != caller.root {
+        return Err(refused("belongs to another folder than this call"));
+    }
+    Ok(true)
 }
 
 /// Whether `path` is absolute and made only of prefix, root and normal parts: no `..` and no `.`.
