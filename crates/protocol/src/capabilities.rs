@@ -87,6 +87,9 @@ pub const AGENT_SETTINGS: &str = "agent-settings/1";
 pub const AGENT_FAST: &str = "agent-fast/1";
 /// `agent.fork` (decision 0168): a new session from a copy of an exited session's conversation, by the kind's fork form.
 pub const AGENT_FORK: &str = "agent-fork/1";
+/// `model`, `effort` and `fast` on `agent.delegate` (decision 0055, amended 2026-11-30): the child starts with them, checked
+/// against its own kind as `agent.start` checks them. A host without it ignores the fields.
+pub const AGENT_DELEGATE_OPTIONS: &str = "agent-delegate-options/1";
 /// Structured chat sessions (`agent.chat.*`, decision 0101): `agent.chat.start`, the transcript stream, history paging,
 /// approvals and interrupt, and `chat` on `agent.kinds`. Not offered until the service runs chat sessions.
 pub const AGENT_CHAT: &str = "agent-chat/1";

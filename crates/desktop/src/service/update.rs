@@ -1262,6 +1262,9 @@ pub(crate) mod fixtures {
             token: None,
             request_id: None,
             permission_mode: None,
+            model: None,
+            effort: None,
+            fast: None,
         }
     }
 
