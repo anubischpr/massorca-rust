@@ -1,8 +1,17 @@
-import { fireEvent, render, screen } from '@testing-library/react-native';
+import { act, fireEvent, render, screen } from '@testing-library/react-native';
+import { NavigationContainer, type NavigationContainerRef } from '@react-navigation/native';
+import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { createRef } from 'react';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import App from '../../App';
+import { BindingProvider } from '../binding/binding-context';
 import { FakeMassOrca } from '../binding/fake';
+import type { RootStackParamList } from '../navigation/routes';
+import type { HostStore } from '../state/host-store';
+import { HostStoreProvider, useHostStore } from '../state/host-store-context';
 import { agentSession, hostSummary, ProtocolRefusingFake } from '../state/test-fixtures';
+import { HomeScreen } from './home-screen';
 
 // The safe-area provider renders its children only after the native layer reports insets; the library's mock does that here.
 jest.mock('react-native-safe-area-context', () => require('react-native-safe-area-context/jest/mock').default);
@@ -94,5 +103,75 @@ describe('Home host cards', () => {
     await fireEvent.press(screen.getByRole('button', { name: 'home-pc, Update needed' }));
 
     expect(await screen.findByText('This app needs an update')).toBeTruthy();
+  });
+});
+
+const OFFER = 'fake-offer:example';
+const Stack = createNativeStackNavigator<RootStackParamList>();
+
+function PlaceholderScreen() {
+  return null;
+}
+
+/** Home alone in a real stack and providers; the host store and navigation are handed back to the test. */
+async function renderHome(fake: FakeMassOrca) {
+  const navigation = createRef<NavigationContainerRef<RootStackParamList>>();
+  const probe: { store?: HostStore } = {};
+  function StoreProbe() {
+    probe.store = useHostStore();
+    return null;
+  }
+  await render(
+    <SafeAreaProvider>
+      <BindingProvider binding={fake}>
+        <HostStoreProvider binding={fake}>
+          <StoreProbe />
+          <NavigationContainer ref={navigation}>
+            <Stack.Navigator>
+              <Stack.Screen name="Home" component={HomeScreen} />
+              <Stack.Screen name="Connect" component={PlaceholderScreen} />
+            </Stack.Navigator>
+          </NavigationContainer>
+        </HostStoreProvider>
+      </BindingProvider>
+    </SafeAreaProvider>,
+  );
+  return {
+    navigation,
+    store(): HostStore {
+      if (probe.store === undefined) throw new Error('StoreProbe did not render');
+      return probe.store;
+    },
+  };
+}
+
+describe('Home refreshes its host list', () => {
+  it('lists a host saved while Home is on screen, without a focus change', async () => {
+    const fake = new FakeMassOrca();
+    const home = await renderHome(fake);
+    expect(await screen.findByText('Connect your desktop')).toBeTruthy();
+
+    // Pairing ends by saving the host in the store (confirm-pairing-screen); Home must notice without a focus event.
+    await act(async () => {
+      await fake.pair(OFFER, 'home-pc');
+      await home.store().ensure('home-pc');
+    });
+
+    expect(await screen.findByText('home-pc')).toBeTruthy();
+  });
+
+  it('still re-reads the hosts when Home comes back into focus', async () => {
+    const fake = new FakeMassOrca();
+    const home = await renderHome(fake);
+    expect(await screen.findByText('Connect your desktop')).toBeTruthy();
+
+    // No store change here: only the focus re-read can show this host.
+    await fake.pair(OFFER, 'home-pc');
+    await fireEvent.press(screen.getByRole('button', { name: 'Pair desktop' }));
+    await act(async () => {
+      home.navigation.current?.goBack();
+    });
+
+    expect(await screen.findByText('home-pc')).toBeTruthy();
   });
 });

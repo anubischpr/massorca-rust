@@ -59,7 +59,7 @@ pub(super) fn run_listing(
     }
     let (mut child, mut tree) = process_tree::spawn(&mut command).map_err(spawn_error)?;
     let lines = read_lines(child.stdout.take(), LISTING_OUTPUT_LIMIT);
-    drop(read_capped(child.stderr.take()));
+    drop(read_capped(child.stderr.take(), LISTING_OUTPUT_LIMIT));
     let answer = match child.stdin.take() {
         Some(mut stdin) => converse(&mut stdin, &lines, Instant::now() + timeout),
         None => Err(listing_error(

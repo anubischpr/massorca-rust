@@ -64,6 +64,8 @@ pub struct PaletteItem {
     /// Session rows start with the agent's icon (A13).
     pub agent: Option<Agent>,
     pub state: Option<AgentState>,
+    /// A session's last activity in ms since the Unix epoch; the trailing edge shows how long ago (CommandPalette, A13).
+    pub last_activity_ms: Option<i64>,
     /// Stored as `Mod+K`; the Kbd component renders it per OS.
     pub shortcut: Option<&'static str>,
     /// A command that cannot run now stays listed with its reason.
@@ -204,6 +206,30 @@ impl PaletteModel {
     }
 }
 
+/// What a row shows at its trailing edge (CommandPalette, A13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trailing {
+    /// A session's state word: it runs, waits for the person, failed or cannot be reached.
+    State(AgentState),
+    /// A session that is idle or done: how long ago it last reported activity, such as "5 min ago".
+    Ago(String),
+    /// A command's shortcut.
+    Shortcut(&'static str),
+    Nothing,
+}
+
+/// The trailing edge of a row at `now_ms`. A session that runs, waits, fails or is unreachable shows its state word; an
+/// idle or done session shows how long ago it last reported activity, and keeps its state word until it has reported.
+pub fn trailing_of(item: &PaletteItem, now_ms: i64) -> Trailing {
+    match (item.state, item.last_activity_ms) {
+        (Some(AgentState::Idle | AgentState::Done), Some(at_ms)) => {
+            Trailing::Ago(super::usage::ago_text(now_ms - at_ms))
+        }
+        (Some(state), _) => Trailing::State(state),
+        (None, _) => item.shortcut.map_or(Trailing::Nothing, Trailing::Shortcut),
+    }
+}
+
 /// The rows the palette lists for a snapshot: workspaces, then sessions, then the commands.
 pub fn palette_items(snapshot: &ShellSnapshot) -> Vec<PaletteItem> {
     let mut items = Vec::new();
@@ -216,6 +242,7 @@ pub fn palette_items(snapshot: &ShellSnapshot) -> Vec<PaletteItem> {
                     detail: project.name.clone(),
                     agent: None,
                     state: None,
+                    last_activity_ms: None,
                     shortcut: None,
                     disabled_reason: None,
                     action: PaletteAction::OpenWorkspace(workspace.id.clone()),
@@ -246,6 +273,7 @@ fn push_session(items: &mut Vec<PaletteItem>, session: &SessionRow, location: &s
         detail: location.to_owned(),
         agent: Some(session.agent),
         state: Some(session.state),
+        last_activity_ms: session.last_activity_ms,
         shortcut: None,
         disabled_reason: None,
         action: PaletteAction::OpenSession(session.id.clone()),
@@ -295,6 +323,7 @@ fn command_items() -> Vec<PaletteItem> {
             detail: String::new(),
             agent: None,
             state: None,
+            last_activity_ms: None,
             shortcut,
             disabled_reason: None,
             action: PaletteAction::Command(command),
@@ -349,6 +378,7 @@ mod tests {
             detail: String::new(),
             agent: None,
             state: None,
+            last_activity_ms: None,
             shortcut: None,
             disabled_reason: disabled.then(|| "No session is open".into()),
             action: PaletteAction::Command(Command::ToggleTheme),
@@ -362,6 +392,80 @@ mod tests {
             item(PaletteGroup::Workspaces, "massorca-rust / main", false),
             item(PaletteGroup::Commands, "Close tab", true),
         ])
+    }
+
+    const MINUTE_MS: i64 = 60_000;
+
+    #[test]
+    fn a_quiet_session_shows_how_long_ago_it_last_reported_activity() {
+        let now = 60 * MINUTE_MS;
+        let mut session = item(PaletteGroup::Sessions, "Feed endpoints", false);
+        session.last_activity_ms = Some(now - 5 * MINUTE_MS);
+        for state in [AgentState::Idle, AgentState::Done] {
+            session.state = Some(state);
+            assert_eq!(
+                trailing_of(&session, now),
+                Trailing::Ago("5 min ago".to_owned()),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_that_runs_waits_fails_or_is_unreachable_keeps_its_state_word() {
+        let mut session = item(PaletteGroup::Sessions, "Feed endpoints", false);
+        session.last_activity_ms = Some(0);
+        for state in [
+            AgentState::Running,
+            AgentState::Waiting,
+            AgentState::Error,
+            AgentState::Unreachable,
+        ] {
+            session.state = Some(state);
+            assert_eq!(
+                trailing_of(&session, 60 * MINUTE_MS),
+                Trailing::State(state)
+            );
+        }
+    }
+
+    #[test]
+    fn a_quiet_session_with_no_report_yet_keeps_its_state_word() {
+        let mut session = item(PaletteGroup::Sessions, "Feed endpoints", false);
+        session.state = Some(AgentState::Idle);
+        assert_eq!(
+            trailing_of(&session, MINUTE_MS),
+            Trailing::State(AgentState::Idle)
+        );
+    }
+
+    #[test]
+    fn a_command_shows_its_shortcut_or_nothing() {
+        let mut command = item(PaletteGroup::Commands, "Open settings", false);
+        command.shortcut = Some("Mod+,");
+        assert_eq!(trailing_of(&command, 0), Trailing::Shortcut("Mod+,"));
+        command.shortcut = None;
+        assert_eq!(trailing_of(&command, 0), Trailing::Nothing);
+    }
+
+    #[test]
+    fn each_session_row_carries_the_time_of_its_last_activity() {
+        use crate::data::{DataSource, SampleDataSource};
+        let mut snapshot = SampleDataSource.snapshot();
+        let lead = snapshot
+            .projects
+            .iter_mut()
+            .flat_map(|project| project.hosts.iter_mut())
+            .flat_map(|host| host.sessions.iter_mut())
+            .find(|session| session.id == "s1")
+            .expect("the lead session is listed");
+        lead.last_activity_ms = Some(42);
+        let items = palette_items(&snapshot);
+        let row = items
+            .iter()
+            .find(|item| item.action == PaletteAction::OpenSession("s1".to_owned()))
+            .expect("the lead session is a palette row");
+        assert_eq!(row.last_activity_ms, Some(42));
     }
 
     #[test]

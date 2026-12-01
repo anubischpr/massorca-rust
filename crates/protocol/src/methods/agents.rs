@@ -1637,10 +1637,73 @@ pub struct AccountsChanged {
     pub state: AccountState,
 }
 
+/// The `method` of a run's `hello.auth`.
+pub const RUN_AUTH_METHOD: &str = "agent_run";
+
+/// What a run's `massorca` sends in a local `hello.auth` (capability `agent-run-identity/1`, decision 0191): its session
+/// (`MASSORCA_AGENT_SESSION`) and run token (`MASSORCA_AGENT_TOKEN`). `Debug` never prints the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunAuth {
+    /// Always [`RUN_AUTH_METHOD`].
+    pub method: String,
+    pub session: String,
+    pub token: String,
+}
+
+impl RunAuth {
+    pub fn new(session: impl Into<String>, token: impl Into<String>) -> Self {
+        Self {
+            method: RUN_AUTH_METHOD.to_owned(),
+            session: session.into(),
+            token: token.into(),
+        }
+    }
+
+    pub fn to_auth(&self) -> crate::Auth {
+        crate::Auth::from(serde_json::to_value(self).expect("a run auth always serializes"))
+    }
+
+    /// Reads `hello.auth`; `None` when it is absent or not a run's.
+    pub fn from_auth(auth: Option<&crate::Auth>) -> Option<Self> {
+        auth.and_then(|auth| serde_json::from_value::<Self>(auth.as_value().clone()).ok())
+            .filter(|run| run.method == RUN_AUTH_METHOD)
+    }
+}
+
+impl std::fmt::Debug for RunAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunAuth")
+            .field("session", &self.session)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_run_auth_round_trips_through_hello_auth_and_never_prints_its_token() {
+        let run = RunAuth::new("session-1", "secret-token");
+        let auth = run.to_auth();
+        assert_eq!(
+            auth.as_value(),
+            &json!({ "method": "agent_run", "session": "session-1", "token": "secret-token" })
+        );
+        assert_eq!(RunAuth::from_auth(Some(&auth)), Some(run.clone()));
+        assert!(!format!("{run:?}").contains("secret-token"));
+    }
+
+    #[test]
+    fn only_a_run_auth_reads_as_one() {
+        assert_eq!(RunAuth::from_auth(None), None);
+        let device = crate::Auth::from(json!({ "method": "device" }));
+        assert_eq!(RunAuth::from_auth(Some(&device)), None);
+        let other = crate::Auth::from(json!({ "method": "pair", "session": "s", "token": "t" }));
+        assert_eq!(RunAuth::from_auth(Some(&other)), None);
+    }
 
     #[test]
     fn an_account_summary_without_an_origin_decodes_as_unknown() {

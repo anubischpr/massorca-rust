@@ -36,6 +36,20 @@ Two cases still prompt for folder trust. Both stay untrusted under option A. The
 - **Sessions with no MassOrca account** (Claude or Codex). Option A, today: nothing is written, the session notes "Folder not trusted for <agent>: no MassOrca account home", and the vendor may ask. Option B edits the person's own vendor home. For Claude, it is `<home>/.claude.json`, setting `projects["<folder>"].hasTrustDialogAccepted` to `true` and keeping every other key. For Codex, it is `<home>/.codex/config.toml`, adding `[projects."<folder>"]` with `trust_level = "trusted"` and keeping the rest of the file as written.
 - **Antigravity sessions.** Option A, today: nothing is written, with the same note. Option B adds the session's exact folder to the `trustedWorkspaces` entry of `<home>/.gemini/antigravity-cli/settings.json`. No vendor document confirms that entry's format or how it spells a folder. The inventory (`docs/inventory/agents.md`) describes one exact-folder entry per worktree, but that is not a vendor source.
 
+## Agent runs as another OS user or sandboxed (2026-11-30)
+
+Decision 0191 built option A: a run's `massorca` names the run in its handshake, and the service keeps what the run creates inside its own project and gives its children no vault. It is a policy for cooperating runs. It stops an agent acting by mistake or under prompt instruction, not a process that strips its environment. Option B, the real boundary, is not built until the owner decides.
+
+| # | Decision taken | Alternative | What changes with the alternative |
+|---|---|---|---|
+| R1 | **A: run identity and project scope as a policy** (decision 0191). Runs run as the owner's OS user, on the owner's pipe. | **B: runs as another OS user, or sandboxed**, so the OS refuses what the policy only asks. | **Windows:** a separate local account per profile, or an AppContainer per run; the pipe's ACL grants the run's SID only a run endpoint, the profile and vault files deny it, and vendor CLIs must work from that account's own home (their logins, their `PATH`). **Linux:** a separate uid per profile, or user namespaces and bubblewrap per run; the socket and profile directory owned by the owner's uid with no access for the run's, and the worktree bind-mounted writable. **macOS:** a separate user, or `sandbox-exec` profiles, which Apple deprecates; the socket and the profile's files denied to the run. On every OS: a second service endpoint that takes only run connections, a broker for git credentials and the vault, installer changes, and every vendor CLI tested under the new user or sandbox. |
+| R2 | **A run's scope is its project (decision 0191).** Runs of other teams in the same project may update, stop or remove a team's Board tasks linked to that project. | **Close a team's Board to runs of other teams in the same project:** only the team's own runs, the owner and paired devices change its tasks. | A coordinator of one team can no longer tidy another team's tasks in their shared project; each team's Board needs its own run or the owner. The Board check adds team membership to the place rule for `task.done`, `reopen`, `rm`, `stop` and `update`. Question: Should a team's Board be closed to runs of other teams in the same project? |
+
+What A leaves open, which only B closes:
+
+- A process of the same OS user reaches the pipe and the profile. A run that unsets `MASSORCA_AGENT_SESSION`, `MASSORCA_AGENT_TOKEN` or `MASSORCA_PROFILE` connects as the owner, and it can read and change the profile's files directly.
+- The vault's secrets are reachable by a process that drops its token: as the owner it may start a run that receives them, and the vault key sits in the same user's profile.
+
 ## Smaller decisions (confirm in one pass)
 
 Navigation and pages
