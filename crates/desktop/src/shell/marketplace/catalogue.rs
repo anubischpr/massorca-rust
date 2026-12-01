@@ -5,7 +5,7 @@ use super::MarketplaceFrame;
 use super::host_pick::host_picker_row;
 use super::installed;
 use super::item::problem_banner;
-use super::item_images;
+use super::item_icon::{self, ItemIcon};
 use super::more_menu::{self, MoreMenu};
 use super::skills;
 use crate::model::agent_sessions::agent_of_kind;
@@ -465,14 +465,11 @@ fn card(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &mut App) -> Exten
     .source("Marketplace")
     .version(item.version.clone())
     .description(item.description.clone())
-    .icon(kind_icon(item.kind))
     .settings(item.has_settings);
-    card = match item_mark(item) {
-        Some(mark) => card.agent(mark),
-        None => match item_images::logo(frame, item, cx) {
-            Some(logo) => card.logo(logo),
-            None => card,
-        },
+    card = match item_icon::of_item(frame, item, cx) {
+        ItemIcon::Logo(logo) => card.logo(logo),
+        ItemIcon::Agent(mark) => card.agent(mark),
+        ItemIcon::Kind(icon) => card.icon(icon),
     };
     for add in &item.adds {
         card = card.add(IconName::Plus, add.clone());

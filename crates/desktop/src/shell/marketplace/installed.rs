@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 
 use super::MarketplaceFrame;
-use super::catalogue::{card_state, empty_copy, item_mark, kind_icon};
+use super::catalogue::{card_state, empty_copy};
+use super::item_icon::{self, ItemIcon};
 use super::more_menu::{self, MoreMenu};
 use super::skills::{SkillsPanel, SkillsSection};
 use crate::model::marketplace::{
@@ -191,7 +192,7 @@ fn installed_rows(
         if index > 0 {
             cell = cell.border_t_1().border_color(p.border.subtle);
         }
-        cell = cell.child(manager_row(frame, item, offers, &menu));
+        cell = cell.child(manager_row(frame, item, offers, &menu, cx));
         if let Some(overlay) = MoreMenu::overlay(&menu, cx) {
             cell = cell.child(div().absolute().child(overlay));
         }
@@ -211,7 +212,7 @@ fn installed_rows(
         if index > 0 {
             cell = cell.border_t_1().border_color(p.border.subtle);
         }
-        cell = cell.child(app_row(frame, app, &menu));
+        cell = cell.child(app_row(frame, app, &menu, cx));
         if let Some(overlay) = MoreMenu::overlay(&menu, cx) {
             cell = cell.child(div().absolute().child(overlay));
         }
@@ -228,6 +229,7 @@ fn manager_row(
     item: &MarketplaceItem,
     offers: RowOffers,
     menu: &Entity<MoreMenu>,
+    cx: &mut App,
 ) -> ExtensionManagerRow {
     let id = item.id;
     let shell = frame.shell.clone();
@@ -241,11 +243,12 @@ fn manager_row(
     .publisher(item.publisher.clone())
     .version(item.version.clone())
     .contribution(item.adds.join(", "))
-    .status_word(status_word(&item.state).unwrap_or_default())
-    .icon(kind_icon(item.kind));
-    if let Some(mark) = item_mark(item) {
-        row = row.agent(mark);
-    }
+    .status_word(status_word(&item.state).unwrap_or_default());
+    row = match item_icon::of_item(frame, item, cx) {
+        ItemIcon::Logo(logo) => row.logo(logo),
+        ItemIcon::Agent(mark) => row.agent(mark),
+        ItemIcon::Kind(icon) => row.icon(icon),
+    };
     if row_menu(previous.as_deref(), offers).is_empty() {
         row = row.without_more();
     }
@@ -297,7 +300,12 @@ fn manager_row(
 }
 
 /// One installed skill or hosted service: its name opens its category, and its More button offers the one action it has.
-fn app_row(frame: &MarketplaceFrame, app: &AppRow, menu: &Entity<MoreMenu>) -> ExtensionManagerRow {
+fn app_row(
+    frame: &MarketplaceFrame,
+    app: &AppRow,
+    menu: &Entity<MoreMenu>,
+    cx: &mut App,
+) -> ExtensionManagerRow {
     let shell = frame.shell.clone();
     let menu = menu.clone();
     let (action, kind) = (app.action.clone(), app.kind);
@@ -311,8 +319,12 @@ fn app_row(frame: &MarketplaceFrame, app: &AppRow, menu: &Entity<MoreMenu>) -> E
     )
     .contribution(app.detail.clone())
     .status_word(app.status)
-    .icon(kind_icon(kind))
     .without_switch();
+    row = match item_icon::of_app(frame, app, cx) {
+        ItemIcon::Logo(logo) => row.logo(logo),
+        ItemIcon::Agent(mark) => row.agent(mark),
+        ItemIcon::Kind(icon) => row.icon(icon),
+    };
     if action.is_none() {
         row = row.without_more();
     }

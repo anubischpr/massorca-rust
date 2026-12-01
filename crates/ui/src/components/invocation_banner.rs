@@ -10,9 +10,10 @@ use crate::tokens::{
     SPACE_6, TYPE_BODY_SM,
 };
 use gpui::{
-    AnyElement, App, Div, ElementId, Empty, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    Window, div, linear_color_stop, linear_gradient, px, svg,
+    AnyElement, App, Div, ElementId, Empty, FontWeight, ImageSource, InteractiveElement,
+    IntoElement, ParentElement, RenderOnce, Role, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, img, linear_color_stop, linear_gradient, px,
+    svg,
 };
 use std::fmt;
 use std::rc::Rc;
@@ -97,11 +98,12 @@ fn mention_line(tag: &str) -> String {
 }
 
 /// The item's mark and name at the start of a pill.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct TagChip {
     name: SharedString,
     icon: IconName,
     agent: Option<AgentKind>,
+    logo: Option<ImageSource>,
 }
 
 impl TagChip {
@@ -121,17 +123,26 @@ impl TagChip {
             .text_color(p.badge.neutral_fg)
     }
 
-    /// The chip with its mark and name, in the pill at `index`.
+    /// The chip with its mark and name, in the pill at `index`: the item's logo, else its agent's mark, else its icon.
     fn element(&self, p: &Palette, index: usize) -> AnyElement {
-        let mark = match self.agent {
-            Some(kind) => AgentIcon::new(kind)
-                .size(AgentIconSize::Name)
+        let mark = match (&self.logo, self.agent) {
+            (Some(logo), _) => div()
+                .debug_selector(move || format!("invocation-logo-{index}"))
+                .child(img(logo.clone()).size(px(TAG_MARK_PX)))
                 .into_any_element(),
-            None => svg()
-                .path(self.icon.path())
-                .size(px(TAG_MARK_PX))
-                .flex_none()
-                .text_color(p.badge.neutral_fg)
+            (None, Some(kind)) => div()
+                .debug_selector(move || format!("invocation-agent-{index}"))
+                .child(AgentIcon::new(kind).size(AgentIconSize::Name))
+                .into_any_element(),
+            (None, None) => div()
+                .debug_selector(move || format!("invocation-icon-{index}"))
+                .child(
+                    svg()
+                        .path(self.icon.path())
+                        .size(px(TAG_MARK_PX))
+                        .flex_none()
+                        .text_color(p.badge.neutral_fg),
+                )
                 .into_any_element(),
         };
         self.shape(p)
@@ -252,6 +263,7 @@ impl InvocationBanner {
                 name: name.into(),
                 icon,
                 agent: None,
+                logo: None,
             },
             tag: tag.into(),
             examples: Vec::new(),
@@ -263,6 +275,12 @@ impl InvocationBanner {
     /// Draws the agent's own mark in the tag chip instead of the icon.
     pub fn agent(mut self, kind: AgentKind) -> Self {
         self.chip.agent = Some(kind);
+        self
+    }
+
+    /// Draws the item's own logo in the tag chip, before the agent's mark and the icon.
+    pub fn logo(mut self, logo: impl Into<ImageSource>) -> Self {
+        self.chip.logo = Some(logo.into());
         self
     }
 
@@ -366,10 +384,11 @@ mod tests {
     use super::*;
     use crate::a11y::probe::{reported, root};
     use gpui::{
-        AbsoluteLength, Bounds, Context, Modifiers, Pixels, TestAppContext, VisualTestContext,
-        accesskit::Role,
+        AbsoluteLength, Bounds, Context, Image, ImageFormat, Modifiers, Pixels, TestAppContext,
+        VisualTestContext, accesskit::Role,
     };
     use std::cell::RefCell;
+    use std::sync::Arc;
 
     const CLAUDE: Color = Color::rgba8(0xD9, 0x77, 0x57, 1.0);
     const GREEN: Color = Color::rgba8(0x3F, 0x9B, 0x6E, 1.0);
@@ -412,6 +431,7 @@ mod tests {
             name: SharedString::from("Claude"),
             icon: IconName::Bot,
             agent: Some(AgentKind::Claude),
+            logo: None,
         }
     }
 
@@ -831,5 +851,99 @@ mod tests {
         cx.update(|window, cx| window.focus_next(cx));
         press(cx, "space");
         assert_eq!(presses.borrow().as_slice(), ["@Claude review my changes"]);
+    }
+
+    /// A one-pixel SVG, enough for the chip to draw an image.
+    const LOGO: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/>";
+
+    /// The mark a banner's tag chip draws.
+    #[derive(Clone, Copy)]
+    enum ChipMark {
+        Logo,
+        Agent,
+        Kind,
+    }
+
+    /// Hosts one banner whose tag chip draws `mark`.
+    struct ChipHost {
+        mark: ChipMark,
+    }
+
+    impl gpui::Render for ChipHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let banner = InvocationBanner::new("banner", "Claude", "@Claude", IconName::Bot)
+                .fill(BannerFill::Listed(CLAUDE, None))
+                .example("@Claude review my changes");
+            let banner = match self.mark {
+                ChipMark::Logo => {
+                    banner.logo(Arc::new(Image::from_bytes(ImageFormat::Svg, LOGO.to_vec())))
+                }
+                ChipMark::Agent => banner.agent(AgentKind::Claude),
+                ChipMark::Kind => banner,
+            };
+            // A column keeps the banner at its content height; as the window root it would fill the window.
+            div().flex().flex_col().child(banner)
+        }
+    }
+
+    /// Draws one banner whose tag chip shows `mark`, and returns the window for its checks.
+    fn chip_drawn(cx: &mut TestAppContext, mark: ChipMark) -> &mut VisualTestContext {
+        cx.update(|app| {
+            crate::init(crate::Appearance::Dark, app).expect("design system initialises")
+        });
+        let (_, cx) = cx.add_window_view(|_, _| ChipHost { mark });
+        draw(cx);
+        cx
+    }
+
+    #[gpui::test]
+    fn a_chip_with_a_logo_draws_the_logo_and_no_other_mark(cx: &mut TestAppContext) {
+        let cx = chip_drawn(cx, ChipMark::Logo);
+        assert!(
+            cx.debug_bounds("invocation-logo-0").is_some(),
+            "the logo is drawn in the chip"
+        );
+        assert!(
+            cx.debug_bounds("invocation-agent-0").is_none(),
+            "the agent mark makes way for the logo"
+        );
+        assert!(
+            cx.debug_bounds("invocation-icon-0").is_none(),
+            "the kind icon makes way for the logo"
+        );
+    }
+
+    #[gpui::test]
+    fn a_chip_with_an_agent_and_no_logo_draws_the_agents_mark(cx: &mut TestAppContext) {
+        let cx = chip_drawn(cx, ChipMark::Agent);
+        assert!(
+            cx.debug_bounds("invocation-agent-0").is_some(),
+            "the agent mark is drawn"
+        );
+        assert!(
+            cx.debug_bounds("invocation-logo-0").is_none(),
+            "no logo is drawn"
+        );
+        assert!(
+            cx.debug_bounds("invocation-icon-0").is_none(),
+            "the kind icon makes way for the mark"
+        );
+    }
+
+    #[gpui::test]
+    fn a_chip_with_neither_logo_nor_agent_draws_the_kind_icon(cx: &mut TestAppContext) {
+        let cx = chip_drawn(cx, ChipMark::Kind);
+        assert!(
+            cx.debug_bounds("invocation-icon-0").is_some(),
+            "the kind icon is drawn"
+        );
+        assert!(
+            cx.debug_bounds("invocation-logo-0").is_none(),
+            "no logo is drawn"
+        );
+        assert!(
+            cx.debug_bounds("invocation-agent-0").is_none(),
+            "no agent mark is drawn"
+        );
     }
 }

@@ -10,7 +10,7 @@ use gpui::{TestAppContext, VisualTestContext};
 use massorca_protocol::methods::extensions::{Banner, ExtensionAsset, ExtensionItem};
 
 /// A catalogue package at `version` that lists a logo and, when given, a banner image.
-fn package(version: &str, logo: Option<&str>, banner: Option<&str>) -> ExtensionItem {
+pub(super) fn package(version: &str, logo: Option<&str>, banner: Option<&str>) -> ExtensionItem {
     let mut item = catalogue_package();
     item.version = version.to_owned();
     item.listing.logo = logo.map(str::to_owned);
@@ -22,7 +22,7 @@ fn package(version: &str, logo: Option<&str>, banner: Option<&str>) -> Extension
 }
 
 /// A connected shell that lists these packages in the catalogue, with the Discover page drawn.
-fn discover(
+pub(super) fn discover(
     cx: &mut TestAppContext,
     packages: Vec<ExtensionItem>,
 ) -> (Rig, &mut VisualTestContext) {
@@ -36,7 +36,12 @@ fn discover(
 }
 
 /// Sends the catalogue as the service lists it. A higher `number` than the reads before it is the newer read.
-fn catalogue(rig: &Rig, cx: &mut VisualTestContext, number: u64, packages: Vec<ExtensionItem>) {
+pub(super) fn catalogue(
+    rig: &Rig,
+    cx: &mut VisualTestContext,
+    number: u64,
+    packages: Vec<ExtensionItem>,
+) {
     rig.updates
         .send(StoreUpdate::Extensions(ExtensionsRead {
             number,
@@ -49,7 +54,7 @@ fn catalogue(rig: &Rig, cx: &mut VisualTestContext, number: u64, packages: Vec<E
 }
 
 /// The service's answer for `path`, with `bytes` base64 as the service sends them.
-fn asset(path: &str, bytes: &[u8]) -> ExtensionAsset {
+pub(super) fn asset(path: &str, bytes: &[u8]) -> ExtensionAsset {
     ExtensionAsset {
         path: path.to_owned(),
         size: bytes.len() as u64,
@@ -59,7 +64,7 @@ fn asset(path: &str, bytes: &[u8]) -> ExtensionAsset {
 }
 
 /// A one-pixel PNG.
-fn png() -> Vec<u8> {
+pub(super) fn png() -> Vec<u8> {
     let mut bytes = Vec::new();
     image::RgbaImage::new(1, 1)
         .write_to(
@@ -197,7 +202,7 @@ fn an_item_page_draws_its_banner_image_once_the_service_sends_it(cx: &mut TestAp
 }
 
 /// Opens the item page of the catalogue's "Notes" package.
-fn open_notes_page(rig: &Rig, cx: &mut VisualTestContext) {
+pub(super) fn open_notes_page(rig: &Rig, cx: &mut VisualTestContext) {
     let id = rig
         .shell
         .read_with(cx, |shell, _| {
