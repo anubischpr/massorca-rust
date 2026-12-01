@@ -81,6 +81,8 @@ pub fn status_of(account: &AccountUsage) -> UsageStatus {
         },
         // The agent is too old to report usage until it is updated: its row says so, and is not an error (A118).
         UsageState::UpdateRequired => UsageStatus::UpdateRequired,
+        // A refused API key is drawn as unavailable too until its own look (A116) lands in the desktop.
+        UsageState::KeyRefused => UsageStatus::Unavailable,
         // An unknown state is never an error: it reads as the neutral unavailable state (A103).
         UsageState::Unknown => UsageStatus::Unavailable,
     }
@@ -510,6 +512,12 @@ mod tests {
         assert_eq!(status_of(&unknown), UsageStatus::Unavailable);
         let signed_out = account("claude", "a-4", UsageState::SignedOut);
         assert_eq!(status_of(&signed_out), UsageStatus::SignedOut);
+    }
+
+    #[test]
+    fn a_refused_api_key_shows_as_unavailable_until_its_own_look() {
+        let gentle = account("gentle-shell", "host", UsageState::KeyRefused);
+        assert_eq!(status_of(&gentle), UsageStatus::Unavailable);
     }
 
     #[test]
