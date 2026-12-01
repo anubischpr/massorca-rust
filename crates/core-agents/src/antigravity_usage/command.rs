@@ -32,8 +32,8 @@ impl AgyProgram {
 
 /// The version probe: no conversation and no quota.
 pub(crate) const VERSION_ARGS: &[&str] = &["--version"];
-/// How long the version probe may run before it is stopped.
-pub(crate) const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the version probe may run before it is stopped: a busy host can take seconds to start a program.
+pub(crate) const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 /// The usage read in print mode. `--disable-slash-commands` is never passed: with it `/usage` goes to the model as a
 /// prompt, which starts a conversation and spends quota.
 pub(crate) const USAGE_ARGS: &[&str] = &[

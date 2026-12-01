@@ -1,5 +1,6 @@
 //! The `hosted-review/1` capability (decision 0186): a branch's pull or merge request, creating one, and whether one can be
-//! created. It runs on the host the service runs on, through that host's provider command-line tool.
+//! created. It runs on the host the service runs on, through that host's provider command-line tool. `hosted-review-pacing/1`
+//! (decision 0189) adds the request budget of the host's `gh`.
 
 pub(super) mod commands;
 
@@ -11,7 +12,7 @@ use massorca_core_hosted_review::{HostedReviews, ReviewError};
 use massorca_protocol::methods::hosted_review::{
     self, HostedReviewCreateParams, HostedReviewCreated, HostedReviewCreationEligibility,
     HostedReviewForBranch, HostedReviewProviderStatusList, HostedReviewProviderStatusParams,
-    HostedReviewWorkspaceParams,
+    HostedReviewRateLimit, HostedReviewRateLimitParams, HostedReviewWorkspaceParams,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
@@ -86,7 +87,26 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             Permission::Read,
             provider_status,
         )?,
+        registries
+            .capabilities
+            .register(capabilities::HOSTED_REVIEW_PACING, Owner::Core)?,
+        registries.methods.register(
+            Owner::Core,
+            hosted_review::RATE_LIMIT,
+            capabilities::HOSTED_REVIEW_PACING,
+            Permission::Read,
+            rate_limit,
+        )?,
     ])
+}
+
+/// The request budget of this host's `gh` and the pause after a rate-limit refusal (decision 0189). `gh` runs in the
+/// neutral temporary folder; the answer never carries a token or the tool's output.
+async fn rate_limit(
+    _ctx: RequestCtx,
+    params: HostedReviewRateLimitParams,
+) -> Result<HostedReviewRateLimit, ErrorBody> {
+    blocking(move || Ok(REVIEWS.rate_limit(params.force))).await
 }
 
 /// The sign-in status of this host's `gh` and `glab` (decision 0188). The tools always run in the neutral temporary
@@ -173,6 +193,10 @@ fn review_error(error: ReviewError) -> ErrorBody {
         ReviewError::NotAuthenticated => ErrorBody::new(
             codes::HOSTED_REVIEW_NOT_AUTHENTICATED,
             "the provider's command-line tool is not logged in on this host; log it in there, then retry",
+        ),
+        ReviewError::RateLimited => ErrorBody::new(
+            codes::HOSTED_REVIEW_UNAVAILABLE,
+            "the provider's rate limit is reached; try again after it resets",
         ),
         ReviewError::Unavailable(message) => {
             ErrorBody::new(codes::HOSTED_REVIEW_UNAVAILABLE, message)

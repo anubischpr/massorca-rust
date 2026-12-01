@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use interprocess::local_socket::{ListenerOptions, tokio::Listener};
+use massorca_core_agents::history::UsualHomes;
 use massorca_core_agents::{
     Agents, AgentsConfig, Change, EnvProvider, Listener as ChangeListener, ProvidedEnv,
     ProviderError,
@@ -121,6 +122,33 @@ impl DiscoveryOptions {
     }
 }
 
+/// Where the history readers look beyond the user's home folder: `CODEX_HOME`, which Codex reads for its own logs
+/// (decision 0157). Only the environment's starts read it, so the explicit starts never reach a real folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HistoryOptions {
+    /// `CODEX_HOME`, when it is an absolute path.
+    pub(crate) codex_home: Option<PathBuf>,
+}
+
+/// The folders a start reads on the user's behalf: skill discovery's and the history readers'.
+#[derive(Debug, Clone, Default)]
+struct HomeOptions {
+    discovery: DiscoveryOptions,
+    history: HistoryOptions,
+}
+
+impl HistoryOptions {
+    /// `codex_home` from `CODEX_HOME`.
+    #[must_use]
+    pub(crate) fn from_env() -> Self {
+        Self {
+            codex_home: std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute()),
+        }
+    }
+}
+
 /// Starts services.
 #[derive(Debug)]
 pub struct Service;
@@ -142,7 +170,10 @@ impl Service {
             config,
             NetworkConfig::default(),
             vault_options,
-            discovery,
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::from_env(),
+            },
             None,
             self_update,
         )
@@ -168,7 +199,10 @@ impl Service {
             config,
             network,
             vault,
-            discovery,
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::default(),
+            },
             None,
             SelfUpdateOptions::from_env(),
         )
@@ -185,7 +219,10 @@ impl Service {
             config,
             NetworkConfig::default(),
             vault,
-            discovery,
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::from_env(),
+            },
             None,
             self_update,
         )
@@ -202,7 +239,7 @@ impl Service {
             config,
             network,
             vault,
-            DiscoveryOptions::default(),
+            HomeOptions::default(),
             None,
             SelfUpdateOptions::from_env(),
         )
@@ -219,7 +256,10 @@ impl Service {
             config,
             network,
             vault,
-            discovery,
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::from_env(),
+            },
             None,
             SelfUpdateOptions::from_env(),
         )
@@ -239,7 +279,10 @@ impl Service {
             config,
             network,
             vault,
-            discovery,
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::from_env(),
+            },
             Some(checked),
             SelfUpdateOptions::from_env(),
         )
@@ -256,7 +299,10 @@ impl Service {
             config,
             NetworkConfig::default(),
             vault,
-            discovery,
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::from_env(),
+            },
             None,
             Some(avatar),
             SelfUpdateOptions::from_env(),
@@ -268,7 +314,7 @@ impl Service {
         config: ServiceConfig,
         network: NetworkConfig,
         vault_options: VaultOptions,
-        discovery_options: DiscoveryOptions,
+        homes: HomeOptions,
         checked: Option<RootAccess>,
         self_update: SelfUpdateOptions,
     ) -> Result<RunningService, ServiceError> {
@@ -276,7 +322,7 @@ impl Service {
             config,
             network,
             vault_options,
-            discovery_options,
+            homes,
             checked,
             None,
             self_update,
@@ -288,12 +334,16 @@ impl Service {
         config: ServiceConfig,
         network: NetworkConfig,
         vault_options: VaultOptions,
-        discovery_options: DiscoveryOptions,
+        homes: HomeOptions,
         checked: Option<RootAccess>,
         avatar: Option<Arc<dyn AvatarTransport>>,
         self_update: SelfUpdateOptions,
     ) -> Result<RunningService, ServiceError> {
         let mut timings = StartTimings::new();
+        let HomeOptions {
+            discovery: discovery_options,
+            history: history_options,
+        } = homes;
         let ServiceConfig {
             profile,
             server_name,
@@ -437,8 +487,14 @@ impl Service {
             Arc::clone(&first_prompt_state),
             tokio::runtime::Handle::current(),
         ));
+        let usual_homes = UsualHomes {
+            user_home: discovery_options.home.clone(),
+            claude_config_dir: discovery_options.env.claude_config_dir.clone(),
+            codex_home: history_options.codex_home,
+        };
         let state = Arc::new(AppState {
             profile: profile.clone(),
+            usual_homes,
             store,
             events,
             agent_changes,

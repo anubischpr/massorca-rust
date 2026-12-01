@@ -11,7 +11,7 @@
 //! notification outside it becomes one warning notice per method that names it, never its content.
 
 mod items;
-mod launch;
+pub(crate) mod launch;
 mod requests;
 mod turns;
 

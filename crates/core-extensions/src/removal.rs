@@ -15,7 +15,7 @@ use crate::lockfile::{LockCli, LockEntry};
 use crate::review::uninstall_fingerprint;
 use crate::run_log::RunAction;
 use crate::run_log::log_len;
-use crate::service::{Extensions, describe};
+use crate::service::{Extensions, describe, installed_manifest};
 use massorca_ext_package::manifest::agent::{CliOs, uninstall_refusal};
 
 /// The result of `set_enabled`. `changed` is false when the package was already in that state.
@@ -116,7 +116,8 @@ impl Extensions {
         Ok(())
     }
 
-    /// Enables or disables an installed package. Disabling asks the remove guards first; files and data stay.
+    /// Enables or disables an installed package. Disabling asks the remove guards first; files and data stay. Enabling
+    /// a package this host does not meet is refused with `extension.min_host_not_met`.
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<EnabledOutcome, Error> {
         let _changes = self.lock_changes();
         let mut lockfile = self.read_lockfile()?;
@@ -124,6 +125,16 @@ impl Extensions {
         let entry = lockfile
             .get_mut(id)
             .ok_or_else(|| Error::NotInstalled(id.to_owned()))?;
+        // Any other problem with the installed files leaves enabling as it was; only the requirement refuses it.
+        if enabled
+            && let Err(error) = installed_manifest(&self.layout, entry)
+            && matches!(
+                error,
+                Error::Package(massorca_ext_package::Error::MinHostNotMet { .. })
+            )
+        {
+            return Err(error);
+        }
         let changed = entry.enabled != enabled;
         if changed {
             if !enabled {

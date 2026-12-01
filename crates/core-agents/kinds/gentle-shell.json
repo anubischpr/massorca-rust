@@ -9,6 +9,10 @@
   "resume": ["--", "--session", "{ref}"],
   "status": { "mechanism": "none" },
   "credentials": { "home_env": "PI_CODING_AGENT_DIR", "files": [], "strip_env": [] },
+  "instructions": {
+    "args": ["--append-system-prompt", "{text}"],
+    "supported_when": { "args": ["--help"], "contains": "--append-system-prompt" }
+  },
   "permission_modes": [
     {
       "id": "normal",

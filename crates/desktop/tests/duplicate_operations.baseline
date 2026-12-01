@@ -1,0 +1,38 @@
+# Ratchet baseline for hand-built duplicates of shared desktop components, counted on origin/main
+# at ad85434a2. One `pattern path count` per line; `path` is relative to crates/desktop/src.
+# A count may only go down. A change that lowers a count lowers its line here in the same commit.
+popover shell/home_start.rs 1
+popover shell/usage_popover.rs 1
+select-agent-host shell/delegate.rs 1
+select-agent-host shell/teams/dialogs.rs 3
+dialog shell/add_host.rs 1
+dialog shell/automations/editor.rs 1
+dialog shell/automations/mod.rs 1
+dialog shell/bring_back.rs 2
+dialog shell/close_confirm.rs 1
+dialog shell/delegate.rs 2
+dialog shell/git_install.rs 1
+dialog shell/host_remove.rs 1
+dialog shell/marketplace/add_folder.rs 1
+dialog shell/marketplace/dialogs.rs 4
+dialog shell/marketplace/import.rs 2
+dialog shell/marketplace/services.rs 1
+dialog shell/pairing.rs 1
+dialog shell/settings_remove_dialog.rs 1
+dialog shell/settings_secret_dialog.rs 1
+dialog shell/teams/dialogs.rs 7
+dialog shell/teams/new_project.rs 1
+dialog shell/teams/routine_confirm.rs 1
+dialog shell/work_panel.rs 1
+dialog shell/workspace_dialog_views.rs 2
+menu shell/marketplace/more_menu.rs 1
+menu shell/teams/card_menu.rs 1
+menu shell/teams/conference.rs 1
+menu shell/teams/filters.rs 1
+menu shell/teams/memory_menu.rs 1
+menu shell/teams/routine_menu.rs 1
+menu shell/teams/team_switch.rs 1
+menu shell/workspace_dialogs.rs 1
+kind-icon shell/marketplace/catalogue.rs 3
+kind-icon shell/marketplace/installed.rs 2
+kind-icon shell/marketplace/item.rs 2

@@ -34,6 +34,14 @@ mod imp {
             }
         }
     }
+
+    /// A tree dropped without being stopped, as a panic between its spawn and its stop leaves it, is stopped now: its group
+    /// would otherwise outlive the call. Windows already does this, since closing the job ends its processes.
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -97,3 +105,19 @@ mod imp {
 }
 
 pub(crate) use imp::{Tree, spawn};
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::spawn;
+
+    /// Dropping a tree that was never stopped ends its group, so a child that keeps running is killed (decision 0059).
+    #[test]
+    fn dropping_an_unstopped_tree_ends_its_group() {
+        let mut command = massorca_process::command("sleep");
+        command.arg("30");
+        let (mut child, tree) = spawn(&mut command).expect("sleep starts");
+        drop(tree);
+        let status = child.wait().expect("sleep is reaped");
+        assert!(!status.success(), "the group was not stopped: {status}");
+    }
+}

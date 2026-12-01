@@ -82,12 +82,12 @@
   "model": {
     "args": ["-m", "{value}"],
     "choices": [
-      { "id": "gpt-5.6-sol", "label": "GPT-5.6 Sol", "efforts": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] },
-      { "id": "gpt-5.6-terra", "label": "GPT-5.6 Terra", "efforts": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] },
-      { "id": "gpt-5.6-luna", "label": "GPT-5.6 Luna", "efforts": ["minimal", "low", "medium", "high", "xhigh", "max"] },
-      { "id": "gpt-5.5", "label": "GPT-5.5", "efforts": ["minimal", "low", "medium", "high", "xhigh"] },
-      { "id": "gpt-5.2-codex", "label": "GPT-5.2 Codex", "efforts": ["minimal", "low", "medium", "high", "xhigh"] }
-    ]
+      { "id": "gpt-6.2-astra", "label": "GPT-6.2 Astra", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"] },
+      { "id": "gpt-6.2-sol", "label": "GPT-6.2 Sol", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"] },
+      { "id": "gpt-6.1-terra", "label": "GPT-6.1 Terra", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"] },
+      { "id": "gpt-6-luna", "label": "GPT-6 Luna", "efforts": ["low", "medium", "high", "xhigh", "max"] }
+    ],
+    "discover": { "args": ["app-server"], "format": "codex-app-server" }
   },
   "effort": {
     "args": ["-c", "model_reasoning_effort={value}"],

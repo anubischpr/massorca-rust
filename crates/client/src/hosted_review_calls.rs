@@ -4,7 +4,7 @@ use massorca_protocol::capabilities;
 use massorca_protocol::methods::hosted_review::{
     self, HostedReviewCreateParams, HostedReviewCreated, HostedReviewCreationEligibility,
     HostedReviewForBranch, HostedReviewProviderStatusList, HostedReviewProviderStatusParams,
-    HostedReviewWorkspaceParams,
+    HostedReviewRateLimit, HostedReviewRateLimitParams, HostedReviewWorkspaceParams,
 };
 
 use crate::client::Client;
@@ -48,5 +48,21 @@ impl Client {
             });
         }
         self.call(hosted_review::PROVIDER_STATUS, params).await
+    }
+
+    /// `hosted_review.rate_limit`: the request budget of the host's `gh` and the pause after a rate-limit refusal
+    /// (decision 0189). A host without `hosted-review-pacing/1` is refused here with `CapabilityMissing`, before any
+    /// request is sent.
+    pub async fn hosted_review_rate_limit(
+        &self,
+        params: &HostedReviewRateLimitParams,
+    ) -> Result<HostedReviewRateLimit, ClientError> {
+        if !self.has_capability(capabilities::HOSTED_REVIEW_PACING) {
+            return Err(ClientError::CapabilityMissing {
+                what: "the provider request budget".to_owned(),
+                capability: capabilities::HOSTED_REVIEW_PACING.to_owned(),
+            });
+        }
+        self.call(hosted_review::RATE_LIMIT, params).await
     }
 }

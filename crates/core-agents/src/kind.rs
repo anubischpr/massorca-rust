@@ -80,6 +80,10 @@ pub struct KindDecl {
     /// Windows. A name the launch itself sets is set, not stripped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strip_inherited_env: Vec<String>,
+    /// The variables an agent run may set in its own start's `env` for this kind (decision 0191, G-h): an allowlist. Empty
+    /// means a run sets none; the owner's start is unchanged. The catalog refuses a name on the run floor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_env: Vec<String>,
     /// Where the kind's CLI saves a conversation per agent ref (decision 0160). When the file for a session's ref is not
     /// there, the session cannot resume. Absent means no check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,6 +283,8 @@ pub enum ListingFormat {
     Lines,
     /// A stream-json `control_response` whose `models` lists the CLI's picker rows.
     ClaudeControl,
+    /// The `model/list` reply of `app-server`, asked over the chat client's handshake (decision 0166, amendment).
+    CodexAppServer,
 }
 
 impl ModelDecl {
@@ -1315,6 +1321,12 @@ impl KindDecl {
                     "model.discover.stdin is longer than {MAX_DISCOVER_STDIN} bytes"
                 ));
             }
+            if discover.format == ListingFormat::CodexAppServer && discover.stdin.is_some() {
+                problems.push(
+                    "model.discover.stdin is not used by the codex-app-server format: its requests wait for each reply"
+                        .to_owned(),
+                );
+            }
         }
         let mut seen = std::collections::HashSet::new();
         let mut defaults = 0;
@@ -1838,7 +1850,7 @@ fn valid_event_name(name: &str) -> bool {
 }
 
 /// `[A-Za-z_][A-Za-z0-9_]*`.
-fn valid_env_name(name: &str) -> bool {
+pub(crate) fn valid_env_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()
@@ -3178,6 +3190,32 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_app_server_listing_takes_no_stdin() {
+        let listing = |stdin: Option<&str>| {
+            let mut discover =
+                serde_json::json!({ "args": ["app-server"], "format": "codex-app-server" });
+            if let Some(text) = stdin {
+                discover["stdin"] = serde_json::json!(text);
+            }
+            problems_of(|value| {
+                value["model"] = serde_json::json!({ "flag": "--model", "discover": discover });
+            })
+        };
+        let parsed: DiscoverDecl = serde_json::from_value(serde_json::json!({
+            "args": ["app-server"], "format": "codex-app-server"
+        }))
+        .expect("the format parses");
+        assert_eq!(parsed.format, ListingFormat::CodexAppServer);
+        let valid = listing(None);
+        assert!(valid.is_empty(), "{valid:?}");
+        let with_stdin = listing(Some("{}\n"));
+        assert!(
+            with_stdin.iter().any(|problem| problem.contains("stdin")),
+            "a stdin is refused: {with_stdin:?}"
+        );
+    }
+
+    #[test]
     fn the_built_in_kinds_list_models_only_where_their_vendor_has_a_listing() {
         let claude =
             KindDecl::from_json(include_str!("../kinds/claude.json")).expect("claude parses");
@@ -3216,17 +3254,44 @@ mod tests {
         assert_eq!(discover.args, ["models"]);
         assert_eq!(discover.stdin, None);
 
-        for text in [
-            include_str!("../kinds/codex.json"),
-            include_str!("../kinds/gentle-shell.json"),
-        ] {
-            let kind = KindDecl::from_json(text).expect("parses");
-            assert!(
-                kind.model
-                    .as_ref()
-                    .is_none_or(|model| model.discover.is_none())
-            );
-        }
+        let gentle =
+            KindDecl::from_json(include_str!("../kinds/gentle-shell.json")).expect("parses");
+        assert!(
+            gentle
+                .model
+                .as_ref()
+                .is_none_or(|model| model.discover.is_none())
+        );
+    }
+
+    #[test]
+    fn codex_lists_its_models_from_the_app_server_and_declares_the_families_it_features() {
+        let codex = KindDecl::from_json(include_str!("../kinds/codex.json")).expect("codex parses");
+        let discover = codex
+            .model
+            .as_ref()
+            .and_then(|model| model.discover.as_ref())
+            .expect("codex lists its models");
+        assert_eq!(discover.format, ListingFormat::CodexAppServer);
+        assert_eq!(discover.args, ["app-server"]);
+        assert_eq!(discover.stdin, None);
+        let ids: Vec<&str> = codex
+            .model
+            .as_ref()
+            .expect("codex takes a model")
+            .choices
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "gpt-6.2-astra",
+                "gpt-6.2-sol",
+                "gpt-6.1-terra",
+                "gpt-6-luna"
+            ]
+        );
     }
 
     #[test]
@@ -3278,11 +3343,10 @@ mod tests {
                 .and_then(|efforts| efforts.last())
                 .cloned()
         };
-        assert_eq!(ceiling("gpt-5.6-sol").as_deref(), Some("ultra"));
-        assert_eq!(ceiling("gpt-5.6-terra").as_deref(), Some("ultra"));
-        assert_eq!(ceiling("gpt-5.6-luna").as_deref(), Some("max"));
-        assert_eq!(ceiling("gpt-5.5").as_deref(), Some("xhigh"));
-        assert_eq!(ceiling("gpt-5.2-codex").as_deref(), Some("xhigh"));
+        assert_eq!(ceiling("gpt-6.2-sol").as_deref(), Some("ultra"));
+        assert_eq!(ceiling("gpt-6.1-terra").as_deref(), Some("ultra"));
+        assert_eq!(ceiling("gpt-6-luna").as_deref(), Some("max"));
+        assert_eq!(ceiling("gpt-6.2-astra").as_deref(), Some("ultra"));
         assert_eq!(
             codex
                 .effort
@@ -3290,13 +3354,13 @@ mod tests {
                 .and_then(|effort| effort.default.as_deref()),
             Some("medium")
         );
-        let (code, _) = refusal(codex.option_args(Some("gpt-5.5"), Some("ultra")));
+        let (code, _) = refusal(codex.option_args(Some("gpt-6-luna"), Some("ultra")));
         assert_eq!(code, codes::REQUEST_INVALID_PARAMS);
         assert_eq!(
             codex
-                .option_args(Some("gpt-5.6-sol"), Some("ultra"))
+                .option_args(Some("gpt-6.2-sol"), Some("ultra"))
                 .expect("sol goes up to ultra"),
-            ["-m", "gpt-5.6-sol", "-c", "model_reasoning_effort=ultra"]
+            ["-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=ultra"]
         );
 
         let antigravity = KindDecl::from_json(include_str!("../kinds/antigravity.json"))

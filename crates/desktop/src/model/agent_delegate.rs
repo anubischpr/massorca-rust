@@ -106,6 +106,9 @@ pub fn delegate_params(
         token: None,
         request_id: Some(request_id.to_owned()),
         permission_mode: None,
+        model: None,
+        effort: None,
+        fast: None,
     })
 }
 
