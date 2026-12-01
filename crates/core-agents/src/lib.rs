@@ -7,6 +7,7 @@ mod access_token;
 pub mod account_check;
 pub mod account_credential;
 pub mod accounts;
+pub mod antigravity_usage;
 mod attachments;
 pub mod catalog;
 pub mod chat;
@@ -32,6 +33,7 @@ pub mod provided_env;
 pub mod resolve;
 pub mod resume_state;
 mod run_notes;
+pub mod run_scope;
 mod session_options;
 pub mod sessions;
 pub mod sign_in;
@@ -40,6 +42,7 @@ mod state_file;
 pub mod status;
 pub mod title;
 pub mod usage;
+pub mod usage_refresh;
 pub mod vendor_endpoint;
 
 pub use account_credential::{Credential, CredentialAccessError, Secret};
@@ -51,6 +54,7 @@ pub use packages::{BuiltInPackages, KindPackages, PackageKind, PackageState, use
 pub use provided_env::{EnvProvider, PROVIDER_TIMEOUT, ProvidedEnv, ProviderError, SecretGrant};
 pub use resolve::{SearchEnv, VendorSearch};
 pub use resume_state::VendorEnv;
+pub use run_scope::RunIdentity;
 pub use sessions::{
     AgentError, Agents, AgentsConfig, ArchivedOutput, Change, ChatOpened, DELEGATION_DEPTH_DEFAULT,
     DELEGATION_DEPTH_MAX, DELEGATION_DEPTH_MIN, DELEGATION_DEPTH_SETTING, Listener, MergeResult,

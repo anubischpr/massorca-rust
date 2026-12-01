@@ -33,6 +33,10 @@ pub const WORKSPACE_STARTUP_AGENT: &str = "workspace-startup-agent/1";
 pub const WORKSPACE_IN_PLACE: &str = "workspace-in-place/1";
 /// `workspace.stop_runs`: stopping every agent run and terminal of a workspace while the workspace stays.
 pub const WORKSPACE_STOP_RUNS: &str = "workspace-stop-runs/1";
+/// `workspace.archive`, `workspace.unarchive` and `include_archived` on `workspace.list` (decision 0187).
+pub const WORKSPACE_ARCHIVE: &str = "workspace-archive/1";
+/// `workspace.pin` and `workspace.unpin` (decision 0187): a pin is stored, and no listing is ordered by it.
+pub const WORKSPACE_PIN: &str = "workspace-pin/1";
 pub const EVENTS: &str = "events/1";
 pub const CONFIG: &str = "config/1";
 /// Paired devices and pairing offers (decision 0041).
@@ -101,6 +105,10 @@ pub const GIT_PROJECT_BRANCHES: &str = "git-project-branches/1";
 pub const GIT_REMOTE_IDENTITY: &str = "git-remote-identity/1";
 /// `git.rebase_base`: rebasing a worktree's branch onto its base branch (decision 0181).
 pub const GIT_REBASE_BASE: &str = "git-rebase-base/1";
+/// The hosted review methods (`hosted_review.*`): a branch's pull or merge request, creating one, and whether one can be created (decision 0186).
+pub const HOSTED_REVIEW: &str = "hosted-review/1";
+/// `hosted_review.provider_status`: the sign-in status of the host's `gh` and `glab`, read-only (decision 0188).
+pub const HOSTED_REVIEW_STATUS: &str = "hosted-review-status/1";
 /// The secret vault (`secret.*`, decision 0071).
 pub const SECRETS: &str = "secrets/1";
 /// Bot Teams methods (`team.*`, `task.*`) and the `team.changed` and `task.changed` topics (decision 0072).
@@ -180,3 +188,7 @@ pub const TEAM_MESSAGES: &str = "team-messages/1";
 /// Orchestration Runs and their tasks (`orchestration.*`, CLI-12, decision 0190), apart from the Bot Teams Board. A CLI
 /// refuses an orchestration mutation with `orchestration.migration_required` when the host does not offer it.
 pub const ORCHESTRATION: &str = "orchestration/1";
+/// Agent run identity (decision 0191): a local `hello.auth` may carry a run's session and token, and the connection then
+/// acts as that run, which may create sessions, workspaces and terminals only in its own project. A client without it
+/// acts as the owner, as before.
+pub const AGENT_RUN_IDENTITY: &str = "agent-run-identity/1";

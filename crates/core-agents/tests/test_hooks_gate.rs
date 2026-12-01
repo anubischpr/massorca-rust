@@ -64,6 +64,67 @@ fn only_dev_dependencies_enable_the_test_hooks_feature() {
     );
 }
 
+/// Whether a manifest dev-depends on `massorca-server` without enabling `test-hooks` on `massorca-core-agents` in a
+/// dev-dependency section. Such a test build would run the server's usage refresher without the reach gate, which
+/// keeps every test build off the real vendor hosts.
+fn server_tests_lack_the_reach_gate(text: &str) -> bool {
+    let mut section = String::new();
+    let mut server = false;
+    let mut hooks = false;
+    for line in text.lines() {
+        let code = line.split('#').next().unwrap_or_default().trim();
+        if let Some(header) = code
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            section = header.trim_matches(['[', ']']).to_owned();
+            continue;
+        }
+        if section != "dev-dependencies" && !section.ends_with(".dev-dependencies") {
+            continue;
+        }
+        let key = code.split(['=', '.']).next().unwrap_or_default().trim();
+        server |= key == "massorca-server";
+        hooks |= key == "massorca-core-agents" && code.contains(FEATURE);
+    }
+    server && !hooks
+}
+
+#[test]
+fn every_crate_that_tests_against_the_server_enables_the_test_hooks() {
+    let offending: Vec<String> = manifests()
+        .into_iter()
+        .filter(|manifest| {
+            server_tests_lack_the_reach_gate(&fs::read_to_string(manifest).expect("a manifest"))
+        })
+        .map(|manifest| manifest.display().to_string())
+        .collect();
+    assert!(
+        offending.is_empty(),
+        "these dev-depend on massorca-server without massorca-core-agents `{FEATURE}`, so their tests could reach a \
+         real vendor host:\n{}",
+        offending.join("\n")
+    );
+}
+
+#[test]
+fn the_reach_gate_check_flags_a_server_dev_dependency_without_the_hooks() {
+    let hooks = r#"massorca-core-agents = { workspace = true, features = ["test-hooks"] }"#;
+    assert!(server_tests_lack_the_reach_gate(
+        "[dev-dependencies]\nmassorca-server.workspace = true\n"
+    ));
+    assert!(!server_tests_lack_the_reach_gate(&format!(
+        "[dev-dependencies]\nmassorca-server.workspace = true\n{hooks}\n"
+    )));
+    // A normal dependency on the hooks does not count, and a crate that does not test against the server is not asked.
+    assert!(server_tests_lack_the_reach_gate(&format!(
+        "[dependencies]\n{hooks}\n[dev-dependencies]\nmassorca-server = {{ workspace = true }}\n"
+    )));
+    assert!(!server_tests_lack_the_reach_gate(
+        "[dependencies]\nmassorca-server.workspace = true\n"
+    ));
+}
+
 #[test]
 fn the_check_flags_a_normal_dependency_and_allows_dev_dependencies() {
     let cli = Path::new("crates/cli/Cargo.toml");

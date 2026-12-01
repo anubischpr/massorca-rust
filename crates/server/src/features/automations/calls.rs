@@ -7,7 +7,7 @@ use massorca_core_schedule::CompiledSchedule;
 use massorca_core_store::{AutomationRow, Store, StoreError, new_id, now_ms};
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::methods::automations::{
-    Automation, AutomationCreateParams, AutomationFencedRef, AutomationList, AutomationOwner,
+    self, Automation, AutomationCreateParams, AutomationFencedRef, AutomationList, AutomationOwner,
     AutomationRef, AutomationUpdateParams,
 };
 use massorca_protocol::{ErrorBody, codes};
@@ -18,6 +18,7 @@ use super::definition::{
 use super::destination::{self, Stored};
 use super::launch_options::{check_effort_declared, check_extra_args, check_reuse, stored_args};
 use super::ownership::{fence, fence_cleanup, is_orphan, lost_fence, runnable};
+use super::run_scope;
 use super::selectors::automation;
 use super::view::automation_view;
 use crate::context::RequestCtx;
@@ -61,6 +62,7 @@ pub(super) async fn create(
     let host = HostZone::read();
     let domain = shared(&ctx);
     let git = ctx.state.git.clone();
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, agents| {
         let key = optional_text(params.creation_key.clone());
         if let Some(key) = key.as_deref()
@@ -72,6 +74,7 @@ pub(super) async fn create(
         }
         let now = now_ms();
         let row = new_row(&domain, &git, agents, &params, now, key)?;
+        run_scope(&principal, automations::CREATE, row.project_id.as_deref())?;
         let compiled = check(&row, agents, &host)?;
         let row = AutomationRow {
             next_run_at: next_run(&row, &compiled, now),
@@ -103,13 +106,16 @@ pub(super) async fn update(
     let host = HostZone::read();
     let domain = shared(&ctx);
     let git = ctx.state.git.clone();
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, agents| {
         let old = automation(store, &params.automation)?;
+        run_scope(&principal, automations::UPDATE, old.project_id.as_deref())?;
         // The owner seen is checked again by the write itself, so an owner changed meanwhile is never overwritten.
         let seen = fence(store, &old.id, params.expected_owner.as_ref())?.owner;
         let now = now_ms();
         let mut row = old.clone();
         let schedule_moved = apply_edit(&mut row, &params, &domain, &git, agents, now)?;
+        run_scope(&principal, automations::UPDATE, row.project_id.as_deref())?;
         let compiled = check(&row, agents, &host)?;
         let next = if !row.enabled {
             NextRun::Clear
@@ -136,8 +142,11 @@ pub(super) async fn remove(
     params: AutomationFencedRef,
 ) -> Result<Automation, ErrorBody> {
     let host = HostZone::read();
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, _agents| {
         let row = automation(store, &params.automation)?;
+        // Removal stays in a run's scope too (decision 0191).
+        run_scope(&principal, automations::REMOVE, row.project_id.as_deref())?;
         // An orphan can be removed, but only by a caller that saw its owner now (AUTO-08).
         let seen = fence_cleanup(store, &row.id, params.expected_owner.as_ref())?;
         let removed = automation_view(store, &row, &host)?;
@@ -183,8 +192,16 @@ async fn set_enabled(
     enabled: bool,
 ) -> Result<Automation, ErrorBody> {
     let host = HostZone::read();
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, agents| {
         let row = automation(store, &params.automation)?;
+        // Enabling lets the timer start runs in the automation's project; disabling stays in a run's scope too.
+        let method = if enabled {
+            automations::ENABLE
+        } else {
+            automations::DISABLE
+        };
+        run_scope(&principal, method, row.project_id.as_deref())?;
         let expected = params.expected_owner.as_ref();
         // An orphan is never enabled, so it never shows enabled without being able to run; it can still be disabled.
         let seen = if enabled {

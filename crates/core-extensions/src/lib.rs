@@ -13,6 +13,8 @@ mod install_log_tail;
 pub mod item;
 pub mod layout;
 pub mod lockfile;
+#[cfg(test)]
+mod logo_check;
 pub mod program_reinstall;
 pub mod program_update;
 pub mod removal;

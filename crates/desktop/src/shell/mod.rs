@@ -17,6 +17,7 @@ mod display_settings;
 mod git_install;
 mod home_start;
 mod host_remove;
+pub mod key_table;
 mod marketplace;
 mod pairing;
 mod pairing_qr;
@@ -38,7 +39,9 @@ mod session_child_wait;
 mod session_grid;
 mod session_options;
 mod session_rename;
+mod session_tooltip;
 mod session_view;
+mod sessions_tab;
 mod setting_rows;
 mod settings;
 mod settings_remove_dialog;
@@ -133,6 +136,8 @@ mod git_install_tests;
 mod home_start_tests;
 #[cfg(test)]
 mod host_remove_tests;
+#[cfg(test)]
+mod key_table_tests;
 #[cfg(test)]
 mod marketplace_accounts_tests;
 #[cfg(test)]

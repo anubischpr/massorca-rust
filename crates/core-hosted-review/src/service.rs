@@ -1,0 +1,447 @@
+//! The hosted review methods: which provider answers for a workspace, the branch's review, and whether a review can be
+//! created from the branch (decision 0186). Eligibility is one set of rules for every provider; the provider supplies
+//! only the lookup and the create.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use massorca_core_git::{Git, GitError};
+use massorca_protocol::methods::git::remotes::Provider;
+use massorca_protocol::methods::hosted_review::{
+    HostedReview, HostedReviewBlockedReason, HostedReviewCreateParams, HostedReviewCreated,
+    HostedReviewCreationEligibility, HostedReviewForBranch, HostedReviewLookup,
+    HostedReviewProviderStatus, HostedReviewProviderStatusList,
+};
+
+use crate::cache::{LookupCache, Slot};
+use crate::error::ReviewError;
+use crate::github::GitHub;
+use crate::provider::{CreateRequest, ReviewProvider, Target};
+use crate::sign_in::{self, Tool};
+
+/// How long a branch's answer is reused: long enough that a panel asking on every repaint asks `gh` once.
+const DEFAULT_TTL: Duration = Duration::from_secs(45);
+/// How long the provider sign-in status is reused, so a settings screen does not spawn the tools repeatedly (0188).
+const DEFAULT_STATUS_TTL: Duration = Duration::from_secs(60);
+
+/// The provider sign-in rows and when they were read.
+type KeptStatus = (Instant, Vec<HostedReviewProviderStatus>);
+
+/// The hosted review service. It holds the `gh` and `glab` programs to run and the recent answers; it holds no token.
+#[derive(Debug)]
+pub struct HostedReviews {
+    gh: PathBuf,
+    glab: PathBuf,
+    ttl: Duration,
+    status_ttl: Duration,
+    cache: Mutex<LookupCache>,
+    status_cache: Mutex<Option<KeptStatus>>,
+}
+
+impl HostedReviews {
+    /// A service that runs `gh` at `gh` (a bare name is looked up on the PATH) with the default answer lifetime.
+    pub fn new(gh: impl Into<PathBuf>) -> Self {
+        Self::with_ttl(gh, DEFAULT_TTL)
+    }
+
+    /// A service whose answers live for `ttl`; zero asks the provider every time.
+    pub fn with_ttl(gh: impl Into<PathBuf>, ttl: Duration) -> Self {
+        Self {
+            gh: gh.into(),
+            glab: PathBuf::from("glab"),
+            ttl,
+            status_ttl: DEFAULT_STATUS_TTL,
+            cache: Mutex::new(LookupCache::default()),
+            status_cache: Mutex::new(None),
+        }
+    }
+
+    /// Runs `glab` at `glab` instead of `glab` on the PATH.
+    #[must_use]
+    pub fn with_glab(mut self, glab: impl Into<PathBuf>) -> Self {
+        self.glab = glab.into();
+        self
+    }
+
+    /// Keeps the provider sign-in status for `ttl`; zero asks the tools every time.
+    #[must_use]
+    pub fn with_status_ttl(mut self, ttl: Duration) -> Self {
+        self.status_ttl = ttl;
+        self
+    }
+
+    /// Whether the host's `gh` and `glab` are installed and signed in (decision 0188). Read-only: it never signs in,
+    /// never reads a token, and keeps no token text. The tools run side by side in the neutral temporary folder, never a
+    /// workspace. `first` puts that provider's row first. The rows are kept for the status lifetime, for every caller on
+    /// this host; one refresh runs at a time, and callers that arrive during it wait for its rows.
+    pub fn provider_status(&self, first: Option<Provider>) -> HostedReviewProviderStatusList {
+        let mut kept = self.status_cache();
+        let fresh = kept
+            .as_ref()
+            .filter(|(stored, _)| stored.elapsed() < self.status_ttl)
+            .map(|(_, rows)| rows.clone());
+        let mut providers = match fresh {
+            Some(rows) => rows,
+            None => {
+                let rows = self.read_status();
+                *kept = Some((Instant::now(), rows.clone()));
+                rows
+            }
+        };
+        drop(kept);
+        if let Some(first) = first {
+            providers.sort_by_key(|row| row.provider != first);
+        }
+        HostedReviewProviderStatusList { providers }
+    }
+
+    /// Runs `gh` and `glab` at the same time and returns their rows, GitHub first.
+    fn read_status(&self) -> Vec<HostedReviewProviderStatus> {
+        let gh = Tool {
+            provider: Provider::Github,
+            name: "gh",
+            program: &self.gh,
+        };
+        let glab = Tool {
+            provider: Provider::Gitlab,
+            name: "glab",
+            program: &self.glab,
+        };
+        std::thread::scope(|scope| {
+            let gitlab = scope.spawn(move || sign_in::status(glab));
+            let github = sign_in::status(gh);
+            let gitlab = gitlab.join().unwrap_or_else(|_| sign_in::panicked(glab));
+            vec![github, gitlab]
+        })
+    }
+
+    /// The provider of the primary remote of the repository at `dir`.
+    ///
+    /// # Errors
+    /// Git could not read the repository's remotes.
+    pub fn workspace_provider(&self, git: &Git, dir: &Path) -> Result<Provider, ReviewError> {
+        Ok(Remote::resolve(git, dir)?.provider)
+    }
+
+    fn status_cache(&self) -> MutexGuard<'_, Option<KeptStatus>> {
+        self.status_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The review of the branch checked out in `dir`. An unsupported provider is an answer, not an error.
+    ///
+    /// # Errors
+    /// The provider's command is missing, not logged in, or could not answer; or git could not read the repository.
+    pub fn for_branch(&self, git: &Git, dir: &Path) -> Result<HostedReviewForBranch, ReviewError> {
+        let remote = Remote::resolve(git, dir)?;
+        match self.route(&remote) {
+            Route::Unsupported(provider) => Ok(HostedReviewForBranch::Unsupported { provider }),
+            Route::Supported { provider, repo } => {
+                let kind = provider.provider();
+                let Some(current) = git.branches(dir)?.into_iter().find(|branch| branch.current)
+                else {
+                    return Ok(HostedReviewForBranch::NoReview { provider: kind });
+                };
+                let review = self.lookup(&*provider, dir, &repo, &current.name, &current.commit)?;
+                Ok(match review {
+                    Some(review) => HostedReviewForBranch::Review {
+                        provider: kind,
+                        review,
+                    },
+                    None => HostedReviewForBranch::NoReview { provider: kind },
+                })
+            }
+        }
+    }
+
+    /// Whether a review can be created from the branch checked out in `dir`, into the repository's default base.
+    ///
+    /// # Errors
+    /// Only git failing to read the repository; a missing or logged-out provider is a blocked reason instead.
+    pub fn creation_eligibility(
+        &self,
+        git: &Git,
+        dir: &Path,
+    ) -> Result<HostedReviewCreationEligibility, ReviewError> {
+        Ok(self.eligibility(git, dir, None)?.eligibility)
+    }
+
+    /// Creates a review of the branch checked out in `dir` into `params.base`, after the same checks
+    /// `creation_eligibility` makes. A refusal names its reason; an existing review rides along with it.
+    ///
+    /// # Errors
+    /// The provider's command is missing, not logged in, or could not answer, or it refused for an unnamed reason.
+    pub fn create(
+        &self,
+        git: &Git,
+        dir: &Path,
+        params: &HostedReviewCreateParams,
+    ) -> Result<HostedReviewCreated, ReviewError> {
+        let checked = self.eligibility(git, dir, Some(params.base.trim()))?;
+        let eligibility = checked.eligibility;
+        let Some(supported) = checked.supported.filter(|_| eligibility.can_create) else {
+            return match eligibility.blocked_reason {
+                Some(reason) => Ok(HostedReviewCreated::Refused {
+                    reason,
+                    review: eligibility.review,
+                }),
+                None => Err(ReviewError::Unavailable(
+                    "it could not confirm that no review exists yet".to_owned(),
+                )),
+            };
+        };
+        let Some(head) = eligibility.head.clone() else {
+            return Err(ReviewError::Unavailable("the branch is unknown".to_owned()));
+        };
+        let target = Target {
+            dir,
+            repo: &supported.repo,
+        };
+        let request = CreateRequest {
+            base: &supported.base,
+            title: params.title.trim(),
+            body: &params.body,
+            draft: params.draft,
+        };
+        let created = supported.provider.create(target, &request);
+        self.cache().forget(dir);
+        match created {
+            Ok(review) => Ok(HostedReviewCreated::Created { review }),
+            Err(ReviewError::AlreadyExists) => {
+                let existing = supported.provider.for_branch(target, &head)?;
+                Ok(HostedReviewCreated::Refused {
+                    reason: HostedReviewBlockedReason::ExistingReview,
+                    review: existing,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn route(&self, remote: &Remote) -> Route {
+        match (remote.provider, &remote.repo) {
+            (Provider::Github, Some(repo)) => Route::Supported {
+                provider: Box::new(GitHub::new(self.gh.clone())),
+                repo: repo.clone(),
+            },
+            (provider, _) => Route::Unsupported(provider),
+        }
+    }
+
+    fn lookup(
+        &self,
+        provider: &dyn ReviewProvider,
+        dir: &Path,
+        repo: &str,
+        branch: &str,
+        head: &str,
+    ) -> Result<Option<HostedReview>, ReviewError> {
+        let now = Instant::now();
+        let slot = Slot {
+            dir,
+            repo,
+            branch,
+            head,
+        };
+        if let Some(answer) = self.cache().get(slot, self.ttl, now) {
+            return Ok(answer);
+        }
+        let review = provider.for_branch(Target { dir, repo }, branch)?;
+        self.cache().put(slot, review.clone(), self.ttl, now);
+        Ok(review)
+    }
+
+    fn eligibility(
+        &self,
+        git: &Git,
+        dir: &Path,
+        submitted_base: Option<&str>,
+    ) -> Result<Checked, ReviewError> {
+        let remote = Remote::resolve(git, dir)?;
+        let current = git.branches(dir)?.into_iter().find(|branch| branch.current);
+        let default_base = git.default_base(dir)?.map(|base| base.name);
+        let mut eligibility = HostedReviewCreationEligibility {
+            provider: remote.provider,
+            can_create: false,
+            blocked_reason: None,
+            lookup: HostedReviewLookup::NotFound,
+            review: None,
+            default_base: default_base.clone(),
+            head: current.as_ref().map(|branch| branch.name.clone()),
+        };
+        let Some(current) = current else {
+            eligibility.blocked_reason = Some(HostedReviewBlockedReason::DetachedHead);
+            return Ok(Checked::without_provider(eligibility));
+        };
+        let (provider, repo) = match self.route(&remote) {
+            Route::Supported { provider, repo } => (provider, repo),
+            Route::Unsupported(_) => {
+                eligibility.blocked_reason = Some(HostedReviewBlockedReason::UnsupportedProvider);
+                return Ok(Checked::without_provider(eligibility));
+            }
+        };
+        let mut login_block = None;
+        match self.lookup(&*provider, dir, &repo, &current.name, &current.commit) {
+            Ok(Some(review)) => {
+                eligibility.lookup = HostedReviewLookup::Found;
+                eligibility.blocked_reason = Some(HostedReviewBlockedReason::ExistingReview);
+                eligibility.review = Some(review);
+                return Ok(Checked::with_provider(eligibility, provider, repo, None));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eligibility.lookup = HostedReviewLookup::Unavailable;
+                login_block = match error {
+                    ReviewError::CliMissing => Some(HostedReviewBlockedReason::ProviderCliMissing),
+                    ReviewError::NotAuthenticated => Some(HostedReviewBlockedReason::AuthRequired),
+                    _ => None,
+                };
+            }
+        }
+        let submitted = submitted_base.map(|base| short_branch(base, &remote.names));
+        let base = submitted.clone().or_else(|| {
+            default_base
+                .as_deref()
+                .map(|base| short_branch(base, &remote.names))
+        });
+        let upstream_missing = current.upstream.is_none() || current.upstream_gone;
+        let base_missing_on_remote = match &submitted {
+            Some(base) => !git.remote_branch_exists(dir, base)?,
+            None => false,
+        };
+        let blocked = if base
+            .as_deref()
+            .is_some_and(|base| base.eq_ignore_ascii_case(&current.name))
+        {
+            Some(HostedReviewBlockedReason::DefaultBranch)
+        } else if git.status_dirty(dir)? {
+            Some(HostedReviewBlockedReason::Dirty)
+        } else if upstream_missing {
+            Some(HostedReviewBlockedReason::NoUpstream)
+        } else if current.behind.unwrap_or(0) > 0 {
+            Some(HostedReviewBlockedReason::NeedsSync)
+        } else if login_block.is_some() {
+            login_block
+        } else if current.ahead.unwrap_or(0) > 0 {
+            Some(HostedReviewBlockedReason::NeedsPush)
+        } else if base_missing_on_remote {
+            Some(HostedReviewBlockedReason::BaseNotOnRemote)
+        } else {
+            None
+        };
+        eligibility.blocked_reason = blocked;
+        eligibility.can_create = blocked.is_none()
+            && eligibility.lookup != HostedReviewLookup::Unavailable
+            && base.is_some();
+        Ok(Checked::with_provider(eligibility, provider, repo, base))
+    }
+
+    fn cache(&self) -> MutexGuard<'_, LookupCache> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The provider a workspace's branches are reviewed on, decided from its primary remote.
+enum Route {
+    Supported {
+        provider: Box<dyn ReviewProvider>,
+        repo: String,
+    },
+    Unsupported(Provider),
+}
+
+/// The remotes of a repository: the primary one's provider and `owner/repo`, and every remote's name.
+struct Remote {
+    provider: Provider,
+    repo: Option<String>,
+    names: Vec<String>,
+}
+
+impl Remote {
+    fn resolve(git: &Git, dir: &Path) -> Result<Self, GitError> {
+        let identities = git.remote_identities(dir)?;
+        let names = identities
+            .iter()
+            .map(|remote| remote.remote.clone())
+            .collect();
+        Ok(match identities.iter().find(|remote| remote.primary) {
+            Some(primary) => Self {
+                provider: primary.provider,
+                repo: plain_repo(&primary.host, &primary.owner, &primary.repo),
+                names,
+            },
+            None => Self {
+                provider: Provider::Unknown,
+                repo: None,
+                names,
+            },
+        })
+    }
+}
+
+/// The `HOST/OWNER/REPO` gh is given, when the owner and the repo are each one plain segment on github.com. A path with
+/// more segments, a segment gh would read as an option, a dot path, or any other character would let gh read part of the
+/// path as a host, so such a remote answers unsupported.
+fn plain_repo(host: &str, owner: &str, repo: &str) -> Option<String> {
+    let plain = |segment: &str| {
+        !segment.is_empty()
+            && !segment.starts_with('-')
+            && segment != "."
+            && segment != ".."
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    (host == "github.com" && plain(owner) && plain(repo)).then(|| format!("{host}/{owner}/{repo}"))
+}
+
+/// An eligibility answer with the provider and repository that produced it, when there is one.
+struct Checked {
+    eligibility: HostedReviewCreationEligibility,
+    supported: Option<Supported>,
+}
+
+struct Supported {
+    provider: Box<dyn ReviewProvider>,
+    repo: String,
+    base: String,
+}
+
+impl Checked {
+    fn without_provider(eligibility: HostedReviewCreationEligibility) -> Self {
+        Self {
+            eligibility,
+            supported: None,
+        }
+    }
+
+    fn with_provider(
+        eligibility: HostedReviewCreationEligibility,
+        provider: Box<dyn ReviewProvider>,
+        repo: String,
+        base: Option<String>,
+    ) -> Self {
+        let base = base.unwrap_or_default();
+        Self {
+            eligibility,
+            supported: Some(Supported {
+                provider,
+                repo,
+                base,
+            }),
+        }
+    }
+}
+
+/// A base named the way git or the user writes it, as the bare branch name a provider takes: `origin/main` is `main`.
+fn short_branch(name: &str, remotes: &[String]) -> String {
+    let name = name.trim().trim_start_matches("refs/heads/");
+    let name = name.strip_prefix("refs/remotes/").unwrap_or(name);
+    remotes
+        .iter()
+        .find_map(|remote| name.strip_prefix(&format!("{remote}/")))
+        .unwrap_or(name)
+        .to_owned()
+}

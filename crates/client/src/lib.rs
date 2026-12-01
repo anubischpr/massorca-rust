@@ -16,6 +16,7 @@ mod git_calls;
 mod handshake;
 mod host_link;
 mod host_storage;
+mod hosted_review_calls;
 mod hosted_service_calls;
 #[cfg(feature = "local")]
 mod hosts;

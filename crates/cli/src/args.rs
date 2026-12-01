@@ -145,6 +145,12 @@ pub enum Commands {
         #[command(subcommand)]
         command: crate::git::GitCommand,
     },
+    /// Shows the pull or merge request of a workspace's branch, creates one, says whether one can be created (decision
+    /// 0186), and shows whether the host's gh and glab are signed in (decision 0188).
+    Review {
+        #[command(subcommand)]
+        command: crate::review::ReviewCommand,
+    },
     /// Lists and reads the files of a workspace, held inside its root. Works with --host.
     File {
         #[command(subcommand)]
@@ -408,10 +414,30 @@ pub enum WorkspaceCommand {
     /// Creates a worktree on a new branch (git project), or registers a folder (folder project). With `--in-place`,
     /// registers the project's own checkout instead (decision 0112).
     Create(Box<WorkspaceCreateArgs>),
-    /// Lists every workspace, or only those of one project.
+    /// Lists every workspace that is not archived, or only those of one project; `--archived` adds the archived ones.
     List(WorkspaceListArgs),
     /// Shows one workspace, selected by id, name or path.
     Show {
+        /// Workspace id, name or path.
+        workspace: String,
+    },
+    /// Archives a workspace: `workspace list` leaves it out until `--archived` asks for it. Changes nothing else.
+    Archive {
+        /// Workspace id, name or path.
+        workspace: String,
+    },
+    /// Lists an archived workspace again.
+    Unarchive {
+        /// Workspace id, name or path.
+        workspace: String,
+    },
+    /// Pins a workspace. A pin is stored and orders no listing.
+    Pin {
+        /// Workspace id, name or path.
+        workspace: String,
+    },
+    /// Unpins a workspace.
+    Unpin {
         /// Workspace id, name or path.
         workspace: String,
     },
@@ -556,6 +582,9 @@ pub struct WorkspaceListArgs {
     /// Only the workspaces of this project (id, name or path).
     #[arg(long, value_name = "PROJECT")]
     pub project: Option<String>,
+    /// Lists the archived workspaces too, among the others (decision 0187).
+    #[arg(long)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Args)]

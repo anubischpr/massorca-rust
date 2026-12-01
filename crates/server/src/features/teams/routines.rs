@@ -20,7 +20,7 @@ use crate::error::ServiceError;
 use crate::features::agents::secret_grant;
 use crate::features::workspace_domain::{for_mutation, publish};
 use crate::owner::Owner;
-use crate::permission::Permission;
+use crate::permission::{Permission, Principal};
 use crate::registry::RegistrationHandle;
 
 use super::routine_run::{prepare_run, routine_grant, start_run};
@@ -123,7 +123,9 @@ async fn add(ctx: RequestCtx, params: RoutineAddParams) -> Result<Routine, Error
     let admin = is_admin(&ctx);
     let host = HostZone::read();
     let known = host.clone();
+    let principal = ctx.principal.clone();
     let row = blocking(&ctx, move |store, _agents| {
+        team_scope(store, &principal, teams::ROUTINE_ADD, &params.team)?;
         add_routine(store, params, admin, now_ms(), &known)
     })
     .await?;
@@ -135,7 +137,9 @@ async fn update(ctx: RequestCtx, params: RoutineUpdateParams) -> Result<Routine,
     let admin = is_admin(&ctx);
     let host = HostZone::read();
     let known = host.clone();
+    let principal = ctx.principal.clone();
     let row = blocking(&ctx, move |store, _agents| {
+        team_scope(store, &principal, teams::ROUTINE_UPDATE, &params.team)?;
         update_routine(store, &params, admin, now_ms(), &known)
     })
     .await?;
@@ -159,7 +163,9 @@ async fn pause(ctx: RequestCtx, params: RoutineRef) -> Result<Routine, ErrorBody
 }
 
 async fn resume(ctx: RequestCtx, params: RoutineRef) -> Result<Routine, ErrorBody> {
+    let principal = ctx.principal.clone();
     let row = blocking(&ctx, move |store, _agents| {
+        team_scope(store, &principal, teams::ROUTINE_RESUME, &params.team)?;
         set_paused(store, &params, false, now_ms())
     })
     .await?;
@@ -187,12 +193,29 @@ async fn run(ctx: RequestCtx, params: RoutineRef) -> Result<RoutineRun, ErrorBod
     let workspaces = for_mutation(&ctx).await?;
     // A manual run receives vault secrets only when the caller and the routine's creator both held host-admin scope.
     let caller_admin = is_admin(&ctx);
+    let principal = ctx.principal.clone();
     let (changes, run) = blocking(&ctx, move |store, agents| {
+        team_scope(store, &principal, teams::ROUTINE_RUN, &params.team)?;
         run_now(store, agents, &workspaces, &params, caller_admin, now_ms())
     })
     .await?;
     publish_changes(&ctx.state, &changes);
     Ok(run)
+}
+
+/// An agent run schedules, resumes or runs a routine only for a team whose places lie in its scope: the timer starts
+/// the routine's tasks later with the owner's handle (decision 0191). Other principals pass.
+fn team_scope(
+    store: &Store,
+    principal: &Principal,
+    method: &str,
+    team: &str,
+) -> Result<(), ErrorBody> {
+    if principal.run().is_none() {
+        return Ok(());
+    }
+    let team = selectors::team(store, team)?;
+    super::require_team_in_scope(store, principal, method, &team)
 }
 
 /// Whether the caller holds host-admin scope, the scope vault secrets need (decision 0071).

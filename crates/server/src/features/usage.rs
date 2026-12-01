@@ -1,7 +1,11 @@
 //! `usage.list` and `usage.refresh` (capability `usage/1`, decision 0154): each agent account's usage, read on this host
-//! from its local logs into one cache that a refresher fills. No setting gates it (owner ruling of 2026-11-28); the cost
-//! stays bounded instead: the cache, one read a minute per account, a doubling backoff after a failed read, and no read
-//! at all of an account that is signed out. Reads never fetch.
+//! into one cache that a refresher fills. A signed-in account of a kind with an official usage endpoint is read there
+//! first, with its own credential lent by `Agents::with_account_credential` (decision 0176, amendment of 2026-11-29);
+//! when that read fails, the last good endpoint reading is kept within its limit, else the account's local logs are
+//! read instead and the answer says `error`. No setting gates it (owner ruling of 2026-11-28); the cost stays bounded
+//! instead: the cache, one read a minute per account, a doubling backoff after a failed read, and no read at all of an
+//! account that is signed out. `usage.list` never fetches. A kind with no account reads on this host as one row under the
+//! reserved id `host` (decision 0158), through the same cache.
 
 pub(super) mod commands;
 
@@ -14,7 +18,8 @@ use massorca_core_agents::usage;
 use massorca_core_store::{AgentAccountRow, now_ms};
 use massorca_protocol::methods::events::{ChangeEvent, TOPIC_ACCOUNTS_CHANGED};
 use massorca_protocol::methods::usage::{
-    self as wire, AccountUsage, TOPIC_USAGE_CHANGED, UsageList, UsageParams, UsageState,
+    self as wire, AccountUsage, ExtraUsage, TOPIC_USAGE_CHANGED, UsageList, UsageParams,
+    UsageSource, UsageState, UsageWindow,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 use tokio::sync::Notify;
@@ -28,12 +33,23 @@ use crate::registry::RegistrationHandle;
 use crate::shutdown::ShutdownSignal;
 use crate::store_blocking;
 
+mod claude_api;
+mod codex_api;
+mod host;
+mod official;
+mod recovery;
+
+use recovery::{AuthMarks, Recovery};
+
 /// How often an account is read when its last read worked.
 const INTERVAL_MS: i64 = 60_000;
 /// The longest wait after failed reads; each failure doubles the wait from `INTERVAL_MS` up to it.
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
-/// A refresh this soon after a fetch answers the cache.
+/// A refresh this soon after a fetch answers the cache. A host-level row waits [`INTERVAL_MS`] instead (decision 0158).
 const MIN_GAP_MS: i64 = 5_000;
+/// The failure count that waits the longest: [`wait_ms`] reaches its cap at this count. A host row parked in
+/// update-required or signed-out waits that long between reads, so it never loops.
+const PARKED_FAILURES: u32 = 4;
 /// How long an error keeps the windows of its last good read: 30 minutes (ACC-15).
 const KEPT_MS: i64 = 30 * 60_000;
 /// How long an error keeps windows that show the limit reached: 24 hours (ACC-15).
@@ -56,6 +72,67 @@ pub(crate) struct UsageBook {
 struct Entry {
     usage: AccountUsage,
     failures: u32,
+    /// What is known of the account's sign-in from its reads (see [`recovery`]).
+    auth: AuthMarks,
+    /// A host-level row's read is running: no other fetch starts one until its result is stored (decision 0158).
+    in_flight: bool,
+}
+
+/// One read of an account: the windows a reader found, with the fields only a vendor endpoint reports.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Reading {
+    source: UsageSource,
+    windows: Vec<UsageWindow>,
+    observed_at_ms: Option<i64>,
+    plan: Option<String>,
+    reset_credits_available: Option<u32>,
+    extra_usage: Option<ExtraUsage>,
+}
+
+impl From<usage::UsageReading> for Reading {
+    fn from(reading: usage::UsageReading) -> Self {
+        Self {
+            source: reading.source,
+            windows: reading.windows,
+            observed_at_ms: reading.observed_at_ms,
+            ..Self::default()
+        }
+    }
+}
+
+/// What one fetch of an account found.
+#[derive(Debug)]
+enum Outcome {
+    /// A read that worked: from the vendor endpoint, or from the logs of a kind with no endpoint. `None` is a read
+    /// that found no records.
+    Read(Option<Reading>),
+    /// A read that failed, with a short reason that never holds a credential, a path or file contents.
+    Failed(String),
+    /// The vendor endpoint failed with `reason`; `logs` is the local-log read that stands in for it.
+    EndpointFailed {
+        reason: String,
+        logs: Result<Option<Reading>, String>,
+    },
+    /// The sign-in expired or was refused while a live session of the account runs, which refreshes it; `logs` stands
+    /// in as for [`Outcome::EndpointFailed`]. Not a failure: read again on the usual cadence.
+    Refreshing {
+        logs: Result<Option<Reading>, String>,
+    },
+    /// The endpoint still refuses the sign-in after the account's CLI ran to refresh it: read as signed out, while the
+    /// account's own state stays the account check's.
+    SignInRefused,
+    /// A host-level row that its agent cannot fix by a retry: `state` is update-required or signed out. Kept without
+    /// figures, and read again only after the longest wait.
+    Parked(UsageState),
+}
+
+impl From<Result<Option<Reading>, String>> for Outcome {
+    fn from(result: Result<Option<Reading>, String>) -> Self {
+        match result {
+            Ok(reading) => Self::Read(reading),
+            Err(error) => Self::Failed(error),
+        }
+    }
 }
 
 impl UsageBook {
@@ -84,7 +161,9 @@ impl UsageBook {
         }
         let mut entries = self.entries();
         if let Some(entry) = entries.get_mut(&key)
-            && entry.usage.state != UsageState::SignedOut
+            && (entry.usage.state != UsageState::SignedOut
+                || entry.auth.refused.is_some()
+                || host::is_host_row(row))
         {
             entry.usage.label.clone_from(&row.label);
             let mut answer = entry.usage.clone();
@@ -99,6 +178,8 @@ impl UsageBook {
             Entry {
                 usage: pending.clone(),
                 failures: 0,
+                auth: AuthMarks::default(),
+                in_flight: false,
             },
         );
         drop(entries);
@@ -116,7 +197,15 @@ impl UsageBook {
             ..AccountUsage::pending(&row.kind, &row.id, &row.label)
         };
         let changed = before.as_ref() != Some(&shown(&usage));
-        entries.insert(key, Entry { usage, failures: 0 });
+        entries.insert(
+            key,
+            Entry {
+                usage,
+                failures: 0,
+                auth: AuthMarks::default(),
+                in_flight: false,
+            },
+        );
         changed
     }
 
@@ -137,6 +226,20 @@ impl UsageBook {
         dropped
     }
 
+    /// Marks a host-level row's read as in flight, from its start until its result is stored: a fetch meanwhile is
+    /// skipped, so no second agy run starts for the row (decision 0158).
+    fn begin_fetch(&self, row: &AgentAccountRow) {
+        let key = (row.kind.clone(), row.id.clone());
+        let mut entries = self.entries();
+        let entry = entries.entry(key).or_insert_with(|| Entry {
+            usage: AccountUsage::pending(&row.kind, &row.id, &row.label),
+            failures: 0,
+            auth: AuthMarks::default(),
+            in_flight: false,
+        });
+        entry.in_flight = true;
+    }
+
     /// Drops the kept readings past their limit at `now`, returning the ids of the accounts whose shown reading changed.
     fn expire(&self, now: i64) -> Vec<String> {
         let mut changed = Vec::new();
@@ -152,6 +255,34 @@ impl UsageBook {
         changed
     }
 
+    /// What is known of `key`'s sign-in from its reads.
+    fn marks(&self, key: &Key) -> AuthMarks {
+        self.entries()
+            .get(key)
+            .map(|entry| entry.auth)
+            .unwrap_or_default()
+    }
+
+    /// Keeps `marks` for `key`, when it has an entry; [`UsageBook::record`] clears them on a good read.
+    #[cfg(test)]
+    fn set_marks(&self, key: &Key, marks: AuthMarks) {
+        if let Some(entry) = self.entries().get_mut(key) {
+            entry.auth = marks;
+        }
+    }
+
+    /// Stores a fetch's outcome with the sign-in marks it leaves, in one hold of the entries, creating the account's entry
+    /// when it has none yet (the refresher's first read of it); returns whether anything a reader shows changed.
+    fn store_read(
+        &self,
+        row: &AgentAccountRow,
+        outcome: Outcome,
+        marks: AuthMarks,
+        now: i64,
+    ) -> bool {
+        self.record_marked(row, outcome, Some(marks), now)
+    }
+
     /// Whether `key` has no reading or its next fetch is due at `now`.
     fn due(&self, key: &Key, now: i64) -> bool {
         self.entries().get(key).is_none_or(|entry| {
@@ -160,12 +291,18 @@ impl UsageBook {
         })
     }
 
-    /// Whether a fetch of `key` at `now` is skipped: another ran within `gap`, or the last read failed and its backoff has
-    /// not run out. A signed-in account whose entry still says `signed_out` is never skipped.
+    /// Whether a fetch of `key` at `now` is skipped: a host-level read of it is in flight, another ran within `gap`, or
+    /// the last read failed and its backoff has not run out. A signed-in account whose entry still says `signed_out` is
+    /// never skipped, unless its usage read it signed out (its sign-in refused, see [`recovery`]); a host-level row is
+    /// skipped through its backoff instead, since it is parked signed out and waits its wait.
     fn skips_fetch(&self, key: &Key, now: i64, gap: i64) -> bool {
         self.entries().get(key).is_some_and(|entry| {
+            if entry.in_flight {
+                return true;
+            }
             let usage = &entry.usage;
-            if usage.state == UsageState::SignedOut {
+            let host_row = host::is_host_row_key(key);
+            if usage.state == UsageState::SignedOut && entry.auth.refused.is_none() && !host_row {
                 return false;
             }
             let recent = usage.fetched_at_ms.is_some_and(|at| now - at < gap);
@@ -176,10 +313,17 @@ impl UsageBook {
     }
 
     /// Stores a fetch's outcome; returns whether anything a reader shows changed.
-    fn record(
+    #[cfg(test)]
+    fn record(&self, row: &AgentAccountRow, outcome: impl Into<Outcome>, now: i64) -> bool {
+        self.record_marked(row, outcome.into(), None, now)
+    }
+
+    /// [`UsageBook::record`], also keeping `marks` when given; a good read clears them whatever is given.
+    fn record_marked(
         &self,
         row: &AgentAccountRow,
-        outcome: Result<Option<usage::UsageReading>, String>,
+        outcome: Outcome,
+        marks: Option<AuthMarks>,
         now: i64,
     ) -> bool {
         let key = (row.kind.clone(), row.id.clone());
@@ -187,32 +331,37 @@ impl UsageBook {
         let entry = entries.entry(key).or_insert_with(|| Entry {
             usage: AccountUsage::pending(&row.kind, &row.id, &row.label),
             failures: 0,
+            auth: AuthMarks::default(),
+            in_flight: false,
         });
+        if let Some(marks) = marks {
+            entry.auth = marks;
+        }
+        // A stored result, good or failed, ends the read that was in flight.
+        entry.in_flight = false;
         let before = shown(&entry.usage);
         let usage = &mut entry.usage;
         usage.label.clone_from(&row.label);
         usage.fetched_at_ms = Some(now);
         match outcome {
-            Ok(reading) => {
+            Outcome::Read(reading) => {
                 usage.state = if reading.is_some() {
                     UsageState::Ok
                 } else {
                     UsageState::NoData
                 };
-                let reading = reading.unwrap_or(usage::UsageReading {
+                let reading = reading.unwrap_or(Reading {
                     source: usage.source,
-                    windows: Vec::new(),
-                    observed_at_ms: None,
+                    ..Reading::default()
                 });
-                usage.source = reading.source;
-                usage.windows = reading.windows;
-                usage.observed_at_ms = reading.observed_at_ms;
+                show(usage, reading);
                 // Only an ok reading sets when its windows were read; a read with no records has no windows to date.
                 usage.windows_read_at_ms = (usage.state == UsageState::Ok).then_some(now);
                 usage.error = None;
                 entry.failures = 0;
+                entry.auth = AuthMarks::default();
             }
-            Err(error) => {
+            Outcome::Failed(error) => {
                 // The last good windows stay while they are within their ACC-15 limit, as of when they were read.
                 usage.state = UsageState::Error;
                 usage.error = Some(error);
@@ -221,10 +370,69 @@ impl UsageBook {
                 }
                 entry.failures = entry.failures.saturating_add(1);
             }
+            Outcome::EndpointFailed { reason, logs } => {
+                usage.state = UsageState::Error;
+                usage.error = Some(reason);
+                stand_in(usage, logs, now);
+                entry.failures = entry.failures.saturating_add(1);
+            }
+            Outcome::Refreshing { logs } => {
+                // Not a failure: the live session refreshes the sign-in, and the next cycle reads again.
+                usage.state = UsageState::Refreshing;
+                usage.error = None;
+                stand_in(usage, logs, now);
+                entry.failures = 0;
+            }
+            Outcome::Parked(state) => {
+                usage.state = state;
+                usage.error = None;
+                drop_reading(usage);
+                entry.failures = PARKED_FAILURES;
+            }
+            Outcome::SignInRefused => {
+                usage.state = UsageState::SignedOut;
+                usage.error = None;
+                drop_reading(usage);
+                // Each later read is a file read only: the refused token is never sent again (see [`recovery`]).
+                entry.failures = 0;
+            }
         }
         entry.usage.next_fetch_at_ms = Some(now + wait_ms(entry.failures));
         before != shown(&entry.usage)
     }
+}
+
+/// Keeps the last good endpoint reading within its limit after a read that gave none; past it, or without one, the
+/// logs stand in.
+fn stand_in(usage: &mut AccountUsage, logs: Result<Option<Reading>, String>, now: i64) {
+    let kept = usage.source == UsageSource::OfficialApi
+        && !usage.windows.is_empty()
+        && !expired(usage, now);
+    if kept {
+        return;
+    }
+    match logs {
+        Ok(Some(reading)) => {
+            show(usage, reading);
+            usage.windows_read_at_ms = (!usage.windows.is_empty()).then_some(now);
+        }
+        Ok(None) => {
+            drop_reading(usage);
+            usage.source = UsageSource::LocalLogs;
+        }
+        Err(_) if expired(usage, now) => drop_reading(usage),
+        Err(_) => {}
+    }
+}
+
+/// Puts `reading` in `usage`: its source, windows and the fields that come with them.
+fn show(usage: &mut AccountUsage, reading: Reading) {
+    usage.source = reading.source;
+    usage.windows = reading.windows;
+    usage.observed_at_ms = reading.observed_at_ms;
+    usage.plan = reading.plan;
+    usage.reset_credits_available = reading.reset_credits_available;
+    usage.extra_usage = reading.extra_usage;
 }
 
 /// Whether the account's vendor sign-in is missing, so its usage is never read: it needs a sign-in or was never set up.
@@ -236,6 +444,16 @@ fn signed_out(row: &AgentAccountRow) -> bool {
 fn wait_ms(failures: u32) -> i64 {
     let factor = 1_i64 << failures.min(10);
     INTERVAL_MS.saturating_mul(factor).min(MAX_BACKOFF_MS)
+}
+
+/// The gap a fetch of `row` must clear: a host-level read starts its agent, so the cadence spaces those reads whatever the
+/// caller asks (decision 0158).
+fn gap_of(row: &AgentAccountRow, gap: i64) -> i64 {
+    if host::is_host_row(row) {
+        INTERVAL_MS
+    } else {
+        gap
+    }
 }
 
 /// What a reader shows: the reading without its fetch times, and without when its windows were read, which moves on each
@@ -252,7 +470,7 @@ fn shown(usage: &AccountUsage) -> AccountUsage {
 /// Whether an error is past the limit of the windows it keeps (ACC-15): 30 minutes after their read, or 24 hours when they
 /// show the limit reached. Only an error keeps windows past their read; an `ok` reading is read again on its cadence.
 fn expired(usage: &AccountUsage, now: i64) -> bool {
-    usage.state == UsageState::Error
+    matches!(usage.state, UsageState::Error | UsageState::Refreshing)
         && usage.windows_read_at_ms.is_some_and(|read| {
             let limit = if usage.windows.iter().any(|window| window.limited) {
                 KEPT_LIMITED_MS
@@ -310,7 +528,7 @@ async fn list(state: &AppState, params: &UsageParams) -> Result<UsageList, Error
     ))
 }
 
-async fn refresh(state: &AppState, params: &UsageParams) -> Result<UsageList, ErrorBody> {
+async fn refresh(state: &Arc<AppState>, params: &UsageParams) -> Result<UsageList, ErrorBody> {
     for row in selected(state, params).await? {
         fetch(state, &row, MIN_GAP_MS).await;
     }
@@ -322,7 +540,15 @@ async fn selected(
     state: &AppState,
     params: &UsageParams,
 ) -> Result<Vec<AgentAccountRow>, ErrorBody> {
-    let rows = accounts(state).await?;
+    select_rows(accounts(state).await?, params)
+}
+
+/// The rows of the kind and account `params` names; an account it names must be one of them. The reserved id `host`
+/// names a host-level row (decision 0158).
+fn select_rows(
+    rows: Vec<AgentAccountRow>,
+    params: &UsageParams,
+) -> Result<Vec<AgentAccountRow>, ErrorBody> {
     let picked: Vec<AgentAccountRow> = rows
         .into_iter()
         .filter(|row| params.kind.as_ref().is_none_or(|kind| *kind == row.kind))
@@ -350,14 +576,20 @@ async fn accounts(state: &AppState) -> Result<Vec<AgentAccountRow>, ErrorBody> {
         .into_iter()
         .filter(|row| usage::supports(&row.kind))
         .collect();
+    // The host rows, listed where their agent is found on this host (decision 0158).
+    let profile_dir = state.profile.dir().to_path_buf();
+    let hosted = tokio::task::spawn_blocking(move || host::rows(&profile_dir))
+        .await
+        .unwrap_or_default();
+    rows.extend(hosted);
     rows.sort_by(|a, b| (&a.kind, a.created_at, &a.id).cmp(&(&b.kind, b.created_at, &b.id)));
     Ok(rows)
 }
 
-/// Reads `row`'s usage unless it is signed out, another fetch of it ran within `gap` or a failed read's backoff has not
+/// Reads `row`'s usage unless it is signed out, another fetch of it ran within its gap or a failed read's backoff has not
 /// run out, and announces a change. One fetch per account at a time: a caller that waited for another's fetch finds it
-/// within the gap and answers the cache.
-async fn fetch(state: &AppState, row: &AgentAccountRow, gap: i64) {
+/// within the gap and answers the cache. A host-level row's read runs on its own task instead (decision 0158).
+async fn fetch(state: &Arc<AppState>, row: &AgentAccountRow, gap: i64) {
     if signed_out(row) {
         if state.usage.sign_out(row) {
             publish(state, format!("{}/{}", row.kind, row.id));
@@ -367,25 +599,109 @@ async fn fetch(state: &AppState, row: &AgentAccountRow, gap: i64) {
     let key = (row.kind.clone(), row.id.clone());
     let gate = state.usage.gate(&key);
     let _held = gate.lock().await;
-    if state.usage.skips_fetch(&key, now_ms(), gap) {
+    if state.usage.skips_fetch(&key, now_ms(), gap_of(row, gap)) {
         return;
+    }
+    if let Some(reader) = host::reader_of(row) {
+        return start_host_fetch(state, row, reader);
     }
     let home = valid_account_home(state.profile.dir(), &row.kind, &row.id);
     let kind = row.kind.clone();
+    let account = row.id.clone();
+    let agents = state.agents.clone();
     let work = state.activity.enter();
-    let outcome = tokio::task::spawn_blocking(move || {
+    let marks = state.usage.marks(&key);
+    let (outcome, marks) = tokio::task::spawn_blocking(move || {
         let _work = work;
         let Some(home) = home else {
-            return Err("the account id is not valid".to_owned());
+            return (
+                Outcome::Failed("the account id is not valid".to_owned()),
+                marks,
+            );
         };
         // The error names its kind only: never a path or file contents.
-        usage::read(&kind, &home, now_ms())
-            .map_err(|error| format!("the account's logs could not be read: {}", error.kind()))
+        let mut logs = || {
+            usage::read(&kind, &home, now_ms())
+                .map(|reading| reading.map(Reading::from))
+                .map_err(|error| format!("the account's logs could not be read: {}", error.kind()))
+        };
+        // The vendor endpoint first, for a kind that has one; its failure falls back to the logs, and a sign-in it
+        // will not take is recovered as the account's own CLI would (decision 0056, amendment of 2026-11-30).
+        let first = official::read(&agents, &kind, &account, marks.refused, now_ms());
+        recovery::settle(
+            first,
+            marks,
+            Recovery {
+                live: &|| agents.account_in_live_session(&account),
+                refresh: &mut || refresh_sign_in(&agents, &kind, &account),
+                read_again: &mut |refused| {
+                    official::read(&agents, &kind, &account, refused, now_ms())
+                },
+                logs: &mut logs,
+            },
+        )
     })
     .await
-    .unwrap_or_else(|_| Err("the usage read did not finish".to_owned()));
-    if state.usage.record(row, outcome, now_ms()) {
+    .unwrap_or_else(|_| {
+        (
+            Outcome::Failed("the usage read did not finish".to_owned()),
+            marks,
+        )
+    });
+    if state.usage.store_read(row, outcome, marks, now_ms()) {
         publish(state, format!("{}/{}", row.kind, row.id));
+    }
+}
+
+/// Starts the read of a host-level row on its own task, marked in flight until its result is stored: the request or sweep
+/// that started it does not wait for the agent, and none starts a second read meanwhile. A host row has no credential to
+/// refresh, so it never waits for a sign-in (decision 0158).
+fn start_host_fetch(
+    state: &Arc<AppState>,
+    row: &AgentAccountRow,
+    reader: &'static host::HostReader,
+) {
+    state.usage.begin_fetch(row);
+    let profile_dir = state.profile.dir().to_path_buf();
+    let work = state.activity.enter();
+    let state = Arc::clone(state);
+    let row = row.clone();
+    tokio::spawn(async move {
+        let read = tokio::task::spawn_blocking(move || {
+            let _work = work;
+            host::read(reader, &profile_dir)
+        })
+        .await
+        .unwrap_or(host::HostRead::Failed("the usage read did not finish"));
+        if state
+            .usage
+            .store_read(&row, host::outcome(read), AuthMarks::default(), now_ms())
+        {
+            publish(&state, format!("{}/{}", row.kind, row.id));
+        }
+    });
+}
+
+/// Runs the delegated refresh of `account` (decision 0056, amendment of 2026-11-30); `Ok` once its run completed. Only
+/// the kind and whether it ran are logged, at debug.
+fn refresh_sign_in(
+    agents: &massorca_core_agents::Agents,
+    kind: &str,
+    account: &str,
+) -> Result<(), ()> {
+    match agents.refresh_usage_credential(kind, account) {
+        Ok(refreshed) => {
+            tracing::debug!(
+                kind,
+                ?refreshed,
+                "a delegated sign-in refresh ran for usage"
+            );
+            Ok(())
+        }
+        Err(error) => {
+            tracing::debug!(kind, %error, "no delegated sign-in refresh ran for usage");
+            Err(())
+        }
     }
 }
 
@@ -420,7 +736,7 @@ pub(crate) async fn follow_usage(state: Arc<AppState>, mut signal: ShutdownSigna
 }
 
 /// One pass of the refresher. A list that cannot be read is tried again on the next tick.
-async fn sweep(state: &AppState) {
+async fn sweep(state: &Arc<AppState>) {
     let rows = match accounts(state).await {
         Ok(rows) => rows,
         Err(error) => {
@@ -450,18 +766,24 @@ async fn sweep(state: &AppState) {
 mod tests {
     use std::collections::HashSet;
 
-    use massorca_core_agents::usage::UsageReading;
     use massorca_core_store::AgentAccountRow;
-    use massorca_protocol::methods::usage::{UsageSource, UsageState, UsageWindow, WindowKind};
+    use massorca_protocol::methods::usage::{
+        HOST_ACCOUNT, UsageParams, UsageSource, UsageState, UsageWindow, WindowKind,
+    };
 
+    use super::host::{self, HostRead};
     use super::{
-        INTERVAL_MS, KEPT_LIMITED_MS, KEPT_MS, MAX_BACKOFF_MS, MIN_GAP_MS, UsageBook, wait_ms,
+        AuthMarks, INTERVAL_MS, KEPT_LIMITED_MS, KEPT_MS, MAX_BACKOFF_MS, MIN_GAP_MS, Outcome,
+        Reading, UsageBook, gap_of, select_rows, wait_ms,
     };
 
     const MINUTE: i64 = 60_000;
+    /// The refresher's tick: how soon after a read the refresher looks again.
+    const TICK_MS: i64 = 5_000;
     const HOUR: i64 = 60 * MINUTE;
     const READ_AT: i64 = 1_000_000_000;
     const LOGS_FAILED: &str = "the account's logs could not be read: permission denied";
+    const ENDPOINT_FAILED: &str = "the vendor's usage endpoint answered HTTP 500";
     const ACCOUNT: &str = "0195c0de-0000-7000-8000-0000000000d1";
 
     fn account() -> AgentAccountRow {
@@ -484,20 +806,41 @@ mod tests {
     }
 
     /// A successful read of one 5-hour window at `used` percent, marked as limit reached when `limited`.
-    fn read(used: f64, limited: bool) -> Result<Option<UsageReading>, String> {
-        Ok(Some(UsageReading {
-            source: UsageSource::LocalLogs,
+    fn read(used: f64, limited: bool) -> Result<Option<Reading>, String> {
+        Ok(Some(reading(UsageSource::LocalLogs, used, limited)))
+    }
+
+    fn reading(source: UsageSource, used: f64, limited: bool) -> Reading {
+        Reading {
+            source,
             windows: vec![UsageWindow {
                 used_percent: Some(used),
                 limited,
                 ..UsageWindow::new(WindowKind::Session)
             }],
             observed_at_ms: Some(READ_AT),
-        }))
+            ..Reading::default()
+        }
     }
 
-    fn failure() -> Result<Option<UsageReading>, String> {
+    fn failure() -> Result<Option<Reading>, String> {
         Err(LOGS_FAILED.to_owned())
+    }
+
+    /// The vendor endpoint failed; the logs read `logs` instead.
+    fn endpoint_failed(logs: Result<Option<Reading>, String>) -> Outcome {
+        Outcome::EndpointFailed {
+            reason: ENDPOINT_FAILED.to_owned(),
+            logs,
+        }
+    }
+
+    /// A good endpoint reading of one window at `used` percent, with a plan.
+    fn official(used: f64) -> Outcome {
+        Outcome::Read(Some(Reading {
+            plan: Some("plus".to_owned()),
+            ..reading(UsageSource::OfficialApi, used, false)
+        }))
     }
 
     fn key() -> (String, String) {
@@ -692,5 +1035,346 @@ mod tests {
         );
         book.record(&account(), failure(), READ_AT + KEPT_MS + 1);
         assert_eq!(book.snapshot(&account(), READ_AT + KEPT_MS + 1).plan, None);
+    }
+
+    #[test]
+    fn the_first_read_of_an_expired_token_starts_the_cli_once_and_the_next_does_not() {
+        use std::cell::Cell;
+
+        use massorca_core_agents::account_credential::Fingerprint;
+
+        use super::official::Failure;
+        use super::recovery::{Recovery, settle};
+
+        // The background refresher reads an account it has no entry for yet.
+        let book = UsageBook::default();
+        let signed_in = row("signed_in");
+        let refreshes = Cell::new(0);
+        let expired = || {
+            Some(Err(Failure::SignIn {
+                fingerprint: Fingerprint::of(b"fake-expired"),
+            }))
+        };
+        for cycle in 0..3 {
+            let marks = book.marks(&key());
+            let (outcome, marks) = settle(
+                expired(),
+                marks,
+                Recovery {
+                    live: &|| false,
+                    refresh: &mut || {
+                        refreshes.set(refreshes.get() + 1);
+                        Ok(())
+                    },
+                    read_again: &mut |_| expired(),
+                    logs: &mut || Ok(None),
+                },
+            );
+            book.store_read(&signed_in, outcome, marks, READ_AT + cycle);
+            assert_eq!(
+                book.snapshot(&signed_in, READ_AT + cycle).state,
+                UsageState::SignedOut
+            );
+        }
+        assert_eq!(refreshes.get(), 1, "one CLI start for the token");
+    }
+
+    #[test]
+    fn refreshing_keeps_the_last_good_windows_without_an_error_or_a_backoff() {
+        let book = UsageBook::default();
+        book.record(&account(), official(40.0), READ_AT);
+        let later = READ_AT + 1_000;
+        book.record(
+            &account(),
+            Outcome::Refreshing {
+                logs: read(70.0, false),
+            },
+            later,
+        );
+        let shown = book.snapshot(&account(), later);
+        assert_eq!(shown.state, UsageState::Refreshing);
+        assert_eq!(shown.error, None);
+        assert_eq!(shown.windows[0].used_percent, Some(40.0), "kept per A103");
+        assert_eq!(shown.windows_read_at_ms, Some(READ_AT));
+        assert_eq!(
+            shown.next_fetch_at_ms,
+            Some(later + INTERVAL_MS),
+            "the next cycle, no backoff"
+        );
+        // Past the limit of the kept windows, they go, as an error's do.
+        let past = READ_AT + KEPT_MS + 1;
+        assert!(book.snapshot(&account(), past).windows.is_empty());
+    }
+
+    #[test]
+    fn a_refused_sign_in_reads_signed_out_and_stays_so_without_touching_the_account() {
+        let book = UsageBook::default();
+        let signed_in = row("signed_in");
+        book.record(&signed_in, official(40.0), READ_AT);
+        book.set_marks(
+            &key(),
+            AuthMarks {
+                refused: Some(massorca_core_agents::account_credential::Fingerprint::of(
+                    b"fake",
+                )),
+                refreshed: None,
+            },
+        );
+        book.record(&signed_in, Outcome::SignInRefused, READ_AT + 1);
+        let shown = book.snapshot(&signed_in, READ_AT + 2);
+        assert_eq!(shown.state, UsageState::SignedOut, "not reset to pending");
+        assert!(shown.windows.is_empty());
+        assert_eq!(shown.error, None);
+        assert_eq!(shown.next_fetch_at_ms, Some(READ_AT + 1 + INTERVAL_MS));
+        assert!(
+            book.skips_fetch(&key(), READ_AT + 2, MIN_GAP_MS),
+            "within the gap"
+        );
+        assert!(!book.skips_fetch(&key(), READ_AT + 1 + MIN_GAP_MS, MIN_GAP_MS));
+        // A good read, once the credential changed, clears it all.
+        book.record(&signed_in, official(10.0), READ_AT + 3);
+        assert_eq!(book.marks(&key()), AuthMarks::default());
+        assert_eq!(book.snapshot(&signed_in, READ_AT + 3).state, UsageState::Ok);
+    }
+
+    #[test]
+    fn an_endpoint_failure_keeps_the_last_endpoint_reading_within_its_limit() {
+        let book = UsageBook::default();
+        book.record(&account(), official(40.0), READ_AT);
+        book.record(
+            &account(),
+            endpoint_failed(read(70.0, false)),
+            READ_AT + KEPT_MS,
+        );
+        let shown = book.snapshot(&account(), READ_AT + KEPT_MS);
+        assert_eq!(shown.state, UsageState::Error);
+        assert_eq!(shown.error.as_deref(), Some(ENDPOINT_FAILED));
+        assert_eq!(shown.source, UsageSource::OfficialApi);
+        assert_eq!(shown.windows[0].used_percent, Some(40.0), "the endpoint's");
+        assert_eq!(shown.plan.as_deref(), Some("plus"));
+        assert_eq!(shown.windows_read_at_ms, Some(READ_AT));
+        assert_eq!(shown.next_fetch_at_ms, Some(READ_AT + KEPT_MS + wait_ms(1)));
+    }
+
+    #[test]
+    fn an_endpoint_failure_past_the_limit_falls_back_to_the_logs_with_the_error() {
+        let book = UsageBook::default();
+        book.record(&account(), official(40.0), READ_AT);
+        let now = READ_AT + KEPT_MS + 1;
+        book.record(&account(), endpoint_failed(read(70.0, false)), now);
+        let shown = book.snapshot(&account(), now);
+        assert_eq!(shown.state, UsageState::Error);
+        assert_eq!(shown.error.as_deref(), Some(ENDPOINT_FAILED));
+        assert_eq!(shown.source, UsageSource::LocalLogs);
+        assert_eq!(shown.windows[0].used_percent, Some(70.0), "the logs'");
+        assert_eq!(
+            shown.plan, None,
+            "the endpoint's plan went with its windows"
+        );
+        assert_eq!(shown.windows_read_at_ms, Some(now));
+    }
+
+    #[test]
+    fn an_endpoint_failure_with_nothing_kept_falls_back_to_the_logs_and_backs_off() {
+        let book = UsageBook::default();
+        book.record(&account(), endpoint_failed(read(70.0, false)), READ_AT);
+        let shown = book.snapshot(&account(), READ_AT);
+        assert_eq!(shown.state, UsageState::Error);
+        assert_eq!(shown.source, UsageSource::LocalLogs);
+        assert_eq!(shown.windows[0].used_percent, Some(70.0));
+        // The fallback is a failure: the next fetch backs off, and the logs are read again then.
+        let later = READ_AT + wait_ms(1);
+        book.record(&account(), endpoint_failed(read(75.0, false)), later);
+        let shown = book.snapshot(&account(), later);
+        assert_eq!(
+            shown.windows[0].used_percent,
+            Some(75.0),
+            "local windows are not kept"
+        );
+        assert_eq!(shown.next_fetch_at_ms, Some(later + wait_ms(2)));
+    }
+
+    #[test]
+    fn an_endpoint_failure_whose_logs_have_no_records_shows_the_error_alone() {
+        let book = UsageBook::default();
+        book.record(&account(), endpoint_failed(Ok(None)), READ_AT);
+        let shown = book.snapshot(&account(), READ_AT);
+        assert_eq!(shown.state, UsageState::Error);
+        assert_eq!(shown.error.as_deref(), Some(ENDPOINT_FAILED));
+        assert_eq!(shown.source, UsageSource::LocalLogs);
+        assert!(shown.windows.is_empty());
+        assert_eq!(shown.windows_read_at_ms, None);
+    }
+
+    #[test]
+    fn an_endpoint_failure_whose_logs_fail_too_keeps_to_the_usual_limit() {
+        let book = UsageBook::default();
+        book.record(&account(), read(40.0, false), READ_AT);
+        book.record(&account(), endpoint_failed(failure()), READ_AT + MINUTE);
+        let shown = book.snapshot(&account(), READ_AT + MINUTE);
+        assert_eq!(shown.error.as_deref(), Some(ENDPOINT_FAILED));
+        assert_eq!(shown.windows[0].used_percent, Some(40.0));
+        book.record(
+            &account(),
+            endpoint_failed(failure()),
+            READ_AT + KEPT_MS + 1,
+        );
+        let shown = book.snapshot(&account(), READ_AT + KEPT_MS + 1);
+        assert!(shown.windows.is_empty());
+    }
+
+    #[test]
+    fn a_good_endpoint_read_replaces_a_fallback_and_clears_the_error() {
+        let book = UsageBook::default();
+        book.record(&account(), endpoint_failed(read(70.0, false)), READ_AT);
+        book.record(&account(), official(30.0), READ_AT + wait_ms(1));
+        let shown = book.snapshot(&account(), READ_AT + wait_ms(1));
+        assert_eq!(shown.state, UsageState::Ok);
+        assert_eq!(shown.error, None);
+        assert_eq!(shown.source, UsageSource::OfficialApi);
+        assert_eq!(shown.windows[0].used_percent, Some(30.0));
+        assert_eq!(shown.plan.as_deref(), Some("plus"));
+    }
+
+    /// The row a host-level reader lists as: the reserved id under the agent's kind.
+    fn host_row(state: &str) -> AgentAccountRow {
+        AgentAccountRow {
+            id: HOST_ACCOUNT.to_owned(),
+            kind: "antigravity".to_owned(),
+            label: "Antigravity".to_owned(),
+            ..row(state)
+        }
+    }
+
+    fn host_key() -> (String, String) {
+        ("antigravity".to_owned(), HOST_ACCOUNT.to_owned())
+    }
+
+    #[test]
+    fn the_host_id_selects_a_host_row_and_names_no_account_when_there_is_none() {
+        let by_host = UsageParams {
+            kind: None,
+            account: Some(HOST_ACCOUNT.to_owned()),
+        };
+        let found = select_rows(vec![host_row("signed_in"), row("signed_in")], &by_host)
+            .expect("the host row is selected");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, HOST_ACCOUNT);
+        let refused =
+            select_rows(vec![row("signed_in")], &by_host).expect_err("no row has the host id");
+        assert_eq!(
+            refused.code,
+            massorca_protocol::codes::REQUEST_INVALID_PARAMS
+        );
+    }
+
+    #[test]
+    fn an_agent_too_old_to_report_usage_is_kept_and_read_only_after_the_longest_wait() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.record(&host, Outcome::Parked(UsageState::UpdateRequired), READ_AT);
+        let shown = book.snapshot(&host, READ_AT + MINUTE);
+        assert_eq!(shown.state, UsageState::UpdateRequired);
+        assert_eq!(shown.error, None);
+        assert!(!book.due(&host_key(), READ_AT + INTERVAL_MS));
+        assert!(!book.due(&host_key(), READ_AT + MAX_BACKOFF_MS - 1));
+        assert!(book.due(&host_key(), READ_AT + MAX_BACKOFF_MS));
+    }
+
+    #[test]
+    fn a_host_row_with_no_declaration_reads_no_data_and_no_error() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.record(&host, Outcome::Read(None), READ_AT);
+        let shown = book.snapshot(&host, READ_AT);
+        assert_eq!(shown.state, UsageState::NoData);
+        assert_eq!(shown.error, None);
+        assert!(shown.windows.is_empty());
+    }
+
+    #[test]
+    fn a_signed_out_host_row_is_answered_as_signed_out_and_not_read_again_at_once() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.record(&host, Outcome::Parked(UsageState::SignedOut), READ_AT);
+        assert_eq!(
+            book.snapshot(&host, READ_AT + MINUTE).state,
+            UsageState::SignedOut
+        );
+        assert!(!book.due(&host_key(), READ_AT + INTERVAL_MS));
+    }
+
+    #[test]
+    fn a_failed_host_read_backs_off_like_an_account_read() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.record(
+            &host,
+            Outcome::Failed("the read failed".to_owned()),
+            READ_AT,
+        );
+        assert!(!book.due(&host_key(), READ_AT + wait_ms(1) - 1));
+        assert!(book.due(&host_key(), READ_AT + wait_ms(1)));
+    }
+
+    #[test]
+    fn a_parked_host_row_is_not_fetched_again_before_its_wait_runs_out() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.record(&host, Outcome::Parked(UsageState::SignedOut), READ_AT);
+        // A refresh a minute later, whatever gap it asks for, does not start the agent again.
+        assert!(book.skips_fetch(&host_key(), READ_AT + MINUTE, MIN_GAP_MS));
+        assert!(!book.skips_fetch(&host_key(), READ_AT + MAX_BACKOFF_MS, MIN_GAP_MS));
+    }
+
+    #[test]
+    fn a_host_row_whose_agent_is_not_on_the_host_keeps_its_backoff() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.record(&host, host::outcome(HostRead::Absent), READ_AT);
+        // Still listed while detection says so: the next tick does not start the agent, and the backoff holds the row.
+        assert!(book.skips_fetch(&host_key(), READ_AT + TICK_MS, INTERVAL_MS));
+        assert!(!book.due(&host_key(), READ_AT + TICK_MS));
+        assert!(book.due(&host_key(), READ_AT + wait_ms(1)));
+    }
+
+    #[test]
+    fn a_host_row_whose_program_fails_to_start_is_not_started_again_on_the_next_tick() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        let failed = host::outcome(HostRead::Failed("the CLI could not start"));
+        book.record(&host, failed, READ_AT);
+        assert!(!book.due(&host_key(), READ_AT + TICK_MS));
+        assert!(book.skips_fetch(&host_key(), READ_AT + TICK_MS, INTERVAL_MS));
+    }
+
+    #[test]
+    fn a_host_read_in_flight_skips_every_other_fetch_until_its_result_is_stored() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.begin_fetch(&host);
+        // Concurrent refreshes during one read all find it in flight: none starts another agy run.
+        for _ in 0..3 {
+            assert!(book.skips_fetch(&host_key(), READ_AT, gap_of(&host, MIN_GAP_MS)));
+        }
+        book.record(&host, Outcome::Read(None), READ_AT + TICK_MS);
+        assert!(!book.skips_fetch(&host_key(), READ_AT + TICK_MS + INTERVAL_MS, INTERVAL_MS));
+    }
+
+    #[test]
+    fn a_host_row_is_read_no_more_than_once_per_interval_whatever_the_caller_asks() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        assert_eq!(gap_of(&host, MIN_GAP_MS), INTERVAL_MS);
+        assert_eq!(gap_of(&host, 0), INTERVAL_MS);
+        assert_eq!(gap_of(&row("signed_in"), MIN_GAP_MS), MIN_GAP_MS);
+        book.record(&host, Outcome::Read(None), READ_AT);
+        // A refresh five seconds later is answered from the cache: the agent is not started again.
+        assert!(book.skips_fetch(&host_key(), READ_AT + TICK_MS, gap_of(&host, MIN_GAP_MS)));
+        assert!(!book.skips_fetch(
+            &host_key(),
+            READ_AT + INTERVAL_MS,
+            gap_of(&host, MIN_GAP_MS)
+        ));
     }
 }
