@@ -35,7 +35,7 @@ pub(super) fn place_copy(
     source: &Path,
     target: &Path,
     staging: &str,
-) -> Result<(), PlacementError> {
+) -> Result<Option<Identity>, PlacementError> {
     let parent = target.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent).map_err(io_at("cannot create", parent))?;
     let staging = parent.join(staging);
@@ -55,7 +55,41 @@ pub(super) fn place_copy(
     fs::rename(&staging, target).map_err(|source| {
         let _ = fs::remove_dir_all(&staging);
         io_at("cannot move into place", target)(source)
-    })
+    })?;
+    Ok(identity_of(target))
+}
+
+/// What tells the object at `path` apart from any other: device and inode on Unix; on Windows the creation time, which a
+/// rename keeps and a folder made later does not share. `None` when the object cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Identity {
+    volume: u64,
+    object: u64,
+}
+
+pub(super) fn identity_of(path: &Path) -> Option<Identity> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(Identity {
+            volume: meta.dev(),
+            object: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Some(Identity {
+            volume: 0,
+            object: meta.creation_time(),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        None
+    }
 }
 
 /// A digest of a skill folder: every directory and file, by its path and bytes. Two folders with the same digest hold the

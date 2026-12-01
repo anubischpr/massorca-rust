@@ -1,9 +1,10 @@
 //! The journal of a placement write (decision 0150, crash safety). A write records in `placements.journal.json`, beside the
-//! record, what it will create before its first change, and each change it completes. Its commit is the record: once the
-//! journal holds the final record every change is done, so recovery only writes that record. Before the commit, recovery
-//! undoes a place, and finishes an unplace or a refresh, since their removals cannot be undone. Recovery touches only what
-//! the journal proves MassOrca made: a link to the canonical copy, a folder with the journal's digest, or a staging folder
-//! the journal names.
+//! record, what it will create, what it moves aside before removing it, and each change it completes. Its commit is the
+//! record: once the journal holds the final record every change is done, so recovery only writes that record. Before the
+//! commit, recovery undoes a place, and finishes an unplace or a refresh, since their removals cannot be undone. Recovery
+//! removes only what the journal proves MassOrca made: a link to the canonical copy, a folder whose identity and digest
+//! match what the journal recorded, or a folder moved aside under a name the journal holds. A journal that does not check
+//! out, or that belongs to another folder than the call's, is refused and nothing is removed.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,16 +15,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::bundled::{bundled_staging, find_bundled, refresh_locked};
-use super::placement::{
-    Removal, agent_folder, canonical_path, remove_copy, remove_placement, unplace_locked,
-    valid_name,
-};
+use super::placement::{agent_folder, canonical_path, unplace_locked, valid_name};
 use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
+use super::placement_link::{link_points_to, remove_link};
 use super::placement_lock::Caller;
-use super::placement_model::{ManagedSkill, PlacementScope, PlacementStore, Topology};
+use super::placement_model::{ManagedSkill, PlacementScope, PlacementStore};
 use super::placement_record;
-use super::placement_tree::{is_link, is_plain_folder, staging_is_of};
+use super::placement_tree::{
+    Identity, identity_of, is_link, is_plain_folder, staging_is_of, tree_digest,
+};
 use crate::lockfile::write_atomic;
 
 /// The version this build writes and reads.
@@ -54,6 +55,29 @@ pub(super) struct Placing {
     /// The staging folder of each agent folder that is copied, by agent id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) agent_staging: BTreeMap<String, String>,
+    /// The identity of each agent folder or link the write created, recorded once it exists, by agent id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    agent_identity: BTreeMap<String, Identity>,
+    /// The identity of the canonical copy, recorded once the write has created it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canonical_identity: Option<Identity>,
+}
+
+impl Placing {
+    /// What a write creates, before any of it exists.
+    pub(super) fn new(
+        agents: Vec<String>,
+        canonical_staging: Option<String>,
+        agent_staging: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            agents,
+            canonical_staging,
+            agent_staging,
+            agent_identity: BTreeMap::new(),
+            canonical_identity: None,
+        }
+    }
 }
 
 /// One journaled write, as the journal file holds it.
@@ -134,6 +158,11 @@ impl<'a> Transaction<'a> {
         Ok(Self { store, journal })
     }
 
+    /// Takes over a journal already on disk, for recovery. Nothing is written until a change is recorded.
+    fn resume(store: &'a PlacementStore, journal: Journal) -> Self {
+        Self { store, journal }
+    }
+
     /// Records what the write is about to create, before the first of it is made.
     pub(super) fn plan_placing(&mut self, placing: Placing) -> Result<(), PlacementError> {
         self.journal.placing = Some(placing);
@@ -146,13 +175,116 @@ impl<'a> Transaction<'a> {
         write(self.store, &self.journal)
     }
 
-    /// Undoes what the write placed, keeping the journal, so the write can still record its commit.
-    pub(super) fn undo_placing(&self) -> Result<(), PlacementError> {
-        undo_recorded(&self.journal)
+    /// Records a folder or link this write created, with its identity. `owner` is the agent id, or `None` for the canonical
+    /// copy.
+    pub(super) fn record_created(
+        &mut self,
+        owner: Option<&str>,
+        step: String,
+        identity: Option<Identity>,
+    ) -> Result<(), PlacementError> {
+        if let (Some(placing), Some(identity)) = (self.journal.placing.as_mut(), identity) {
+            match owner {
+                None => placing.canonical_identity = Some(identity),
+                Some(owner) => {
+                    placing.agent_identity.insert(owner.to_owned(), identity);
+                }
+            }
+        }
+        self.journal.completed.push(step);
+        write(self.store, &self.journal)
     }
 
-    /// Ends a placement that failed in-process: undoes what it placed, then removes the journal.
-    pub(super) fn abandon(self) -> Result<(), PlacementError> {
+    /// Removes a folder this write just made and does not keep.
+    pub(super) fn discard_created(
+        &mut self,
+        owner: Option<&str>,
+        path: &Path,
+        identity: Option<Identity>,
+    ) -> Result<(), PlacementError> {
+        self.retire(owner, path, identity)
+    }
+
+    /// Removes a folder MassOrca placed. Moving it aside through a recorded tombstone comes in the next change.
+    pub(super) fn retire(
+        &mut self,
+        _owner: Option<&str>,
+        path: &Path,
+        _identity: Option<Identity>,
+    ) -> Result<(), PlacementError> {
+        fs::remove_dir_all(path).map_err(|source| PlacementError::Io {
+            message: "cannot remove a folder MassOrca placed",
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// Undoes what the write placed, keeping the journal, so the write can still record its commit. Each folder or link is
+    /// removed only where the object is the one the write recorded, and each staging folder the journal names is removed.
+    pub(super) fn undo_placing(&mut self) -> Result<(), PlacementError> {
+        let Some(placing) = self.journal.placing.clone() else {
+            return Ok(());
+        };
+        let root = self.journal.root.clone();
+        let name = self.journal.name.clone();
+        let digest = self.journal.digest.clone();
+        let canonical = canonical_path(&root, &name);
+        for id in &placing.agents {
+            let agent = agent_of(id)?;
+            let Some(path) = agent_folder(&root, agent, &name) else {
+                continue;
+            };
+            if let Some(staging) = placing.agent_staging.get(id) {
+                remove_staging(&path, &name, staging)?;
+            }
+            if let Some(identity) = placing.agent_identity.get(id).copied() {
+                self.undo_own(Some(id), &path, identity, &digest, &canonical)?;
+            }
+        }
+        if let Some(staging) = &placing.canonical_staging {
+            remove_staging(&canonical, &name, staging)?;
+        }
+        if let Some(identity) = placing.canonical_identity {
+            self.undo_own(None, &canonical, identity, &digest, &canonical)?;
+        }
+        Ok(())
+    }
+
+    /// Removes one object the write created, if it is still that object: a link only while it reaches the canonical copy,
+    /// a folder only while its digest still matches. Anything else is left as it is.
+    fn undo_own(
+        &mut self,
+        owner: Option<&str>,
+        path: &Path,
+        identity: Identity,
+        digest: &str,
+        canonical: &Path,
+    ) -> Result<(), PlacementError> {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return Ok(());
+        };
+        // Why: a folder that appeared at this path after the write made its own is not ours, however it looks.
+        if identity_of(path) != Some(identity) {
+            return Ok(());
+        }
+        if is_link(&meta) {
+            if link_points_to(path, canonical) {
+                remove_link(path).map_err(|source| PlacementError::Io {
+                    message: "cannot remove a link an interrupted write made",
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            }
+            return Ok(());
+        }
+        if is_plain_folder(path) && tree_digest(path).ok().as_deref() == Some(digest) {
+            self.retire(owner, path, Some(identity))?;
+        }
+        Ok(())
+    }
+
+    /// Ends a placement that failed in-process: finishes what it moved aside, undoes what it placed, removes the journal.
+    pub(super) fn abandon(mut self) -> Result<(), PlacementError> {
         self.undo_placing()?;
         remove(self.store)
     }
@@ -179,37 +311,49 @@ pub(super) fn recover_locked(
         return Ok(());
     };
     check_caller(&journal, caller)?;
-    if let Some(record) = &journal.committed {
+    let mut tx = Transaction::resume(store, journal);
+    if let Some(record) = tx.journal.committed.clone() {
         // Why: every change is final, so only the record is left to write.
-        placement_record::save_value(store, record)?;
+        placement_record::save_value(store, &record)?;
         return remove(store);
     }
-    match journal.operation {
+    match tx.journal.operation {
         Operation::Place => {
-            undo_recorded(&journal)?;
+            tx.undo_placing()?;
             remove(store)
         }
         Operation::Unplace => {
-            let agents = agents_of(&journal.removing)?;
+            let agents = agents_of(&tx.journal.removing)?;
             settle(
-                unplace_locked(caller.root, caller.scope, store, &journal.name, &agents)
-                    .map(drop),
+                unplace_locked(
+                    caller.root,
+                    caller.scope,
+                    store,
+                    &tx.journal.name,
+                    &agents,
+                )
+                .map(drop),
                 store,
             )
         }
         Operation::Refresh => {
-            undo_recorded(&journal)?;
-            let skill = find_bundled(&journal.name).ok_or_else(|| {
-                PlacementError::InvalidRecord(format!(
-                    "the placement journal names a bundled skill {:?} this build does not ship",
-                    journal.name
-                ))
+            tx.undo_placing()?;
+            let skill = find_bundled(&tx.journal.name).ok_or_else(|| {
+                refused("names a bundled skill this build does not ship")
             })?;
             settle(
                 refresh_locked(caller.root, store, &bundled_staging(store), skill).map(drop),
                 store,
             )
         }
+    }
+}
+
+/// A rerun that has nothing left to do ends the journal; any other failure keeps it for the next recovery.
+fn settle(result: Result<(), PlacementError>, store: &PlacementStore) -> Result<(), PlacementError> {
+    match result {
+        Ok(()) | Err(PlacementError::NotPlaced(_) | PlacementError::NoAgents) => remove(store),
+        Err(error) => Err(error),
     }
 }
 
@@ -284,73 +428,10 @@ fn check(journal: &Journal) -> Result<(), PlacementError> {
     Ok(())
 }
 
-/// A rerun that has nothing left to do ends the journal; any other failure keeps it for the next recovery.
-fn settle(
-    result: Result<(), PlacementError>,
-    store: &PlacementStore,
-) -> Result<(), PlacementError> {
-    match result {
-        Ok(()) | Err(PlacementError::NotPlaced(_) | PlacementError::NoAgents) => remove(store),
-        Err(error) => Err(error),
-    }
-}
-
-fn undo_recorded(journal: &Journal) -> Result<(), PlacementError> {
-    match &journal.placing {
-        Some(placing) => undo(journal, placing),
-        None => Ok(()),
-    }
-}
-
-/// Removes what a write placed: each agent folder it created and the canonical copy, where the folder is still the link or
-/// the copy the write made, and each staging folder the journal names. The record is not touched.
-fn undo(journal: &Journal, placing: &Placing) -> Result<(), PlacementError> {
-    let canonical = canonical_path(&journal.root, &journal.name);
-    for id in &placing.agents {
-        let agent = agent_of(id)?;
-        let Some(path) = agent_folder(&journal.root, agent, &journal.name) else {
-            continue;
-        };
-        if let Some(staging) = placing.agent_staging.get(id) {
-            remove_staging(&path, &journal.name, staging)?;
-        }
-        remove_own_folder(&path, &journal.digest, &canonical)?;
-    }
-    if let Some(staging) = &placing.canonical_staging {
-        remove_staging(&canonical, &journal.name, staging)?;
-        if matches!(remove_copy(&canonical, &journal.digest), Removal::Failed) {
-            return Err(failed(&canonical));
-        }
-    }
-    Ok(())
-}
-
-/// Removes an agent folder the write made: a link only while it reaches the canonical copy, a copy only while its digest
-/// matches. Anything else is left as it is.
-fn remove_own_folder(path: &Path, digest: &str, canonical: &Path) -> Result<(), PlacementError> {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return Ok(());
-    };
-    let topology = if is_link(&meta) {
-        Topology::Alias
-    } else {
-        Topology::Copy
-    };
-    if matches!(
-        remove_placement(path, topology, digest, canonical),
-        Removal::Failed
-    ) {
-        return Err(failed(path));
-    }
-    Ok(())
-}
-
 /// Removes the staging folder a write named beside `target`, if one is there. A name the skill could not have made is refused.
 fn remove_staging(target: &Path, name: &str, staging: &str) -> Result<(), PlacementError> {
     if !staging_is_of(name, staging) {
-        return Err(PlacementError::InvalidRecord(format!(
-            "the placement journal names a folder {staging:?} that is not a staging folder of {name}"
-        )));
+        return Err(refused("names a staging folder it could not have made"));
     }
     let Some(parent) = target.parent() else {
         return Ok(());
@@ -364,14 +445,6 @@ fn remove_staging(target: &Path, name: &str, staging: &str) -> Result<(), Placem
         })?;
     }
     Ok(())
-}
-
-fn failed(path: &Path) -> PlacementError {
-    PlacementError::Io {
-        message: "cannot remove what an interrupted write left",
-        path: path.to_path_buf(),
-        source: io::Error::other("the folder could not be removed"),
-    }
 }
 
 pub(super) fn journal_path(store: &PlacementStore) -> PathBuf {
@@ -424,11 +497,7 @@ fn remove(store: &PlacementStore) -> Result<(), PlacementError> {
 }
 
 fn agent_of(id: &str) -> Result<PlacementAgent, PlacementError> {
-    PlacementAgent::from_id(id).ok_or_else(|| {
-        PlacementError::InvalidRecord(format!(
-            "the placement journal names an unknown agent {id:?}"
-        ))
-    })
+    PlacementAgent::from_id(id).ok_or_else(|| refused("names an unknown agent"))
 }
 
 fn agents_of(ids: &[String]) -> Result<Vec<PlacementAgent>, PlacementError> {

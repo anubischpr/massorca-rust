@@ -631,6 +631,26 @@ fn a_journal_with_a_relative_root_or_a_foreign_staging_name_is_refused() {
     assert!(recover_placements(&fixture.home, &fixture.store).is_err());
 }
 
+#[test]
+fn a_folder_that_appears_at_a_planned_path_after_the_crash_survives_the_undo() {
+    let fixture = Fixture::new(SKILL);
+    let agents = [PlacementAgent::Claude, PlacementAgent::Cursor];
+    crash_at(&fixture.store, "agent:cursor", || {
+        let _ = fixture.place(&agents);
+    });
+    // The user copies the same skill into the folder the crashed write had planned for Cursor.
+    let planned = fixture.agent_folder(PlacementAgent::Cursor);
+    write_skill(&planned, "first");
+
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
+
+    assert_eq!(
+        fs::read_to_string(planned.join("SKILL.md")).expect("the user's folder survives"),
+        "first"
+    );
+    assert!(!fixture.agent_folder(PlacementAgent::Claude).exists());
+    assert!(!fixture.canonical().exists());
+}
 
 #[test]
 fn a_placed_copy_edited_before_recovery_survives() {
