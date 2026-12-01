@@ -2,7 +2,7 @@
 //! prompt broker of its run. The helper answers one prompt over the run's owner-only endpoint and prints only the
 //! answer for ssh; it never logs the prompt, the nonce or the answer.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -15,10 +15,12 @@ use crate::ssh_endpoint;
 pub const ENDPOINT_ENV: &str = "MASSORCA_ASKPASS_ENDPOINT";
 /// Carries the run's nonce. It is valid for this run's broker only, and only while the run lasts.
 pub const NONCE_ENV: &str = "MASSORCA_ASKPASS_NONCE";
-/// The longest request the broker reads. A prompt is cut to 1024 characters, so this leaves room for escapes.
+/// Where ssh names the kind of prompt: unset for a secret, `confirm` for a yes-or-no question, `none` for a notice.
+pub const PROMPT_TYPE_ENV: &str = "SSH_ASKPASS_PROMPT";
+/// The longest request the broker reads: the whole prompt, which is classified before it is cut for display.
 pub const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 /// The longest reply the helper reads.
-const MAX_REPLY_BYTES: u64 = 64 * 1024;
+const MAX_REPLY_BYTES: usize = 64 * 1024;
 /// How long the broker waits for the user to answer one prompt before it refuses.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(300);
 /// How long the helper waits for a reply: the broker's answer wait plus a margin, so a silent broker still ends.
@@ -45,11 +47,13 @@ pub enum AskpassError {
     BadReply,
 }
 
-/// What the helper sends: the run's nonce and ssh's prompt text, as data.
+/// What the helper sends: the run's nonce, ssh's prompt text as data, and ssh's prompt type when it set one.
 #[derive(Serialize)]
 struct RequestOut<'a> {
     nonce: &'a str,
     prompt: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_type: Option<&'a str>,
 }
 
 /// What the broker reads. The broker keeps it only while it answers.
@@ -57,13 +61,17 @@ struct RequestOut<'a> {
 pub(crate) struct Request {
     pub nonce: String,
     pub prompt: String,
+    #[serde(default)]
+    pub prompt_type: Option<String>,
 }
 
-/// The broker's reply: the answer, or the reason it refused. Exactly one of the two is set.
+/// The broker's reply: the answer, a notice shown, or the reason it refused. Exactly one of the three is set.
 #[derive(Serialize)]
 pub(crate) struct ReplyOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shown: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<&'a str>,
 }
@@ -73,37 +81,77 @@ struct ReplyIn {
     #[serde(default)]
     answer: Option<String>,
     #[serde(default)]
+    shown: Option<bool>,
+    #[serde(default)]
     refused: Option<String>,
 }
 
-/// Asks the broker at `endpoint` to answer `prompt` for the run that `nonce` names, and returns the answer. The answer
-/// is held in a zeroizing buffer; the request never carries it.
+/// What the broker gave back for one prompt.
+#[derive(Debug)]
+pub enum Reply {
+    /// The answer for ssh, zeroed when dropped.
+    Answer(Zeroizing<String>),
+    /// A notice was shown; there is nothing to print.
+    Shown,
+}
+
+/// Asks the broker at `endpoint` to answer `prompt`, of ssh's `prompt_type`, for the run that `nonce` names. The answer
+/// is held in a zeroizing buffer, and so is the reply line it came in; the request never carries it.
 pub fn answer(
     endpoint: &str,
     nonce: &str,
     prompt: &str,
-) -> Result<Zeroizing<String>, AskpassError> {
+    prompt_type: Option<&str>,
+) -> Result<Reply, AskpassError> {
     let mut connection = ssh_endpoint::connect(endpoint)?;
     connection
         .set_timeouts(REPLY_WAIT, REQUEST_WAIT)
         .map_err(|error| AskpassError::Unusable(error.to_string()))?;
-    let mut request =
-        serde_json::to_vec(&RequestOut { nonce, prompt }).map_err(|_| AskpassError::BadReply)?;
+    let mut request = serde_json::to_vec(&RequestOut {
+        nonce,
+        prompt,
+        prompt_type,
+    })
+    .map_err(|_| AskpassError::BadReply)?;
     request.push(b'\n');
     connection
         .write_all(&request)
         .and_then(|()| connection.flush())
         .map_err(|error| AskpassError::Unusable(error.to_string()))?;
-    let mut reader = BufReader::new((&mut connection).take(MAX_REPLY_BYTES));
-    let mut line = Zeroizing::new(String::new());
-    reader
-        .read_line(&mut line)
-        .map_err(|error| AskpassError::Unusable(error.to_string()))?;
-    let reply: ReplyIn = serde_json::from_str(&line).map_err(|_| AskpassError::BadReply)?;
-    match (reply.answer, reply.refused) {
-        (Some(answer), _) => Ok(Zeroizing::new(answer)),
-        (None, Some(reason)) => Err(AskpassError::Refused(reason)),
-        (None, None) => Err(AskpassError::BadReply),
+    let line = read_reply_line(&mut connection)?;
+    let reply: ReplyIn = serde_json::from_slice(&line).map_err(|_| AskpassError::BadReply)?;
+    match (reply.answer, reply.shown, reply.refused) {
+        (Some(answer), _, _) => Ok(Reply::Answer(Zeroizing::new(answer))),
+        (None, Some(true), _) => Ok(Reply::Shown),
+        (None, _, Some(reason)) => Err(AskpassError::Refused(reason)),
+        _ => Err(AskpassError::BadReply),
+    }
+}
+
+/// Reads the reply up to its newline into a zeroizing buffer sized up front, so it never reallocates and leaves no
+/// copy of the answer behind; the read chunk is zeroizing too.
+fn read_reply_line(connection: &mut impl Read) -> Result<Zeroizing<Vec<u8>>, AskpassError> {
+    let mut line = Zeroizing::new(Vec::with_capacity(MAX_REPLY_BYTES));
+    let mut chunk = Zeroizing::new([0_u8; 512]);
+    loop {
+        let read = match connection.read(&mut chunk[..]) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(AskpassError::Unusable(error.to_string())),
+        };
+        if read == 0 {
+            return Ok(line);
+        }
+        let part = &chunk[..read];
+        let end = part.iter().position(|byte| *byte == b'\n');
+        let kept = &part[..end.unwrap_or(read)];
+        if line.len() + kept.len() > MAX_REPLY_BYTES {
+            return Err(AskpassError::BadReply);
+        }
+        line.extend_from_slice(kept);
+        if end.is_some() {
+            return Ok(line);
+        }
     }
 }
 
@@ -116,6 +164,18 @@ pub fn nonce_matches(expected: &str, given: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reply_line_ends_at_its_newline_and_a_reply_too_long_is_refused() {
+        let mut reply: &[u8] = b"{\"answer\":\"x\"}\nrest";
+        let line = read_reply_line(&mut reply).expect("a line");
+        assert_eq!(line.as_slice(), b"{\"answer\":\"x\"}");
+        let long = vec![b'a'; MAX_REPLY_BYTES + 1];
+        assert!(matches!(
+            read_reply_line(&mut long.as_slice()),
+            Err(AskpassError::BadReply)
+        ));
+    }
 
     #[test]
     fn only_the_exact_nonce_matches() {
