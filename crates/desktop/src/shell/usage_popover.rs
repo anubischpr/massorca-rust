@@ -281,6 +281,10 @@ fn status_body(
         UsageStatus::UpdateRequired => {
             vec![usage_text(update_required_text(kind.label()), theme).into_any_element()]
         }
+        UsageStatus::KeyRefused => {
+            let text = "The gateway refused the API key, so usage can't be read.".to_owned();
+            vec![usage_text(text, theme).into_any_element()]
+        }
         UsageStatus::Unavailable | UsageStatus::NeedsNewerService => {
             vec![usage_text("Usage unavailable".to_owned(), theme).into_any_element()]
         }
@@ -479,7 +483,8 @@ fn checked_text(status: UsageStatus, read_text: &str) -> Option<String> {
         | UsageStatus::NotReported
         | UsageStatus::Failed { .. }
         | UsageStatus::Refreshing { .. }
-        | UsageStatus::UpdateRequired => read_text,
+        | UsageStatus::UpdateRequired
+        | UsageStatus::KeyRefused => read_text,
         UsageStatus::Loading
         | UsageStatus::Unavailable
         | UsageStatus::NeedsNewerService
@@ -833,6 +838,7 @@ fn usage_reading(status: UsageStatus) -> UsageReading {
         UsageStatus::Loading => UsageReading::Loading,
         UsageStatus::NotReported => UsageReading::NotReported,
         UsageStatus::Unavailable | UsageStatus::NeedsNewerService => UsageReading::Unavailable,
+        UsageStatus::KeyRefused => UsageReading::KeyRefused,
         UsageStatus::SignedOut => UsageReading::SignedOut,
         UsageStatus::Failed { last } => UsageReading::Failed {
             last: last.map(f32::from),
@@ -1102,6 +1108,30 @@ mod tests {
         );
         assert!(kind.asset().is_some(), "Gentle Shell has its own asset");
         assert_eq!(usage_title("Claude", false), "Claude usage");
+    }
+
+    #[test]
+    fn gateway_refused_key_reads_as_its_own_state_with_a_checked_line() {
+        assert_eq!(
+            usage_reading(UsageStatus::KeyRefused),
+            UsageReading::KeyRefused
+        );
+        assert_eq!(
+            checked_text(UsageStatus::KeyRefused, "1 min ago"),
+            Some("Checked 1 min ago".to_owned())
+        );
+    }
+
+    #[test]
+    fn gateway_refused_key_keeps_the_host_row_refresh_enabled() {
+        let host = UsageParams {
+            kind: Some("gentle-shell".into()),
+            account: Some(massorca_protocol::methods::usage::HOST_ACCOUNT.into()),
+        };
+        assert_eq!(
+            refresh_button_state(Some(&host), UsageStatus::KeyRefused, false),
+            RefreshButtonState::Enabled
+        );
     }
 }
 

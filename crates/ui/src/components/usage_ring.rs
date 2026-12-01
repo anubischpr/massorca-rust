@@ -147,6 +147,8 @@ pub enum UsageReading {
     Refreshing { last: Option<f32> },
     /// The agent is too old to report usage: track only, with no dot. The name says to update the agent (A118).
     UpdateRequired,
+    /// The gateway refused the API key the host reads with (A116): track only, with no dot.
+    KeyRefused,
 }
 
 /// The accessible name and tooltip (UsageRing.md copy), such as "Claude usage 62 percent,
@@ -184,6 +186,7 @@ pub fn usage_name(
         ),
         UsageReading::Refreshing { last: None } => format!("{agent} refreshing sign-in"),
         UsageReading::UpdateRequired => format!("{agent} usage: update {agent} to read usage"),
+        UsageReading::KeyRefused => format!("{agent} usage: key refused"),
     }
 }
 
@@ -225,7 +228,8 @@ pub fn arc_for(
         | UsageReading::SignedOut
         | UsageReading::Failed { last: None }
         | UsageReading::Refreshing { last: None }
-        | UsageReading::UpdateRequired => None,
+        | UsageReading::UpdateRequired
+        | UsageReading::KeyRefused => None,
     }
 }
 
@@ -279,7 +283,8 @@ pub fn corner_dot(reading: UsageReading, dimmed: bool) -> Option<CornerDot> {
         | UsageReading::Unavailable
         | UsageReading::SignedOut
         | UsageReading::Refreshing { last: None }
-        | UsageReading::UpdateRequired => None,
+        | UsageReading::UpdateRequired
+        | UsageReading::KeyRefused => None,
     }
 }
 
@@ -848,6 +853,25 @@ mod tests {
             None
         );
         assert_eq!(corner_dot(UsageReading::UpdateRequired, false), None);
+    }
+
+    #[test]
+    fn gateway_key_refused_is_track_only_and_named_for_the_key() {
+        assert_eq!(
+            usage_name("Gentle Shell", UsageReading::KeyRefused, None, None),
+            "Gentle Shell usage: key refused"
+        );
+        assert_eq!(
+            arc_for(
+                UsageReading::KeyRefused,
+                false,
+                UsageSlot::default(),
+                &Palette::DARK,
+                0.0
+            ),
+            None
+        );
+        assert_eq!(corner_dot(UsageReading::KeyRefused, false), None);
     }
 
     #[test]

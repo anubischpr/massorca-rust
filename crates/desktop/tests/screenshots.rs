@@ -125,6 +125,8 @@ enum FixtureState {
     RefreshingDropped,
     UpdateRequired,
     HostRow,
+    KeyRefused,
+    MonthlyPerModel,
 }
 
 impl Data {
@@ -446,6 +448,27 @@ fn fixture_account(state: FixtureState) -> AccountUsage {
                 named_monthly("GPT-5", 40.0, 9 * DAY_MS),
             ];
         }
+        FixtureState::KeyRefused => {
+            account.kind = "gentle-shell".into();
+            account.account = HOST_ACCOUNT.into();
+            account.label = "Gentle Shell".into();
+            account.state = UsageState::KeyRefused;
+        }
+        FixtureState::MonthlyPerModel => {
+            account.kind = "gentle-shell".into();
+            account.account = HOST_ACCOUNT.into();
+            account.label = "Gentle Shell".into();
+            account.windows = vec![
+                UsageWindow {
+                    limited: true,
+                    ..named_monthly("GLM-4.6", 100.0, 9 * DAY_MS)
+                },
+                named_monthly("GPT-5", 82.0, 9 * DAY_MS),
+                named_monthly("Mistral Large", 40.0, 9 * DAY_MS),
+                named_monthly("DeepSeek V3", 12.0, 9 * DAY_MS),
+                named_monthly("Gemma 3", 5.0, 9 * DAY_MS),
+            ];
+        }
         FixtureState::Unavailable => account.state = UsageState::Unknown,
         FixtureState::NotReported => {
             account.state = UsageState::NoData;
@@ -689,6 +712,18 @@ const USAGE_FIXTURE_SHOTS: &[Shot] = &[
         name: "usage-popover-host-row",
         width: WIDTH,
         data: Data::UsageFixture(FixtureState::HostRow),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-key-refused",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::KeyRefused),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-monthly-per-model",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::MonthlyPerModel),
         reach: usage_popover,
     },
     Shot {

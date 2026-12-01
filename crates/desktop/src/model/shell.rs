@@ -141,6 +141,8 @@ pub enum UsageStatus {
     Refreshing { last: Option<u8> },
     /// The agent is too old to report usage: track only, with no dot, and the popover says to update it (A118).
     UpdateRequired,
+    /// The gateway refused the API key the host reads with, so usage cannot be read (A116).
+    KeyRefused,
     /// The service does not report usage (`usage/1`), so it needs a newer MassOrca.
     NeedsNewerService,
 }
@@ -158,6 +160,9 @@ impl UsageStatus {
             Self::Failed { .. } => Some("Usage could not be read".into()),
             Self::Refreshing { .. } => Some("Refreshing sign-in".into()),
             Self::UpdateRequired => Some("This version can't report usage".into()),
+            Self::KeyRefused => {
+                Some("The gateway refused the API key, so usage can't be read.".into())
+            }
             Self::NeedsNewerService => Some("Usage unavailable".into()),
         }
     }
@@ -538,6 +543,14 @@ mod tests {
         assert_eq!(
             UsageStatus::UpdateRequired.headline().as_deref(),
             Some("This version can't report usage")
+        );
+    }
+
+    #[test]
+    fn gateway_key_refused_headline_says_the_gateway_refused_the_key() {
+        assert_eq!(
+            UsageStatus::KeyRefused.headline().as_deref(),
+            Some("The gateway refused the API key, so usage can't be read.")
         );
     }
 }

@@ -81,8 +81,8 @@ pub fn status_of(account: &AccountUsage) -> UsageStatus {
         },
         // The agent is too old to report usage until it is updated: its row says so, and is not an error (A118).
         UsageState::UpdateRequired => UsageStatus::UpdateRequired,
-        // A refused API key is drawn as unavailable too until its own look (A116) lands in the desktop.
-        UsageState::KeyRefused => UsageStatus::Unavailable,
+        // The gateway refused the API key, so usage cannot be read: its own state, never an error (A116).
+        UsageState::KeyRefused => UsageStatus::KeyRefused,
         // An unknown state is never an error: it reads as the neutral unavailable state (A103).
         UsageState::Unknown => UsageStatus::Unavailable,
     }
@@ -110,7 +110,7 @@ pub fn window_line(window: &UsageWindow, now_ms: i64) -> UsageWindowLine {
         (None, None) => super::shell::WINDOW_NOT_REPORTED.to_owned(),
     };
     let resets = match window.resets_at_ms {
-        Some(at) if at > now_ms => resets_text(at, now_ms),
+        Some(at) if at > now_ms => resets_text(window.window, at, now_ms),
         _ => String::new(),
     };
     UsageWindowLine {
@@ -127,6 +127,7 @@ fn window_title(window: &UsageWindow) -> String {
     let name = window.name.as_deref().filter(|name| !name.is_empty());
     match (window.window, name) {
         (WindowKind::Weekly, Some(name)) => format!("Weekly, {name}"),
+        (WindowKind::Monthly, Some(name)) => format!("Monthly, {name}"),
         (_, Some(name)) => name.to_owned(),
         (WindowKind::Session, None) if window.window_minutes == Some(300) => {
             "5-hour window".to_owned()
@@ -155,13 +156,17 @@ fn left_of(used: f64) -> u8 {
     (100.0 - used.clamp(0.0, 100.0)).floor() as u8
 }
 
-/// When a window resets: "Resets in 2 h 10 min", or "Resets Monday 09:00" when it is more than a day away.
-fn resets_text(at: i64, now_ms: i64) -> String {
+/// When a window resets: "Resets in 2 h 10 min", "Resets Monday 09:00" when it is more than a day away, or "Resets Dec 1"
+/// for a monthly window more than six days away (A116).
+fn resets_text(kind: WindowKind, at: i64, now_ms: i64) -> String {
     const DAY_MS: i64 = 24 * 60 * 60 * 1000;
     if at - now_ms > DAY_MS
         && let Ok(when) = jiff::Timestamp::from_millisecond(at)
     {
         let local = when.to_zoned_datetime(jiff::tz::TimeZone::system());
+        if kind == WindowKind::Monthly && at - now_ms > 6 * DAY_MS {
+            return format!("Resets {} {}", local.strftime("%b"), local.day());
+        }
         return format!("Resets {}", local.strftime("%A %H:%M"));
     }
     format!("Resets in {}", span_text(at - now_ms))
@@ -226,7 +231,7 @@ fn window_order(window: &UsageWindow) -> u8 {
 }
 
 /// The window a ring reads: the account's own 5-hour, weekly or monthly window with a reading, in that order. A named window
-/// never sets the ring (A102).
+/// never sets the ring (A102), except a Gentle Shell row's headline model (A116).
 fn ring_window(account: &AccountUsage) -> Option<&UsageWindow> {
     [WindowKind::Session, WindowKind::Weekly, WindowKind::Monthly]
         .into_iter()
@@ -234,6 +239,20 @@ fn ring_window(account: &AccountUsage) -> Option<&UsageWindow> {
             own_windows(account)
                 .find(|window| window.window == kind && window_left(window).is_some())
         })
+        .or_else(|| headline_window(account))
+}
+
+/// The window a Gentle Shell gateway row's ring reads: its headline model's, the first monthly window with a reading, since
+/// the gateway lists the most used model first (A116).
+fn headline_window(account: &AccountUsage) -> Option<&UsageWindow> {
+    if !matches!(agent_of_kind(&account.kind), Agent::GentleShell) {
+        return None;
+    }
+    account.windows.iter().find(|window| {
+        window.window == WindowKind::Monthly
+            && window.name.is_some()
+            && window_left(window).is_some()
+    })
 }
 
 /// The account's own windows: a named window (a model's or a pool's) never sets the ring.
@@ -290,7 +309,10 @@ fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
 /// shows its last attempt.
 fn read_at(account: &AccountUsage) -> Option<i64> {
     account.windows_read_at_ms.or(match account.state {
-        UsageState::Ok | UsageState::NoData | UsageState::UpdateRequired => account.fetched_at_ms,
+        UsageState::Ok
+        | UsageState::NoData
+        | UsageState::UpdateRequired
+        | UsageState::KeyRefused => account.fetched_at_ms,
         _ => None,
     })
 }
@@ -435,6 +457,7 @@ mod tests {
 
     const NOW: i64 = 10_000_000;
     const HOUR: i64 = 3_600_000;
+    const DAY_MS: i64 = 24 * HOUR;
 
     fn account(kind: &str, id: &str, state: UsageState) -> AccountUsage {
         AccountUsage {
@@ -514,10 +537,103 @@ mod tests {
         assert_eq!(status_of(&signed_out), UsageStatus::SignedOut);
     }
 
+    fn gateway_monthly(name: &str, used: f64) -> UsageWindow {
+        UsageWindow {
+            name: Some(name.into()),
+            used_percent: Some(used),
+            ..UsageWindow::new(WindowKind::Monthly)
+        }
+    }
+
     #[test]
-    fn a_refused_api_key_shows_as_unavailable_until_its_own_look() {
-        let gentle = account("gentle-shell", "host", UsageState::KeyRefused);
-        assert_eq!(status_of(&gentle), UsageStatus::Unavailable);
+    fn gateway_refused_key_is_its_own_state_and_not_an_error() {
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::KeyRefused);
+        gentle.fetched_at_ms = Some(NOW - 60_000);
+        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), NOW)[0];
+        assert_eq!(ring.status, UsageStatus::KeyRefused);
+        assert_eq!(ring.error, None, "a refused key is not a read error");
+        assert_eq!(
+            ring.read_text, "1 min ago",
+            "a refused key is a successful check"
+        );
+    }
+
+    #[test]
+    fn gateway_no_data_is_not_reported_and_not_an_error() {
+        let gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::NoData);
+        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), NOW)[0];
+        assert_eq!(ring.status, UsageStatus::NotReported);
+        assert_eq!(
+            ring.error, None,
+            "no key or no metered model is not an error"
+        );
+    }
+
+    #[test]
+    fn gateway_ring_shows_the_headline_model_window() {
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        gentle.windows = vec![
+            gateway_monthly("GLM-4.6", 82.0),
+            gateway_monthly("GPT-5", 40.0),
+        ];
+        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), NOW)[0];
+        assert_eq!(
+            ring.status,
+            UsageStatus::Percent(18),
+            "the arc follows the headline model"
+        );
+    }
+
+    #[test]
+    fn gateway_monthly_window_is_titled_by_its_model() {
+        let line = window_line(&gateway_monthly("GLM-4.6", 82.0), NOW);
+        assert_eq!(line.title, "Monthly, GLM-4.6");
+    }
+
+    #[test]
+    fn gateway_limited_monthly_window_reads_as_limit_reached() {
+        let window = UsageWindow {
+            limited: true,
+            ..gateway_monthly("GPT-5", 120.0)
+        };
+        let line = window_line(&window, NOW);
+        assert_eq!(line.value, "Limit reached");
+        assert!(line.reached);
+        assert_eq!(line.left, Some(0));
+    }
+
+    #[test]
+    fn gateway_monthly_reset_more_than_six_days_away_reads_as_a_date() {
+        let at = NOW + 9 * DAY_MS;
+        let window = UsageWindow {
+            resets_at_ms: Some(at),
+            ..gateway_monthly("GLM-4.6", 82.0)
+        };
+        let when = jiff::Timestamp::from_millisecond(at).expect("a valid time");
+        let local = when.to_zoned_datetime(jiff::tz::TimeZone::system());
+        assert_eq!(
+            window_line(&window, NOW).resets,
+            format!("Resets {} {}", local.strftime("%b"), local.day())
+        );
+    }
+
+    #[test]
+    fn gateway_keeps_its_models_most_used_first() {
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        gentle.windows = vec![
+            gateway_monthly("GPT-5", 120.0),
+            gateway_monthly("GLM-4.6", 82.0),
+            gateway_monthly("Mistral", 40.0),
+        ];
+        let titles: Vec<String> = ring(&gentle, 0, NOW)
+            .windows
+            .into_iter()
+            .map(|line| line.title)
+            .collect();
+        assert_eq!(
+            titles,
+            ["Monthly, GPT-5", "Monthly, GLM-4.6", "Monthly, Mistral"]
+        );
     }
 
     #[test]
