@@ -4,7 +4,8 @@
 //! commit, recovery undoes a place, and finishes an unplace or a refresh, since their removals cannot be undone. Recovery
 //! removes only what the journal proves MassOrca made: a link to the canonical copy, a folder whose identity and digest
 //! match what the journal recorded, or a folder moved aside under a name the journal holds. A journal that does not check
-//! out, or that belongs to another folder than the call's, is refused and nothing is removed.
+//! out, or that belongs to another folder than the call's, is refused and nothing is removed. A journal of another scope
+//! waits for a write in its own scope; reads skip it.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -194,8 +195,8 @@ impl<'a> Transaction<'a> {
         write(self.store, &self.journal)
     }
 
-    /// Records a folder or link this write created, with its identity. `owner` is the agent id, or `None` for the canonical
-    /// copy.
+    /// Records a folder or link this write made, with its identity, before it is moved into place. `owner` is the agent id, or
+    /// `None` for the canonical copy.
     pub(super) fn record_created(
         &mut self,
         owner: Option<&str>,
@@ -313,14 +314,14 @@ impl<'a> Transaction<'a> {
                 continue;
             };
             if let Some(staging) = placing.agent_staging.get(id) {
-                remove_staging(&path, &name, staging)?;
+                remove_staging(&path, &name, staging, &canonical)?;
             }
             if let Some(identity) = placing.agent_identity.get(id).copied() {
                 self.undo_own(Some(id), &path, identity, &digest, &canonical)?;
             }
         }
         if let Some(staging) = &placing.canonical_staging {
-            remove_staging(&canonical, &name, staging)?;
+            remove_staging(&canonical, &name, staging, &canonical)?;
         }
         if let Some(identity) = placing.canonical_identity {
             self.undo_own(None, &canonical, identity, &digest, &canonical)?;
@@ -382,15 +383,19 @@ impl<'a> Transaction<'a> {
 }
 
 /// Recovers an interrupted write for the folder and scope `caller` works under. Runs under the store's lock, before any
-/// placement state is read. A journal for another folder or scope is refused, and nothing is removed.
+/// placement state is read. A journal for another folder is refused, and nothing is removed. A journal for another scope is
+/// refused for a write, which must not replace it, and skipped by a read, which changes nothing (decision 0150).
 pub(super) fn recover_locked(
     store: &PlacementStore,
     caller: &Caller<'_>,
+    writing: bool,
 ) -> Result<(), PlacementError> {
     let Some(journal) = read(store)? else {
         return Ok(());
     };
-    check_caller(&journal, caller)?;
+    if !check_caller(&journal, caller, writing)? {
+        return Ok(());
+    }
     let mut tx = Transaction::resume(store, journal);
     tx.resume_tombstones()?;
     if let Some(record) = tx.journal.committed.clone() {
@@ -441,12 +446,23 @@ fn refused(why: &str) -> PlacementError {
     ))
 }
 
-/// Refuses a journal for another folder or scope than the call's: its paths would not be the call's to change.
-fn check_caller(journal: &Journal, caller: &Caller<'_>) -> Result<(), PlacementError> {
-    if journal.root.as_path() != caller.root || scope_of(journal) != *caller.scope {
-        return Err(refused("belongs to another folder or scope than this call"));
+/// Whether the call recovers `journal`. A journal for another folder is refused: its paths would not be the call's to change.
+/// A journal for another scope is refused for a write, and skipped by a read until its own scope's write recovers it.
+fn check_caller(
+    journal: &Journal,
+    caller: &Caller<'_>,
+    writing: bool,
+) -> Result<bool, PlacementError> {
+    if scope_of(journal) != *caller.scope {
+        if writing {
+            return Err(refused("belongs to another scope than this call"));
+        }
+        return Ok(false);
     }
-    Ok(())
+    if journal.root.as_path() != caller.root {
+        return Err(refused("belongs to another folder than this call"));
+    }
+    Ok(true)
 }
 
 /// Whether `path` is absolute and made only of prefix, root and normal parts: no `..` and no `.`.
@@ -530,8 +546,14 @@ fn tombstone_folder(
     }
 }
 
-/// Removes the staging folder a write named beside `target`, if one is there. A name the skill could not have made is refused.
-fn remove_staging(target: &Path, name: &str, staging: &str) -> Result<(), PlacementError> {
+/// Removes the staging copy or link a write named beside `target`, if one is there. A link is removed only while it reaches
+/// the canonical copy; a name the skill could not have made is refused.
+fn remove_staging(
+    target: &Path,
+    name: &str,
+    staging: &str,
+    canonical: &Path,
+) -> Result<(), PlacementError> {
     if !staging_is_of(name, staging) {
         return Err(refused("names a staging folder it could not have made"));
     }
@@ -539,7 +561,18 @@ fn remove_staging(target: &Path, name: &str, staging: &str) -> Result<(), Placem
         return Ok(());
     };
     let path = parent.join(staging);
-    if is_plain_folder(&path) {
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Ok(());
+    };
+    if is_link(&meta) {
+        if link_points_to(&path, canonical) {
+            remove_link(&path).map_err(|source| PlacementError::Io {
+                message: "cannot remove a link an interrupted write left",
+                path: path.clone(),
+                source,
+            })?;
+        }
+    } else if is_plain_folder(&path) {
         fs::remove_dir_all(&path).map_err(|source| PlacementError::Io {
             message: "cannot remove a copy an interrupted write left",
             path,
