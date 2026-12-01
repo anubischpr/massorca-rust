@@ -80,7 +80,7 @@ use super::team_room::{self, RoomCommand};
 use super::team_routines::{self, RoutineCommand};
 use super::teams::{self, Sequence, TeamCommand};
 use super::terminals::{self, TerminalCommand};
-use super::update::StoreUpdate;
+use super::update::{HostedReviewRead, StoreUpdate};
 
 pub(super) const BRIDGE_STOPPED: &str = "The link to the service has stopped.";
 /// The fast speed of `agent.start`, which no service ships yet; it must match the service's name when one does.
@@ -749,6 +749,7 @@ impl ServiceBridge {
             secrets_order: Arc::new(SecretsFreshness::default()),
             accounts_order: Arc::new(AccountsFreshness::default()),
             reviews_asked: Mutex::new(BTreeSet::new()),
+            review_reads: Arc::new(Sequence::default()),
             closing: closing.subscribe(),
             live_hosts,
         };
@@ -862,6 +863,8 @@ struct Link {
     accounts_order: Arc<AccountsFreshness>,
     /// The workspaces whose branch review was asked since the last load, so each is asked once per load (SCM-07).
     reviews_asked: Mutex<BTreeSet<String>>,
+    /// Numbers the branch review asks across the connections of this bridge, so an older answer never replaces a newer one (SCM-07).
+    review_reads: Arc<Sequence>,
     /// Turns to `true` when the bridge is closed or dropped; every loop then stops.
     closing: watch::Receiver<bool>,
     /// One live link per paired host, kept whatever this computer's service is doing (REM-07).
@@ -1004,7 +1007,13 @@ impl Link {
     /// Asks a workspace's branch review in the background; the answer lands in the store (SCM-07).
     fn ask_review(&self, client: &Client, workspace: String) {
         if client.has_capability(massorca_protocol::capabilities::HOSTED_REVIEW) {
-            spawn_review(client, workspace, self.updates.clone(), None);
+            spawn_review(
+                client,
+                workspace,
+                self.review_reads.next(),
+                self.updates.clone(),
+                None,
+            );
         }
     }
 
@@ -1366,7 +1375,13 @@ impl Link {
                                 watches.stop(&workspace);
                                 self.watching.remove(&workspace);
                             }
-                            Some(command) => spawn_call(client, command, &self.updates, &self.freshness),
+                            Some(command) => spawn_call(
+                                client,
+                                command,
+                                &self.updates,
+                                &self.freshness,
+                                &self.review_reads,
+                            ),
                         },
                     }
                     Outcome::Continue
@@ -1550,6 +1565,7 @@ fn gone_if_missing(
 fn spawn_review(
     client: &Client,
     workspace: String,
+    number: u64,
     updates: mpsc::UnboundedSender<StoreUpdate>,
     reply: Option<oneshot::Sender<Result<HostedReviewForBranch, Refusal>>>,
 ) {
@@ -1560,10 +1576,11 @@ fn spawn_review(
         };
         let result = client.hosted_review_for_branch(&params).await;
         if let Ok(answer) = &result {
-            let _ = updates.send(StoreUpdate::HostedReview {
+            let _ = updates.send(StoreUpdate::HostedReview(Box::new(HostedReviewRead {
                 workspace,
-                answer: Box::new(answer.clone()),
-            });
+                number,
+                answer: answer.clone(),
+            })));
         }
         if let Some(reply) = reply {
             let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
@@ -1600,6 +1617,7 @@ fn spawn_call(
     command: Command,
     updates: &mpsc::UnboundedSender<StoreUpdate>,
     freshness: &Arc<Freshness>,
+    review_reads: &Sequence,
 ) {
     let client = client.clone();
     match command {
@@ -1650,7 +1668,13 @@ fn spawn_call(
             });
         }
         Command::HostedReviewForBranch { workspace, reply } => {
-            spawn_review(&client, workspace, updates.clone(), Some(reply));
+            spawn_review(
+                &client,
+                workspace,
+                review_reads.next(),
+                updates.clone(),
+                Some(reply),
+            );
         }
         Command::GitFileContent { params, reply } => {
             tokio::spawn(async move {

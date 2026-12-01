@@ -9,14 +9,13 @@ use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
     Activity, ActivityState, AgentKind, AgentSession, Outcome,
 };
-use massorca_protocol::methods::hosted_review::HostedReviewForBranch;
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::Workspace;
 
 use super::agent_models::declared_models;
 use super::hosted_review::{ReviewGlyph, review_glyph};
 use super::shell::{Agent, AgentState, SessionRow};
-use crate::service::{Refusal, StoreState};
+use crate::service::{HostedReviewRead, Refusal, StoreState};
 
 /// The title of a session the service has no title for and whose workspace is not known.
 const UNTITLED: &str = "Untitled session";
@@ -25,7 +24,7 @@ const CURRENT_WORKTREE: &str = "Current worktree";
 /// Where a child runs in its own worktree whose branch is not known.
 const OWN_WORKTREE: &str = "Own worktree";
 /// The reviews of a paired host's sessions: none are asked over a check, so none show.
-static NO_REVIEWS: BTreeMap<String, HostedReviewForBranch> = BTreeMap::new();
+static NO_REVIEWS: BTreeMap<String, HostedReviewRead> = BTreeMap::new();
 
 /// The sessions of each workspace as rows, oldest first. A top session is listed under its own workspace; a
 /// child hangs under its parent's row. A session whose parent is not listed is a top session of its own
@@ -80,7 +79,7 @@ struct Listed<'a> {
     /// The agent kinds the store lists, with their models, for the names and model labels a row shows.
     kinds: &'a [AgentKind],
     /// The last review answer of each workspace's branch, by workspace id (SCM-07).
-    reviews: &'a BTreeMap<String, HostedReviewForBranch>,
+    reviews: &'a BTreeMap<String, HostedReviewRead>,
 }
 
 impl Listed<'_> {
@@ -165,7 +164,7 @@ fn review_of(
         return None;
     }
     listed.workspace(&session.workspace_id)?.branch.as_ref()?;
-    review_glyph(listed.reviews.get(&session.workspace_id)?)
+    review_glyph(&listed.reviews.get(&session.workspace_id)?.answer)
 }
 
 /// Whether a session is unread: the service offers seen state (`agent-seen/1`) and the agent's latest `waiting` or
@@ -376,7 +375,7 @@ mod tests {
     use massorca_protocol::methods::agents::{ActivityState, Outcome};
     use massorca_protocol::methods::git::remotes::Provider;
     use massorca_protocol::methods::hosted_review::{
-        HostedReview, HostedReviewChecks, HostedReviewState,
+        HostedReview, HostedReviewChecks, HostedReviewForBranch, HostedReviewState,
     };
     use massorca_protocol::methods::terminals::TerminalState;
 
@@ -652,6 +651,19 @@ mod tests {
         glyph.as_ref().map(|glyph| glyph.summary.as_str())
     }
 
+    /// The review answer of `workspace`, asked under `number`.
+    fn review_read(
+        workspace: &str,
+        number: u64,
+        answer: HostedReviewForBranch,
+    ) -> HostedReviewRead {
+        HostedReviewRead {
+            workspace: workspace.to_owned(),
+            number,
+            answer,
+        }
+    }
+
     /// An open review with failing checks, as the service answers a branch that has one.
     fn failing_review(number: u64) -> HostedReviewForBranch {
         HostedReviewForBranch::Review {
@@ -676,10 +688,10 @@ mod tests {
         ]);
         state
             .hosted_reviews
-            .insert("w1".to_owned(), failing_review(128));
+            .insert("w1".to_owned(), review_read("w1", 1, failing_review(128)));
         state
             .hosted_reviews
-            .insert("w2".to_owned(), failing_review(131));
+            .insert("w2".to_owned(), review_read("w2", 1, failing_review(131)));
         let rows = &sessions_by_workspace(&state)["w1"];
         assert_eq!(
             summary(&rows[0].review),
@@ -706,9 +718,13 @@ mod tests {
         );
         state.hosted_reviews.insert(
             "w1".to_owned(),
-            HostedReviewForBranch::Unsupported {
-                provider: Provider::Unknown,
-            },
+            review_read(
+                "w1",
+                1,
+                HostedReviewForBranch::Unsupported {
+                    provider: Provider::Unknown,
+                },
+            ),
         );
         assert_eq!(
             sessions_by_workspace(&state)["w1"][0].review,
@@ -717,7 +733,7 @@ mod tests {
         );
         state
             .hosted_reviews
-            .insert("w2".to_owned(), failing_review(7));
+            .insert("w2".to_owned(), review_read("w2", 1, failing_review(7)));
         for workspace in state
             .workspaces
             .iter_mut()

@@ -269,6 +269,7 @@ pub struct ListRow {
     id: ElementId,
     title: SharedString,
     secondary: Option<SharedString>,
+    name_words: Option<SharedString>,
     secondary_icon: Option<IconName>,
     leading: Vec<RowLeading>,
     trailing: Option<AnyElement>,
@@ -316,6 +317,7 @@ impl ListRow {
             id: id.into(),
             title: title.into(),
             secondary: None,
+            name_words: None,
             secondary_icon: None,
             leading: Vec::new(),
             trailing: None,
@@ -361,6 +363,12 @@ impl ListRow {
     /// Adds an item to the leading edge; items sit in the order they are added.
     pub fn leading(mut self, item: RowLeading) -> Self {
         self.leading.push(item);
+        self
+    }
+
+    /// Words the accessible name adds after the title and secondary text, which are not drawn (SCM-07).
+    pub fn name_words(mut self, words: impl Into<SharedString>) -> Self {
+        self.name_words = Some(words.into());
         self
     }
 
@@ -608,10 +616,13 @@ impl RenderOnce for ListRow {
             Some(StatePreview::Focus) => (fills.rest, p.border.focus),
             None => (fills.rest, NONE),
         };
-        let name = match &self.secondary {
+        let mut name = match &self.secondary {
             Some(text) => format!("{}, {text}", self.title),
             None => self.title.to_string(),
         };
+        if let Some(words) = &self.name_words {
+            name = format!("{name}, {words}");
+        }
         let chevron = if self.disabled {
             p.text.disabled
         } else {

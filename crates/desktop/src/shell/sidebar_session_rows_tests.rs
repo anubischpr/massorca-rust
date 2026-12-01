@@ -11,7 +11,9 @@ use crate::model::shell::ShellSnapshot;
 use crate::model::sidebar::{SidebarContent, TreeRow};
 use crate::model::teams::SampleTeamsSource;
 use crate::service::fixtures::{agent, workspace};
-use crate::service::{Command, HostAgents, HostLink, HostSessionsRead, StoreUpdate};
+use crate::service::{
+    Command, HostAgents, HostLink, HostSessionsRead, HostedReviewRead, StoreUpdate,
+};
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use massorca_client::HostRecord;
 use massorca_protocol::methods::agents::AgentSession;
@@ -176,9 +178,10 @@ fn a_session_whose_branch_has_a_review_draws_its_glyph_last_in_its_row(cx: &mut 
         .send(StoreUpdate::HostedReviewOffered(true))
         .expect("the store listens");
     rig.updates
-        .send(StoreUpdate::HostedReview {
+        .send(StoreUpdate::HostedReview(Box::new(HostedReviewRead {
             workspace: "w1".into(),
-            answer: Box::new(HostedReviewForBranch::Review {
+            number: 1,
+            answer: HostedReviewForBranch::Review {
                 provider: Provider::Github,
                 review: HostedReview {
                     number: 128,
@@ -188,8 +191,8 @@ fn a_session_whose_branch_has_a_review_draws_its_glyph_last_in_its_row(cx: &mut 
                     checks: HostedReviewChecks::Failing,
                 },
                 stale: None,
-            }),
-        })
+            },
+        })))
         .expect("the store listens");
     cx.run_until_parked();
     draw(cx);

@@ -89,8 +89,8 @@ pub use terminals::{AttachRole, StreamEnd, TerminalStream, TerminalStreamItem, f
 #[cfg(test)]
 pub(crate) use terminals::{TerminalCommand, TerminalWrite};
 pub use update::{
-    GitUpdate, HostEntry, HostLink, SecretsState, SecretsUpdate, StoreState, StoreUpdate,
-    WorkspaceGit,
+    GitUpdate, HostEntry, HostLink, HostedReviewRead, SecretsState, SecretsUpdate, StoreState,
+    StoreUpdate, WorkspaceGit,
 };
 pub use workspace_create::create_for_start;
 

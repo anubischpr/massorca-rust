@@ -205,7 +205,10 @@ async fn a_connect_asks_the_review_of_each_session_branch_and_the_command_gives_
     .expect("the review of the session's branch answers on the load");
 
     assert_eq!(
-        state.hosted_reviews.get(&workspace.id),
+        state
+            .hosted_reviews
+            .get(&workspace.id)
+            .map(|read| &read.answer),
         Some(&unsupported())
     );
     assert_eq!(session_glyphs(&tree_of(&state)), vec![None]);
@@ -256,7 +259,10 @@ async fn a_session_started_after_the_connect_gets_its_branch_review() {
     .expect("the review of the new session's branch answers");
 
     assert_eq!(
-        state.hosted_reviews.get(&workspace.id),
+        state
+            .hosted_reviews
+            .get(&workspace.id)
+            .map(|read| &read.answer),
         Some(&unsupported())
     );
 

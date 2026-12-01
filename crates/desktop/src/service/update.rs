@@ -33,6 +33,14 @@ use super::teams::{TeamIds, TeamRecord, TeamsRead};
 use crate::model::agent_models::with_listed_models;
 use crate::model::chat_transcript::ChatTranscript;
 
+/// The answer to one branch review ask of a workspace, under the number the ask was made with (SCM-07).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostedReviewRead {
+    pub workspace: String,
+    pub number: u64,
+    pub answer: HostedReviewForBranch,
+}
+
 /// One change the bridge sends to the UI thread.
 // No `Eq`: the usage readings hold `f64` percentages, which the protocol types derive only `PartialEq` for.
 #[derive(Clone, Debug, PartialEq)]
@@ -154,11 +162,9 @@ pub enum StoreUpdate {
     ServiceGit(Result<Option<ServiceGitStatus>, Refusal>),
     /// Whether this computer's service answers branch reviews (`hosted-review/1`), as each connect reads it (SCM-07).
     HostedReviewOffered(bool),
-    /// The review of a workspace's branch, as `hosted_review.for_branch` answered it; keyed by the workspace id (SCM-07).
-    HostedReview {
-        workspace: String,
-        answer: Box<HostedReviewForBranch>,
-    },
+    /// The answer to a branch review ask, numbered when it was made; an older answer than the newest applied changes
+    /// nothing (SCM-07).
+    HostedReview(Box<HostedReviewRead>),
     /// What the vault reads learned; each part replaces what it names.
     Secrets(SecretsUpdate),
     /// One kind's accounts, or why they could not be listed. Replaces what was held for that kind.
@@ -334,8 +340,8 @@ pub struct StoreState {
     pub service_git: Option<Result<Option<ServiceGitStatus>, Refusal>>,
     /// Whether this computer's service answers branch reviews, as the last connect read it (SCM-07).
     pub hosted_review_offered: bool,
-    /// The last answer for each workspace's branch review, by workspace id (SCM-07).
-    pub hosted_reviews: BTreeMap<String, HostedReviewForBranch>,
+    /// The newest answer of each workspace's branch review, with the number it was asked under (SCM-07).
+    pub hosted_reviews: BTreeMap<String, HostedReviewRead>,
     /// The secret vault: its status and every name it lists.
     pub secrets: SecretsState,
     /// The number of the newest extension read applied; an older late answer changes nothing.
@@ -703,9 +709,7 @@ impl StoreState {
                     self.hosted_reviews.clear();
                 }
             }
-            StoreUpdate::HostedReview { workspace, answer } => {
-                self.hosted_reviews.insert(workspace, *answer);
-            }
+            StoreUpdate::HostedReview(read) => self.apply_hosted_review(*read),
             StoreUpdate::Secrets(SecretsUpdate::Status(result)) => {
                 self.secrets.status = Some(result);
             }
@@ -764,6 +768,18 @@ impl StoreState {
         }
         self.extension_read = read.number;
         self.extensions = Some(read);
+    }
+
+    /// Keeps the newest review answer of each workspace, so an answer to an older ask never replaces a newer one (SCM-07).
+    fn apply_hosted_review(&mut self, read: HostedReviewRead) {
+        if self
+            .hosted_reviews
+            .get(&read.workspace)
+            .is_some_and(|held| held.number > read.number)
+        {
+            return;
+        }
+        self.hosted_reviews.insert(read.workspace.clone(), read);
     }
 
     /// Keeps the newest answer of each host, so an answer to an older request never replaces a newer one.
@@ -2088,6 +2104,7 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use massorca_protocol::methods::agents::{Activity, PackageState};
+    use massorca_protocol::methods::git::remotes::Provider;
 
     use super::fixtures::{agent, agent_kind, project, queued, team, workspace};
     use super::*;
@@ -2773,6 +2790,70 @@ mod tests {
         state.apply(StoreUpdate::AgentQueueChanged(queue("s1", Vec::new())), now);
         state.apply(StoreUpdate::AgentGone("s2".into()), now);
         assert_eq!(held(&state), Some(Vec::new()));
+    }
+
+    /// The review answer of `workspace` asked under `number`.
+    fn review_read(
+        workspace: &str,
+        number: u64,
+        answer: HostedReviewForBranch,
+    ) -> HostedReviewRead {
+        HostedReviewRead {
+            workspace: workspace.to_owned(),
+            number,
+            answer,
+        }
+    }
+
+    #[test]
+    fn an_older_review_answer_arriving_after_a_newer_one_changes_nothing() {
+        let now = Instant::now();
+        let mut state = StoreState::default();
+        let unsupported = HostedReviewForBranch::Unsupported {
+            provider: Provider::Unknown,
+        };
+        let no_review = HostedReviewForBranch::NoReview {
+            provider: Provider::Github,
+            stale: None,
+        };
+        state.apply(
+            StoreUpdate::HostedReview(Box::new(review_read("w1", 2, unsupported.clone()))),
+            now,
+        );
+        // The older ask was made first but answered last: its answer must not replace the newer one.
+        state.apply(
+            StoreUpdate::HostedReview(Box::new(review_read("w1", 1, no_review))),
+            now,
+        );
+        assert_eq!(
+            state.hosted_reviews.get("w1").map(|read| &read.answer),
+            Some(&unsupported)
+        );
+    }
+
+    #[test]
+    fn a_newer_review_answer_replaces_an_older_one() {
+        let now = Instant::now();
+        let mut state = StoreState::default();
+        let no_review = HostedReviewForBranch::NoReview {
+            provider: Provider::Github,
+            stale: None,
+        };
+        let unsupported = HostedReviewForBranch::Unsupported {
+            provider: Provider::Unknown,
+        };
+        state.apply(
+            StoreUpdate::HostedReview(Box::new(review_read("w1", 1, no_review))),
+            now,
+        );
+        state.apply(
+            StoreUpdate::HostedReview(Box::new(review_read("w1", 2, unsupported.clone()))),
+            now,
+        );
+        assert_eq!(
+            state.hosted_reviews.get("w1").map(|read| &read.answer),
+            Some(&unsupported)
+        );
     }
 
     #[test]

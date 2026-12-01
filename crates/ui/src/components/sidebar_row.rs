@@ -257,19 +257,20 @@ impl SidebarRow {
 
     /// A glyph at the trailing edge, after the row actions, tinted by its token and named by its tooltip (SCM-07).
     pub fn trailing_glyph(
-        self,
+        mut self,
         icon: IconName,
         tint: GlyphTint,
         tooltip: impl Into<SharedString>,
     ) -> Self {
-        Self {
-            glyph: Some(TrailingGlyph {
-                icon,
-                tint,
-                tooltip: tooltip.into(),
-            }),
-            ..self
-        }
+        let tooltip = tooltip.into();
+        // The accessible name adds the glyph's words, the same as its tooltip (SidebarRow.md, Review status).
+        self.row = self.row.name_words(tooltip.clone());
+        self.glyph = Some(TrailingGlyph {
+            icon,
+            tint,
+            tooltip,
+        });
+        self
     }
 
     /// A row action, shown on hover or focus; the row's context menu carries it too.
@@ -523,6 +524,32 @@ mod tests {
                     .child(row),
             )
         }
+    }
+
+    #[gpui::test]
+    fn a_session_row_names_its_review_after_its_title(cx: &mut gpui::TestAppContext) {
+        // The list row the session row draws reports the name GPUI announces: the title, then the review's words.
+        let list_row = SidebarRow::session(
+            "session",
+            "Feed endpoints",
+            AgentState::Idle,
+            AgentKind::Claude,
+        )
+        .trailing_glyph(
+            IconName::GitPullRequest,
+            GlyphTint::Danger,
+            "Pull request #128: open, checks failing",
+        )
+        .row;
+        let node = crate::a11y::probe::root(cx, move |window, cx| {
+            crate::a11y::probe::reported(list_row.render(window, cx))
+        })
+        .expect("the row reports a node");
+        assert_eq!(
+            node.label(),
+            Some("Feed endpoints, Pull request #128: open, checks failing"),
+            "the accessible name adds the review's words, the same as the tooltip"
+        );
     }
 
     #[gpui::test]
