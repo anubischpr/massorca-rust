@@ -64,6 +64,15 @@ pub struct SessionRow {
     pub unread: bool,
     /// The session is archived (decision 0163): the Sidebar and the palette leave it out until Show archived is on.
     pub archived: bool,
+    /// When the agent last reported activity (`activity.at_ms`), in ms since the Unix epoch; None before its first
+    /// report. The palette shows how long ago (CommandPalette, A13).
+    pub last_activity_ms: Option<i64>,
+    /// The agent's name as its kind lists it ("Claude"), else the kind's id; the tooltip names the agent with it.
+    pub agent_name: String,
+    /// The model's label as the picker lists it ("Opus 5.5"), else the id the service sent; None when none was sent.
+    pub model_label: Option<String>,
+    /// The start of the session's last message, one line in the Sessions tab (decision 0168); None when none was sent.
+    pub preview: Option<String>,
     /// Child sessions, shown indented under the parent (A83 to A85).
     pub children: Vec<SessionRow>,
 }

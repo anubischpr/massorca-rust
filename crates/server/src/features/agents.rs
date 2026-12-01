@@ -86,6 +86,10 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::AGENT_FORK, Owner::Core)?,
+        // `model`, `effort` and `fast` on `agent.delegate` (decision 0055, amended 2026-11-30).
+        registries
+            .capabilities
+            .register(capabilities::AGENT_DELEGATE_OPTIONS, Owner::Core)?,
         // Import source detection, and an import without a folder (decision 0097).
         registries
             .capabilities
@@ -123,6 +127,10 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::AGENT_TITLE, Owner::Core)?,
+        // A run's own identity on the owner's pipe, scoped to its project (decision 0191).
+        registries
+            .capabilities
+            .register(capabilities::AGENT_RUN_IDENTITY, Owner::Core)?,
         methods.register(
             Owner::Core,
             agents::KINDS,
@@ -433,7 +441,12 @@ async fn models(ctx: RequestCtx, params: AgentModelsParams) -> Result<AgentModel
 async fn start(ctx: RequestCtx, params: AgentStartParams) -> Result<AgentSession, ErrorBody> {
     let grant = secret_grant(&ctx);
     let (model, prompt) = (params.model.clone(), params.prompt.clone());
-    let session = on_agents(&ctx, move |agents| agents.start(params, grant)).await?;
+    let session = on_agents(&ctx, move |agents| {
+        // A run never picks a bypass mode itself (decision 0191, 0083 R1).
+        agents.refuse_requested_bypass(&params.kind, params.permission_mode.as_deref())?;
+        agents.start(params, grant)
+    })
+    .await?;
     first_prompt_rename::note_started(&ctx.state, &session, model, prompt.as_deref());
     Ok(for_caller(&ctx, session))
 }
@@ -620,6 +633,7 @@ async fn resume(ctx: RequestCtx, params: AgentResumeParams) -> Result<AgentSessi
     let grant = secret_grant(&ctx);
     let session = on_agents(&ctx, move |agents| {
         // A chat resume probes its CLI's version, which can take seconds: before the gate (decision 0101).
+        agents.refuse_requested_bypass_of(&params.session, params.permission_mode.as_deref())?;
         agents.prepare_chat_resume(&params.session);
         // A resume can revive a task's session, so it waits for task starts and for done, reopen and bot changes.
         let _gate = start_gate();
@@ -642,6 +656,7 @@ async fn fork(ctx: RequestCtx, params: AgentForkParams) -> Result<AgentSession, 
     let grant = secret_grant(&ctx);
     let session = on_agents(&ctx, move |agents| {
         // As a start, the fork waits for task starts and for done, reopen and bot changes.
+        agents.refuse_requested_bypass_of(&params.session, params.permission_mode.as_deref())?;
         let _gate = start_gate();
         agents.fork(params, grant)
     })
@@ -655,6 +670,7 @@ async fn fork(ctx: RequestCtx, params: AgentForkParams) -> Result<AgentSession, 
 async fn set_mode(ctx: RequestCtx, params: AgentSetModeParams) -> Result<AgentModeSet, ErrorBody> {
     require_admin_for_session(&ctx, params.session.clone()).await?;
     let mut set = on_agents(&ctx, move |agents| {
+        agents.refuse_requested_bypass_of(&params.session, Some(&params.permission_mode))?;
         agents.set_mode(&params.session, &params.permission_mode, params.force)
     })
     .await?;
@@ -773,6 +789,7 @@ async fn delegate(
     ctx: RequestCtx,
     params: AgentDelegateParams,
 ) -> Result<AgentDelegated, ErrorBody> {
+    require_delegate_token(&ctx.principal, params.token.as_deref())?;
     require_admin_for_session(&ctx, params.parent.clone()).await?;
     let grant = secret_grant(&ctx);
     let mut delegated = on_agents(&ctx, move |agents| agents.delegate(params, grant)).await?;
@@ -1252,11 +1269,43 @@ fn refuse_live_runs(agents: &Agents, kind: &str) -> Result<(), AgentError> {
 /// Runs one agents call on the blocking pool and maps its refusal to the protocol error.
 /// Whether a run started by this caller receives the vault's variables: only for a host-admin caller (decision 0071).
 pub(crate) fn secret_grant(ctx: &RequestCtx) -> SecretGrant {
-    if is_host_admin(ctx) {
+    grant_for(&ctx.principal, is_host_admin(ctx))
+}
+
+/// A run started by an agent run gets no vault grant, though the run holds host-admin (decision 0191): only the owner's
+/// own client asks for one.
+fn grant_for(principal: &Principal, host_admin: bool) -> SecretGrant {
+    if principal.run().is_some() {
+        SecretGrant::Withhold(
+            "vault secrets go only to runs the owner's own client starts, not an agent run",
+        )
+    } else if host_admin {
         SecretGrant::Provide
     } else {
         SecretGrant::Withhold("vault secrets go only to runs started by a host-admin caller")
     }
+}
+
+/// An agent run's connection must prove the parent with its run token: without one, `agent.delegate` would act for any
+/// session (decision 0191). The owner and devices may still omit it.
+fn require_delegate_token(principal: &Principal, token: Option<&str>) -> Result<(), ErrorBody> {
+    match (principal.run(), token) {
+        (Some(run), None) => Err(ErrorBody::new(
+            codes::AGENT_DELEGATE_TOKEN_REQUIRED,
+            format!(
+                "agent.delegate from agent run {} needs the parent run's token; run `massorca agent delegate` from \
+                 inside that run, which sends MASSORCA_AGENT_TOKEN, or ask the owner to delegate from their own client",
+                run.session
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The agents service as the caller sees it (decision 0191): an agent run's handle keeps every start and resume in the
+/// run's scope. Every handler takes its handle here; background jobs keep the owner's.
+pub(crate) fn agents_for(ctx: &RequestCtx) -> Agents {
+    ctx.state.agents.for_caller(ctx.principal.run().cloned())
 }
 
 /// Refuses a caller below host-admin scope when `session`'s run holds vault secrets (decision 0071).
@@ -1279,7 +1328,7 @@ where
     T: Send + 'static,
     F: FnOnce(&Agents) -> Result<T, AgentError> + Send + 'static,
 {
-    let agents = ctx.state.agents.clone();
+    let agents = agents_for(ctx);
     match tokio::task::spawn_blocking(move || call(&agents)).await {
         Ok(result) => result.map_err(ErrorBody::from),
         Err(error) => Err(ErrorBody::new(
@@ -1295,7 +1344,37 @@ mod tests {
 
     use massorca_protocol::codes;
 
-    use super::{candidate_for_caller, title_account_refusal};
+    use super::{candidate_for_caller, grant_for, require_delegate_token, title_account_refusal};
+    use crate::permission::Principal;
+    use crate::permission::tests::run_principal;
+    use massorca_core_agents::SecretGrant;
+
+    #[test]
+    fn a_run_starts_its_children_without_the_vault_though_it_holds_host_admin() {
+        assert!(matches!(
+            grant_for(&run_principal(), true),
+            SecretGrant::Withhold(_)
+        ));
+        assert_eq!(grant_for(&Principal::Owner, true), SecretGrant::Provide);
+        assert!(matches!(
+            grant_for(&Principal::Owner, false),
+            SecretGrant::Withhold(_)
+        ));
+    }
+
+    #[test]
+    fn a_delegate_from_a_run_needs_the_parent_run_token() {
+        let refused = require_delegate_token(&run_principal(), None).unwrap_err();
+        assert_eq!(refused.code, codes::AGENT_DELEGATE_TOKEN_REQUIRED);
+        assert!(
+            refused.message.contains("massorca agent delegate"),
+            "the refusal says what to do instead: {}",
+            refused.message
+        );
+        assert!(require_delegate_token(&run_principal(), Some("token")).is_ok());
+        // The owner's client and an older CLI still delegate without a token.
+        assert!(require_delegate_token(&Principal::Owner, None).is_ok());
+    }
 
     fn detected() -> ImportCandidate {
         ImportCandidate {

@@ -173,3 +173,7 @@ capability is added.
   every service test.
 - **Consequence.** Claude windows now show a percent when the endpoint answers. A `Retry-After` on a 429 is not read
   yet: the 429 backs off as any other failure.
+
+## Amendment 2026-11-30: host-level rows
+
+A kind with no account reads its usage on the host as one row under the reserved account id `host`; see 0158.

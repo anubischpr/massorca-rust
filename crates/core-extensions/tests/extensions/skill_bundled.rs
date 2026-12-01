@@ -308,3 +308,21 @@ fn a_copy_placed_under_other_commands_is_outdated_until_it_is_refreshed() {
     let status = bundled_status(&fixture.store, massorca()).expect("the status");
     assert_eq!(status.state, BundledState::Outdated);
 }
+
+/// The brand mark the massorca skill's icon is drawn from (design ruling A111).
+const BRAND_LOGO: &str = include_str!("../../../ui/assets/brand/massorca-logo.svg");
+
+#[test]
+fn the_massorca_skill_icon_is_the_brand_mark_in_one_ink() {
+    let icon = massorca().icon().expect("the massorca skill has an icon");
+    assert_eq!(
+        icon,
+        BRAND_LOGO.replace("fill=\"#FF2E88\"", "fill=\"currentColor\""),
+        "the icon is the brand mark with only its fill changed"
+    );
+    assert!(icon.contains("fill=\"currentColor\""));
+    assert!(
+        !icon.contains('#'),
+        "no colour of its own is left, so the theme's text colour draws all of it"
+    );
+}

@@ -27,11 +27,19 @@ pub(crate) use timer::follow_automations;
 use massorca_protocol::capabilities;
 use massorca_protocol::methods::automations;
 
+use massorca_protocol::ErrorBody;
+
 use crate::context::Registries;
 use crate::error::ServiceError;
 use crate::owner::Owner;
-use crate::permission::Permission;
+use crate::permission::{Permission, Principal, require_run_scope};
 use crate::registry::RegistrationHandle;
+
+/// An agent run may create, edit, enable or run now only an automation of its own project, since each starts agents
+/// there (decision 0191). An automation whose project was removed is in none.
+fn run_scope(principal: &Principal, method: &str, project: Option<&str>) -> Result<(), ErrorBody> {
+    require_run_scope(principal, method, None, project)
+}
 
 /// Registers the automations capability and its methods. Reading is `read`; changing a definition is `workspace`,
 /// as for routines, since a definition starts agents in a project.
@@ -119,4 +127,33 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             run_calls::runs,
         )?,
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use massorca_protocol::codes;
+    use massorca_protocol::methods::automations;
+
+    use super::run_scope;
+    use crate::permission::Principal;
+    use crate::permission::tests::run_principal;
+
+    #[test]
+    fn a_run_runs_and_edits_only_the_automations_of_its_own_project() {
+        let run = run_principal();
+        for method in [
+            automations::RUN_NOW,
+            automations::CREATE,
+            automations::UPDATE,
+            automations::ENABLE,
+        ] {
+            assert!(run_scope(&run, method, Some("proj-1")).is_ok(), "{method}");
+            let refused = run_scope(&run, method, Some("proj-2")).unwrap_err();
+            assert_eq!(refused.code, codes::PERMISSION_RUN_SCOPE, "{method}");
+            assert!(refused.message.starts_with(method), "{}", refused.message);
+            // An automation whose project was removed belongs to no project.
+            assert!(run_scope(&run, method, None).is_err(), "{method}");
+            assert!(run_scope(&Principal::Owner, method, Some("proj-2")).is_ok());
+        }
+    }
 }

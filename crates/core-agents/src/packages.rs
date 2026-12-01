@@ -537,6 +537,9 @@ mod tests {
             token: None,
             request_id: None,
             permission_mode: None,
+            model: None,
+            effort: None,
+            fast: None,
         };
         assert_not_enabled(
             agents.delegate(params, SecretGrant::Provide),

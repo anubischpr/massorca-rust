@@ -214,12 +214,12 @@ impl Agents {
             (
                 move |line: Line| {
                     if let Some(inner) = lines.upgrade() {
-                        Self { inner }.on_chat_line(&line_session, &line_run, line);
+                        Self::owner_of(inner).on_chat_line(&line_session, &line_run, line);
                     }
                 },
                 move |exit: RunExit| {
                     if let Some(inner) = ends.upgrade() {
-                        Self { inner }.on_chat_exit(&end_session, &end_run, exit);
+                        Self::owner_of(inner).on_chat_exit(&end_session, &end_run, exit);
                     }
                 },
             )

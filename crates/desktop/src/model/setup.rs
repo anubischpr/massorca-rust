@@ -2,7 +2,7 @@
 //! core can show for it. A step the core cannot satisfy yet says so rather than claim a result.
 //! Free of GPUI, so the rules test without a window.
 
-use super::settings_sections::CONVERSATIONS_FOLDER;
+use super::settings_sections::{CONVERSATIONS_FOLDER, SettingsSection};
 use crate::service::StoreState;
 
 /// What a step shows: a result, a warning, a step still to do, or a step that waits for a layer.
@@ -20,6 +20,8 @@ pub struct SetupRow {
     pub title: &'static str,
     pub detail: String,
     pub step: Step,
+    /// The Settings section the row opens, when the step has one.
+    pub target: Option<SettingsSection>,
 }
 
 /// The checklist for the state the store holds and the theme in use (`Dark` or `Light`).
@@ -30,13 +32,17 @@ pub fn checklist(state: &StoreState, theme: &'static str) -> Vec<SetupRow> {
         title,
         detail,
         step,
+        target: None,
     };
     vec![
-        row(
-            "Agent accounts",
-            "Agent sign-in is not available yet.".to_owned(),
-            Step::NotAvailable,
-        ),
+        SetupRow {
+            target: Some(SettingsSection::Agents),
+            ..row(
+                "Agent accounts",
+                "Agent sign-in is not available yet.".to_owned(),
+                Step::NotAvailable,
+            )
+        },
         row(
             "Add a host",
             if connected {

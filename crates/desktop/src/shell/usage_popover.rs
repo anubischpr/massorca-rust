@@ -27,6 +27,7 @@ use massorca_ui::tokens::{
 use massorca_ui::{IconName, TextStyled, Theme};
 
 use super::{Shell, change};
+use crate::model::settings_sections::SettingsSection;
 use crate::model::shell::{UsageModel, UsageStatus, UsageWindowLine};
 use crate::model::shell_state::ShellModel;
 
@@ -236,19 +237,14 @@ fn usage_popover_body(
         .child(popover_header(kind, usage.plan.as_deref(), theme))
         .children(status_body(usage, position, kind, &palette, theme))
         .children(extras_section(usage, &palette, theme));
-    // Signed out sends the person to the accounts page instead of the usage page (A102), and hides the refresh (A104).
-    let link_label = if usage.status == UsageStatus::SignedOut {
-        "Open accounts"
-    } else {
-        "Open usage page"
-    };
+    // Signed out hides the refresh (A104).
     let refresh = (usage.status != UsageStatus::SignedOut)
         .then(|| refresh_button(usage, position, refreshing, shell, refresh_focus));
     let checked = checked_text(usage.status, &usage.read_text);
     body.child(popover_footer(
         footer_reading(checked, refreshing),
         refresh,
-        link_label,
+        usage.status == UsageStatus::SignedOut,
         position,
         link,
         shell,
@@ -576,13 +572,20 @@ fn error_row(showing_last: bool, theme: &Theme) -> impl IntoElement {
 fn popover_footer(
     reading: Option<String>,
     refresh: Option<impl IntoElement>,
-    link_label: &'static str,
+    signed_out: bool,
     position: usize,
     link: &FocusHandle,
     shell: &WeakEntity<Shell>,
     theme: &Theme,
 ) -> impl IntoElement {
+    // Signed out sends the person to the accounts page instead of the usage page (A102).
+    let link_label = if signed_out {
+        "Open accounts"
+    } else {
+        "Open usage page"
+    };
     let leave = shell.clone();
+    let accounts = shell.clone();
     let link_focus = link.clone().tab_stop(true);
     div()
         .flex()
@@ -620,6 +623,14 @@ fn popover_footer(
                 .on_key_down(move |event: &KeyDownEvent, _, cx| {
                     if event.keystroke.key == "tab" {
                         change(&leave, cx, |shell| shell.model.close_usage_popover());
+                    }
+                })
+                .on_click(move |_, _, cx| {
+                    if signed_out {
+                        let _ = accounts.update(cx, |shell, cx| {
+                            shell.model.close_usage_popover();
+                            shell.open_settings(SettingsSection::Agents, cx);
+                        });
                     }
                 })
                 .child(link_label),

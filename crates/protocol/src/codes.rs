@@ -193,6 +193,12 @@ pub const AUTH_REQUIRED: &str = "auth.required";
 /// The client certificate belongs to no paired device.
 pub const AUTH_UNKNOWN_DEVICE: &str = "auth.unknown_device";
 pub const AUTH_DEVICE_REVOKED: &str = "auth.device_revoked";
+/// A local `hello.auth` named an agent run whose token does not match a live run of that session (decision 0191).
+pub const AUTH_RUN_TOKEN_INVALID: &str = "auth.run_token_invalid";
+/// An agent run asked for something outside its own project (decision 0191); `data` names what it may use instead.
+pub const PERMISSION_RUN_SCOPE: &str = "permission.run_scope";
+/// `agent.delegate` from an agent run's connection without the parent run's token (decision 0191).
+pub const AGENT_DELEGATE_TOKEN_REQUIRED: &str = "agent.delegate_token_required";
 /// A wrong, unknown or already used pairing secret.
 pub const PAIRING_INVALID: &str = "pairing.invalid";
 pub const PAIRING_EXPIRED: &str = "pairing.expired";
@@ -247,6 +253,9 @@ pub const SECRET_RESERVED_NAME: &str = "secret.reserved_name";
 pub const SECRET_REQUEST_NOT_FOUND: &str = "secret.request_not_found";
 /// The request is no longer pending.
 pub const SECRET_REQUEST_RESOLVED: &str = "secret.request_resolved";
+
+/// No conversation with that id is in the logs this host reads (decision 0157).
+pub const HISTORY_NOT_FOUND: &str = "history.not_found";
 
 pub const AGENT_NOT_FOUND: &str = "agent.not_found";
 pub const AGENT_KIND_NOT_FOUND: &str = "agent.kind_not_found";
@@ -399,6 +408,8 @@ pub const EXTENSION_UNSAFE_PATH: &str = "extension.unsafe_path";
 pub const EXTENSION_UNSAFE_ENTRY: &str = "extension.unsafe_entry";
 pub const EXTENSION_LIMIT_EXCEEDED: &str = "extension.limit_exceeded";
 pub const EXTENSION_MISSING_FILE: &str = "extension.missing_file";
+/// The package needs a newer MassOrca than this host (`requires.massorca`); clients show its message.
+pub const EXTENSION_MIN_HOST_NOT_MET: &str = "extension.min_host_not_met";
 /// The source is not `catalogue:<id>`, `dir:<path>` or `file:<path>`.
 pub const EXTENSION_INVALID_SOURCE: &str = "extension.invalid_source";
 /// No catalogue entry has that id.
