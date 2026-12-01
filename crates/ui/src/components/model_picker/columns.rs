@@ -16,7 +16,7 @@ use super::reasoning_slider::effects::{
 use super::reasoning_slider::{
     ReasoningSlider, brand_colours, has_slider, is_top_level, name_colour,
 };
-use super::state::{AgentAvailability, PickerState, PickerView, RowRef};
+use super::state::{AgentAvailability, ModelList, PickerState, PickerView, RowRef};
 use super::{ModelPicker, ModelPickerAction};
 use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind, NameTooltip};
 use crate::components::button::ButtonSize;
@@ -183,11 +183,16 @@ impl ModelPicker {
     }
 
     /// The reason the open agent's model listing failed, under the search: the declared rows are still listed below it.
+    /// A listing that runs again shows its progress instead, not the reason of its last failure.
     fn listing_reason_line(&self, p: &Palette) -> Option<Stateful<Div>> {
         let PickerView::Agent(agent) = self.state.view() else {
             return None;
         };
-        let reason = self.state.agents().get(agent)?.listing_reason.clone()?;
+        let option = self.state.agents().get(agent)?;
+        if option.list == ModelList::Loading {
+            return None;
+        }
+        let reason = option.listing_reason.clone()?;
         Some(
             div()
                 .id("model-picker-listing-reason")
@@ -198,6 +203,27 @@ impl ModelPicker {
                 .text_style(TYPE_BODY)
                 .text_color(p.text.secondary)
                 .child(reason),
+        )
+    }
+
+    /// "Listing models..." under the search while the open agent's on-demand listing runs; the declared rows are below.
+    fn listing_progress_line(&self, p: &Palette) -> Option<Stateful<Div>> {
+        let PickerView::Agent(agent) = self.state.view() else {
+            return None;
+        };
+        if self.state.agents().get(agent)?.list != ModelList::Loading {
+            return None;
+        }
+        Some(
+            div()
+                .id("model-picker-listing-progress")
+                .debug_selector(|| "model-picker-listing-progress".to_owned())
+                .mx(px(SPACE_2))
+                .mb(px(SPACE_1))
+                .px(px(SPACE_2))
+                .text_style(TYPE_BODY)
+                .text_color(p.text.secondary)
+                .child("Listing models..."),
         )
     }
 
@@ -253,6 +279,7 @@ impl ModelPicker {
             .border_color(p.border.subtle)
             .child(self.search_row(&p))
             .children(self.listing_reason_line(&p))
+            .children(self.listing_progress_line(&p))
             .child(list);
         if more_available {
             let expanded = self.state.expanded();

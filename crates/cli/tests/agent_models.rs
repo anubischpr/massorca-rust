@@ -1109,6 +1109,57 @@ fn a_grouped_model_started_at_a_level_runs_its_variant_id_with_no_effort_flag() 
 }
 
 #[test]
+fn agent_models_pi_table_answers_within_the_on_demand_limit_not_the_normal_one() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    // The normal limit is half a second, and the program takes two seconds to print its table, as a run that provisions
+    // first does: only the longer on-demand limit lets the table through.
+    let _service = pi_service(
+        &sandbox,
+        &pi_table_fixture(),
+        &[
+            ("FAKE_AGENT_PI_DELAY_MS", "2000"),
+            ("MASSORCA_MODEL_LISTING_TIMEOUT_MS", "500"),
+            ("MASSORCA_MODEL_ON_DEMAND_TIMEOUT_MS", "20000"),
+        ],
+    );
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+
+    let models = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert_eq!(ids(&models), PI_IDS, "{models}");
+    assert!(models.get("error").is_none(), "{models}");
+}
+
+#[test]
+fn agent_models_pi_table_is_stopped_at_the_on_demand_limit() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    // The normal limit is a minute, so a run stopped well inside it was stopped at the on-demand limit.
+    let _service = pi_service(
+        &sandbox,
+        &pi_table_fixture(),
+        &[
+            ("FAKE_AGENT_PI_DELAY_MS", "60000"),
+            ("MASSORCA_MODEL_LISTING_TIMEOUT_MS", "60000"),
+            ("MASSORCA_MODEL_ON_DEMAND_TIMEOUT_MS", "1000"),
+        ],
+    );
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+
+    let started = Instant::now();
+    let models = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert_eq!(models["error"]["code"], "timed_out", "{models}");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the hung run stops at its on-demand limit, not the normal one"
+    );
+}
+
+#[test]
 fn a_start_that_names_an_effort_for_a_model_with_no_levels_is_refused_once_the_listing_is_read() {
     let sandbox = Sandbox::new();
     let dir = sandbox.profile_dir("default").join("agents").join("kinds");
@@ -1147,4 +1198,56 @@ fn a_start_that_names_an_effort_for_a_model_with_no_levels_is_refused_once_the_l
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(text.contains("takes no effort"), "{text}");
+}
+
+#[test]
+fn agent_models_pi_table_listing_is_read_back_after_a_restart_without_running_the_program() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    let first = pi_service(&sandbox, &pi_table_fixture(), &[]);
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+    assert_eq!(ids(&models_of(&sandbox, "pi-listing", &alpha, &[])), PI_IDS);
+    drop(first);
+
+    let _second = pi_service(&sandbox, &pi_table_fixture(), &[]);
+    let models = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert_eq!(ids(&models), PI_IDS, "{models}");
+    assert_eq!(
+        calls(&pi_runs(&sandbox)),
+        1,
+        "the listing kept on disk answers the restarted service: one run per program version"
+    );
+}
+
+#[test]
+fn agent_models_pi_table_failure_after_a_restart_keeps_the_last_good_list() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    let first = pi_service(&sandbox, &pi_table_fixture(), &[]);
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+    assert_eq!(ids(&models_of(&sandbox, "pi-listing", &alpha, &[])), PI_IDS);
+    drop(first);
+
+    // The program is a new version and its output has no table: the run fails, and the last good list stays.
+    let touched = fs::File::options()
+        .write(true)
+        .open(&program)
+        .expect("the program copy");
+    touched
+        .set_modified(SystemTime::now() + Duration::from_secs(3600))
+        .expect("a new modified time");
+    drop(touched);
+    let _second = pi_service(&sandbox, &pi_preamble_only(&sandbox), &[]);
+    let models = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert_eq!(ids(&models), PI_IDS, "{models}");
+    assert_eq!(models["error"]["code"], "failed", "{models}");
+    assert_eq!(
+        calls(&pi_runs(&sandbox)),
+        2,
+        "the new version ran once, and its failure is kept for that version"
+    );
 }

@@ -849,6 +849,7 @@ impl Shell {
                 }
                 ComposerEvent::Stop => shell.stop_session(&id, cx),
                 ComposerEvent::RefreshModels(agent) => shell.refresh_agent_models(*agent, cx),
+                ComposerEvent::ListingOpened(agent) => shell.open_agent_listing(*agent, cx),
                 ComposerEvent::Resume => shell.resume_session(&id, cx),
                 ComposerEvent::AccessChanged(index) => shell.set_session_mode(&id, *index, cx),
                 ComposerEvent::ModelChanged(choice) => shell.set_session_options(&id, choice, cx),

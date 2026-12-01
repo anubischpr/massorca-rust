@@ -1683,6 +1683,7 @@ fn picker_of(
             &std::collections::BTreeMap::new(),
             false,
             &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
             &std::collections::BTreeMap::new(),
         ),
         Choice {
@@ -1968,6 +1969,7 @@ fn the_picker_gets_each_kinds_declared_levels_and_its_listed_brand_colours() {
         &brands,
         false,
         &std::collections::BTreeMap::new(),
+        &std::collections::BTreeSet::new(),
         &std::collections::BTreeMap::new(),
     );
     let row = &agents[0].models[0];
@@ -2011,6 +2013,7 @@ fn a_kind_with_levels_but_no_model_sends_only_the_chosen_level() {
         &std::collections::BTreeMap::new(),
         false,
         &std::collections::BTreeMap::new(),
+        &std::collections::BTreeSet::new(),
         &std::collections::BTreeMap::new(),
     );
     let picker = PickerState::new(
@@ -2158,11 +2161,60 @@ fn a_failed_listing_names_its_reason_on_its_agent() {
         &BTreeMap::new(),
         false,
         &reasons,
-        &BTreeMap::new(),
+        &std::collections::BTreeSet::new(),
+        &std::collections::BTreeMap::new(),
     );
     assert_eq!(
         agents[0].listing_reason.as_deref(),
         Some("Could not list models: the account is not signed in"),
         "the agent whose listing failed carries its reason"
+    );
+}
+
+#[test]
+fn an_on_demand_listing_being_read_is_loading_under_its_agent() {
+    use massorca_protocol::methods::agents::{KindModel, ModelListing, PackageState};
+    use massorca_ui::components::model_picker::ModelList;
+    let with_listing = |listing: ModelListing| {
+        let mut kind = agent_kind("claude", "Claude", PackageState::Enabled);
+        kind.model = Some(KindModel {
+            listing: Some(listing),
+            choices: Vec::new(),
+        });
+        kind
+    };
+    let list_of = |kind: massorca_protocol::methods::agents::AgentKind,
+                   reading: &std::collections::BTreeSet<String>| {
+        let kinds = [kind];
+        let installed = crate::model::agent_kinds::session_kind_choices(&kinds);
+        picker_agents(
+            &kinds,
+            &installed,
+            &BTreeMap::new(),
+            false,
+            &BTreeMap::new(),
+            reading,
+            &BTreeMap::new(),
+        )[0]
+        .list
+    };
+    let reading = std::collections::BTreeSet::from(["claude".to_owned()]);
+    assert_eq!(
+        list_of(with_listing(ModelListing::OnDemand), &reading),
+        ModelList::Loading,
+        "an on-demand listing that is being read is in progress"
+    );
+    assert_eq!(
+        list_of(
+            with_listing(ModelListing::OnDemand),
+            &std::collections::BTreeSet::new()
+        ),
+        ModelList::Loaded,
+        "an on-demand listing that is not being read is loaded"
+    );
+    assert_eq!(
+        list_of(with_listing(ModelListing::Background), &reading),
+        ModelList::Loaded,
+        "a listing that runs in the background shows no progress row"
     );
 }

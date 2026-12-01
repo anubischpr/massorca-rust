@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 
 use massorca_protocol::methods::agents::{
-    AgentKind, AgentModels, KindEffortLevel, KindModelChoice, ModelListingError, ModelSource,
+    AgentKind, AgentModels, KindEffortLevel, KindModelChoice, ModelListing, ModelListingError,
+    ModelSource,
 };
 
 /// One reasoning level of a declared model: the id `agent.start` takes and the name the picker shows.
@@ -121,6 +122,15 @@ pub fn preselected_model(kinds: &[AgentKind]) -> Option<String> {
         .flat_map(declared_models)
         .find(|model| model.default)
         .map(|model| model.id)
+}
+
+/// Whether a kind's model listing runs only when a picker asks for it (decision 0166, amendment): such a listing runs
+/// the vendor CLI, which a client never does in the background. A value from a newer service counts as on demand.
+pub fn is_on_demand(kind: &AgentKind) -> bool {
+    matches!(
+        kind.model.as_ref().and_then(|model| model.listing),
+        Some(ModelListing::OnDemand | ModelListing::Unknown)
+    )
 }
 
 /// The reason a kind's model listing failed, as the picker shows it under the kind's rows (decision 0166).
@@ -478,5 +488,26 @@ mod tests {
 
     fn listing_for_plain() -> AgentModels {
         listing(vec![listed("gpt-x", ModelSource::Discovered, None)])
+    }
+
+    #[test]
+    fn a_listing_that_runs_on_demand_is_one_a_picker_asks_for_when_it_opens() {
+        let with_listing = |listing: Option<ModelListing>| {
+            let mut kind = claude();
+            if let Some(model) = kind.model.as_mut() {
+                model.listing = listing;
+            }
+            kind
+        };
+        assert!(is_on_demand(&with_listing(Some(ModelListing::OnDemand))));
+        assert!(
+            is_on_demand(&with_listing(Some(ModelListing::Unknown))),
+            "a value from a newer service is on demand too"
+        );
+        assert!(!is_on_demand(&with_listing(Some(ModelListing::Background))));
+        assert!(
+            !is_on_demand(&with_listing(None)),
+            "a kind that lists no models is not on demand"
+        );
     }
 }

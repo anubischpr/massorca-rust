@@ -18,12 +18,15 @@ use massorca_protocol::methods::agents::{
     AccountState, AgentKind, AgentModel, AgentModels, KindModelChoice, ModelListingError,
     ModelListingFailure, ModelSource,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::account_check::account_strip_names;
 use crate::accounts::repair_state;
+use crate::antigravity_usage::latch::write_atomically;
 use crate::catalog::Catalog;
 use crate::credentials;
 use crate::kind::{DiscoverDecl, KindDecl, ListingFormat, ModelChoiceDecl, valid_option_value};
+use crate::paths::model_listing_file;
 use crate::process_tree;
 use crate::resolve::{SearchEnv, resolve_first};
 use crate::sessions::{AgentError, Agents, Change};
@@ -42,6 +45,11 @@ const POLL: Duration = Duration::from_millis(20);
 pub const LISTING_TIMEOUT: Duration = Duration::from_secs(15);
 /// The environment variable that replaces [`LISTING_TIMEOUT`], in whole milliseconds, for tests.
 pub const LISTING_TIMEOUT_ENV: &str = "MASSORCA_MODEL_LISTING_TIMEOUT_MS";
+/// How long an on-demand listing (a `pi-table` one) may run before it is stopped. Its program may provision the agent home
+/// before it prints its table, which can take about a minute (decision 0166, amendment).
+pub const ON_DEMAND_LISTING_TIMEOUT: Duration = Duration::from_secs(120);
+/// The environment variable that replaces [`ON_DEMAND_LISTING_TIMEOUT`], in whole milliseconds, for tests.
+pub const ON_DEMAND_LISTING_TIMEOUT_ENV: &str = "MASSORCA_MODEL_ON_DEMAND_TIMEOUT_MS";
 /// How long a fetched listing is served from the cache before the vendor CLI is asked again.
 pub const LISTING_FRESH_MS: u64 = 10 * 60 * 1000;
 /// How long a failed listing is served from the cache, so a burst of requests does not start the vendor CLI each time.
@@ -54,7 +62,7 @@ const MAX_LABEL_CHARS: usize = 120;
 const MAX_LISTED_EFFORTS: usize = 16;
 
 /// One model a listing named, before it is merged with the declaration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listed {
     pub id: String,
     pub label: String,
@@ -507,11 +515,21 @@ pub struct Failed {
 
 /// The program file a `pi-table` listing ran from: its resolved path, size and modified time (decision 0166, amendment). Its
 /// listing runs once per stamp, so an installed version of the program is run at most once.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramStamp {
     path: PathBuf,
     len: u64,
     modified_ms: u64,
+}
+
+/// A `pi-table` listing as it is kept on disk (decision 0166, amendment): the account it is for, the program version it ran
+/// from, when it answered and its rows. A restart reads it back, so an installed version of the program runs once.
+#[derive(Serialize, Deserialize)]
+struct StoredListing {
+    account: Option<String>,
+    stamp: ProgramStamp,
+    at_ms: u64,
+    models: Vec<Listed>,
 }
 
 impl ProgramStamp {
@@ -546,10 +564,13 @@ impl Entry {
     }
 }
 
-/// The listings the service keeps, shared by every call, behind one lock. Held in memory only (decision 0166).
+/// The listings the service keeps, shared by every call, behind one lock. Held in memory, and a `pi-table` listing also on
+/// disk in its profile, so a restart does not run the program again (decisions 0166, amendment).
 #[derive(Debug, Default)]
 pub struct ModelCache {
     state: Mutex<CacheState>,
+    /// The profile the on-disk listings are kept in; `None` keeps every listing in memory only.
+    profile: Option<PathBuf>,
 }
 
 /// What the cache holds: the latest answer per listing, and the listings running now.
@@ -691,6 +712,14 @@ impl Drop for Leader<'_> {
 }
 
 impl ModelCache {
+    /// A cache that keeps the `pi-table` listings of `profile` on disk as well as in memory.
+    pub fn in_profile(profile: PathBuf) -> Self {
+        Self {
+            state: Mutex::default(),
+            profile: Some(profile),
+        }
+    }
+
     /// What a call gets for `key` at `now_ms`: the cached answer while it is fresh (unless `refresh` asks again), the answer
     /// of a listing already running for the key, or the lead of a new listing. Concurrent first requests share one listing.
     pub fn claim(&self, key: &ListingKey, now_ms: u64, refresh: bool) -> Claim<'_> {
@@ -712,6 +741,7 @@ impl ModelCache {
         now_ms: u64,
     ) -> Claim<'_> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.adopt_stored(&mut state, key);
         if let Some(stamp) = stamp
             && let Some(entry) = state
                 .entries
@@ -748,6 +778,7 @@ impl ModelCache {
 
     /// Drops the answer for `key`. A listing running for it still answers its own callers, but caches nothing.
     pub fn invalidate(&self, key: &ListingKey) {
+        self.forget_stored(&key.kind);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.entries.remove(key);
         state.refused.remove(key);
@@ -778,6 +809,7 @@ impl ModelCache {
 
     /// Drops every answer and every running listing of `kind`, whatever its account: its package was removed (decision 0166).
     pub fn invalidate_kind(&self, kind: &str) {
+        self.forget_stored(kind);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.entries.retain(|key, _| key.kind != kind);
         state.refused.retain(|key, _| key.kind != kind);
@@ -819,9 +851,71 @@ impl ModelCache {
     /// The models of the last listing the vendor CLI answered for `key`, however old; `None` when none answered. Reading
     /// it never starts a listing.
     pub fn last_listing(&self, key: &ListingKey) -> Option<Vec<Listed>> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.adopt_stored(&mut state, key);
         let listed = state.entries.get(key)?.listed.as_ref()?;
         Some(listed.models.clone())
+    }
+
+    /// The file a `pi-table` listing of `kind` is kept in, when the cache is bound to a profile and the kind id is valid.
+    fn stored_path(&self, kind: &str) -> Option<PathBuf> {
+        model_listing_file(self.profile.as_deref()?, kind)
+    }
+
+    /// Reads the `pi-table` listing kept on disk for `key` into the cache, when the cache holds no entry for it: a restart
+    /// then answers from it, and a failed run keeps it as the last good list (decision 0166, amendment). A file of another
+    /// account, or one that does not read, is no listing.
+    fn adopt_stored(&self, state: &mut CacheState, key: &ListingKey) {
+        if state.entries.contains_key(key) {
+            return;
+        }
+        let Some(path) = self.stored_path(&key.kind) else {
+            return;
+        };
+        let Some(stored) = fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<StoredListing>(&bytes).ok())
+        else {
+            return;
+        };
+        if stored.account != key.account {
+            return;
+        }
+        state.entries.insert(
+            key.clone(),
+            Entry {
+                listed: Some(Fetched {
+                    at_ms: stored.at_ms,
+                    models: stored.models,
+                }),
+                failed: None,
+                stamp: Some(stored.stamp),
+            },
+        );
+        evict_oldest(&mut state.entries);
+    }
+
+    /// Keeps a `pi-table` answer on disk for its program version. A file that cannot be written costs one more run later.
+    fn store_listing(&self, key: &ListingKey, stamp: &ProgramStamp, fetched: &Fetched) {
+        let Some(path) = self.stored_path(&key.kind) else {
+            return;
+        };
+        let record = StoredListing {
+            account: key.account.clone(),
+            stamp: stamp.clone(),
+            at_ms: fetched.at_ms,
+            models: fetched.models.clone(),
+        };
+        if let Ok(text) = serde_json::to_string(&record) {
+            let _ = write_atomically(&path, &text);
+        }
+    }
+
+    /// Removes the file a kind's listing is kept in, so a restart does not read back a listing that was dropped.
+    fn forget_stored(&self, kind: &str) {
+        if let Some(path) = self.stored_path(kind) {
+            let _ = fs::remove_file(path);
+        }
     }
 
     /// Stores the outcome of a listing unless the listing was superseded, and returns the answer for its callers.
@@ -849,7 +943,8 @@ impl ModelCache {
                 stamp,
             },
         };
-        if !running.superseded.load(Ordering::SeqCst) {
+        let superseded = running.superseded.load(Ordering::SeqCst);
+        if !superseded {
             state.entries.insert(key.clone(), entry.clone());
             evict_oldest(&mut state.entries);
         }
@@ -861,6 +956,13 @@ impl ModelCache {
             state.running.remove(key);
         }
         drop(state);
+        if let (true, Some(stamp), Some(fetched)) = (
+            entry.failed.is_none() && !superseded,
+            entry.stamp.as_ref(),
+            entry.listed.as_ref(),
+        ) {
+            self.store_listing(key, stamp, fetched);
+        }
         running.settle(&entry);
         entry
     }
@@ -1030,10 +1132,21 @@ pub fn view(
 /// The listing time limit for a value of [`LISTING_TIMEOUT_ENV`]: whole milliseconds above zero. Any other value, or none,
 /// is [`LISTING_TIMEOUT`].
 pub(crate) fn listing_timeout_from(value: Option<&str>) -> Duration {
+    timeout_from(value, LISTING_TIMEOUT)
+}
+
+/// The on-demand listing time limit for a value of [`ON_DEMAND_LISTING_TIMEOUT_ENV`], read as [`listing_timeout_from`] reads
+/// its value (decision 0166, amendment).
+pub(crate) fn on_demand_listing_timeout_from(value: Option<&str>) -> Duration {
+    timeout_from(value, ON_DEMAND_LISTING_TIMEOUT)
+}
+
+/// Whole milliseconds above zero from `value`, or `default`.
+fn timeout_from(value: Option<&str>, default: Duration) -> Duration {
     value
         .and_then(|text| text.trim().parse::<u64>().ok())
         .filter(|millis| *millis > 0)
-        .map_or(LISTING_TIMEOUT, Duration::from_millis)
+        .map_or(default, Duration::from_millis)
 }
 
 /// The error of a vendor CLI that could not be started: missing when its program is not found, else failed.
@@ -1304,6 +1417,16 @@ impl Agents {
         Ok(Some((id, home)))
     }
 
+    /// How long the listing of `discover` may run: an on-demand `pi-table` listing gets the longer limit (decision 0166,
+    /// amendment), every other listing the normal one.
+    fn timeout_for(&self, discover: &DiscoverDecl) -> Duration {
+        if discover.format == ListingFormat::PiTable {
+            self.on_demand_listing_timeout()
+        } else {
+            self.listing_timeout()
+        }
+    }
+
     /// Runs the kind's listing with the account's home variable set (decision 0166), then reads it. A listing that fails
     /// on an account its check says needs a sign-in is `not_signed_in`, so the picker can offer the sign-in command.
     fn list_models(
@@ -1327,7 +1450,7 @@ impl Agents {
             discover,
             home_for_run,
             &strip,
-            self.listing_timeout(),
+            self.timeout_for(discover),
         )
         .and_then(|stdout| {
             let rows = match discover.format {
@@ -2546,5 +2669,109 @@ mod tests {
         assert_eq!(listing_timeout_from(Some("0")), LISTING_TIMEOUT);
         assert_eq!(listing_timeout_from(Some("soon")), LISTING_TIMEOUT);
         assert_eq!(listing_timeout_from(None), LISTING_TIMEOUT);
+    }
+
+    #[test]
+    fn the_on_demand_listing_time_limit_is_two_minutes_unless_a_test_sets_it() {
+        assert_eq!(ON_DEMAND_LISTING_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(
+            on_demand_listing_timeout_from(None),
+            ON_DEMAND_LISTING_TIMEOUT
+        );
+        assert_eq!(
+            on_demand_listing_timeout_from(Some("0")),
+            ON_DEMAND_LISTING_TIMEOUT
+        );
+        assert_eq!(
+            on_demand_listing_timeout_from(Some("soon")),
+            ON_DEMAND_LISTING_TIMEOUT
+        );
+        assert_eq!(
+            on_demand_listing_timeout_from(Some(" 250 ")),
+            Duration::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn a_pi_table_listing_is_kept_on_disk_and_read_back_for_its_program_version() {
+        let profile = tempfile::tempdir().expect("a profile");
+        let usual = key("gentle-shell", None);
+        let first = program_stamp("gentle-shell", 10, 1_000);
+        let cache = ModelCache::in_profile(profile.path().to_path_buf());
+        let Claim::Lead(leader) = cache.claim_stamped(&usual, Some(&first), 5) else {
+            panic!("the first request runs the listing");
+        };
+        leader.finish(Ok(listed("nan/glm5.3")));
+
+        let restarted = ModelCache::in_profile(profile.path().to_path_buf());
+        match restarted.claim_stamped(&usual, Some(&first), 60 * 60 * 1000) {
+            Claim::Fresh(entry) => assert_eq!(
+                entry.listed.map(|fetched| fetched.models),
+                Some(listed("nan/glm5.3")),
+                "a restarted cache answers from the listing on disk"
+            ),
+            other => panic!("a listing kept on disk is not run again for its version: {other:?}"),
+        }
+        let newer = program_stamp("gentle-shell", 11, 1_000);
+        assert!(
+            matches!(
+                restarted.claim_stamped(&usual, Some(&newer), 60 * 60 * 1000),
+                Claim::Lead(_)
+            ),
+            "a new program version runs the listing once more"
+        );
+    }
+
+    #[test]
+    fn a_failed_run_keeps_the_last_good_list_kept_on_disk() {
+        let profile = tempfile::tempdir().expect("a profile");
+        let usual = key("gentle-shell", None);
+        let first = program_stamp("gentle-shell", 10, 1_000);
+        let cache = ModelCache::in_profile(profile.path().to_path_buf());
+        let Claim::Lead(leader) = cache.claim_stamped(&usual, Some(&first), 5) else {
+            panic!("the first request runs the listing");
+        };
+        leader.finish(Ok(listed("nan/glm5.3")));
+
+        let restarted = ModelCache::in_profile(profile.path().to_path_buf());
+        let newer = program_stamp("gentle-shell", 11, 2_000);
+        let Claim::Lead(leader) = restarted.claim_stamped(&usual, Some(&newer), 10) else {
+            panic!("a new program version runs the listing");
+        };
+        let entry = leader.finish(Err(failure(
+            ModelListingFailure::TimedOut,
+            "the vendor CLI did not list its models in time",
+        )));
+        assert_eq!(
+            entry.listed.map(|fetched| fetched.models),
+            Some(listed("nan/glm5.3")),
+            "the last good list stays with the failure"
+        );
+        assert_eq!(
+            entry.failed.map(|failed| failed.error.code),
+            Some(ModelListingFailure::TimedOut)
+        );
+    }
+
+    #[test]
+    fn a_listing_that_was_dropped_is_not_read_back_from_disk() {
+        let profile = tempfile::tempdir().expect("a profile");
+        let usual = key("gentle-shell", None);
+        let first = program_stamp("gentle-shell", 10, 1_000);
+        let cache = ModelCache::in_profile(profile.path().to_path_buf());
+        let Claim::Lead(leader) = cache.claim_stamped(&usual, Some(&first), 5) else {
+            panic!("the first request runs the listing");
+        };
+        leader.finish(Ok(listed("nan/glm5.3")));
+
+        let restarted = ModelCache::in_profile(profile.path().to_path_buf());
+        restarted.invalidate(&usual);
+        assert!(
+            matches!(
+                restarted.claim_stamped(&usual, Some(&first), 10),
+                Claim::Lead(_)
+            ),
+            "a dropped listing runs again, whatever its file says"
+        );
     }
 }

@@ -71,6 +71,14 @@ pub enum StoreUpdate {
         kind: String,
         listing: AgentModels,
     },
+    /// A kind's model listing is being read: a kind that lists on demand shows it as in progress until it answers.
+    AgentModelsReading {
+        kind: String,
+    },
+    /// A kind's model listing could not be read. Its last listing stays as it was.
+    AgentModelsReadFailed {
+        kind: String,
+    },
     /// Every session's prompt queue after a connect, or `None` when the service offers no queue. Replaces what was held.
     AgentQueuesResync(Option<Vec<AgentQueueList>>),
     /// One session's prompt queue as the service lists it now.
@@ -302,6 +310,8 @@ pub struct StoreState {
     pub declared_agent_kinds: Vec<AgentKind>,
     /// Each kind's model listing by kind id, as the last `agent.models` read answered it (decision 0166).
     pub agent_model_listings: BTreeMap<String, AgentModels>,
+    /// The kinds whose model listing is being read now (decision 0166, amendment).
+    pub agent_model_reading: BTreeSet<String>,
     /// True once the first full list arrived, so an empty tree can tell "none" from "not yet".
     pub loaded: bool,
     /// True once the agent session list arrived, so a debug page for sessions waits for it.
@@ -424,6 +434,7 @@ impl Default for StoreState {
             agent_kinds: Vec::new(),
             declared_agent_kinds: Vec::new(),
             agent_model_listings: BTreeMap::new(),
+            agent_model_reading: BTreeSet::new(),
             loaded: false,
             agents_answered: false,
             down_since: None,
@@ -585,8 +596,15 @@ impl StoreState {
                 self.agent_kinds = self.listed_kinds();
             }
             StoreUpdate::AgentModelsRead { kind, listing } => {
+                self.agent_model_reading.remove(&kind);
                 self.agent_model_listings.insert(kind, listing);
                 self.agent_kinds = self.listed_kinds();
+            }
+            StoreUpdate::AgentModelsReading { kind } => {
+                self.agent_model_reading.insert(kind);
+            }
+            StoreUpdate::AgentModelsReadFailed { kind } => {
+                self.agent_model_reading.remove(&kind);
             }
             StoreUpdate::AgentQueuesResync(queues) => {
                 self.agent_queues = queues.map(|lists| {
@@ -2933,5 +2951,54 @@ mod tests {
         assert_eq!(state.bundled.as_ref().map(|held| held.request), Some(4));
         assert_eq!(state.managed.as_ref().map(|held| held.request), Some(5));
         assert!(state.placement.is_none());
+    }
+
+    #[test]
+    fn a_model_listing_is_in_progress_until_it_answers_or_fails() {
+        use massorca_protocol::methods::agents::AgentModels;
+        let now = Instant::now();
+        let mut state = StoreState::default();
+        state.apply(
+            StoreUpdate::AgentModelsReading {
+                kind: "gentle-shell".to_owned(),
+            },
+            now,
+        );
+        assert!(
+            state.agent_model_reading.contains("gentle-shell"),
+            "a listing being read is in progress"
+        );
+        state.apply(
+            StoreUpdate::AgentModelsReadFailed {
+                kind: "gentle-shell".to_owned(),
+            },
+            now,
+        );
+        assert!(
+            !state.agent_model_reading.contains("gentle-shell"),
+            "a read that failed is no longer in progress"
+        );
+        state.apply(
+            StoreUpdate::AgentModelsReading {
+                kind: "gentle-shell".to_owned(),
+            },
+            now,
+        );
+        state.apply(
+            StoreUpdate::AgentModelsRead {
+                kind: "gentle-shell".to_owned(),
+                listing: AgentModels {
+                    models: Vec::new(),
+                    fetched_at_ms: Some(1),
+                    error: None,
+                    featured: None,
+                },
+            },
+            now,
+        );
+        assert!(
+            !state.agent_model_reading.contains("gentle-shell"),
+            "an answer ends the read"
+        );
     }
 }

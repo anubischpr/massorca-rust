@@ -49,3 +49,13 @@ pub fn valid_account_id(account: &str) -> bool {
 pub fn run_dir(profile_dir: &Path, session: &str) -> PathBuf {
     agents_dir(profile_dir).join("runs").join(session)
 }
+
+/// `<profile>/agents/model-listings/<kind>.json`: the last good `pi-table` model listing of a kind, kept for its program
+/// version (decision 0166, amendment); `None` for an id that could leave the folder.
+pub fn model_listing_file(profile_dir: &Path, kind: &str) -> Option<PathBuf> {
+    valid_id(kind).then(|| {
+        agents_dir(profile_dir)
+            .join("model-listings")
+            .join(format!("{kind}.json"))
+    })
+}
