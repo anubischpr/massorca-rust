@@ -15,21 +15,46 @@
 //!   - anyone else: `no -W forward`, exit 255.
 //! - The only remote command it answers is `uname -sm`, with `Darwin arm64`.
 //! - `-V` prints its banner to stderr, as OpenSSH does: `FAKE_SSH_VERSION`, else OpenSSH 9.6.
+//! - `askpass@`: asks each `--fake-prompt=TEXT` as OpenSSH does with `SSH_ASKPASS`: it runs the askpass program with the
+//!   prompt as its only argument, reads its first stdout line, and prints `answer: <line>` on stdout. A failed askpass
+//!   fails the run with 255.
+//! - `--fake-ssh-log=PATH` names the log instead of `FAKE_SSH_LOG`. The log also records the askpass variables, never
+//!   a secret, which a test checks.
 
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
+
+/// The variables a test reads back from the log: the askpass wiring of a run, never a secret.
+const LOGGED_ENV: [&str; 4] = [
+    "SSH_ASKPASS",
+    "SSH_ASKPASS_REQUIRE",
+    "MASSORCA_ASKPASS_ENDPOINT",
+    "MASSORCA_ASKPASS_NONCE",
+];
 
 /// OpenSSH exits with 255 when its own connection or authentication fails.
 const SSH_OWN_FAILURE: u8 = 255;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    log(&args);
+    let mut args: Vec<String> = Vec::new();
+    let mut prompts: Vec<String> = Vec::new();
+    let mut log_path: Option<PathBuf> = env::var_os("FAKE_SSH_LOG").map(PathBuf::from);
+    for arg in env::args().skip(1) {
+        if let Some(path) = arg.strip_prefix("--fake-ssh-log=") {
+            log_path = Some(PathBuf::from(path));
+        } else if let Some(text) = arg.strip_prefix("--fake-prompt=") {
+            prompts.push(text.to_owned());
+        } else {
+            args.push(arg);
+        }
+    }
+    log(&args, log_path);
     if args == ["-V"] {
         let banner = env::var("FAKE_SSH_VERSION")
             .unwrap_or_else(|_| "OpenSSH_9.6p1, OpenSSL 3.0.13".to_owned());
@@ -41,7 +66,7 @@ fn main() -> ExitCode {
         .position(|arg| arg == "-W")
         .and_then(|at| args.get(at + 1));
     let Some(forward) = forward else {
-        return remote_command(&args);
+        return remote_command(&args, &prompts);
     };
     if args
         .last()
@@ -66,7 +91,7 @@ fn main() -> ExitCode {
 }
 
 /// `ssh [options] -- <target> <command>`, answered as the target's user says.
-fn remote_command(args: &[String]) -> ExitCode {
+fn remote_command(args: &[String], prompts: &[String]) -> ExitCode {
     let operands = args
         .iter()
         .position(|arg| arg == "--")
@@ -101,6 +126,7 @@ fn remote_command(args: &[String]) -> ExitCode {
             ));
             refused("Host key verification failed.")
         }
+        (Some("askpass"), _) => ask(prompts),
         _ => refused("fake ssh: no -W forward"),
     }
 }
@@ -138,12 +164,49 @@ fn say(text: &str) {
     let _ = writeln!(io::stderr().lock(), "{text}");
 }
 
-fn log(args: &[String]) {
-    let Some(path) = env::var_os("FAKE_SSH_LOG") else {
+/// Asks each prompt through the program in `SSH_ASKPASS`, as OpenSSH does: the prompt is its only argument, and its
+/// first stdout line is the answer. The answer is echoed on stdout for the test; the run fails when an askpass fails.
+fn ask(prompts: &[String]) -> ExitCode {
+    let Some(askpass) = env::var_os("SSH_ASKPASS") else {
+        return refused("fake ssh: SSH_ASKPASS is not set");
+    };
+    for prompt in prompts {
+        let Ok(output) = massorca_process::command(&askpass).arg(prompt).output() else {
+            return refused("fake ssh: the askpass program did not start");
+        };
+        let _ = io::stderr().write_all(&output.stderr);
+        if !output.status.success() {
+            return refused(&format!("fake ssh: {prompt} was not answered"));
+        }
+        let answer = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        let _ = writeln!(io::stdout().lock(), "answer: {answer}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn log(args: &[String], path: Option<PathBuf>) {
+    let Some(path) = path else {
         return;
     };
     let askpass = env::var("SSH_ASKPASS").ok();
-    let line = serde_json::json!({ "pid": std::process::id(), "args": args, "askpass": askpass });
+    let env_seen: serde_json::Map<String, serde_json::Value> = LOGGED_ENV
+        .iter()
+        .filter_map(|name| {
+            env::var(name)
+                .ok()
+                .map(|value| ((*name).to_owned(), serde_json::Value::String(value)))
+        })
+        .collect();
+    let line = serde_json::json!({
+        "pid": std::process::id(),
+        "args": args,
+        "askpass": askpass,
+        "env": env_seen,
+    });
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{line}");
     }

@@ -143,20 +143,28 @@ fn an_interactive_install_lets_ssh_show_the_touch_notice_on_the_terminal() {
         stderr.contains("Confirm user presence for key ED25519-SK"),
         "ssh's own stderr reaches the terminal: {stderr}"
     );
+    // The first run is the OpenSSH version probe (decision 0139); the install's own ssh runs follow it.
     let runs = fixture.runs();
-    assert!(!has_batch_mode(&runs[0]), "{runs:?}");
+    assert_eq!(runs[0]["args"], serde_json::json!(["-V"]), "{runs:?}");
+    let install = &runs[1];
+    assert!(!has_batch_mode(install), "{runs:?}");
     assert!(
-        runs[0]["args"]
+        install["args"]
             .as_array()
             .expect("logged args")
             .iter()
             .any(|arg| arg == "ConnectTimeout=15"),
         "{runs:?}"
     );
-    assert_eq!(
-        runs[0]["askpass"], USER_ASKPASS,
-        "the user's askpass passes through"
+    // An interactive install answers its prompts through this binary as askpass, so for it the user's own
+    // SSH_ASKPASS is replaced (decision 0139). A batch install has no broker and leaves the user's askpass alone.
+    assert!(
+        install["askpass"]
+            .as_str()
+            .is_some_and(|path| path.contains("massorca")),
+        "{runs:?}"
     );
+    assert_eq!(install["env"]["SSH_ASKPASS_REQUIRE"], "force", "{runs:?}");
 }
 
 #[test]
