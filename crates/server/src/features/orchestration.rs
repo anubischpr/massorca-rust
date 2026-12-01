@@ -4,6 +4,7 @@
 
 pub(super) mod commands;
 mod messages;
+mod run_scope;
 
 use massorca_core_store::{
     OrchestrationChange, OrchestrationOutcome, OrchestrationRequestRow, OrchestrationResetScope,
