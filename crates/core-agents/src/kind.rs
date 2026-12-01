@@ -3241,11 +3241,7 @@ mod tests {
         assert_eq!(ceiling("gpt-6.2-sol").as_deref(), Some("ultra"));
         assert_eq!(ceiling("gpt-6.1-terra").as_deref(), Some("ultra"));
         assert_eq!(ceiling("gpt-6-luna").as_deref(), Some("max"));
-        assert_eq!(
-            ceiling("gpt-6.2-astra"),
-            None,
-            "astra names no levels, so it takes every level of the kind"
-        );
+        assert_eq!(ceiling("gpt-6.2-astra").as_deref(), Some("ultra"));
         assert_eq!(
             codex
                 .effort
