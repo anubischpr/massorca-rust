@@ -133,6 +133,7 @@ fn method_names_follow_the_contract() {
     assert_eq!(projects::REMOVE, "project.remove");
     assert_eq!(projects::SET_BASE, "project.set_base");
     assert_eq!(projects::INIT_GIT, "project.init_git");
+    assert_eq!(projects::CLONE, "project.clone");
     assert_eq!(capabilities::PROJECT_INIT_GIT, "project-init-git/1");
     assert_eq!(capabilities::PROJECT_ICON_COLOR, "project-icon-color/1");
     assert_eq!(workspaces::CREATE, "workspace.create");
@@ -1056,4 +1057,27 @@ fn script_trust_shapes_are_optional_on_the_wire_and_unknown_outcomes_decode() {
     .expect("an older reply decodes");
     assert_eq!(old_reply.archive, None);
     assert_eq!(capabilities::SCRIPT_TRUST, "script-trust/1");
+}
+
+#[test]
+fn project_clone_params_carry_the_url_and_destination_and_omit_unset_options() {
+    assert_wire(
+        &projects::ProjectCloneParams {
+            url: "https://git.example.invalid/acme/app.git".to_owned(),
+            path: "/repos/app".to_owned(),
+            name: None,
+            workspaces_root: None,
+            icon: None,
+        },
+        &json!({ "url": "https://git.example.invalid/acme/app.git", "path": "/repos/app" }),
+    );
+    let named: projects::ProjectCloneParams = serde_json::from_value(json!({
+        "url": "/srv/app.git",
+        "path": "/repos/app",
+        "name": "app",
+        "workspaces_root": "/ws"
+    }))
+    .expect("clone params decode");
+    assert_eq!(named.name.as_deref(), Some("app"));
+    assert_eq!(named.workspaces_root.as_deref(), Some("/ws"));
 }

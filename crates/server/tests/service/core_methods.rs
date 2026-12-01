@@ -245,6 +245,7 @@ const CLI_COMMAND_IDS: &[&str] = &[
     "settings.list",
     "settings.reset",
     "project.add",
+    "project.clone",
     "project.list",
     "project.show",
     "project.inspect",
