@@ -23,6 +23,7 @@ use crate::account_check::{
     CheckOutcome, MAX_TEXT_CHARS, Verdict, account_strip_names, normalized_identity, outcome,
     parse_state, run_program, state_name, unknown,
 };
+use crate::antigravity_identity;
 use crate::credentials::{self, ImportFrom};
 use crate::kind::{KindDecl, valid_id};
 use crate::packages::{BuiltInPackages, FIRST_PARTY_PREFIX, KindPackages};
@@ -222,11 +223,15 @@ impl Agents {
             return Err(kind_not_found(kind));
         }
         let active = self.store().get_active_agent_account(kind)?;
-        self.store()
+        let mut listed = self
+            .store()
             .list_agent_accounts(kind)?
             .iter()
             .map(|row| self.summary(row, active.as_deref()))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        // A kind whose sign-in is the agent's own lists it as its `host` account, read now (decision 0159).
+        listed.extend(self.native_account(kind));
+        Ok(listed)
     }
 
     /// Imports the kind's declared files from `from` into a new account (decision 0059), then decides it with its check. The
@@ -404,6 +409,7 @@ impl Agents {
         kind: &str,
         account: &str,
     ) -> Result<AccountsRemoved, AgentError> {
+        antigravity_identity::refuse_host_removal(kind, account)?;
         let row = self.account_of(kind, account)?;
         let mark = {
             let _gate = credentials::lock_homes();
@@ -1010,6 +1016,10 @@ impl Agents {
         named: Option<&str>,
     ) -> Result<AccountUse, AgentError> {
         let kind = decl.id.as_str();
+        // The agent's own sign-in (decision 0159): no home, and never the kind's account history.
+        if let Some(host) = antigravity_identity::host_use(kind, named) {
+            return Ok(host);
+        }
         self.migrate_legacy(gate, kind)?;
         let chosen = match named {
             Some(account) => match self.store().get_agent_account(account)? {
