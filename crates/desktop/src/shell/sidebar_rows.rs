@@ -6,9 +6,11 @@ use super::change;
 use super::project_mark::decoded_image;
 use super::rail::agent_kind;
 use super::session_tooltip::row_tooltip_lines;
+use crate::model::hosted_review::{ReviewGlyph, ReviewShape, ReviewTint};
 use crate::model::project_icon::ProjectGlyph;
 use crate::model::shell::{Agent, AgentState, HostReach};
 use crate::model::sidebar::{HOST_INDENT, NavKind, NavRow, TreeRow, session_indent};
+use crate::model::usage::now_ms;
 use crate::model::workspace_flow::NO_PROJECT_LABEL;
 use gpui::{AnyElement, FocusHandle, SharedString, WeakEntity, div, prelude::*, px};
 use massorca_ui::IconName;
@@ -17,7 +19,7 @@ use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::icon_button::IconButton;
 use massorca_ui::components::list_row::TREE_INDENT;
 use massorca_ui::components::project_mark::{emoji_mark, image_mark, lucide_icon};
-use massorca_ui::components::sidebar_row::{HostConnection, SidebarRow};
+use massorca_ui::components::sidebar_row::{GlyphTint, HostConnection, SidebarRow};
 use massorca_ui::tokens::SPACE_2;
 
 /// The tree level of each kind, for assistive tech: host 1, session 2, child sessions one deeper.
@@ -136,8 +138,17 @@ pub(super) fn tree_row(
             dimmed,
             local,
             host,
+            review,
         } => {
-            let mut row = session_row(id, title, *agent, *state, *depth, *selected);
+            let mut row = session_row(
+                id,
+                title,
+                *agent,
+                *state,
+                *depth,
+                *selected,
+                review.as_ref(),
+            );
             row = row.tooltip_lines(row_tooltip_lines(tooltip));
             if *dimmed {
                 row = row.dimmed(true);
@@ -319,8 +330,8 @@ fn remote_host_row(
         .level(HOST_LEVEL)
 }
 
-/// A session row: its status glyph, its agent's mark, then its title (A84, A97). Nothing else shows on
-/// the row; the worktree and branch live in its tooltip.
+/// A session row: its status glyph, its agent's mark, then its title (A84, A97), and last the review glyph of its
+/// branch when it has one (SCM-07). The worktree and branch live in its tooltip.
 fn session_row(
     id: SharedString,
     title: &str,
@@ -328,10 +339,40 @@ fn session_row(
     state: AgentState,
     depth: usize,
     selected: bool,
+    review: Option<&ReviewGlyph>,
 ) -> SidebarRow {
-    SidebarRow::session(id, title.to_owned(), glyph_state(state), agent_kind(agent))
+    let row = SidebarRow::session(id, title.to_owned(), glyph_state(state), agent_kind(agent))
         .level(SESSION_LEVEL + depth)
-        .selected(selected)
+        .selected(selected);
+    match review {
+        Some(review) => row.trailing_glyph(
+            review_icon(review.shape),
+            review_tint(review.tint),
+            review.tooltip(now_ms()),
+        ),
+        None => row,
+    }
+}
+
+/// The Lucide icon of a review's shape: the same icons for every provider (SidebarRow.md, Review status).
+fn review_icon(shape: ReviewShape) -> IconName {
+    match shape {
+        ReviewShape::Open => IconName::GitPullRequest,
+        ReviewShape::Draft => IconName::GitPullRequestDraft,
+        ReviewShape::Merged => IconName::GitMerge,
+        ReviewShape::Closed => IconName::GitPullRequestClosed,
+    }
+}
+
+/// The colour token of a review's tint (SidebarRow.md, Review status).
+fn review_tint(tint: ReviewTint) -> GlyphTint {
+    match tint {
+        ReviewTint::Failing => GlyphTint::Danger,
+        ReviewTint::Running => GlyphTint::Warning,
+        ReviewTint::Passing => GlyphTint::Success,
+        ReviewTint::Muted => GlyphTint::Tertiary,
+        ReviewTint::Merged => GlyphTint::Merged,
+    }
 }
 
 /// The icon of each navigation row. Two Lucide names are not bundled yet and use the nearest

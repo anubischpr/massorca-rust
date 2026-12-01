@@ -15,6 +15,10 @@ use crate::service::{Command, HostAgents, HostLink, HostSessionsRead, StoreUpdat
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use massorca_client::HostRecord;
 use massorca_protocol::methods::agents::AgentSession;
+use massorca_protocol::methods::git::remotes::Provider;
+use massorca_protocol::methods::hosted_review::{
+    HostedReview, HostedReviewChecks, HostedReviewForBranch, HostedReviewState,
+};
 
 /// Creates workspace w2 on the rig's project p1 with the Claude kind chosen and no session yet.
 fn created_without_a_session(rig: &Rig, cx: &mut VisualTestContext) {
@@ -153,6 +157,47 @@ fn sessions_are_drawn_as_rows_and_clicking_one_selects_it(cx: &mut TestAppContex
     click(cx, "sidebar-session-a2");
     draw(cx);
     assert!(cx.debug_bounds("sidebar-session-a2").is_some());
+}
+
+#[gpui::test]
+fn a_session_whose_branch_has_a_review_draws_its_glyph_last_in_its_row(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![agent("a1", "w1", 1)]))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("trailing-glyph").is_none(),
+        "a branch with no answer draws no glyph"
+    );
+
+    rig.updates
+        .send(StoreUpdate::HostedReviewOffered(true))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::HostedReview {
+            workspace: "w1".into(),
+            answer: Box::new(HostedReviewForBranch::Review {
+                provider: Provider::Github,
+                review: HostedReview {
+                    number: 128,
+                    title: "Fix login redirect".into(),
+                    state: HostedReviewState::Open,
+                    url: "https://example.invalid/acme/app/pull/128".into(),
+                    checks: HostedReviewChecks::Failing,
+                },
+                stale: None,
+            }),
+        })
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("sidebar-session-a1").is_some());
+    assert!(
+        cx.debug_bounds("trailing-glyph").is_some(),
+        "the review of the session's branch draws its glyph"
+    );
 }
 
 #[gpui::test]

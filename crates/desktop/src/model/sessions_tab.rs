@@ -143,6 +143,7 @@ mod tests {
             agent_name: "Claude".into(),
             model_label: None,
             preview: None,
+            review: None,
             children: Vec::new(),
         }
     }

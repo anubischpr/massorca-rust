@@ -1,6 +1,7 @@
 //! The view models the shell renders from (decision 0023). A `DataSource`
 //! fills them; views never read anything else.
 
+use super::hosted_review::ReviewGlyph;
 use super::preflight::PreflightNotice;
 
 /// An agent the app can run. Mapped to `massorca_ui` icons by the views.
@@ -73,6 +74,8 @@ pub struct SessionRow {
     pub model_label: Option<String>,
     /// The start of the session's last message, one line in the Sessions tab (decision 0168); None when none was sent.
     pub preview: Option<String>,
+    /// The review glyph at the row's trailing edge: the review of the session's branch, when the service has one (SCM-07).
+    pub review: Option<ReviewGlyph>,
     /// Child sessions, shown indented under the parent (A83 to A85).
     pub children: Vec<SessionRow>,
 }

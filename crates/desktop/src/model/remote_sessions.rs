@@ -148,6 +148,7 @@ fn push_tree_row(
         unread: false,
         can_bring_back: false,
         tooltip: session_tooltip(row),
+        review: None,
         workspace_id: row.workspace_id.clone(),
         dimmed,
         local: false,

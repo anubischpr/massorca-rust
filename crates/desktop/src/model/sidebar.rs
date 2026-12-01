@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 
+use super::hosted_review::ReviewGlyph;
 use super::navigation::{Mode, Page};
 use super::project_icon::ProjectGlyph;
 use super::service_view::LOCAL_HOST;
@@ -73,6 +74,8 @@ pub enum TreeRow {
         can_bring_back: bool,
         /// The row tooltip's facts: the title, the agent and model, the place and the last activity (A101).
         tooltip: SessionTooltip,
+        /// The review glyph at the trailing edge: the review of the session's branch (SCM-07).
+        review: Option<ReviewGlyph>,
         /// The workspace the session runs in, for the row menu.
         workspace_id: String,
         /// Its host is unreachable, so the row dims (A10).
@@ -298,6 +301,7 @@ fn push_session(
         unread: session.unread,
         can_bring_back: session.can_bring_back,
         tooltip: session_tooltip(session),
+        review: session.review.clone(),
         workspace_id: session.workspace_id.clone(),
         dimmed,
         local,
@@ -350,6 +354,7 @@ mod tests {
             agent_name: String::new(),
             model_label: None,
             preview: None,
+            review: None,
             children: Vec::new(),
         }
     }

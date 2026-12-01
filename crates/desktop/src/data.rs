@@ -42,6 +42,7 @@ fn session(ws: Ws, id: &str, title: &str, agent: Agent, state: AgentState) -> Se
         agent_name,
         model_label: None,
         preview: None,
+        review: None,
         children: Vec::new(),
     }
 }

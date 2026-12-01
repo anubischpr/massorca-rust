@@ -9,10 +9,12 @@ use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
     Activity, ActivityState, AgentKind, AgentSession, Outcome,
 };
+use massorca_protocol::methods::hosted_review::HostedReviewForBranch;
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::Workspace;
 
 use super::agent_models::declared_models;
+use super::hosted_review::{ReviewGlyph, review_glyph};
 use super::shell::{Agent, AgentState, SessionRow};
 use crate::service::{Refusal, StoreState};
 
@@ -22,6 +24,8 @@ const UNTITLED: &str = "Untitled session";
 const CURRENT_WORKTREE: &str = "Current worktree";
 /// Where a child runs in its own worktree whose branch is not known.
 const OWN_WORKTREE: &str = "Own worktree";
+/// The reviews of a paired host's sessions: none are asked over a check, so none show.
+static NO_REVIEWS: BTreeMap<String, HostedReviewForBranch> = BTreeMap::new();
 
 /// The sessions of each workspace as rows, oldest first. A top session is listed under its own workspace; a
 /// child hangs under its parent's row. A session whose parent is not listed is a top session of its own
@@ -47,6 +51,7 @@ pub fn top_session_rows(state: &StoreState, keep: impl Fn(&str) -> bool) -> Vec<
             workspaces: &state.workspaces,
             seen_offered: state.agent_seen,
             kinds: &kinds,
+            reviews: &state.hosted_reviews,
         },
         keep,
     )
@@ -61,6 +66,7 @@ pub fn host_session_rows(sessions: &[AgentSession], workspaces: &[Workspace]) ->
             workspaces,
             seen_offered: false,
             kinds: &[],
+            reviews: &NO_REVIEWS,
         },
         |_| true,
     )
@@ -73,6 +79,8 @@ struct Listed<'a> {
     seen_offered: bool,
     /// The agent kinds the store lists, with their models, for the names and model labels a row shows.
     kinds: &'a [AgentKind],
+    /// The last review answer of each workspace's branch, by workspace id (SCM-07).
+    reviews: &'a BTreeMap<String, HostedReviewForBranch>,
 }
 
 impl Listed<'_> {
@@ -123,6 +131,7 @@ fn session_row(
         agent_name: agent_name(session, listed.kinds),
         model_label: model_label(session, listed.kinds),
         preview: session.meta.preview.clone(),
+        review: review_of(session, parent, listed),
         agent: agent_of_kind(&session.kind),
         state: status,
         workspace_id: session.workspace_id.clone(),
@@ -143,6 +152,20 @@ fn session_row(
             .map(|child| session_row(child, Some(session), children, listed))
             .collect(),
     }
+}
+
+/// The review glyph of a session: the review of its workspace's branch. A child on its parent's branch repeats none,
+/// and a plain folder has no branch to review (SCM-07).
+fn review_of(
+    session: &AgentSession,
+    parent: Option<&AgentSession>,
+    listed: Listed<'_>,
+) -> Option<ReviewGlyph> {
+    if parent.is_some_and(|parent| parent.workspace_id == session.workspace_id) {
+        return None;
+    }
+    listed.workspace(&session.workspace_id)?.branch.as_ref()?;
+    review_glyph(listed.reviews.get(&session.workspace_id)?)
 }
 
 /// Whether a session is unread: the service offers seen state (`agent-seen/1`) and the agent's latest `waiting` or
@@ -351,6 +374,10 @@ mod tests {
     use std::time::Instant;
 
     use massorca_protocol::methods::agents::{ActivityState, Outcome};
+    use massorca_protocol::methods::git::remotes::Provider;
+    use massorca_protocol::methods::hosted_review::{
+        HostedReview, HostedReviewChecks, HostedReviewState,
+    };
     use massorca_protocol::methods::terminals::TerminalState;
 
     use super::*;
@@ -618,6 +645,91 @@ mod tests {
             .map(|row| row.id.as_str())
             .collect();
         assert_eq!(ids, vec!["root"], "a loop has no top session to hang from");
+    }
+
+    /// The summary of a glyph, for assertions on the words a row carries.
+    fn summary(glyph: &Option<ReviewGlyph>) -> Option<&str> {
+        glyph.as_ref().map(|glyph| glyph.summary.as_str())
+    }
+
+    /// An open review with failing checks, as the service answers a branch that has one.
+    fn failing_review(number: u64) -> HostedReviewForBranch {
+        HostedReviewForBranch::Review {
+            provider: Provider::Github,
+            review: HostedReview {
+                number,
+                title: "Fix login redirect".to_owned(),
+                state: HostedReviewState::Open,
+                url: format!("https://example.invalid/acme/app/pull/{number}"),
+                checks: HostedReviewChecks::Failing,
+            },
+            stale: None,
+        }
+    }
+
+    #[test]
+    fn a_session_shows_its_branch_review_and_a_child_on_its_parents_branch_repeats_none() {
+        let mut state = store_with(vec![
+            agent("root", "w1", 10),
+            child_of("root", "same", "w1", 20),
+            child_of("root", "own", "w2", 30),
+        ]);
+        state
+            .hosted_reviews
+            .insert("w1".to_owned(), failing_review(128));
+        state
+            .hosted_reviews
+            .insert("w2".to_owned(), failing_review(131));
+        let rows = &sessions_by_workspace(&state)["w1"];
+        assert_eq!(
+            summary(&rows[0].review),
+            Some("Pull request #128: open, checks failing")
+        );
+        assert_eq!(
+            rows[0].children[0].review, None,
+            "the same branch as its parent"
+        );
+        assert_eq!(
+            summary(&rows[0].children[1].review),
+            Some("Pull request #131: open, checks failing"),
+            "a child in its own worktree shows that worktree's review"
+        );
+    }
+
+    #[test]
+    fn no_glyph_before_the_first_answer_for_an_unsupported_provider_or_a_folder() {
+        let mut state = store_with(vec![agent("a", "w1", 1), agent("b", "w2", 2)]);
+        assert_eq!(
+            sessions_by_workspace(&state)["w1"][0].review,
+            None,
+            "the first lookup runs"
+        );
+        state.hosted_reviews.insert(
+            "w1".to_owned(),
+            HostedReviewForBranch::Unsupported {
+                provider: Provider::Unknown,
+            },
+        );
+        assert_eq!(
+            sessions_by_workspace(&state)["w1"][0].review,
+            None,
+            "no provider offers it"
+        );
+        state
+            .hosted_reviews
+            .insert("w2".to_owned(), failing_review(7));
+        for workspace in state
+            .workspaces
+            .iter_mut()
+            .filter(|workspace| workspace.id == "w2")
+        {
+            workspace.branch = None;
+        }
+        assert_eq!(
+            sessions_by_workspace(&state)["w2"][0].review,
+            None,
+            "a folder has no branch"
+        );
     }
 
     /// Whether the child `child` (under `p` in `w1`, or as given) offers a bring-back.
