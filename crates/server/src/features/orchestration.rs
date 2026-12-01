@@ -157,18 +157,11 @@ fn same_request(
     if receipt.method == method && receipt.params_hash == hash {
         return Ok(receipt);
     }
-    let what = if receipt.method == method {
-        "with other parameters".to_owned()
-    } else {
-        format!("by {}", receipt.method)
-    };
-    Err(ErrorBody {
-        data: Some(json!({ "method": receipt.method })),
-        ..ErrorBody::new(
-            codes::ORCHESTRATION_REQUEST_REUSED,
-            format!("request id `{request}` was used {what}"),
-        )
-    })
+    // The other request's method is not named: a caller learns nothing of another caller's request (decision 0194, N1).
+    Err(ErrorBody::new(
+        codes::ORCHESTRATION_REQUEST_REUSED,
+        format!("request id `{request}` was used for another request or with other parameters"),
+    ))
 }
 
 /// The receipt of an earlier call with this id, checked to be the same request; `None` for a new request. It is read

@@ -11,6 +11,17 @@ use massorca_core_agents::RunIdentity;
 
 use crate::permission::{Principal, require_run_scope};
 
+/// Who made a request, for its receipt: a receipt answers only the principal that made the request (decision 0194, S1).
+pub(super) fn principal_key(principal: &Principal) -> String {
+    if let Some(identity) = principal.run() {
+        return format!("run:{}", identity.session);
+    }
+    match principal.device_id() {
+        Some(device) => format!("device:{device}"),
+        None => "owner".to_owned(),
+    }
+}
+
 /// The terminal the agent run `session` runs in, if it has one.
 pub(super) fn own_terminal(store: &Store, session: &str) -> Result<Option<String>, ErrorBody> {
     Ok(store

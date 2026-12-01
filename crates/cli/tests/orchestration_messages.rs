@@ -343,3 +343,87 @@ fn run_in_terminal_task(sandbox: &Sandbox, coordinator: &Run, run: &str) -> Stri
         .expect("a task id")
         .to_owned()
 }
+
+#[test]
+fn a_replayed_check_is_not_answered_to_another_coordinator() {
+    let sandbox = sandbox();
+    let (coordinator, _worker, run) = coordinator_and_worker(&sandbox);
+    // The owner reads with a request id; a coordinator run must not get that receipt back.
+    sandbox.json_ok(
+        "default",
+        &[
+            "orchestration",
+            "check",
+            "--run",
+            &run,
+            "--request-id",
+            "req-check",
+        ],
+    );
+
+    let replayed = run_refused(
+        &sandbox,
+        &coordinator,
+        &[
+            "orchestration",
+            "check",
+            "--run",
+            &run,
+            "--request-id",
+            "req-check",
+        ],
+    );
+    assert_eq!(
+        replayed["code"], "orchestration.request_reused",
+        "{replayed}"
+    );
+}
+
+#[test]
+fn a_reused_request_id_does_not_name_the_method_of_the_other_request() {
+    let sandbox = sandbox();
+    let (_coordinator, worker, run) = coordinator_and_worker(&sandbox);
+    run_ok(
+        &sandbox,
+        &worker,
+        &[
+            "orchestration",
+            "send",
+            "--run",
+            &run,
+            "--to",
+            "coordinator",
+            "--subject",
+            "s",
+            "--body",
+            "b",
+            "--request-id",
+            "req-n1",
+        ],
+    );
+
+    let other_method = run_refused(
+        &sandbox,
+        &worker,
+        &[
+            "orchestration",
+            "check",
+            "--run",
+            &run,
+            "--request-id",
+            "req-n1",
+        ],
+    );
+    assert_eq!(
+        other_method["code"], "orchestration.request_reused",
+        "{other_method}"
+    );
+    assert!(
+        message_of(&other_method).contains("another request"),
+        "{other_method}"
+    );
+    assert!(
+        other_method["data"].get("method").is_none(),
+        "the other request's method is not named: {other_method}"
+    );
+}

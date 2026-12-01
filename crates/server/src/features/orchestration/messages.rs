@@ -28,7 +28,7 @@ use crate::owner::Owner;
 use crate::permission::{Permission, Principal};
 use crate::registry::RegistrationHandle;
 
-use super::run_scope::{own_run_id, require_run_in_scope, terminal_place};
+use super::run_scope::{own_run_id, principal_key, require_run_in_scope, terminal_place};
 use super::{
     apply, earlier, message_not_found, params_hash, request_id_of, selected_run, stored_run,
 };
@@ -313,9 +313,17 @@ async fn send(ctx: RequestCtx, params: MessageSendParams) -> Result<MessageSent,
     blocking(&ctx, move |store, _agents| {
         let speaker = speaker_of(&principal, store, run, terminal)?;
         sender_allowed(&principal, from)?;
+        require_run_in_scope(
+            &principal,
+            |terminal| terminal_place(store, &terminals, terminal),
+            store,
+            method,
+            &speaker.run_id,
+        )?;
         let hash = params_hash(&json!({
             "run": speaker.run_id,
             "sender": speaker.sender,
+            "principal": principal_key(&principal),
             "to": to,
             "type": kind.as_str(),
             "priority": priority.as_str(),
@@ -327,13 +335,6 @@ async fn send(ctx: RequestCtx, params: MessageSendParams) -> Result<MessageSent,
         if let Some(receipt) = earlier(store, &request, method, &hash)? {
             return sent_answer(store, request, &receipt, true);
         }
-        require_run_in_scope(
-            &principal,
-            |terminal| terminal_place(store, &terminals, terminal),
-            store,
-            method,
-            &speaker.run_id,
-        )?;
         let recipient = recipient_of(store, &speaker.run_id, &to)?;
         let id = new_id();
         let thread_id = match thread {
@@ -385,10 +386,6 @@ async fn check(ctx: RequestCtx, params: MessageCheckParams) -> Result<MessageChe
     let method = orchestration::MESSAGE_CHECK;
     blocking(&ctx, move |store, _agents| {
         let speaker = speaker_of(&principal, store, run, terminal)?;
-        let hash = params_hash(&json!({ "run": speaker.run_id, "sender": speaker.sender }));
-        if let Some(receipt) = earlier(store, &request, method, &hash)? {
-            return check_answer(store, request, &receipt, true);
-        }
         require_run_in_scope(
             &principal,
             |terminal| terminal_place(store, &terminals, terminal),
@@ -396,6 +393,10 @@ async fn check(ctx: RequestCtx, params: MessageCheckParams) -> Result<MessageChe
             method,
             &speaker.run_id,
         )?;
+        let hash = params_hash(&json!({ "run": speaker.run_id, "sender": speaker.sender, "principal": principal_key(&principal) }));
+        if let Some(receipt) = earlier(store, &request, method, &hash)? {
+            return check_answer(store, request, &receipt, true);
+        }
         let change = OrchestrationChange::CheckInbox {
             run_id: speaker.run_id,
             recipient: speaker.address,
@@ -429,9 +430,17 @@ async fn reply(ctx: RequestCtx, params: MessageReplyParams) -> Result<MessageSen
         }
         sender_allowed(&principal, from)?;
         let subject = subject.unwrap_or_else(|| reply_subject(&original.subject));
+        require_run_in_scope(
+            &principal,
+            |terminal| terminal_place(store, &terminals, terminal),
+            store,
+            method,
+            &speaker.run_id,
+        )?;
         let hash = params_hash(&json!({
             "message": original.id,
             "sender": speaker.sender,
+            "principal": principal_key(&principal),
             "type": kind.as_str(),
             "priority": priority.as_str(),
             "subject": subject,
@@ -441,13 +450,6 @@ async fn reply(ctx: RequestCtx, params: MessageReplyParams) -> Result<MessageSen
         if let Some(receipt) = earlier(store, &request, method, &hash)? {
             return sent_answer(store, request, &receipt, true);
         }
-        require_run_in_scope(
-            &principal,
-            |terminal| terminal_place(store, &terminals, terminal),
-            store,
-            method,
-            &speaker.run_id,
-        )?;
         let row = OrchestrationMessageRow {
             id: new_id(),
             run_id: speaker.run_id,
@@ -485,12 +487,18 @@ async fn inbox(ctx: RequestCtx, params: MessageInboxParams) -> Result<MessageInb
             return Err(ErrorBody::new(
                 codes::ORCHESTRATION_NOT_COORDINATOR,
                 format!(
-                    "only the coordinator of Run {} reads its inbox; an agent reads its own messages with `orchestration check`",
+                    "only the coordinator reads Run {}'s inbox; agents use `orchestration check`",
                     speaker.run_id
                 ),
             ));
         }
-        require_run_in_scope(&principal, |terminal| terminal_place(store, &terminals, terminal), store, method, &speaker.run_id)?;
+        require_run_in_scope(
+            &principal,
+            |terminal| terminal_place(store, &terminals, terminal),
+            store,
+            method,
+            &speaker.run_id,
+        )?;
         let recipient = to
             .map(|to| recipient_of(store, &speaker.run_id, &to))
             .transpose()?;
