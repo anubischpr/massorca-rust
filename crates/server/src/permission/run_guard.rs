@@ -116,10 +116,14 @@ const SCOPED: &[&str] = &[
     "terminal.kill",
     "terminal.resize",
     // Workspaces, by `workspace` or `project`.
+    "workspace.archive",
     "workspace.create",
+    "workspace.pin",
     "workspace.remove",
     "workspace.rename",
     "workspace.stop_runs",
+    "workspace.unarchive",
+    "workspace.unpin",
     "workspace.update",
 ];
 
@@ -909,7 +913,8 @@ mod tests {
             .collect();
         assert!(
             unclassified.is_empty(),
-            "classify these for agent runs in run_guard: {unclassified:?}"
+            "every core method needs a decision for agent runs (decision 0191). Add each of {unclassified:?} to one              list in crates/server/src/permission/run_guard.rs, e.g. `\"{first}\",` in SCOPED when its params name              the place it acts on (session, workspace, project, terminal, task), in READS for a read, in HOST_WIDE              when a run must never call it, or `(\"{first}\", \"<handler that checks it>\"),` in HANDLER or              `(\"{first}\", \"<why any run may call it>\"),` in OPEN",
+            first = unclassified.first().map_or("", String::as_str),
         );
     }
 }
