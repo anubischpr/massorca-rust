@@ -35,7 +35,10 @@ use crate::store_blocking;
 
 mod claude_api;
 mod codex_api;
+#[cfg(test)]
+mod fake_endpoint;
 mod host;
+mod nan_api;
 mod official;
 mod recovery;
 
@@ -124,6 +127,9 @@ enum Outcome {
     /// A host-level row that its agent cannot fix by a retry: `state` is update-required or signed out. Kept without
     /// figures, and read again only after the longest wait.
     Parked(UsageState),
+    /// A host-level row whose API key the vendor refused: kept without figures or an error, and read again on the usual
+    /// cadence, where the same key is a file read only and is not sent again (decision 0158, amendment for Gentle Shell).
+    KeyRefused,
 }
 
 impl From<Result<Option<Reading>, String>> for Outcome {
@@ -401,6 +407,12 @@ impl UsageBook {
                 drop_reading(usage);
                 entry.failures = PARKED_FAILURES;
             }
+            Outcome::KeyRefused => {
+                usage.state = UsageState::KeyRefused;
+                usage.error = None;
+                drop_reading(usage);
+                entry.failures = 0;
+            }
             Outcome::SignInRefused => {
                 usage.state = UsageState::SignedOut;
                 usage.error = None;
@@ -590,7 +602,8 @@ async fn accounts(state: &AppState) -> Result<Vec<AgentAccountRow>, ErrorBody> {
         .collect();
     // The host rows, listed where their agent is found on this host (decision 0158).
     let profile_dir = state.profile.dir().to_path_buf();
-    let hosted = tokio::task::spawn_blocking(move || host::rows(&profile_dir))
+    let agents = state.agents.clone();
+    let hosted = tokio::task::spawn_blocking(move || host::rows(&agents, &profile_dir))
         .await
         .unwrap_or_default();
     rows.extend(hosted);
@@ -683,19 +696,23 @@ fn start_host_fetch(
 ) {
     state.usage.begin_fetch(row);
     let profile_dir = state.profile.dir().to_path_buf();
+    let agents = state.agents.clone();
+    // A key the vendor refused is remembered by its fingerprint only, and not sent again until it changes.
+    let previous = state.usage.marks(&(row.kind.clone(), row.id.clone()));
     let work = state.activity.enter();
     let state = Arc::clone(state);
     let row = row.clone();
     tokio::spawn(async move {
         let read = tokio::task::spawn_blocking(move || {
             let _work = work;
-            host::read(reader, &profile_dir)
+            host::read(reader, &agents, &profile_dir, previous.refused)
         })
         .await
         .unwrap_or(host::HostRead::Failed("the usage read did not finish"));
+        let marks = host::marks(&read, previous);
         if state
             .usage
-            .store_read(&row, host::outcome(read), AuthMarks::default(), now_ms())
+            .store_read(&row, host::outcome(read), marks, now_ms())
         {
             publish(&state, format!("{}/{}", row.kind, row.id));
         }
