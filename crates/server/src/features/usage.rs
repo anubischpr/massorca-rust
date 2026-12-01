@@ -45,7 +45,7 @@ use recovery::{AuthMarks, Recovery};
 const INTERVAL_MS: i64 = 60_000;
 /// The longest wait after failed reads; each failure doubles the wait from `INTERVAL_MS` up to it.
 const MAX_BACKOFF_MS: i64 = 15 * 60_000;
-/// A refresh this soon after a fetch answers the cache.
+/// A refresh this soon after a fetch answers the cache. A host-level row waits [`INTERVAL_MS`] instead (decision 0158).
 const MIN_GAP_MS: i64 = 5_000;
 /// The failure count that waits the longest: [`wait_ms`] reaches its cap at this count. A host row parked in
 /// update-required or signed-out waits that long between reads, so it never loops.
@@ -74,6 +74,8 @@ struct Entry {
     failures: u32,
     /// What is known of the account's sign-in from its reads (see [`recovery`]).
     auth: AuthMarks,
+    /// A host-level row's read is running: no other fetch starts one until its result is stored (decision 0158).
+    in_flight: bool,
 }
 
 /// One read of an account: the windows a reader found, with the fields only a vendor endpoint reports.
@@ -177,6 +179,7 @@ impl UsageBook {
                 usage: pending.clone(),
                 failures: 0,
                 auth: AuthMarks::default(),
+                in_flight: false,
             },
         );
         drop(entries);
@@ -200,6 +203,7 @@ impl UsageBook {
                 usage,
                 failures: 0,
                 auth: AuthMarks::default(),
+                in_flight: false,
             },
         );
         changed
@@ -222,9 +226,18 @@ impl UsageBook {
         dropped
     }
 
-    /// Drops `key`'s reading, a host-level row whose agent is gone; returns whether there was one.
-    fn forget(&self, key: &Key) -> bool {
-        self.entries().remove(key).is_some()
+    /// Marks a host-level row's read as in flight, from its start until its result is stored: a fetch meanwhile is
+    /// skipped, so no second agy run starts for the row (decision 0158).
+    fn begin_fetch(&self, row: &AgentAccountRow) {
+        let key = (row.kind.clone(), row.id.clone());
+        let mut entries = self.entries();
+        let entry = entries.entry(key).or_insert_with(|| Entry {
+            usage: AccountUsage::pending(&row.kind, &row.id, &row.label),
+            failures: 0,
+            auth: AuthMarks::default(),
+            in_flight: false,
+        });
+        entry.in_flight = true;
     }
 
     /// Drops the kept readings past their limit at `now`, returning the ids of the accounts whose shown reading changed.
@@ -278,13 +291,18 @@ impl UsageBook {
         })
     }
 
-    /// Whether a fetch of `key` at `now` is skipped: another ran within `gap`, or the last read failed and its backoff has
-    /// not run out. A signed-in account whose entry still says `signed_out` is never skipped, unless its usage read it
-    /// signed out (its sign-in refused, see [`recovery`]).
+    /// Whether a fetch of `key` at `now` is skipped: a host-level read of it is in flight, another ran within `gap`, or
+    /// the last read failed and its backoff has not run out. A signed-in account whose entry still says `signed_out` is
+    /// never skipped, unless its usage read it signed out (its sign-in refused, see [`recovery`]); a host-level row is
+    /// skipped through its backoff instead, since it is parked signed out and waits its wait.
     fn skips_fetch(&self, key: &Key, now: i64, gap: i64) -> bool {
         self.entries().get(key).is_some_and(|entry| {
+            if entry.in_flight {
+                return true;
+            }
             let usage = &entry.usage;
-            if usage.state == UsageState::SignedOut && entry.auth.refused.is_none() {
+            let host_row = host::is_host_row_key(key);
+            if usage.state == UsageState::SignedOut && entry.auth.refused.is_none() && !host_row {
                 return false;
             }
             let recent = usage.fetched_at_ms.is_some_and(|at| now - at < gap);
@@ -314,10 +332,13 @@ impl UsageBook {
             usage: AccountUsage::pending(&row.kind, &row.id, &row.label),
             failures: 0,
             auth: AuthMarks::default(),
+            in_flight: false,
         });
         if let Some(marks) = marks {
             entry.auth = marks;
         }
+        // A stored result, good or failed, ends the read that was in flight.
+        entry.in_flight = false;
         let before = shown(&entry.usage);
         let usage = &mut entry.usage;
         usage.label.clone_from(&row.label);
@@ -425,6 +446,16 @@ fn wait_ms(failures: u32) -> i64 {
     INTERVAL_MS.saturating_mul(factor).min(MAX_BACKOFF_MS)
 }
 
+/// The gap a fetch of `row` must clear: a host-level read starts its agent, so the cadence spaces those reads whatever the
+/// caller asks (decision 0158).
+fn gap_of(row: &AgentAccountRow, gap: i64) -> i64 {
+    if host::is_host_row(row) {
+        INTERVAL_MS
+    } else {
+        gap
+    }
+}
+
 /// What a reader shows: the reading without its fetch times, and without when its windows were read, which moves on each
 /// successful read. A change to what a reader shows is a change to the windows or the figures.
 fn shown(usage: &AccountUsage) -> AccountUsage {
@@ -497,7 +528,7 @@ async fn list(state: &AppState, params: &UsageParams) -> Result<UsageList, Error
     ))
 }
 
-async fn refresh(state: &AppState, params: &UsageParams) -> Result<UsageList, ErrorBody> {
+async fn refresh(state: &Arc<AppState>, params: &UsageParams) -> Result<UsageList, ErrorBody> {
     for row in selected(state, params).await? {
         fetch(state, &row, MIN_GAP_MS).await;
     }
@@ -555,10 +586,10 @@ async fn accounts(state: &AppState) -> Result<Vec<AgentAccountRow>, ErrorBody> {
     Ok(rows)
 }
 
-/// Reads `row`'s usage unless it is signed out, another fetch of it ran within `gap` or a failed read's backoff has not
+/// Reads `row`'s usage unless it is signed out, another fetch of it ran within its gap or a failed read's backoff has not
 /// run out, and announces a change. One fetch per account at a time: a caller that waited for another's fetch finds it
-/// within the gap and answers the cache.
-async fn fetch(state: &AppState, row: &AgentAccountRow, gap: i64) {
+/// within the gap and answers the cache. A host-level row's read runs on its own task instead (decision 0158).
+async fn fetch(state: &Arc<AppState>, row: &AgentAccountRow, gap: i64) {
     if signed_out(row) {
         if state.usage.sign_out(row) {
             publish(state, format!("{}/{}", row.kind, row.id));
@@ -568,11 +599,11 @@ async fn fetch(state: &AppState, row: &AgentAccountRow, gap: i64) {
     let key = (row.kind.clone(), row.id.clone());
     let gate = state.usage.gate(&key);
     let _held = gate.lock().await;
-    if state.usage.skips_fetch(&key, now_ms(), gap) {
+    if state.usage.skips_fetch(&key, now_ms(), gap_of(row, gap)) {
         return;
     }
     if let Some(reader) = host::reader_of(row) {
-        return fetch_host(state, row, reader).await;
+        return start_host_fetch(state, row, reader);
     }
     let home = valid_account_home(state.profile.dir(), &row.kind, &row.id);
     let kind = row.kind.clone();
@@ -622,30 +653,33 @@ async fn fetch(state: &AppState, row: &AgentAccountRow, gap: i64) {
     }
 }
 
-/// Reads a host-level row: its reader runs on the blocking path with the host's declaration, and what it found is stored
-/// as an account's read is. A host row has no credential to refresh, so it never waits for a sign-in (decision 0158).
-async fn fetch_host(state: &AppState, row: &AgentAccountRow, reader: &'static host::HostReader) {
-    let key = (row.kind.clone(), row.id.clone());
+/// Starts the read of a host-level row on its own task, marked in flight until its result is stored: the request or sweep
+/// that started it does not wait for the agent, and none starts a second read meanwhile. A host row has no credential to
+/// refresh, so it never waits for a sign-in (decision 0158).
+fn start_host_fetch(
+    state: &Arc<AppState>,
+    row: &AgentAccountRow,
+    reader: &'static host::HostReader,
+) {
+    state.usage.begin_fetch(row);
     let profile_dir = state.profile.dir().to_path_buf();
     let work = state.activity.enter();
-    let read = tokio::task::spawn_blocking(move || {
-        let _work = work;
-        host::read(reader, &profile_dir)
-    })
-    .await
-    .unwrap_or(host::HostRead::Failed("the usage read did not finish"));
-    let Some(outcome) = host::outcome(read) else {
-        if state.usage.forget(&key) {
-            publish(state, format!("{}/{}", row.kind, row.id));
+    let state = Arc::clone(state);
+    let row = row.clone();
+    tokio::spawn(async move {
+        let read = tokio::task::spawn_blocking(move || {
+            let _work = work;
+            host::read(reader, &profile_dir)
+        })
+        .await
+        .unwrap_or(host::HostRead::Failed("the usage read did not finish"));
+        if state
+            .usage
+            .store_read(&row, host::outcome(read), AuthMarks::default(), now_ms())
+        {
+            publish(&state, format!("{}/{}", row.kind, row.id));
         }
-        return;
-    };
-    if state
-        .usage
-        .store_read(row, outcome, AuthMarks::default(), now_ms())
-    {
-        publish(state, format!("{}/{}", row.kind, row.id));
-    }
+    });
 }
 
 /// Runs the delegated refresh of `account` (decision 0056, amendment of 2026-11-30); `Ok` once its run completed. Only
@@ -702,7 +736,7 @@ pub(crate) async fn follow_usage(state: Arc<AppState>, mut signal: ShutdownSigna
 }
 
 /// One pass of the refresher. A list that cannot be read is tried again on the next tick.
-async fn sweep(state: &AppState) {
+async fn sweep(state: &Arc<AppState>) {
     let rows = match accounts(state).await {
         Ok(rows) => rows,
         Err(error) => {
@@ -737,12 +771,15 @@ mod tests {
         HOST_ACCOUNT, UsageParams, UsageSource, UsageState, UsageWindow, WindowKind,
     };
 
+    use super::host::{self, HostRead};
     use super::{
         AuthMarks, INTERVAL_MS, KEPT_LIMITED_MS, KEPT_MS, MAX_BACKOFF_MS, MIN_GAP_MS, Outcome,
-        Reading, UsageBook, wait_ms,
+        Reading, UsageBook, gap_of, wait_ms,
     };
 
     const MINUTE: i64 = 60_000;
+    /// The refresher's tick: how soon after a read the refresher looks again.
+    const TICK_MS: i64 = 5_000;
     const HOUR: i64 = 60 * MINUTE;
     const READ_AT: i64 = 1_000_000_000;
     const LOGS_FAILED: &str = "the account's logs could not be read: permission denied";
@@ -1281,12 +1318,63 @@ mod tests {
     }
 
     #[test]
-    fn a_host_row_that_is_gone_is_forgotten_and_pending_again_when_listed_again() {
+    fn a_parked_host_row_is_not_fetched_again_before_its_wait_runs_out() {
         let book = UsageBook::default();
         let host = host_row("signed_in");
+        book.record(&host, Outcome::Parked(UsageState::SignedOut), READ_AT);
+        // A refresh a minute later, whatever gap it asks for, does not start the agent again.
+        assert!(book.skips_fetch(&host_key(), READ_AT + MINUTE, MIN_GAP_MS));
+        assert!(!book.skips_fetch(&host_key(), READ_AT + MAX_BACKOFF_MS, MIN_GAP_MS));
+    }
+
+    #[test]
+    fn a_host_row_whose_agent_is_not_on_the_host_keeps_its_backoff() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.record(&host, host::outcome(HostRead::Absent), READ_AT);
+        // Still listed while detection says so: the next tick does not start the agent, and the backoff holds the row.
+        assert!(book.skips_fetch(&host_key(), READ_AT + TICK_MS, INTERVAL_MS));
+        assert!(!book.due(&host_key(), READ_AT + TICK_MS));
+        assert!(book.due(&host_key(), READ_AT + wait_ms(1)));
+    }
+
+    #[test]
+    fn a_host_row_whose_program_fails_to_start_is_not_started_again_on_the_next_tick() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        let failed = host::outcome(HostRead::Failed("the CLI could not start"));
+        book.record(&host, failed, READ_AT);
+        assert!(!book.due(&host_key(), READ_AT + TICK_MS));
+        assert!(book.skips_fetch(&host_key(), READ_AT + TICK_MS, INTERVAL_MS));
+    }
+
+    #[test]
+    fn a_host_read_in_flight_skips_every_other_fetch_until_its_result_is_stored() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.begin_fetch(&host);
+        // Concurrent refreshes during one read all find it in flight: none starts another agy run.
+        for _ in 0..3 {
+            assert!(book.skips_fetch(&host_key(), READ_AT, gap_of(&host, MIN_GAP_MS)));
+        }
+        book.record(&host, Outcome::Read(None), READ_AT + TICK_MS);
+        assert!(!book.skips_fetch(&host_key(), READ_AT + TICK_MS + INTERVAL_MS, INTERVAL_MS));
+    }
+
+    #[test]
+    fn a_host_row_is_read_no_more_than_once_per_interval_whatever_the_caller_asks() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        assert_eq!(gap_of(&host, MIN_GAP_MS), INTERVAL_MS);
+        assert_eq!(gap_of(&host, 0), INTERVAL_MS);
+        assert_eq!(gap_of(&row("signed_in"), MIN_GAP_MS), MIN_GAP_MS);
         book.record(&host, Outcome::Read(None), READ_AT);
-        assert!(book.forget(&host_key()));
-        assert!(!book.forget(&host_key()));
-        assert_eq!(book.snapshot(&host, READ_AT).state, UsageState::Pending);
+        // A refresh five seconds later is answered from the cache: the agent is not started again.
+        assert!(book.skips_fetch(&host_key(), READ_AT + TICK_MS, gap_of(&host, MIN_GAP_MS)));
+        assert!(!book.skips_fetch(
+            &host_key(),
+            READ_AT + INTERVAL_MS,
+            gap_of(&host, MIN_GAP_MS)
+        ));
     }
 }

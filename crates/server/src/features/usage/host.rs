@@ -30,7 +30,7 @@ pub(super) enum HostRead {
     Failed(&'static str),
     /// The agent is signed out on this host.
     SignedOut,
-    /// The agent is not on this host any more: its row is dropped.
+    /// The agent's program is no longer a file on this host: its row keeps a backoff until detection drops it.
     Absent,
 }
 
@@ -117,21 +117,30 @@ fn read_outcome(outcome: UsageOutcome) -> HostRead {
     }
 }
 
-/// What a host read is stored as; `None` when the read says the row is gone.
-pub(super) fn outcome(read: HostRead) -> Option<Outcome> {
-    Some(match read {
+/// The text an absent agent is stored with.
+const ABSENT: &str = "the agent is not installed on this host";
+
+/// What a host read is stored as. An absent agent is a failure with its backoff, so a program that is still listed is
+/// not started again on every tick (decision 0158).
+pub(super) fn outcome(read: HostRead) -> Outcome {
+    match read {
         HostRead::NotConfigured => Outcome::Read(None),
         HostRead::Reading(reading) => Outcome::Read(Some(reading)),
         HostRead::UpdateRequired => Outcome::Parked(UsageState::UpdateRequired),
         HostRead::Failed(reason) => Outcome::Failed(reason.to_owned()),
         HostRead::SignedOut => Outcome::Parked(UsageState::SignedOut),
-        HostRead::Absent => return None,
-    })
+        HostRead::Absent => Outcome::Failed(ABSENT.to_owned()),
+    }
 }
 
 /// Whether `row` is a host-level row, which the refresher reads through its reader.
 pub(super) fn is_host_row(row: &AgentAccountRow) -> bool {
     row.id == HOST_ACCOUNT
+}
+
+/// Whether the cache key `key` is a host-level row's.
+pub(super) fn is_host_row_key(key: &(String, String)) -> bool {
+    key.1 == HOST_ACCOUNT
 }
 
 /// The reader of a host-level row: the one of its kind.
@@ -258,7 +267,9 @@ mod tests {
         }
     }
 
-    /// A folder holding a decoy `agy` that no test build may run, and the search path that puts it first.
+    /// A folder holding a decoy `agy` that no test build may run, and the search path that puts it first. The decoy must
+    /// be findable, or the test proves nothing. The service cannot put a decoy on its own PATH without `unsafe`, which this
+    /// workspace denies, so the decoy is checked here, at the host layer.
     fn decoy_on_path(root: &Path) -> (SearchEnv, PathBuf) {
         let folder = root.join("decoy");
         fs::create_dir_all(&folder).expect("the decoy folder");
@@ -266,8 +277,16 @@ mod tests {
         write_agy(&folder, &marker);
         let search = SearchEnv {
             path: Some(folder.as_os_str().to_owned()),
-            pathext: None,
+            pathext: Some(".COM;.EXE;.BAT;.CMD".to_owned()),
         };
+        let decl = built_ins()
+            .into_iter()
+            .find(|decl| decl.id == "antigravity")
+            .expect("the antigravity declaration");
+        assert!(
+            resolve_first(&decl.program, &search).is_some(),
+            "the decoy agy is findable on the search path"
+        );
         (search, marker)
     }
 
@@ -396,20 +415,24 @@ mod tests {
     fn each_host_read_is_stored_in_the_state_it_names() {
         assert!(matches!(
             outcome(HostRead::NotConfigured),
-            Some(Outcome::Read(None))
+            Outcome::Read(None)
         ));
         assert!(matches!(
             outcome(HostRead::UpdateRequired),
-            Some(Outcome::Parked(UsageState::UpdateRequired))
+            Outcome::Parked(UsageState::UpdateRequired)
         ));
         assert!(matches!(
             outcome(HostRead::SignedOut),
-            Some(Outcome::Parked(UsageState::SignedOut))
+            Outcome::Parked(UsageState::SignedOut)
         ));
         assert!(matches!(
             outcome(HostRead::Failed("the read failed")),
-            Some(Outcome::Failed(text)) if text == "the read failed"
+            Outcome::Failed(text) if text == "the read failed"
         ));
-        assert!(outcome(HostRead::Absent).is_none());
+        // An absent agent keeps a backoff as a failure, never a forgotten row (decision 0158).
+        assert!(matches!(
+            outcome(HostRead::Absent),
+            Outcome::Failed(text) if text == ABSENT
+        ));
     }
 }

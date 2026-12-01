@@ -31,9 +31,14 @@ service lends no credential, and 0176 does not apply.
   and the test-hooks gate test (`core-agents/tests/test_hooks_gate.rs`) allows the feature only in a dev-dependency
   section or core-agents' own manifest. Production builds have no registry, so PATH is searched as before.
 - **One path with account rows.** A host row goes through the same machinery as an account's: the cache, `usage.list`
-  from the cache, `usage.refresh` with one fetch per row and the 5-second gap, the 60-second cadence, the doubling
-  backoff up to 15 minutes, and the 30-minute and 24-hour retention of 0154 and ACC-15. `selected()` accepts the id.
-  Host rows never show `refreshing` and never take a delegated refresh, since no credential is lent.
+  from the cache, `usage.refresh` with one fetch per row, the 60-second cadence, the doubling backoff up to 15 minutes,
+  and the 30-minute and 24-hour retention of 0154 and ACC-15. `selected()` accepts the id. Its gap is the 60-second
+  cadence, not the 5-second gap of an account, whatever the caller asks (`gap_of`): a refresh cannot start the agent
+  more often than that. Its read runs on its own task and is marked in flight until its result is stored, so neither a
+  refresh request nor the refresher waits for the agent, and no second read starts meanwhile (`begin_fetch`,
+  `skips_fetch`). A parked row, or one whose agent failed to start, waits its backoff even when refreshed; the
+  signed-out exemption that accounts have does not apply to a host row. Host rows never show `refreshing` and never take
+  a delegated refresh, since no credential is lent.
 - **The reader table.** `crates/server/src/features/usage/host.rs` holds one entry per reader:
 
   ```rust
@@ -41,15 +46,17 @@ service lends no credential, and 0176 does not apply.
   ```
 
   `Ctx` holds the kind's built-in declaration, the program it resolves to on this host, and the host's profile folder.
-  A read runs on the refresher's blocking path, like an account read. `HostRead` is one of:
+  A read runs on its own task, on the blocking pool, as described under **One path with account rows**. `HostRead` is
+  one of:
   - `NotConfigured`: the row is kept with state `no_data`, no error and no ring. A reader with no program on this host
     reports it too;
   - `Reading`: the windows, stored as an `ok` reading;
   - `UpdateRequired`: the agent cannot report usage, so the row waits for an update;
   - `Failed(fixed text)`: an `error` with normal backoff;
   - `SignedOut`: state `signed_out`;
-  - `Absent`: the agent is not on this host any more, so the row is dropped (A118). `Absent` is added here, and
-    `Refused` waits for the reader that can be refused (below).
+  - `Absent`: the agent's program is no longer a file on this host. The row is stored as an `error` with the normal
+    backoff, so a program that is still listed is not started on every tick. The row is dropped once detection finds no
+    agent (A118). `Refused` waits for the reader that can be refused (below).
 
   A key-refused outcome (`key_refused` on the wire, later) joins the table with the first reader that can be refused.
   Nothing constructs it yet, and an unconstructed variant fails the clippy gate.
@@ -63,16 +70,20 @@ service lends no credential, and 0176 does not apply.
     `update_required`, and `/usage` never runs;
   - `--disable-slash-commands` is never passed: with it, `/usage` is sent to the model as a prompt, which is a billed
     turn;
-  - a usage read that times out is retried once after 1.5 seconds, then reported as `error`;
+  - a usage read that times out is retried once after 1.5 seconds, then reported as `error`, unless the timed-out run
+    already ran a model turn: that turn spent its quota, so its version is latched and the run is not retried;
+  - a version whose label the latch cannot store (`1.2.11-`, say) is `update_required` and is never read, since a billed
+    turn could not be recorded for it;
   - one agy run at a time in the process, behind one gate;
   - output is capped at 512 KiB per stream, read as data and never logged. Failures map to fixed texts, from the
-    `AGY_ERROR` line when there is one, else from its sentences;
+    `AGY_ERROR` line when there is one, else from its sentences. Window names are cut at 80 characters;
   - a program is the absolute path of an existing file that the caller resolved. Spaces in it are allowed, since it is
-    never run through a shell.
+    never run through a shell. A file that is there but fails to start (a missing interpreter, say) is an `error` with
+    the normal backoff; `not installed` is only for a file that is gone.
 - **Billed-turn latch.** If `/usage` ran as a model turn (a `num_turns` above zero, or a conversation id, and no
-  reading), the agy version is recorded in `<profile>/usage/antigravity-billed.json`. That version is never asked
-  again: its row is `update_required`. The latch survives restarts and holds only version strings. A different version
-  is a different string and is read.
+  reading), the agy version is recorded in `<profile>/usage/antigravity-billed.json`; so is a timed-out run that shows
+  such a turn. That version is never asked again: its row is `update_required`. The latch survives restarts and holds
+  only version strings, and only labels its own rule accepts. A different version is a different string and is read.
 - **Update required, no retry loop.** The row keeps state `update_required` with no figures and no error. Its next read
   waits the longest wait, 15 minutes, which is a version probe and nothing more. An explicit `usage.refresh` inside
   that wait answers the cache, as a failed account read does.
@@ -83,8 +94,9 @@ service lends no credential, and 0176 does not apply.
 
 - A machine with Antigravity installed lists its `host` row in production. In a build with test hooks no row appears
   unless a test registers a program, so the service tests see the same rows whether or not agy is installed.
-- Reading Antigravity takes up to about 70 seconds (probe, read, pause, retry). The refresher awaits it like an account
-  read, and one row fetches at a time.
+- Reading Antigravity takes up to about 70 seconds (probe, read, pause, retry). The read runs on its own task, so neither
+  the refresher nor a refresh request waits for it; one read per row runs at a time, and a fetch that comes while it is
+  in flight is skipped.
 - Gentle Shell reuses the table: one entry, one reader, and no new cadence.
 
 ## Remaining
@@ -93,6 +105,8 @@ service lends no credential, and 0176 does not apply.
   host row is listed only for a kind with no account. No Antigravity account exists yet, so the code does not enforce
   this.
 - A decoy `agy` on the service's own PATH cannot be set up in-process, because the test crate may not change PATH
-  without unsafe. The host-layer tests put a decoy on an injected search path, and the service tests register a fake.
+  without unsafe, which this workspace denies. The host-layer tests put a decoy on an injected search path and assert it
+  findable first, so a passing test proves the decoy would have been found. The service tests register a fake, and a
+  refresh answers before its read lands, so they wait for the row to read.
 - `Ctx` carries no `Agents` handle yet. Nothing reads it, and an unread field fails the clippy gate. Gentle Shell adds
   it with its key read.

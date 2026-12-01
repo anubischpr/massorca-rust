@@ -5,10 +5,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use std::time::{Duration, Instant};
+
+use massorca_client::Client;
 use massorca_core_agents::antigravity_usage::host_programs;
 use massorca_protocol::codes;
 use massorca_protocol::methods::usage::{
-    self, HOST_ACCOUNT, UsageList, UsageParams, UsageSource, UsageState,
+    self, AccountUsage, HOST_ACCOUNT, UsageList, UsageParams, UsageSource, UsageState,
 };
 
 use super::common::{connect, remote_code, start, stop, temp_home};
@@ -88,7 +91,9 @@ async fn a_default_test_service_lists_no_antigravity_host_row() {
     let running = start(home.path(), "default").await;
     let client = connect(home.path(), "default").await;
     for method in [usage::LIST, usage::REFRESH] {
-        // Nothing is registered, and a build with test hooks never searches PATH: no host row, whatever PATH holds.
+        // Nothing is registered, and a build with test hooks never searches PATH: no host row, whatever PATH holds. The
+        // service cannot put a decoy agy on its own PATH without `unsafe`, which this workspace denies, so the decoy is
+        // checked at the host layer (usage/host.rs), and this test asserts the gate itself.
         let answer = call(&client, method, &UsageParams::default()).await;
         assert!(
             answer
@@ -115,15 +120,30 @@ async fn a_registered_fake_is_the_program_the_antigravity_host_reader_runs() {
         kind: Some("antigravity".to_owned()),
         account: None,
     };
-    let answer = call(&client, usage::REFRESH, &antigravity).await;
-    let row = answer
-        .accounts
-        .iter()
-        .find(|row| row.account == HOST_ACCOUNT)
-        .expect("the host row of the registered fake");
+    // A host read runs off the request: the refresh answers at once, and the row is read on its own task.
+    call(&client, usage::REFRESH, &antigravity).await;
+    let row = host_row_once_read(&client, &antigravity).await;
     assert_eq!(row.state, UsageState::Ok, "{row:?}");
     assert_eq!(row.source, UsageSource::Cli);
     assert_eq!(row.windows[0].used_percent, Some(60.0));
     assert!(marker.exists(), "the registered program ran");
     stop(running).await;
+}
+
+/// The antigravity host row once its read has stored: a refresh answers before the read lands, so the row is listed as
+/// pending until then. Waits up to a minute, then answers the last row listed.
+async fn host_row_once_read(client: &Client, params: &UsageParams) -> AccountUsage {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let answer = call(client, usage::LIST, params).await;
+        let row = answer
+            .accounts
+            .into_iter()
+            .find(|row| row.account == HOST_ACCOUNT)
+            .expect("the host row of the registered fake");
+        if row.state != UsageState::Pending || Instant::now() >= deadline {
+            return row;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
