@@ -439,8 +439,12 @@ fn featured_rows(models: &[AgentModel], declared: &[ModelChoiceDecl]) -> Vec<usi
 /// amendment), then the rest in order. A declared model keeps its default. Its label is the listing's where a listing that
 /// replaces the declaration names its id, and otherwise the declaration's, with the label a versioned id gives; its levels
 /// are those `offered_levels` gives (decision 0166, amendment). A listed model is never the default and keeps the vendor's
-/// own label.
-pub fn merge(declared: &[ModelChoiceDecl], listed: &[Listed]) -> Vec<AgentModel> {
+/// own label. The rows whose id starts with `featured_prefix` (the vendor's own models) are featured too, in order.
+pub fn merge(
+    declared: &[ModelChoiceDecl],
+    listed: &[Listed],
+    featured_prefix: Option<&str>,
+) -> Vec<AgentModel> {
     let mut models: Vec<AgentModel> = declared
         .iter()
         .map(|choice| AgentModel {
@@ -463,7 +467,14 @@ pub fn merge(declared: &[ModelChoiceDecl], listed: &[Listed]) -> Vec<AgentModel>
             });
         }
     }
-    let featured = featured_rows(&models, declared);
+    let mut featured = featured_rows(&models, declared);
+    if let Some(prefix) = featured_prefix {
+        for (index, model) in models.iter().enumerate() {
+            if model.id.starts_with(prefix) && !featured.contains(&index) {
+                featured.push(index);
+            }
+        }
+    }
     let mut slots: Vec<Option<AgentModel>> = models.into_iter().map(Some).collect();
     let mut ordered: Vec<AgentModel> = featured
         .iter()
@@ -921,6 +932,52 @@ fn evict_oldest(entries: &mut HashMap<ListingKey, Entry>) {
     }
 }
 
+/// Groups the variants of a listing whose labels name their level (`group_levels`, decision 0166, amendment): `Name (Level)`
+/// with `Level` one of the kind's effort `levels`, and an id ending in `-<level>`. The variants become one row, with the
+/// id before that suffix, the label `Name`, and the levels in listed order. Every other row names no level and takes none.
+fn group_variants(rows: Vec<Listed>, levels: &[String]) -> Vec<Listed> {
+    let mut grouped: Vec<Listed> = Vec::new();
+    let mut position: HashMap<String, usize> = HashMap::new();
+    for row in rows {
+        let Some((base, name, level)) = variant_of(&row, levels) else {
+            grouped.push(Listed {
+                efforts: Some(Vec::new()),
+                ..row
+            });
+            continue;
+        };
+        match position.get(&base) {
+            Some(&index) => {
+                let known = grouped[index].efforts.get_or_insert_with(Vec::new);
+                if !known.contains(&level) {
+                    known.push(level);
+                }
+            }
+            None => {
+                position.insert(base.clone(), grouped.len());
+                grouped.push(Listed {
+                    id: base,
+                    label: name,
+                    efforts: Some(vec![level]),
+                    resolved: None,
+                    replaces_declared: false,
+                });
+            }
+        }
+    }
+    grouped
+}
+
+/// The base id, the name and the level of a variant row, when its label is `Name (Level)` and its id ends in `-<level>`.
+fn variant_of(row: &Listed, levels: &[String]) -> Option<(String, String, String)> {
+    let (name, level) = row.label.strip_suffix(')')?.rsplit_once(" (")?;
+    let level = level.to_ascii_lowercase();
+    let base = row.id.strip_suffix(format!("-{level}").as_str())?;
+    let name = name.trim();
+    (levels.contains(&level) && !base.is_empty() && !name.is_empty())
+        .then(|| (base.to_owned(), name.to_owned(), level))
+}
+
 /// The listed rows with only the effort levels the kind declares. A run that names a level the kind does not declare is
 /// refused (decision 0094), so such a level is not offered (decision 0166, amendment). A kind that declares no levels keeps
 /// every level a listing gives.
@@ -942,14 +999,18 @@ fn within_declared_levels(mut listed: Vec<Listed>, decl: &KindDecl) -> Vec<Liste
 
 /// The result of `agent.models` for a kind: the merged models, the time of the listing they come from, and the latest
 /// failure. `entry` is `None` when nothing has been listed for the account yet.
-pub fn view(declared: &[ModelChoiceDecl], entry: Option<&Entry>) -> AgentModels {
+pub fn view(
+    declared: &[ModelChoiceDecl],
+    entry: Option<&Entry>,
+    featured_prefix: Option<&str>,
+) -> AgentModels {
     let listed = entry.and_then(|entry| entry.listed.as_ref());
     let listed_models = match listed {
         Some(listing) => listing.models.as_slice(),
         None => &[],
     };
     AgentModels {
-        models: merge(declared, listed_models),
+        models: merge(declared, listed_models, featured_prefix),
         fetched_at_ms: listed.map(|listing| listing.at_ms),
         error: entry
             .and_then(|entry| entry.failed.as_ref())
@@ -1017,7 +1078,7 @@ impl Agents {
             .as_ref()
             .and_then(|model| model.discover.as_ref())
         else {
-            return Ok(view(declared, None));
+            return Ok(view(declared, None, None));
         };
         let home = self.listing_home(&decl, kind, account)?;
         let key = ListingKey {
@@ -1054,7 +1115,11 @@ impl Agents {
                 leader.finish(outcome)
             }
         };
-        Ok(view(declared, Some(&entry)))
+        Ok(view(
+            declared,
+            Some(&entry),
+            discover.featured_prefix.as_deref(),
+        ))
     }
 
     /// Gives each kind's model choices the versioned labels of the catalog's last listing for the kind's default request
@@ -1123,6 +1188,41 @@ impl Agents {
                     }
                 }
             });
+    }
+
+    /// Refuses a start that names an effort for a model the kind's last listing gives no levels (a `group_levels` kind's
+    /// ungrouped row, such as an orchestrator): the level would become part of the id and name no model. Only a listing
+    /// the cache holds is read; a kind that was never listed passes.
+    pub(crate) fn check_grouped_effort(
+        &self,
+        decl: &KindDecl,
+        kind: &str,
+        account: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), AgentError> {
+        let grouped = decl
+            .model
+            .as_ref()
+            .and_then(|model| model.discover.as_ref())
+            .is_some_and(|discover| discover.group_levels);
+        let (true, Some(model), Some(effort)) = (grouped, model, effort) else {
+            return Ok(());
+        };
+        let key = ListingKey {
+            kind: kind.to_owned(),
+            account: account.map(str::to_owned),
+        };
+        let Some(listed) = self.model_cache().last_listing(&key) else {
+            return Ok(());
+        };
+        match listed.iter().find(|row| row.id == model) {
+            Some(row) if row.efforts.as_ref().is_some_and(Vec::is_empty) => Err(AgentError::new(
+                codes::REQUEST_INVALID_PARAMS,
+                format!("model {model} takes no effort, so effort {effort} cannot be passed"),
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Drops the cached listings a change to `account` of `kind` can make wrong (decision 0166): the account's own, and the
@@ -1229,6 +1329,14 @@ impl Agents {
                     )
                 })?,
                 format => parse_listing(format, &stdout),
+            };
+            let rows = if discover.group_levels {
+                let levels: Vec<String> = decl.effort.as_ref().map_or_else(Vec::new, |effort| {
+                    effort.levels.iter().map(|level| level.id.clone()).collect()
+                });
+                group_variants(rows, &levels)
+            } else {
+                rows
             };
             let listed = within_declared_levels(rows, decl);
             if listed.is_empty() {
@@ -1461,6 +1569,87 @@ mod tests {
         );
     }
 
+    /// A captured `agy models` listing: the header line, then one id and one label per model, tab-separated.
+    const AGY_LISTING: &str = "Fetching available models...\n\
+        gemini-4-neon-high\tGemini 4 Neon (High)\n\
+        gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n\
+        gemini-4-neon-medium\tGemini 4 Neon (Medium)\n\
+        gemini-4-neon-low\tGemini 4 Neon (Low)\n\
+        gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n\
+        gemini-4-carbon-high\tGemini 4 Carbon (High)\n\
+        gemini-4-carbon-low\tGemini 4 Carbon (Low)\n\
+        gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n\
+        gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n\
+        gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n\
+        gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n\
+        gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
+        gemini-pro-orchestrator\tOrchestrator (Carbon)\n\
+        gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n\
+        claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n\
+        claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n\
+        claude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
+        claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n\
+        claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n\
+        claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n";
+
+    #[test]
+    fn a_capture_groups_each_models_levels_under_its_name_and_keeps_the_others_apart() {
+        let levels: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
+            .map(str::to_owned)
+            .to_vec();
+        let rows = group_variants(parse_listing(ListingFormat::Lines, AGY_LISTING), &levels);
+        let models = merge(&[], &rows, Some("gemini-"));
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-pro-orchestrator-neon",
+                "gemini-pro-orchestrator",
+                "gemini-pro-orchestrator-argon",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+            ]
+        );
+        let labels: Vec<&str> = models.iter().map(|model| model.label.as_str()).collect();
+        assert_eq!(labels[0], "Gemini 4 Neon");
+        assert_eq!(labels[3], "Orchestrator (Neon)");
+        assert_eq!(labels[6], "Claude Opus 5.5");
+        let levels_of = |index: usize| -> Option<Vec<&str>> {
+            models[index]
+                .efforts
+                .as_ref()
+                .map(|list| list.iter().map(String::as_str).collect())
+        };
+        // The vendor's order, so the first listed level is the one a picker preselects.
+        assert_eq!(levels_of(0), Some(vec!["high", "xhigh", "medium", "low"]));
+        assert_eq!(levels_of(1), Some(vec!["medium", "high", "low"]));
+        assert_eq!(levels_of(2), Some(vec!["high", "xhigh", "medium", "low"]));
+        for index in [3, 4, 5] {
+            assert_eq!(levels_of(index), Some(Vec::new()), "{}", models[index].id);
+        }
+        assert_eq!(levels_of(6), Some(vec!["low", "medium", "high"]));
+        assert!(
+            models
+                .iter()
+                .all(|model| model.source == ModelSource::Discovered && !model.default)
+        );
+    }
+
+    #[test]
+    fn a_variant_whose_id_does_not_end_in_its_label_level_is_not_grouped() {
+        let listing =
+            "gemini-4-neon-xhigh\tGemini 4 Neon (High)\ngemini-4-neon-high\tGemini 4 Neon (High)\n";
+        let levels: Vec<String> = ["high", "xhigh"].map(str::to_owned).to_vec();
+        let rows = group_variants(parse_listing(ListingFormat::Lines, listing), &levels);
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["gemini-4-neon-xhigh", "gemini-4-neon"]);
+        assert_eq!(rows[0].efforts, Some(Vec::new()));
+        assert_eq!(rows[1].efforts, Some(vec!["high".to_owned()]));
+    }
+
     #[test]
     fn claude_control_lists_the_picker_rows_with_the_efforts_they_take() {
         let stdout = concat!(
@@ -1575,7 +1764,7 @@ mod tests {
                 replaces_declared: false,
             },
         ];
-        let labels: Vec<String> = merge(&declared, &listed)
+        let labels: Vec<String> = merge(&declared, &listed, None)
             .into_iter()
             .map(|model| model.label)
             .collect();
@@ -1595,7 +1784,7 @@ mod tests {
     /// The labels a declared `fable` alias gets from a recorded answer whose picker rows are `rows`.
     fn fable_labels(rows: &str) -> Vec<String> {
         let listed = parse_listing(ListingFormat::ClaudeControl, &recorded_picker_answer(rows));
-        merge(&[choice("fable", "Fable", false, None)], &listed)
+        merge(&[choice("fable", "Fable", false, None)], &listed, None)
             .into_iter()
             .map(|model| model.label)
             .collect()
@@ -1696,7 +1885,7 @@ mod tests {
         ]
         .map(listed_id)
         .to_vec();
-        let models = merge(&declared, &listed);
+        let models = merge(&declared, &listed, None);
         assert_eq!(
             order_of(&models),
             [
@@ -1731,7 +1920,7 @@ mod tests {
         ]
         .map(listed_id)
         .to_vec();
-        let models = merge(&declared, &listed);
+        let models = merge(&declared, &listed, None);
         assert_eq!(
             order_of(&models),
             [
@@ -1763,7 +1952,7 @@ mod tests {
             resolved: None,
             replaces_declared: true,
         }];
-        let models = merge(&declared, &listed);
+        let models = merge(&declared, &listed, None);
         assert_eq!(models[0].label, "GPT-6.2 Sol (listed)");
         assert_eq!(
             models[0].efforts,
@@ -1813,7 +2002,7 @@ mod tests {
             resolved: None,
             replaces_declared: false,
         }];
-        let models = merge(&declared, &not_replacing);
+        let models = merge(&declared, &not_replacing, None);
         assert_eq!(models[0].label, "Sonnet");
         assert_eq!(models[0].efforts, declared_levels);
         // A replacing listing that names no levels for the model leaves the declared levels in place.
@@ -1824,7 +2013,7 @@ mod tests {
             resolved: None,
             replaces_declared: true,
         }];
-        let models = merge(&declared, &no_levels);
+        let models = merge(&declared, &no_levels, None);
         assert_eq!(models[0].efforts, declared_levels);
         // A listing that names other models only leaves the declared model as it is.
         let other = vec![Listed {
@@ -1834,7 +2023,7 @@ mod tests {
             resolved: None,
             replaces_declared: true,
         }];
-        let models = merge(&declared, &other);
+        let models = merge(&declared, &other, None);
         assert_eq!(models[0].label, "Sonnet");
         assert_eq!(models[0].efforts, declared_levels);
     }
@@ -1854,7 +2043,7 @@ mod tests {
             resolved: None,
             replaces_declared: true,
         }];
-        let models = merge(&declared, &listed);
+        let models = merge(&declared, &listed, None);
         assert_eq!(
             models[0].efforts,
             Some(vec!["low".to_owned()]),
@@ -1930,7 +2119,7 @@ mod tests {
                 replaces_declared: false,
             },
         ];
-        let models = merge(&declared, &listed);
+        let models = merge(&declared, &listed, None);
         let shape: Vec<(&str, ModelSource, bool)> = models
             .iter()
             .map(|model| (model.id.as_str(), model.source, model.default))
@@ -2021,7 +2210,7 @@ mod tests {
     #[test]
     fn the_view_carries_the_fetch_time_and_the_latest_failure_beside_the_models() {
         let declared = [choice("sonnet", "Sonnet", true, None)];
-        let nothing = view(&declared, None);
+        let nothing = view(&declared, None, None);
         assert_eq!(nothing.models.len(), 1);
         assert_eq!((nothing.fetched_at_ms, nothing.error), (None, None));
 
@@ -2036,7 +2225,7 @@ mod tests {
             }),
             stamp: None,
         };
-        let shown = view(&declared, Some(&entry));
+        let shown = view(&declared, Some(&entry), None);
         assert_eq!(shown.fetched_at_ms, Some(7));
         assert_eq!(
             shown.error.map(|error| error.code),

@@ -275,6 +275,14 @@ pub struct DiscoverDecl {
     pub stdin: Option<String>,
     /// How the output is read.
     pub format: ListingFormat,
+    /// Whether a listed label `Name (Level)` groups under `Name`, one row with the levels it lists, when `Level` is one of
+    /// the kind's effort levels and the id ends in `-<level>`. The launch then passes the variant id `<id>-<level>` as the
+    /// model and no effort flag. Every other row takes no effort.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_levels: bool,
+    /// The id prefix of the vendor's own models, which the picker shows first in the order listed (the rest follow).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub featured_prefix: Option<String>,
 }
 
 /// Longest `stdin` a model listing may declare; a longer one is a problem with the declaration.
@@ -1191,16 +1199,19 @@ impl KindDecl {
         effort: Option<&str>,
     ) -> Result<Vec<String>, AgentError> {
         let mut args = Vec::new();
+        // A grouped model's level is part of its variant id, so the variant is the model and no effort flag is passed.
+        let variant = self.grouped_variant(model, effort)?;
         if let Some(value) = model {
             let decl = self
                 .model
                 .as_ref()
                 .ok_or_else(|| self.unsupported("model"))?;
             check_option_value("model", value)?;
+            let sent = variant.as_deref().unwrap_or(value);
             args.extend(launch_args(
                 decl.flag.as_deref(),
                 decl.args.as_deref(),
-                value,
+                sent,
             ));
         }
         if let Some(value) = effort {
@@ -1210,13 +1221,37 @@ impl KindDecl {
                 .ok_or_else(|| self.unsupported("effort"))?;
             check_option_value("effort", value)?;
             self.check_effort(decl, model, value)?;
-            args.extend(launch_args(
-                decl.flag.as_deref(),
-                decl.args.as_deref(),
-                value,
-            ));
+            if variant.is_none() {
+                args.extend(launch_args(
+                    decl.flag.as_deref(),
+                    decl.args.as_deref(),
+                    value,
+                ));
+            }
         }
         Ok(args)
+    }
+
+    /// The variant id a grouped model's launch passes for `effort` (`<model>-<effort>`), when the kind's listing groups
+    /// levels and both are named. `None` for any other start.
+    fn grouped_variant(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Option<String>, AgentError> {
+        let grouped = self
+            .model
+            .as_ref()
+            .and_then(|model| model.discover.as_ref())
+            .is_some_and(|discover| discover.group_levels);
+        match (grouped, model, effort) {
+            (true, Some(base), Some(level)) => {
+                let variant = format!("{base}-{level}");
+                check_option_value("model", &variant)?;
+                Ok(Some(variant))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// The `fast` declaration a start with fast mode asked for takes (decision 0165), or None when it is off. A kind with
@@ -1363,6 +1398,20 @@ impl KindDecl {
                         .to_owned(),
                 );
             }
+        }
+        if model
+            .discover
+            .as_ref()
+            .is_some_and(|discover| discover.group_levels)
+            && self
+                .effort
+                .as_ref()
+                .is_none_or(|effort| effort.levels.is_empty())
+        {
+            problems.push(
+                "model.discover.group_levels needs effort.levels, the levels a listed label names"
+                    .to_owned(),
+            );
         }
         let mut seen = std::collections::HashSet::new();
         let mut defaults = 0;
@@ -3356,6 +3405,49 @@ mod tests {
     }
 
     #[test]
+    fn a_grouped_model_launches_its_variant_for_the_picked_level_with_no_effort_flag() {
+        let antigravity = KindDecl::from_json(include_str!("../kinds/antigravity.json"))
+            .expect("antigravity parses");
+        assert_eq!(
+            antigravity
+                .option_args(Some("gemini-4-neon"), Some("xhigh"))
+                .expect("a level of a grouped model passes"),
+            ["--model", "gemini-4-neon-xhigh"]
+        );
+        assert_eq!(
+            antigravity
+                .option_args(Some("gemini-4-neon"), None)
+                .expect("a model without a level passes"),
+            ["--model", "gemini-4-neon"]
+        );
+        let (code, _) = refusal(antigravity.option_args(Some("gemini-4-neon"), Some("ultra")));
+        assert_eq!(code, codes::REQUEST_INVALID_PARAMS);
+
+        let claude = KindDecl::from_json(include_str!("../kinds/claude.json")).expect("parses");
+        assert_eq!(
+            claude
+                .option_args(Some("opus"), Some("high"))
+                .expect("an ungrouped kind keeps its effort flag"),
+            ["--model", "opus", "--effort", "high"]
+        );
+    }
+
+    #[test]
+    fn group_levels_needs_the_effort_levels_it_reads_from_the_labels() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(include_str!("../kinds/antigravity.json")).expect("json");
+        value.as_object_mut().expect("an object").remove("effort");
+        let decl = KindDecl::from_json(&value.to_string()).expect("parses");
+        assert!(
+            decl.problems()
+                .iter()
+                .any(|problem| problem.contains("group_levels")),
+            "{:?}",
+            decl.problems()
+        );
+    }
+
+    #[test]
     fn the_built_in_kinds_list_models_only_where_their_vendor_has_a_listing() {
         let claude =
             KindDecl::from_json(include_str!("../kinds/claude.json")).expect("claude parses");
@@ -3527,12 +3619,13 @@ mod tests {
             .map(|level| level.id.as_str())
             .collect();
         assert_eq!(levels, ["low", "medium", "high", "xhigh", "max"]);
+        // No kind default: a grouped model preselects its own first listed level (the picker's fallback).
         assert_eq!(
             antigravity
                 .effort
                 .as_ref()
                 .and_then(|effort| effort.default.as_deref()),
-            Some("high")
+            None
         );
 
         let gentle = KindDecl::from_json(include_str!("../kinds/gentle-shell.json"))
