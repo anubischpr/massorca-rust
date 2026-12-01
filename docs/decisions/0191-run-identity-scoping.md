@@ -163,16 +163,20 @@ Named gaps, each a follow-up row:
   run. The guard now reads an unstarted task where its team runs it, and the `project` of `task.list`, `team.board`
   and `team.project_show` as the named team's project (D4). Both stay scoped: another team's task or project, or one
   linked to a project outside the run's scope, is refused.
-- G-d What a run's lists show. With no place named, these reads return the same as for the owner:
+- G-d (part 1 fixed, part 2 open) What a run's lists show. With no place named, these reads return the same as for the owner:
   `agent.list` every session of every project, `workspace.list` every workspace with the unregistered worktrees,
   `project.list` every listed project, `task.list` the tasks of the team named, any team, `team.board` and
   `team.project_list` without `--project` the Board and projects of the team named with `--team`, any team,
   `team.show` any team,
   `secret.status` the vault's protection, state and count, and `secret.list` the names (never values) in the scope
-  named, any scope. `secret.requests` alone is narrowed: a run sees its own requests, never a value. So `agent.list`,
-  `workspace.list`, `project.list`, `task.list`, `team.board`, `team.project_list` and `team.show` show a run items
-  outside its scope; they are not
-  filtered, and this is a known gap. The follow-up after the next one filters each list by the run's scope.
+  named, any scope. `secret.requests` alone is narrowed: a run sees its own requests, never a value. Part 1 (fixed): a run's
+  `agent.list` and `agent.watch` (sessions), `workspace.list` (with its unregistered worktrees) and `project.list` keep
+  only what its scope permits, by `RunIdentity::permits`, the guard's own predicate. In a project, that is the project's
+  sessions, workspaces, unregistered worktrees and the project itself. In a conversation or team folder, it is its own
+  workspace's sessions and workspace, and no project or unregistered worktree: the guard refuses that run every
+  project read, so the list does not show what it cannot open. The owner and devices are unchanged. Part 2 (open):
+  `task.list`, `team.board`, `team.project_list` and `team.show` still show a run items outside its scope; they follow
+  the Board PR that edits the Teams files, and are left out of this change.
 - G-b (fixed, 2026-11-30) `agent.start --env` names were not checked for a run. The rule is in D6: no home,
   credential, vendor endpoint, config or `MASSORCA_*` name, derived from the vault's refused names, a fixed set of
   prefixes, suffixes and names, and every variable the declared kinds name. It is deliberately broad: a run asks the
