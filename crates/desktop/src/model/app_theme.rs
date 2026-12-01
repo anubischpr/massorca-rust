@@ -1,11 +1,15 @@
-//! The app theme that `appearance.theme` asks for: its choices, their words and labels, and what
-//! "system" shows. Free of GPUI, so the rules test without a window.
+//! The app theme that `appearance.theme` asks for: its choices, their words and labels, what
+//! "system" shows, and the terminal colours `terminal.theme` gives it. Free of GPUI, so the rules
+//! test without a window.
 
 use massorca_protocol::methods::config::ConfigValue;
-use massorca_ui::Appearance;
+use massorca_ui::{Appearance, Theme};
 
 /// The service setting the rail toggle and the Settings theme row write.
 pub const APPEARANCE_THEME_KEY: &str = "appearance.theme";
+
+/// The service setting that picks the terminal colours; `system` follows the app's appearance.
+pub const TERMINAL_THEME_KEY: &str = "terminal.theme";
 
 /// The choices of `appearance.theme`, in the order the Settings row shows them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,9 +77,18 @@ impl ThemeChoice {
     }
 }
 
+/// The app theme `appearance` shows with the terminal colours `terminal` names. Only `palette.terminal`
+/// differs from the appearance's own theme; `system` names that appearance's terminal colours.
+pub fn theme_with_terminal(appearance: Appearance, terminal: ThemeChoice) -> Theme {
+    let mut theme = Theme::new(appearance);
+    theme.palette.terminal = Theme::new(terminal.resolve(appearance)).palette.terminal;
+    theme
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use massorca_ui::tokens::Palette;
 
     fn stored(word: &str) -> ConfigValue {
         ConfigValue {
@@ -149,5 +162,46 @@ mod tests {
             ThemeChoice::other_than(Appearance::Light),
             ThemeChoice::Dark
         );
+    }
+
+    #[test]
+    fn a_terminal_choice_paints_its_own_colours_in_either_appearance() {
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let dark = theme_with_terminal(appearance, ThemeChoice::Dark);
+            assert_eq!(
+                dark.palette.terminal,
+                Palette::DARK.terminal,
+                "dark in {appearance:?}"
+            );
+            let light = theme_with_terminal(appearance, ThemeChoice::Light);
+            assert_eq!(
+                light.palette.terminal,
+                Palette::LIGHT.terminal,
+                "light in {appearance:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn system_keeps_the_appearances_own_terminal_colours() {
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let themed = theme_with_terminal(appearance, ThemeChoice::System);
+            assert_eq!(themed, Theme::new(appearance), "{appearance:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_terminal_colours_differ_from_the_appearance_theme() {
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let base = Theme::new(appearance);
+            for choice in ThemeChoice::ALL {
+                let themed = theme_with_terminal(appearance, choice);
+                let mut rest = themed.palette;
+                rest.terminal = base.palette.terminal;
+                assert_eq!(rest, base.palette, "{choice:?} in {appearance:?}");
+                assert_eq!(themed.appearance, appearance);
+                assert_eq!(themed.shadows, base.shadows);
+            }
+        }
     }
 }
