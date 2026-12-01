@@ -33,7 +33,9 @@ pub fn check_min_host(bytes: &[u8], host: &Version) -> Result<(), Error> {
     let Ok(required) = VersionReq::parse(&massorca) else {
         return Ok(());
     };
-    if required.matches(host) {
+    // semver refuses a pre-release such as 0.1.0-dev for >=0.1.0, so match the build's release line.
+    let release = Version::new(host.major, host.minor, host.patch);
+    if required.matches(&release) {
         return Ok(());
     }
     Err(Error::MinHostNotMet {

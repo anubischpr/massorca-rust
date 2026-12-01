@@ -114,3 +114,15 @@ fn bytes_that_are_not_json_fall_through_to_the_strict_parse() {
     let error = parse(b"{ not json").expect_err("not JSON");
     assert!(matches!(error, Error::InvalidManifest(_)), "{error:?}");
 }
+
+#[test]
+fn a_pre_release_build_meets_the_requirements_of_its_release_line() {
+    check_min_host(&bytes(&base(">=0.1.0")), &version("0.1.0-dev")).expect("a dev build of 0.1.0");
+    check_min_host(&bytes(&base(">=0.1.0")), &version("0.2.0-rc.1")).expect("a candidate of 0.2.0");
+    let refusal = check_min_host(&bytes(&base(">=0.3.0")), &version("0.2.0-rc.1"))
+        .expect_err("0.2.0 is below 0.3.0");
+    assert_eq!(
+        refusal.to_string(),
+        "this package needs MassOrca >=0.3.0; this host runs 0.2.0-rc.1"
+    );
+}
