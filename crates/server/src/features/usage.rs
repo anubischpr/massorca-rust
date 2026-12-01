@@ -38,6 +38,7 @@ mod codex_api;
 #[cfg(test)]
 mod fake_endpoint;
 mod host;
+mod nan_api;
 mod official;
 mod recovery;
 
@@ -580,7 +581,8 @@ async fn accounts(state: &AppState) -> Result<Vec<AgentAccountRow>, ErrorBody> {
         .collect();
     // The host rows, listed where their agent is found on this host (decision 0158).
     let profile_dir = state.profile.dir().to_path_buf();
-    let hosted = tokio::task::spawn_blocking(move || host::rows(&profile_dir))
+    let agents = state.agents.clone();
+    let hosted = tokio::task::spawn_blocking(move || host::rows(&agents, &profile_dir))
         .await
         .unwrap_or_default();
     rows.extend(hosted);
@@ -665,13 +667,14 @@ fn start_host_fetch(
 ) {
     state.usage.begin_fetch(row);
     let profile_dir = state.profile.dir().to_path_buf();
+    let agents = state.agents.clone();
     let work = state.activity.enter();
     let state = Arc::clone(state);
     let row = row.clone();
     tokio::spawn(async move {
         let read = tokio::task::spawn_blocking(move || {
             let _work = work;
-            host::read(reader, &profile_dir)
+            host::read(reader, &agents, &profile_dir)
         })
         .await
         .unwrap_or(host::HostRead::Failed("the usage read did not finish"));

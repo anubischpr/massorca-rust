@@ -124,7 +124,7 @@ fn number(value: Option<&Value>) -> Option<f64> {
 }
 
 /// A reset time: an epoch number, a number in a string, or an ISO time.
-fn reset_time(value: &Value) -> Option<i64> {
+pub(super) fn reset_time(value: &Value) -> Option<i64> {
     match value {
         Value::Number(number) => official::epoch_ms(number.as_f64()?),
         Value::String(text) => {

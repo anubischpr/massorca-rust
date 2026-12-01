@@ -1,0 +1,223 @@
+//! Gentle Shell's read against a fake loopback gateway, with a fake key source: no test reads the real home or the real
+//! environment, and none reaches the real gateway. The override is one global for `gentle-shell`, so these tests take
+//! a lock.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::Path;
+
+use massorca_core_agents::usual_key::KeySource;
+use massorca_core_agents::vendor_endpoint::test_hooks;
+use massorca_core_agents::{Agents, built_ins};
+use massorca_protocol::methods::usage::{UsageSource, WindowKind};
+use serde_json::{Value, json};
+
+use super::super::fake_endpoint::{Fake, reply};
+use super::super::host::{self, Ctx, HostRead, gateway_lock};
+use super::super::{Outcome, Reading};
+use super::{BAD_COUNT, read};
+
+const KEY: &str = "fake-nan-key-5d2a";
+
+/// A fake gateway answering `body` as JSON.
+fn fake_json(body: &Value) -> Fake {
+    Fake::serve(reply("200 OK", "", body.to_string().as_bytes()))
+}
+
+/// A key source holding only `NAN_API_KEY`, or nothing.
+fn keys(key: Option<&'static str>) -> KeySource {
+    let vars: HashMap<&'static str, OsString> = key
+        .map(|key| ("NAN_API_KEY", OsString::from(key)))
+        .into_iter()
+        .collect();
+    KeySource::new(move |name| vars.get(name).cloned(), None)
+}
+
+/// A reader's context for Gentle Shell over `agents`, with the key source `keys` and no key refused yet.
+fn ctx(agents: &Agents, profile: &Path, keys: KeySource) -> Ctx {
+    Ctx {
+        decl: built_ins()
+            .into_iter()
+            .find(|decl| decl.id == "gentle-shell")
+            .expect("the gentle-shell declaration"),
+        program: None,
+        profile_dir: profile.to_path_buf(),
+        agents: agents.clone(),
+        keys,
+    }
+}
+
+/// Reads once from `fake` with `KEY`.
+fn read_from(fake: &Fake) -> HostRead {
+    let profile = tempfile::tempdir().expect("a temporary folder");
+    let agents = host::test_agents(profile.path());
+    let _gateway = test_hooks::override_origin("gentle-shell", &fake.origin);
+    read(&ctx(&agents, profile.path(), keys(Some(KEY))))
+}
+
+fn reading(read: HostRead) -> Reading {
+    match read {
+        HostRead::Reading(reading) => reading,
+        other => panic!("a reading, got {}", name(&other)),
+    }
+}
+
+fn name(read: &HostRead) -> String {
+    match read {
+        HostRead::NotConfigured => "not configured".to_owned(),
+        HostRead::Reading(_) => "a reading".to_owned(),
+        HostRead::UpdateRequired => "update required".to_owned(),
+        HostRead::Failed(reason) => format!("failed: {reason}"),
+        HostRead::SignedOut => "signed out".to_owned(),
+        HostRead::Absent => "absent".to_owned(),
+    }
+}
+
+#[test]
+fn metered_models_read_as_monthly_windows_most_used_first_and_unclamped() {
+    let _lock = gateway_lock();
+    let fake = fake_json(&json!({
+        "periodEnd": "2026-12-01T00:00:00Z",
+        "models": [
+            { "model": "fake-small", "cap": 1000, "tokensUsed": 300 },
+            { "model": "fake-large", "fullCap": 1000, "cap": 10, "tokensUsed": 1200,
+              "periodEnd": 1_796_000_000 },
+            { "model": "fake-unmetered", "tokensUsed": 5 },
+        ],
+    }));
+    let reading = reading(read_from(&fake));
+    assert_eq!(reading.source, UsageSource::OfficialApi);
+    let [large, small] = &reading.windows[..] else {
+        panic!("two windows: {:?}", reading.windows);
+    };
+    assert_eq!(large.name.as_deref(), Some("fake-large"));
+    assert_eq!(large.window, WindowKind::Monthly);
+    assert_eq!(large.window_minutes, Some(43_200));
+    assert_eq!(large.used_percent, Some(120.0), "fullCap wins over cap");
+    assert!(large.limited);
+    assert_eq!(large.resets_at_ms, Some(1_796_000_000_000));
+    assert_eq!(small.name.as_deref(), Some("fake-small"));
+    assert_eq!(
+        small.used_percent,
+        Some(30.0),
+        "cap when there is no fullCap"
+    );
+    assert!(!small.limited);
+    assert_eq!(
+        small.resets_at_ms,
+        Some(
+            "2026-12-01T00:00:00Z"
+                .parse::<jiff::Timestamp>()
+                .unwrap()
+                .as_millisecond()
+        ),
+        "the answer's period end"
+    );
+    let heads = fake.heads();
+    assert_eq!(heads.len(), 1);
+    let head = heads[0].to_ascii_lowercase();
+    assert!(
+        head.starts_with("get /api/usage/quota http/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.contains(&format!("authorization: bearer {KEY}")),
+        "{head}"
+    );
+    assert!(head.contains("accept: application/json"), "{head}");
+}
+
+#[test]
+fn entries_without_a_model_or_an_allowance_are_skipped() {
+    let _lock = gateway_lock();
+    let fake = fake_json(&json!({ "models": [
+        { "model": "", "fullCap": 100, "tokensUsed": 50 },
+        { "model": 7, "fullCap": 100, "tokensUsed": 50 },
+        { "fullCap": 100, "tokensUsed": 50 },
+        { "model": "fake-zero", "fullCap": 0, "cap": -5, "tokensUsed": 50 },
+        { "model": "fake-text", "fullCap": "100", "tokensUsed": 50 },
+        "not an entry",
+        { "model": "fake-kept", "cap": 200, "tokensUsed": 50 },
+    ] }));
+    let reading = reading(read_from(&fake));
+    assert_eq!(reading.windows.len(), 1);
+    assert_eq!(reading.windows[0].name.as_deref(), Some("fake-kept"));
+    assert_eq!(reading.windows[0].used_percent, Some(25.0));
+}
+
+#[test]
+fn an_answer_with_no_metered_entry_is_not_reported_and_no_error() {
+    let _lock = gateway_lock();
+    let fake = fake_json(&json!({ "models": [
+        { "model": "fake-free", "tokensUsed": 50 },
+        { "model": "fake-unlimited", "cap": null, "tokensUsed": 50 },
+    ] }));
+    let read = read_from(&fake);
+    assert!(matches!(read, HostRead::NotConfigured), "{}", name(&read));
+    assert!(matches!(host::outcome(read), Outcome::Read(None)));
+    let empty = fake_json(&json!({ "models": [] }));
+    assert!(matches!(read_from(&empty), HostRead::NotConfigured));
+}
+
+#[test]
+fn one_unusable_token_count_fails_the_whole_read() {
+    let _lock = gateway_lock();
+    for bad in [json!(-1), json!("12"), json!(null), json!({})] {
+        let fake = fake_json(&json!({ "models": [
+            { "model": "fake-good", "fullCap": 100, "tokensUsed": 10 },
+            { "model": "fake-bad", "fullCap": 100, "tokensUsed": bad },
+        ] }));
+        let read = read_from(&fake);
+        assert!(
+            matches!(read, HostRead::Failed(reason) if reason == BAD_COUNT),
+            "{bad}: {}",
+            name(&read)
+        );
+    }
+    let missing = fake_json(&json!({ "models": [{ "model": "fake-bad", "cap": 100 }] }));
+    assert!(matches!(read_from(&missing), HostRead::Failed(reason) if reason == BAD_COUNT));
+}
+
+#[test]
+fn a_redirect_is_never_followed() {
+    let _lock = gateway_lock();
+    let elsewhere = Fake::serve(reply("200 OK", "", br#"{"models":[]}"#));
+    let fake = Fake::serve(reply(
+        "302 Found",
+        &format!("Location: {}/stolen\r\n", elsewhere.origin),
+        b"",
+    ));
+    let read = read_from(&fake);
+    assert!(
+        matches!(read, HostRead::Failed(reason) if reason.contains("redirect")),
+        "{}",
+        name(&read)
+    );
+    assert!(
+        elsewhere.heads().is_empty(),
+        "the redirect was not followed"
+    );
+}
+
+#[test]
+fn with_no_key_nothing_is_sent_and_the_row_is_not_reported() {
+    let _lock = gateway_lock();
+    let fake = fake_json(&json!({ "models": [] }));
+    let profile = tempfile::tempdir().unwrap();
+    let agents = host::test_agents(profile.path());
+    let _gateway = test_hooks::override_origin("gentle-shell", &fake.origin);
+    let read = read(&ctx(&agents, profile.path(), keys(None)));
+    assert!(matches!(read, HostRead::NotConfigured), "{}", name(&read));
+    assert!(fake.heads().is_empty(), "no request without a key");
+}
+
+/// With no fake origin a test build has nowhere to send the key: nothing is read, not even the key source.
+#[test]
+fn without_a_fake_origin_nothing_is_read_or_sent() {
+    let _lock = gateway_lock();
+    let profile = tempfile::tempdir().unwrap();
+    let agents = host::test_agents(profile.path());
+    let untouched = KeySource::new(|_| panic!("the key source is not read"), None);
+    let read = read(&ctx(&agents, profile.path(), untouched));
+    assert!(matches!(read, HostRead::NotConfigured), "{}", name(&read));
+}
