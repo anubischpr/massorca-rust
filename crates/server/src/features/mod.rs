@@ -23,6 +23,7 @@ mod glab_login;
 mod host;
 mod hosted_review;
 mod hosted_services;
+mod marketplace_audit;
 mod orchestration;
 mod port_urls;
 mod projects;
@@ -109,6 +110,10 @@ const FEATURES: &[(Register, Descriptors)] = &[
     (
         hosted_services::register,
         hosted_services::commands::descriptors,
+    ),
+    (
+        marketplace_audit::register,
+        marketplace_audit::commands::descriptors,
     ),
     (git::register, git::commands::descriptors),
     (
