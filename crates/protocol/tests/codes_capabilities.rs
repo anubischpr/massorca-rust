@@ -214,6 +214,7 @@ const ERROR_CODES: &[(&str, &str)] = &[
     ),
     (codes::AUTOMATION_ZONE_INVALID, "automation.zone_invalid"),
     (codes::EXTENSION_PREFIX, "extension."),
+    (codes::HISTORY_NOT_FOUND, "history.not_found"),
 ];
 
 #[test]
@@ -242,6 +243,7 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::GIT_REBASE_BASE, "git-rebase-base/1");
     assert_eq!(capabilities::HOSTED_REVIEW, "hosted-review/1");
     assert_eq!(capabilities::HOSTED_REVIEW_STATUS, "hosted-review-status/1");
+    assert_eq!(capabilities::HOSTED_REVIEW_PACING, "hosted-review-pacing/1");
     assert_eq!(capabilities::EVENTS, "events/1");
     assert_eq!(capabilities::CONFIG, "config/1");
     assert_eq!(capabilities::TERMINALS, "terminals/1");
@@ -263,6 +265,10 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::AGENT_CHAT, "agent-chat/1");
     assert_eq!(capabilities::AGENT_IMPORT_DETECT, "agent-import-detect/1");
     assert_eq!(capabilities::AGENT_FORK, "agent-fork/1");
+    assert_eq!(
+        capabilities::AGENT_DELEGATE_OPTIONS,
+        "agent-delegate-options/1"
+    );
     assert_eq!(capabilities::AGENT_MODELS, "agent-models/1");
     assert_eq!(capabilities::AGENT_TITLE, "agent-title/1");
     assert_eq!(capabilities::TEAMS, "teams/1");
@@ -271,4 +277,5 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::TEAM_ROOM_ROUTING, "team-room/4");
     assert_eq!(capabilities::AUTOMATIONS, "automations/1");
     assert_eq!(capabilities::USAGE, "usage/1");
+    assert_eq!(capabilities::HISTORY, "history/1");
 }

@@ -6,7 +6,7 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use crate::location::{Refusal, check_location};
+use crate::location::{Refusal, check_location, strip_verbatim};
 use crate::pinned_dir::PinnedDir;
 
 /// Why an open did not happen: a refusal, or a failure to read the disk.
@@ -126,6 +126,37 @@ impl ContainedRoot {
         forbidden: &[PathBuf],
         located: &Located,
     ) -> Result<PinnedDir, Containment> {
+        self.open_dir_confirmed(forbidden, located)
+            .map(|(pinned, _)| pinned)
+    }
+
+    /// Opens the directory `spelled` names only where that path is: the resolved location and the opened handle's must
+    /// both be the root joined with `spelled`, so a folder swapped for a link or junction, even to another folder
+    /// inside the root, is refused as `Outside` (decision 0185). `None` when nothing exists there.
+    pub fn open_dir_in_place(&self, spelled: &str) -> Result<Option<PinnedDir>, Containment> {
+        let expected = spelled
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .fold(self.canonical.clone(), |path, part| path.join(part));
+        let Some(located) = self.locate(spelled)? else {
+            return Ok(None);
+        };
+        let in_place = |location: &Path| strip_verbatim(location) == strip_verbatim(&expected);
+        if !in_place(&located.location) {
+            return Err(Refusal::Outside.into());
+        }
+        let (pinned, confirmed) = self.open_dir_confirmed(&[], &located)?;
+        if !in_place(&confirmed) {
+            return Err(Refusal::Outside.into());
+        }
+        Ok(Some(pinned))
+    }
+
+    fn open_dir_confirmed(
+        &self,
+        forbidden: &[PathBuf],
+        located: &Located,
+    ) -> Result<(PinnedDir, PathBuf), Containment> {
         check_location(&self.canonical, forbidden, &located.location)?;
         self.check_git_dir(&located.location)?;
         if !fs::metadata(&located.location)?.is_dir() {
@@ -143,7 +174,7 @@ impl ContainedRoot {
             &located.joined,
         )?;
         self.check_git_dir(&confirmed)?;
-        Ok(pinned)
+        Ok((pinned, confirmed))
     }
 
     /// Whether `location`, or a folder between it and the root, the root included, is a git directory by git's own test
@@ -348,6 +379,77 @@ mod tests {
         let bare_root = ContainedRoot::new(&bare).expect("root");
         let head = bare_root.locate("HEAD").expect("locate").expect("exists");
         assert!(bare_root.inside_git_dir(head.location()));
+    }
+
+    #[test]
+    fn a_capped_listing_stops_at_its_cap_and_says_more_remain() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for index in 0..5 {
+            std::fs::write(dir.path().join(format!("f{index}")), "x").expect("write");
+        }
+        let root = ContainedRoot::new(dir.path()).expect("root");
+        let top = root.locate("").expect("locate").expect("exists");
+        let pinned = root.open_dir(&[], &top).expect("open dir");
+
+        let capped = pinned.items_up_to(2).expect("items");
+        assert_eq!(capped.items.len(), 2);
+        assert!(capped.more);
+        let whole = pinned.items_up_to(5).expect("items");
+        assert_eq!(whole.items.len(), 5);
+        assert!(!whole.more);
+        let none = pinned.items_up_to(0).expect("items");
+        assert!(none.items.is_empty());
+        assert!(none.more);
+        assert_eq!(pinned.items().expect("items").len(), 5);
+    }
+
+    /// Makes `link` a link to the directory `target`: a symlink on Unix, a junction on Windows.
+    fn link_dir(target: &std::path::Path, link: &std::path::Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("link");
+        #[cfg(windows)]
+        junction(target, link);
+    }
+
+    #[test]
+    fn a_folder_opens_in_place_only_where_its_path_is_not_through_a_link_inside() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("create dir");
+        let alias = dir.path().join("alias");
+        link_dir(&real, &alias);
+        let root = ContainedRoot::new(dir.path())
+            .expect("root")
+            .refusing_git_dirs();
+
+        let through_link = root.open_dir_in_place("alias");
+        let followed = root
+            .locate("alias")
+            .expect("locate")
+            .map(|located| root.open_dir(&[], &located).is_ok());
+        let top = root.locate("").expect("locate").expect("exists");
+        let listed = root.open_dir(&[], &top).expect("open dir");
+        let items = listed.items().expect("items");
+        let details = |name: &str| {
+            let item = items.iter().find(|item| item.name == name).expect("listed");
+            listed.describe(item).expect("details")
+        };
+        let (real_details, alias_details) = (details("real"), details("alias"));
+        #[cfg(windows)]
+        std::fs::remove_dir(&alias).expect("remove the junction, not its target");
+
+        assert!(matches!(
+            through_link,
+            Err(Containment::Refused(Refusal::Outside))
+        ));
+        // `open_dir` alone follows a link that stays inside; only the in-place open refuses it.
+        assert_eq!(followed, Some(true));
+        assert!(root.open_dir_in_place("real").expect("open").is_some());
+        assert!(root.open_dir_in_place("missing").expect("open").is_none());
+        assert_eq!(real_details.kind, EntryKind::Dir);
+        assert!(!real_details.reparse_point);
+        assert_eq!(alias_details.kind, EntryKind::Symlink);
+        assert_eq!(alias_details.reparse_point, cfg!(windows));
     }
 
     #[cfg(unix)]

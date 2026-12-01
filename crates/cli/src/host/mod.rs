@@ -7,6 +7,7 @@ pub mod memory;
 pub mod ports;
 pub mod records;
 pub mod route;
+pub mod saved_forward;
 pub mod self_test;
 pub mod ssh_info;
 pub mod ssh_terminal_prompt;
@@ -45,6 +46,7 @@ pub fn command_path(command: &HostCommand) -> &'static str {
         HostCommand::Memory => "host memory",
         HostCommand::Ports => "host ports",
         HostCommand::Forward(_) => "host forward",
+        HostCommand::SavedForward(_) => "host saved-forward",
     }
 }
 
@@ -72,6 +74,7 @@ pub async fn execute(
         HostCommand::AddSsh(args) => add_ssh::execute(profile, &args, output).await,
         HostCommand::Update(args) => update::execute(profile, &args, output).await,
         HostCommand::Route(args) => route::execute(profile, &args, output),
+        HostCommand::SavedForward(args) => saved_forward::execute(profile, &args, output).await,
         HostCommand::SshInfo(_) => Err(CliError::new(
             "internal",
             "host ssh-info names this computer's ssh program; it does not run on the hosts list",

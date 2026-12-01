@@ -1016,6 +1016,25 @@ mod tests {
     }
 
     #[test]
+    fn gentle_shell_gets_the_text_on_its_own_flag_before_the_resume_separator() {
+        let mut fixture = Fixture::new(built_in("gentle-shell"));
+        fixture.instructions = Some("be brief".to_owned());
+        let first = fixture.first(Some("go"));
+        assert_eq!(first.args, ["--append-system-prompt", "be brief", "go"]);
+        let resumed = fixture.plan(Run::Resume { agent_ref: "abc" }).unwrap();
+        assert_eq!(
+            resumed.args,
+            [
+                "--append-system-prompt",
+                "be brief",
+                "--",
+                "--session",
+                "abc"
+            ]
+        );
+    }
+
+    #[test]
     fn every_run_asks_its_terminal_for_the_git_credential_guard() {
         let plan = Fixture::new(fake(json!({ "mode": "argv" }))).first(None);
         assert_eq!(plan.env[CREDENTIAL_GUARD_ENV].as_str(), CREDENTIAL_GUARD_ON);

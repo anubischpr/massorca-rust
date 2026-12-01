@@ -7,6 +7,8 @@ mod access_token;
 pub mod account_check;
 pub mod account_credential;
 pub mod accounts;
+pub mod antigravity_identity;
+pub mod antigravity_usage;
 mod attachments;
 pub mod catalog;
 pub mod chat;
@@ -16,10 +18,12 @@ pub mod electron_import;
 pub mod event;
 pub mod fast_mode;
 mod folder_trust;
+pub mod history;
 pub mod instructions;
 pub mod kind;
 pub mod kind_settings;
 pub mod launch;
+mod log_files;
 mod model_catalog;
 mod modes;
 pub mod oneshot;
@@ -32,6 +36,7 @@ pub mod provided_env;
 pub mod resolve;
 pub mod resume_state;
 mod run_notes;
+pub mod run_scope;
 mod session_options;
 pub mod sessions;
 pub mod sign_in;
@@ -52,6 +57,7 @@ pub use packages::{BuiltInPackages, KindPackages, PackageKind, PackageState, use
 pub use provided_env::{EnvProvider, PROVIDER_TIMEOUT, ProvidedEnv, ProviderError, SecretGrant};
 pub use resolve::{SearchEnv, VendorSearch};
 pub use resume_state::VendorEnv;
+pub use run_scope::RunIdentity;
 pub use sessions::{
     AgentError, Agents, AgentsConfig, ArchivedOutput, Change, ChatOpened, DELEGATION_DEPTH_DEFAULT,
     DELEGATION_DEPTH_MAX, DELEGATION_DEPTH_MIN, DELEGATION_DEPTH_SETTING, Listener, MergeResult,

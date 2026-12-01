@@ -8,13 +8,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use massorca_protocol::methods::git::remotes::Provider;
 use massorca_protocol::methods::hosted_review::{
-    HostedReview, HostedReviewChecks, HostedReviewState,
+    HostedReview, HostedReviewBucket, HostedReviewChecks, HostedReviewState,
 };
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::command::{Run, run};
 use crate::error::ReviewError;
+use crate::pacing::parse_rate_limit;
 use crate::provider::{CreateRequest, ReviewProvider, Target};
 
 /// `gh pr list --json` fields: one request covers the state, title, URL and every check of each pull request.
@@ -32,6 +33,25 @@ pub(crate) struct GitHub {
 impl GitHub {
     pub(crate) fn new(program: PathBuf) -> Self {
         Self { program }
+    }
+
+    /// The request budget of the host's `gh` identity: `gh api rate_limit`, which GitHub does not count against any
+    /// budget. It runs in the neutral temporary folder, never a workspace.
+    pub(crate) fn rate_limit(&self) -> Result<Vec<HostedReviewBucket>, ReviewError> {
+        let run = run(
+            &self.program,
+            &std::env::temp_dir(),
+            &["api", "rate_limit"],
+            LOOKUP_TIMEOUT,
+        )?;
+        if !run.succeeded() {
+            return Err(if is_unauthenticated(&run) {
+                ReviewError::NotAuthenticated
+            } else {
+                ReviewError::Unavailable("the provider refused the budget request".to_owned())
+            });
+        }
+        parse_rate_limit(&run.stdout).ok_or_else(unreadable)
     }
 }
 
@@ -219,9 +239,12 @@ fn created_url(stdout: &str) -> Option<(u64, String)> {
     })
 }
 
-/// A failed lookup: no sign in means the host must log in; anything else is an unavailable answer.
+/// A failed lookup: a rate-limit refusal pauses lookups, no sign in means the host must log in, and anything else is an
+/// unavailable answer.
 fn refusal(run: &Run) -> ReviewError {
-    if is_unauthenticated(run) {
+    if is_rate_limited(run) {
+        ReviewError::RateLimited
+    } else if is_unauthenticated(run) {
         ReviewError::NotAuthenticated
     } else {
         ReviewError::Unavailable("the provider refused the lookup".to_owned())
@@ -236,6 +259,13 @@ fn create_refusal(run: &Run) -> ReviewError {
     } else {
         ReviewError::CreateFailed
     }
+}
+
+/// GitHub's primary and secondary rate-limit refusals, as `gh` prints them (`API rate limit exceeded`, `secondary rate
+/// limit`, an HTTP 429).
+fn is_rate_limited(run: &Run) -> bool {
+    let text = format!("{}\n{}", run.stderr, run.stdout).to_lowercase();
+    text.contains("rate limit") || text.contains("http 429")
 }
 
 /// The phrases `gh` prints when no login exists, plus its authentication exit code.

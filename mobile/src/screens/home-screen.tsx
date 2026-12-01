@@ -3,7 +3,7 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useCallback, useEffect, useState } from 'react';
 import { RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
 
-import type { HostSummary } from '../binding/types';
+import type { HostSummary, MassOrcaBinding } from '../binding/types';
 import { useBinding } from '../binding/binding-context';
 import { ActionButton } from '../components/action-button';
 import { Overline } from '../components/overline';
@@ -22,14 +22,24 @@ export function HomeScreen({ navigation }: Props) {
   const binding = useBinding();
   const store = useHostStore();
   const palette = usePalette();
-  const [hosts, setHosts] = useState<readonly HostSummary[]>(() => binding.hosts());
+  const [hosts, setHosts] = useState<readonly HostSummary[]>(() => readPairedHosts(binding));
   const [refreshing, setRefreshing] = useState(false);
 
   // Pairing happens on another screen, so the host list is read again each time Home comes back.
   useFocusEffect(
     useCallback(() => {
-      setHosts(binding.hosts());
+      setHosts(readPairedHosts(binding));
     }, [binding]),
+  );
+
+  // A host saved while Home stays focused only reaches the store; an unchanged list keeps its identity, so ensure does not rerun.
+  useEffect(
+    () =>
+      store.subscribe(() => {
+        const next = readPairedHosts(binding);
+        setHosts((current) => (hostsText(current) === hostsText(next) ? current : next));
+      }),
+    [binding, store],
   );
 
   useEffect(() => {
@@ -78,6 +88,18 @@ export function HomeScreen({ navigation }: Props) {
       ))}
     </ScrollView>
   );
+}
+
+/** Every read of the paired hosts; logs only the count, for the CI failure dump (no names, keys or pins). */
+function readPairedHosts(binding: MassOrcaBinding): readonly HostSummary[] {
+  const hosts = binding.hosts();
+  console.info(`massorca.home hosts=${hosts.length}`);
+  return hosts;
+}
+
+/** The hosts as text, so two reads of the same list compare equal (pairedAtMs is a bigint). */
+function hostsText(hosts: readonly HostSummary[]): string {
+  return JSON.stringify(hosts, (_key, value: unknown) => (typeof value === 'bigint' ? value.toString() : value));
 }
 
 const styles = StyleSheet.create({

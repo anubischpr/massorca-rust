@@ -107,9 +107,19 @@ fn bundled_name_args() -> Value {
 }
 
 /// The agent ids a placement accepts; the same ids pv96 uses.
-const PLACEMENT_AGENTS: [&str; 11] = [
-    "codex", "claude", "cursor", "gemini", "droid", "continue", "trae", "grok", "aug", "muse",
+const PLACEMENT_AGENTS: [&str; 12] = [
+    "codex",
+    "claude",
+    "cursor",
+    "gemini",
+    "droid",
+    "continue",
+    "trae",
+    "grok",
+    "aug",
+    "muse",
     "zcode",
+    "antigravity",
 ];
 
 /// The scopes a placement accepts; `global` is the default when `scope` is absent.
@@ -162,4 +172,18 @@ fn discover_args() -> Value {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use massorca_core_extensions::skills::PlacementAgent;
+
+    use super::*;
+
+    #[test]
+    fn the_schema_lists_every_placement_agent_antigravity_included() {
+        let ids: Vec<&str> = PlacementAgent::ALL.iter().map(|agent| agent.id()).collect();
+        assert_eq!(PLACEMENT_AGENTS.as_slice(), ids.as_slice());
+        assert!(PLACEMENT_AGENTS.contains(&"antigravity"));
+    }
 }

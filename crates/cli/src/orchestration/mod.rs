@@ -30,7 +30,7 @@ use crate::target::Target;
 pub const TERMINAL_ENV: &str = "MASSORCA_TERMINAL_ID";
 
 /// What the retired coordinator commands print instead of acting.
-pub const RETIRED_MESSAGE: &str = "this command is retired and does nothing; load the current orchestration skill and drive the run with `massorca orchestration run-create`, `task-create` and `task-update`";
+pub const RETIRED_MESSAGE: &str = "this command is retired and does nothing; the orchestration skill is now the section Starting a child session of the massorca skill: load it and drive the run with `massorca orchestration run-create`, `task-create` and `task-update`";
 
 #[derive(Debug, Subcommand)]
 pub enum OrchestrationCommand {
@@ -196,8 +196,19 @@ pub fn terminal_for(
 ) -> Option<String> {
     let terminal = terminal.filter(|id| !id.trim().is_empty())?;
     let same_profile = terminal_profile.as_deref() == Some(target.profile.name());
-    let same_home = terminal_home.is_none_or(|home| Path::new(&home) == target.profile.home());
+    let same_home =
+        terminal_home.is_none_or(|home| same_folder(Path::new(&home), target.profile.home()));
     (target.is_local() && same_profile && same_home).then_some(terminal)
+}
+
+/// Whether two spellings name one folder: equal, or equal once canonicalised, which settles case on Windows and
+/// macOS and `.` or `..` parts anywhere. A folder that cannot be read is equal only to its own spelling.
+fn same_folder(left: &Path, right: &Path) -> bool {
+    left == right
+        || matches!(
+            (std::fs::canonicalize(left), std::fs::canonicalize(right)),
+            (Ok(left), Ok(right)) if left == right
+        )
 }
 
 fn calling_terminal(target: &Target) -> Option<String> {
@@ -495,6 +506,24 @@ mod tests {
     }
 
     #[test]
+    fn a_home_spelled_another_way_is_the_same_service() {
+        let home = tempfile::tempdir().expect("a home");
+        let home_text = home.path().to_string_lossy().into_owned();
+        let local = target(&home_text, "work", None);
+        let id = || Some("term-1".to_owned());
+        let work = || Some("work".to_owned());
+
+        let dotted = home.path().join(".").to_string_lossy().into_owned();
+        assert_eq!(terminal_for(&local, id(), Some(dotted), work()), id());
+        if cfg!(windows) {
+            let shouted = home_text.to_uppercase();
+            assert_eq!(terminal_for(&local, id(), Some(shouted), work()), id());
+        }
+        let missing = home.path().join("missing").to_string_lossy().into_owned();
+        assert_eq!(terminal_for(&local, id(), Some(missing), work()), None);
+    }
+
+    #[test]
     fn a_host_without_orchestration_is_reported_as_migration_required_without_a_hint() {
         let missing = || ClientError::CapabilityMissing {
             what: "orchestration runs".to_owned(),
@@ -509,6 +538,21 @@ mod tests {
             mutation.data.is_none(),
             "nothing was sent, so there is nothing to recover"
         );
+    }
+
+    #[test]
+    fn the_retired_message_points_to_the_child_session_section_of_the_massorca_skill() {
+        assert!(
+            RETIRED_MESSAGE.contains("section Starting a child session of the massorca skill"),
+            "{RETIRED_MESSAGE}"
+        );
+        assert!(
+            !RETIRED_MESSAGE.contains("load the current orchestration skill"),
+            "{RETIRED_MESSAGE}"
+        );
+        for command in ["run-create", "task-create", "task-update"] {
+            assert!(RETIRED_MESSAGE.contains(command), "{command}");
+        }
     }
 
     #[test]

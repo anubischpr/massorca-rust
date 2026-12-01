@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
@@ -26,6 +26,8 @@ use crate::kind::{DiscoverDecl, KindDecl, ListingFormat, ModelChoiceDecl, valid_
 use crate::process_tree;
 use crate::resolve::{SearchEnv, resolve_first};
 use crate::sessions::{AgentError, Agents, Change};
+
+mod app_server;
 
 /// The most output a listing may print that is read; a longer one is cut off.
 const LISTING_OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
@@ -59,6 +61,9 @@ pub struct Listed {
     /// The model the vendor says the id runs now, such as `claude-opus-5-5` for the alias `opus`; `None` when the listing
     /// names none (decision 0166, amendment).
     pub resolved: Option<String>,
+    /// Whether the listing's levels and label replace the declared choice's for the same id (decision 0166, amendment). The
+    /// app-server names each model's levels and label, so its rows do; a Claude or agy row leaves the declaration as it is.
+    pub replaces_declared: bool,
 }
 
 /// Reads a listing's output in its format. Only models whose id is a valid option value are kept, once each; anything
@@ -67,6 +72,7 @@ pub fn parse_listing(format: ListingFormat, stdout: &str) -> Vec<Listed> {
     let rows = match format {
         ListingFormat::Lines => lines_rows(stdout),
         ListingFormat::ClaudeControl => claude_control_rows(stdout),
+        ListingFormat::CodexAppServer => app_server::codex_app_server_rows(stdout),
     };
     let mut seen = HashSet::new();
     rows.into_iter()
@@ -90,6 +96,7 @@ fn lines_rows(stdout: &str) -> Vec<Listed> {
                 label: clean_label(label, id),
                 efforts: None,
                 resolved: None,
+                replaces_declared: false,
             })
         })
         .collect()
@@ -154,13 +161,69 @@ fn claude_row(entry: &serde_json::Value) -> Option<Listed> {
         label: clean_label(entry["displayName"].as_str().unwrap_or(""), id),
         efforts,
         resolved: resolved.map(str::to_owned),
+        replaces_declared: false,
     })
 }
 
-/// The label kept from a listing, shortened to [`MAX_LABEL_CHARS`]; the id stands in for an empty one.
+/// The label kept from a listing: its printable text, written in one form (`GPT-6.2-Sol` reads `GPT-6.2 Sol`), shortened to
+/// [`MAX_LABEL_CHARS`]. The id stands in for an empty one.
 fn clean_label(label: &str, id: &str) -> String {
-    let kept: String = label.trim().chars().take(MAX_LABEL_CHARS).collect();
+    let printable = printable_text(label);
+    let kept: String = normalise_label(printable.trim())
+        .chars()
+        .take(MAX_LABEL_CHARS)
+        .collect();
     if kept.is_empty() { id.to_owned() } else { kept }
+}
+
+/// The text of `label` without its control characters, its ANSI escape sequences (`ESC [`, parameter bytes and a final
+/// byte) and its bidirectional embeddings, overrides and isolates, which could reorder what a picker shows.
+fn printable_text(label: &str) -> String {
+    let mut text = String::with_capacity(label.len());
+    let mut characters = label.chars();
+    while let Some(character) = characters.next() {
+        if character == '\u{1b}' {
+            if characters.as_str().starts_with('[') {
+                characters.next();
+                // The final byte of a control sequence is one of `@` to `~`.
+                characters
+                    .by_ref()
+                    .find(|next| ('\u{40}'..='\u{7e}').contains(next));
+            }
+        } else if !character.is_control() && !is_bidi_control(character) {
+            text.push(character);
+        }
+    }
+    text
+}
+
+/// Whether `character` is a left-to-right or right-to-left mark, or a bidirectional embedding, override or isolate.
+fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// The text with a hyphen between a version's digits and its family word written as a space, so `GPT-6.2-Sol` reads
+/// `GPT-6.2 Sol`, as `GPT-6.1 Terra` already does.
+fn normalise_label(text: &str) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    characters
+        .iter()
+        .enumerate()
+        .map(|(index, &character)| {
+            let after_digit = index > 0 && characters[index - 1].is_ascii_digit();
+            let before_word = characters
+                .get(index + 1)
+                .is_some_and(char::is_ascii_alphabetic);
+            if character == '-' && after_digit && before_word {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
 }
 
 /// The label a resolved model id reads as (decision 0166, amendment): the family word title-cased, then the version
@@ -198,17 +261,41 @@ pub fn versioned_label(resolved: &str) -> Option<String> {
     Some(format!("{first}{} {}", chars.as_str(), version.join(".")))
 }
 
-/// The label a declared choice shows: the versioned label of the model the listing resolves its id to; else the listing
-/// row's own label when it reads as the declared family and a version; else the declared label (decision 0166, amendment).
+/// The label a declared choice shows. A listing that replaces the declaration for its id gives its own label (decision 0166,
+/// amendment). Otherwise: the versioned label of the model the listing resolves its id to; else the listing row's own label
+/// when it reads as the declared family and a version; else the declared label.
 fn declared_label(id: &str, label: &str, listed: &[Listed]) -> String {
     let Some(item) = listed.iter().find(|item| item.id == id) else {
         return label.to_owned();
     };
+    if item.replaces_declared {
+        return item.label.clone();
+    }
     item.resolved
         .as_deref()
         .and_then(versioned_label)
         .or_else(|| display_version(label, &item.label))
         .unwrap_or_else(|| label.to_owned())
+}
+
+/// The levels a declared model offers (decision 0166, amendment). A listing that replaces the declaration for the model
+/// names levels, and a start accepts only the declared ones, so only the named levels the declaration accepts for the model
+/// are offered; a listing that names none leaves the declared levels as they are.
+fn offered_levels(id: &str, declared: Option<&[String]>, listed: &[Listed]) -> Option<Vec<String>> {
+    let named = listed
+        .iter()
+        .find(|item| item.id == id && item.replaces_declared)
+        .and_then(|item| item.efforts.as_ref());
+    match named {
+        Some(levels) => Some(
+            levels
+                .iter()
+                .filter(|level| declared.is_none_or(|accepted| accepted.contains(*level)))
+                .cloned()
+                .collect(),
+        ),
+        None => declared.map(<[String]>::to_vec),
+    }
 }
 
 /// The listing row's own label when it is the declared family word and a plain dotted version, such as `Fable 5.2` for
@@ -222,16 +309,134 @@ fn display_version(family: &str, display: &str) -> Option<String> {
         .then(|| display.to_owned())
 }
 
-/// Gives `agent.kinds`' model choices the versioned labels of a listing (decision 0166, amendment); only labels change.
+/// Gives `agent.kinds`' model choices the labels a listing gives them, and the levels `offered_levels` gives them
+/// (decision 0166, amendment). Nothing else changes.
 pub fn version_choices(choices: &mut [KindModelChoice], listed: &[Listed]) {
     for choice in choices {
         choice.label = declared_label(&choice.id, &choice.label, listed);
+        choice.efforts = offered_levels(&choice.id, choice.efforts.as_deref(), listed);
     }
 }
 
-/// The declared models in order, then the listed ones the declaration does not name. A declared model keeps its default
-/// and its efforts, and its label unless the listing resolves its id to a versioned one; a listed model is never the
-/// default and keeps the vendor's own label.
+/// The family a declared id names: the id itself when it is one word (`opus`), else its last word after the vendor (`sol`
+/// in `gpt-6.2-sol`). An id with no such word, such as `gpt-5.5`, names no family.
+fn declared_family(id: &str) -> Option<&str> {
+    let tokens: Vec<&str> = id.split('-').collect();
+    if let [word] = tokens.as_slice() {
+        return is_word(word).then_some(*word);
+    }
+    tokens
+        .iter()
+        .skip(1)
+        .rev()
+        .copied()
+        .find(|token| is_word(token))
+}
+
+/// Whether `text` is one word of letters.
+fn is_word(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphabetic())
+}
+
+/// Whether a model id names `family` among its words, stable or not.
+fn names_family(id: &str, family: &str) -> bool {
+    id.split('-').any(|token| token == family)
+}
+
+/// How a model id ranks among the models of its family (decision 0166, amendment). A stable id ranks above a preview or a
+/// dated one. An alias such as `opus`, which names the family's current model, ranks above any versioned id. Then the higher
+/// version ranks first.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    stable: bool,
+    current: bool,
+    version: Vec<u64>,
+}
+
+/// The rank of `id`. A stable id is `<vendor>-<version>-<family>` (`gpt-6.2-sol`), `<vendor>-<family>-<numbers>`
+/// (`claude-opus-5-5`) or one word (`opus`). Any other shape, such as a preview or a dated id, is unstable.
+fn rank(id: &str) -> Rank {
+    let tokens: Vec<&str> = id.split('-').collect();
+    let stable = match tokens.as_slice() {
+        [word] if is_word(word) => Some(Rank {
+            stable: true,
+            current: true,
+            version: Vec::new(),
+        }),
+        [vendor, version, family] if is_word(vendor) && is_word(family) => dotted_numbers(version)
+            .map(|version| Rank {
+                stable: true,
+                current: false,
+                version,
+            }),
+        [vendor, family, numbers @ ..]
+            if !numbers.is_empty() && is_word(vendor) && is_word(family) =>
+        {
+            numbers
+                .iter()
+                .map(|part| single_number(part))
+                .collect::<Option<Vec<u64>>>()
+                .map(|version| Rank {
+                    stable: true,
+                    current: false,
+                    version,
+                })
+        }
+        _ => None,
+    };
+    stable.unwrap_or(Rank {
+        stable: false,
+        current: false,
+        version: Vec::new(),
+    })
+}
+
+/// The numbers of a dotted version such as `6.2`, each of one to three digits.
+fn dotted_numbers(text: &str) -> Option<Vec<u64>> {
+    text.split('.').map(single_number).collect()
+}
+
+/// One number of one to three digits.
+fn single_number(text: &str) -> Option<u64> {
+    ((1..=3).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+/// The indices of the featured rows, in order: for each family the declaration names, in its first declared order, the row
+/// of that family that ranks highest (decision 0166, amendment). A row is featured once, for the first family it is the
+/// best of.
+fn featured_rows(models: &[AgentModel], declared: &[ModelChoiceDecl]) -> Vec<usize> {
+    let mut families: Vec<&str> = Vec::new();
+    for choice in declared {
+        if let Some(family) = declared_family(&choice.id)
+            && !families.contains(&family)
+        {
+            families.push(family);
+        }
+    }
+    let mut featured: Vec<usize> = Vec::new();
+    for family in families {
+        let best = models
+            .iter()
+            .enumerate()
+            .filter(|(_, model)| names_family(&model.id, family))
+            .min_by_key(|(index, model)| (std::cmp::Reverse(rank(&model.id)), *index))
+            .map(|(index, _)| index);
+        if let Some(index) = best
+            && !featured.contains(&index)
+        {
+            featured.push(index);
+        }
+    }
+    featured
+}
+
+/// The declared models and the listed ones the declaration does not name, the featured rows first (decision 0166,
+/// amendment), then the rest in order. A declared model keeps its default. Its label is the listing's where a listing that
+/// replaces the declaration names its id, and otherwise the declaration's, with the label a versioned id gives; its levels
+/// are those `offered_levels` gives (decision 0166, amendment). A listed model is never the default and keeps the vendor's
+/// own label.
 pub fn merge(declared: &[ModelChoiceDecl], listed: &[Listed]) -> Vec<AgentModel> {
     let mut models: Vec<AgentModel> = declared
         .iter()
@@ -239,12 +444,13 @@ pub fn merge(declared: &[ModelChoiceDecl], listed: &[Listed]) -> Vec<AgentModel>
             id: choice.id.clone(),
             label: declared_label(&choice.id, &choice.label, listed),
             default: choice.default,
-            efforts: choice.efforts.clone(),
+            efforts: offered_levels(&choice.id, choice.efforts.as_deref(), listed),
             source: ModelSource::Declared,
         })
         .collect();
+    let mut named: HashSet<&str> = declared.iter().map(|choice| choice.id.as_str()).collect();
     for item in listed {
-        if models.iter().all(|model| model.id != item.id) {
+        if named.insert(item.id.as_str()) {
             models.push(AgentModel {
                 id: item.id.clone(),
                 label: item.label.clone(),
@@ -254,7 +460,14 @@ pub fn merge(declared: &[ModelChoiceDecl], listed: &[Listed]) -> Vec<AgentModel>
             });
         }
     }
-    models
+    let featured = featured_rows(&models, declared);
+    let mut slots: Vec<Option<AgentModel>> = models.into_iter().map(Some).collect();
+    let mut ordered: Vec<AgentModel> = featured
+        .iter()
+        .filter_map(|&index| slots[index].take())
+        .collect();
+    ordered.extend(slots.into_iter().flatten());
+    ordered
 }
 
 /// The (kind, account) a listing is kept for. `account` is `None` for the vendor's usual home.
@@ -631,6 +844,25 @@ fn evict_oldest(entries: &mut HashMap<ListingKey, Entry>) {
     }
 }
 
+/// The listed rows with only the effort levels the kind declares. A run that names a level the kind does not declare is
+/// refused (decision 0094), so such a level is not offered (decision 0166, amendment). A kind that declares no levels keeps
+/// every level a listing gives.
+fn within_declared_levels(mut listed: Vec<Listed>, decl: &KindDecl) -> Vec<Listed> {
+    let Some(effort) = decl
+        .effort
+        .as_ref()
+        .filter(|effort| !effort.levels.is_empty())
+    else {
+        return listed;
+    };
+    for row in &mut listed {
+        if let Some(levels) = row.efforts.as_mut() {
+            levels.retain(|level| effort.levels.iter().any(|declared| declared.id == *level));
+        }
+    }
+    listed
+}
+
 /// The result of `agent.models` for a kind: the merged models, the time of the listing they come from, and the latest
 /// failure. `entry` is `None` when nothing has been listed for the account yet.
 pub fn view(declared: &[ModelChoiceDecl], entry: Option<&Entry>) -> AgentModels {
@@ -655,6 +887,28 @@ pub(crate) fn listing_timeout_from(value: Option<&str>) -> Duration {
         .and_then(|text| text.trim().parse::<u64>().ok())
         .filter(|millis| *millis > 0)
         .map_or(LISTING_TIMEOUT, Duration::from_millis)
+}
+
+/// The error of a vendor CLI that could not be started: missing when its program is not found, else failed.
+fn spawn_error(error: io::Error) -> ModelListingError {
+    let code = if error.kind() == io::ErrorKind::NotFound {
+        ModelListingFailure::CliMissing
+    } else {
+        ModelListingFailure::Failed
+    };
+    listing_error(code, "the vendor CLI could not be started")
+}
+
+/// The error of a listing whose output passed [`LISTING_OUTPUT_LIMIT`]: the output is too large to read, not a vendor CLI that
+/// exited without listing.
+fn too_large() -> ModelListingError {
+    listing_error(
+        ModelListingFailure::Failed,
+        &format!(
+            "the listing is too large: its output is over {} MiB",
+            LISTING_OUTPUT_LIMIT / (1024 * 1024)
+        ),
+    )
 }
 
 fn listing_error(code: ModelListingFailure, message: &str) -> ModelListingError {
@@ -873,7 +1127,7 @@ impl Agents {
             self.listing_timeout(),
         )
         .and_then(|stdout| {
-            let listed = parse_listing(discover.format, &stdout);
+            let listed = within_declared_levels(parse_listing(discover.format, &stdout), decl);
             if listed.is_empty() {
                 Err(listing_error(
                     ModelListingFailure::NoModels,
@@ -918,64 +1172,99 @@ fn run_listing(
     strip: &[String],
     timeout: Duration,
 ) -> Result<String, ModelListingError> {
+    if discover.format == ListingFormat::CodexAppServer {
+        return app_server::run_listing(program, discover, home, strip, timeout);
+    }
     let mut command = massorca_process::command(program);
-    command
-        .args(&discover.args)
-        .stdin(if discover.stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(&discover.args);
     if let Some((name, path)) = home {
         command.env(name, path);
     }
     for name in strip {
         command.env_remove(name);
     }
-    let (mut child, mut tree) = process_tree::spawn(&mut command).map_err(|error| {
-        let code = if error.kind() == io::ErrorKind::NotFound {
-            ModelListingFailure::CliMissing
+    // One byte past the limit is read, so an output longer than the limit is seen as too large.
+    let run = run_capped(
+        &mut command,
+        discover.stdin.as_deref(),
+        timeout,
+        LISTING_OUTPUT_LIMIT + 1,
+    )
+    .map_err(spawn_error)?;
+    if run.timed_out {
+        return Err(listing_error(
+            ModelListingFailure::TimedOut,
+            "the vendor CLI did not list its models in time",
+        ));
+    }
+    if run.exit != Some(0) {
+        return Err(listing_error(
+            ModelListingFailure::Failed,
+            "the vendor CLI exited without listing its models",
+        ));
+    }
+    if run.stdout.len() as u64 > LISTING_OUTPUT_LIMIT {
+        return Err(too_large());
+    }
+    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
+}
+
+/// What a capped run of a program printed, and how it ended.
+#[derive(Debug)]
+pub(crate) struct CappedRun {
+    /// The exit code; `None` when the program was stopped at its time limit, or ended with no code.
+    pub(crate) exit: Option<i32>,
+    /// Whether the program was still running at its time limit, and was stopped there.
+    pub(crate) timed_out: bool,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+/// Runs `command` for at most `timeout`, with `stdin` written to it when set, and reads each output stream to `limit`
+/// bytes. The process tree is stopped before this returns; output a process outside the tree still holds is read for a
+/// short grace only.
+pub(crate) fn run_capped(
+    command: &mut Command,
+    stdin: Option<&str>,
+    timeout: Duration,
+    limit: u64,
+) -> io::Result<CappedRun> {
+    command
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
         } else {
-            ModelListingFailure::Failed
-        };
-        listing_error(code, "the vendor CLI could not be started")
-    })?;
-    if let (Some(mut pipe), Some(text)) = (child.stdin.take(), discover.stdin.clone()) {
-        // Written on a thread of its own, so a CLI that never reads its stdin cannot hold up the deadline; dropping the
-        // pipe closes it.
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (mut child, mut tree) = process_tree::spawn(command)?;
+    if let (Some(mut pipe), Some(text)) = (child.stdin.take(), stdin) {
+        // Written on a thread of its own, so a program that never reads its stdin cannot hold up the deadline;
+        // dropping the pipe closes it.
+        let text = text.to_owned();
         thread::spawn(move || {
             let _ = pipe.write_all(text.as_bytes());
         });
     }
-    let stdout = read_capped(child.stdout.take());
-    drop(read_capped(child.stderr.take()));
+    let stdout = read_capped(child.stdout.take(), limit);
+    let stderr = read_capped(child.stderr.take(), limit);
     let exit = wait_until(&mut child, timeout);
     tree.stop();
-    match exit {
-        None => Err(listing_error(
-            ModelListingFailure::TimedOut,
-            "the vendor CLI did not list its models in time",
-        )),
-        Some(Some(0)) => Ok(stdout
-            .recv_timeout(OUTPUT_GRACE)
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default()),
-        Some(_) => Err(listing_error(
-            ModelListingFailure::Failed,
-            "the vendor CLI exited without listing its models",
-        )),
-    }
+    Ok(CappedRun {
+        exit: exit.flatten(),
+        timed_out: exit.is_none(),
+        stdout: stdout.recv_timeout(OUTPUT_GRACE).unwrap_or_default(),
+        stderr: stderr.recv_timeout(OUTPUT_GRACE).unwrap_or_default(),
+    })
 }
 
-/// Reads a stream to its end, or to [`LISTING_OUTPUT_LIMIT`], on a thread of its own. The bytes arrive on the channel.
-fn read_capped<R: Read + Send + 'static>(stream: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+/// Reads a stream to its end, or to `limit` bytes, on a thread of its own. The bytes arrive on the channel.
+fn read_capped<R: Read + Send + 'static>(stream: Option<R>, limit: u64) -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(stream) = stream {
-            let _ = stream.take(LISTING_OUTPUT_LIMIT).read_to_end(&mut bytes);
+            let _ = stream.take(limit).read_to_end(&mut bytes);
         }
         let _ = sender.send(bytes);
     });
@@ -1019,6 +1308,7 @@ mod tests {
             label: id.to_owned(),
             efforts: None,
             resolved: None,
+            replaces_declared: false,
         }]
     }
 
@@ -1053,12 +1343,14 @@ mod tests {
                     label: "Gemini 4 Argon (High)".to_owned(),
                     efforts: None,
                     resolved: None,
+                    replaces_declared: false,
                 },
                 Listed {
                     id: "claude-x".to_owned(),
                     label: "claude-x".to_owned(),
                     efforts: None,
                     resolved: None,
+                    replaces_declared: false,
                 },
             ]
         );
@@ -1086,12 +1378,14 @@ mod tests {
                     label: "Opus".to_owned(),
                     efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
                     resolved: Some("claude-opus-5-5".to_owned()),
+                    replaces_declared: false,
                 },
                 Listed {
                     id: "haiku".to_owned(),
                     label: "Haiku".to_owned(),
                     efforts: Some(Vec::new()),
                     resolved: None,
+                    replaces_declared: false,
                 },
             ],
             "the default row, the disabled row and the bracketed id (not a valid option value) are skipped; a blank              resolved model is none"
@@ -1159,18 +1453,21 @@ mod tests {
                 label: "Opus".to_owned(),
                 efforts: None,
                 resolved: Some("claude-opus-5-5".to_owned()),
+                replaces_declared: false,
             },
             Listed {
                 id: "haiku".to_owned(),
                 label: "Haiku".to_owned(),
                 efforts: None,
                 resolved: Some("claude-haiku-current".to_owned()),
+                replaces_declared: false,
             },
             Listed {
                 id: "claude-opus-4-1".to_owned(),
                 label: "Opus 4.1 (legacy)".to_owned(),
                 efforts: None,
                 resolved: Some("claude-opus-4-1".to_owned()),
+                replaces_declared: false,
             },
         ];
         let labels: Vec<String> = merge(&declared, &listed)
@@ -1252,6 +1549,7 @@ mod tests {
             label: "Opus".to_owned(),
             efforts: None,
             resolved: Some("claude-opus-5-5".to_owned()),
+            replaces_declared: false,
         }];
         version_choices(&mut choices, &listed);
         let labels: Vec<&str> = choices.iter().map(|choice| choice.label.as_str()).collect();
@@ -1259,6 +1557,248 @@ mod tests {
         assert!(
             choices[0].fast && choices[1].default,
             "only the label changes"
+        );
+    }
+
+    fn listed_id(id: &str) -> Listed {
+        Listed {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            efforts: None,
+            resolved: None,
+            replaces_declared: false,
+        }
+    }
+
+    fn order_of(models: &[AgentModel]) -> Vec<&str> {
+        models.iter().map(|model| model.id.as_str()).collect()
+    }
+
+    #[test]
+    fn each_declared_family_comes_first_at_its_newest_stable_version() {
+        let declared = [
+            choice("gpt-6.2-astra", "GPT-6.2 Astra", false, None),
+            choice("gpt-6.2-sol", "GPT-6.2 Sol", false, None),
+            choice("gpt-6.1-terra", "GPT-6.1 Terra", false, None),
+            choice("gpt-6-luna", "GPT-6 Luna", false, None),
+        ];
+        let listed: Vec<Listed> = [
+            "gpt-6.3-sol-preview",
+            "gpt-6.2-sol-2026-11-01",
+            "gpt-6.1-sol",
+            "gpt-6.4-terra",
+            "gpt-7-nova",
+        ]
+        .map(listed_id)
+        .to_vec();
+        let models = merge(&declared, &listed);
+        assert_eq!(
+            order_of(&models),
+            [
+                "gpt-6.2-astra",
+                "gpt-6.2-sol",
+                "gpt-6.4-terra",
+                "gpt-6-luna",
+                "gpt-6.1-terra",
+                "gpt-6.3-sol-preview",
+                "gpt-6.2-sol-2026-11-01",
+                "gpt-6.1-sol",
+                "gpt-7-nova",
+            ],
+            "a preview or a dated id never outranks a stable one of its family, and an unknown family follows the featured rows"
+        );
+    }
+
+    #[test]
+    fn claudes_declared_aliases_stay_featured_and_its_listed_versions_follow() {
+        let declared = [
+            choice("fable", "Fable", false, None),
+            choice("opus", "Opus", false, None),
+            choice("sonnet", "Sonnet", true, None),
+            choice("haiku", "Haiku", false, Some(&[])),
+        ];
+        let listed: Vec<Listed> = [
+            "claude-opus-4-1",
+            "opus",
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5-20251001",
+            "claude-fable-5-2",
+        ]
+        .map(listed_id)
+        .to_vec();
+        let models = merge(&declared, &listed);
+        assert_eq!(
+            order_of(&models),
+            [
+                "fable",
+                "opus",
+                "sonnet",
+                "haiku",
+                "claude-opus-4-1",
+                "claude-sonnet-4-5",
+                "claude-haiku-4-5-20251001",
+                "claude-fable-5-2",
+            ],
+            "an alias names its family's current model, so the declared rows stay featured"
+        );
+    }
+
+    #[test]
+    fn a_listing_that_replaces_the_declaration_gives_a_declared_model_its_levels_and_label() {
+        let declared = [choice(
+            "gpt-6.2-sol",
+            "GPT-6.2 Sol",
+            false,
+            Some(&["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]),
+        )];
+        let listed = vec![Listed {
+            id: "gpt-6.2-sol".to_owned(),
+            label: "GPT-6.2 Sol (listed)".to_owned(),
+            efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
+            resolved: None,
+            replaces_declared: true,
+        }];
+        let models = merge(&declared, &listed);
+        assert_eq!(models[0].label, "GPT-6.2 Sol (listed)");
+        assert_eq!(
+            models[0].efforts,
+            Some(vec!["low".to_owned(), "high".to_owned()]),
+            "the levels the listing names replace the declared ones for that model"
+        );
+        assert_eq!(models[0].source, ModelSource::Declared);
+    }
+
+    #[test]
+    fn the_kinds_choices_take_the_levels_and_label_of_a_listing_that_replaces_them() {
+        let mut choices = vec![KindModelChoice {
+            id: "gpt-6.2-sol".to_owned(),
+            label: "GPT-6.2 Sol".to_owned(),
+            default: false,
+            efforts: Some(vec![
+                "low".to_owned(),
+                "high".to_owned(),
+                "ultra".to_owned(),
+            ]),
+            fast: false,
+        }];
+        let listed = vec![Listed {
+            id: "gpt-6.2-sol".to_owned(),
+            label: "GPT-6.2 Sol (listed)".to_owned(),
+            efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
+            resolved: None,
+            replaces_declared: true,
+        }];
+        version_choices(&mut choices, &listed);
+        assert_eq!(choices[0].label, "GPT-6.2 Sol (listed)");
+        assert_eq!(
+            choices[0].efforts,
+            Some(vec!["low".to_owned(), "high".to_owned()])
+        );
+    }
+
+    #[test]
+    fn declared_values_stand_where_the_listing_does_not_replace_them() {
+        let declared = [choice("sonnet", "Sonnet", true, Some(&["low", "high"]))];
+        let declared_levels = Some(vec!["low".to_owned(), "high".to_owned()]);
+        // A listing that does not replace the declaration (Claude's) keeps the declared label and levels.
+        let not_replacing = vec![Listed {
+            id: "sonnet".to_owned(),
+            label: "Default (recommended)".to_owned(),
+            efforts: Some(vec!["max".to_owned()]),
+            resolved: None,
+            replaces_declared: false,
+        }];
+        let models = merge(&declared, &not_replacing);
+        assert_eq!(models[0].label, "Sonnet");
+        assert_eq!(models[0].efforts, declared_levels);
+        // A replacing listing that names no levels for the model leaves the declared levels in place.
+        let no_levels = vec![Listed {
+            id: "sonnet".to_owned(),
+            label: "Sonnet (listed)".to_owned(),
+            efforts: None,
+            resolved: None,
+            replaces_declared: true,
+        }];
+        let models = merge(&declared, &no_levels);
+        assert_eq!(models[0].efforts, declared_levels);
+        // A listing that names other models only leaves the declared model as it is.
+        let other = vec![Listed {
+            id: "haiku".to_owned(),
+            label: "Haiku".to_owned(),
+            efforts: Some(vec!["max".to_owned()]),
+            resolved: None,
+            replaces_declared: true,
+        }];
+        let models = merge(&declared, &other);
+        assert_eq!(models[0].label, "Sonnet");
+        assert_eq!(models[0].efforts, declared_levels);
+    }
+
+    #[test]
+    fn a_listed_level_the_declaration_does_not_accept_for_the_model_is_not_offered() {
+        let declared = [choice(
+            "gpt-6-luna",
+            "GPT-6 Luna",
+            false,
+            Some(&["low", "medium", "high", "xhigh", "max"]),
+        )];
+        let listed = vec![Listed {
+            id: "gpt-6-luna".to_owned(),
+            label: "GPT-6 Luna".to_owned(),
+            efforts: Some(vec!["low".to_owned(), "ultra".to_owned()]),
+            resolved: None,
+            replaces_declared: true,
+        }];
+        let models = merge(&declared, &listed);
+        assert_eq!(
+            models[0].efforts,
+            Some(vec!["low".to_owned()]),
+            "ultra is not offered for luna: a start would refuse it"
+        );
+        let mut choices = vec![KindModelChoice {
+            id: "gpt-6-luna".to_owned(),
+            label: "GPT-6 Luna".to_owned(),
+            default: false,
+            efforts: Some(vec!["low".to_owned(), "max".to_owned()]),
+            fast: false,
+        }];
+        version_choices(&mut choices, &listed);
+        assert_eq!(choices[0].efforts, Some(vec!["low".to_owned()]));
+    }
+
+    #[test]
+    fn a_listed_label_is_printable_and_reads_in_one_form() {
+        assert_eq!(clean_label("GPT-6.2-Sol", "gpt-6.2-sol"), "GPT-6.2 Sol");
+        assert_eq!(clean_label("GPT-6-Astra", "gpt-6-astra"), "GPT-6 Astra");
+        assert_eq!(
+            clean_label("GPT-6.1 Terra", "gpt-6.1-terra"),
+            "GPT-6.1 Terra"
+        );
+        assert_eq!(
+            clean_label("GPT-6.2-Sol\u{1b}[31m \u{202e}X\u{7}", "gpt-6.2-sol"),
+            "GPT-6.2 Sol X",
+            "escape sequences, bidi overrides and control characters are removed"
+        );
+        let long = "x".repeat(200);
+        assert_eq!(clean_label(&long, "id").chars().count(), MAX_LABEL_CHARS);
+        assert_eq!(clean_label("\u{1b}[0m\u{7}", "gpt-6-luna"), "gpt-6-luna");
+    }
+
+    #[test]
+    fn a_listed_effort_the_kind_does_not_declare_is_not_offered() {
+        let codex = KindDecl::from_json(include_str!("../kinds/codex.json")).expect("codex parses");
+        let listed = vec![Listed {
+            id: "gpt-6.3-sol".to_owned(),
+            label: "GPT-6.3 Sol".to_owned(),
+            efforts: Some(vec!["none".to_owned(), "low".to_owned(), "high".to_owned()]),
+            resolved: None,
+            replaces_declared: false,
+        }];
+        let kept = within_declared_levels(listed, &codex);
+        assert_eq!(
+            kept[0].efforts,
+            Some(vec!["low".to_owned(), "high".to_owned()]),
+            "a level a run would be refused for is not offered"
         );
     }
 
@@ -1275,12 +1815,14 @@ mod tests {
                 label: "Sonnet (listed)".to_owned(),
                 efforts: Some(vec!["high".to_owned()]),
                 resolved: None,
+                replaces_declared: false,
             },
             Listed {
                 id: "opus-new".to_owned(),
                 label: "Opus New".to_owned(),
                 efforts: None,
                 resolved: None,
+                replaces_declared: false,
             },
         ];
         let models = merge(&declared, &listed);
