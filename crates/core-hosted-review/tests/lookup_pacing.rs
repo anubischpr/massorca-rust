@@ -323,3 +323,52 @@ fn a_spent_graphql_budget_pauses_until_its_reset_even_with_core_left() {
     assert_eq!(fixture.calls("list"), 1, "no lookup runs while paused");
     assert_eq!(fixture.calls("rate"), 1, "a running pause reads no budget");
 }
+
+#[test]
+fn a_refresh_asks_the_provider_again_where_a_lookup_reuses_the_kept_answer() {
+    let fixture = Fixture::new();
+    let service = HostedReviews::new(fixture.gh());
+    fixture.answer("list.out", OPEN);
+    fixture.for_branch(&service).expect("a lookup");
+    fixture.for_branch(&service).expect("the kept answer");
+    assert_eq!(fixture.calls("list"), 1, "the kept answer is reused");
+
+    let refreshed = service
+        .refresh(&Git::discover().expect("git"), fixture.repo.path())
+        .expect("a refresh");
+    assert!(
+        matches!(refreshed, HostedReviewForBranch::Review { stale: None, .. }),
+        "{refreshed:?}"
+    );
+    assert_eq!(fixture.calls("list"), 2, "a refresh asks again");
+}
+
+#[test]
+fn a_refresh_during_a_pause_keeps_another_branchs_fresh_kept_answer() {
+    let paused = Fixture::new();
+    let other = Fixture::new();
+    // One service and one fake for both repositories: the pause is per host.
+    let service = HostedReviews::new(paused.gh());
+    paused.answer("list.out", OPEN);
+    let git = Git::discover().expect("git");
+    service
+        .for_branch(&git, other.repo.path())
+        .expect("a fresh answer for the other repository");
+
+    paused.answer("list.fail", "");
+    paused.answer("list.err", RATE_REFUSAL);
+    paused.answer("rate.out", &budget(0, unix_now() + 600));
+    service
+        .refresh(&git, paused.repo.path())
+        .expect_err("refused with nothing to keep");
+    let lists = paused.calls("list");
+
+    let kept = service
+        .refresh(&git, other.repo.path())
+        .expect("the kept answer");
+    assert!(
+        matches!(kept, HostedReviewForBranch::Review { stale: None, .. }),
+        "{kept:?}"
+    );
+    assert_eq!(paused.calls("list"), lists, "no lookup runs while paused");
+}

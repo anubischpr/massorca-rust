@@ -25,7 +25,7 @@ Both CLIs already write their conversations to their own folders on this machine
   each account's home (0059). A folder listed twice is listed once. The service reads `CODEX_HOME` at its start
   from the environment; the explicit starts used by tests do not read it.
 - **Bounds per call.** 1,000 newest log files across all folders, from a walk that visits at most 100,000 folder
-  entries per folder; 64 MiB of log read; lines longer than 1 MiB are
+  entries per log folder walked, nested folders included; 64 MiB of log read; lines longer than 1 MiB are
   skipped unread (as usage). A message in a page is cut at 16 KiB; a page holds at most 200 messages (50 by
   default) and 512 KiB of text, and `next_offset` says where the next page starts. A listing that a bound cut says
   so in `truncated`; a page whose read a bound cut says so in `complete`.
