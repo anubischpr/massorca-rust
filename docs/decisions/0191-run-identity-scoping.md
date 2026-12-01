@@ -188,12 +188,15 @@ Named gaps, each a follow-up row:
   is itself the session of a task of team T may read T's tasks, Board and team projects, its own team only, so reads
   match what it may already change (a run that can change a task must be able to list and show it). That covers
   `task.list`, `task.show`, `team.board`, `team.project_list` and `team.project_show` for team T, in the handlers and in
-  the run guard, by the Board write rule's own membership lookup (`run_own_team`, the session's task's team). It grants
+  the run guard, by the Board write rule's own membership lookup (`run_own_team`, the session's task's team, counted
+  only while that task has no outcome: a finished task grants no membership, for reads or writes). It grants
   no file or terminal access to the linked project: Board rows only, with no paths beyond what a task row already
   carries. On a task such a run sees `id`, `team_id`, `project_id`, `bot_id`, `title`, `body`, `origin`, `session_id`,
   `outcome`, `error`, `error_code`, `workspace_id`, `branch`, `column`, `state`, `last_known`, `created_at_ms` and
   `updated_at_ms` (a Board card carries the same subset with its bot's name); on a team project, `id`, `team_id`,
-  `name`, `goal`, `brief`, `created_at_ms`, `source_project`, `source_project_name`, `source_kind` and `code_source`.
+  `name`, `goal`, `brief`, `created_at_ms` and `source_project` (the linked project's id), while
+  `source_project_name`, `source_kind` and `code_source` describe the linked project and are left empty when that
+  project is outside the run's scope (`team.project_show` and `team.project_list`).
   `team.list` keeps a team with *any* place in scope (its folder or a linked project), not every place: a bot in its
   team's folder must see its own team even when the team also links a project it may not touch, and a run of a linked
   project sees the team that works there. A team with no folder and no link has no place and is in no scope.
@@ -202,7 +205,10 @@ Named gaps, each a follow-up row:
   which is no place key, so the guard passes them; they hold the team's conversation and plans, so each handler refuses
   them the same way as `team.show` (fail closed): `team.bot_list`, `team.memory_list`, `team.room_list`,
   `team.room_mentions`, `team.room_resolve`, `team.routine_list`, `team.routine_runs` and `team.delegation_list`.
-  `team.delegation_tree` names a `task`, which the guard scopes. `terminal.list` keeps a run's terminals by their
+  `team.delegation_tree` names a `task`, which the guard scopes. In both delegation reads each delegated child is
+  kept only when the run may read it, by the predicate `task.list` uses (its own team's, or its place in scope), since
+  the owner may delegate from one team's task into another team's: a run never reads another team's child title,
+  state or report through its own team's parent. `terminal.list` keeps a run's terminals by their
   workspace and its project. `automation.list` keeps the automations of the run's project, as the automation writes
   are checked, so a workspace-only run sees none, and its `orphan_count` counts only those; `automation.show` and
   `automation.runs`, which name an automation, not a place, refuse one outside the run's project with
@@ -220,6 +226,14 @@ Named gaps, each a follow-up row:
   every routine's and automation's upcoming run with its `project_id`; and `events.subscribe` carries every change's
   id. Each reveals another scope's existence and names, never its files, and none starts or changes anything. They are
   outside this change's files (host, calendar and events features).
+- G-d3 (open, future migration) Board membership reads `find_task_by_session`, which takes the first task whose
+  `session_id` matches, and `tasks.session_id` has no unique index. A session is linked to one task by every start
+  path today, but nothing in the schema enforces it; a unique index on `tasks.session_id` is a future migration, not
+  added here.
+- G-d4 (open) No service-level RPC test drives a Teams read over a live run's connection: the server's
+  `tests/service` harness cannot make a live run token (only the agents core issues one, for a run it started), so
+  the handler functions are tested with the request's agents handle directly, and `massorca-cli`'s `run_scope_live`
+  covers the run connection end to end.
 - G-b (fixed, 2026-11-30) `agent.start --env` names were not checked for a run. The rule is in D6: no home,
   credential, vendor endpoint, config or `MASSORCA_*` name, derived from the vault's refused names, a fixed set of
   prefixes, suffixes and names, and every variable the declared kinds name. It is deliberately broad: a run asks the
@@ -299,7 +313,8 @@ fake agent as the run. Each run's session and token are read from its own termin
   and `a_kind_cannot_allow_a_run_to_set_a_floor_variable` (core-agents).
 - G-i: `record_scope_tests::a_run_creates_no_team_and_renames_only_a_team_in_its_scope` (server).
 - G-d part 2: `teams::run_list_tests` (`team.list`, `team.show`, `task.list`, `team.board`, `team.project_list`,
-  the team content reads, the own-team reads of S1 and a removed workspace),
+  the team content reads, the own-team reads of S1, a removed workspace, the delegated children, a finished task's
+  membership and a linked project's details),
   `board_tests::a_coordinator_reads_its_own_teams_board_wherever_it_runs_and_no_other_teams` (the run guard),
   `terminals::tests::a_run_lists_only_its_scopes_terminals_through_the_handler_function`,
   `list_scope::tests::a_run_lists_only_the_terminals_of_its_scope` and
