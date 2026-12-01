@@ -488,11 +488,6 @@ mod tests {
         assert_eq!(error.code, codes::INTERNAL);
         assert_eq!(error.message, "the placement task failed");
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn a_placement_held_past_the_wait_is_reported_as_busy_not_internal() {
