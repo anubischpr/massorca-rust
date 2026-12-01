@@ -1,7 +1,8 @@
 //! `workspace.create`, `workspace.list`, `workspace.show` and `workspace.remove` (capability `workspaces/1`),
 //! `workspace.update` (`workspace-update/1`), `workspace.check` (`workspace-check/1`, decision 0089) and
 //! `workspace.current` (`workspace-current/1`), `workspace.rename` (`workspace-rename/1`, decision 0111), `workspace.stop_runs` (`workspace-stop-runs/1`), `workspace.archive` and `workspace.unarchive` (`workspace-archive/1`),
-//! `workspace.pin` and `workspace.unpin` (`workspace-pin/1`, decision 0187). `workspace-unique-name/1` says `workspace.create` honours `unique_name`. `workspace-startup-agent/1` says it takes a `startup_agent`, an agent started in the new workspace in the same call (decision 0175). Removal publishes `workspace.removing` between its two halves and `workspace.removed` after the row is gone.
+//! `workspace.pin` and `workspace.unpin` (`workspace-pin/1`, decision 0187), `workspace.set_parent` (`workspace-lineage/1`,
+//! decision 0202). `workspace-unique-name/1` says `workspace.create` honours `unique_name`. `workspace-startup-agent/1` says it takes a `startup_agent`, an agent started in the new workspace in the same call (decision 0175). Removal publishes `workspace.removing` between its two halves and `workspace.removed` after the row is gone.
 //! A create runs the new worktree's setup script in a service terminal (decision 0086); a removal runs the project's
 //! archive script in the worktree first (decision 0095). With `with_children`, the workspaces of delegated children are
 //! removed first, each the same way (decision 0110).
@@ -19,7 +20,7 @@ use massorca_protocol::methods::workspaces::{
     self, Workspace, WorkspaceArchive, WorkspaceCheck, WorkspaceCreateParams,
     WorkspaceCurrentParams, WorkspaceList, WorkspaceListParams, WorkspaceRef,
     WorkspaceRemoveParams, WorkspaceRemoved, WorkspaceRenameParams, WorkspaceRunsStopped,
-    WorkspaceUpdateParams,
+    WorkspaceSetParentParams, WorkspaceUpdateParams,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 use serde_json::json;
@@ -162,6 +163,16 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             Permission::Workspace,
             unpin,
         )?,
+        registries
+            .capabilities
+            .register(capabilities::WORKSPACE_LINEAGE, Owner::Core)?,
+        registries.methods.register(
+            Owner::Core,
+            workspaces::SET_PARENT,
+            capabilities::WORKSPACE_LINEAGE,
+            Permission::Workspace,
+            set_parent,
+        )?,
     ])
 }
 
@@ -221,7 +232,11 @@ async fn list(ctx: RequestCtx, params: WorkspaceListParams) -> Result<WorkspaceL
     let workspaces = {
         let domain = Arc::clone(&domain);
         blocking(move || {
-            domain.list_visible_workspaces(params.project.as_deref(), params.include_archived)
+            domain.list_visible_workspaces(
+                params.project.as_deref(),
+                params.include_archived,
+                params.parent.as_deref(),
+            )
         })
         .await?
     };
@@ -627,6 +642,29 @@ async fn set_pinned(
     let domain = shared(&ctx);
     let workspace =
         blocking(move || domain.set_workspace_pinned(&params.workspace, pinned)).await?;
+    publish(&ctx, TOPIC_WORKSPACE_UPDATED, &workspace.id);
+    Ok(workspace)
+}
+
+/// `workspace.set_parent` (`workspace-lineage/1`, decision 0202): makes `parent` the parent of `workspace`, or clears it
+/// with `no_parent`, and publishes `workspace.updated` for the child. Exactly one of the two is sent.
+async fn set_parent(
+    ctx: RequestCtx,
+    params: WorkspaceSetParentParams,
+) -> Result<Workspace, ErrorBody> {
+    let parent = match (params.parent, params.no_parent) {
+        (Some(parent), false) => Some(parent),
+        (None, true) => None,
+        _ => {
+            return Err(ErrorBody::new(
+                codes::REQUEST_INVALID_PARAMS,
+                "workspace.set_parent takes a parent or no_parent, not both and not neither",
+            ));
+        }
+    };
+    let domain = shared(&ctx);
+    let workspace =
+        blocking(move || domain.set_workspace_parent(&params.workspace, parent.as_deref())).await?;
     publish(&ctx, TOPIC_WORKSPACE_UPDATED, &workspace.id);
     Ok(workspace)
 }

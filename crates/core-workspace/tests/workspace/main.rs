@@ -13,6 +13,7 @@ mod in_project_layout;
 mod inspect;
 mod interrupted_create;
 mod layout;
+mod lineage;
 mod name_generated;
 mod names;
 mod names_and_paths;

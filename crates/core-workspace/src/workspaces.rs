@@ -119,13 +119,19 @@ impl Workspaces {
 
     /// Every workspace the listing shows: those of `project` (a selector) or of every project, oldest first, with git's
     /// lock and prune state. An archived workspace is left out unless `include_archived` asks for it (decision 0187).
+    /// With `parent` (a selector), only the children of that workspace are listed (decision 0202).
     pub fn list_visible_workspaces(
         &self,
         project: Option<&str>,
         include_archived: bool,
+        parent: Option<&str>,
     ) -> Result<Vec<Workspace>, DomainError> {
         let project_id = match project {
             Some(selector) => Some(self.resolve_project(selector)?.id),
+            None => None,
+        };
+        let parent_id = match parent {
+            Some(selector) => Some(self.resolve_workspace(selector)?.id),
             None => None,
         };
         let mut rows = Vec::new();
@@ -134,7 +140,14 @@ impl Workspaces {
                 .store
                 .workspace_flags(&row.id)?
                 .is_some_and(|flags| flags.archived);
-            if include_archived || !archived {
+            let is_child = match &parent_id {
+                Some(parent_id) => self
+                    .store
+                    .workspace_parent(&row.id)?
+                    .is_some_and(|link| &link.parent_id == parent_id),
+                None => true,
+            };
+            if (include_archived || !archived) && is_child {
                 rows.push(row);
             }
         }
