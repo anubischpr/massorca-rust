@@ -578,3 +578,7 @@ async fn inbox(ctx: RequestCtx, params: MessageInboxParams) -> Result<MessageInb
     })
     .await
 }
+
+#[cfg(test)]
+#[path = "messages_tests.rs"]
+mod tests;
