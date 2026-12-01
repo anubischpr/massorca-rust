@@ -19,7 +19,7 @@ use massorca_protocol::methods::teams::{TeamAccess, TeamRef};
 
 #[derive(Debug, Subcommand)]
 pub enum TaskCommand {
-    /// Creates a task on a team's Board, in the Open column.
+    /// Creates a task on a team's Board, in the To do column.
     Create(TaskCreateArgs),
     /// Lists tasks, oldest first, filtered by team or Board column.
     List(TaskListArgs),
@@ -30,7 +30,7 @@ pub enum TaskCommand {
     },
     /// Changes a task: its title, body, bot or project. An empty bot or project clears it.
     Update(TaskUpdateArgs),
-    /// Starts the task's bot on it, in the team's folder workspace. A failed start keeps the task Open with the reason.
+    /// Starts the task's bot on it, in the team's folder workspace. A failed start keeps the task in To do with the reason.
     Start {
         /// Task id.
         task: String,

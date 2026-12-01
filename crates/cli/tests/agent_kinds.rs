@@ -56,6 +56,34 @@ fn built_in_kinds_are_listed_with_owner_core() {
     assert_eq!(claude["resumable"], true);
     assert_eq!(claude["credentials"]["supported"], true);
     assert_eq!(claude["credentials"]["imported"], false);
+    assert_eq!(claude["credentials"]["sign_in"], "accounts");
+    assert_eq!(
+        kind(&kinds, "codex", "core")["credentials"]["sign_in"],
+        "accounts"
+    );
+    assert_eq!(gentle["credentials"]["sign_in"], "own");
+    assert_eq!(
+        kind(&kinds, "antigravity", "core")["credentials"]["sign_in"],
+        "host"
+    );
+}
+
+#[test]
+fn sign_in_is_listed_as_declared_and_absent_when_a_kind_has_none() {
+    let sandbox = Sandbox::new();
+    let mut own = fake_kind();
+    own["sign_in"] = json!("own");
+    declare(&sandbox, "own.json", &own.to_string());
+    let mut plain = fake_kind();
+    plain["id"] = json!("plain");
+    plain["name"] = json!("Plain agent");
+    declare(&sandbox, "plain.json", &plain.to_string());
+    let kinds = sandbox.json_ok("default", &["agent", "kinds"]);
+    assert_eq!(
+        kind(&kinds, "fake", "user")["credentials"]["sign_in"],
+        "own"
+    );
+    assert!(kind(&kinds, "plain", "user")["credentials"]["sign_in"].is_null());
 }
 
 #[test]
@@ -324,7 +352,12 @@ fn a_kind_with_choices_lists_them_in_json_and_in_text() {
     assert_eq!(choices[2]["efforts"], json!([]));
     assert_eq!(tuned["effort"]["levels"][2]["label"], "High");
     assert_eq!(tuned["effort"]["default"], "high");
-    assert!(kind(&kinds, "gentle-shell", "core").get("model").is_none());
+    let gentle = kind(&kinds, "gentle-shell", "core");
+    assert!(
+        gentle["model"].get("choices").is_none(),
+        "gentle-shell takes a free model, with no listed choices: {gentle}"
+    );
+    assert!(gentle["effort"]["levels"].is_array(), "{gentle}");
 
     sandbox
         .run("default", &["agent", "kinds"])

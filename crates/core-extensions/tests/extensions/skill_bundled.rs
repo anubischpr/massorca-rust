@@ -74,7 +74,7 @@ fn the_skill_ships_a_front_matter_that_names_it() {
 #[test]
 fn before_any_install_the_skill_is_not_placed() {
     let fixture = fixture();
-    let status = bundled_status(&fixture.store, massorca()).expect("the status");
+    let status = bundled_status(&fixture.home, &fixture.store, massorca()).expect("the status");
     assert_eq!(status.state, BundledState::NotPlaced);
     assert!(status.agents.is_empty());
 }
@@ -98,7 +98,7 @@ fn installing_writes_the_embedded_text_into_the_canonical_copy_and_records_its_d
         massorca().text()
     );
     assert_eq!(report.agents.len(), 1);
-    let status = bundled_status(&fixture.store, massorca()).expect("the status");
+    let status = bundled_status(&fixture.home, &fixture.store, massorca()).expect("the status");
     assert_eq!(status.state, BundledState::Current);
     assert_eq!(status.agents, vec![PlacementAgent::Claude]);
 }
@@ -129,7 +129,7 @@ fn every_chosen_agent_folder_reads_the_skill() {
             "{folder}"
         );
     }
-    let record = managed_placements(&fixture.store).expect("the record");
+    let record = managed_placements(&fixture.home, &fixture.store).expect("the record");
     let claude = record[0]
         .agents
         .iter()
@@ -164,7 +164,7 @@ fn refresh_brings_an_outdated_copy_to_this_build_for_the_same_agents() {
     agent_folder(&fixture.home, ".claude/skills");
     place_older_build(&fixture);
     assert_eq!(
-        bundled_status(&fixture.store, massorca())
+        bundled_status(&fixture.home, &fixture.store, massorca())
             .expect("status")
             .state,
         BundledState::Outdated
@@ -173,7 +173,7 @@ fn refresh_brings_an_outdated_copy_to_this_build_for_the_same_agents() {
     refresh_bundled(&fixture.home, &fixture.store, &fixture.staging, massorca())
         .expect("refreshed");
 
-    let status = bundled_status(&fixture.store, massorca()).expect("status");
+    let status = bundled_status(&fixture.home, &fixture.store, massorca()).expect("status");
     assert_eq!(status.state, BundledState::Current);
     assert_eq!(status.agents, vec![PlacementAgent::Claude]);
     assert_eq!(
@@ -201,7 +201,7 @@ fn refresh_keeps_a_copy_the_person_changed_and_places_nothing_new() {
     assert!(!fixture.home.join(".claude/skills/massorca").exists());
     assert_eq!(removal.agents.len(), 1);
     assert_eq!(
-        bundled_status(&fixture.store, massorca())
+        bundled_status(&fixture.home, &fixture.store, massorca())
             .expect("status")
             .state,
         BundledState::Outdated
@@ -234,7 +234,7 @@ fn unplacing_the_bundled_skill_removes_its_copies() {
     assert!(!fixture.home.join(".claude/skills/massorca").exists());
     assert!(!fixture.home.join(".agents/skills/massorca").exists());
     assert_eq!(
-        bundled_status(&fixture.store, massorca())
+        bundled_status(&fixture.home, &fixture.store, massorca())
             .expect("status")
             .state,
         BundledState::NotPlaced
@@ -305,7 +305,7 @@ fn a_copy_placed_under_other_commands_is_outdated_until_it_is_refreshed() {
         &[PlacementAgent::Claude],
     )
     .expect("the other build placed it");
-    let status = bundled_status(&fixture.store, massorca()).expect("the status");
+    let status = bundled_status(&fixture.home, &fixture.store, massorca()).expect("the status");
     assert_eq!(status.state, BundledState::Outdated);
 }
 

@@ -71,6 +71,8 @@ pub const SKILL_NOT_FOUND: &str = "skill.not_found";
 pub const SKILL_NOT_PLACEABLE: &str = "skill.not_placeable";
 /// Skill placement (SKL-02): the placement record on this host cannot be read, so nothing is removed.
 pub const SKILL_RECORD_INVALID: &str = "skill.record_invalid";
+/// Skill placement: another placement holds this host's placement lock past the wait; try again when it is done.
+pub const SKILL_PLACEMENT_BUSY: &str = "skill.placement_busy";
 /// A workspace has a live terminal or agent run, or is being removed: a removal whose runs did not stop stays
 /// `removing`, and a project with such a workspace cannot be forgotten.
 pub const WORKSPACE_BUSY: &str = "workspace.busy";

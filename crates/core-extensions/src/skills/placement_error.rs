@@ -27,6 +27,8 @@ pub enum PlacementError {
         #[source]
         source: io::Error,
     },
+    #[error("another skill placement is running on this host; try again")]
+    Busy,
     #[error("the placement record is unreadable: {0}")]
     InvalidRecord(String),
     #[error(transparent)]
