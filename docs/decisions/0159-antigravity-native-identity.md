@@ -47,7 +47,8 @@ Phase 1 shows that sign-in, read-only, as the kind's single account. It never si
 - **Binding.** A start that names `host` for a kind in that table uses the agent's own sign-in: no home, account `host`.
   So does a start that names no account when the project chose none and no stored account is active, so every
   Antigravity run records `host`, matching the list's `active: true`. Neither makes the kind's account history true, and a changed identity never refuses a start, so agy's own re-login
-  never blocks MassOrca. A start that names `host` for any other kind is refused as an unknown account, as before.
+  never blocks MassOrca. For these kinds the 0059 refusal for a removed active account does not apply: an unnamed start
+  uses `host`. A start that names `host` for any other kind is refused as an unknown account, as before.
 - **Resume.** A run that recorded `host` has no account home: the transcript check treats it as no account and looks
   under the vendor's override variable, then the default folder under the home.
 - **No removal.** Removing the `host` account is refused with `agent.credentials_unsupported`, saying the sign-in belongs
