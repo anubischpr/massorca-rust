@@ -1304,6 +1304,8 @@ pub enum AccountOrigin {
     Import,
     /// Made from the single home of 0056, or adopted from a home that had no row.
     Migrated,
+    /// The agent's own sign-in on this host, shown as its single `host` account and never stored (decision 0159).
+    Host,
     /// A value from a newer peer that this build does not know. Also what a peer that omits the field decodes to.
     #[default]
     #[serde(other)]
@@ -1736,6 +1738,7 @@ mod tests {
             ("sign_in", AccountOrigin::SignIn),
             ("import", AccountOrigin::Import),
             ("migrated", AccountOrigin::Migrated),
+            ("host", AccountOrigin::Host),
             ("from_a_newer_peer", AccountOrigin::Unknown),
         ] {
             let decoded: AccountOrigin =
