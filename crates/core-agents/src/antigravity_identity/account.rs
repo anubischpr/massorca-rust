@@ -10,9 +10,10 @@ use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{AccountOrigin, AccountState, AccountSummary};
 use massorca_protocol::methods::usage::HOST_ACCOUNT;
 
-use super::{NativeIdentity, native_home, native_kind};
+use super::{NativeIdentity, has_native_identity, native_home, native_reader};
 use crate::accounts::AccountUse;
 use crate::catalog::{Catalog, CatalogEntry};
+use crate::kind::KindDecl;
 use crate::sessions::{AgentError, Agents};
 
 /// How long a read identity is reused, so a loop of listings cannot become a loop of store reads or `security` spawns.
@@ -49,15 +50,23 @@ impl Agents {
     /// The `host` account of `kind`, when the kind has a native identity reader and is declared. Its identity comes
     /// from the short cache, or is read now when `fresh`.
     pub(crate) fn native_account(&self, kind: &str, fresh: bool) -> Option<AccountSummary> {
-        let entry = native_kind(kind)?;
-        let label = Catalog::load(self.kind_packages(), self.profile_dir())
+        let decl = self.host_decl(kind)?;
+        if !has_native_identity(&decl) {
+            return None;
+        }
+        let reader = native_reader(&decl.id)?;
+        let identity = native_home().map_or(NativeIdentity::Unsupported, |home| {
+            cached_identity(reader.kind, &home, fresh, reader.read)
+        });
+        Some(host_summary(decl.name, identity))
+    }
+
+    /// The valid declaration of `kind`, as the catalog reads it now. `None` when the kind is unknown or invalid.
+    pub(crate) fn host_decl(&self, kind: &str) -> Option<KindDecl> {
+        Catalog::load(self.kind_packages(), self.profile_dir())
             .find(kind)
             .and_then(CatalogEntry::valid)
-            .map(|decl| decl.name.clone())?;
-        let identity = native_home().map_or(NativeIdentity::Unsupported, |home| {
-            cached_identity(entry.kind, &home, fresh, entry.read)
-        });
-        Some(host_summary(label, identity))
+            .cloned()
     }
 
     /// The `host` account when `account` names it for a kind with a native identity; `None` otherwise.
@@ -93,21 +102,28 @@ fn host_summary(label: String, identity: NativeIdentity) -> AccountSummary {
 /// The account a start that names `host` uses for a kind with a native identity, as does a start that names none and
 /// has no stored account: the agent's own sign-in, with no home. A changed identity never refuses it, so agy's own
 /// re-login never blocks a start.
-pub(crate) fn host_use(kind: &str, named: Option<&str>) -> Option<AccountUse> {
-    (named == Some(HOST_ACCOUNT) && native_kind(kind).is_some()).then(|| AccountUse {
+pub(crate) fn host_use(decl: &KindDecl, named: Option<&str>) -> Option<AccountUse> {
+    (named == Some(HOST_ACCOUNT) && has_native_identity(decl)).then(|| AccountUse {
         home: None,
         account: Some(HOST_ACCOUNT.to_owned()),
     })
 }
 
-/// Refuses removing the `host` account of a kind with a native identity: the sign-in is the agent's own.
-pub(crate) fn refuse_host_removal(kind: &str, account: &str) -> Result<(), AgentError> {
-    match native_kind(kind) {
-        Some(entry) if account == HOST_ACCOUNT => Err(AgentError::new(
+/// Refuses removing the `host` account of a kind with a native identity: the sign-in is the agent's own. `decl` is the
+/// kind's valid declaration, or `None` when it has none.
+pub(crate) fn refuse_host_removal(
+    decl: Option<&KindDecl>,
+    account: &str,
+) -> Result<(), AgentError> {
+    let Some(decl) = decl.filter(|decl| has_native_identity(decl)) else {
+        return Ok(());
+    };
+    match native_reader(&decl.id) {
+        Some(reader) if account == HOST_ACCOUNT => Err(AgentError::new(
             codes::AGENT_CREDENTIALS_UNSUPPORTED,
             format!(
-                "the {kind} sign-in belongs to {}; sign out there with {}",
-                entry.owner, entry.sign_out
+                "the {} sign-in belongs to {}; sign out there with {}",
+                decl.id, reader.owner, reader.sign_out
             ),
         )),
         _ => Ok(()),
@@ -148,7 +164,8 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "id": "antigravity",
             "name": "Antigravity",
-            "program": ["agy"]
+            "program": ["agy"],
+            "sign_in": "host"
         }))
         .unwrap()
     }
