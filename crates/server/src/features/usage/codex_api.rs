@@ -38,14 +38,30 @@ pub(super) fn headers(credential: &Credential) -> Vec<(&'static str, Zeroizing<S
     headers
 }
 
+/// The top-level keys the mapping reads.
+const USED_TOP_KEYS: &[&str] = &["plan_type", "rate_limit", "rate_limit_reset_credits"];
+
+/// One debug line with the shape of an answer: whether each of the two windows is absent, null, an object or other, and
+/// the names of the top-level keys the mapping did not use. Never a value.
+fn log_shape(answer: &Map<String, Value>, limits: Option<&Map<String, Value>>) {
+    let unused = official::unused(answer, USED_TOP_KEYS);
+    tracing::debug!(
+        primary_window = official::shape_of(limits.and_then(|limits| limits.get("primary_window"))),
+        secondary_window = official::shape_of(limits.and_then(|limits| limits.get("secondary_window"))),
+        unused_top_keys = %official::key_names(&unused),
+        "read the codex usage answer's shape"
+    );
+}
+
 /// The reading of an answer, or why it is not one.
 pub(super) fn parse(body: &[u8]) -> Result<Reading, String> {
     let answer = official::object(body)?;
+    let limits = answer.get("rate_limit").and_then(Value::as_object);
+    log_shape(&answer, limits);
     let plan = answer
         .get("plan_type")
         .and_then(Value::as_str)
         .ok_or_else(|| NOT_EXPECTED.to_owned())?;
-    let limits = answer.get("rate_limit").and_then(Value::as_object);
     let mut windows: Vec<UsageWindow> = Vec::new();
     for key in ["primary_window", "secondary_window"] {
         if let Some(window) = limits.and_then(|limits| window(limits.get(key)))
@@ -70,12 +86,15 @@ fn window(value: Option<&Value>) -> Option<UsageWindow> {
     let object = value?.as_object()?;
     let seconds = number(object.get("limit_window_seconds")).filter(|seconds| *seconds > 0.0)?;
     let minutes = (seconds / 60.0).ceil();
-    let (kind, canonical) = [
+    let Some((kind, canonical)) = [
         (WindowKind::Session, SESSION_MINUTES),
         (WindowKind::Weekly, WEEKLY_MINUTES),
     ]
     .into_iter()
-    .find(|(_, canonical)| (minutes - f64::from(*canonical)).abs() <= TOLERANCE_MINUTES)?;
+    .find(|(_, canonical)| (minutes - f64::from(*canonical)).abs() <= TOLERANCE_MINUTES) else {
+        tracing::debug!("codex window of {} minutes left out", minutes as u64);
+        return None;
+    };
     let used = number(object.get("used_percent"));
     Some(UsageWindow {
         window_minutes: Some(canonical),
@@ -109,6 +128,7 @@ mod tests {
 
     use super::parse;
     use crate::features::usage::Reading;
+    use crate::features::usage::fake_endpoint::Captured;
 
     fn read(answer: &Value) -> Reading {
         parse(answer.to_string().as_bytes()).expect("a reading")
@@ -219,5 +239,65 @@ mod tests {
         ] {
             assert!(parse(answer.to_string().as_bytes()).is_err(), "{answer}");
         }
+    }
+
+    /// Runs `answer` through [`parse`] with a capture subscriber at trace: the result, and every log line.
+    fn parse_logged(answer: &Value) -> (Result<Reading, String>, String) {
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish();
+        let result =
+            tracing::subscriber::with_default(subscriber, || parse(answer.to_string().as_bytes()));
+        (result, captured.text())
+    }
+
+    /// A window of another length is logged by its minutes only: no value of it, and no plan name.
+    #[test]
+    fn a_window_of_another_length_is_logged_by_its_minutes_only() {
+        const MARKER: &str = "zqxmarker";
+        let (result, logs) = parse_logged(&json!({
+            "plan_type": format!("{MARKER}-plan"),
+            "rate_limit": {
+                "primary_window": { "used_percent": 5.0, "limit_window_seconds": 3_600, "reset_at": MARKER },
+                "secondary_window": { "used_percent": 6.0, "limit_window_seconds": 3_601 }
+            }
+        }));
+        assert!(result.is_ok(), "the plan is a reading");
+        assert!(
+            logs.contains("codex window of 60 minutes left out"),
+            "{logs}"
+        );
+        assert!(
+            logs.contains("codex window of 61 minutes left out"),
+            "{logs}"
+        );
+        assert!(!logs.contains(MARKER), "{logs}");
+    }
+
+    /// The shape line names each window as absent, null or object, and the unused top-level keys (the rest counted), and
+    /// holds no value or odd key name.
+    #[test]
+    fn the_shape_line_names_window_kinds_and_unused_keys_but_no_value() {
+        const MARKER: &str = "zqxmarker";
+        let odd_key = format!("odd {MARKER} key with a symbol!{}", "x".repeat(30));
+        let (result, logs) = parse_logged(&json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": { "used_percent": 12.5, "limit_window_seconds": 18_000 },
+                "secondary_window": null
+            },
+            "rate_limit_reset_credits": { "available_count": 2 },
+            "email_hint": format!("{MARKER}@example.invalid"),
+            odd_key: MARKER,
+        }));
+        assert!(result.is_ok(), "the plan is a reading");
+        assert!(logs.contains("primary_window=\"object\""), "{logs}");
+        assert!(logs.contains("secondary_window=\"null\""), "{logs}");
+        assert!(logs.contains("email_hint"), "{logs}");
+        assert!(logs.contains("and 1 other keys"), "{logs}");
+        assert!(!logs.contains(MARKER), "{logs}");
     }
 }

@@ -347,6 +347,23 @@ pub struct KindModel {
     /// The choices in declared order. Empty when the list is account-scoped and the vendor CLI reports it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<KindModelChoice>,
+    /// When `agent.models` may run the kind's listing. Absent: the kind lists no models, or an older service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<ModelListing>,
+}
+
+/// When a kind's model listing may run (decision 0166, amendment of 2026-12-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelListing {
+    /// Any time, including a client's read in the background.
+    Background,
+    /// Only when the person asks for the models, such as when a picker opens: the listing runs a program that may
+    /// change the vendor's own files, so a client never reads it in the background.
+    OnDemand,
+    /// A value from a newer service; a client treats it like `on_demand`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One model choice of a kind.

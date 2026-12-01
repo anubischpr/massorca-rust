@@ -1,0 +1,18 @@
+gentle-shell: self-update: the installed release is current
+gentle-shell: gentle-ai pin changed to 0.9.4; provisioning the companion packages
+gentle-shell: provisioning <home> with the gentle-ai companion packages
+Error: the companion package index could not be read
+gentle-shell: automatic setup failed (exit 1); starting anyway with the packages on disk
+provider  model              context  max-out  thinking  images
+nan       deepseek-v4-flash  1M       393.2K   yes       no
+nan       deepseek-v4-pro    1M       393.2K   yes       no
+nan       gemma4             128K     32K      yes       yes
+nan       glm5.3             1M       262K     yes       no
+nan       glm5.3-flash       1M       262K     yes       no
+nan       hy4                256K     64K      yes       no
+nan       kimi-k3.1-pro      1M       262K     yes       yes
+nan       mimo-v2.6-flash    1M       262K     yes       no
+nan       qwen3.6            256K     64K      yes       no
+nan       qwen3.8-flash      1M       262K     yes       no
+nan       qwen3.8-max        1.0M     262K     yes       yes
+nan       plain-chat         128K     8K       no        no
