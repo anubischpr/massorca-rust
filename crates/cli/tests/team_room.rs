@@ -134,7 +134,11 @@ fn a_line_becomes_a_started_task_for_the_bot_it_names_and_the_bot_answers() {
     assert_eq!(lines[1]["text"], "Added to the Board: Parse the headers");
     let task = &lines[1]["task"];
     assert_eq!(task["origin"], "room", "{task}");
-    assert_eq!(task["column"], "running", "{task}");
+    // The fake agent asks at once, so on a slow runner the started task may already be waiting.
+    assert!(
+        task["column"] == "running" || task["column"] == "waiting",
+        "{task}"
+    );
     let task_id = task["id"].as_str().expect("task id").to_owned();
     let session = task["session_id"]
         .as_str()

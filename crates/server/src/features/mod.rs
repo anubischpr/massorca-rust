@@ -20,6 +20,7 @@ pub(crate) mod first_prompt_rename;
 mod forwards;
 mod git;
 mod glab_login;
+mod history;
 mod host;
 mod hosted_review;
 mod hosted_services;
@@ -84,6 +85,7 @@ const FEATURES: &[(Register, Descriptors)] = &[
     (host::register, host::commands::descriptors),
     (self_update::register, self_update::commands::descriptors),
     (usage::register, usage::commands::descriptors),
+    (history::register, history::commands::descriptors),
     (tools::register, tools::commands::descriptors),
     (config::register, config::commands::descriptors),
     (projects::register, projects::commands::descriptors),

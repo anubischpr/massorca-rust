@@ -89,7 +89,8 @@ Option B, a run as another OS user or in a sandbox, is not built. It is an owner
     tasks that never started included); routines (`add`, `update`, `resume`, `run`), a person's line in
     `team.room_post`, `team.bot_add`, `team.bot_rm` and `team.bot_update` (its name included, since the room starts a
     bot by name, so swapping two bots' names would start one in place of the other), which the router, the timer or
-    a later start acts on, by every place the team uses; `team.project_add` and `team.project_update` by where
+    a later start acts on, by every place the team uses; a `team.update` that changes the name, by the same places,
+    while `team.create` is refused for a run (G-i); `team.project_add` and `team.project_update` by where
     the project runs (its linked Workspaces project, else the team folder), before and after the change; membership
     alone never passes any of these; `team.delegate` stays in the
     run's own team and session, since a child filed in another team runs in that team's folder, and a writing child's
@@ -111,20 +112,20 @@ Option B, a run as another OS user or in a sandbox, is not built. It is an owner
   are checked; the refusal (`request.invalid_params`) says so. The owner's arguments are unchanged. A mode the service
   derives from the owner's own settings, such as a full-access team the owner made, is not the run's request and
   stays. A run's own
-  `agent.start` env (`--env`) sets no variable that redirects a home, a credential, a vendor endpoint or config, or
-  names the run (`request.invalid_params`): every name the vault refuses (decision 0071, 0174 A5: `PATH`, `HOME`,
-  `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, temp folders, loaders, trust stores, proxies, every `*_BASE_URL`), the
-  `MASSORCA_` and `XDG_` prefixes; the `_KEY`, `_KEY_ID`, `_TOKEN`, `_TOKEN_FILE`, `_SECRET`, `_PASSWORD`,
-  `_CREDENTIALS`, `_PROFILE`, `HOME` (so `GNUPGHOME` too), `_CONFIG_DIR`, `_CONFIG_FILE`, `_BASE_URL`, `_API_URL`,
-  `_ENDPOINT`, `_HOST` and `_PROXY` suffixes; `KUBECONFIG`, `DOCKER_CONFIG`, `ZDOTDIR` and `CLOUDSDK_CONFIG`; and every
-  variable a
-  declared kind names: its credential home (`credentials.home_env`), the
-  vendor override of each credential source, the variables it strips for a profile home or an account sign-in, its
-  transcript folder variable and its inherited session markers. The names come from every declared kind, not only the
-  one started, so a run cannot point one kind at another kind's home. A kind needs none of them from a start: its home,
-  credentials and endpoint come from the profile and the owner's standing settings. The rule is deliberately broad
-  and refuses some harmless names (`JAVA_HOME`, a `*_HOST` that is only a label): a run that needs one asks the owner
-  to start the agent. The owner's env is unchanged.
+  `agent.start` env (`--env`) is an allowlist (G-h, amended 2026-11-30): a run sets only the names the started kind
+  lists in its declaration's optional `run_env`, compared without case. Absent, as in every built-in kind, means a run
+  sets none. Any other name is refused (`request.invalid_params`); the message names the allowed names, or says the kind
+  allows none, and says to ask the owner. The G-b denylist stays as a floor inside the allowlist, in two steps. When the
+  catalog loads, a kind is invalid when its `run_env` lists a name the fixed floor refuses or a variable that kind
+  itself names; it cannot see the other kinds' names then. At each start, the floor is checked again against the names
+  every declared kind gives, so no kind can let a run set another kind's home. The floor is every
+  name the vault refuses (decision 0071, 0174 A5: `PATH`, `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, temp
+  folders, loaders, trust stores, proxies, every `*_BASE_URL`), the `MASSORCA_` and `XDG_` prefixes; the `_KEY`,
+  `_KEY_ID`, `_TOKEN`, `_TOKEN_FILE`, `_SECRET`, `_PASSWORD`, `_CREDENTIALS`, `_PROFILE`, `HOME`, `_CONFIG_DIR`,
+  `_CONFIG_FILE`, `_BASE_URL`, `_API_URL`, `_ENDPOINT`, `_HOST` and `_PROXY` suffixes; `KUBECONFIG`, `DOCKER_CONFIG`,
+  `ZDOTDIR` and `CLOUDSDK_CONFIG`; and every variable a declared kind names (its credential home, the vendor override
+  of each credential source, its account and profile strip lists, its transcript folder variable and its inherited
+  session markers). The owner's env is unchanged.
 - D7 Delegate token. `agent.delegate` over a run's connection must carry the parent run's token
   (`agent.delegate_token_required` otherwise); core-agents then checks that it is the parent's (decision
   [0170](0170-delegated-children-report-back.md), 0055). The owner's client may still omit it.
@@ -178,22 +179,51 @@ Named gaps, each a follow-up row:
   prefixes, suffixes and names, and every variable the declared kinds name. It is deliberately broad: a run asks the
   owner for anything else. `terminal.create --env` is not checked: a shell
   a run opens in its scope is not an agent run (G3).
-- G-h (open) The refused env names of G-b grew one review finding at a time, which is the shape of a denylist: the
-  next credential or config variable nobody listed passes. A run's `--env` should instead move to an allowlist of the
-  variables a kind declares it needs. That is proposed as the next security PR after the live-run test; it is not
-  started.
-- G-i (open) `team.update` checks only the `access` field and `team.create` is open, so a run can rename any team and
-  create one under the old name. An owner's `@team:Name` line then files its Todo task in the run's team, where the
-  run reads it. It starts nothing, so it is an information leak, not an out-of-scope start. The fix is to check a
-  run's team rename with `require_team_in_scope`.
+- G-h (fixed, 2026-11-30) The refused env names of G-b grew one review finding at a time, which is the shape of a
+  denylist: the next credential or config variable nobody listed passes. A run's `--env` is now an allowlist, the
+  kind's `run_env` (D6), with the G-b denylist kept as a floor that the catalog and the start both apply.
+- G-i (fixed, 2026-11-30) `team.update` checked only the `access` field and `team.create` was open, so a run could
+  rename any team and create one under the old name; an owner's `@team:Name` line then filed its Todo task in the
+  run's team, where the run read it. `team.create` is now refused for a run (`permission.run_scope`, the D5 shape),
+  and a change to what the room router reads or where work runs (the name, the purpose, the workspaces flag) needs
+  every place the team uses in the run's scope (`require_team_in_scope`), as a bot's rename does; the router puts every
+  team's purpose in its routing prompt. Since the router matches team names without case, a create or a rename whose
+  name differs from another team's only in case is refused with `team.name_in_use`, for the owner too. A team's shape
+  (`character`) stays open to a run, and full access stays the owner's choice. No existing flow has a run make teams: the run instructions, `docs/cli.md`, room
+  routing and delegation all leave team creation to the owner.
 - G-c (fixed, 2026-11-30) `team.bot_add`, `team.bot_rm`, `team.bot_update`, `team.project_add` and
   `team.project_update` were open to a run, so a run could add a bot of its choosing to any team, or repoint its team
   project's `source_project` to another project and then `team.delegate`, which made the child's worktree there
   before the core refused the spawn. These methods are now checked by their handlers where the change takes effect
   (D4), and `team.delegate` checks a writing child's place before the child is stored or anything is made.
-- G-j (open) `team.delegate` from a bot run into another team is refused with `permission.run_scope`, but the message
-  says to leave out `team` or post in the other team's room, with no `ask the owner` way out (D5). The test
-  `a_bot_run_is_refused_into_another_team` in `crates/cli/tests/run_scope_live/teams.rs` stays `#[ignore]` until it does.
+- G-j (fixed, 2026-11-30) `team.delegate` from a bot run into another team was refused without the D5 way out or
+  `data`. The refusal now has both: leave out `team`, post in the other team's room, or ask the owner to delegate it
+  from their own client; `requested_project` is the project the other team's folder lives in. The live test
+  `teams::a_bot_run_is_refused_into_another_team` runs unignored.
+- G-k Names inside a run's own scope. A run may rename the workspaces of its project, and the bots, routines and team
+  projects of a team whose every place is in its scope, and that team itself, so it can swap two names there and an
+  owner's later command or room line reaches the other one. Each such target runs in the run's scope, so nothing
+  starts outside it. A run may also remove a team project or a routine of any team (open, they start nothing), which
+  makes the owner's name unknown: the line is refused, never redirected.
+
+### Entities the owner addresses by name
+
+A name is how the owner points at something from a room line, a mention or the composer. A run never makes a name
+point at something outside its scope.
+
+| Entity | How the owner addresses it | Run can create | Run can rename | Rule now |
+|---|---|---|---|---|
+| Team | `@team:Name` in a room line, matched without case; `--team NAME` (id, then exact name) | No | Only a team whose every place is in its scope | `team.create` refused; the router-visible fields (name, purpose) and `workspaces` check `require_team_in_scope`; a name the router reads as another team's (`team_route_key`: ignoring ASCII case and the quotes, dots and stars it trims) is refused, owner included (G-i) |
+| Bot | `@Name` in a room line; `--bot NAME` within its team | Only in a team in its scope | Only in a team in its scope | `team.bot_add`, `team.bot_update` by every place the team uses (G-c) |
+| Team project | `@project:Name` in a room line; `--project NAME` within its team | Only where it runs in its scope | Only where it runs in its scope, before and after | `team.project_add`, `team.project_update` by where it runs (G-c); `team.project_rm` is open and makes the name unknown |
+| File | `@file:path` inside a team project's folder | Not a record | Not a record | Resolved inside its project's folder; leaving it is `team.room_file_outside` |
+| Routine | `team routine ... NAME` within its team (id, then the first exact name) | Only in a team in its scope | Only in a team in its scope | `team.routine_add`, `team.routine_update` by every place the team uses; `team.routine_rm` is open and starts nothing |
+| Project | `--project NAME` (id, name or path; names are unique) | No (`project.add` is host-wide) | Only its own project | `project.update` is scoped by its project |
+| Workspace | `--workspace NAME` (id, name or path; a name used in two projects is `selector.ambiguous`) | Only in its project | Only in its project | `workspace.create`, `workspace.rename` scoped; a same name elsewhere is refused, never picked |
+| Automation | `automation ... NAME` (id, then exact name; a name used twice is refused) | Only in its project | Only in its project, old and new | `automation.create`, `automation.update` by project |
+| Session | id or id prefix only; the title is display text | Only in its scope | Its title, which no selector reads | Starts pass the agents core (D4) |
+| Agent kind | `@kind` in a prompt; `agent start KIND` | No (profile files, packages and extensions are host-wide) | No | A file the run's process writes into the profile is outside this policy (What this does not do) |
+
 
 ## Consequences
 
@@ -215,10 +245,13 @@ fake agent as the run. Each run's session and token are read from its own termin
   `automations::a_run_runs_an_automation_of_its_own_project_and_is_refused_for_another`, and
   `orchestration::a_coordinator_run_binds_its_own_terminal_to_a_run_and_not_another_projects`.
 - D4, teams: `teams::a_bot_run_delegates_within_its_team` and
-  `teams::a_coordinator_run_manages_its_own_teams_board_task_that_never_started`. The refusal into another team is ignored
-  until G-j is fixed.
+  `teams::a_coordinator_run_manages_its_own_teams_board_task_that_never_started`. The refusal into another team (G-j):
+  `teams::a_bot_run_is_refused_into_another_team`.
 - D6: `agents::a_run_cannot_pass_launch_arguments_of_its_own` and
-  `agents::a_run_cannot_redirect_its_home_but_a_harmless_variable_reaches_its_child`.
+  `agents::a_run_cannot_redirect_its_home_but_a_harmless_variable_reaches_its_child`, whose fake kind lists `MY_FLAG`
+  in `run_env` and refuses an unlisted name (G-h). Unit tests: `a_run_handle_sets_only_the_env_names_its_kind_allows`
+  and `a_kind_cannot_allow_a_run_to_set_a_floor_variable` (core-agents).
+- G-i: `record_scope_tests::a_run_creates_no_team_and_renames_only_a_team_in_its_scope` (server).
 - D2: `agents::a_stale_run_token_fails_the_handshake_once_the_run_has_ended`.
 - The owner keeps access: `agents::the_owner_keeps_the_commands_a_run_is_refused`, and the owner halves of the automation,
   orchestration and team cases.

@@ -113,10 +113,8 @@ fn a_bot_run_delegates_within_its_team() {
     assert_eq!(delegated["task"]["team_id"], team, "{delegated}");
 }
 
-/// Observed: `team delegate --team beta` from a bot run is refused with `permission.run_scope`, but the message has no
-/// "ask the owner" way out and `data` is null, where ADR 0191 D5 asks for both.
+/// `team delegate --team beta` from a bot run is refused in the D5 shape: an "ask the owner" way out and `data` (G-j).
 #[test]
-#[ignore = "observed: team delegate refusal has no 'ask the owner' way out and null data, unlike ADR 0191 D5"]
 fn a_bot_run_is_refused_into_another_team() {
     let sandbox = team_sandbox();
     let (bruno, _task) = bot_run(&sandbox, "alpha", "bruno", "Parse the headers");
