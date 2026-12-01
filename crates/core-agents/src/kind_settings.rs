@@ -16,7 +16,8 @@ use massorca_protocol::methods::agents::{KindSettings, KindSettingsSetParams};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::kind::KindDecl;
+use crate::kind::{KindDecl, valid_option_value};
+use crate::model_catalog::Listed;
 use crate::provided_env::{ProviderError, SecretGrant, has_reserved_prefix, same_name};
 
 /// Most standing arguments of a kind.
@@ -35,6 +36,9 @@ pub struct StandingSettings {
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// The launch options set, by field id, each a model id (decision 0211). Not secrets.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, String>,
 }
 
 impl Drop for StandingSettings {
@@ -51,6 +55,7 @@ impl fmt::Debug for StandingSettings {
             .field("program", &self.program)
             .field("args", &self.args)
             .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("options", &self.options)
             .finish()
     }
 }
@@ -99,13 +104,82 @@ pub enum SettingsError {
     InvalidValue(String),
     #[error("a kind takes at most {MAX_ENV} variables")]
     TooManyVariables,
+    #[error("{0} is not a launch option the kind declares")]
+    UnknownOption(String),
+    #[error("the value of {0} must be a model id of letters, digits, - _ . : or /")]
+    InvalidOption(String),
+}
+
+/// The model ids a launch option may take: the kind's declared choices, and what its last listing gives, as a start names
+/// them: a row's id, a variant's id, and a grouped row's id with each level (decision 0211).
+pub(crate) fn listed_option_ids(decl: &KindDecl, rows: &[Listed]) -> Vec<String> {
+    let mut ids: Vec<String> = decl.model.as_ref().map_or_else(Vec::new, |model| {
+        model
+            .choices
+            .iter()
+            .map(|choice| choice.id.clone())
+            .collect()
+    });
+    for row in rows {
+        ids.push(row.id.clone());
+        ids.extend(row.variants.iter().map(|variant| variant.id.clone()));
+        ids.extend(
+            row.efforts
+                .iter()
+                .flatten()
+                .map(|level| format!("{}-{level}", row.id)),
+        );
+    }
+    ids
+}
+
+impl KindDecl {
+    /// The launch option arguments a start passes (decision 0211): `<flag>` and one JSON object,
+    /// `{"<json_path>":{"<field>":"<model id>"}}` with the fields the settings set, when the start's model takes the
+    /// declared prefix. Nothing when no field is set or the model does not take the settings.
+    #[must_use]
+    pub(crate) fn launch_settings_args(
+        &self,
+        model: Option<&str>,
+        standing: &StandingSettings,
+    ) -> Vec<String> {
+        let Some(launch) = self
+            .launch_settings
+            .as_ref()
+            .filter(|launch| launch.applies_to(model))
+        else {
+            return Vec::new();
+        };
+        let fields: serde_json::Map<String, serde_json::Value> = launch
+            .fields
+            .iter()
+            .filter_map(|field| {
+                standing
+                    .options
+                    .get(&field.id)
+                    .map(|value| (field.id.clone(), serde_json::Value::String(value.clone())))
+            })
+            .collect();
+        if fields.is_empty() {
+            return Vec::new();
+        }
+        let mut root = serde_json::Map::new();
+        root.insert(launch.json_path.clone(), serde_json::Value::Object(fields));
+        vec![
+            launch.flag.clone(),
+            serde_json::Value::Object(root).to_string(),
+        ]
+    }
 }
 
 impl StandingSettings {
     /// Whether nothing is set: such settings are removed instead of stored.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.program.is_none() && self.args.is_empty() && self.env.is_empty()
+        self.program.is_none()
+            && self.args.is_empty()
+            && self.env.is_empty()
+            && self.options.is_empty()
     }
 
     /// The standing arguments, then the caller's: an option given at the start comes later, so it wins.
@@ -202,6 +276,23 @@ impl StandingSettings {
         if next.env.len() > MAX_ENV {
             return Err(SettingsError::TooManyVariables);
         }
+        for name in &change.remove_options {
+            next.options.remove(name);
+        }
+        for (field, value) in &change.options {
+            if decl
+                .launch_settings
+                .as_ref()
+                .and_then(|launch| launch.field(field))
+                .is_none()
+            {
+                return Err(SettingsError::UnknownOption(field.clone()));
+            }
+            if !valid_option_value(value) {
+                return Err(SettingsError::InvalidOption(field.clone()));
+            }
+            next.options.insert(field.clone(), value.clone());
+        }
         *self = next;
         Ok(())
     }
@@ -220,6 +311,8 @@ impl StandingSettings {
                 .filter(|name| env_name_class(name) == EnvClass::Endpoint)
                 .cloned()
                 .collect(),
+            launch_fields: Vec::new(),
+            options: self.options.clone(),
         }
     }
 
@@ -570,12 +663,146 @@ mod tests {
         }
     }
 
+    fn orchestrator() -> KindDecl {
+        KindDecl::from_json(
+            &json!({
+                "id": "antigravity",
+                "name": "Antigravity",
+                "program": ["agy"],
+                "launch_settings": {
+                    "flag": "--settings",
+                    "json_path": "orchestrator",
+                    "when_model_prefix": "gemini-pro-orchestrator",
+                    "fields": [
+                        { "id": "planner", "label": "Orchestrator model", "help": "Plans the work." },
+                        { "id": "executor", "label": "Executor model", "help": "Carries out the plan." }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .expect("the kind parses")
+    }
+
+    fn options(pairs: &[(&str, &str)]) -> StandingSettings {
+        let mut settings = StandingSettings::default();
+        settings.options = pairs
+            .iter()
+            .map(|(field, value)| ((*field).to_owned(), (*value).to_owned()))
+            .collect();
+        settings
+    }
+
+    #[test]
+    fn an_orchestrator_start_passes_the_set_fields_as_one_settings_argument() {
+        let both = options(&[
+            ("planner", "gemini-4-neon-high"),
+            ("executor", "gemini-4-hydrogen-high"),
+        ]);
+        let args =
+            orchestrator().launch_settings_args(Some("gemini-pro-orchestrator-argon"), &both);
+        assert_eq!(args.len(), 2, "{args:?}");
+        assert_eq!(args[0], "--settings");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&args[1]).expect("json"),
+            json!({ "orchestrator": {
+                "planner": "gemini-4-neon-high",
+                "executor": "gemini-4-hydrogen-high"
+            } })
+        );
+
+        let planner = options(&[("planner", "gemini-4-neon-high")]);
+        assert_eq!(
+            orchestrator().launch_settings_args(Some("gemini-pro-orchestrator"), &planner),
+            [
+                "--settings",
+                r#"{"orchestrator":{"planner":"gemini-4-neon-high"}}"#
+            ]
+        );
+    }
+
+    #[test]
+    fn no_settings_argument_without_a_set_field_or_an_orchestrator_model() {
+        let set = options(&[("planner", "gemini-4-neon-high")]);
+        let decl = orchestrator();
+        assert!(decl.launch_settings_args(None, &set).is_empty());
+        assert!(
+            decl.launch_settings_args(Some("gemini-4-neon-high"), &set)
+                .is_empty()
+        );
+        assert!(
+            decl.launch_settings_args(
+                Some("gemini-pro-orchestrator"),
+                &StandingSettings::default()
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_change_names_only_a_declared_field_and_a_model_id_value() {
+        let decl = orchestrator();
+        let mut settings = StandingSettings::default();
+        let unknown = KindSettingsSetParams {
+            kind: "antigravity".into(),
+            options: BTreeMap::from([("bogus".to_owned(), "gemini-4-neon-high".to_owned())]),
+            ..KindSettingsSetParams::default()
+        };
+        assert_eq!(
+            settings.apply(&unknown, &decl),
+            Err(SettingsError::UnknownOption("bogus".into()))
+        );
+        let spaced = KindSettingsSetParams {
+            kind: "antigravity".into(),
+            options: BTreeMap::from([("planner".to_owned(), "has space".to_owned())]),
+            ..KindSettingsSetParams::default()
+        };
+        assert_eq!(
+            settings.apply(&spaced, &decl),
+            Err(SettingsError::InvalidOption("planner".into()))
+        );
+        assert!(
+            settings.options.is_empty(),
+            "a refused change stores nothing"
+        );
+    }
+
+    #[test]
+    fn the_listed_ids_are_a_row_its_variants_and_each_level_of_a_grouped_row() {
+        use crate::kind::ListingFormat;
+        let mut grouped = crate::model_catalog::parse_listing(
+            ListingFormat::Lines,
+            "gemini-4-neon\tGemini 4 Neon\n",
+        )
+        .remove(0);
+        grouped.efforts = Some(vec!["high".to_owned(), "xhigh".to_owned()]);
+        let ids = super::listed_option_ids(&orchestrator(), &[grouped]);
+        assert!(ids.contains(&"gemini-4-neon".to_owned()));
+        assert!(ids.contains(&"gemini-4-neon-high".to_owned()));
+        assert!(ids.contains(&"gemini-4-neon-xhigh".to_owned()));
+        assert!(!ids.contains(&"gemini-4-neon-low".to_owned()));
+    }
+
+    #[test]
+    fn the_view_shows_the_set_options_and_their_values() {
+        let view = options(&[("planner", "gemini-4-neon-high")]).view("antigravity");
+        assert_eq!(
+            view.options.get("planner").map(String::as_str),
+            Some("gemini-4-neon-high")
+        );
+        assert!(
+            view.launch_fields.is_empty(),
+            "the service fills the declared fields"
+        );
+    }
+
     #[test]
     fn the_caller_comes_after_the_standing_arguments_and_wins_each_variable() {
         let settings = StandingSettings {
             program: None,
             args: vec!["--model".to_owned(), "standing".to_owned()],
             env: env(&[("SHARED", "standing"), ("ONLY_STANDING", "s")]),
+            options: BTreeMap::new(),
         };
         assert_eq!(
             settings.args_with(&["--model".to_owned(), "caller".to_owned()]),
@@ -591,6 +818,7 @@ mod tests {
             program: None,
             args: Vec::new(),
             env: env(&[("SHARED", "standing"), ("API_TOKEN", SECRET)]),
+            options: BTreeMap::new(),
         };
         let caller = env(&[("SHARED", "caller")]);
 
@@ -659,6 +887,7 @@ mod tests {
             program: None,
             args: Vec::new(),
             env: env(&[("FAKE_BASE_URL", "http://127.0.0.1:9/"), ("SHARED", "s")]),
+            options: BTreeMap::new(),
         };
         let run = settings.env_for(SecretGrant::Provide, &env(&[("SHARED", "caller")]));
         assert_eq!(
@@ -710,6 +939,7 @@ mod tests {
             program: Some("fake".to_owned()),
             args: Vec::new(),
             env: env(&[("API_TOKEN", SECRET)]),
+            options: BTreeMap::new(),
         };
         let shown = format!("{settings:?}");
         assert!(
