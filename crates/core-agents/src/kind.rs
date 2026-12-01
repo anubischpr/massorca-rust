@@ -2633,6 +2633,38 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_gentle_shell_declares_a_typed_model_and_effort_without_discovery() {
+        const CORE: &str = include_str!("../kinds/gentle-shell.json");
+        const PACKAGE: &str =
+            include_str!("../../../packages/agents/massorca.gentle-shell/agents/gentle-shell.json");
+        assert_eq!(
+            CORE, PACKAGE,
+            "the package copy is byte-identical to the core one"
+        );
+        let kind = KindDecl::from_json(CORE).unwrap();
+        assert!(kind.problems().is_empty(), "{:?}", kind.problems());
+        let model = kind.model.as_ref().expect("a model is declared");
+        assert_eq!(model.flag.as_deref(), Some("--model"));
+        assert!(model.choices.is_empty(), "the choices come from no listing");
+        assert!(model.discover.is_none(), "model discovery is not declared");
+        assert!(
+            model.live.is_none(),
+            "a model change waits for the next resume"
+        );
+        let effort = kind.effort.as_ref().expect("an effort is declared");
+        assert_eq!(effort.flag.as_deref(), Some("--thinking"));
+        let levels: Vec<&str> = effort
+            .levels
+            .iter()
+            .map(|level| level.id.as_str())
+            .collect();
+        assert_eq!(
+            levels,
+            ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+    }
+
+    #[test]
     fn a_ready_screen_and_a_confirm_line_are_one_line_of_screen_text() {
         let declared = |ready: &str, confirm: &str| {
             serde_json::json!({
@@ -3316,7 +3348,19 @@ mod tests {
 
         let gentle = KindDecl::from_json(include_str!("../kinds/gentle-shell.json"))
             .expect("gentle-shell parses");
-        assert!(gentle.model.is_none() && gentle.effort.is_none());
+        let gentle_model = gentle.model.as_ref().expect("gentle-shell takes a model");
+        assert_eq!(gentle_model.flag.as_deref(), Some("--model"));
+        assert!(
+            gentle_model.choices.is_empty(),
+            "no listing declares its choices"
+        );
+        assert_eq!(
+            gentle
+                .effort
+                .as_ref()
+                .and_then(|effort| effort.flag.as_deref()),
+            Some("--thinking")
+        );
     }
 
     fn with_sources(credentials: serde_json::Value) -> Vec<String> {

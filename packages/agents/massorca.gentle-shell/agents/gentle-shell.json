@@ -44,5 +44,18 @@
       "tone": "warning"
     }
   ],
-  "default_permission_mode": "normal"
+  "default_permission_mode": "normal",
+  "model": { "flag": "--model" },
+  "effort": {
+    "flag": "--thinking",
+    "levels": [
+      { "id": "off", "label": "Off" },
+      { "id": "minimal", "label": "Minimal" },
+      { "id": "low", "label": "Low" },
+      { "id": "medium", "label": "Medium" },
+      { "id": "high", "label": "High" },
+      { "id": "xhigh", "label": "Extra high" },
+      { "id": "max", "label": "Max" }
+    ]
+  }
 }
