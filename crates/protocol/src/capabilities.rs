@@ -206,3 +206,5 @@ pub const ORCHESTRATION: &str = "orchestration/1";
 /// acts as that run, which may create sessions, workspaces and terminals only in its own project. A client without it
 /// acts as the owner, as before.
 pub const AGENT_RUN_IDENTITY: &str = "agent-run-identity/1";
+/// `marketplace.catalog.audit` (SKL-43): every Marketplace row on the host, with whether its page opens. Read only.
+pub const MARKETPLACE_AUDIT: &str = "marketplace-audit/1";
