@@ -17,13 +17,13 @@ use gpui::{
 };
 
 use crate::components::agent_icon::AgentKind;
+use crate::components::list_row::ListMove;
+use crate::components::mention_menu::{MentionItem, MentionMenu, MentionSection, mention_query};
 use crate::components::menu::MenuView;
 use crate::components::model_picker::{
     AgentOption, Choice, ModelPicker, ModelPickerAction, ModelPickerEvent, PickerState, RowRef,
 };
 use crate::components::popover::TriggerBounds;
-use crate::components::list_row::ListMove;
-use crate::components::mention_menu::{MentionItem, MentionMenu, MentionSection, mention_query};
 use crate::components::text_editing::text_area::{TextArea, TextAreaEvent, TextAreaKey};
 use crate::icon::IconName;
 use crate::key_table::{self, KeyGroup};
@@ -706,10 +706,10 @@ mod tests {
     use super::chrome::error_row;
     use super::policy::{PrimaryAction, primary_action};
     use super::*;
-    use crate::components::text_editing::text_area::InlineToken;
     use crate::a11y::probe::{reported, root};
     use crate::components::agent_icon::AgentKind;
     use crate::components::model_picker::{AgentAvailability, AgentOption, ModelList, ModelOption};
+    use crate::components::text_editing::text_area::InlineToken;
     use crate::tokens::{DURATION_TOOLTIP_DELAY, TYPE_BODY_SM};
     use gpui::accesskit::Role;
     use gpui::{
@@ -855,7 +855,9 @@ mod tests {
         let (composer, cx) = composer_with_mentions(cx);
         let events = record(&composer, cx);
         cx.simulate_input("ask @");
-        composer.update(cx, |composer, cx| composer.set_mention_items(mention_rows(), cx));
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_items(mention_rows(), cx)
+        });
         cx.simulate_keystrokes("enter");
         assert_eq!(draft_of(&composer, cx), "ask @claude ");
         assert!(!composer.read_with(cx, |composer, _| composer.mention_open()));
@@ -872,7 +874,9 @@ mod tests {
     fn escape_closes_the_menu_and_keeps_the_at_and_the_query(cx: &mut TestAppContext) {
         let (composer, cx) = composer_with_mentions(cx);
         cx.simulate_input("@cl");
-        composer.update(cx, |composer, cx| composer.set_mention_items(mention_rows(), cx));
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_items(mention_rows(), cx)
+        });
         cx.simulate_keystrokes("escape");
         assert_eq!(draft_of(&composer, cx), "@cl");
         assert!(!composer.read_with(cx, |composer, _| composer.mention_open()));
@@ -882,10 +886,16 @@ mod tests {
     fn down_then_enter_on_a_file_attaches_it_and_leaves_no_text(cx: &mut TestAppContext) {
         let (composer, cx) = composer_with_mentions(cx);
         cx.simulate_input("@");
-        composer.update(cx, |composer, cx| composer.set_mention_items(mention_rows(), cx));
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_items(mention_rows(), cx)
+        });
         cx.simulate_keystrokes("down");
         cx.simulate_keystrokes("enter");
-        assert_eq!(draft_of(&composer, cx), " ", "a file travels as an attachment");
+        assert_eq!(
+            draft_of(&composer, cx),
+            " ",
+            "a file travels as an attachment"
+        );
         assert_eq!(
             composer.read_with(cx, |composer, cx| composer.mention_attachments(cx)),
             vec![SharedString::from("docs/Composer.md")]
@@ -896,7 +906,9 @@ mod tests {
     fn a_space_closes_the_menu_and_leaves_the_text(cx: &mut TestAppContext) {
         let (composer, cx) = composer_with_mentions(cx);
         cx.simulate_input("@c");
-        composer.update(cx, |composer, cx| composer.set_mention_items(mention_rows(), cx));
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_items(mention_rows(), cx)
+        });
         cx.simulate_input(" ");
         assert!(!composer.read_with(cx, |composer, _| composer.mention_open()));
         assert_eq!(draft_of(&composer, cx), "@c ");

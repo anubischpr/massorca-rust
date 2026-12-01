@@ -31,7 +31,11 @@ impl TextArea {
         cx: &mut Context<Self>,
     ) {
         if self.claims_navigation {
-            let key = if down { TextAreaKey::Down } else { TextAreaKey::Up };
+            let key = if down {
+                TextAreaKey::Down
+            } else {
+                TextAreaKey::Up
+            };
             cx.emit(TextAreaEvent::Key(key));
             return;
         }

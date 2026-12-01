@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, AvailableSpace, BorderStyle, Bounds, ContentMask, Corners, Edges, Element,
-    ElementId, ElementInputHandler, Entity, GlobalElementId, Hsla, LayoutId, PaintQuad, Point, Pixels,
-    Style, TextAlign, Window, fill, point, px, quad, relative, size,
+    ElementId, ElementInputHandler, Entity, GlobalElementId, Hsla, LayoutId, PaintQuad, Pixels,
+    Point, Style, TextAlign, Window, fill, point, px, quad, relative, size,
 };
 
 use super::TextArea;

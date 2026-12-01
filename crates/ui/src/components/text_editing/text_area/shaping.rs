@@ -21,9 +21,10 @@ impl TextArea {
         } else {
             display_for(self.buffer.text(), &self.tokens)
         };
-        let marked = self.buffer.marked().filter(|_| !empty).map(|range| {
-            display_offset(&spans, range.start)..display_offset(&spans, range.end)
-        });
+        let marked =
+            self.buffer.marked().filter(|_| !empty).map(|range| {
+                display_offset(&spans, range.start)..display_offset(&spans, range.end)
+            });
         let color = Hsla::from(if empty {
             palette.text.tertiary
         } else if self.disabled {
@@ -37,7 +38,13 @@ impl TextArea {
         let runs = text_runs(text.len(), color, style.font(), marked);
         let lines = window
             .text_system()
-            .shape_text(SharedString::from(text), font_size, &runs, Some(width), None)
+            .shape_text(
+                SharedString::from(text),
+                font_size,
+                &runs,
+                Some(width),
+                None,
+            )
             .map(|lines| lines.into_vec())
             .unwrap_or_default();
         Shaped::new(lines, line_height, width, spans)

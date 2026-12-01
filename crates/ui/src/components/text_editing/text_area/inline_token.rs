@@ -86,16 +86,15 @@ pub(crate) struct TokenSpan {
 
 /// The private-use character for the next token of an area, or `None` once they run out.
 pub(crate) fn next_glyph(issued: usize) -> Option<char> {
-    let index = u32::try_from(issued).ok().filter(|index| *index < GLYPH_LIMIT)?;
+    let index = u32::try_from(issued)
+        .ok()
+        .filter(|index| *index < GLYPH_LIMIT)?;
     char::from_u32(FIRST_GLYPH + index)
 }
 
 /// The shaped text of `text`: each token character becomes its chip's label, and the spans
 /// say where each chip sits.
-pub(crate) fn display_for(
-    text: &str,
-    tokens: &[(char, InlineToken)],
-) -> (String, Vec<TokenSpan>) {
+pub(crate) fn display_for(text: &str, tokens: &[(char, InlineToken)]) -> (String, Vec<TokenSpan>) {
     let mut shaped = String::with_capacity(text.len());
     let mut spans = Vec::new();
     for (start, character) in text.char_indices() {
@@ -184,7 +183,10 @@ mod tests {
         assert_eq!(shaped, format!("a{ICON_SLOT}Claude{CHIP_TAIL}b"));
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].buffer, 1..1 + glyph.len_utf8());
-        assert_eq!(&shaped[spans[0].display.clone()], format!("{ICON_SLOT}Claude{CHIP_TAIL}"));
+        assert_eq!(
+            &shaped[spans[0].display.clone()],
+            format!("{ICON_SLOT}Claude{CHIP_TAIL}")
+        );
     }
 
     #[test]
@@ -194,21 +196,48 @@ mod tests {
         let chip = spans[0].display.clone();
         assert_eq!(display_offset(&spans, 0), 0);
         assert_eq!(display_offset(&spans, 1), 1, "before the token");
-        assert_eq!(display_offset(&spans, 1 + glyph.len_utf8()), chip.end, "after the token");
+        assert_eq!(
+            display_offset(&spans, 1 + glyph.len_utf8()),
+            chip.end,
+            "after the token"
+        );
         assert_eq!(buffer_offset(&spans, 1), 1);
-        assert_eq!(buffer_offset(&spans, chip.start + 3), 1 + glyph.len_utf8(), "a click inside the chip");
-        assert_eq!(buffer_offset(&spans, chip.end + 1), 1 + glyph.len_utf8() + 1);
+        assert_eq!(
+            buffer_offset(&spans, chip.start + 3),
+            1 + glyph.len_utf8(),
+            "a click inside the chip"
+        );
+        assert_eq!(
+            buffer_offset(&spans, chip.end + 1),
+            1 + glyph.len_utf8() + 1
+        );
     }
 
     #[test]
     fn sent_and_copied_text_carry_each_tokens_own_text() {
         let glyph = next_glyph(0).expect("a glyph");
-        let tokens = vec![(glyph, InlineToken::new("Fix the build", "@Fix the build", "@Fix the build"))];
+        let tokens = vec![(
+            glyph,
+            InlineToken::new("Fix the build", "@Fix the build", "@Fix the build"),
+        )];
         let text = format!("ask {glyph} now");
-        assert_eq!(expand(&text, &tokens, |t| t.wire.as_ref()), "ask @Fix the build now");
-        let file = vec![(glyph, InlineToken::new("Composer.md", "", "@docs/Composer.md"))];
-        assert_eq!(expand(&text, &file, |t| t.wire.as_ref()), "ask  now", "a file travels as an attachment");
-        assert_eq!(expand(&text, &file, |t| t.copy.as_ref()), "ask @docs/Composer.md now");
+        assert_eq!(
+            expand(&text, &tokens, |t| t.wire.as_ref()),
+            "ask @Fix the build now"
+        );
+        let file = vec![(
+            glyph,
+            InlineToken::new("Composer.md", "", "@docs/Composer.md"),
+        )];
+        assert_eq!(
+            expand(&text, &file, |t| t.wire.as_ref()),
+            "ask  now",
+            "a file travels as an attachment"
+        );
+        assert_eq!(
+            expand(&text, &file, |t| t.copy.as_ref()),
+            "ask @docs/Composer.md now"
+        );
     }
 
     #[test]

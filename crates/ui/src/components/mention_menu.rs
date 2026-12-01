@@ -63,7 +63,11 @@ pub struct MentionItem {
 }
 
 impl MentionItem {
-    pub fn new(section: MentionSection, label: impl Into<SharedString>, token: InlineToken) -> Self {
+    pub fn new(
+        section: MentionSection,
+        label: impl Into<SharedString>,
+        token: InlineToken,
+    ) -> Self {
         Self {
             section,
             label: label.into(),
@@ -235,7 +239,10 @@ fn starts_with_ignoring_case(label: &str, query: &str) -> bool {
 /// The text after the `@` in the word before the caret. The word must start with `@`, so an `@`
 /// inside a word (an address such as `me@x`) opens nothing, and a space ends the word.
 pub fn mention_query(before_caret: &str) -> Option<&str> {
-    before_caret.rsplit(char::is_whitespace).next()?.strip_prefix('@')
+    before_caret
+        .rsplit(char::is_whitespace)
+        .next()?
+        .strip_prefix('@')
 }
 
 /// The panel of the menu: its overlines and rows, or `no_match` when nothing matches. A row
@@ -256,74 +263,71 @@ pub fn mention_panel(
         .flex_col()
         .max_h(px(PANEL_MAX_HEIGHT))
         .overflow_y_scroll()
-        .children(
-            views
-                .into_iter()
-                .enumerate()
-                .map(move |(position, view)| match view {
-                    MentionRowView::Section(title) => div()
-                        .id(("mention-section", position))
-                        .h(px(OVERLINE_HEIGHT))
+        .children(views.into_iter().enumerate().map(move |(position, view)| {
+            match view {
+                MentionRowView::Section(title) => div()
+                    .id(("mention-section", position))
+                    .h(px(OVERLINE_HEIGHT))
+                    .px(px(SPACE_2))
+                    .when(position > 0, |row| row.mt(px(SPACE_1)))
+                    .flex()
+                    .items_center()
+                    .text_style(TYPE_OVERLINE)
+                    .text_color(p.text.tertiary)
+                    .child(title)
+                    .into_any_element(),
+                MentionRowView::Item(row) => {
+                    let (index, active) = (row.index, row.active);
+                    let pick = pick.clone();
+                    let highlights = row.matches.into_iter().map(|range| {
+                        (
+                            range,
+                            HighlightStyle {
+                                background_color: Some(p.r#match.bg.into()),
+                                ..Default::default()
+                            },
+                        )
+                    });
+                    div()
+                        .id(("mention-row", position))
+                        .h(px(SIZE_CONTROL_DEFAULT))
                         .px(px(SPACE_2))
-                        .when(position > 0, |row| row.mt(px(SPACE_1)))
+                        .rounded(px(RADIUS_MD))
                         .flex()
                         .items_center()
-                        .text_style(TYPE_OVERLINE)
-                        .text_color(p.text.tertiary)
-                        .child(title)
-                        .into_any_element(),
-                    MentionRowView::Item(row) => {
-                        let (index, active) = (row.index, row.active);
-                        let pick = pick.clone();
-                        let highlights = row.matches.into_iter().map(|range| {
-                            (
-                                range,
-                                HighlightStyle {
-                                    background_color: Some(p.r#match.bg.into()),
-                                    ..Default::default()
-                                },
-                            )
-                        });
-                        div()
-                            .id(("mention-row", position))
-                            .h(px(SIZE_CONTROL_DEFAULT))
-                            .px(px(SPACE_2))
-                            .rounded(px(RADIUS_MD))
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_2))
-                            .hover(move |style| style.bg(p.fill.hover_overlay))
-                            .when(active, |style| style.bg(p.fill.selected_overlay))
-                            .child(
-                                div()
-                                    .size(px(16.))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .children(row.icon.map(|icon| icon.build())),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_style(TYPE_BODY_SM)
-                                    .text_color(p.text.primary)
-                                    .child(StyledText::new(row.label).with_highlights(highlights)),
-                            )
-                            .children(row.detail.map(|detail| {
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_style(TYPE_CAPTION)
-                                    .text_color(p.text.tertiary)
-                                    .child(detail)
-                            }))
-                            .on_click(move |_, window, cx| pick(index, window, cx))
-                            .into_any_element()
-                    }
-                }),
-        )
+                        .gap(px(SPACE_2))
+                        .hover(move |style| style.bg(p.fill.hover_overlay))
+                        .when(active, |style| style.bg(p.fill.selected_overlay))
+                        .child(
+                            div()
+                                .size(px(16.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .children(row.icon.map(|icon| icon.build())),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_style(TYPE_BODY_SM)
+                                .text_color(p.text.primary)
+                                .child(StyledText::new(row.label).with_highlights(highlights)),
+                        )
+                        .children(row.detail.map(|detail| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_style(TYPE_CAPTION)
+                                .text_color(p.text.tertiary)
+                                .child(detail)
+                        }))
+                        .on_click(move |_, window, cx| pick(index, window, cx))
+                        .into_any_element()
+                }
+            }
+        }))
         .when_some(no_match, |panel, message| {
             panel.child(
                 div()
@@ -343,7 +347,11 @@ mod tests {
     use super::*;
 
     fn item(section: MentionSection, label: &str) -> MentionItem {
-        MentionItem::new(section, label, InlineToken::new(label, format!("@{label}"), format!("@{label}")))
+        MentionItem::new(
+            section,
+            label,
+            InlineToken::new(label, format!("@{label}"), format!("@{label}")),
+        )
     }
 
     fn labels(menu: &MentionMenu) -> Vec<String> {
@@ -356,8 +364,11 @@ mod tests {
             .collect()
     }
 
-    const SESSION_SECTIONS: [MentionSection; 3] =
-        [MentionSection::Agents, MentionSection::Files, MentionSection::Sessions];
+    const SESSION_SECTIONS: [MentionSection; 3] = [
+        MentionSection::Agents,
+        MentionSection::Files,
+        MentionSection::Sessions,
+    ];
 
     #[test]
     fn agents_come_first_then_the_other_sections_in_the_owners_order() {
@@ -371,7 +382,14 @@ mod tests {
         );
         assert_eq!(
             labels(&menu),
-            ["[AGENTS]", "Claude", "[FILES]", "Composer.md", "[SESSIONS]", "Fix the build"]
+            [
+                "[AGENTS]",
+                "Claude",
+                "[FILES]",
+                "Composer.md",
+                "[SESSIONS]",
+                "Fix the build"
+            ]
         );
     }
 
@@ -384,7 +402,10 @@ mod tests {
         all.extend(sessions);
         let menu = MentionMenu::new(&SESSION_SECTIONS, all);
         let rows = labels(&menu);
-        assert_eq!(rows.iter().filter(|row| row.starts_with("session")).count(), ROW_LIMIT);
+        assert_eq!(
+            rows.iter().filter(|row| row.starts_with("session")).count(),
+            ROW_LIMIT
+        );
         assert!(rows.contains(&"Gemini".to_owned()));
     }
 
@@ -399,9 +420,16 @@ mod tests {
         let rows = labels(&menu);
         assert_eq!(rows[0], "[AGENTS]");
         assert_eq!(rows[1], "Composer agent");
-        let sessions: Vec<&String> = rows.iter().skip_while(|row| *row != "[SESSIONS]").skip(1).collect();
+        let sessions: Vec<&String> = rows
+            .iter()
+            .skip_while(|row| *row != "[SESSIONS]")
+            .skip(1)
+            .collect();
         assert_eq!(sessions.len(), ROW_LIMIT, "at most five sessions");
-        assert_eq!(sessions[0], "comp review", "a prefix match comes before a substring");
+        assert_eq!(
+            sessions[0], "comp review",
+            "a prefix match comes before a substring"
+        );
     }
 
     #[test]
@@ -421,15 +449,26 @@ mod tests {
         menu.move_active(ListMove::Previous);
         assert_eq!(menu.active_item(), Some(0));
         menu.move_active(ListMove::Previous);
-        assert_eq!(menu.active_item(), Some(0), "Previous stops at the first row");
+        assert_eq!(
+            menu.active_item(),
+            Some(0),
+            "Previous stops at the first row"
+        );
         menu.move_active(ListMove::Next);
         menu.set_query("c");
-        assert_eq!(menu.active_item(), Some(0), "a keystroke makes the top match active again");
+        assert_eq!(
+            menu.active_item(),
+            Some(0),
+            "a keystroke makes the top match active again"
+        );
     }
 
     #[test]
     fn a_query_with_no_match_leaves_nothing_to_pick() {
-        let mut menu = MentionMenu::new(&SESSION_SECTIONS, vec![item(MentionSection::Agents, "Claude")]);
+        let mut menu = MentionMenu::new(
+            &SESSION_SECTIONS,
+            vec![item(MentionSection::Agents, "Claude")],
+        );
         menu.set_query("xyz");
         assert!(menu.is_empty());
         assert_eq!(menu.active_item(), None);
@@ -440,7 +479,11 @@ mod tests {
         assert_eq!(mention_query("ask @ma"), Some("ma"));
         assert_eq!(mention_query("@"), Some(""));
         assert_eq!(mention_query("ask @mara "), None, "a space ends the word");
-        assert_eq!(mention_query("mail me@x"), None, "an at inside a word opens nothing");
+        assert_eq!(
+            mention_query("mail me@x"),
+            None,
+            "an at inside a word opens nothing"
+        );
         assert_eq!(mention_query(""), None);
     }
 
@@ -448,9 +491,15 @@ mod tests {
     fn a_pick_returns_the_item_the_active_row_shows() {
         let menu = MentionMenu::new(
             &SESSION_SECTIONS,
-            vec![item(MentionSection::Files, "Composer.md"), item(MentionSection::Agents, "Claude")],
+            vec![
+                item(MentionSection::Files, "Composer.md"),
+                item(MentionSection::Agents, "Claude"),
+            ],
         );
-        let chosen = menu.active_item().and_then(|index| menu.item(index)).map(|item| item.label.clone());
+        let chosen = menu
+            .active_item()
+            .and_then(|index| menu.item(index))
+            .map(|item| item.label.clone());
         assert_eq!(chosen.as_deref(), Some("Claude"));
     }
 }

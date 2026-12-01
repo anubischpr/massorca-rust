@@ -241,7 +241,9 @@ impl TextArea {
 
     /// The text a message carries: each token's wire text in its place.
     pub fn sent_text(&self) -> String {
-        expand(self.buffer.text(), &self.tokens, |token| token.wire.as_ref())
+        expand(self.buffer.text(), &self.tokens, |token| {
+            token.wire.as_ref()
+        })
     }
 
     /// The caret in the last paint, relative to the top-left of the text.
@@ -251,7 +253,9 @@ impl TextArea {
 
     /// The plain text of a range, each token as its copy text.
     fn plain_text(&self, range: Range<usize>) -> String {
-        expand(&self.buffer.text()[range], &self.tokens, |token| token.copy.as_ref())
+        expand(&self.buffer.text()[range], &self.tokens, |token| {
+            token.copy.as_ref()
+        })
     }
 
     /// Records a token and returns the text that stands for it in the buffer.
@@ -498,9 +502,17 @@ mod tests {
         });
         cx.simulate_input("y");
         cx.simulate_keystrokes("left left");
-        assert_eq!(area.read_with(cx, |area, _| area.cursor()), 1, "the token is one step");
+        assert_eq!(
+            area.read_with(cx, |area, _| area.cursor()),
+            1,
+            "the token is one step"
+        );
         cx.simulate_keystrokes("delete");
-        assert_eq!(text_of(&area, cx), "xy", "one press removes the whole token");
+        assert_eq!(
+            text_of(&area, cx),
+            "xy",
+            "one press removes the whole token"
+        );
     }
 
     #[gpui::test]
@@ -516,11 +528,16 @@ mod tests {
             )
         });
         cx.simulate_input(" now");
-        assert_eq!(area.read_with(cx, |area, _| area.sent_text()), "ask @Fix the build now");
+        assert_eq!(
+            area.read_with(cx, |area, _| area.sent_text()),
+            "ask @Fix the build now"
+        );
         cx.simulate_keystrokes("secondary-a");
         cx.simulate_keystrokes("secondary-c");
         assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
             Some("ask @Fix the build now")
         );
     }
@@ -540,7 +557,11 @@ mod tests {
                 TextAreaEvent::Key(TextAreaKey::Down),
             ]
         );
-        assert_eq!(area.read_with(cx, |area, _| area.cursor()), 5, "the caret stays put");
+        assert_eq!(
+            area.read_with(cx, |area, _| area.cursor()),
+            5,
+            "the caret stays put"
+        );
     }
 
     #[gpui::test]

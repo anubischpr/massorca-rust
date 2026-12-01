@@ -15,8 +15,8 @@ use super::policy::{PrimaryAction, primary_action, truncate_name, visible_attach
 use super::{AccessMode, Attachment, Composer, ComposerEvent, KEY_CONTEXT, OpenModelPicker};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::icon_button::IconButton;
-use crate::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuOrigin, MenuView, menu_overlay};
 use crate::components::mention_menu::mention_panel;
+use crate::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuOrigin, MenuView, menu_overlay};
 use crate::components::popover::{Popover, PopoverPlacement, PopoverVariant, PopoverWidth};
 use crate::components::tooltip::{Tooltip, TooltipTrigger, tooltip_view};
 use crate::icon::{Icon, IconName, IconSize};
@@ -696,10 +696,8 @@ impl Render for Composer {
             .key_context(KEY_CONTEXT)
             .on_key_down(move |event: &KeyDownEvent, _, cx| {
                 let modifiers = event.keystroke.modifiers;
-                let plain = !(modifiers.shift
-                    || modifiers.control
-                    || modifiers.alt
-                    || modifiers.platform);
+                let plain =
+                    !(modifiers.shift || modifiers.control || modifiers.alt || modifiers.platform);
                 if event.keystroke.key == "tab" && plain && tab_composer.read(cx).mention_open() {
                     cx.stop_propagation();
                     tab_composer.update(cx, |composer, cx| composer.accept_active_mention(cx));
