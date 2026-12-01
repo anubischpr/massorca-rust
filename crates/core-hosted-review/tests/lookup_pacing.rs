@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use massorca_core_git::Git;
 use massorca_core_hosted_review::{HostedReviews, ReviewError};
+use massorca_process::test_executable::copy_executable;
 use massorca_protocol::methods::hosted_review::{
     HostedReviewBucketName, HostedReviewBudgetState, HostedReviewForBranch, HostedReviewLookup,
     HostedReviewStale, HostedReviewStaleReason,
@@ -91,7 +92,8 @@ impl Fixture {
         fs::create_dir_all(host.path().join("fake-gh-scenario")).expect("a scenario folder");
         let built = Path::new(env!("CARGO_BIN_EXE_fake-gh"));
         let name = built.file_name().expect("the fake's file name");
-        fs::copy(built, host.path().join(name)).expect("copy the fake");
+        // Not fs::copy: a child another test thread forks could hold the copy open and running it would fail.
+        copy_executable(built, host.path().join(name)).expect("copy the fake");
         Self { repo, host }
     }
 
