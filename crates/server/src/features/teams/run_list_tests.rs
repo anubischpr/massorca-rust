@@ -641,38 +641,55 @@ fn a_run_sees_no_details_of_a_linked_project_outside_its_scope() {
     );
 }
 
-/// S4 for `team.project_rm`: the removed project's view a coordinator gets back carries no name or kind of a linked
-/// project outside its scope, as `team.project_show` does; the owner's carries them.
+/// `team.project_rm` from a run removes only a project whose place (its linked project, else its team's folder) lies in
+/// its scope, as `team.project_update` (decision 0191, D3): another team's project, or one linked outside the scope, is
+/// refused and still exists. The owner removes any.
 #[test]
-fn a_run_removing_a_project_sees_no_details_of_a_linked_project_outside_its_scope() {
+fn a_run_removes_only_a_team_project_whose_place_is_in_its_scope() {
     let root = tempfile::tempdir().unwrap();
-    let removed = |as_coordinator: bool| {
-        let store = board();
-        task(&store, "a", None, Some("coordinator"));
-        let callers = Callers::new(&store, root.path());
-        let agents = if as_coordinator {
-            callers.run("coordinator", "folder-a", "bot-teams", true)
-        } else {
-            callers.owner.clone()
-        };
-        let (project, _tasks) = team_project::remove_project(
+    let store = board();
+    team_project(&store, "notes", "a", None);
+    team_project(&store, "b-notes", "b", None);
+    let callers = Callers::new(&store, root.path());
+    let workspaces = workspaces_over(&store, root.path());
+    let principal = |agents: &Agents| match agents.caller() {
+        Some(run) => crate::permission::Principal::Run(Arc::new(run.clone())),
+        None => crate::permission::Principal::Owner,
+    };
+    let remove = |agents: &Agents, team: &str, project: &str| {
+        team_project::remove_project(
             &store,
-            &agents,
-            &workspaces_over(&store, root.path()),
+            agents,
+            &principal(agents),
+            &workspaces,
             massorca_protocol::methods::teams::TeamProjectRemoveParams {
-                team: "a".to_owned(),
-                project: "linked".to_owned(),
+                team: team.to_owned(),
+                project: project.to_owned(),
             },
         )
-        .unwrap();
-        assert!(store.get_team_project("linked").unwrap().is_none());
-        project
+        .map(|(project, _tasks)| project)
     };
-    let seen = removed(true);
-    assert_eq!(seen.source_project.as_deref(), Some("app"));
-    assert_eq!(seen.source_project_name, None);
-    assert_eq!(seen.source_kind, None);
-    let owner = removed(false);
-    assert_eq!(owner.source_project_name.as_deref(), Some("app"));
-    assert!(owner.source_kind.is_some());
+    let exists = |id: &str| store.get_team_project(id).unwrap().is_some();
+    let folder = callers.folder_run();
+
+    for (team, project) in [("b", "b-notes"), ("a", "linked")] {
+        assert_eq!(
+            remove(&folder, team, project).unwrap_err().code,
+            codes::PERMISSION_RUN_SCOPE,
+            "{project}"
+        );
+        assert!(exists(project), "{project} must still exist");
+    }
+    assert_eq!(remove(&folder, "a", "notes").unwrap().id, "notes");
+    assert!(!exists("notes"));
+    // A run of project app removes the team project linked to app; the owner removes another team's.
+    assert_eq!(
+        remove(&callers.app_run(), "a", "linked").unwrap().id,
+        "linked"
+    );
+    assert_eq!(
+        remove(&callers.owner, "b", "b-notes").unwrap().id,
+        "b-notes"
+    );
+    assert!(!exists("linked") && !exists("b-notes"));
 }
