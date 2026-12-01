@@ -964,6 +964,33 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_top_level_at_rest_requests_no_animation_frames(cx: &mut TestAppContext) {
+        use super::reasoning_slider::effects::FRAME_REQUESTS;
+        let frames = || FRAME_REQUESTS.with(|count| count.get());
+        let (picker, cx) = picker_in(cx);
+        open_and_draw(&picker, cx);
+        click(cx, "reasoning-level-3");
+        // The move and the fade-in are over: the top level is at rest.
+        picker.update(cx, |picker, _| {
+            picker.effort_move = None;
+            picker.top_since = Some(Instant::now() - std::time::Duration::from_secs(1));
+        });
+        FRAME_REQUESTS.with(|count| count.set(0));
+        picker.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            frames(),
+            0,
+            "a settled top level asks for no frames: its shimmer and particles advance in the scene"
+        );
+        picker.update(cx, |picker, _| picker.top_since = Some(Instant::now()));
+        FRAME_REQUESTS.with(|count| count.set(0));
+        picker.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(frames() > 0, "the fade-in still asks for frames until it ends");
+    }
+
+    #[gpui::test]
     fn a_level_change_starts_a_bounded_move_and_reduced_motion_has_none(cx: &mut TestAppContext) {
         let (picker, cx) = picker_in(cx);
         open_and_draw(&picker, cx);
