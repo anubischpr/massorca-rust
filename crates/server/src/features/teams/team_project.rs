@@ -1,5 +1,6 @@
 //! `team.project_list`, `team.project_add`, `team.project_update` and `team.project_rm` (capability `teams/1`, decision 0072).
 
+use massorca_core_agents::Agents;
 use massorca_core_store::{Store, TeamProjectRow, TeamRow, new_id, now_ms};
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::methods::events::{TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED};
@@ -62,27 +63,26 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 
 async fn list(ctx: RequestCtx, params: TeamRef) -> Result<TeamProjectList, ErrorBody> {
     let workspaces = shared(&ctx);
-    let principal = ctx.principal.clone();
-    blocking(&ctx, move |store, _agents| {
-        let linked = workspace_projects(&workspaces)?;
-        list_projects(store, &principal, &params.team, &linked)
+    blocking(&ctx, move |store, agents| {
+        list_projects(store, agents, &workspaces, &params)
     })
     .await
 }
 
-/// `team.project_list`: an agent run sees only the team projects whose place is in its scope (decision 0191, G-d), as
-/// the run guard reads `team.project_show`.
+/// `team.project_list` for the caller of `agents`: an agent run sees its own team's projects and those whose place is
+/// in its scope (decision 0191, G-d), as the run guard reads `team.project_show`.
 pub(super) fn list_projects(
     store: &Store,
-    principal: &Principal,
-    team: &str,
-    linked: &[WorkspaceProject],
+    agents: &Agents,
+    workspaces: &Workspaces,
+    params: &TeamRef,
 ) -> Result<TeamProjectList, ErrorBody> {
-    let team = selectors::team(store, team)?;
+    let team = selectors::team(store, &params.team)?;
     let rows = store.list_team_projects(&team.id).map_err(store_error)?;
-    let rows = super::run_lists::team_projects_in_scope(store, principal, rows)?;
+    let rows = super::run_lists::team_projects_in_scope(store, agents, rows)?;
+    let linked = workspace_projects(workspaces)?;
     Ok(TeamProjectList {
-        projects: rows.iter().map(|row| project_view(row, linked)).collect(),
+        projects: rows.iter().map(|row| project_view(row, &linked)).collect(),
     })
 }
 

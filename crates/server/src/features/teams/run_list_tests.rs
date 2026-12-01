@@ -1,14 +1,58 @@
-//! An agent run's Teams lists keep only what lies in its scope (decision 0191, G-d), through the functions the handlers
-//! call: `team.list`, `team.show`, `task.list`, `team.board` and `team.project_list`.
+//! What an agent run reads of Bot Teams (decision 0191, G-d), through the functions the handlers call with the request's
+//! agents handle, which carries the caller: `team.list`, `team.show`, `task.list`, `team.board` and
+//! `team.project_list`.
 
+use std::path::Path;
+use std::sync::Arc;
+
+use massorca_core_agents::RunIdentity;
+use massorca_core_git::Git;
 use massorca_core_store::{AgentSessionRow, RunMode, TeamProjectRow, new_id, now_ms};
+use massorca_core_workspace::Workspaces;
 use massorca_protocol::codes;
 use massorca_protocol::methods::tasks::TaskListParams;
-use massorca_protocol::methods::teams::BoardParams;
+use massorca_protocol::methods::teams::{BoardParams, TeamRef};
 
-use super::scope_tests::{board, run, task};
+use super::scope_tests::{board, task};
 use super::*;
 use crate::features::teams::task_start::run_scope_tests::agents_over;
+
+/// The owner's agents handle, or the handle of a run of `session` in `workspace` of `project`.
+struct Callers {
+    owner: Agents,
+}
+
+impl Callers {
+    fn new(store: &Store, root: &Path) -> Self {
+        Self {
+            owner: agents_over(store, root),
+        }
+    }
+
+    fn run(&self, session: &str, workspace: &str, project: &str, workspace_only: bool) -> Agents {
+        self.owner.for_caller(Some(Arc::new(RunIdentity {
+            session: session.to_owned(),
+            workspace: workspace.to_owned(),
+            project: project.to_owned(),
+            workspace_only,
+        })))
+    }
+
+    /// A run of project `app`, which team a links.
+    fn app_run(&self) -> Agents {
+        self.run("app-run", "app-wt", "app", false)
+    }
+
+    /// A run in team a's folder that is no task's session: place-only reads.
+    fn folder_run(&self) -> Agents {
+        self.run("folder-run", "folder-a", "bot-teams", true)
+    }
+
+    /// A run of a project no team uses.
+    fn stranger(&self) -> Agents {
+        self.run("stranger", "x-wt", "x", false)
+    }
+}
 
 /// A session of the agents core running in `workspace`.
 fn session_in(store: &Store, workspace: &str) -> String {
@@ -37,78 +81,43 @@ fn session_in(store: &Store, workspace: &str) -> String {
     session.id
 }
 
-/// A run of project `app` (team a links it), and a run in team a's folder, scoped to that workspace alone.
-fn app_run() -> Principal {
-    run("app-run", "app-wt", "app", false)
-}
-
-fn folder_run() -> Principal {
-    run("folder-run", "folder-a", "bot-teams", true)
-}
-
 /// Team a's project `notes` links no project, so it runs in team a's folder; `linked` runs in project `app`.
-fn with_notes(store: &Store) {
+fn team_project(store: &Store, id: &str, team: &str, source: Option<&str>) {
     store
         .insert_team_project(&TeamProjectRow {
-            id: "notes".to_owned(),
-            team_id: "a".to_owned(),
-            name: "notes".to_owned(),
+            id: id.to_owned(),
+            team_id: team.to_owned(),
+            name: id.to_owned(),
             goal: String::new(),
             brief: String::new(),
             created_at: now_ms(),
-            source_project_id: None,
+            source_project_id: source.map(str::to_owned),
             code_source: None,
         })
         .unwrap();
 }
 
-fn team_ids(store: &Store, principal: &Principal) -> Vec<String> {
-    let mut ids: Vec<String> = team::list_teams(store, principal)
-        .unwrap()
-        .into_iter()
-        .map(|team| team.id)
-        .collect();
+fn sorted(mut ids: Vec<String>) -> Vec<String> {
     ids.sort();
     ids
 }
 
-#[test]
-fn a_run_lists_only_the_teams_with_a_place_in_its_scope() {
-    let store = board();
-    assert_eq!(team_ids(&store, &app_run()), vec!["a"]);
-    assert_eq!(team_ids(&store, &folder_run()), vec!["a"]);
-    // A run of another project sees no team.
-    assert!(team_ids(&store, &run("x", "x-wt", "x", false)).is_empty());
-    assert_eq!(team_ids(&store, &Principal::Owner), vec!["a", "b"]);
+fn team_ids(store: &Store, agents: &Agents) -> Vec<String> {
+    sorted(
+        team::list_teams(store, agents)
+            .unwrap()
+            .teams
+            .into_iter()
+            .map(|team| team.id)
+            .collect(),
+    )
 }
 
-#[test]
-fn a_run_is_refused_a_team_with_no_place_in_its_scope() {
-    let store = board();
-    for principal in [app_run(), folder_run()] {
-        assert!(team::show_team(&store, &principal, "a").is_ok());
-        let refused = team::show_team(&store, &principal, "b").unwrap_err();
-        assert_eq!(refused.code, codes::PERMISSION_RUN_SCOPE);
-    }
-    assert!(team::show_team(&store, &Principal::Owner, "b").is_ok());
-}
-
-/// Tasks: `linked` runs in project app, `folder` in team a's folder, `moved` was started in app's worktree though it
-/// names no project, and `other` belongs to team b.
-#[test]
-fn a_run_lists_only_the_tasks_whose_place_is_in_its_scope() {
-    let store = board();
-    let root = tempfile::tempdir().unwrap();
-    let agents = agents_over(&store, root.path());
-    let linked = task(&store, "a", Some("linked"), None).id;
-    let folder = task(&store, "a", None, None).id;
-    let moved = task(&store, "a", None, Some(&session_in(&store, "app-wt"))).id;
-    let other = task(&store, "b", None, None).id;
-    let listed = |principal: &Principal, team: Option<&str>| {
-        let mut ids: Vec<String> = task::list_tasks(
-            &store,
-            &agents,
-            principal,
+fn task_ids(store: &Store, agents: &Agents, team: Option<&str>) -> Vec<String> {
+    sorted(
+        task::list_tasks(
+            store,
+            agents,
             TaskListParams {
                 team: team.map(str::to_owned),
                 project: None,
@@ -120,39 +129,15 @@ fn a_run_lists_only_the_tasks_whose_place_is_in_its_scope() {
         .tasks
         .into_iter()
         .map(|task| task.id)
-        .collect();
-        ids.sort();
-        ids
-    };
-    let sorted = |mut ids: Vec<String>| {
-        ids.sort();
-        ids
-    };
-
-    assert_eq!(
-        listed(&app_run(), None),
-        sorted(vec![linked.clone(), moved.clone()])
-    );
-    assert_eq!(listed(&folder_run(), None), vec![folder.clone()]);
-    assert!(listed(&app_run(), Some("b")).is_empty());
-    assert_eq!(
-        listed(&Principal::Owner, None),
-        sorted(vec![linked, folder, moved, other])
-    );
+        .collect(),
+    )
 }
 
-#[test]
-fn a_run_sees_only_the_board_cards_whose_place_is_in_its_scope() {
-    let store = board();
-    let root = tempfile::tempdir().unwrap();
-    let agents = agents_over(&store, root.path());
-    let linked = task(&store, "a", Some("linked"), None).id;
-    let folder = task(&store, "a", None, None).id;
-    let cards = |principal: &Principal, team: &str| {
-        let mut ids: Vec<String> = board::board_of(
-            &store,
-            &agents,
-            principal,
+fn card_ids(store: &Store, agents: &Agents, team: &str) -> Vec<String> {
+    sorted(
+        board::board_of(
+            store,
+            agents,
             BoardParams {
                 team: team.to_owned(),
                 project: None,
@@ -163,36 +148,203 @@ fn a_run_sees_only_the_board_cards_whose_place_is_in_its_scope() {
         .into_iter()
         .flat_map(|column| column.cards)
         .map(|card| card.id)
-        .collect();
-        ids.sort();
-        ids
-    };
+        .collect(),
+    )
+}
 
-    assert_eq!(cards(&app_run(), "a"), vec![linked.clone()]);
-    assert_eq!(cards(&folder_run(), "a"), vec![folder.clone()]);
+fn project_ids(store: &Store, agents: &Agents, workspaces: &Workspaces, team: &str) -> Vec<String> {
+    sorted(
+        team_project::list_projects(
+            store,
+            agents,
+            workspaces,
+            &TeamRef {
+                team: team.to_owned(),
+            },
+        )
+        .unwrap()
+        .projects
+        .into_iter()
+        .map(|project| project.id)
+        .collect(),
+    )
+}
+
+fn workspaces_over(store: &Store, root: &Path) -> Workspaces {
+    Workspaces::new(
+        store.clone(),
+        Git::with_binary("git"),
+        root.join("workspaces"),
+    )
+}
+
+#[test]
+fn a_run_lists_only_the_teams_with_a_place_in_its_scope() {
+    let store = board();
+    let root = tempfile::tempdir().unwrap();
+    let callers = Callers::new(&store, root.path());
+    assert_eq!(team_ids(&store, &callers.app_run()), vec!["a"]);
+    assert_eq!(team_ids(&store, &callers.folder_run()), vec!["a"]);
+    assert!(team_ids(&store, &callers.stranger()).is_empty());
+    assert_eq!(team_ids(&store, &callers.owner), vec!["a", "b"]);
+}
+
+#[test]
+fn a_run_is_refused_a_team_with_no_place_in_its_scope() {
+    let store = board();
+    let root = tempfile::tempdir().unwrap();
+    let callers = Callers::new(&store, root.path());
+    let show = |agents: &Agents, team: &str| {
+        team::show_team(
+            &store,
+            agents,
+            &TeamRef {
+                team: team.to_owned(),
+            },
+        )
+    };
+    for agents in [callers.app_run(), callers.folder_run()] {
+        assert!(show(&agents, "a").is_ok());
+        assert_eq!(
+            show(&agents, "b").unwrap_err().code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+    }
+    assert!(show(&callers.owner, "b").is_ok());
+}
+
+/// Tasks: `linked` runs in project app, `folder` in team a's folder, `moved` was started in app's worktree though it
+/// names no project, and `other` belongs to team b.
+#[test]
+fn a_run_lists_only_the_tasks_whose_place_is_in_its_scope() {
+    let store = board();
+    let root = tempfile::tempdir().unwrap();
+    let callers = Callers::new(&store, root.path());
+    let linked = task(&store, "a", Some("linked"), None).id;
+    let folder = task(&store, "a", None, None).id;
+    let moved = task(&store, "a", None, Some(&session_in(&store, "app-wt"))).id;
     let other = task(&store, "b", None, None).id;
-    assert!(cards(&folder_run(), "b").is_empty());
-    assert_eq!(cards(&Principal::Owner, "b"), vec![other]);
-    let mut all = vec![linked, folder];
-    all.sort();
-    assert_eq!(cards(&Principal::Owner, "a"), all);
+
+    assert_eq!(
+        task_ids(&store, &callers.app_run(), None),
+        sorted(vec![linked.clone(), moved.clone()])
+    );
+    assert_eq!(
+        task_ids(&store, &callers.folder_run(), None),
+        vec![folder.clone()]
+    );
+    assert!(task_ids(&store, &callers.app_run(), Some("b")).is_empty());
+    assert_eq!(
+        task_ids(&store, &callers.owner, None),
+        sorted(vec![linked, folder, moved, other])
+    );
+}
+
+#[test]
+fn a_run_sees_only_the_board_cards_whose_place_is_in_its_scope() {
+    let store = board();
+    let root = tempfile::tempdir().unwrap();
+    let callers = Callers::new(&store, root.path());
+    let linked = task(&store, "a", Some("linked"), None).id;
+    let folder = task(&store, "a", None, None).id;
+    let other = task(&store, "b", None, None).id;
+
+    assert_eq!(
+        card_ids(&store, &callers.app_run(), "a"),
+        vec![linked.clone()]
+    );
+    assert_eq!(
+        card_ids(&store, &callers.folder_run(), "a"),
+        vec![folder.clone()]
+    );
+    assert!(card_ids(&store, &callers.folder_run(), "b").is_empty());
+    assert_eq!(card_ids(&store, &callers.owner, "b"), vec![other]);
+    assert_eq!(
+        card_ids(&store, &callers.owner, "a"),
+        sorted(vec![linked, folder])
+    );
 }
 
 #[test]
 fn a_run_lists_only_the_team_projects_whose_place_is_in_its_scope() {
     let store = board();
-    with_notes(&store);
-    let listed = |principal: &Principal| {
-        let mut ids: Vec<String> = team_project::list_projects(&store, principal, "a", &[])
-            .unwrap()
-            .projects
-            .into_iter()
-            .map(|project| project.id)
-            .collect();
-        ids.sort();
-        ids
+    team_project(&store, "notes", "a", None);
+    let root = tempfile::tempdir().unwrap();
+    let callers = Callers::new(&store, root.path());
+    let workspaces = workspaces_over(&store, root.path());
+    assert_eq!(
+        project_ids(&store, &callers.app_run(), &workspaces, "a"),
+        vec!["linked"]
+    );
+    assert_eq!(
+        project_ids(&store, &callers.folder_run(), &workspaces, "a"),
+        vec!["notes"]
+    );
+    assert_eq!(
+        project_ids(&store, &callers.owner, &workspaces, "a"),
+        vec!["linked", "notes"]
+    );
+}
+
+/// S1: a coordinator in team a's folder, itself the session of a task of team a, reads team a's task and team project
+/// linked to project app, though app is outside its scope; team b's task and project in the same project app stay
+/// hidden, and a run that is no task's session keeps place-only reads.
+#[test]
+fn a_coordinator_reads_its_own_teams_tasks_and_projects_and_no_other_teams() {
+    let store = board();
+    team_project(&store, "b-app", "b", Some("app"));
+    let root = tempfile::tempdir().unwrap();
+    let callers = Callers::new(&store, root.path());
+    let workspaces = workspaces_over(&store, root.path());
+    let own = task(&store, "a", None, Some("coordinator")).id;
+    let linked = task(&store, "a", Some("linked"), None).id;
+    let other_team = task(&store, "b", Some("b-app"), None).id;
+    let coordinator = callers.run("coordinator", "folder-a", "bot-teams", true);
+
+    assert_eq!(
+        task_ids(&store, &coordinator, None),
+        sorted(vec![own.clone(), linked.clone()])
+    );
+    assert_eq!(
+        card_ids(&store, &coordinator, "a"),
+        sorted(vec![own.clone(), linked.clone()])
+    );
+    assert!(card_ids(&store, &coordinator, "b").is_empty());
+    assert_eq!(
+        project_ids(&store, &coordinator, &workspaces, "a"),
+        vec!["linked"]
+    );
+    assert!(project_ids(&store, &coordinator, &workspaces, "b").is_empty());
+    // A run that is no task's session, in the same folder, reads by place only: the folder's task, not the linked one.
+    assert_eq!(task_ids(&store, &callers.folder_run(), None), vec![own]);
+    assert!(!task_ids(&store, &callers.owner, None).is_empty());
+    assert!(task_ids(&store, &callers.owner, None).contains(&other_team));
+}
+
+/// N2: a workspace the store no longer has is out of every scope, even for a workspace-only run whose own workspace id
+/// it is: a folder place and a started task's workspace both fail closed.
+#[test]
+fn a_workspace_the_store_no_longer_has_is_in_no_scope() {
+    let store = board();
+    let ghost = RunIdentity {
+        session: "ghost-run".to_owned(),
+        workspace: "ghost".to_owned(),
+        project: "bot-teams".to_owned(),
+        workspace_only: true,
     };
-    assert_eq!(listed(&app_run()), vec!["linked"]);
-    assert_eq!(listed(&folder_run()), vec!["notes"]);
-    assert_eq!(listed(&Principal::Owner), vec!["linked", "notes"]);
+    assert!(
+        !run_lists::place_permitted(
+            &store,
+            &ghost,
+            &crate::permission::BoardPlace::Folder(Some("ghost".to_owned()))
+        )
+        .unwrap()
+    );
+    assert!(!run_lists::workspace_permitted(&store, &ghost, "ghost").unwrap());
+    // The same run's own folder, while the store has it, is in scope.
+    let folder = RunIdentity {
+        workspace: "folder-a".to_owned(),
+        ..ghost
+    };
+    assert!(run_lists::workspace_permitted(&store, &folder, "folder-a").unwrap());
 }
