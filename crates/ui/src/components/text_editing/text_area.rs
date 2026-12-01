@@ -281,6 +281,12 @@ impl TextArea {
         self.edit_in_place(|buffer| buffer.insert("\n"), cx);
     }
 
+    /// Writes `text` at the caret without a window, as an accepted mention's trailing space does.
+    pub fn insert_text_in_place(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = normalize_line_breaks(text);
+        self.edit_in_place(|buffer| buffer.insert(&text), cx);
+    }
+
     /// Applies a change without a window, as the owner's clear and line break do.
     fn edit_in_place(
         &mut self,

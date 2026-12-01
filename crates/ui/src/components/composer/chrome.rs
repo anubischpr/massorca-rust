@@ -2,11 +2,13 @@
 //! access buttons, the status lines, and the layout that holds them (Composer.md, the session
 //! body: placeholder, bottom row, primary button, status lines).
 
+use std::rc::Rc;
+
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, ExternalPaths, InteractiveElement,
-    IntoElement, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, px, relative,
+    IntoElement, KeyDownEvent, ParentElement, Render, Role, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, point, px, relative,
 };
 
 use super::policy::{PrimaryAction, primary_action, truncate_name, visible_attachments};
@@ -14,6 +16,8 @@ use super::{AccessMode, Attachment, Composer, ComposerEvent, KEY_CONTEXT, OpenMo
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::icon_button::IconButton;
 use crate::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuOrigin, MenuView, menu_overlay};
+use crate::components::mention_menu::mention_panel;
+use crate::components::popover::{Popover, PopoverPlacement, PopoverVariant, PopoverWidth};
 use crate::components::tooltip::{Tooltip, TooltipTrigger, tooltip_view};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::style::FocusRing;
@@ -664,7 +668,7 @@ impl Render for Composer {
         if let Some(error) = self.error_line(cx) {
             column = column.child(error);
         }
-        column = column.child(self.text.clone());
+        column = column.child(self.text_with_mentions(window, cx));
         for line in self.status_lines(cx) {
             column = column.child(line);
         }
@@ -685,8 +689,22 @@ impl Render for Composer {
                     .map(|bounds| (menu.clone(), bounds))
             }),
         ];
+        // Tab accepts the highlighted mention before the shell moves focus; the shell's own Tab
+        // listener sits above this one and sees the key only when nothing here took it.
+        let tab_composer = cx.entity();
         let mut root = div()
             .key_context(KEY_CONTEXT)
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                let modifiers = event.keystroke.modifiers;
+                let plain = !(modifiers.shift
+                    || modifiers.control
+                    || modifiers.alt
+                    || modifiers.platform);
+                if event.keystroke.key == "tab" && plain && tab_composer.read(cx).mention_open() {
+                    cx.stop_propagation();
+                    tab_composer.update(cx, |composer, cx| composer.accept_active_mention(cx));
+                }
+            })
             .on_action(cx.listener(|this, _: &OpenModelPicker, window, cx| {
                 if this.model_picker_offered {
                     this.picker.update(cx, |picker, cx| picker.open(window, cx));
@@ -701,6 +719,52 @@ impl Render for Composer {
             root = root.child(menu_overlay(&menu, MenuOrigin::Below(bounds), cx));
         }
         root
+    }
+}
+
+impl Composer {
+    /// The text area, with the mention menu anchored above the caret while the menu is open.
+    fn text_with_mentions(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let text = div().relative().w_full().child(self.text.clone());
+        let Some(menu) = self.mention.as_ref() else {
+            return text.into_any_element();
+        };
+        let caret = self
+            .text
+            .read(cx)
+            .caret_point()
+            .unwrap_or(point(px(0.), px(0.)));
+        let anchor = div()
+            .absolute()
+            .left(caret.x)
+            .top(caret.y)
+            .w(px(0.))
+            .h(window.line_height());
+        let no_match = (menu.is_empty() && !menu.query().is_empty()).then(|| {
+            SharedString::from(format!(
+                "No {} match \"{}\"",
+                self.mention_noun,
+                menu.query()
+            ))
+        });
+        let composer = cx.entity();
+        let pick_composer = composer.clone();
+        let pick = Rc::new(move |index: usize, _: &mut Window, cx: &mut App| {
+            pick_composer.update(cx, |composer, cx| composer.accept_mention(index, cx));
+        });
+        let panel = mention_panel("composer-mentions", menu.views(), no_match, pick, cx);
+        text.child(
+            Popover::new("composer-mention-popover", anchor)
+                .open(true)
+                .variant(PopoverVariant::Action)
+                .width(PopoverWidth::Medium)
+                .placement(PopoverPlacement::Above)
+                .on_dismiss(move |_, cx| {
+                    composer.update(cx, |composer, cx| composer.close_mention(cx));
+                })
+                .child(panel),
+        )
+        .into_any_element()
     }
 }
 

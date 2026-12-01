@@ -321,13 +321,29 @@ fn reasoning_slider_rows() -> Vec<KeyEntry> {
 }
 
 fn composer_rows() -> Vec<KeyEntry> {
-    vec![KeyEntry::new(
-        KeyGroup::Composer,
-        "Open the model picker",
-        crate::cmd_or_ctrl!("shift-m"),
-        Some(composer::KEY_CONTEXT),
-        key_binding_route!(composer::OpenModelPicker),
-    )]
+    vec![
+        KeyEntry::new(
+            KeyGroup::Composer,
+            "Open the model picker",
+            crate::cmd_or_ctrl!("shift-m"),
+            Some(composer::KEY_CONTEXT),
+            key_binding_route!(composer::OpenModelPicker),
+        ),
+        KeyEntry::new(
+            KeyGroup::Composer,
+            "Mention an agent, file or session",
+            KeyForms::same("@"),
+            Some(composer::KEY_CONTEXT),
+            KeyRoute::RootListener,
+        ),
+        KeyEntry::new(
+            KeyGroup::Composer,
+            "Accept the highlighted mention",
+            KeyForms::same("tab"),
+            Some(composer::KEY_CONTEXT),
+            KeyRoute::RootListener,
+        ),
+    ]
 }
 
 /// Undo and redo as the platform spells them, for the input tests.

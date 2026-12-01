@@ -22,6 +22,8 @@ use crate::components::model_picker::{
     AgentOption, Choice, ModelPicker, ModelPickerAction, ModelPickerEvent, PickerState, RowRef,
 };
 use crate::components::popover::TriggerBounds;
+use crate::components::list_row::ListMove;
+use crate::components::mention_menu::{MentionItem, MentionMenu, MentionSection, mention_query};
 use crate::components::text_editing::text_area::{TextArea, TextAreaEvent, TextAreaKey};
 use crate::icon::IconName;
 use crate::key_table::{self, KeyGroup};
@@ -82,6 +84,9 @@ pub enum ComposerEvent {
     PasteFromClipboard,
     Dictate,
     RemoveAttachment(u64),
+    /// The `@` query changed, or the mention menu opened: the owner answers with its rows through
+    /// `set_mention_items`.
+    MentionQuery(SharedString),
     /// The user asked to send the failed message again.
     RetrySend,
     /// The user pressed the action beside the send error, set with `set_error_action`.
@@ -157,6 +162,12 @@ pub struct Composer {
     _subscriptions: Vec<Subscription>,
     /// The picker's events, kept apart because the owner can rebuild the picker.
     _picker_events: Vec<Subscription>,
+    /// The `@` mention menu while the caret is in an `@` word; see `refresh_mention`.
+    mention: Option<MentionMenu>,
+    /// The sections the mention menu shows, in order; empty when the composer has no menu.
+    mention_sections: Vec<MentionSection>,
+    /// The rows the menu names in its no-match line, such as "agents, files or sessions".
+    mention_noun: SharedString,
 }
 
 impl std::fmt::Debug for Composer {
@@ -224,6 +235,9 @@ impl Composer {
             attach_menu: None,
             _subscriptions: vec![text_events],
             _picker_events: picker_events,
+            mention: None,
+            mention_sections: Vec::new(),
+            mention_noun: SharedString::from("agents, files or sessions"),
         }
     }
 
@@ -267,7 +281,7 @@ impl Composer {
 
     /// The draft text as typed.
     pub fn draft(&self, cx: &App) -> String {
-        self.text.read(cx).text().to_owned()
+        self.text.read(cx).sent_text()
     }
 
     /// Replaces the draft, for example when the user returns to a session.
@@ -495,12 +509,23 @@ impl Composer {
             TextAreaEvent::Changed => {
                 self.clear_hint();
                 cx.emit(ComposerEvent::DraftChanged);
+                self.refresh_mention(cx);
                 cx.notify();
+            }
+            TextAreaEvent::CaretMoved => self.refresh_mention(cx),
+            TextAreaEvent::Key(TextAreaKey::Up) => self.move_mention(ListMove::Previous, cx),
+            TextAreaEvent::Key(TextAreaKey::Down) => self.move_mention(ListMove::Next, cx),
+            TextAreaEvent::Key(TextAreaKey::Enter | TextAreaKey::ModifiedEnter)
+                if self.mention.is_some() =>
+            {
+                self.accept_active_mention(cx)
+            }
+            TextAreaEvent::Key(TextAreaKey::Escape) if self.mention.is_some() => {
+                self.close_mention(cx)
             }
             TextAreaEvent::Key(TextAreaKey::Enter) => self.enter(false, cx),
             TextAreaEvent::Key(TextAreaKey::ModifiedEnter) => self.enter(true, cx),
             TextAreaEvent::Key(TextAreaKey::Escape) => self.escape(cx),
-            TextAreaEvent::Key(TextAreaKey::Up | TextAreaKey::Down) | TextAreaEvent::CaretMoved => {}
             TextAreaEvent::HistoryPrevious => {
                 if let Some(text) = self.history.older() {
                     self.set_draft(&text, cx);
@@ -511,6 +536,109 @@ impl Composer {
                     self.set_draft(&text, cx);
                 }
             }
+        }
+    }
+
+    /// Turns the `@` mention menu on for `sections`, in order, and names its rows for the
+    /// no-match line. A composer that never calls this has no menu.
+    pub fn set_mention_menu(
+        &mut self,
+        sections: &[MentionSection],
+        noun: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.mention_sections = sections.to_vec();
+        self.mention_noun = SharedString::from(noun.to_owned());
+        self.close_mention(cx);
+    }
+
+    /// Whether the `@` mention menu is open.
+    pub fn mention_open(&self) -> bool {
+        self.mention.is_some()
+    }
+
+    /// Replaces the open menu's rows. The owner answers `ComposerEvent::MentionQuery` with them.
+    pub fn set_mention_items(&mut self, items: Vec<MentionItem>, cx: &mut Context<Self>) {
+        if let Some(menu) = self.mention.as_mut() {
+            menu.set_items(items);
+            cx.notify();
+        }
+    }
+
+    /// The file paths of the file mentions still in the draft; each travels as an attachment.
+    pub fn mention_attachments(&self, cx: &App) -> Vec<SharedString> {
+        self.text.read(cx).attachments()
+    }
+
+    /// Opens, filters or closes the menu for the word before the caret. A new query asks the
+    /// owner for rows; the same query asks nothing again.
+    fn refresh_mention(&mut self, cx: &mut Context<Self>) {
+        if self.mention_sections.is_empty() {
+            return;
+        }
+        let query = {
+            let area = self.text.read(cx);
+            mention_query(&area.text()[..area.cursor()]).map(str::to_owned)
+        };
+        let Some(query) = query else {
+            self.close_mention(cx);
+            return;
+        };
+        let opened = self.mention.is_none();
+        let sections = self.mention_sections.clone();
+        let menu = self
+            .mention
+            .get_or_insert_with(|| MentionMenu::new(&sections, Vec::new()));
+        if !opened && menu.query() == query {
+            return;
+        }
+        menu.set_query(&query);
+        self.text
+            .update(cx, |area, _| area.set_claims_navigation(true));
+        cx.emit(ComposerEvent::MentionQuery(query.into()));
+        cx.notify();
+    }
+
+    /// Moves the open menu's active row.
+    fn move_mention(&mut self, movement: ListMove, cx: &mut Context<Self>) {
+        if let Some(menu) = self.mention.as_mut() {
+            menu.move_active(movement);
+            cx.notify();
+        }
+    }
+
+    /// Accepts the mention at `index` of the open menu: its token replaces the `@` and the query,
+    /// a space follows, and the menu closes.
+    fn accept_mention(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(menu) = self.mention.as_ref() else {
+            return;
+        };
+        let Some(item) = menu.item(index) else {
+            return;
+        };
+        let (token, bytes) = (item.token.clone(), 1 + menu.query().len());
+        self.text.update(cx, |area, cx| {
+            area.replace_before_caret_with_token(bytes, token, cx);
+            area.insert_text_in_place(" ", cx);
+        });
+        self.close_mention(cx);
+        cx.emit(ComposerEvent::DraftChanged);
+    }
+
+    /// Accepts the active row of the open menu, when it has one.
+    fn accept_active_mention(&mut self, cx: &mut Context<Self>) {
+        let active = self.mention.as_ref().and_then(MentionMenu::active_item);
+        if let Some(index) = active {
+            self.accept_mention(index, cx);
+        }
+    }
+
+    /// Closes the menu and leaves the `@` and the query as typed.
+    fn close_mention(&mut self, cx: &mut Context<Self>) {
+        if self.mention.take().is_some() {
+            self.text
+                .update(cx, |area, _| area.set_claims_navigation(false));
+            cx.notify();
         }
     }
 
@@ -578,6 +706,7 @@ mod tests {
     use super::chrome::error_row;
     use super::policy::{PrimaryAction, primary_action};
     use super::*;
+    use crate::components::text_editing::text_area::InlineToken;
     use crate::a11y::probe::{reported, root};
     use crate::components::agent_icon::AgentKind;
     use crate::components::model_picker::{AgentAvailability, AgentOption, ModelList, ModelOption};
@@ -660,6 +789,117 @@ mod tests {
 
     fn draft_of(composer: &Entity<Composer>, cx: &VisualTestContext) -> String {
         composer.read_with(cx, |composer, cx| composer.draft(cx))
+    }
+
+    fn mention_rows() -> Vec<MentionItem> {
+        vec![
+            MentionItem::new(
+                MentionSection::Agents,
+                "Claude",
+                InlineToken::new("Claude", "@claude", "@Claude"),
+            ),
+            MentionItem::new(
+                MentionSection::Files,
+                "Composer.md",
+                InlineToken::new("Composer.md", "", "@docs/Composer.md")
+                    .attachment("docs/Composer.md"),
+            ),
+        ]
+    }
+
+    /// A composer whose `@` menu shows agents, files and sessions, focused and ready to type.
+    fn composer_with_mentions(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Composer>, &mut VisualTestContext) {
+        let (composer, cx) = composer_in(cx);
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_menu(
+                &[
+                    MentionSection::Agents,
+                    MentionSection::Files,
+                    MentionSection::Sessions,
+                ],
+                "agents, files or sessions",
+                cx,
+            )
+        });
+        focus_and_draw(&composer, cx);
+        (composer, cx)
+    }
+
+    #[gpui::test]
+    fn an_at_opens_the_menu_and_asks_the_owner_for_rows(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_with_mentions(cx);
+        let events = record(&composer, cx);
+        cx.simulate_input("@");
+        cx.run_until_parked();
+        assert!(composer.read_with(cx, |composer, _| composer.mention_open()));
+        assert!(
+            events.borrow().iter().any(
+                |event| matches!(event, ComposerEvent::MentionQuery(query) if query.is_empty())
+            ),
+            "the owner is asked for the rows"
+        );
+    }
+
+    #[gpui::test]
+    fn an_at_inside_a_word_opens_nothing(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_with_mentions(cx);
+        cx.simulate_input("mail me@x");
+        cx.run_until_parked();
+        assert!(!composer.read_with(cx, |composer, _| composer.mention_open()));
+    }
+
+    #[gpui::test]
+    fn enter_accepts_the_active_row_as_its_token_and_does_not_send(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_with_mentions(cx);
+        let events = record(&composer, cx);
+        cx.simulate_input("ask @");
+        composer.update(cx, |composer, cx| composer.set_mention_items(mention_rows(), cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(draft_of(&composer, cx), "ask @claude ");
+        assert!(!composer.read_with(cx, |composer, _| composer.mention_open()));
+        assert!(
+            !events
+                .borrow()
+                .iter()
+                .any(|event| matches!(event, ComposerEvent::Send(_))),
+            "Enter picks; it does not send"
+        );
+    }
+
+    #[gpui::test]
+    fn escape_closes_the_menu_and_keeps_the_at_and_the_query(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_with_mentions(cx);
+        cx.simulate_input("@cl");
+        composer.update(cx, |composer, cx| composer.set_mention_items(mention_rows(), cx));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(draft_of(&composer, cx), "@cl");
+        assert!(!composer.read_with(cx, |composer, _| composer.mention_open()));
+    }
+
+    #[gpui::test]
+    fn down_then_enter_on_a_file_attaches_it_and_leaves_no_text(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_with_mentions(cx);
+        cx.simulate_input("@");
+        composer.update(cx, |composer, cx| composer.set_mention_items(mention_rows(), cx));
+        cx.simulate_keystrokes("down");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(draft_of(&composer, cx), " ", "a file travels as an attachment");
+        assert_eq!(
+            composer.read_with(cx, |composer, cx| composer.mention_attachments(cx)),
+            vec![SharedString::from("docs/Composer.md")]
+        );
+    }
+
+    #[gpui::test]
+    fn a_space_closes_the_menu_and_leaves_the_text(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_with_mentions(cx);
+        cx.simulate_input("@c");
+        composer.update(cx, |composer, cx| composer.set_mention_items(mention_rows(), cx));
+        cx.simulate_input(" ");
+        assert!(!composer.read_with(cx, |composer, _| composer.mention_open()));
+        assert_eq!(draft_of(&composer, cx), "@c ");
     }
 
     #[gpui::test]
