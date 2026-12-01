@@ -153,7 +153,7 @@ fn conversation(
         return settings::settings_page(pages.settings, window, cx);
     }
     if model.canvas() == Canvas::Page(Page::Setup) {
-        return setup::setup_page(&pages.setup_rows, cx);
+        return setup::setup_page(&pages.setup_rows, shell, cx);
     }
     if model.canvas() == Canvas::Page(Page::Pairing) {
         return pairing::pairing_page(&pages.pairing, cx);

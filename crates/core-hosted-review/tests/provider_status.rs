@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use massorca_core_hosted_review::HostedReviews;
+use massorca_process::test_executable::copy_executable;
 use massorca_protocol::methods::git::remotes::Provider;
 use massorca_protocol::methods::hosted_review::{
     HostedReviewProgram, HostedReviewProviderStatus, HostedReviewProviderStatusList,
@@ -39,7 +40,9 @@ impl Host {
             let folder = dir.path().join(tool);
             fs::create_dir_all(folder.join(format!("{tool}-scenario"))).expect("a scenario folder");
             let name = built(tool).file_name().expect("the fake's file name");
-            fs::copy(built(tool), folder.join(name)).expect("copy the fake");
+            // A copy written by this process can be held open by a child another test thread forks, and running it
+            // then fails with ETXTBSY: the fake never starts and its call log stays empty.
+            copy_executable(built(tool), folder.join(name)).expect("copy the fake");
         }
         Self { dir }
     }

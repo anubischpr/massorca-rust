@@ -82,6 +82,9 @@ cleanup() {
     phone_text
     echo "Phone text at the failure (filtered; the pairing offer is left out):"
     head -n 120 "$SCREENTEXT" 2>/dev/null || true
+    # Home logs only the count of paired hosts each time it reads them; the last reads show what Home saw.
+    echo "Home's paired-host counts (last reads, counts only):"
+    grep -F 'massorca.home hosts=' "$LOGCAT" 2>/dev/null | tail -n 5 || true
   fi
   redact
 }

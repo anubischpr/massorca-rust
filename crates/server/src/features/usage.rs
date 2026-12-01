@@ -301,7 +301,15 @@ impl UsageBook {
     /// the last read failed and its backoff has not run out. A signed-in account whose entry still says `signed_out` is
     /// never skipped, unless its usage read it signed out (its sign-in refused, see [`recovery`]); a host-level row is
     /// skipped through its backoff instead, since it is parked signed out and waits its wait.
+    #[cfg(test)]
     fn skips_fetch(&self, key: &Key, now: i64, gap: i64) -> bool {
+        self.skips_fetch_for(key, now, gap, false)
+    }
+
+    /// [`UsageBook::skips_fetch`] for a fetch the person asked for when `asked`: a host-level row in error or waiting for
+    /// an update is read again past its interval, without waiting out its backoff, so a refresh shows a fixed agent at
+    /// once (decision 0158, amendment of 2026-12-01).
+    fn skips_fetch_for(&self, key: &Key, now: i64, gap: i64, asked: bool) -> bool {
         self.entries().get(key).is_some_and(|entry| {
             if entry.in_flight {
                 return true;
@@ -312,8 +320,12 @@ impl UsageBook {
                 return false;
             }
             let recent = usage.fetched_at_ms.is_some_and(|at| now - at < gap);
-            let backing_off =
-                entry.failures > 0 && usage.next_fetch_at_ms.is_some_and(|next| now < next);
+            let retried = asked
+                && host_row
+                && matches!(usage.state, UsageState::Error | UsageState::UpdateRequired);
+            let backing_off = !retried
+                && entry.failures > 0
+                && usage.next_fetch_at_ms.is_some_and(|next| now < next);
             recent || backing_off
         })
     }
@@ -542,7 +554,7 @@ async fn list(state: &AppState, params: &UsageParams) -> Result<UsageList, Error
 
 async fn refresh(state: &Arc<AppState>, params: &UsageParams) -> Result<UsageList, ErrorBody> {
     for row in selected(state, params).await? {
-        fetch(state, &row, MIN_GAP_MS).await;
+        fetch_for(state, &row, MIN_GAP_MS, true).await;
     }
     list(state, params).await
 }
@@ -603,6 +615,11 @@ async fn accounts(state: &AppState) -> Result<Vec<AgentAccountRow>, ErrorBody> {
 /// run out, and announces a change. One fetch per account at a time: a caller that waited for another's fetch finds it
 /// within the gap and answers the cache. A host-level row's read runs on its own task instead (decision 0158).
 async fn fetch(state: &Arc<AppState>, row: &AgentAccountRow, gap: i64) {
+    fetch_for(state, row, gap, false).await;
+}
+
+/// [`fetch`], for a fetch the person asked for when `asked` (see [`UsageBook::skips_fetch_for`]).
+async fn fetch_for(state: &Arc<AppState>, row: &AgentAccountRow, gap: i64, asked: bool) {
     if signed_out(row) {
         if state.usage.sign_out(row) {
             publish(state, format!("{}/{}", row.kind, row.id));
@@ -612,7 +629,10 @@ async fn fetch(state: &Arc<AppState>, row: &AgentAccountRow, gap: i64) {
     let key = (row.kind.clone(), row.id.clone());
     let gate = state.usage.gate(&key);
     let _held = gate.lock().await;
-    if state.usage.skips_fetch(&key, now_ms(), gap_of(row, gap)) {
+    if state
+        .usage
+        .skips_fetch_for(&key, now_ms(), gap_of(row, gap), asked)
+    {
         return;
     }
     if let Some(reader) = host::reader_of(row) {
@@ -1363,6 +1383,33 @@ mod tests {
         book.record(&host, failed, READ_AT);
         assert!(!book.due(&host_key(), READ_AT + TICK_MS));
         assert!(book.skips_fetch(&host_key(), READ_AT + TICK_MS, INTERVAL_MS));
+    }
+
+    #[test]
+    fn a_refresh_reads_a_failed_or_parked_host_row_again_past_its_interval_without_its_backoff() {
+        for outcome in [
+            host::outcome(HostRead::Failed("the CLI's version could not be read")),
+            Outcome::Parked(UsageState::UpdateRequired),
+        ] {
+            let book = UsageBook::default();
+            let host = host_row("signed_in");
+            // One failed read already backs off for two intervals.
+            book.record(&host, outcome, READ_AT);
+            let later = READ_AT + INTERVAL_MS;
+            // The background refresher waits out the backoff; a refresh the person asks for reads again.
+            assert!(book.skips_fetch(&host_key(), later, INTERVAL_MS));
+            assert!(!book.skips_fetch_for(&host_key(), later, INTERVAL_MS, true));
+            // Within the interval even a refresh is answered from the cache: the agent is not started again.
+            assert!(book.skips_fetch_for(&host_key(), READ_AT + TICK_MS, INTERVAL_MS, true));
+        }
+    }
+
+    #[test]
+    fn a_refresh_still_waits_out_the_backoff_of_a_signed_out_host_row() {
+        let book = UsageBook::default();
+        let host = host_row("signed_in");
+        book.record(&host, Outcome::Parked(UsageState::SignedOut), READ_AT);
+        assert!(book.skips_fetch_for(&host_key(), READ_AT + INTERVAL_MS, INTERVAL_MS, true));
     }
 
     #[test]

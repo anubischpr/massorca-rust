@@ -16,6 +16,7 @@ pub mod extensions;
 pub mod files;
 pub mod forwards;
 pub mod git;
+pub mod history;
 pub mod host;
 pub mod hosted_review;
 pub mod hosted_services;

@@ -13,6 +13,10 @@ pub enum ReviewError {
     /// The provider could not answer: a timeout, a network or rate-limit failure, or an unreadable answer.
     #[error("the provider could not answer: {0}")]
     Unavailable(String),
+    /// The provider refused the request for its rate limit, or the service is waiting for that limit to reset
+    /// (decision 0189).
+    #[error("the provider's rate limit is reached; try again after it resets")]
+    RateLimited,
     /// The provider refused to create the review for a reason this build does not name.
     #[error("the provider refused to create the review")]
     CreateFailed,

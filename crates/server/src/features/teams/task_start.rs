@@ -1267,7 +1267,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod run_scope_tests {
+pub(super) mod run_scope_tests {
     use std::path::Path;
     use std::sync::Arc;
 
@@ -1280,7 +1280,7 @@ mod run_scope_tests {
 
     use super::*;
 
-    fn git(dir: &Path, args: &[&str]) -> String {
+    pub(in crate::features::teams) fn git(dir: &Path, args: &[&str]) -> String {
         let out = massorca_process::command("git")
             .args([
                 "-c",
@@ -1301,7 +1301,7 @@ mod run_scope_tests {
     }
 
     /// A git repository with one commit on `main`.
-    fn repo(dir: &Path) {
+    pub(in crate::features::teams) fn repo(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         git(dir, &["init", "-q", "-b", "main"]);
         std::fs::write(dir.join("README.md"), "app\n").unwrap();
@@ -1403,7 +1403,13 @@ mod run_scope_tests {
             })
             .unwrap();
         task(&store, "a", None, Some("bot"), Some("coordinator"));
-        let agents = Agents::new(AgentsConfig {
+        let agents = agents_over(&store, root);
+        (store, workspaces, agents, app.id, app_dir)
+    }
+
+    /// The agents domain over `store`, with its folders under `root`.
+    pub(in crate::features::teams) fn agents_over(store: &Store, root: &Path) -> Agents {
+        Agents::new(AgentsConfig {
             store: store.clone(),
             terminals: TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test")),
             workspaces: Arc::new(Workspaces::new(
@@ -1419,8 +1425,7 @@ mod run_scope_tests {
             vendor_env: None,
             vendor_search: VendorSearch::fixed(SearchEnv::current()),
             kind_settings: Some(KindSettingsStore::in_memory()),
-        });
-        (store, workspaces, agents, app.id, app_dir)
+        })
     }
 
     /// A run of the same team, outside the project the task is linked to, is refused `task.start` before anything is

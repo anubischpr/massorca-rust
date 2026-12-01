@@ -39,7 +39,7 @@ use massorca_protocol::{ErrorBody, capabilities, codes};
 use crate::context::{AppState, Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::owner::Owner;
-use crate::permission::{Principal, require_run_scope};
+use crate::permission::{BoardPlace, Principal, board_place, require_run_scope};
 use crate::registry::RegistrationHandle;
 
 pub(crate) use task_outcome::follow_task_outcomes;
@@ -140,10 +140,11 @@ pub(crate) fn require_team_in_scope(
     Ok(())
 }
 
-/// Refuses an agent run managing Board `task` outside its scope (decision 0191): `task.done`, `reopen`, `rm`, `stop`
-/// and `update`. A run may manage a task of its own team (it is itself the session of a task of that team, as a
-/// coordinator bot is), or a task whose place is in its scope ([`require_task_place_in_scope`]). A task that never
-/// started counts too.
+/// Refuses an agent run managing Board `task` outside its scope (decision 0191): `task.done`, `reopen`, `rm` and
+/// `update`. A run may manage a task of its own team (it is itself the session of a task of that team, as a coordinator
+/// bot is), or a task whose place is in its scope ([`require_task_place_in_scope`]). A task that never started counts
+/// too. `task.start` follows the place rule alone and `task.stop` [`require_task_run_in_scope`] (G-f): membership never
+/// starts or stops a teammate's run outside the run's scope.
 pub(crate) fn require_task_in_scope(
     store: &Store,
     principal: &Principal,
@@ -153,49 +154,71 @@ pub(crate) fn require_task_in_scope(
     let Some(run) = principal.run() else {
         return Ok(());
     };
-    let own_task = store
-        .find_task_by_session(&run.session)
-        .map_err(store_error)?;
-    if own_task.is_some_and(|own| own.team_id == task.team_id) {
-        return Ok(());
+    if !PLACE_RULE_ONLY.contains(&method) {
+        let own_task = store
+            .find_task_by_session(&run.session)
+            .map_err(store_error)?;
+        if own_task.is_some_and(|own| own.team_id == task.team_id) {
+            return Ok(());
+        }
     }
     require_task_place_in_scope(store, principal, method, task)
 }
 
+/// Board methods a run may call only where the task runs in its scope, whatever team it is in (decision 0191, G-f).
+const PLACE_RULE_ONLY: &[&str] = &[
+    massorca_protocol::methods::tasks::START,
+    massorca_protocol::methods::tasks::STOP,
+];
+
 /// Refuses an agent run a task whose place lies outside its scope (decision 0191): the task runs in its linked project,
 /// which must be the run's project, or else in its team's folder, which must be the run's own workspace. `task.start`
-/// uses this rule alone, so team membership never starts work in another project.
+/// and `task.stop` use this rule alone, so team membership never starts or stops work in another project.
 pub(crate) fn require_task_place_in_scope(
     store: &Store,
     principal: &Principal,
     method: &str,
     task: &TaskRow,
 ) -> Result<(), ErrorBody> {
-    let Some(run) = principal.run() else {
+    if principal.run().is_none() {
         return Ok(());
-    };
-    let source = match task.project_id.as_deref() {
-        Some(id) => store
-            .get_team_project(id)
-            .map_err(store_error)?
-            .and_then(|project| project.source_project_id),
-        None => None,
-    };
-    let in_scope = match source.as_deref() {
-        Some(source) => !run.workspace_only && source == run.project,
-        None => {
-            store
-                .team_workspace(&task.team_id)
-                .map_err(store_error)?
-                .as_deref()
-                == Some(run.workspace.as_str())
-        }
-    };
-    if in_scope {
-        Ok(())
-    } else {
-        Err(ErrorBody::from(run.refusal(method, source.as_deref())))
     }
+    let place =
+        board_place(store, &task.team_id, task.project_id.as_deref()).map_err(store_error)?;
+    require_board_place_in_scope(principal, method, &place)
+}
+
+/// Refuses an agent run stopping `task` outside its scope (decision 0191, G-f): where its session runs, `running_in`,
+/// as the run guard locates a started task, else where the task would run ([`require_task_place_in_scope`]). A link
+/// repointed after the start does not move the run.
+pub(crate) fn require_task_run_in_scope(
+    store: &Store,
+    principal: &Principal,
+    method: &str,
+    task: &TaskRow,
+    running_in: Option<&str>,
+) -> Result<(), ErrorBody> {
+    let Some(workspace) = running_in else {
+        return require_task_place_in_scope(store, principal, method, task);
+    };
+    if principal.run().is_none() {
+        return Ok(());
+    }
+    let project = store
+        .get_workspace(workspace)
+        .map_err(store_error)?
+        .map(|row| row.project_id);
+    require_run_scope(principal, method, Some(workspace), project.as_deref())
+}
+
+/// Refuses an agent run Board work at `place` outside its scope (decision 0191). Other principals pass.
+pub(crate) fn require_board_place_in_scope(
+    principal: &Principal,
+    method: &str,
+    place: &BoardPlace,
+) -> Result<(), ErrorBody> {
+    let (workspace, project) = place.scope();
+    require_run_scope(principal, method, workspace, project)
 }
 
 /// [`require_task_in_scope`] for the task `selector` names.
@@ -264,6 +287,9 @@ pub(crate) fn optional_text(value: Option<String>) -> Option<String> {
 }
 
 #[cfg(test)]
+mod record_scope_tests;
+
+#[cfg(test)]
 mod scope_tests {
     use std::sync::Arc;
 
@@ -275,7 +301,7 @@ mod scope_tests {
 
     use super::*;
 
-    fn project(store: &Store, id: &str) {
+    pub(super) fn project(store: &Store, id: &str) {
         store
             .insert_project(&ProjectRow {
                 id: id.to_owned(),
@@ -291,7 +317,7 @@ mod scope_tests {
             .unwrap();
     }
 
-    fn workspace(store: &Store, id: &str, project: &str) {
+    pub(super) fn workspace(store: &Store, id: &str, project: &str) {
         store
             .insert_workspace(&WorkspaceRow {
                 in_place: false,
@@ -313,7 +339,7 @@ mod scope_tests {
             .unwrap();
     }
 
-    fn team(store: &Store, id: &str, folder: &str) {
+    pub(super) fn team(store: &Store, id: &str, folder: &str) {
         store
             .insert_team(&TeamRow {
                 id: id.to_owned(),
@@ -328,7 +354,12 @@ mod scope_tests {
         store.set_team_workspace(id, folder).unwrap();
     }
 
-    fn task(store: &Store, team: &str, project: Option<&str>, session: Option<&str>) -> TaskRow {
+    pub(super) fn task(
+        store: &Store,
+        team: &str,
+        project: Option<&str>,
+        session: Option<&str>,
+    ) -> TaskRow {
         let row = TaskRow {
             id: new_id(),
             team_id: team.to_owned(),
@@ -350,7 +381,12 @@ mod scope_tests {
         row
     }
 
-    fn run(session: &str, workspace: &str, project: &str, workspace_only: bool) -> Principal {
+    pub(super) fn run(
+        session: &str,
+        workspace: &str,
+        project: &str,
+        workspace_only: bool,
+    ) -> Principal {
         Principal::Run(Arc::new(RunIdentity {
             session: session.to_owned(),
             workspace: workspace.to_owned(),
@@ -361,7 +397,7 @@ mod scope_tests {
 
     /// Teams `a` and `b` have folders `folder-a` and `folder-b` in the shared Bot teams project; team `a`'s project
     /// `linked` takes its code from project `app`, where worktree `app-wt` lives.
-    fn board() -> Store {
+    pub(super) fn board() -> Store {
         let store = Store::open_in_memory().unwrap();
         project(&store, "bot-teams");
         project(&store, "app");
@@ -417,5 +453,63 @@ mod scope_tests {
         assert!(check(&stranger, &never_started).is_err());
         // The owner is never checked.
         assert!(check(&Principal::Owner, &other_team).is_ok());
+    }
+
+    /// `task.stop` follows the place rule, as `task.start` does (decision 0191, G-f): a coordinator bot stops no
+    /// teammate's run outside its scope, while `done`, `reopen`, `rm` and `update` keep team membership.
+    #[test]
+    fn a_bot_stops_only_a_teammates_task_that_runs_in_its_scope() {
+        let store = board();
+        task(&store, "a", None, Some("coordinator"));
+        let in_folder = run("coordinator", "folder-a", "bot-teams", true);
+        let in_linked = task(&store, "a", Some("linked"), Some("worker"));
+        let in_its_folder = task(&store, "a", None, Some("helper"));
+        let stop = |principal: &Principal, task: &TaskRow| {
+            require_task_in_scope(&store, principal, "task.stop", task)
+        };
+
+        let refused = stop(&in_folder, &in_linked).unwrap_err();
+        assert_eq!(refused.code, codes::PERMISSION_RUN_SCOPE);
+        assert!(refused.message.contains("task.stop"), "{}", refused.message);
+        assert!(stop(&in_folder, &in_its_folder).is_ok());
+        for method in ["task.done", "task.reopen", "task.rm", "task.update"] {
+            assert!(
+                require_task_in_scope(&store, &in_folder, method, &in_linked).is_ok(),
+                "{method}"
+            );
+        }
+        // A run of the linked project stops the task that runs there; the owner stops any.
+        let in_app = run("stranger", "app-wt", "app", false);
+        assert!(stop(&in_app, &in_linked).is_ok());
+        assert!(stop(&in_app, &in_its_folder).is_err());
+        assert!(stop(&Principal::Owner, &in_linked).is_ok());
+    }
+
+    /// `task.stop` reads where the task's session runs, so a link repointed after the start neither hides the run from a
+    /// run of its project nor hands it to a run of the new one; with no session it reads the task's place (G-f, N1).
+    #[test]
+    fn a_run_stops_a_task_where_its_session_runs() {
+        let store = board();
+        project(&store, "other");
+        workspace(&store, "other-wt", "other");
+        let started = task(&store, "a", Some("linked"), Some("worker"));
+        let mut linked = store.get_team_project("linked").unwrap().unwrap();
+        linked.source_project_id = Some("other".to_owned());
+        assert!(store.update_team_project(&linked).unwrap());
+        let in_app = run("app-run", "app-wt", "app", false);
+        let in_other = run("other-run", "other-wt", "other", false);
+        let stop = |principal: &Principal, running_in: Option<&str>| {
+            require_task_run_in_scope(&store, principal, "task.stop", &started, running_in)
+        };
+
+        assert!(stop(&in_app, Some("app-wt")).is_ok());
+        assert_eq!(
+            stop(&in_other, Some("app-wt")).unwrap_err().code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+        // With no session found, the task's place decides: now project other.
+        assert!(stop(&in_other, None).is_ok());
+        assert!(stop(&in_app, None).is_err());
+        assert!(stop(&Principal::Owner, Some("app-wt")).is_ok());
     }
 }

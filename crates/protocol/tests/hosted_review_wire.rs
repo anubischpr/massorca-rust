@@ -22,6 +22,7 @@ fn for_branch_is_tagged_by_outcome_and_names_the_provider() {
     let found = HostedReviewForBranch::Review {
         provider: Provider::Github,
         review: review(),
+        stale: None,
     };
     assert_eq!(
         serde_json::to_value(&found).expect("serialize"),
@@ -51,7 +52,8 @@ fn for_branch_is_tagged_by_outcome_and_names_the_provider() {
     assert_eq!(
         none,
         HostedReviewForBranch::NoReview {
-            provider: Provider::Github
+            provider: Provider::Github,
+            stale: None,
         }
     );
 }
