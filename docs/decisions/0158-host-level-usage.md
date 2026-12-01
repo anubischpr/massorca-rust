@@ -81,6 +81,11 @@ service lends no credential, and 0176 does not apply.
   - one agy run at a time in the process, behind one gate;
   - output is capped at 512 KiB per stream, read as data and never logged. Failures map to fixed texts, from the
     `AGY_ERROR` line when there is one, else from its sentences. Window names are cut at 80 characters;
+  - a window is named by its group ("Gemini Models"), since its kind already says weekly or five-hour and agy's bucket
+    names ("Weekly Limit Remaining") would contradict the percent used drawn beside them. The bucket's name is added
+    ("group · bucket") only for a window of unknown kind or one that shares its window with another bucket of the
+    group. A reset time at or before the epoch, which agy sends for a pool with nothing to reset, is no reset time
+    (amendment of 2026-12-01);
   - a program is the absolute path of an existing file that the caller resolved. Spaces in it are allowed, since it is
     never run through a shell. A file that is there but fails to start (a missing interpreter, say) is an `error` with
     the normal backoff; `not installed` is only for a file that is gone.
