@@ -10,7 +10,7 @@ use interprocess::local_socket::traits::tokio::Listener as _;
 use massorca_client::{Client, ClientError, ConnectOptions};
 use massorca_profile::{Profile, ensure_dir, local_socket_name};
 use massorca_protocol::methods::hosted_review::{
-    HostedReviewProviderStatusParams, HostedReviewRateLimitParams,
+    HostedReviewProviderStatusParams, HostedReviewRateLimitParams, HostedReviewWorkspaceParams,
 };
 use massorca_protocol::{
     Frame, MAX_FRAME_LEN_LOCAL, Message, PROTOCOL_VERSION, PeerInfo, capabilities, read_frame,
@@ -102,6 +102,18 @@ async fn a_host_without_the_status_capability_refuses_the_call_before_sending() 
     match refused {
         ClientError::CapabilityMissing { capability, .. } => {
             assert_eq!(capability, capabilities::HOSTED_REVIEW_PACING);
+        }
+        other => panic!("expected a missing capability, got {other:?}"),
+    }
+    let refused = client
+        .hosted_review_refresh_now(&HostedReviewWorkspaceParams {
+            workspace: "ws-1".to_owned(),
+        })
+        .await
+        .expect_err("refused");
+    match refused {
+        ClientError::CapabilityMissing { capability, .. } => {
+            assert_eq!(capability, capabilities::HOSTED_REVIEW_REFRESH);
         }
         other => panic!("expected a missing capability, got {other:?}"),
     }

@@ -115,6 +115,9 @@ pub const HOSTED_REVIEW_STATUS: &str = "hosted-review-status/1";
 /// `hosted_review.rate_limit` and the last known mark on `hosted_review.for_branch`: the host's `gh` request budget and
 /// the pause after a rate-limit refusal (decision 0189).
 pub const HOSTED_REVIEW_PACING: &str = "hosted-review-pacing/1";
+/// `hosted_review.enqueue_refresh`, `hosted_review.refresh_now` and the `hosted_review.changed` topic: the paced
+/// background refresh of branch reviews (decision 0200).
+pub const HOSTED_REVIEW_REFRESH: &str = "hosted-review-refresh/1";
 /// The secret vault (`secret.*`, decision 0071).
 pub const SECRETS: &str = "secrets/1";
 /// Bot Teams methods (`team.*`, `task.*`) and the `team.changed` and `task.changed` topics (decision 0072).
