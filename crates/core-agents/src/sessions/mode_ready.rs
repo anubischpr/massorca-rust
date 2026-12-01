@@ -110,9 +110,15 @@ pub(crate) fn switch_when_ready(
         }
         Wait::Stop | Wait::Gone => return Outcome::Gone,
     }
-    // The screen is read again just before the write: a draft on the input line would take the command into it.
+    // The screen is read again just before the write: the agent may have left its ready screen since, and a draft on
+    // the input line would take the command into it.
     match screen() {
         None => return Outcome::Gone,
+        Some(text) if !shows(&text, &switch.ready) => {
+            return Outcome::Stopped(format!(
+                "mode {mode} was not typed: the agent left its ready screen before the command was sent"
+            ));
+        }
         Some(text) if !input_is_empty(&text) => {
             return Outcome::Stopped(format!(
                 "mode {mode} was not typed: the input line holds a draft, which the command would join"
@@ -320,6 +326,18 @@ mod tests {
             panic!("expected a stop, got {outcome:?}");
         };
         assert!(note.contains("draft"), "{note}");
+    }
+
+    #[test]
+    fn a_ready_screen_gone_before_the_write_stops_the_switch_without_typing() {
+        // Ready on the first read, then a dialog over the screen on the read just before the write.
+        let mut screen = frames(&[SCREEN, "Gentle Shell update available\n> 2. Not now"]);
+        let (outcome, writes) = run(&switch(Some(CONFIRM)), &mut screen);
+        assert_eq!(writes, 0, "nothing is typed once the ready screen is gone");
+        let Outcome::Stopped(note) = outcome else {
+            panic!("expected a stop, got {outcome:?}");
+        };
+        assert!(note.contains("left its ready screen"), "{note}");
     }
 
     #[test]
