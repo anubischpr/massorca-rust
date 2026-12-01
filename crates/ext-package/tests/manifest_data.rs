@@ -13,7 +13,7 @@ fn base() -> Value {
         "publisher": "massorca",
         "description": "Notes on a wall.",
         "api": "1.0",
-        "requires": { "massorca": ">=0.6.0" },
+        "requires": { "massorca": ">=0.1.0" },
         "surfaces": ["desktop"],
         "modes": ["workspaces"],
         "main": "main.js",

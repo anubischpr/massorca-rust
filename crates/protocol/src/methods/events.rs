@@ -20,6 +20,9 @@ pub const TOPIC_AGENT_CHANGED: &str = "agent.changed";
 pub const TOPIC_AGENT_QUEUE_CHANGED: &str = "agent.queue_changed";
 /// A setting's value changed. The id is `<owner>/<key>`; the event carries no value.
 pub const TOPIC_CONFIG_CHANGED: &str = "config.changed";
+/// A background or asked-for refresh changed a workspace's branch review answer; the id is the workspace id (capability
+/// `hosted-review-refresh/1`, decision 0200). Read the answer with `hosted_review.for_branch`.
+pub const TOPIC_HOSTED_REVIEW_CHANGED: &str = "hosted_review.changed";
 /// A team, bot or team project changed; the id is the team id.
 pub const TOPIC_TEAM_CHANGED: &str = "team.changed";
 /// A line was posted to a team's Conference room; the id is the team id (capability `team-room/1`).

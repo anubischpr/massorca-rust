@@ -86,6 +86,10 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::AGENT_FORK, Owner::Core)?,
+        // `model`, `effort` and `fast` on `agent.delegate` (decision 0055, amended 2026-11-30).
+        registries
+            .capabilities
+            .register(capabilities::AGENT_DELEGATE_OPTIONS, Owner::Core)?,
         // Import source detection, and an import without a folder (decision 0097).
         registries
             .capabilities
@@ -449,7 +453,7 @@ async fn start(ctx: RequestCtx, params: AgentStartParams) -> Result<AgentSession
 
 async fn list(ctx: RequestCtx, params: AgentListParams) -> Result<AgentSessionList, ErrorBody> {
     let sessions = on_agents(&ctx, move |agents| {
-        agents.list_visible(params.workspace.as_deref(), params.include_archived)
+        session_list(agents, params.workspace.as_deref(), params.include_archived)
     })
     .await?;
     Ok(AgentSessionList {
@@ -795,7 +799,7 @@ async fn delegate(
 
 /// A session's delegation tree: its root and the root's children (0055).
 async fn tree(ctx: RequestCtx, params: AgentSessionRef) -> Result<AgentTree, ErrorBody> {
-    let tree = on_agents(&ctx, move |agents| agents.tree(&params.session)).await?;
+    let tree = on_agents(&ctx, move |agents| session_tree(agents, &params.session)).await?;
     Ok(AgentTree {
         root: for_caller(&ctx, tree.root),
         children: tree
@@ -805,6 +809,29 @@ async fn tree(ctx: RequestCtx, params: AgentSessionRef) -> Result<AgentTree, Err
             .collect(),
     })
 }
+
+/// The delegation tree of `session` as the caller may read it (decision 0191, G-d). A run whose tree is rooted outside its
+/// scope is refused, not cut down: the root is an ancestor's, and the answer must not name it. Children outside its
+/// scope are left out.
+pub(crate) fn session_tree(agents: &Agents, session: &str) -> Result<AgentTree, AgentError> {
+    let tree = agents.tree(session)?;
+    let Some(run) = agents.caller() else {
+        return Ok(tree);
+    };
+    if agents
+        .visible_to_caller(vec![tree.root.clone()])?
+        .is_empty()
+    {
+        return Err(run.refusal("reading an agent tree", None));
+    }
+    Ok(AgentTree {
+        root: tree.root,
+        children: agents.visible_to_caller(tree.children)?,
+    })
+}
+
+#[cfg(test)]
+mod scope_tests;
 
 /// Brings a finished child back into its parent (0055). The parent workspace's git mutation lock is held for the whole
 /// call, so no git command of a client interleaves with the clean check and the merge.
@@ -921,12 +948,65 @@ impl Selection {
     /// Every selected session now, newest first.
     fn snapshot(&self, agents: &Agents) -> Result<AgentWatchEvent, AgentError> {
         let sessions = agents
-            .list(self.workspace_id.as_deref())?
+            .visible_to_caller(agents.list(self.workspace_id.as_deref())?)?
             .into_iter()
             .filter(|session| self.selects(session))
             .collect();
         Ok(AgentWatchEvent::Snapshot { sessions })
     }
+}
+
+/// The sessions of `workspace` the caller may list (decision 0191, G-d): the owner's list, or a run's, which keeps only the
+/// sessions its scope permits.
+pub(crate) fn session_list(
+    agents: &Agents,
+    workspace: Option<&str>,
+    include_archived: bool,
+) -> Result<Vec<AgentSession>, AgentError> {
+    agents.visible_to_caller(agents.list_visible(workspace, include_archived)?)
+}
+
+/// The event for a session that changed, when the watcher selects it and the caller may see it (decision 0191, G-d).
+async fn changed_event(
+    selection: &Selection,
+    agents: &Agents,
+    session: Box<AgentSession>,
+) -> Option<AgentWatchEvent> {
+    if !selection.selects(&session) {
+        return None;
+    }
+    visible_change(agents, session)
+        .await
+        .map(|session| AgentWatchEvent::Changed { session })
+}
+
+/// The selected sessions after a watcher fell behind, read off the async task; `None` when the read fails, so the watch
+/// ends.
+async fn snapshot_after_lag(selection: &Selection, agents: &Agents) -> Option<AgentWatchEvent> {
+    let (selection, agents) = (selection.clone(), agents.clone());
+    tokio::task::spawn_blocking(move || selection.snapshot(&agents))
+        .await
+        .ok()?
+        .ok()
+}
+
+/// The changed session when the watcher's run may see it (decision 0191, G-d). The owner's watcher sees every change, and
+/// a run's check reads the store off the async task.
+async fn visible_change(agents: &Agents, session: Box<AgentSession>) -> Option<Box<AgentSession>> {
+    if agents.caller().is_none() {
+        return Some(session);
+    }
+    let agents = agents.clone();
+    tokio::task::spawn_blocking(move || {
+        agents
+            .visible_to_caller(vec![*session])
+            .ok()
+            .and_then(|mut sessions| sessions.pop())
+            .map(Box::new)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Streams the selected sessions: a `snapshot` first, then a `changed` item after every change, in the order the store
@@ -941,7 +1021,7 @@ async fn watch(ctx: RequestCtx, params: AgentWatchParams) -> Result<StreamSource
     })
     .await?;
     let (items, source) = mpsc::channel(WATCH_QUEUE_CAPACITY);
-    let agents = ctx.state.agents.clone();
+    let agents = agents_for(&ctx);
     let admin = is_host_admin(&ctx);
     tokio::spawn(async move {
         let mut next = Some(first);
@@ -958,16 +1038,12 @@ async fn watch(ctx: RequestCtx, params: AgentWatchParams) -> Result<StreamSource
                 change = changes.recv() => change,
             };
             next = match change {
-                Ok(Change::Updated(session)) if selection.selects(&session) => {
-                    Some(AgentWatchEvent::Changed { session })
-                }
+                Ok(Change::Updated(session)) => changed_event(&selection, &agents, session).await,
                 Ok(_) => None,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let agents = agents.clone();
-                    let selection = selection.clone();
-                    match tokio::task::spawn_blocking(move || selection.snapshot(&agents)).await {
-                        Ok(Ok(snapshot)) => Some(snapshot),
-                        _ => break,
+                    match snapshot_after_lag(&selection, &agents).await {
+                        Some(snapshot) => Some(snapshot),
+                        None => break,
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => break,

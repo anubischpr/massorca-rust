@@ -1,5 +1,5 @@
-//! `massorca file ls` and `massorca file cat` against a real service, on a git worktree and a folder workspace
-//! (decision 0136).
+//! `massorca file ls`, `file cat` and `file search` against a real service, on a git worktree and a folder workspace
+//! (decisions 0136, 0185).
 
 mod harness;
 
@@ -97,6 +97,47 @@ fn cat_prints_a_folder_workspace_file_whole_or_a_range_and_json_carries_the_byte
     assert_eq!(json["size"], 5);
     assert_eq!(json["binary"], true);
     assert_eq!(json["content_base64"], "YWIAY2Q=");
+}
+
+#[test]
+fn search_prints_ranked_paths_with_folders_marked_and_json_carries_the_matches() {
+    let sandbox = Sandbox::new();
+    let dir = worktree(&sandbox);
+    std::fs::create_dir_all(dir.join("src").join("main")).expect("create dir");
+    std::fs::write(dir.join("src").join("main.rs"), "fn main() {}\n").expect("write");
+    std::fs::create_dir_all(dir.join("node_modules")).expect("create dir");
+    std::fs::write(dir.join("node_modules").join("main.js"), "x").expect("write");
+
+    let text = sandbox
+        .run("default", &["file", "search", "main", "-w", "feature"])
+        .success();
+    assert_eq!(
+        stdout_text(&text).lines().collect::<Vec<&str>>(),
+        ["src/main/", "src/main.rs"]
+    );
+
+    let limited = sandbox
+        .run(
+            "default",
+            &["file", "search", "main", "-w", "feature", "--limit", "1"],
+        )
+        .success();
+    let limited = stdout_text(&limited);
+    assert!(limited.starts_with("src/main/\n"), "{limited}");
+    assert!(limited.contains("refine the query"), "{limited}");
+
+    let json = sandbox.json_ok("default", &["file", "search", "MAIN.RS", "-w", "feature"]);
+    assert_eq!(
+        json["matches"],
+        serde_json::json!([{ "path": "src/main.rs", "kind": "file" }])
+    );
+    let none = sandbox
+        .run(
+            "default",
+            &["file", "search", "nothing-here", "-w", "feature"],
+        )
+        .success();
+    assert_eq!(stdout_text(&none).trim_end(), "(no matches)");
 }
 
 #[test]

@@ -9,14 +9,16 @@ use std::time::{Duration, Instant};
 use massorca_core_git::{Git, GitError};
 use massorca_protocol::methods::git::remotes::Provider;
 use massorca_protocol::methods::hosted_review::{
-    HostedReview, HostedReviewBlockedReason, HostedReviewCreateParams, HostedReviewCreated,
-    HostedReviewCreationEligibility, HostedReviewForBranch, HostedReviewLookup,
-    HostedReviewProviderStatus, HostedReviewProviderStatusList,
+    HostedReview, HostedReviewBlockedReason, HostedReviewBudgetState, HostedReviewCreateParams,
+    HostedReviewCreated, HostedReviewCreationEligibility, HostedReviewForBranch,
+    HostedReviewLookup, HostedReviewProviderStatus, HostedReviewProviderStatusList,
+    HostedReviewRateLimit, HostedReviewStale, HostedReviewStaleReason,
 };
 
 use crate::cache::{LookupCache, Slot};
 use crate::error::ReviewError;
 use crate::github::GitHub;
+use crate::pacing::{KeptBudget, LastKnown, Pause, unix_now};
 use crate::provider::{CreateRequest, ReviewProvider, Target};
 use crate::sign_in::{self, Tool};
 
@@ -24,6 +26,8 @@ use crate::sign_in::{self, Tool};
 const DEFAULT_TTL: Duration = Duration::from_secs(45);
 /// How long the provider sign-in status is reused, so a settings screen does not spawn the tools repeatedly (0188).
 const DEFAULT_STATUS_TTL: Duration = Duration::from_secs(60);
+/// How long the request budget is reused; a failed read is reused too (0189).
+const DEFAULT_BUDGET_TTL: Duration = Duration::from_secs(30);
 
 /// The provider sign-in rows and when they were read.
 type KeptStatus = (Instant, Vec<HostedReviewProviderStatus>);
@@ -37,6 +41,10 @@ pub struct HostedReviews {
     status_ttl: Duration,
     cache: Mutex<LookupCache>,
     status_cache: Mutex<Option<KeptStatus>>,
+    budget_ttl: Duration,
+    budget: Mutex<KeptBudget>,
+    pause: Mutex<Pause>,
+    last_known: Mutex<LastKnown>,
 }
 
 impl HostedReviews {
@@ -54,6 +62,10 @@ impl HostedReviews {
             status_ttl: DEFAULT_STATUS_TTL,
             cache: Mutex::new(LookupCache::default()),
             status_cache: Mutex::new(None),
+            budget_ttl: DEFAULT_BUDGET_TTL,
+            budget: Mutex::new(KeptBudget::default()),
+            pause: Mutex::new(Pause::default()),
+            last_known: Mutex::new(LastKnown::default()),
         }
     }
 
@@ -69,6 +81,70 @@ impl HostedReviews {
     pub fn with_status_ttl(mut self, ttl: Duration) -> Self {
         self.status_ttl = ttl;
         self
+    }
+
+    /// Keeps the request budget for `ttl`; zero reads it every time.
+    #[must_use]
+    pub fn with_budget_ttl(mut self, ttl: Duration) -> Self {
+        self.budget_ttl = ttl;
+        self
+    }
+
+    /// The request budget of the host's `gh` identity (decision 0189), read with `gh api rate_limit`, which no budget
+    /// counts. The budget is kept for its lifetime, a failed read too; `force` reads it again. A budget whose reset has
+    /// passed is read again. `paused_until` names the end of the pause after a rate-limit refusal.
+    pub fn rate_limit(&self, force: bool) -> HostedReviewRateLimit {
+        let mut kept = self.budget();
+        let fresh = kept
+            .fresh(self.budget_ttl, Instant::now(), unix_now())
+            .filter(|_| !force);
+        let budget = match fresh {
+            Some(budget) => budget,
+            None => {
+                let budget = self.read_budget();
+                kept.keep(Instant::now(), budget.clone());
+                budget
+            }
+        };
+        drop(kept);
+        HostedReviewRateLimit {
+            paused_until: self.pause().active(Instant::now()),
+            ..budget
+        }
+    }
+
+    fn read_budget(&self) -> HostedReviewRateLimit {
+        let read_at = unix_now();
+        let (state, buckets, diagnostic) = match GitHub::new(self.gh.clone()).rate_limit() {
+            Ok(buckets) => (
+                HostedReviewBudgetState::Available,
+                buckets,
+                "gh reported the request budget of its signed-in account",
+            ),
+            Err(ReviewError::CliMissing) => (
+                HostedReviewBudgetState::Unavailable,
+                Vec::new(),
+                "gh is not installed on this host",
+            ),
+            Err(ReviewError::NotAuthenticated) => (
+                HostedReviewBudgetState::Unavailable,
+                Vec::new(),
+                "gh is not signed in on this host; run gh auth login there",
+            ),
+            Err(_) => (
+                HostedReviewBudgetState::Unavailable,
+                Vec::new(),
+                "gh could not report the request budget",
+            ),
+        };
+        HostedReviewRateLimit {
+            provider: Provider::Github,
+            state,
+            buckets,
+            read_at,
+            paused_until: None,
+            diagnostic: diagnostic.to_owned(),
+        }
     }
 
     /// Whether the host's `gh` and `glab` are installed and signed in (decision 0188). Read-only: it never signs in,
@@ -142,18 +218,37 @@ impl HostedReviews {
                 let kind = provider.provider();
                 let Some(current) = git.branches(dir)?.into_iter().find(|branch| branch.current)
                 else {
-                    return Ok(HostedReviewForBranch::NoReview { provider: kind });
+                    return Ok(HostedReviewForBranch::NoReview {
+                        provider: kind,
+                        stale: None,
+                    });
                 };
-                let review = self.lookup(&*provider, dir, &repo, &current.name, &current.commit)?;
-                Ok(match review {
+                let answer = self.lookup(&*provider, dir, &repo, &current.name, &current.commit)?;
+                Ok(match answer.review {
                     Some(review) => HostedReviewForBranch::Review {
                         provider: kind,
                         review,
+                        stale: answer.stale,
                     },
-                    None => HostedReviewForBranch::NoReview { provider: kind },
+                    None => HostedReviewForBranch::NoReview {
+                        provider: kind,
+                        stale: answer.stale,
+                    },
                 })
             }
         }
+    }
+
+    /// The review of the branch checked out in `dir`, asked of the provider again instead of the kept answer (decision
+    /// 0200). During the pause after a rate-limit refusal it gives what `for_branch` gives, keeping the kept answer.
+    ///
+    /// # Errors
+    /// The same as [`Self::for_branch`].
+    pub fn refresh(&self, git: &Git, dir: &Path) -> Result<HostedReviewForBranch, ReviewError> {
+        if self.pause().active(Instant::now()).is_none() {
+            self.cache().forget(dir);
+        }
+        self.for_branch(git, dir)
     }
 
     /// Whether a review can be created from the branch checked out in `dir`, into the repository's default base.
@@ -207,6 +302,7 @@ impl HostedReviews {
         };
         let created = supported.provider.create(target, &request);
         self.cache().forget(dir);
+        self.last_known().forget(dir);
         match created {
             Ok(review) => Ok(HostedReviewCreated::Created { review }),
             Err(ReviewError::AlreadyExists) => {
@@ -237,7 +333,7 @@ impl HostedReviews {
         repo: &str,
         branch: &str,
         head: &str,
-    ) -> Result<Option<HostedReview>, ReviewError> {
+    ) -> Result<Answer, ReviewError> {
         let now = Instant::now();
         let slot = Slot {
             dir,
@@ -245,12 +341,67 @@ impl HostedReviews {
             branch,
             head,
         };
-        if let Some(answer) = self.cache().get(slot, self.ttl, now) {
-            return Ok(answer);
+        if let Some(review) = self.cache().get(slot, self.ttl, now) {
+            return Ok(Answer::fresh(review));
         }
-        let review = provider.for_branch(Target { dir, repo }, branch)?;
-        self.cache().put(slot, review.clone(), self.ttl, now);
-        Ok(review)
+        let last = |reason, retry_at| self.last_answer(dir, repo, branch, reason, retry_at);
+        if let Some(retry_at) = self.pause().active(now) {
+            return last(HostedReviewStaleReason::RateLimited, Some(retry_at))
+                .ok_or(ReviewError::RateLimited);
+        }
+        match provider.for_branch(Target { dir, repo }, branch) {
+            Ok(review) => {
+                self.cache().put(slot, review.clone(), self.ttl, now);
+                self.last_known()
+                    .put(dir, repo, branch, unix_now(), review.clone());
+                Ok(Answer::fresh(review))
+            }
+            Err(ReviewError::RateLimited) => {
+                let retry_at = self.pause_for_rate_limit();
+                last(HostedReviewStaleReason::RateLimited, Some(retry_at))
+                    .ok_or(ReviewError::RateLimited)
+            }
+            Err(ReviewError::Unavailable(message)) => {
+                last(HostedReviewStaleReason::Unavailable, None)
+                    .ok_or(ReviewError::Unavailable(message))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Pauses lookups after a rate-limit refusal, until the spent core or GraphQL budget resets as one fresh budget read
+    /// says, else for the fallback pause. A pause already running is kept without another read. Returns the Unix second
+    /// the pause ends at.
+    fn pause_for_rate_limit(&self) -> u64 {
+        if let Some(until) = self.pause().active(Instant::now()) {
+            return until;
+        }
+        let _ = self.rate_limit(true);
+        let reset = self.budget().spent_reset();
+        let mut pause = self.pause();
+        let now = Instant::now();
+        pause.start(now, unix_now(), reset);
+        pause.active(now).unwrap_or_else(unix_now)
+    }
+
+    /// The last answer the provider gave for the branch, marked with why it was not asked now.
+    fn last_answer(
+        &self,
+        dir: &Path,
+        repo: &str,
+        branch: &str,
+        reason: HostedReviewStaleReason,
+        retry_at: Option<u64>,
+    ) -> Option<Answer> {
+        let (answered_at, review) = self.last_known().get(dir, repo, branch)?;
+        Some(Answer {
+            review,
+            stale: Some(HostedReviewStale {
+                reason,
+                answered_at,
+                retry_at,
+            }),
+        })
     }
 
     fn eligibility(
@@ -284,13 +435,21 @@ impl HostedReviews {
         };
         let mut login_block = None;
         match self.lookup(&*provider, dir, &repo, &current.name, &current.commit) {
-            Ok(Some(review)) => {
+            Ok(Answer {
+                review: Some(review),
+                ..
+            }) => {
                 eligibility.lookup = HostedReviewLookup::Found;
                 eligibility.blocked_reason = Some(HostedReviewBlockedReason::ExistingReview);
                 eligibility.review = Some(review);
                 return Ok(Checked::with_provider(eligibility, provider, repo, None));
             }
-            Ok(None) => {}
+            Ok(Answer {
+                review: None,
+                stale: None,
+            }) => {}
+            // A last known "no review" cannot rule out one created since.
+            Ok(Answer { review: None, .. }) => eligibility.lookup = HostedReviewLookup::Unavailable,
             Err(error) => {
                 eligibility.lookup = HostedReviewLookup::Unavailable;
                 login_block = match error {
@@ -340,6 +499,35 @@ impl HostedReviews {
 
     fn cache(&self) -> MutexGuard<'_, LookupCache> {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn budget(&self) -> MutexGuard<'_, KeptBudget> {
+        self.budget.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pause(&self) -> MutexGuard<'_, Pause> {
+        self.pause.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn last_known(&self) -> MutexGuard<'_, LastKnown> {
+        self.last_known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A branch's review as the provider gave it, or its last known answer with the reason it was not asked now.
+struct Answer {
+    review: Option<HostedReview>,
+    stale: Option<HostedReviewStale>,
+}
+
+impl Answer {
+    fn fresh(review: Option<HostedReview>) -> Self {
+        Self {
+            review,
+            stale: None,
+        }
     }
 }
 

@@ -20,6 +20,7 @@ pub fn agent_label(agent: PlacementAgent) -> &'static str {
         PlacementAgent::Aug => "Augment",
         PlacementAgent::Muse => "Muse",
         PlacementAgent::Zcode => "ZCode",
+        PlacementAgent::Antigravity => "Antigravity",
         PlacementAgent::Unknown => "Unknown agent",
     }
 }
@@ -38,6 +39,7 @@ pub fn placement_agent_for_owner(owner: &str) -> Option<PlacementAgent> {
         "aug" => PlacementAgent::Aug,
         "muse" => PlacementAgent::Muse,
         "zcode" => PlacementAgent::Zcode,
+        "antigravity" => PlacementAgent::Antigravity,
         _ => return None,
     })
 }
@@ -327,5 +329,12 @@ mod tests {
             Some(PlacementAgent::Gemini)
         );
         assert_eq!(placement_agent_for_owner("opencode"), None);
+    }
+
+    #[test]
+    fn antigravity_roots_offer_antigravity_by_its_name() {
+        let agent = placement_agent_for_owner("antigravity").expect("a placement agent");
+        assert_eq!(agent_label(agent), "Antigravity");
+        assert_eq!(placement_agent_for_owner("gentle-shell"), None);
     }
 }
