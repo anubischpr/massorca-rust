@@ -4,7 +4,7 @@
 
 A 32 px circular meter that shows one agent provider's usage, with the provider's mark inside it. On desktop it sits in the Activity rail and opens a usage popover. On Android it sits on the host card as a read-only meter.
 
-Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104, A106 (2026-11-29), A114, A116, A118, A119, A120 (2026-11-30).
+Inventory IDs: D-SH-15 (rail, Desktop), D-AC-06 (full usage page, Desktop), M-HM-02 (host card, Android). Platform: both. Rulings: A102, A103, A104, A106 (2026-11-29), A114, A116, A118, A119, A120 (2026-11-30), A122 (2026-12-01).
 
 ## Anatomy
 
@@ -59,7 +59,7 @@ From top to bottom:
    - Line 3, `space.1` below: "Resets in 2 h 10 min" (or "Resets Monday 09:00" when more than a day away) in `caption` `text.tertiary`.
    - Tokens-only block (A106): a window with `tokens` but no `used_percent` keeps its place in the order. Line 1 has the label and the count ("297k tokens", the desktop model's existing token text) in `body-strong` tabular `text.primary`. There is no bar, because there is no limit to measure against; line 3 shows the reset when it is known and is left out when it is not. When every shown block is tokens-only, one note follows the last block, `space.2` below it: "Limits were not reported, so only token counts show." in `caption` `text.tertiary`. A window with both a percentage and tokens shows the percentage only; the usage page (D-AC-06) has the tokens.
 3. **Extras**, only when reported, after a `border.subtle` 1 px line with `space.2` above: "Extra usage" in `body-sm` `text.secondary` with the amount at the trailing edge ("$12.40 of $50", or "1,200 credits", `caption` tabular `text.primary`), plus a 4 px bar in `text.secondary` when a spend limit is known; Codex reset credits as a line "2 reset credits available". Extras never take the slot or warning colours.
-4. **Footer**, `space.3` below the last block, with a `border.subtle` 1 px line above it and `space.2` padding above the text: "Checked 1 min ago" in `caption` `text.tertiary` at the start, then `space.1` and a compact IconButton (24 px, rotate-cw 16 px) with the tooltip and name "Refresh usage" (A104); the link "Open usage page" in `body-sm` `accent.fg` at the trailing edge, which opens D-AC-06.
+4. **Footer**, `space.3` below the last block, with a `border.subtle` 1 px line above it and `space.2` padding above the text: "Checked 1 min ago" in `caption` `text.tertiary` at the start, then `space.1` and a compact IconButton (24 px, rotate-cw 16 px) with the tooltip and name "Refresh usage" (A104); the link "Open usage page" in `body-sm` `accent.fg` at the trailing edge, which opens D-AC-06, the Settings section Usage, scrolled to this account's card (A122).
 
 Popover states:
 
@@ -250,7 +250,7 @@ Desktop: an interactive rail item with a popover, and the full view at D-AC-06. 
 Token gaps: none. Where the artboard CSS differs from a token, the token wins (A103): captions are `caption` (11 px on desktop), the popover radius is `radius.lg` (8 px), the error icon-to-text gap is `space.1` (4 px). The ring is `size.usage.ring` on both platforms, the dots are `size.indicator.dot`, the popover is `layout.popover.width.sm`, and the bars use `size.progress.height` and `progress.track`.
 
 Open points:
-- A106 counts what is left; the thresholds stay on what is used (80 and 95 percent used, 20 and 5 percent left). The usage page (D-AC-06) and the Android host card (M-HM-02) follow the same reading when they are drawn.
+- A106 counts what is left; the thresholds stay on what is used (80 and 95 percent used, 20 and 5 percent left). The usage page (D-AC-06, A122, `sh-usage-page`) follows it; the Android host card (M-HM-02) follows it when it is drawn.
 - Double arc (5-hour inside, weekly outside) comes from the pv96 build only. The owner decides whether v1 shows one arc or two.
 - Provider marks in full colour (pending-owner-review item 32). A102 applies full colour now, matching Avatar; if the owner chooses single-ink marks, only the mark asset changes.
-- The thresholds (80 and 95 percent) follow design-system section 2.12. Confirm they match the provider limits shown on D-AC-06.
+- The thresholds (80 and 95 percent) follow design-system section 2.12. D-AC-06 uses the same thresholds (A122).
