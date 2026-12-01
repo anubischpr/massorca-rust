@@ -29,16 +29,27 @@ Phase 1 shows that sign-in, read-only, as the kind's single account. It never si
   else, or no identity, is `unreadable`. A store that fails (denied, timed out) is `unreadable` too.
 - **Read-only and never kept.** Nothing is written to a keyring, the Credential Manager or agy's files. Every buffer that
   holds the blob or its decoded forms is zeroed when dropped; only the auth method and the identity are copied out. The
-  blob is never logged, returned or stored, and parse errors are dropped since they may quote what they read. The macOS
-  stdout pipe is read by the shared runner, so a copy left by its buffer growth is not zeroed: best effort there.
+  blob is never logged, returned or stored, and parse errors are dropped since they may quote what they read. Decoded
+  buffers (base64, hex, the token file) are allocated once at full size, so no reallocation leaves an unzeroed copy. A
+  store read's Debug prints only its length (`Entry(<N bytes>)`). The macOS stdout pipe is read by the shared runner, so
+  a copy left by its buffer growth is not zeroed: best effort there.
 - **The `host` account.** `agent.accounts.list` for antigravity adds one synthetic, unstored account: id `host`
   (`HOST_ACCOUNT`), label the kind's name, `active: true`, no projects, origin `host` (`AccountOrigin::Host`, additive;
   older peers read it as `unknown`). Its state is `signed_in` with the identity, `needs_sign_in` when signed out, or
   `unknown` when unreadable or unsupported. It is read when listed, never on a timer and never in the usage sweep
   (`usage/host.rs` is unchanged). Which kinds have such a reader is one table in `antigravity_identity.rs`.
+- **Read throttle.** A read identity is reused for 30 seconds per kind and home, so a loop of `agent.accounts.list`
+  calls cannot become a loop of `CredReadW` calls or `security` spawns. Every answer, unreadable or unsupported
+  included, expires after those 30 seconds. Concurrent listings share one read.
+- **Activate and check.** `agent.accounts.activate` on `host` changes nothing and answers the account, which is always
+  active. `agent.accounts.check` on `host`, or with no account named and no stored active account, reads the identity
+  again past the cache and answers its state.
 - **Binding.** A start that names `host` for a kind in that table uses the agent's own sign-in: no home, account `host`.
-  It does not make the kind's account history true, and a changed identity never refuses a start, so agy's own re-login
+  So does a start that names no account when the project chose none and no stored account is active, so every
+  Antigravity run records `host`, matching the list's `active: true`. Neither makes the kind's account history true, and a changed identity never refuses a start, so agy's own re-login
   never blocks MassOrca. A start that names `host` for any other kind is refused as an unknown account, as before.
+- **Resume.** A run that recorded `host` has no account home: the transcript check treats it as no account and looks
+  under the vendor's override variable, then the default folder under the home.
 - **No removal.** Removing the `host` account is refused with `agent.credentials_unsupported`, saying the sign-in belongs
   to Antigravity and to sign out with `/logout` inside agy.
 - **Test guard.** A build with test hooks never reaches the Credential Manager, the keychain or `security`: the real
@@ -55,8 +66,4 @@ Phase 1 shows that sign-in, read-only, as the kind's single account. It never si
 ## Remaining
 
 - The Windows check above.
-- An unnamed antigravity start still uses no account; only a start that names `host` binds to it.
-- A run that names `host` records it as its account, and the resume check would look for its transcripts under a `host`
-  account home. Antigravity declares no resumable transcript yet, so nothing reads it; a resume declaration must handle
-  `host` first.
 - Linux's Secret Service is not read.

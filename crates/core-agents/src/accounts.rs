@@ -18,6 +18,7 @@ use massorca_protocol::methods::agents::{
     AccountsRemoved, CredentialsImported, CredentialsRemoved, CredentialsShown, ImportResult,
     PackageState,
 };
+use massorca_protocol::methods::usage::HOST_ACCOUNT;
 
 use crate::account_check::{
     CheckOutcome, MAX_TEXT_CHARS, Verdict, account_strip_names, normalized_identity, outcome,
@@ -230,7 +231,7 @@ impl Agents {
             .map(|row| self.summary(row, active.as_deref()))
             .collect::<Result<Vec<_>, _>>()?;
         // A kind whose sign-in is the agent's own lists it as its `host` account, read now (decision 0159).
-        listed.extend(self.native_account(kind));
+        listed.extend(self.native_account(kind, false));
         Ok(listed)
     }
 
@@ -346,6 +347,10 @@ impl Agents {
         project: Option<&str>,
     ) -> Result<AccountSummary, AgentError> {
         self.require_enabled_kind(kind)?;
+        // The agent's own sign-in is always the active account: nothing to change (decision 0159).
+        if let Some(host) = self.host_account(kind, account, false) {
+            return Ok(host);
+        }
         let summary = self.activate_under_gate(kind, account, project)?;
         // Announced once, after the gate is released: the account made active, or chosen by the project (decision 0059).
         self.notify_account(kind, account, summary.state);
@@ -554,8 +559,15 @@ impl Agents {
             None => self
                 .store()
                 .get_active_agent_account(kind)?
+                .or_else(|| {
+                    antigravity_identity::has_native_identity(kind).then(|| HOST_ACCOUNT.to_owned())
+                })
                 .ok_or_else(|| account_not_found(kind, "active"))?,
         };
+        // The agent's own sign-in is read again now, past the cache (decision 0159).
+        if let Some(host) = self.host_account(kind, &id, true) {
+            return Ok(host);
+        }
         let (summary, timed_out) = self.check_once(kind, &id, None)?;
         if timed_out {
             self.schedule_check_retry(kind, &id);
@@ -1032,6 +1044,10 @@ impl Agents {
             },
         };
         let Some(account) = chosen else {
+            // With no stored account, a kind whose sign-in is the agent's own runs on it (decision 0159).
+            if let Some(host) = antigravity_identity::host_use(kind, Some(HOST_ACCOUNT)) {
+                return Ok(host);
+            }
             // A kind that had an account, and has none now, is not sent back to the vendor's usual home: its login may be
             // the person's own (decision 0059). Only a kind that never had an account keeps the usual home.
             if self.store().kind_has_had_account(kind)? {
