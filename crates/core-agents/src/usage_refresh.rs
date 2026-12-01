@@ -71,8 +71,14 @@ pub(crate) const RUN_STRIP: &[&str] = &["ANTHROPIC_BASE_URL", "OPENAI_BASE_URL",
 pub enum Refreshed {
     /// The file changed while the CLI ran: read the credential again.
     Rotated,
-    /// The CLI ran and stopped, and the file is as it was.
+    /// The CLI ran, was handed its usage command, and stopped, and the file is as it was: the vendor refused to refresh.
     Unchanged,
+    /// The CLI ran in a terminal that never showed its input prompt, so it was handed nothing, and the file is as it
+    /// was. Not a refusal: the run could not ask.
+    PromptNotFound,
+    /// A session launch on the account stopped the CLI before it rotated the file (decision 0056, amendment of
+    /// 2026-11-30): the launched session refreshes the credential itself.
+    Stopped,
 }
 
 /// How a delegated refresh's CLI ended.
@@ -84,6 +90,8 @@ enum Ended {
     Exited,
     /// The CLI was still running at its time limit, and was stopped.
     TimedOut,
+    /// A session launch asked for the account: the CLI was stopped.
+    Stopped,
 }
 
 /// Why a delegated refresh did not run. No variant holds anything read from a file or printed by the CLI.
@@ -170,9 +178,10 @@ impl Agents {
         self.account_of(kind, account)?;
         // Taken under the homes gate, which a launch holds until its run is registered, so a launch either shows as a
         // live run here or sees the mark; held until this returns, whatever happens: the account is busy for the whole run.
-        let (_mark, home, work_dir, before) = {
+        let (mark, home, work_dir, before) = {
             let _gate = credentials::lock_homes();
-            let mark = self.begin_usage_refresh(account)?;
+            let mark =
+                self.begin_usage_refresh(account, Duration::from_millis(refresh.timeout_ms))?;
             let home = credentials::usable_account_home(self.profile_dir(), kind, account)?
                 .ok_or_else(|| {
                     AgentError::new(
@@ -199,6 +208,7 @@ impl Agents {
         };
         let started = stamp(&file);
         let changed = || stamp(&file) != started;
+        let stopped = || mark.run().stop_requested();
         let strip = run_strip_names(decl);
         let plan = Plan {
             input: &refresh.input,
@@ -210,7 +220,7 @@ impl Agents {
                 Some((name.into_string().ok()?, value.into_string().ok()?))
             });
             let env = terminal_env(base, &credential_decl.home_env, &home, &strip);
-            run_in_terminal(program, refresh, &work_dir, env, &plan, &changed)
+            run_in_terminal(program, refresh, &work_dir, env, &plan, &changed, &stopped)
         } else {
             let mut command = account_command(
                 program,
@@ -220,7 +230,7 @@ impl Agents {
                 &strip,
             );
             command.current_dir(&work_dir);
-            run_piped(command, &plan, &changed)
+            run_piped(command, &plan, &changed, &stopped)
         }
         .map_err(|()| UsageRefreshError::NotStarted {
             kind: kind.to_owned(),
@@ -232,8 +242,13 @@ impl Agents {
             }
             self.locked_fingerprint(kind, account)
         });
+        let (ended, sent) = ended;
         let refreshed = if after.is_some() && after != before {
             Refreshed::Rotated
+        } else if ended == Ended::Stopped {
+            Refreshed::Stopped
+        } else if refresh.terminal && !sent {
+            Refreshed::PromptNotFound
         } else {
             Refreshed::Unchanged
         };
@@ -338,28 +353,32 @@ fn terminal_env(
 }
 
 /// Hands the CLI its input once the start delay passed and `ready` says it waits for it, and waits for the credential
-/// file to change, the CLI to exit or the time limit, whichever comes first. Input that was never ready is never sent.
-/// Stopping the CLI is the caller's guard's.
+/// file to change, the CLI to exit, a launch to ask for the account, or the time limit, whichever comes first. Input
+/// that was never ready is never sent; the answer says whether it was. Stopping the CLI is the caller's guard's.
 fn drive(
     plan: &Plan<'_>,
     write: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     exited: &mut dyn FnMut() -> bool,
     ready: &dyn Fn() -> bool,
     changed: &dyn Fn() -> bool,
-) -> Ended {
+    stopped: &dyn Fn() -> bool,
+) -> (Ended, bool) {
     let started = Instant::now();
     let mut sent = false;
     loop {
         if changed() {
             thread::sleep(SETTLE);
-            return Ended::Changed;
+            return (Ended::Changed, sent);
+        }
+        if stopped() {
+            return (Ended::Stopped, sent);
         }
         if exited() {
-            return Ended::Exited;
+            return (Ended::Exited, sent);
         }
         let elapsed = started.elapsed();
         if elapsed >= plan.timeout {
-            return Ended::TimedOut;
+            return (Ended::TimedOut, sent);
         }
         if !sent && elapsed >= plan.start_delay && ready() {
             for input in plan.input {
@@ -394,7 +413,8 @@ fn run_in_terminal(
     env: Vec<(String, EnvValue)>,
     plan: &Plan<'_>,
     changed: &dyn Fn() -> bool,
-) -> Result<Ended, ()> {
+    stopped: &dyn Fn() -> bool,
+) -> Result<(Ended, bool), ()> {
     let spawned = pty::spawn(&SpawnSpec {
         program: program.to_path_buf(),
         args: refresh.args.clone(),
@@ -426,6 +446,7 @@ fn run_in_terminal(
         &mut || exited.load(Ordering::SeqCst),
         &|| screen.ready(),
         changed,
+        stopped,
     );
     Ok(ended)
 }
@@ -557,7 +578,8 @@ fn run_piped(
     mut command: std::process::Command,
     plan: &Plan<'_>,
     changed: &dyn Fn() -> bool,
-) -> Result<Ended, ()> {
+    stopped: &dyn Fn() -> bool,
+) -> Result<(Ended, bool), ()> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -574,6 +596,7 @@ fn run_piped(
         &mut || matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
         &|| true,
         changed,
+        stopped,
     );
     drop(stdin);
     drop(stop);
