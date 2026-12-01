@@ -24,7 +24,8 @@ pub use bundled::{
 };
 pub use placement::{
     managed_placements, place_skill, place_skill_in, place_skill_with, place_skill_with_in,
-    preview_placement, preview_placement_in, switch_agents_in, unplace_skill, unplace_skill_in,
+    preview_placement, preview_placement_in, recover_placements, switch_agents_in, unplace_skill,
+    unplace_skill_in,
 };
 pub use placement_agents::{PlacementAgent, detected_agents};
 pub use placement_error::PlacementError;

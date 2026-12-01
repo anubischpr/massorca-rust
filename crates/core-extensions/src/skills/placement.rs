@@ -460,6 +460,12 @@ pub fn managed_placements(store: &PlacementStore) -> Result<Vec<ManagedSkill>, P
     with_lock(store, false, || load(store))
 }
 
+/// Recovers an interrupted placement write, if one was left (decision 0150). The service runs this at start, so no
+/// placement state is read before it.
+pub fn recover_placements(store: &PlacementStore) -> Result<(), PlacementError> {
+    with_lock(store, false, || Ok(()))
+}
+
 /// The checks and per-agent plan that placing `source` needs. Refusals come out here, before anything is written.
 struct Prepared {
     name: String,

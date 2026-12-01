@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::placement::{Removal, agent_folder, canonical_path, remove_copy, remove_placement};
+use super::bundled::{bundled_staging, find_bundled, refresh_locked};
+use super::placement::{
+    Removal, agent_folder, canonical_path, remove_copy, remove_placement, unplace_locked,
+};
 use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
 use super::placement_model::{ManagedSkill, PlacementScope, PlacementStore, Topology};
@@ -164,6 +167,56 @@ impl<'a> Transaction<'a> {
     }
 }
 
+/// Recovers an interrupted write. Runs under the store's lock, before any placement state is read.
+pub(super) fn recover_locked(store: &PlacementStore) -> Result<(), PlacementError> {
+    let Some(journal) = read(store)? else {
+        return Ok(());
+    };
+    if let Some(record) = &journal.committed {
+        // Why: every change is final, so only the record is left to write.
+        placement_record::save_value(store, record)?;
+        return remove(store);
+    }
+    match journal.operation {
+        Operation::Place => {
+            undo_recorded(&journal)?;
+            remove(store)
+        }
+        Operation::Unplace => {
+            let scope = scope_of(&journal);
+            let agents = agents_of(&journal.removing)?;
+            settle(
+                unplace_locked(&journal.root, &scope, store, &journal.name, &agents).map(drop),
+                store,
+            )
+        }
+        Operation::Refresh => {
+            undo_recorded(&journal)?;
+            let skill = find_bundled(&journal.name).ok_or_else(|| {
+                PlacementError::InvalidRecord(format!(
+                    "the placement journal names a bundled skill {:?} this build does not ship",
+                    journal.name
+                ))
+            })?;
+            settle(
+                refresh_locked(&journal.root, store, &bundled_staging(store), skill).map(drop),
+                store,
+            )
+        }
+    }
+}
+
+/// A rerun that has nothing left to do ends the journal; any other failure keeps it for the next recovery.
+fn settle(
+    result: Result<(), PlacementError>,
+    store: &PlacementStore,
+) -> Result<(), PlacementError> {
+    match result {
+        Ok(()) | Err(PlacementError::NotPlaced(_) | PlacementError::NoAgents) => remove(store),
+        Err(error) => Err(error),
+    }
+}
+
 fn undo_recorded(journal: &Journal) -> Result<(), PlacementError> {
     match &journal.placing {
         Some(placing) => undo(journal, placing),
@@ -247,6 +300,31 @@ pub(super) fn journal_path(store: &PlacementStore) -> PathBuf {
     store.path().with_file_name(JOURNAL_FILE)
 }
 
+fn read(store: &PlacementStore) -> Result<Option<Journal>, PlacementError> {
+    let path = journal_path(store);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(PlacementError::Io {
+                message: "cannot read the placement journal",
+                path,
+                source,
+            });
+        }
+    };
+    let journal: Journal = serde_json::from_slice(&bytes).map_err(|error| {
+        PlacementError::InvalidRecord(format!("the placement journal: {error}"))
+    })?;
+    if journal.version != VERSION {
+        return Err(PlacementError::InvalidRecord(format!(
+            "the placement journal is version {}; this build reads version {VERSION}",
+            journal.version
+        )));
+    }
+    Ok(Some(journal))
+}
+
 fn write(store: &PlacementStore, journal: &Journal) -> Result<(), PlacementError> {
     let bytes = serde_json::to_vec_pretty(journal)
         .map_err(|error| PlacementError::InvalidRecord(error.to_string()))?;
@@ -272,6 +350,17 @@ fn agent_of(id: &str) -> Result<PlacementAgent, PlacementError> {
             "the placement journal names an unknown agent {id:?}"
         ))
     })
+}
+
+fn agents_of(ids: &[String]) -> Result<Vec<PlacementAgent>, PlacementError> {
+    ids.iter().map(|id| agent_of(id)).collect()
+}
+
+fn scope_of(journal: &Journal) -> PlacementScope {
+    match &journal.workspace {
+        None => PlacementScope::Global,
+        Some(id) => PlacementScope::Workspace(id.clone()),
+    }
 }
 
 /// What a test runs at each change of a write.

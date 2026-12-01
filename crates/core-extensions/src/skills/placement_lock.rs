@@ -1,6 +1,7 @@
-//! The lock that serialises one profile's placement store across processes (decision 0150). Every placement write and read
-//! takes it, so the desktop, the headless service, the CLI and SSH callers take turns. The lock is the operating system's:
-//! it ends when its holder exits, killed or not, so a crash never leaves it held.
+//! The lock that serialises one profile's placement store across processes (decision 0150, crash safety). Every placement
+//! write and read takes it, so the desktop, the headless service, the CLI and SSH callers take turns. The lock is the
+//! operating system's: it ends when its holder exits, killed or not, so a crash never leaves it held. The profile's own
+//! folders keep their privacy; the lock file only serialises, so it is opened where the record already is.
 
 use std::fs;
 use std::io;
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 use massorca_profile::LOCK_FILE;
 
 use super::placement_error::PlacementError;
+use super::placement_journal::{journal_path, recover_locked};
 use super::placement_model::PlacementStore;
 
 /// How long a placement waits for another one to finish before it gives up.
@@ -23,14 +25,17 @@ pub(super) struct StoreLock {
     _file: fs::File,
 }
 
-/// Runs `run` under the store's lock. A read passes `create` as false: a profile without a placement folder has no record
-/// to protect, so nothing is created for it.
+/// Runs `run` under the store's lock, after recovering an interrupted write. A read passes `create` as false: a profile
+/// without a placement folder has no record or journal, so nothing is created for it.
 pub(super) fn with_lock<T>(
     store: &PlacementStore,
     create: bool,
     run: impl FnOnce() -> Result<T, PlacementError>,
 ) -> Result<T, PlacementError> {
-    let _held = lock(store, create)?;
+    let held = lock(store, create)?;
+    if held.is_some() {
+        recover_locked(store)?;
+    }
     run()
 }
 
@@ -46,6 +51,8 @@ pub(super) fn lock(
         .unwrap_or(Path::new("."))
         .to_path_buf();
     let path = folder.join(LOCK_FILE);
+    // Why: a leftover journal is recovered under the lock, so a journal that exists gets its lock file even on a read.
+    let create = create || journal_path(store).exists();
     let Some(file) = open_lock_file(&folder, &path, create)? else {
         return Ok(None);
     };
