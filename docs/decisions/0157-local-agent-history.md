@@ -34,7 +34,7 @@ Both CLIs already write their conversations to their own folders on this machine
   opened without following a link, so a file swapped for one after the walk is refused. A conversation
   id is `<kind>/<home>/<session>`, and `show` matches it against the files the walk found: no path is built from
   an id. Sidechains, meta lines, tool calls and results, and the text the Codex CLI injects make no message.
-- **Wire.** Capability `history/1`, methods `history.list` and `history.show`, both host-admin permission, additive;
+- **Wire.** Capability `history/1`, methods `history.list` and `history.show`, both host-admin permission and refused to agent runs (host-wide, decision 0191), additive;
   error `history.not_found`. The result of `list` is newest first and carries the title, the working folder and
   the times, never the message texts.
 - **CLI.** `massorca history list [--agent claude|codex]` and `massorca history show <id> [--offset N] [--limit N]`,

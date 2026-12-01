@@ -335,6 +335,9 @@ const HOST_WIDE: &[&str] = &[
     "extensions.rollback",
     "extensions.set_enabled",
     "extensions.update",
+    // The host user's own Claude Code and Codex conversations (decision 0157).
+    "history.list",
+    "history.show",
     "host.forward",
     "host.forward_connect",
     "host.forward_stop",
