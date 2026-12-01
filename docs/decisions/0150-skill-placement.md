@@ -91,7 +91,7 @@ through the extension install, so placement has its own methods.
   restored; a refresh places this build's text. A journal this build cannot read is kept, and placement calls refuse until
   it is resolved.
 - **Lock.** Placement reads and writes of one profile hold `<profile>/skills/.lock` exclusively. The operating system releases
-  it when its holder exits, killed or not; a second caller waits up to ten seconds. Desktop, headless, CLI and SSH callers
+  it when its holder exits, killed or not; a second caller waits up to ten seconds, then fails with `skill.placement_busy`. Desktop, headless, CLI and SSH callers
   that use one profile serialise on it. A profile with no placement folder takes no lock and creates nothing on a read.
 - Staging folders named by a journal are removed by recovery at once; the ten-minute sweep above still covers the rest.
 

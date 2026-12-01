@@ -45,6 +45,15 @@ pub(super) fn lock(
     store: &PlacementStore,
     create: bool,
 ) -> Result<Option<StoreLock>, PlacementError> {
+    lock_with_wait(store, create, LOCK_WAIT)
+}
+
+/// `lock`, refused as `Busy` when another placement still holds the lock after `wait`.
+pub(super) fn lock_with_wait(
+    store: &PlacementStore,
+    create: bool,
+    wait: Duration,
+) -> Result<Option<StoreLock>, PlacementError> {
     let folder = store
         .path()
         .parent()
@@ -56,20 +65,14 @@ pub(super) fn lock(
     let Some(file) = open_lock_file(&folder, &path, create)? else {
         return Ok(None);
     };
-    let deadline = Instant::now() + LOCK_WAIT;
+    let deadline = Instant::now() + wait;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(Some(StoreLock { _file: file })),
             Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(LOCK_POLL);
             }
-            Err(fs::TryLockError::WouldBlock) => {
-                return Err(PlacementError::Io {
-                    message: "another command is changing the skills of this profile; try again when it is done",
-                    path,
-                    source: io::Error::from(io::ErrorKind::TimedOut),
-                });
-            }
+            Err(fs::TryLockError::WouldBlock) => return Err(PlacementError::Busy),
             Err(fs::TryLockError::Error(source)) => {
                 return Err(PlacementError::Io {
                     message: "cannot lock the skills of this profile",
@@ -115,5 +118,28 @@ fn open_lock_file(
             path: path.to_path_buf(),
             source,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{PlacementError, PlacementStore, lock_with_wait};
+
+    #[test]
+    fn a_lock_another_writer_holds_is_refused_as_busy_after_the_wait() {
+        let temp = tempfile::TempDir::new().expect("a temporary folder");
+        let store = PlacementStore::new(temp.path().join("skills").join("placements.json"));
+        let wait = Duration::from_millis(50);
+        let held = lock_with_wait(&store, true, wait)
+            .expect("the first lock")
+            .expect("the folder exists");
+
+        let refused = lock_with_wait(&store, true, wait);
+
+        assert!(matches!(refused, Err(PlacementError::Busy)), "{refused:?}");
+        drop(held);
+        assert!(lock_with_wait(&store, true, wait).is_ok_and(|held| held.is_some()));
     }
 }

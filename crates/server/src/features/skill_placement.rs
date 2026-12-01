@@ -277,6 +277,10 @@ fn placement_error(error: PlacementError) -> ErrorBody {
             codes::SKILL_NOT_PLACED,
             format!("MassOrca did not place {name}"),
         ),
+        PlacementError::Busy => ErrorBody::new(
+            codes::SKILL_PLACEMENT_BUSY,
+            "another skill placement is running on this host; try again",
+        ),
         PlacementError::Unsupported { reason, .. } => ErrorBody::new(
             codes::SKILL_NOT_PLACEABLE,
             format!("the skill cannot be placed: {reason}"),
@@ -481,5 +485,20 @@ mod tests {
 
         assert_eq!(error.code, codes::INTERNAL);
         assert_eq!(error.message, "the placement task failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_placement_held_past_the_wait_is_reported_as_busy_not_internal() {
+        let body = placement_error(PlacementError::Busy);
+        assert_eq!(body.code, codes::SKILL_PLACEMENT_BUSY);
+        assert_eq!(
+            body.message,
+            "another skill placement is running on this host; try again"
+        );
     }
 }
