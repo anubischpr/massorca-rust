@@ -7,6 +7,7 @@
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::error::StoreError;
+use crate::orchestration_messages::{OrchestrationMessageRow, OrchestrationRecipient};
 use crate::store::Store;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +67,13 @@ pub enum OrchestrationChange {
         task_id: String,
         status: String,
     },
+    /// Stores a message. Its receipt's `subject_id` is the message.
+    SendMessage(OrchestrationMessageRow),
+    /// Marks the unread messages of `recipient` in `run_id` read. Its receipt's `detail` lists their ids, one per line.
+    CheckInbox {
+        run_id: String,
+        recipient: OrchestrationRecipient,
+    },
     Reset(OrchestrationResetScope),
 }
 
@@ -77,6 +85,7 @@ pub enum OrchestrationOutcome {
     Repeated(OrchestrationRequestRow),
     RunNotFound(String),
     TaskNotFound(String),
+    MessageNotFound(String),
 }
 
 const SELECT_RUN: &str = "SELECT id, title, created_at FROM orchestration_runs";
@@ -248,6 +257,78 @@ fn run_exists(transaction: &Transaction<'_>, run: &str) -> Result<bool, StoreErr
         .is_some())
 }
 
+fn task_in_run(transaction: &Transaction<'_>, task: &str, run: &str) -> Result<bool, StoreError> {
+    Ok(transaction
+        .query_row(
+            "SELECT 1 FROM orchestration_tasks WHERE id = ?1 AND run_id = ?2",
+            params![task, run],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn message_in_run(
+    transaction: &Transaction<'_>,
+    message: &str,
+    run: &str,
+) -> Result<bool, StoreError> {
+    Ok(transaction
+        .query_row(
+            "SELECT 1 FROM orchestration_messages WHERE id = ?1 AND run_id = ?2",
+            params![message, run],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn insert_message(
+    transaction: &Transaction<'_>,
+    message: &OrchestrationMessageRow,
+) -> Result<(), StoreError> {
+    let (to_task, to_session) = match &message.to {
+        OrchestrationRecipient::Coordinator => (None, None),
+        OrchestrationRecipient::Task(task) => (Some(task.as_str()), None),
+        OrchestrationRecipient::Session(session) => (None, Some(session.as_str())),
+    };
+    transaction.execute(
+        "INSERT INTO orchestration_messages (id, run_id, sender, to_kind, to_task_id, to_session, kind, priority, subject, body, thread_id, in_reply_to, payload, created_at, read_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL)",
+        params![
+            message.id,
+            message.run_id,
+            message.sender,
+            message.to.kind(),
+            to_task,
+            to_session,
+            message.kind,
+            message.priority,
+            message.subject,
+            message.body,
+            message.thread_id,
+            message.in_reply_to,
+            message.payload,
+            message.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// The ids of the unread messages of `recipient` in `run`, oldest first.
+fn unread_ids(
+    transaction: &Transaction<'_>,
+    run: &str,
+    recipient: &OrchestrationRecipient,
+) -> Result<Vec<String>, StoreError> {
+    let mut statement = transaction.prepare(
+        "SELECT id FROM orchestration_messages WHERE run_id = ?1 AND read_at IS NULL AND to_kind = ?2 AND IFNULL(to_task_id, IFNULL(to_session, '')) = ?3 ORDER BY created_at, rowid",
+    )?;
+    let rows = statement.query_map(params![run, recipient.kind(), recipient.id()], |row| {
+        row.get::<_, String>(0)
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 fn bind(
     transaction: &Transaction<'_>,
     terminal: &str,
@@ -315,34 +396,78 @@ fn apply(
             )?;
             (Some(run), Some(task_id), String::new())
         }
+        OrchestrationChange::SendMessage(message) => {
+            if !run_exists(transaction, &message.run_id)? {
+                return Ok(Err(OrchestrationOutcome::RunNotFound(message.run_id)));
+            }
+            if let OrchestrationRecipient::Task(task) = &message.to
+                && !task_in_run(transaction, task, &message.run_id)?
+            {
+                return Ok(Err(OrchestrationOutcome::TaskNotFound(task.clone())));
+            }
+            if let Some(answered) = &message.in_reply_to
+                && !message_in_run(transaction, answered, &message.run_id)?
+            {
+                return Ok(Err(OrchestrationOutcome::MessageNotFound(answered.clone())));
+            }
+            insert_message(transaction, &message)?;
+            (Some(message.run_id), Some(message.id), String::new())
+        }
+        OrchestrationChange::CheckInbox { run_id, recipient } => {
+            if !run_exists(transaction, &run_id)? {
+                return Ok(Err(OrchestrationOutcome::RunNotFound(run_id)));
+            }
+            let ids = unread_ids(transaction, &run_id, &recipient)?;
+            for id in &ids {
+                transaction.execute(
+                    "UPDATE orchestration_messages SET read_at = ?2 WHERE id = ?1",
+                    params![id, now],
+                )?;
+            }
+            (
+                Some(run_id),
+                None,
+                ids.join(
+                    "
+",
+                ),
+            )
+        }
         OrchestrationChange::Reset(scope) => (None, None, reset(transaction, scope)?),
     };
     Ok(Ok(applied))
 }
 
 /// Clears `scope` and returns it with what it cleared as `{"scope":"tasks","runs":N,"tasks":N,"messages":N}`. Receipts
-/// stay: a retry of a mutation whose record is gone still changes nothing.
+/// stay: a retry of a mutation whose record is gone still changes nothing. A task's messages go with the task.
 fn reset(
     transaction: &Transaction<'_>,
     scope: OrchestrationResetScope,
 ) -> Result<String, StoreError> {
     let count = |sql: &str| transaction.query_row(sql, [], |row| row.get::<_, i64>(0));
-    let (word, runs, tasks) = match scope {
+    let (word, runs, tasks, messages) = match scope {
         OrchestrationResetScope::All => {
             let runs = count("SELECT COUNT(*) FROM orchestration_runs")?;
             let tasks = count("SELECT COUNT(*) FROM orchestration_tasks")?;
-            // Tasks and bindings go with their Run (ON DELETE CASCADE).
+            let messages = count("SELECT COUNT(*) FROM orchestration_messages")?;
+            // Tasks, bindings and messages go with their Run (ON DELETE CASCADE).
             transaction.execute("DELETE FROM orchestration_runs", [])?;
-            ("all", runs, tasks)
+            ("all", runs, tasks, messages)
         }
         OrchestrationResetScope::Tasks => {
             let tasks = count("SELECT COUNT(*) FROM orchestration_tasks")?;
+            let messages =
+                count("SELECT COUNT(*) FROM orchestration_messages WHERE to_task_id IS NOT NULL")?;
             transaction.execute("DELETE FROM orchestration_tasks", [])?;
-            ("tasks", 0, tasks)
+            ("tasks", 0, tasks, messages)
         }
-        OrchestrationResetScope::Messages => ("messages", 0, 0),
+        OrchestrationResetScope::Messages => {
+            let messages = count("SELECT COUNT(*) FROM orchestration_messages")?;
+            transaction.execute("DELETE FROM orchestration_messages", [])?;
+            ("messages", 0, 0, messages)
+        }
     };
     Ok(format!(
-        r#"{{"scope":"{word}","runs":{runs},"tasks":{tasks},"messages":0}}"#
+        r#"{{"scope":"{word}","runs":{runs},"tasks":{tasks},"messages":{messages}}}"#
     ))
 }

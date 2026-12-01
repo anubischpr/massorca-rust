@@ -19,6 +19,7 @@ mod migration_files;
 mod migration_folder;
 mod migrations;
 mod orchestration;
+mod orchestration_messages;
 mod projects;
 mod script_trust;
 mod secret_key_check;
@@ -59,6 +60,9 @@ pub use migrations::{MIGRATIONS, Migration};
 pub use orchestration::{
     OrchestrationChange, OrchestrationOutcome, OrchestrationRequestRow, OrchestrationResetScope,
     OrchestrationRunRow, OrchestrationTaskRow,
+};
+pub use orchestration_messages::{
+    COORDINATOR_SENDER, OrchestrationMessageRow, OrchestrationRecipient,
 };
 pub use projects::{ProjectKind, ProjectRow};
 pub use secret_key_check::SecretKeyCheck;

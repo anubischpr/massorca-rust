@@ -198,6 +198,7 @@ fn apply(
         }
         OrchestrationOutcome::RunNotFound(run) => Err(run_not_found(&run)),
         OrchestrationOutcome::TaskNotFound(task) => Err(task_not_found(&task)),
+        OrchestrationOutcome::MessageNotFound(message) => Err(message_not_found(&message)),
     }
 }
 
@@ -250,6 +251,13 @@ fn run_not_found(run: &str) -> ErrorBody {
     ErrorBody::new(
         codes::ORCHESTRATION_RUN_NOT_FOUND,
         format!("no orchestration run `{run}`"),
+    )
+}
+
+fn message_not_found(message: &str) -> ErrorBody {
+    ErrorBody::new(
+        codes::ORCHESTRATION_MESSAGE_UNKNOWN,
+        format!("no message `{message}` in this Run that you may read or answer"),
     )
 }
 
