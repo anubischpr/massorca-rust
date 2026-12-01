@@ -424,8 +424,7 @@ fn a_fork_and_a_resume_leave_out_a_model_the_kind_no_longer_takes() {
             "model": { "flag": "--model", "choices": [{ "id": "m-2", "label": "Two" }] }
         }),
     );
-    let note =
-        "The model m-1 is no longer accepted by Fake agent fake, so this run did not use it.";
+    let note = "The model m-1 is not among the declared models of Fake agent fake, so this run did not use it.";
     let says_note = |session: &Value| {
         session["notes"]
             .as_array()

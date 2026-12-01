@@ -125,6 +125,13 @@ const CODEX_RESUME_SCRIPT_ENV: &str = "FAKE_CODEX_RESUME_SCRIPT";
 const CODEX_STDIN_LOG_ENV: &str = "FAKE_CODEX_STDIN_LOG";
 /// A file the `app-server` mode appends its arguments to, as one JSON array per run.
 const CODEX_ARGS_LOG_ENV: &str = "FAKE_CODEX_ARGS_LOG";
+/// A file holding the `result` the app-server mode answers `model/list` with (decision 0166, amendment); without it the
+/// answer lists no models.
+const CODEX_MODELS_ENV: &str = "FAKE_CODEX_MODELS";
+/// The number of models one `model/list` page holds; without it the whole document is one page (decision 0166, amendment).
+const CODEX_PAGE_SIZE_ENV: &str = "FAKE_CODEX_PAGE_SIZE";
+/// A line the app-server mode writes to standard error when it starts, the way a log line of the real CLI reads.
+const CODEX_STDERR_ENV: &str = "FAKE_CODEX_STDERR";
 /// The id of the thread a `thread/start` opens; `thr-fake` when unset.
 const CODEX_THREAD_ENV: &str = "FAKE_CODEX_THREAD";
 
@@ -1289,6 +1296,7 @@ impl FakeCodex {
                 serde_json::json!({ "turn": { "id": format!("turn-{}", self.turns), "status": "inProgress" } })
             }
             Some("turn/interrupt") => serde_json::json!({}),
+            Some("model/list") => codex_model_list(message),
             _ => return,
         };
         if !id.is_null() {
@@ -1301,6 +1309,37 @@ impl FakeCodex {
         step.replace("$THREAD", &self.thread)
             .replace("$TURN", &format!("turn-{}", self.turns))
     }
+}
+
+/// The `result` of `model/list` for the request `message`: the document in the file [`CODEX_MODELS_ENV`] names, or an empty
+/// list when it names none or the file cannot be read. With [`CODEX_PAGE_SIZE_ENV`] set, the document's models are served
+/// that many at a time, the cursor of a page being the offset of the next one.
+fn codex_model_list(message: &Value) -> Value {
+    let Some(document) = env::var_os(CODEX_MODELS_ENV)
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    else {
+        return serde_json::json!({ "data": [], "nextCursor": null });
+    };
+    let Some(size) = env::var(CODEX_PAGE_SIZE_ENV)
+        .ok()
+        .and_then(|text| text.parse::<usize>().ok())
+    else {
+        return document;
+    };
+    let models = document["data"].as_array().cloned().unwrap_or_default();
+    let offset = message["params"]["cursor"]
+        .as_str()
+        .and_then(|cursor| cursor.parse::<usize>().ok())
+        .unwrap_or(0);
+    let page: Vec<Value> = models.iter().skip(offset).take(size).cloned().collect();
+    let next = offset + size;
+    let cursor = if next < models.len() {
+        Value::from(next.to_string())
+    } else {
+        Value::Null
+    };
+    serde_json::json!({ "data": page, "nextCursor": cursor })
 }
 
 /// Whether a line of standard input is what an `app-server` script's `await` waits for: a message with that method, or
@@ -1329,6 +1368,9 @@ fn held_open_gate(script: &str, folder: &Path) -> Option<PathBuf> {
 /// serves requests until its input ends, then exits 0. A `{"hold_open":"<name>"}` step keeps the `thread/start` answer
 /// back until the file `<name>` in the script's folder exists, so a test can act while the thread still opens.
 fn codex_app_server() -> ExitCode {
+    if let Some(line) = env::var_os(CODEX_STDERR_ENV) {
+        let _ = writeln!(io::stderr(), "{}", line.to_string_lossy());
+    }
     let args: Vec<Value> = env::args().skip(1).map(Value::from).collect();
     append_to(CODEX_ARGS_LOG_ENV, &Value::from(args).to_string());
     let (lines, input) = std::sync::mpsc::channel::<Value>();
