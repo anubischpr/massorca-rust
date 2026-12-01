@@ -293,17 +293,13 @@ async fn clone(ctx: RequestCtx, params: ProjectCloneParams) -> Result<Project, E
         ));
     }
     let layout = workspace_layout(&ctx).await?;
-    let domain = for_mutation(&ctx).await?.with_layout(layout);
-    let name = params.name.clone().or_else(|| folder_name(&dest));
-    if let Some(name) = name {
-        let projects = shared(&ctx);
-        let taken = blocking(move || projects.list_projects()).await?;
-        if taken.iter().any(|project| project.name == name) {
-            return Err(ErrorBody::new(
-                codes::PROJECT_EXISTS,
-                format!("a project named {name:?} already exists"),
-            ));
-        }
+    let domain = Arc::new(for_mutation(&ctx).await?.with_layout(layout));
+    // A clone can take minutes, so what `project.add` would refuse is refused first.
+    if let Some(name) = params.name.clone().or_else(|| folder_name(&dest)) {
+        let checks = Arc::clone(&domain);
+        let icon = params.icon.clone();
+        let root = params.workspaces_root.clone();
+        blocking(move || checks.check_new_project(&name, icon.as_ref(), root.as_deref())).await?;
     }
     let git = git_runner(&ctx);
     let url = params.url.clone();

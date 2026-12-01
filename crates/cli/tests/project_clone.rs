@@ -138,3 +138,32 @@ fn a_folder_that_is_not_empty_is_refused_and_kept() {
     assert!(dest.join("keep.txt").is_file());
     assert!(!dest.join(".git").exists());
 }
+
+#[test]
+fn a_bad_name_is_refused_before_anything_is_cloned() {
+    let sandbox = Sandbox::new();
+    let bare = bare_origin(&sandbox);
+    let dest = sandbox.home().join("named");
+    let bare_text = bare.to_string_lossy().into_owned();
+    let dest_text = dest.to_string_lossy().into_owned();
+
+    let refused = sandbox
+        .run(
+            "default",
+            &with_json(&[
+                "project",
+                "clone",
+                bare_text.as_str(),
+                dest_text.as_str(),
+                "--name",
+                ".hidden",
+            ]),
+        )
+        .code(1);
+
+    assert_eq!(
+        single_document(&refused)["error"]["code"],
+        "request.invalid_params"
+    );
+    assert!(!dest.exists(), "nothing is cloned for a refused name");
+}
