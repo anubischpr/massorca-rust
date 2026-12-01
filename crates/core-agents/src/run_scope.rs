@@ -209,7 +209,7 @@ impl Agents {
             Some(run) if !args.is_empty() => Err(AgentError::new(
                 codes::REQUEST_INVALID_PARAMS,
                 format!(
-                    "agent run {} cannot pass launch arguments of its own; choose the model with --model, the effort                      with --effort and the mode with --permission-mode (permission_mode), a mode that is not a bypass                      mode, and drop the arguments after --, or ask the owner to start it from their own client",
+                    "agent run {} cannot pass launch arguments of its own; choose the model with --model, the effort with --effort and the mode with --permission-mode (permission_mode), a mode that is not a bypass mode, and drop the arguments after --, or ask the owner to start it from their own client",
                     run.session
                 ),
             )),
