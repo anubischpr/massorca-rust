@@ -182,6 +182,7 @@ const READS: &[&str] = &[
     "hosted_review.refresh_now",
     "host.memory",
     "host.ports",
+    "marketplace.catalog.audit",
     "marketplace.service.status",
     "network.status",
     "orchestration.request_show",
@@ -374,6 +375,7 @@ const HOST_WIDE: &[&str] = &[
     "marketplace.service.connect",
     "marketplace.service.disconnect",
     "project.add",
+    "project.clone",
     "project.trust_script",
     "service.shutdown",
     "skills.agents",
@@ -947,6 +949,14 @@ mod tests {
             "{}",
             refused.message
         );
+    }
+
+    /// A run cannot add a project, by registering a folder or by cloning one onto the host (decision 0201).
+    #[test]
+    fn a_run_cannot_add_or_clone_a_project() {
+        for method in ["project.add", "project.clone"] {
+            assert_eq!(run_guard(method), Some(RunGuard::Refused), "{method}");
+        }
     }
 
     /// Team records a team starts work from later are checked by their handlers, not open (decision 0191, G-c).

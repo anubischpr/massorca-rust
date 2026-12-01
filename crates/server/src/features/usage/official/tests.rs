@@ -1,68 +1,15 @@
 //! The request to a fake loopback vendor endpoint: each test points its own fake kind at its own port, so tests never
 //! share an override and never reach a real vendor host.
 
-use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
 
 use massorca_core_agents::vendor_endpoint::{check_url, test_hooks};
-use tracing_subscriber::fmt::MakeWriter;
 use zeroize::Zeroizing;
 
+use super::super::fake_endpoint::{Captured, Fake, reply};
 use super::{Header, UNAUTHORIZED, epoch_ms, get};
 
 const TOKEN: &str = "fake-token-official-7c1e";
-
-/// A loopback port that answers every request with `reply` and keeps each request's head.
-struct Fake {
-    origin: String,
-    heads: Arc<Mutex<Vec<String>>>,
-}
-
-impl Fake {
-    fn serve(reply: Vec<u8>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
-        let origin = format!("http://{}", listener.local_addr().expect("its address"));
-        let heads = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&heads);
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let mut head = Vec::new();
-                let mut byte = [0_u8; 1];
-                while !head.ends_with(b"\r\n\r\n") && head.len() < 65_536 {
-                    match stream.read(&mut byte) {
-                        Ok(1) => head.push(byte[0]),
-                        _ => break,
-                    }
-                }
-                seen.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(String::from_utf8_lossy(&head).into_owned());
-                let _ = stream.write_all(&reply);
-            }
-        });
-        Self { origin, heads }
-    }
-
-    fn heads(&self) -> Vec<String> {
-        self.heads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-}
-
-fn reply(status: &str, extra: &str, body: &[u8]) -> Vec<u8> {
-    let mut reply = format!(
-        "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    reply.extend_from_slice(body);
-    reply
-}
 
 fn headers() -> Vec<Header> {
     vec![
@@ -177,32 +124,6 @@ fn a_kind_without_a_fake_origin_refuses_before_any_network() {
     }
 }
 
-/// Every formatted log line, in memory.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Captured {
-    type Writer = Self;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
 #[test]
 fn the_token_is_in_no_error_and_no_log_line() {
     let captured = Captured::default();
@@ -223,7 +144,7 @@ fn the_token_is_in_no_error_and_no_log_line() {
         }
         errors
     });
-    let logs = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
+    let logs = captured.text();
     assert!(
         logs.contains("log-capture-is-wired"),
         "the capture is wired"

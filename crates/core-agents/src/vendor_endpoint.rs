@@ -17,6 +17,9 @@ const OFFICIAL_ORIGINS: &[(&str, &str)] = &[
     ("claude", "https://api.anthropic.com"),
     // Codex's ChatGPT sign-in is accepted by the ChatGPT backend, which serves its usage and rate limits.
     ("codex", "https://chatgpt.com"),
+    // Gentle Shell's Nan API key, from the person's usual home (0176, amendment for Gentle Shell), is accepted by the Nan
+    // gateway, which serves its quota.
+    ("gentle-shell", "https://cloud-api.nan.builders"),
 ];
 
 /// Why a URL may not carry a kind's credential. The URL itself is never repeated: it may hold more than an origin.
@@ -333,6 +336,10 @@ mod tests {
             official_origin("codex").as_deref(),
             Some("https://chatgpt.com")
         );
+        assert_eq!(
+            official_origin("gentle-shell").as_deref(),
+            Some("https://cloud-api.nan.builders")
+        );
         assert_eq!(official_origin("antigravity"), None);
         assert_eq!(official_origin("nope"), None);
         for (_, origin) in OFFICIAL_ORIGINS {
@@ -480,6 +487,13 @@ mod tests {
         let kind = "fake-endpoint-reach";
         assert_eq!(reachable_origin("claude"), None);
         assert_eq!(reachable_origin("codex"), None);
+        assert_eq!(reachable_origin("gentle-shell"), None);
+        let nan = check_url(
+            "gentle-shell",
+            "https://cloud-api.nan.builders/api/usage/quota",
+        )
+        .unwrap();
+        assert!(!nan.reachable(), "a real vendor host is never reached");
         let official = check_url("claude", "https://api.anthropic.com/api/oauth/usage").unwrap();
         assert!(!official.reachable(), "a real vendor host is never reached");
         let codex = check_url("codex", "https://chatgpt.com/backend-api/wham/usage").unwrap();

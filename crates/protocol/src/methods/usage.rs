@@ -142,6 +142,10 @@ pub enum UsageState {
     /// The agent's version cannot report usage: update the agent. The service keeps the row and checks again later,
     /// without retrying the read (decision 0158).
     UpdateRequired,
+    /// The vendor's gateway refused the API key the agent uses on this host (HTTP 401 or 403), so usage cannot be read.
+    /// No figures; not an error with a retry: the same key is not sent again until it changes, and nothing refreshes it
+    /// (decision 0158, amendment for Gentle Shell). A client that does not know it reads it as `Unknown`.
+    KeyRefused,
     /// A state this client does not know.
     #[serde(other)]
     Unknown,

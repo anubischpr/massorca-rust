@@ -246,6 +246,29 @@ pub struct KindCredentials {
     pub supported: bool,
     /// The profile holds a credential home for the kind.
     pub imported: bool,
+    /// How the kind signs in (decision 0056, amendment of 2026-12-01). Absent from an older peer and from a kind with no
+    /// value: a client reads `accounts` when `supported` is set, else no value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignIn>,
+}
+
+/// How a kind signs in, as its declaration states it (decision 0056, amendment). `accounts`: the account flow MassOrca
+/// runs, such as Claude and Codex. `own`: the kind signs in with its own configuration, so there is nothing to add, such
+/// as Gentle Shell. `host`: the kind's single account is the one its own CLI is signed in with on this host, shown
+/// read-only (design ruling A123), such as Antigravity. `accounts_planned`: the product has accounts that MassOrca has not
+/// built yet; no bundled kind declares it now.
+///
+/// A client must treat `unknown` like `own`: it shows the kind's own sign-in card and never offers Add or Remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignIn {
+    Accounts,
+    Own,
+    Host,
+    AccountsPlanned,
+    /// A value from a newer peer that this build does not know; never sent by this build. Clients treat it like `own`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One declared agent kind, as `agent.kinds` lists it.

@@ -53,6 +53,11 @@ const CLEARED_ENV: [&str; 10] = [
 /// a user home sets `SKILL_HOME_ENV` itself.
 pub const FAKE_USER_HOME: &str = "no-user-home";
 
+/// The temporary folder inside each test's home. Commands get it as `TMP`, `TEMP` and `TMPDIR`, and the harness keeps its
+/// own capture files there: the shared system temporary folder refused new files under load ("access denied").
+pub const TEST_TEMP: &str = "tmp";
+const TEMP_ENV: [&str; 3] = ["TMP", "TEMP", "TMPDIR"];
+
 /// How many lines of a service log a failed run prints.
 const SERVICE_LOG_TAIL_LINES: usize = 200;
 
@@ -66,6 +71,10 @@ pub fn massorca_in(home: &Path) -> Command {
         command.env_remove(name);
     }
     command.env(SKILL_HOME_ENV, home.join(FAKE_USER_HOME));
+    let temp = test_temp(home);
+    for name in TEMP_ENV {
+        command.env(name, &temp);
+    }
     // Vendor programs are searched on the service's own `PATH` alone (decision 0092), so no test finds this machine's vendor
     // CLIs through the registry's `Path`. A service started by this command inherits the setting.
     command.env("MASSORCA_VENDOR_PATH", "process");
@@ -76,6 +85,26 @@ pub fn massorca_in(home: &Path) -> Command {
     command
 }
 
+/// `home`'s temporary folder, created if missing.
+fn test_temp(home: &Path) -> PathBuf {
+    let temp = home.join(TEST_TEMP);
+    fs::create_dir_all(&temp).expect("the test's temporary folder can be created");
+    temp
+}
+
+/// An unnamed temporary file in the temporary folder of `command`'s test home, or the system one for a command with none.
+fn temp_file_for(command: &Command) -> File {
+    let home = command
+        .get_envs()
+        .find(|(name, _)| *name == "MASSORCA_HOME")
+        .and_then(|(_, value)| value);
+    match home {
+        Some(home) => tempfile::tempfile_in(test_temp(Path::new(home))),
+        None => tempfile::tempfile(),
+    }
+    .expect("a temporary file")
+}
+
 /// Runs `command` to completion with its stdout and stderr in temporary files, and returns its output.
 /// Returns `None` after `timeout`, once the command has been killed.
 pub fn capture(command: &mut Command, timeout: Duration) -> Option<Output> {
@@ -84,8 +113,8 @@ pub fn capture(command: &mut Command, timeout: Duration) -> Option<Output> {
 
 /// `capture` with `stdin` as the command's standard input.
 pub fn capture_with(command: &mut Command, stdin: Stdio, timeout: Duration) -> Option<Output> {
-    let mut stdout = tempfile::tempfile().expect("a temporary file for stdout");
-    let mut stderr = tempfile::tempfile().expect("a temporary file for stderr");
+    let mut stdout = temp_file_for(command);
+    let mut stderr = temp_file_for(command);
     let mut child = command
         .stdin(stdin)
         .stdout(stdout.try_clone().expect("stdout can be duplicated"))
@@ -130,7 +159,7 @@ pub fn execute(command: &mut Command) -> Assert {
 
 /// Runs `command` with `input` on its standard input, to completion within `COMMAND_TIMEOUT`.
 pub fn execute_with_stdin(command: &mut Command, input: &str) -> Assert {
-    let mut stdin = tempfile::tempfile().expect("a temporary file for stdin");
+    let mut stdin = temp_file_for(command);
     stdin
         .write_all(input.as_bytes())
         .expect("the input can be written");
@@ -239,11 +268,11 @@ impl Sandbox {
 
     /// Runs `args` with `input` as standard input, read from a file so no pipe outlives the command.
     pub fn run_with_input(&self, profile: &str, args: &[&str], input: &[u8]) -> Assert {
-        let mut file = tempfile::tempfile().expect("a temporary file for stdin");
-        std::io::Write::write_all(&mut file, input).expect("stdin is written");
-        file.seek(SeekFrom::Start(0)).expect("stdin can be rewound");
         let mut command = self.command(profile);
         command.args(args);
+        let mut file = temp_file_for(&command);
+        std::io::Write::write_all(&mut file, input).expect("stdin is written");
+        file.seek(SeekFrom::Start(0)).expect("stdin can be rewound");
         let output = self.output_of(profile, &mut command, Stdio::from(file));
         self.settle(profile, args, output)
     }

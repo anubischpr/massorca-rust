@@ -5,6 +5,7 @@
 
 pub mod agents;
 pub mod catalogue;
+pub mod catalogue_audit;
 pub mod contributions;
 mod error;
 pub mod hooks;

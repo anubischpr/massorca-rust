@@ -32,6 +32,10 @@ const ERROR_CODES: &[(&str, &str)] = &[
     (codes::PROJECT_EXISTS, "project.exists"),
     (codes::PROJECT_NOT_GIT, "project.not_git"),
     (codes::PROJECT_HAS_WORKSPACES, "project.has_workspaces"),
+    (
+        codes::PROJECT_CLONE_TARGET_EXISTS,
+        "project.clone_target_exists",
+    ),
     (codes::GIT_NOT_A_REPOSITORY, "git.not_a_repository"),
     (
         codes::GIT_PATH_OUTSIDE_WORKTREE,
@@ -225,6 +229,7 @@ fn error_code_values_are_unique() {
 fn capability_names_match_the_contract() {
     assert_eq!(capabilities::SERVICE, "service/1");
     assert_eq!(capabilities::PROJECTS, "projects/1");
+    assert_eq!(capabilities::PROJECT_CLONE, "project-clone/1");
     assert_eq!(capabilities::WORKSPACES, "workspaces/1");
     assert_eq!(capabilities::WORKSPACE_RENAME, "workspace-rename/1");
     assert_eq!(capabilities::WORKSPACE_STOP_RUNS, "workspace-stop-runs/1");

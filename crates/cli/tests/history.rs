@@ -128,3 +128,46 @@ fn a_history_command_under_the_harness_sees_an_empty_fake_home() {
 
     assert_eq!(listed["conversations"], json!([]));
 }
+
+/// Commands under the harness keep temporary files in the test's own home: the shared system temporary folder refused
+/// files under load. A program the command spawns inherits the same folders.
+#[test]
+fn a_program_spawned_under_the_harness_sees_temporary_folders_in_the_test_home() {
+    let sandbox = Sandbox::new();
+    sandbox.prepare_profile("default");
+    let harness_command = sandbox.command("default");
+    let temp = sandbox.home().join(harness::TEST_TEMP);
+
+    #[cfg(windows)]
+    let mut probe = {
+        let mut probe = massorca_process::command("cmd");
+        probe.args(["/D", "/C", "set", "T"]);
+        probe
+    };
+    #[cfg(unix)]
+    let mut probe = {
+        let mut probe = massorca_process::command("sh");
+        probe.args([
+            "-c",
+            r#"printf '%s\n' "TEMP=$TEMP" "TMP=$TMP" "TMPDIR=$TMPDIR""#,
+        ]);
+        probe
+    };
+    for (name, value) in harness_command.get_envs() {
+        match value {
+            Some(value) => probe.env(name, value),
+            None => probe.env_remove(name),
+        };
+    }
+    let output = probe.output().expect("the probe runs");
+    let printed = String::from_utf8_lossy(&output.stdout);
+
+    assert!(temp.is_dir(), "the harness creates {}", temp.display());
+    for name in ["TEMP", "TMP", "TMPDIR"] {
+        let line = format!("{name}={}", temp.display());
+        assert!(
+            printed.lines().any(|printed| printed == line),
+            "{line} in {printed}"
+        );
+    }
+}

@@ -985,6 +985,7 @@ pub(crate) mod fixtures {
             credentials: KindCredentials {
                 supported: false,
                 imported: false,
+                sign_in: None,
             },
             problems: Vec::new(),
             permission_modes: Vec::new(),

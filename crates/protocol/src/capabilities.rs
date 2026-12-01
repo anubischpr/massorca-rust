@@ -6,6 +6,8 @@ pub const SERVICE_TOOLS: &str = "service-tools/1";
 pub const PROJECTS: &str = "projects/1";
 /// `project.init_git` (decision 0115): turning a folder project into a git project.
 pub const PROJECT_INIT_GIT: &str = "project-init-git/1";
+/// `project.clone` (decision 0201): cloning a git URL into a new folder on the host and registering it.
+pub const PROJECT_CLONE: &str = "project-clone/1";
 /// `project.update` (decision 0091): changing a project's icon.
 pub const PROJECT_UPDATE: &str = "project-update/1";
 /// The colour of a Lucide project icon (`ProjectIcon::Lucide` `color`): an older service would drop it silently.
@@ -204,3 +206,5 @@ pub const ORCHESTRATION: &str = "orchestration/1";
 /// acts as that run, which may create sessions, workspaces and terminals only in its own project. A client without it
 /// acts as the owner, as before.
 pub const AGENT_RUN_IDENTITY: &str = "agent-run-identity/1";
+/// `marketplace.catalog.audit` (SKL-43): every Marketplace row on the host, with whether its page opens. Read only.
+pub const MARKETPLACE_AUDIT: &str = "marketplace-audit/1";
