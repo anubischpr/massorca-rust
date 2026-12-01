@@ -166,6 +166,11 @@ directory that does not exist has no kinds.
   names (no separator, `..`, drive or absolute path). Every declared file is required by
   import unless `optional` lists it (decision 0097). `state` declares how the CLI's own state
   file is built and repaired (decision 0099).
+- `sign_in` (top level, decision 0056 amendment of 2026-12-01): `accounts`, `own`, `host` or
+  `accounts_planned`. `accounts` needs `credentials.files`; `own`, `host` and `accounts_planned`
+  are refused beside `accounts.login`. Absent means `accounts` when the kind has credential files,
+  else no value. It reaches `agent.kinds` as `credentials.sign_in`; a client treats `unknown` like
+  `own`.
 - `permission_modes` and `default_permission_mode` (decision 0083): optional together. Each
   mode has the vendor's `id` and `label`, `args` that select it at launch (placed after the
   kind's own `args`), an optional deterministic `live_switch` typed into a running session,
@@ -324,7 +329,7 @@ Capability `agents/1`, and `agent-modes/1` for permission modes (decision 0083).
 
 | Method | Permission | Params | Result |
 |---|---|---|---|
-| `agent.kinds` | read | — | `{ kinds: [{ id, name, icon, owner, installed (deprecated: = detected), detected, package: { state, id?, version? }, program_path?, resumable, status_mechanism, credentials: { supported, imported }, problems, permission_modes?: [{ id, label, description?, bypass, live_switch, may_fall_back, icon?, tone?, selectable? }], default_permission_mode?, model?: { choices?: [{ id, label, default?, efforts?, fast? }] }, effort?: { levels?: [{ id, label }], default? }, fast?: { supported, reason? } }] }` |
+| `agent.kinds` | read | — | `{ kinds: [{ id, name, icon, owner, installed (deprecated: = detected), detected, package: { state, id?, version? }, program_path?, resumable, status_mechanism, credentials: { supported, imported, sign_in? }, problems, permission_modes?: [{ id, label, description?, bypass, live_switch, may_fall_back, icon?, tone?, selectable? }], default_permission_mode?, model?: { choices?: [{ id, label, default?, efforts?, fast? }] }, effort?: { levels?: [{ id, label }], default? }, fast?: { supported, reason? } }] }` |
 | `agent.start` | workspace, or none for a session with no project | `workspace?`, `kind`, `prompt?`, `args?`, `env?`, `read_only?`, `title?`, `cols?`, `rows?`, `request_id?`, `permission_mode?`, `model?`, `effort?`, `fast?`, `account?` | `AgentSession`. An absent `workspace` needs capability `agent-no-project/1`; `model` and `effort` need `agent-options/1`; `fast` needs `agent-fast/1` (decision 0165); `account` needs `workspace-startup-agent/1` (decision 0175). The client refuses each before sending when the service does not offer it. |
 | `agent.list` | read | `workspace?`, `include_archived?` | `{ sessions }`, newest first; archived sessions only with `include_archived` (capability `agent-archive/1`) |
 | `agent.show` | read | `session` | `AgentSession` |

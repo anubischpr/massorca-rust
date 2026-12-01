@@ -277,6 +277,9 @@ connect and disconnect on their own.
 
 Agents run as programs in service-owned terminals (`docs/architecture/agents.md`).
 
+- `agent kinds --json` gives each kind's `credentials.sign_in`: `accounts`, `own`, `host` or
+  `accounts_planned`. It is absent when the kind has no value (decision 0056, amendment of
+  2026-12-01).
 - `agent kinds` lists the built-in kinds (owner `core`: `claude`, `codex`, `antigravity`,
   `gentle-shell`) and the profile's own declarations in `<profile>/agents/kinds/*.json`
   (owner `user`). The files are read again on every call. `INSTALLED` is the kind's package

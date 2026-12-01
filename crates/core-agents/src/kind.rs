@@ -52,7 +52,8 @@ pub struct KindDecl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounts: Option<AccountsDecl>,
     /// How the kind signs in, as the desktop shows it: `accounts` (the account flow MassOrca runs), `own` (the kind
-    /// signs in with its own configuration) or `accounts_planned` (accounts the product has and MassOrca has not built).
+    /// signs in with its own configuration), `host` (its single account is the one its own CLI is signed in with on this
+    /// host, shown read-only) or `accounts_planned` (accounts the product has and MassOrca has not built).
     /// Absent: `accounts` when the kind has credential files, else none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<SignIn>,
@@ -1552,13 +1553,13 @@ impl KindDecl {
     }
 }
 
-/// `sign_in` is one of the three ways (`unknown` is refused). `accounts` needs credential files to import, and `own` or
-/// `accounts_planned` cannot sit beside an account login.
+/// `sign_in` is one of the four ways (`unknown` is refused). `accounts` needs credential files to import, and `own`,
+/// `host` or `accounts_planned` cannot sit beside an account login.
 fn sign_in_problems(decl: &KindDecl, problems: &mut Vec<String>) {
     match decl.sign_in {
         None => {}
         Some(SignIn::Unknown) => {
-            problems.push("sign_in must be accounts, own or accounts_planned".to_owned());
+            problems.push("sign_in must be accounts, own, host or accounts_planned".to_owned());
         }
         Some(SignIn::Accounts) if !decl.credentials_supported() => {
             problems.push(
@@ -1567,6 +1568,9 @@ fn sign_in_problems(decl: &KindDecl, problems: &mut Vec<String>) {
         }
         Some(SignIn::Own) if decl.accounts_supported() => {
             problems.push("sign_in own cannot be declared with accounts.login".to_owned());
+        }
+        Some(SignIn::Host) if decl.accounts_supported() => {
+            problems.push("sign_in host cannot be declared with accounts.login".to_owned());
         }
         Some(SignIn::AccountsPlanned) if decl.accounts_supported() => {
             problems
@@ -2480,10 +2484,12 @@ mod tests {
     }
 
     #[test]
-    fn sign_in_is_absent_or_one_of_three_ways_to_sign_in() {
+    fn sign_in_is_absent_or_one_of_the_declared_ways() {
         assert_eq!(parse(minimal()).sign_in, None);
         let own = problems_of(|value| value["sign_in"] = serde_json::json!("own"));
         assert!(own.is_empty(), "{own:?}");
+        let host = problems_of(|value| value["sign_in"] = serde_json::json!("host"));
+        assert!(host.is_empty(), "{host:?}");
         let planned = problems_of(|value| value["sign_in"] = serde_json::json!("accounts_planned"));
         assert!(planned.is_empty(), "{planned:?}");
         let accounts = with_sign_in("accounts", true);
@@ -2507,10 +2513,14 @@ mod tests {
     }
 
     #[test]
-    fn sign_in_own_and_accounts_planned_are_refused_beside_an_account_login() {
+    fn sign_in_own_host_and_accounts_planned_are_refused_beside_an_account_login() {
         assert_eq!(
             with_sign_in("own", true),
             ["sign_in own cannot be declared with accounts.login"]
+        );
+        assert_eq!(
+            with_sign_in("host", true),
+            ["sign_in host cannot be declared with accounts.login"]
         );
         assert_eq!(
             with_sign_in("accounts_planned", true),
@@ -2523,7 +2533,7 @@ mod tests {
         let unknown = problems_of(|value| value["sign_in"] = serde_json::json!("sso"));
         assert_eq!(
             unknown,
-            ["sign_in must be accounts, own or accounts_planned"]
+            ["sign_in must be accounts, own, host or accounts_planned"]
         );
     }
 

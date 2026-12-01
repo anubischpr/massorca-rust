@@ -2,7 +2,7 @@
   "id": "antigravity",
   "name": "Antigravity",
   "icon": "antigravity",
-  "sign_in": "accounts_planned",
+  "sign_in": "host",
   "program": ["agy"],
   "args": [],
   "prompt": { "mode": "flag", "flag": "--prompt-interactive", "paste": "plain", "submit": "\r" },
