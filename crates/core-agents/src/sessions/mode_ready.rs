@@ -251,6 +251,16 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_only_in_scrollback_with_a_dialog_visible_types_nothing() {
+        // The watch reads the visible rows only (core-terminal's visible_text leaves scrollback out), so the marker that
+        // scrolled away is not in the screen it is given; the dialog is.
+        let mut screen = frames(&["update dialog: 1. Update now  > 2. Not now"]);
+        let (outcome, writes) = run(&switch(Some(CONFIRM)), &mut screen);
+        assert_eq!(writes, 0, "nothing typed into a dialog");
+        assert!(matches!(outcome, Outcome::Stopped(_)), "{outcome:?}");
+    }
+
+    #[test]
     fn a_screen_that_starts_working_stops_the_switch_and_is_never_retried() {
         let mut screen = frames(&[SCREEN, SCREEN, "✾ working…"]);
         let (outcome, writes) = run(&switch(Some(CONFIRM)), &mut screen);

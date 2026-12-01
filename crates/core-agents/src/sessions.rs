@@ -2170,7 +2170,8 @@ impl Agents {
                     &switch,
                     &bytes,
                     mode_ready::TIMING,
-                    &mut || agents.inner.config.terminals.text(&terminal).ok(),
+                    // The visible rows only: text that scrolled off the screen is never a marker, a dialog or a draft.
+                    &mut || agents.inner.config.terminals.visible_text(&terminal).ok(),
                     &mut |bytes| {
                         agents
                             .inner
