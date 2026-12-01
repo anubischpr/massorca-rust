@@ -237,6 +237,43 @@ fn a_run_writing_child_without_the_pick_gets_a_worktree_of_its_own() {
 }
 
 #[test]
+fn a_run_in_a_plain_folder_may_pass_same_workspace_for_a_writing_child() {
+    let sandbox = sandbox();
+    folder_project(&sandbox, "notes");
+    workspace(&sandbox, "notes", "other");
+    let parent = start_run(&sandbox, KIND, "other");
+    let folder = sandbox.json_ok("default", &["workspace", "show", "other"]);
+
+    let child = run_ok(
+        &sandbox,
+        &parent,
+        &[
+            "agent",
+            "delegate",
+            "--prompt",
+            "change the file",
+            "--same-workspace",
+            "--title",
+            "Sharer",
+        ],
+    );
+    assert_eq!(child["workspace_id"], folder["id"], "{child}");
+    run_ok(
+        &sandbox,
+        &parent,
+        &[
+            "agent",
+            "status",
+            &id_of(&child),
+            "--until",
+            "done",
+            "--timeout",
+            UNTIL_SECS,
+        ],
+    );
+}
+
+#[test]
 fn a_run_cannot_pass_launch_arguments_of_its_own() {
     let sandbox = sandbox();
     git_project(&sandbox, "repo");

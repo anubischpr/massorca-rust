@@ -16,14 +16,20 @@ use massorca_core_terminal::shell::EnvSnapshot;
 use massorca_core_terminal::{ManagerConfig, TerminalManager};
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::codes;
-use massorca_protocol::methods::agents::{AgentSession, AgentWatchEvent};
+use massorca_protocol::methods::agents::{AgentDelegateParams, AgentSession, AgentWatchEvent};
 
-use super::{Selection, changed_event, session_list, session_tree, snapshot_after_lag};
+use super::{
+    Selection, changed_event, check_run_worktree_pick, session_list, session_tree,
+    snapshot_after_lag,
+};
+use crate::permission::Principal;
+use crate::permission::tests::run_principal;
 
 /// Projects `proj-1` (workspaces `ws-1`, `ws-2`) and `proj-2` (workspace `ws-3`). Session `s-1` in `ws-1` is the root;
 /// `s-2` (in `ws-2`) and `s-3` (in `ws-1`) are its children; `s-5` (in `ws-3`) is another child of it.
 struct Fixture {
     agents: Agents,
+    store: Store,
     _profile: tempfile::TempDir,
 }
 
@@ -95,6 +101,7 @@ fn fixture() -> Fixture {
             })
             .unwrap();
     }
+    let shared = store.clone();
     let profile = tempfile::tempdir().unwrap();
     let workspaces = Arc::new(Workspaces::new(
         store.clone(),
@@ -116,6 +123,7 @@ fn fixture() -> Fixture {
     });
     Fixture {
         agents,
+        store: shared,
         _profile: profile,
     }
 }
@@ -236,4 +244,83 @@ async fn a_changed_session_reaches_a_watch_only_when_its_run_may_see_it() {
             .await
             .is_some()
     );
+}
+
+/// A run's writing pick of `parent`'s workspace (decision 0195).
+fn pick_of(parent: &str) -> AgentDelegateParams {
+    AgentDelegateParams {
+        parent: parent.to_owned(),
+        prompt: "change the tests".to_owned(),
+        kind: None,
+        name: None,
+        title: None,
+        read_only: false,
+        same_workspace: true,
+        token: None,
+        request_id: None,
+        permission_mode: None,
+        model: None,
+        effort: None,
+        fast: None,
+    }
+}
+
+/// Parent `s-wt` works in a worktree (`ws-wt`) and parent `s-1` in a plain folder (`ws-1`): the pick is checked against the
+/// kind of the parent's workspace, as the handler checks it (decision 0195).
+#[test]
+fn a_run_pick_is_refused_for_a_worktree_parent_and_allowed_for_a_folder_parent() {
+    let fixture = fixture();
+    fixture
+        .store
+        .insert_workspace(&WorkspaceRow {
+            in_place: false,
+            id: "ws-wt".to_owned(),
+            project_id: "proj-1".to_owned(),
+            kind: WorkspaceKind::Worktree,
+            name: "ws-wt".to_owned(),
+            path: "/w/ws-wt".to_owned(),
+            path_key: "/w/ws-wt".to_owned(),
+            branch: Some("feature".to_owned()),
+            base_ref: None,
+            created_branch: true,
+            state: WorkspaceState::Ready,
+            request_id: None,
+            created_at: now_ms(),
+            comment: None,
+            name_generated: false,
+        })
+        .unwrap();
+    fixture
+        .store
+        .insert_agent_session(&AgentSessionRow {
+            id: "s-wt".to_owned(),
+            kind: "claude".to_owned(),
+            workspace_id: "ws-wt".to_owned(),
+            parent_id: None,
+            title: None,
+            read_only: false,
+            agent_ref: None,
+            terminal_id: None,
+            request_id: None,
+            created_at: 5,
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+        })
+        .unwrap();
+    let run = run_principal();
+    let check = |principal: &Principal, parent: &str| {
+        check_run_worktree_pick(&fixture.agents, &fixture.store, principal, &pick_of(parent))
+    };
+
+    let refused = check(&run, "s-wt").expect_err("a worktree parent refuses the run's pick");
+    assert_eq!(refused.code, codes::PERMISSION_RUN_SCOPE);
+    assert_eq!(check(&run, "s-1"), Ok(()));
+    assert_eq!(check(&Principal::Owner, "s-wt"), Ok(()));
 }
