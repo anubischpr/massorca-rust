@@ -89,7 +89,7 @@ pub fn read_usage(program: &AgyProgram, latch: &Path) -> UsageOutcome {
 fn read_with(runner: &dyn AgyRunner, program: &AgyProgram, latch: &Path) -> UsageOutcome {
     let probe = match runner.run(program.path(), VERSION_ARGS, VERSION_TIMEOUT) {
         Ok(run) => run,
-        Err(error) => return start_failure(&error),
+        Err(error) => return start_failure(program, &error),
     };
     let Some(version) = probe
         .succeeded()
@@ -99,6 +99,10 @@ fn read_with(runner: &dyn AgyRunner, program: &AgyProgram, latch: &Path) -> Usag
         return UsageOutcome::UpdateRequired { version: None };
     };
     let label = version.label().to_owned();
+    // A label the latch cannot store could not record a billed turn, so this version is never read.
+    if !latch::is_label(&label) {
+        return UsageOutcome::UpdateRequired { version: None };
+    }
     if !version.reaches_floor() || latch::load(latch).contains(&label) {
         return UsageOutcome::UpdateRequired {
             version: Some(label),
@@ -106,10 +110,15 @@ fn read_with(runner: &dyn AgyRunner, program: &AgyProgram, latch: &Path) -> Usag
     }
     let usage = match usage_run(runner, program) {
         Ok(run) => run,
-        Err(error) => return start_failure(&error),
+        Err(error) => return start_failure(program, &error),
     };
+    // A timed-out run that ran a model turn spent quota: it is latched, not reported as a timeout.
     if usage.timed_out {
-        return UsageOutcome::Failed(FailureReason::TimedOut);
+        return if shows_model_turn(&usage.stdout) {
+            billed(latch, label)
+        } else {
+            UsageOutcome::Failed(FailureReason::TimedOut)
+        };
     }
     if let Some(windows) = windows_from_stdout(&usage.stdout) {
         return UsageOutcome::Reading {
@@ -118,10 +127,7 @@ fn read_with(runner: &dyn AgyRunner, program: &AgyProgram, latch: &Path) -> Usag
         };
     }
     if shows_model_turn(&usage.stdout) {
-        if let Err(error) = latch::record(latch, &label) {
-            tracing::warn!(%error, "could not record a billed agy version");
-        }
-        return UsageOutcome::Billed { version: label };
+        return billed(latch, label);
     }
     match failure::classify(&usage.stdout, &usage.stderr) {
         Some(Cause::SignedOut) => UsageOutcome::SignedOut,
@@ -132,19 +138,29 @@ fn read_with(runner: &dyn AgyRunner, program: &AgyProgram, latch: &Path) -> Usag
     }
 }
 
-/// The outcome of a program that did not start: none at the path, or any other start failure.
-fn start_failure(error: &io::Error) -> UsageOutcome {
-    if error.kind() == io::ErrorKind::NotFound {
+/// The outcome of a program that did not start. Not installed only when its file is gone: a file that is there but does
+/// not start, a missing interpreter say, is a failure that backs off instead.
+fn start_failure(program: &AgyProgram, error: &io::Error) -> UsageOutcome {
+    if error.kind() == io::ErrorKind::NotFound && !program.path().is_file() {
         UsageOutcome::NotInstalled
     } else {
         UsageOutcome::Failed(FailureReason::CouldNotStart)
     }
 }
 
-/// One usage read, retried once after a pause when the first one timed out.
+/// The outcome of a model turn that spent quota: its version is latched, so it is not run as a prompt again.
+fn billed(latch: &Path, label: String) -> UsageOutcome {
+    if let Err(error) = latch::record(latch, &label) {
+        tracing::warn!(%error, "could not record a billed agy version");
+    }
+    UsageOutcome::Billed { version: label }
+}
+
+/// One usage read, retried once after a pause when the first one timed out. A run that timed out after a model turn is
+/// not retried: the turn spent its quota, and the caller latches its version.
 fn usage_run(runner: &dyn AgyRunner, program: &AgyProgram) -> io::Result<AgyRun> {
     let run = runner.run(program.path(), USAGE_ARGS, USAGE_TIMEOUT)?;
-    if !run.timed_out {
+    if !run.timed_out || shows_model_turn(&run.stdout) {
         return Ok(run);
     }
     runner.pause(RETRY_PAUSE);

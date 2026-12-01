@@ -110,7 +110,7 @@ fn bucket_window(bucket: &Map<String, Value>, group: &str, siblings: usize) -> O
         .and_then(Value::as_str)
         .filter(|name| !name.is_empty());
     Some(UsageWindow {
-        name: Some(label(group, bucket_name, siblings)),
+        name: Some(capped(label(group, bucket_name, siblings))),
         window_minutes: minutes,
         used_percent: Some(f64::from(percent)),
         resets_at_ms: bucket
@@ -127,6 +127,14 @@ fn label(group: &str, bucket: Option<&str>, siblings: usize) -> String {
         Some(bucket) if siblings > 1 => format!("{group} · {bucket}"),
         _ => group.to_owned(),
     }
+}
+
+/// The longest window name kept, in characters: a longer name from agy is cut here.
+const NAME_CHARS: usize = 80;
+
+/// `name` cut to [`NAME_CHARS`] characters.
+fn capped(name: String) -> String {
+    name.chars().take(NAME_CHARS).collect()
 }
 
 /// An RFC 3339 reset time as Unix milliseconds; `None` for any other text.
@@ -360,6 +368,20 @@ mod tests {
         for reply in replies {
             assert_eq!(windows_from_stdout(&reply.to_string()), None, "{reply}");
         }
+    }
+
+    #[test]
+    fn a_window_name_is_cut_at_eighty_characters() {
+        let long = "x".repeat(300);
+        let stdout = envelope(json!([{
+            "name": long,
+            "buckets": [{ "id": "b", "window": "weekly", "remaining_fraction": 0.5 }]
+        }]));
+        let windows = windows_from_stdout(&stdout).expect("a usage reading");
+        assert_eq!(
+            windows[0].name.as_deref().map(|name| name.chars().count()),
+            Some(80)
+        );
     }
 
     #[test]

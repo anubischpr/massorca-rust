@@ -78,8 +78,9 @@ fn write_file(path: &Path, text: &str) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Whether `label` is a version agy could print: `MAJOR.MINOR.PATCH`, with an optional pre-release tag.
-fn is_label(label: &str) -> bool {
+/// Whether `label` is a version agy could print: `MAJOR.MINOR.PATCH`, with an optional pre-release tag. The read checks
+/// it too, so a version the latch could not store is never read.
+pub(crate) fn is_label(label: &str) -> bool {
     let (core, tag) = match label.split_once('-') {
         Some((core, tag)) => (core, Some(tag)),
         None => (label, None),

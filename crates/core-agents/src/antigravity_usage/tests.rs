@@ -14,6 +14,7 @@ use tempfile::TempDir;
 use super::command::{
     AgyProgram, RETRY_PAUSE, USAGE_ARGS, USAGE_TIMEOUT, VERSION_ARGS, VERSION_TIMEOUT,
 };
+use super::latch;
 use super::run::{AgyRun, AgyRunner, SystemRunner};
 use super::{FailureReason, UsageOutcome, read_usage, read_with};
 
@@ -328,14 +329,49 @@ fn a_read_with_no_reading_and_no_cause_is_a_failure_with_no_reading() {
 }
 
 #[test]
-fn a_program_that_does_not_exist_is_not_installed() {
+fn a_not_found_start_of_a_program_still_there_is_a_failure_that_backs_off() {
     let dir = tempfile::tempdir().expect("a temporary folder");
+    // The program file is still there, so a not-found start (a missing interpreter, say) is no uninstall: the reader
+    // reports a failure, and its backoff keeps the program from starting on every tick.
     let runner = Scripted::answering([Err(io::Error::from(io::ErrorKind::NotFound))]);
     assert_eq!(
         read_with(&runner, &program(), &latch_in(&dir)),
-        UsageOutcome::NotInstalled
+        UsageOutcome::Failed(FailureReason::CouldNotStart)
     );
     assert_eq!(runner.argvs().len(), 1);
+}
+
+#[test]
+fn a_version_whose_label_the_latch_cannot_store_is_never_read() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    // `1.2.11-` reads as 1.2.11, but its label is not one the latch stores, so a billed turn could not be recorded.
+    let runner = Scripted::answering([probe("1.2.11-")]);
+    assert_eq!(
+        read_with(&runner, &program(), &latch_in(&dir)),
+        UsageOutcome::UpdateRequired { version: None }
+    );
+    assert_eq!(runner.argvs(), [own(VERSION_ARGS)]);
+}
+
+#[test]
+fn a_timed_out_read_that_ran_a_model_turn_is_latched_and_not_retried() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let turn = AgyRun {
+        exit: None,
+        timed_out: true,
+        stdout: MODEL_TURN.to_owned(),
+        stderr: String::new(),
+    };
+    let runner = Scripted::answering([probe("1.2.11"), Ok(turn)]);
+    assert_eq!(
+        read_with(&runner, &program(), &latch_in(&dir)),
+        UsageOutcome::Billed {
+            version: "1.2.11".to_owned()
+        }
+    );
+    assert_eq!(runner.argvs().len(), 2, "the turn is not run again");
+    assert!(runner.pauses.borrow().is_empty());
+    assert_eq!(latch::load(&latch_in(&dir)), ["1.2.11"]);
 }
 
 #[test]
