@@ -78,6 +78,23 @@ through the extension install, so placement has its own methods.
   ignored, so a client sends `scope: workspace` only to a service that offers `/2`; a client that sends nothing gets
   `global`, and a `scope` value this build does not know is refused.
 
+## Crash safety
+
+- **Journal.** Each place, removal and refresh writes `<profile>/skills/placements.journal.json` before its first change, and
+  rewrites it as each change completes. It names the skill, its scope and root, its digest, the agents, and the folders it
+  creates with their staging names. Its commit is the record: once the journal holds the final record every change is
+  done. The record is then written atomically and the journal removed.
+- **Recovery.** Every call takes the lock below and recovers a leftover journal before it reads placement state; the service
+  does the same at start. A committed journal rolls forward by writing its record. An uncommitted place rolls back: it
+  removes only what the journal proves MassOrca made (a link to the canonical copy, a copy with the journal's digest, the
+  staging folder the journal names). An uncommitted removal or refresh rolls forward, since its removed copies cannot be
+  restored; a refresh places this build's text. A journal this build cannot read is kept, and placement calls refuse until
+  it is resolved.
+- **Lock.** Placement reads and writes of one profile hold `<profile>/skills/.lock` exclusively. The operating system releases
+  it when its holder exits, killed or not; a second caller waits up to ten seconds. Desktop, headless, CLI and SSH callers
+  that use one profile serialise on it. A profile with no placement folder takes no lock and creates nothing on a read.
+- Staging folders named by a journal are removed by recovery at once; the ten-minute sweep above still covers the rest.
+
 ## Alternatives
 
 - Route placement through the extension install and its `skills` contribution. Rejected for now: the install flow has
