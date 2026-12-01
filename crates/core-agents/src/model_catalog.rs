@@ -165,10 +165,65 @@ fn claude_row(entry: &serde_json::Value) -> Option<Listed> {
     })
 }
 
-/// The label kept from a listing, shortened to [`MAX_LABEL_CHARS`]; the id stands in for an empty one.
+/// The label kept from a listing: its printable text, written in one form (`GPT-6.2-Sol` reads `GPT-6.2 Sol`), shortened to
+/// [`MAX_LABEL_CHARS`]. The id stands in for an empty one.
 fn clean_label(label: &str, id: &str) -> String {
-    let kept: String = label.trim().chars().take(MAX_LABEL_CHARS).collect();
+    let printable = printable_text(label);
+    let kept: String = normalise_label(printable.trim())
+        .chars()
+        .take(MAX_LABEL_CHARS)
+        .collect();
     if kept.is_empty() { id.to_owned() } else { kept }
+}
+
+/// The text of `label` without its control characters, its ANSI escape sequences (`ESC [`, parameter bytes and a final
+/// byte) and its bidirectional embeddings, overrides and isolates, which could reorder what a picker shows.
+fn printable_text(label: &str) -> String {
+    let mut text = String::with_capacity(label.len());
+    let mut characters = label.chars();
+    while let Some(character) = characters.next() {
+        if character == '\u{1b}' {
+            if characters.as_str().starts_with('[') {
+                characters.next();
+                // The final byte of a control sequence is one of `@` to `~`.
+                characters
+                    .by_ref()
+                    .find(|next| ('\u{40}'..='\u{7e}').contains(next));
+            }
+        } else if !character.is_control() && !is_bidi_control(character) {
+            text.push(character);
+        }
+    }
+    text
+}
+
+/// Whether `character` is a left-to-right or right-to-left mark, or a bidirectional embedding, override or isolate.
+fn is_bidi_control(character: char) -> bool {
+    matches!(
+        character,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// The text with a hyphen between a version's digits and its family word written as a space, so `GPT-6.2-Sol` reads
+/// `GPT-6.2 Sol`, as `GPT-6.1 Terra` already does.
+fn normalise_label(text: &str) -> String {
+    let characters: Vec<char> = text.chars().collect();
+    characters
+        .iter()
+        .enumerate()
+        .map(|(index, &character)| {
+            let after_digit = index > 0 && characters[index - 1].is_ascii_digit();
+            let before_word = characters
+                .get(index + 1)
+                .is_some_and(char::is_ascii_alphabetic);
+            if character == '-' && after_digit && before_word {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
 }
 
 /// The label a resolved model id reads as (decision 0166, amendment): the family word title-cased, then the version
@@ -223,13 +278,24 @@ fn declared_label(id: &str, label: &str, listed: &[Listed]) -> String {
         .unwrap_or_else(|| label.to_owned())
 }
 
-/// The levels a listing that replaces the declaration gives its model, when it names any (decision 0166, amendment). A listing
-/// that names none leaves the declared levels as they are.
-fn replacing_levels(id: &str, listed: &[Listed]) -> Option<Vec<String>> {
-    listed
+/// The levels a declared model offers (decision 0166, amendment). A listing that replaces the declaration for the model
+/// names levels, and a start accepts only the declared ones, so only the named levels the declaration accepts for the model
+/// are offered; a listing that names none leaves the declared levels as they are.
+fn offered_levels(id: &str, declared: Option<&[String]>, listed: &[Listed]) -> Option<Vec<String>> {
+    let named = listed
         .iter()
         .find(|item| item.id == id && item.replaces_declared)
-        .and_then(|item| item.efforts.clone())
+        .and_then(|item| item.efforts.as_ref());
+    match named {
+        Some(levels) => Some(
+            levels
+                .iter()
+                .filter(|level| declared.is_none_or(|accepted| accepted.contains(*level)))
+                .cloned()
+                .collect(),
+        ),
+        None => declared.map(<[String]>::to_vec),
+    }
 }
 
 /// The listing row's own label when it is the declared family word and a plain dotted version, such as `Fable 5.2` for
@@ -243,14 +309,12 @@ fn display_version(family: &str, display: &str) -> Option<String> {
         .then(|| display.to_owned())
 }
 
-/// Gives `agent.kinds`' model choices the labels a listing gives them, and the levels of a listing that replaces the
-/// declaration (decision 0166, amendment). Nothing else changes.
+/// Gives `agent.kinds`' model choices the labels a listing gives them, and the levels `offered_levels` gives them
+/// (decision 0166, amendment). Nothing else changes.
 pub fn version_choices(choices: &mut [KindModelChoice], listed: &[Listed]) {
     for choice in choices {
         choice.label = declared_label(&choice.id, &choice.label, listed);
-        if let Some(levels) = replacing_levels(&choice.id, listed) {
-            choice.efforts = Some(levels);
-        }
+        choice.efforts = offered_levels(&choice.id, choice.efforts.as_deref(), listed);
     }
 }
 
@@ -369,9 +433,10 @@ fn featured_rows(models: &[AgentModel], declared: &[ModelChoiceDecl]) -> Vec<usi
 }
 
 /// The declared models and the listed ones the declaration does not name, the featured rows first (decision 0166,
-/// amendment), then the rest in order. A declared model keeps its default. Its levels and label are the listing's where a
-/// listing that replaces the declaration names its id, and otherwise the declaration's, with the label a versioned id gives
-/// (decision 0166, amendment). A listed model is never the default and keeps the vendor's own label.
+/// amendment), then the rest in order. A declared model keeps its default. Its label is the listing's where a listing that
+/// replaces the declaration names its id, and otherwise the declaration's, with the label a versioned id gives; its levels
+/// are those `offered_levels` gives (decision 0166, amendment). A listed model is never the default and keeps the vendor's
+/// own label.
 pub fn merge(declared: &[ModelChoiceDecl], listed: &[Listed]) -> Vec<AgentModel> {
     let mut models: Vec<AgentModel> = declared
         .iter()
@@ -379,12 +444,13 @@ pub fn merge(declared: &[ModelChoiceDecl], listed: &[Listed]) -> Vec<AgentModel>
             id: choice.id.clone(),
             label: declared_label(&choice.id, &choice.label, listed),
             default: choice.default,
-            efforts: replacing_levels(&choice.id, listed).or_else(|| choice.efforts.clone()),
+            efforts: offered_levels(&choice.id, choice.efforts.as_deref(), listed),
             source: ModelSource::Declared,
         })
         .collect();
+    let mut named: HashSet<&str> = declared.iter().map(|choice| choice.id.as_str()).collect();
     for item in listed {
-        if models.iter().all(|model| model.id != item.id) {
+        if named.insert(item.id.as_str()) {
             models.push(AgentModel {
                 id: item.id.clone(),
                 label: item.label.clone(),
@@ -833,6 +899,18 @@ fn spawn_error(error: io::Error) -> ModelListingError {
     listing_error(code, "the vendor CLI could not be started")
 }
 
+/// The error of a listing whose output passed [`LISTING_OUTPUT_LIMIT`]: the output is too large to read, not a vendor CLI that
+/// exited without listing.
+fn too_large() -> ModelListingError {
+    listing_error(
+        ModelListingFailure::Failed,
+        &format!(
+            "the listing is too large: its output is over {} MiB",
+            LISTING_OUTPUT_LIMIT / (1024 * 1024)
+        ),
+    )
+}
+
 fn listing_error(code: ModelListingFailure, message: &str) -> ModelListingError {
     ModelListingError {
         code,
@@ -1130,10 +1208,11 @@ fn run_listing(
             ModelListingFailure::TimedOut,
             "the vendor CLI did not list its models in time",
         )),
-        Some(Some(0)) => Ok(stdout
-            .recv_timeout(OUTPUT_GRACE)
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default()),
+        Some(Some(0)) => match stdout.recv_timeout(OUTPUT_GRACE) {
+            Ok(bytes) if bytes.len() as u64 > LISTING_OUTPUT_LIMIT => Err(too_large()),
+            Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(_) => Ok(String::new()),
+        },
         Some(_) => Err(listing_error(
             ModelListingFailure::Failed,
             "the vendor CLI exited without listing its models",
@@ -1141,13 +1220,23 @@ fn run_listing(
     }
 }
 
-/// Reads a stream to its end, or to [`LISTING_OUTPUT_LIMIT`], on a thread of its own. The bytes arrive on the channel.
+/// Reads a stream to its end on a thread of its own, keeping at most one byte past [`LISTING_OUTPUT_LIMIT`]: an output longer
+/// than the limit is then seen as too large. The stream is drained either way, so the vendor CLI never blocks on a full pipe.
+/// The bytes arrive on the channel.
 fn read_capped<R: Read + Send + 'static>(stream: Option<R>) -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        if let Some(stream) = stream {
-            let _ = stream.take(LISTING_OUTPUT_LIMIT).read_to_end(&mut bytes);
+        if let Some(mut stream) = stream {
+            let keep = usize::try_from(LISTING_OUTPUT_LIMIT + 1).unwrap_or(usize::MAX);
+            let mut chunk = [0_u8; 8192];
+            while let Ok(read) = stream.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                let room = keep.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&chunk[..read.min(room)]);
+            }
         }
         let _ = sender.send(bytes);
     });
@@ -1557,7 +1646,11 @@ mod tests {
             id: "gpt-6.2-sol".to_owned(),
             label: "GPT-6.2 Sol".to_owned(),
             default: false,
-            efforts: Some(vec!["minimal".to_owned(), "ultra".to_owned()]),
+            efforts: Some(vec![
+                "low".to_owned(),
+                "high".to_owned(),
+                "ultra".to_owned(),
+            ]),
             fast: false,
         }];
         let listed = vec![Listed {
@@ -1611,6 +1704,56 @@ mod tests {
         let models = merge(&declared, &other);
         assert_eq!(models[0].label, "Sonnet");
         assert_eq!(models[0].efforts, declared_levels);
+    }
+
+    #[test]
+    fn a_listed_level_the_declaration_does_not_accept_for_the_model_is_not_offered() {
+        let declared = [choice(
+            "gpt-6-luna",
+            "GPT-6 Luna",
+            false,
+            Some(&["low", "medium", "high", "xhigh", "max"]),
+        )];
+        let listed = vec![Listed {
+            id: "gpt-6-luna".to_owned(),
+            label: "GPT-6 Luna".to_owned(),
+            efforts: Some(vec!["low".to_owned(), "ultra".to_owned()]),
+            resolved: None,
+            replaces_declared: true,
+        }];
+        let models = merge(&declared, &listed);
+        assert_eq!(
+            models[0].efforts,
+            Some(vec!["low".to_owned()]),
+            "ultra is not offered for luna: a start would refuse it"
+        );
+        let mut choices = vec![KindModelChoice {
+            id: "gpt-6-luna".to_owned(),
+            label: "GPT-6 Luna".to_owned(),
+            default: false,
+            efforts: Some(vec!["low".to_owned(), "max".to_owned()]),
+            fast: false,
+        }];
+        version_choices(&mut choices, &listed);
+        assert_eq!(choices[0].efforts, Some(vec!["low".to_owned()]));
+    }
+
+    #[test]
+    fn a_listed_label_is_printable_and_reads_in_one_form() {
+        assert_eq!(clean_label("GPT-6.2-Sol", "gpt-6.2-sol"), "GPT-6.2 Sol");
+        assert_eq!(clean_label("GPT-6-Astra", "gpt-6-astra"), "GPT-6 Astra");
+        assert_eq!(
+            clean_label("GPT-6.1 Terra", "gpt-6.1-terra"),
+            "GPT-6.1 Terra"
+        );
+        assert_eq!(
+            clean_label("GPT-6.2-Sol\u{1b}[31m \u{202e}X\u{7}", "gpt-6.2-sol"),
+            "GPT-6.2 Sol X",
+            "escape sequences, bidi overrides and control characters are removed"
+        );
+        let long = "x".repeat(200);
+        assert_eq!(clean_label(&long, "id").chars().count(), MAX_LABEL_CHARS);
+        assert_eq!(clean_label("\u{1b}[0m\u{7}", "gpt-6-luna"), "gpt-6-luna");
     }
 
     #[test]
