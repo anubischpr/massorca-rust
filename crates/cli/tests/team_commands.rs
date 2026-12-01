@@ -111,7 +111,16 @@ fn bots_and_projects_are_added_and_their_refusals_exit_with_code_one() {
     let text = sandbox
         .run("default", &["team", "board", "alpha"])
         .success();
-    assert!(stdout_text(&text).starts_with("Open (0)"));
+    let shown = stdout_text(&text);
+    assert_eq!(
+        shown.lines().collect::<Vec<_>>(),
+        [
+            "To do (0)",
+            "Running (0)",
+            "Waiting for you (0)",
+            "Done (0)"
+        ]
+    );
 
     sandbox
         .run("default", &["team", "bot", "rm", "alpha", "mara"])
