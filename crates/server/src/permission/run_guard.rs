@@ -8,7 +8,7 @@ use massorca_core_store::Store;
 use massorca_protocol::{ErrorBody, codes};
 use serde_json::Value;
 
-use super::board_place::{board_place, team_project_place};
+use super::board_place::{board_place, run_own_team, team_id_of, team_project_place};
 use super::{Permission, Principal, require_run_scope};
 use crate::context::AppState;
 
@@ -591,9 +591,14 @@ pub(crate) async fn guard_run(
         params.clone(),
     );
     tokio::task::spawn_blocking(move || {
-        guard_with(&principal, &method, permission, &params, |place| {
-            locate(&state, place)
-        })
+        guard_with_member(
+            &principal,
+            &method,
+            permission,
+            &params,
+            |place| locate(&state, place),
+            |place| own_team_place(&state.store, &principal, place),
+        )
     })
     .await
     .unwrap_or_else(|_| {
@@ -604,14 +609,54 @@ pub(crate) async fn guard_run(
     })
 }
 
-/// [`guard_run`] with the places found by `locate`. For a scoped method a run's request must name a place, every place
-/// it names must resolve, and each must lie in its scope; a write into a terminal must reach an agent run's terminal.
+/// Board reads a run may make of its own team's tasks and team projects wherever they run (decision 0191, S1): reads
+/// match what it may already change.
+const MEMBER_READS: &[&str] = &["task.list", "task.show", "team.board", "team.project_show"];
+
+/// The team a Board place belongs to: a task's team, or the team of a team project a Board read names; `None` when it
+/// does not resolve.
+fn board_team(store: &Store, place: &Place) -> Option<String> {
+    match place {
+        Place::Task(id) => Some(store.get_task(id).ok()??.team_id),
+        Place::TeamProject { team, project } => {
+            team_project_place(store, team, project).ok()??;
+            team_id_of(store, team).ok()?
+        }
+        _ => None,
+    }
+}
+
+/// Whether `place` belongs to the team of the Board task whose session the run is (S1), by the Board write rule's
+/// membership lookup ([`run_own_team`]). Never another team's.
+fn own_team_place(store: &Store, principal: &Principal, place: &Place) -> bool {
+    let (Some(run), Some(team)) = (principal.run(), board_team(store, place)) else {
+        return false;
+    };
+    run_own_team(store, run).ok().flatten().as_deref() == Some(team.as_str())
+}
+
+/// [`guard_run`] with the places found by `locate`, and no Board membership.
+#[cfg(test)]
 fn guard_with(
     principal: &Principal,
     method: &str,
     permission: Permission,
     params: &Value,
     locate: impl Fn(&Place) -> Option<Located>,
+) -> Result<(), ErrorBody> {
+    guard_with_member(principal, method, permission, params, locate, |_| false)
+}
+
+/// [`guard_run`] with the places found by `locate`. For a scoped method a run's request must name a place, every place
+/// it names must resolve, and each must lie in its scope; a write into a terminal must reach an agent run's terminal. A
+/// Board read ([`MEMBER_READS`]) of a place `own_team` says is the run's own team passes wherever it runs (S1).
+fn guard_with_member(
+    principal: &Principal,
+    method: &str,
+    permission: Permission,
+    params: &Value,
+    locate: impl Fn(&Place) -> Option<Located>,
+    own_team: impl Fn(&Place) -> bool,
 ) -> Result<(), ErrorBody> {
     let Some(run) = principal.run() else {
         return Ok(());
@@ -630,6 +675,9 @@ fn guard_with(
         return Err(no_place(run, method));
     }
     for place in &places {
+        if MEMBER_READS.contains(&method) && own_team(place) {
+            continue;
+        }
         let Some(located) = locate(place) else {
             return Err(no_place(run, method));
         };

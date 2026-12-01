@@ -1,5 +1,6 @@
 //! `team.project_list`, `team.project_add`, `team.project_update` and `team.project_rm` (capability `teams/1`, decision 0072).
 
+use massorca_core_agents::Agents;
 use massorca_core_store::{Store, TeamProjectRow, TeamRow, new_id, now_ms};
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::methods::events::{TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED};
@@ -62,26 +63,55 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 
 async fn list(ctx: RequestCtx, params: TeamRef) -> Result<TeamProjectList, ErrorBody> {
     let workspaces = shared(&ctx);
-    blocking(&ctx, move |store, _agents| {
-        let team = selectors::team(store, &params.team)?;
-        let rows = store.list_team_projects(&team.id).map_err(store_error)?;
-        let linked = workspace_projects(&workspaces)?;
-        Ok(TeamProjectList {
-            projects: rows.iter().map(|row| project_view(row, &linked)).collect(),
-        })
+    blocking(&ctx, move |store, agents| {
+        list_projects(store, agents, &workspaces, &params)
     })
     .await
+}
+
+/// `team.project_list` for the caller of `agents`: an agent run sees its own team's projects and those whose place is
+/// in its scope (decision 0191, G-d), as the run guard reads `team.project_show`.
+pub(super) fn list_projects(
+    store: &Store,
+    agents: &Agents,
+    workspaces: &Workspaces,
+    params: &TeamRef,
+) -> Result<TeamProjectList, ErrorBody> {
+    let team = selectors::team(store, &params.team)?;
+    let rows = store.list_team_projects(&team.id).map_err(store_error)?;
+    let rows = super::run_lists::team_projects_in_scope(store, agents, rows)?;
+    let linked = workspace_projects(workspaces)?;
+    Ok(TeamProjectList {
+        projects: rows
+            .iter()
+            .map(|row| project_for_caller(agents, row, &linked))
+            .collect(),
+    })
 }
 
 /// `team.project_show`: one project of a team, by id or exact name. Reads need no Workspaces.
 async fn show(ctx: RequestCtx, params: TeamProjectShowParams) -> Result<TeamProject, ErrorBody> {
     let workspaces = shared(&ctx);
-    blocking(&ctx, move |store, _agents| {
-        let team = selectors::team(store, &params.team)?;
-        let row = selectors::team_project(store, &team, &params.project)?;
-        Ok(project_view(&row, &workspace_projects(&workspaces)?))
+    blocking(&ctx, move |store, agents| {
+        show_project(store, agents, &workspaces, &params)
     })
     .await
+}
+
+/// `team.project_show` for the caller of `agents`; a run sees no details of a linked project outside its scope (S4).
+pub(super) fn show_project(
+    store: &Store,
+    agents: &Agents,
+    workspaces: &Workspaces,
+    params: &TeamProjectShowParams,
+) -> Result<TeamProject, ErrorBody> {
+    let team = selectors::team(store, &params.team)?;
+    let row = selectors::team_project(store, &team, &params.project)?;
+    Ok(project_for_caller(
+        agents,
+        &row,
+        &workspace_projects(workspaces)?,
+    ))
 }
 
 async fn add(ctx: RequestCtx, params: TeamProjectAddParams) -> Result<TeamProject, ErrorBody> {
@@ -115,8 +145,8 @@ async fn remove(
     params: TeamProjectRemoveParams,
 ) -> Result<TeamProject, ErrorBody> {
     let workspaces = shared(&ctx);
-    let (project, tasks) = blocking(&ctx, move |store, _agents| {
-        remove_project(store, &workspaces, params)
+    let (project, tasks) = blocking(&ctx, move |store, agents| {
+        remove_project(store, agents, &workspaces, params)
     })
     .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &project.team_id);
@@ -211,8 +241,10 @@ pub(super) fn update_project(
     Ok(project_view(&row, &workspace_projects(workspaces)?))
 }
 
-fn remove_project(
+/// `team.project_rm` for the caller of `agents`; the view it returns is the one `team.project_show` gives that caller.
+pub(super) fn remove_project(
     store: &Store,
+    agents: &Agents,
     workspaces: &Workspaces,
     params: TeamProjectRemoveParams,
 ) -> Result<(TeamProject, Vec<String>), ErrorBody> {
@@ -227,7 +259,7 @@ fn remove_project(
         ));
     }
     let tasks = linked.into_iter().map(|task| task.id).collect();
-    Ok((project_view(&row, &linked_projects), tasks))
+    Ok((project_for_caller(agents, &row, &linked_projects), tasks))
 }
 
 /// The stored name of a recorded code source. Only a team with Workspaces on records one; clearing needs none.
@@ -314,6 +346,24 @@ fn one_code_source(linked: Option<&str>, code_source: Option<&str>) -> Result<()
 
 fn workspace_projects(workspaces: &Workspaces) -> Result<Vec<WorkspaceProject>, ErrorBody> {
     Ok(workspaces.list_projects()?)
+}
+
+/// The wire view of a project as the caller of `agents` may read it (decision 0191, S4): a run reads its own team's
+/// projects wherever they are linked, so for a linked project outside its scope that project's name and kind are left
+/// empty. Its id stays, as on the team project row, and so does the team project's own code source.
+fn project_for_caller(
+    agents: &Agents,
+    row: &TeamProjectRow,
+    linked: &[WorkspaceProject],
+) -> TeamProject {
+    let mut view = project_view(row, linked);
+    if let Some(source) = row.source_project_id.as_deref()
+        && !super::run_lists::linked_project_readable(agents, source)
+    {
+        view.source_project_name = None;
+        view.source_kind = None;
+    }
+    view
 }
 
 /// The wire view of a project. Its linked project's name and kind come from `linked` while that project exists.

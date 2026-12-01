@@ -61,7 +61,7 @@ impl Column {
     /// The column's title on the Board.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Open => "Open",
+            Self::Open => "To do",
             Self::Running => "Running",
             Self::Waiting => "Waiting for you",
             Self::Done => "Done",
@@ -207,4 +207,21 @@ pub struct Task {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Column;
+
+    #[test]
+    fn the_board_columns_keep_their_ids_and_take_the_owner_labels() {
+        assert_eq!(
+            serde_json::to_string(&Column::ALL).unwrap(),
+            r#"["open","running","waiting","done"]"#
+        );
+        assert_eq!(
+            Column::ALL.map(Column::label),
+            ["To do", "Running", "Waiting for you", "Done"]
+        );
+    }
 }
