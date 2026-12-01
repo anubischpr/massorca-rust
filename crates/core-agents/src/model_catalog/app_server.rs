@@ -299,7 +299,10 @@ mod tests {
     }
 
     /// The stdout of a run whose `model/list` reply lists `data`: a notification, the `initialize` reply, the list reply.
+    /// The app-server's output for a reply with `data`: the reply is one line, as on the wire, whatever the layout of
+    /// the test's text.
     fn listing_text(data: &str) -> String {
+        let data = data.lines().map(str::trim).collect::<String>();
         format!(
             "{}\n{INITIALIZE_REPLY}\n{{\"id\":2,\"result\":{{\"data\":[{data}],\"nextCursor\":null}}}}\n",
             r#"{"method":"configWarning","params":{}}"#
