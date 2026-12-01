@@ -33,6 +33,10 @@ pub const WORKSPACE_STARTUP_AGENT: &str = "workspace-startup-agent/1";
 pub const WORKSPACE_IN_PLACE: &str = "workspace-in-place/1";
 /// `workspace.stop_runs`: stopping every agent run and terminal of a workspace while the workspace stays.
 pub const WORKSPACE_STOP_RUNS: &str = "workspace-stop-runs/1";
+/// `workspace.archive`, `workspace.unarchive` and `include_archived` on `workspace.list` (decision 0187).
+pub const WORKSPACE_ARCHIVE: &str = "workspace-archive/1";
+/// `workspace.pin` and `workspace.unpin` (decision 0187): a pin is stored, and no listing is ordered by it.
+pub const WORKSPACE_PIN: &str = "workspace-pin/1";
 pub const EVENTS: &str = "events/1";
 pub const CONFIG: &str = "config/1";
 /// Paired devices and pairing offers (decision 0041).

@@ -57,7 +57,8 @@ pub fn status_of(account: &AccountUsage) -> UsageStatus {
         },
         // A signed-out account is never read, so it shows as signed out, not as unavailable.
         UsageState::SignedOut => UsageStatus::SignedOut,
-        UsageState::Unknown => UsageStatus::Unavailable,
+        // Drawn as an older client would until the refreshing look (A114) lands in the desktop.
+        UsageState::Refreshing | UsageState::Unknown => UsageStatus::Unavailable,
     }
 }
 

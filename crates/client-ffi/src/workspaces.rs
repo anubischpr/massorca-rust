@@ -49,7 +49,10 @@ impl Host {
         let name = self.name.clone();
         run_on(&self.runtime, async move {
             let list = client
-                .workspace_list(&WorkspaceListParams { project })
+                .workspace_list(&WorkspaceListParams {
+                    project,
+                    include_archived: false,
+                })
                 .await
                 .map_err(|error| FfiError::from_client(error, &name))?;
             Ok(list
