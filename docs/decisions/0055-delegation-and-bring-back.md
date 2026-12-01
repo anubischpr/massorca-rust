@@ -76,3 +76,9 @@ worktree at once; parallel children always get their own worktree.
   M3 demo and the tests drive them without any UI.
 - Routing by usage or a classifier (AUTO-20) is not built; the caller picks
   the kind.
+- *Amended 2026-11-30:* `agent.delegate` takes the child's `model`, `effort` and `fast`, with the meaning and the
+  checks of `agent.start`. The child's kind checks them before the child's workspace exists, so a refused value
+  (`request.invalid_params`, `agent.option_unsupported`) creates no child. The fields are additive and optional
+  (decision 0002). A host without capability `agent-delegate-options/1` would ignore them and start the child with
+  defaults, so a client refuses a call that names one when the service does not offer the capability, as it refuses
+  `agent.fork` without `agent-fork/1` (decision 0168). `agent delegate` takes them as `--model`, `--effort` and `--fast`.

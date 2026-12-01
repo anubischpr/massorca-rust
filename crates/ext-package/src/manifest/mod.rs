@@ -8,6 +8,7 @@ pub mod contributes;
 pub mod data;
 pub mod listing;
 pub mod logic;
+mod min_host;
 mod references;
 pub mod settings;
 pub mod views;
@@ -18,6 +19,7 @@ use std::fmt;
 use semver::{Version, VersionReq};
 use serde::Deserialize;
 
+pub use min_host::{check_min_host, host_version};
 pub use references::check_files_present;
 
 use crate::display_chars;
@@ -110,8 +112,10 @@ pub enum Surface {
     Android,
 }
 
-/// Parses manifest bytes. Only the JSON shape is checked here, see [`validate`] for the rules.
+/// Parses manifest bytes. A package this build does not meet is refused first; otherwise only the JSON shape is checked
+/// here, see [`validate`] for the rules.
 pub fn parse(bytes: &[u8]) -> Result<Manifest, Error> {
+    check_min_host(bytes, &host_version())?;
     let mut de = serde_json::Deserializer::from_slice(bytes);
     let manifest = serde_path_to_error::deserialize::<_, Manifest>(&mut de).map_err(shape_error)?;
     de.end()

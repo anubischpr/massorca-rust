@@ -30,7 +30,7 @@ use crate::target::Target;
 pub const TERMINAL_ENV: &str = "MASSORCA_TERMINAL_ID";
 
 /// What the retired coordinator commands print instead of acting.
-pub const RETIRED_MESSAGE: &str = "this command is retired and does nothing; load the current orchestration skill and drive the run with `massorca orchestration run-create`, `task-create` and `task-update`";
+pub const RETIRED_MESSAGE: &str = "this command is retired and does nothing; the orchestration skill is now the section Starting a child session of the massorca skill: load it and drive the run with `massorca orchestration run-create`, `task-create` and `task-update`";
 
 #[derive(Debug, Subcommand)]
 pub enum OrchestrationCommand {
@@ -538,6 +538,21 @@ mod tests {
             mutation.data.is_none(),
             "nothing was sent, so there is nothing to recover"
         );
+    }
+
+    #[test]
+    fn the_retired_message_points_to_the_child_session_section_of_the_massorca_skill() {
+        assert!(
+            RETIRED_MESSAGE.contains("section Starting a child session of the massorca skill"),
+            "{RETIRED_MESSAGE}"
+        );
+        assert!(
+            !RETIRED_MESSAGE.contains("load the current orchestration skill"),
+            "{RETIRED_MESSAGE}"
+        );
+        for command in ["run-create", "task-create", "task-update"] {
+            assert!(RETIRED_MESSAGE.contains(command), "{command}");
+        }
     }
 
     #[test]

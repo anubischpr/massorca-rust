@@ -187,6 +187,28 @@ fn a_run_cannot_redirect_its_home_but_a_harmless_variable_reaches_its_child() {
     assert_eq!(error["code"], "request.invalid_params", "{error}");
     assert!(message_of(&error).contains("HOME"), "{error}");
 
+    // A name the kind does not list is refused, and the refusal names the one it does (G-h).
+    let error = run_refused(
+        &sandbox,
+        &run,
+        &[
+            "agent",
+            "start",
+            KIND,
+            "--workspace",
+            "lead",
+            "--read-only",
+            "--env",
+            "OTHER_FLAG=on",
+        ],
+    );
+    assert_eq!(error["code"], "request.invalid_params", "{error}");
+    let message = message_of(&error);
+    assert!(
+        message.contains("OTHER_FLAG") && message.contains("MY_FLAG"),
+        "{message}"
+    );
+
     let child = run_ok(
         &sandbox,
         &run,

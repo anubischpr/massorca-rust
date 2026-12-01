@@ -3,6 +3,7 @@
 mod agents;
 mod builtin_refresh;
 mod busy;
+mod catalogue_audit;
 mod contributions;
 mod fakes;
 mod first_party;
@@ -12,6 +13,7 @@ mod install;
 mod item;
 mod kind_packages;
 mod logos;
+mod min_host;
 mod program_reinstall;
 mod program_reinstall_refusals;
 mod program_update;

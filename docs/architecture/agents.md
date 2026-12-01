@@ -148,6 +148,13 @@ directory that does not exist has no kinds.
   resumed run's output that means the CLI found none; both need `resume` (decision 0160).
 - `strip_inherited_env`: variable names, each once, that no run of the kind and none of its
   account commands may inherit from the service (decision 0160).
+- `run_env`: optional, variable names, each once, that an agent run may set in its own start's
+  `env` for this kind (decision 0191, G-h). It is an allowlist: absent or empty means a run sets
+  none, and the owner's start is unchanged. A name on the run floor, a `MASSORCA_` or `XDG_`
+  name, a home, credential, endpoint or config variable, or one the kind itself declares, makes
+  the declaration invalid. For package authors: `KindDecl` refuses unknown fields, so a kind that
+  declares `run_env` is invalid on a host older than this change. Open item: package manifests need
+  a minimum-host field before the Marketplace carries kinds that use a new field.
 - `instructions`: optional, `{ "args": [...] }` with `{text}` exactly once and no other
   placeholder (decision 0161). `supported_when: { args, contains }` declares a support probe:
   the kind's program run with `args`, without an account home and with the names an account
@@ -158,7 +165,14 @@ directory that does not exist has no kinds.
   arguments, after the hook arguments and before the session ref, the caller's arguments and
   the prompt, on a first run and on a resume, while `agents.delegation_depth` leaves room for
   a child below its session. The built-in `claude` declares `["--append-system-prompt",
-  "{text}"]` with the probe `--help` containing `--append-system-prompt`; the other built-in kinds declare none and get no text.
+  "{text}"]` with the probe `--help` containing `--append-system-prompt`, and so does the built-in
+  `gentle-shell` (decision 0192); on a resume its flag comes before the `--` its resume
+  arguments start with. `codex` and `antigravity` declare none and get no text: Codex takes
+  instructions only through its app-server, and Antigravity only from an `AGENTS.md` file, and
+  the channel carries launch arguments only.
+  The text says `massorca` is on the run's `PATH`, names `massorca agent-context` and the
+  massorca skill, and for a child session points at the skill's section "Starting a child
+  session" instead of describing `agent delegate`'s options.
 - `status.mechanism`: `claude-settings` | `codex-notify` | `env-command` |
   `none`. `events` values: `working`, `waiting`, `idle`, `done` (outcome
   `success`), `done:<outcome>`, `ignore`.
@@ -166,6 +180,11 @@ directory that does not exist has no kinds.
   names (no separator, `..`, drive or absolute path). Every declared file is required by
   import unless `optional` lists it (decision 0097). `state` declares how the CLI's own state
   file is built and repaired (decision 0099).
+- `sign_in` (top level, decision 0056 amendment of 2026-12-01): `accounts`, `own`, `host` or
+  `accounts_planned`. `accounts` needs `credentials.files`; `own`, `host` and `accounts_planned`
+  are refused beside `accounts.login`. Absent means `accounts` when the kind has credential files,
+  else no value. It reaches `agent.kinds` as `credentials.sign_in`; a client treats `unknown` like
+  `own`.
 - `permission_modes` and `default_permission_mode` (decision 0083): optional together. Each
   mode has the vendor's `id` and `label`, `args` that select it at launch (placed after the
   kind's own `args`), an optional deterministic `live_switch` typed into a running session,
@@ -175,6 +194,9 @@ directory that does not exist has no kinds.
   start another mode in without failing. `default_permission_mode` names the mode the vendor
   CLI starts in by itself; it is informational, may differ by CLI version, and is never shown
   as a session's mode. The built-in modes and their sources are in decision 0083.
+- `ready_screen` (decision 0083, amended), optional: the text the run's terminal shows once the agent waits for input. A
+  mode with only a live switch in a kind with no idle state is typed once it shows, and its `live_switch.confirm` line is
+  awaited; a run whose screen starts working, or whose line never shows, stops that switch with a note and is not retried.
 - `launch_values` (decision 0164), optional: the vendor's spellings of the mode's launch value, in preference order.
   `args` then holds `{value}` exactly once, right after its flag. At launch the first spelling the CLI's `--help` lists
   for that flag is passed, and the first spelling when the help lists none or cannot be read. The help is the
@@ -220,15 +242,19 @@ directory that does not exist has no kinds.
 ## Model catalog (decision 0166)
 
 `agent.models { kind, account?, refresh? }` (capability `agent-models/1`) lists the models a kind's picker offers for an
-account. It merges the kind's declared `model.choices` (`source: declared`, first, in declared order, never dropped)
-with the models the kind's vendor CLI lists for the account (`source: discovered`, after them, never the default). It
+account. It merges the kind's declared `model.choices` (`source: declared`, never dropped, with the featured rows first: the newest model of each declared family, decision 0166, amendment)
+with the models the kind's vendor CLI lists for the account (`source: discovered`, in listed order after the featured rows, never the default). A declared model that the codex listing names takes the listing's label and the levels it names that the declaration accepts (decision 0166,
+amendment). It
 returns `fetched_at_ms` when a listing succeeded, and `error` (`cli_missing`, `not_signed_in`, `timed_out`, `failed` or
 `no_models`) when the latest listing failed. The declared models come back either way.
 
 - Declaration: `model.discover` holds `args` (after the kind's program), an optional `stdin` written then closed, and a
   `format`. `lines` reads `id<TAB>label` per line (`agy models`); `claude-control` reads the stream-json
   `control_response` to the `list_models` request that a `-p` run takes on stdin. Built-in discovery is declared by
-  `antigravity` and `claude`. Codex (an app-server JSON-RPC session) and Gentle Shell (no model option) do not list.
+  `antigravity`, `claude` and `codex`. `codex-app-server` (decision 0166, amendment) runs `app-server`, sends the chat
+  client's handshake one reply at a time, reads each `model/list` page (following `nextCursor` for at most ten pages), and
+  declares no `stdin`. Gentle Shell (no model
+  option) does not list.
 - Run: the program resolves as a start resolves it. The account home is set in `credentials.home_env`, the names a
   check strips and the run identity names are removed, and the process is started with `massorca_process::command`.
   It runs under a 15 second limit (`MASSORCA_MODEL_LISTING_TIMEOUT_MS` for tests), its stdout is read to 8 MiB, and its
@@ -290,6 +316,21 @@ the local logs (0154 and 0176, amendments of 2026-11-29).
 - Secret: `Credential::token()` and `account_id()` are `Secret`s: zeroed on drop, `Debug` is `[redacted]`, no
   `Display`, `Serialize` or `Clone`; never logged, never in argv, a child's environment or a protocol type.
 
+## Usual key access (decision 0176, amendment for Gentle Shell)
+
+`Agents::with_usual_key(kind, url, source, |checked, key| ...)` (`usual_key.rs`) checks `url` first, then lends the API
+key a built-in agent keeps in the person's usual home, as a `UsualKey` (`Secret` plus `Fingerprint`). Its one caller is
+the server's Gentle Shell usage reader (`features/usage/nan_api.rs`, decision 0158).
+
+- Table: code only (`USUAL_KEYS`). `gentle-shell`: `<agent home>/auth.json`, entry `nan` (`type` absent or
+  `api_key`), field `key`; agent home `PI_CODING_AGENT_DIR`, else `<user home>/.gentle-shell/agent`; fallback
+  `NAN_API_KEY`. Origin `https://cloud-api.nan.builders` in `vendor_endpoint`'s table.
+- A usable key is trimmed, non-empty, without CR or LF, and does not start with `!` (a shell command to the agent,
+  never run). The file is read only, at lend time, with `credentials::read_exact_capped`; never written, logged or
+  stored.
+- `KeySource` injects the environment and the user home; `KeySource::process()` is empty in a build with test hooks.
+- `Agents::kind_enabled(kind)`: the kind is declared, valid and its package enabled; the reader's row needs it.
+
 ## Session record (`AgentSession`)
 
 | Field | Meaning |
@@ -324,7 +365,7 @@ Capability `agents/1`, and `agent-modes/1` for permission modes (decision 0083).
 
 | Method | Permission | Params | Result |
 |---|---|---|---|
-| `agent.kinds` | read | — | `{ kinds: [{ id, name, icon, owner, installed (deprecated: = detected), detected, package: { state, id?, version? }, program_path?, resumable, status_mechanism, credentials: { supported, imported }, problems, permission_modes?: [{ id, label, description?, bypass, live_switch, may_fall_back, icon?, tone?, selectable? }], default_permission_mode?, model?: { choices?: [{ id, label, default?, efforts?, fast? }] }, effort?: { levels?: [{ id, label }], default? }, fast?: { supported, reason? } }] }` |
+| `agent.kinds` | read | — | `{ kinds: [{ id, name, icon, owner, installed (deprecated: = detected), detected, package: { state, id?, version? }, program_path?, resumable, status_mechanism, credentials: { supported, imported, sign_in? }, problems, permission_modes?: [{ id, label, description?, bypass, live_switch, may_fall_back, icon?, tone?, selectable? }], default_permission_mode?, model?: { choices?: [{ id, label, default?, efforts?, fast? }] }, effort?: { levels?: [{ id, label }], default? }, fast?: { supported, reason? } }] }` |
 | `agent.start` | workspace, or none for a session with no project | `workspace?`, `kind`, `prompt?`, `args?`, `env?`, `read_only?`, `title?`, `cols?`, `rows?`, `request_id?`, `permission_mode?`, `model?`, `effort?`, `fast?`, `account?` | `AgentSession`. An absent `workspace` needs capability `agent-no-project/1`; `model` and `effort` need `agent-options/1`; `fast` needs `agent-fast/1` (decision 0165); `account` needs `workspace-startup-agent/1` (decision 0175). The client refuses each before sending when the service does not offer it. |
 | `agent.list` | read | `workspace?`, `include_archived?` | `{ sessions }`, newest first; archived sessions only with `include_archived` (capability `agent-archive/1`) |
 | `agent.show` | read | `session` | `AgentSession` |
@@ -343,7 +384,7 @@ Capability `agents/1`, and `agent-modes/1` for permission modes (decision 0083).
 | `agent.set_options` | workspace | `session`, `model?`, `effort?`, `fast?` (at least one) | `{ applied: { model?, effort?, fast? }, session: AgentSession }`, each named option `live` or `next_resume` and left out when it already has the value asked for (capability `agent-options-live/1`, decision 0171) |
 | `agent.hook` | workspace | `session`, `token`, `event`, `payload?` | `null` |
 | `agent.watch` | read | `workspace?`, `session?` | stream: `snapshot { sessions }`, then `changed { session }` |
-| `agent.delegate` | workspace | `parent`, `prompt`, `kind?`, `name?`, `title?` (default: the first line of `prompt`, at most 80 characters), `read_only?`, `same_workspace?` (a writing child in the parent's own worktree; not with `name`, decision 0170), `token?`, `request_id?`, `permission_mode?` (the vendor's default when absent, never the parent's) | `AgentSession` (the child), plus `note?` |
+| `agent.delegate` | workspace | `parent`, `prompt`, `kind?`, `name?`, `title?` (default: the first line of `prompt`, at most 80 characters), `read_only?`, `same_workspace?` (a writing child in the parent's own worktree; not with `name`, decision 0170), `token?`, `request_id?`, `permission_mode?` (the vendor's default when absent, never the parent's), `model?`, `effort?`, `fast?` (checked against the child's kind as `agent.start` checks them; capability `agent-delegate-options/1`, decision 0055) | `AgentSession` (the child), plus `note?` |
 | `agent.tree` | read | `session` | `{ root: AgentSession, children: [AgentSession] }` |
 | `agent.bring_back` | workspace | `child`, `merge?` (default true), `prompt?` (default true), `token?` | `{ child, merged, merge_commit?, prompt_delivered, note? }` |
 | `agent.credentials.import` | workspace | `kind`, `from`, `replace?` | `{ kind, home, files: [{ name, bytes }] }` |
@@ -1477,8 +1518,17 @@ A kind may declare how its CLI refreshes an expired sign-in for usage:
 - Refused before anything starts: a kind without `usage_refresh` or `credentials`, a program that cannot run, an
   unknown account, an unusable home, and an account that is signing in, decided, being removed, already refreshing or
   used by a live run (`agent.busy`). While it runs the account is marked refreshing in the busy set (`RefreshMark`,
-  dropped on every path out): removal, sign-in again, a decision and a session launch on it are refused with
-  `agent.busy` until it ends, at most `timeout_ms` later.
+  dropped on every path out): removal, sign-in again and a decision on it are refused with `agent.busy` until it ends,
+  at most `timeout_ms` later.
+- A session launch always wins (`Agents::resolve_home_waiting`): holding neither the homes gate nor the busy lock, it
+  waits for the refresh to end, and then starts with the rotated credential; 0.5 s before the refresh's own deadline it
+  asks it to stop, waits at most 5 s for its CLI tree to be killed and its mark dropped, and starts. A refresh a launch
+  stopped ends `Stopped`, which usage reads as `refreshing`, keeping the refused token but counting no run: the
+  launched session refreshes the credential, and usage reads again on its next cycle. While a launch waits it is
+  counted in the busy set (`launching`), so no new refresh starts before its run is registered and one wait is enough:
+  a launch waits at most the refresh's bound and 5 s.
+- A terminal run whose CLI never showed its prompt ends `PromptNotFound`, which usage reports as an `error` whose text
+  says so; a run that was handed `/usage` and did not rotate the token is the vendor's refusal, read as `signed_out`.
 - Besides the credential, the run may write the CLI's own state in the account home, as any start of it does: Claude
   Code's `.claude.json` (start counters, the trusted folder), its history and project folders.
 - `Agents::account_in_live_session(account)` is the live runs' own test, the one a removal refuses on.

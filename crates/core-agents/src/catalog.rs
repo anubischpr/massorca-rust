@@ -13,6 +13,7 @@ use crate::credentials;
 use crate::kind::{EffortDecl, KindDecl, ModelDecl, PermissionModeDecl, StatusMechanism};
 use crate::packages::{BuiltInPackages, FIRST_PARTY_PREFIX, KindPackages, PackageKind};
 use crate::paths;
+use crate::provided_env::run_env_problems;
 use crate::resolve::{SearchEnv, resolve_first};
 
 /// Owner of the kinds first-party packages (`massorca.*`) provide.
@@ -147,6 +148,7 @@ fn package_entry(kind: PackageKind, earlier: &[CatalogEntry]) -> CatalogEntry {
     match parsed {
         Ok(decl) => {
             entry.problems = decl.problems();
+            entry.problems.extend(run_env_problems(&decl));
             if decl.id != kind.kind_id {
                 entry.problems.push(format!(
                     "package {} declares kind {:?} as {:?}",
@@ -215,6 +217,7 @@ fn load_file(file: &Path, earlier: &[CatalogEntry]) -> CatalogEntry {
         }
     };
     let mut problems = decl.problems();
+    problems.extend(run_env_problems(&decl));
     if let Some(taken) = earlier.iter().find(|entry| entry.id == decl.id) {
         problems.push(if taken.owner == OWNER_CORE {
             format!("id {:?} is a built-in kind and cannot be replaced", decl.id)
@@ -276,6 +279,7 @@ fn view(
             credentials: KindCredentials {
                 supported: false,
                 imported,
+                sign_in: None,
             },
             problems: entry.problems.clone(),
             permission_modes: Vec::new(),
@@ -305,6 +309,7 @@ fn view(
     );
     let timed_out = probed.as_ref().is_some_and(|(_, timed_out)| *timed_out);
     let chat = probed.map(|(chat, _)| chat);
+    let supported = decl.credentials_supported();
     let kind = AgentKind {
         id: entry.id.clone(),
         name: decl.name.clone(),
@@ -317,8 +322,10 @@ fn view(
         resumable: decl.resumable(),
         status_mechanism: mechanism_of(decl.status.mechanism),
         credentials: KindCredentials {
-            supported: decl.credentials_supported(),
+            supported,
             imported,
+            // The declared value, else `accounts` for a kind with credential files (decision 0056, amendment of 2026-12-01).
+            sign_in: decl.sign_in.or(supported.then_some(wire::SignIn::Accounts)),
         },
         problems: entry.problems.clone(),
         permission_modes: decl.permission_modes.iter().map(mode_view).collect(),
@@ -441,6 +448,68 @@ mod tests {
                 "{}: {:?}",
                 kind.id,
                 kind.problems()
+            );
+        }
+    }
+
+    /// A kind's `run_env` may never list a name on the run floor (decision 0191, G-h): a `MASSORCA_` variable, a home, a
+    /// credential, or a variable the kind itself names. A plain name is fine, and a kind without the field is valid.
+    #[test]
+    fn a_kind_cannot_allow_a_run_to_set_a_floor_variable() {
+        let profile = tempfile::tempdir().unwrap();
+        let kind = |id: &str, run_env: serde_json::Value| {
+            json!({
+                "id": id,
+                "name": id,
+                "program": ["fake-agent"],
+                "credentials": { "home_env": "FAKE_HOME_DIR", "files": ["token.json"] },
+                "run_env": run_env,
+            })
+            .to_string()
+        };
+        write_kind(profile.path(), "a.json", &kind("ok", json!(["MY_FLAG"])));
+        write_kind(
+            profile.path(),
+            "b.json",
+            &kind("massorca", json!(["MASSORCA_X"])),
+        );
+        write_kind(profile.path(), "c.json", &kind("home", json!(["HOME"])));
+        write_kind(
+            profile.path(),
+            "d.json",
+            &kind("own", json!(["fake_home_dir"])),
+        );
+        write_kind(
+            profile.path(),
+            "e.json",
+            &kind("bad", json!(["BAD-NAME", "TWICE", "twice"])),
+        );
+        write_kind(
+            profile.path(),
+            "f.json",
+            &json!({ "id": "absent", "name": "absent", "program": ["fake-agent"] }).to_string(),
+        );
+        let catalog = Catalog::load(&crate::BuiltInPackages, profile.path());
+
+        assert!(by_id(&catalog, "ok", OWNER_USER).valid().is_some());
+        let absent = by_id(&catalog, "absent", OWNER_USER);
+        assert!(absent.valid().is_some(), "{:?}", absent.problems);
+        assert!(absent.decl.as_ref().unwrap().run_env.is_empty());
+        for (id, name) in [
+            ("massorca", "MASSORCA_X"),
+            ("home", "HOME"),
+            ("own", "fake_home_dir"),
+            ("bad", "BAD-NAME"),
+            ("bad", "twice"),
+        ] {
+            let entry = by_id(&catalog, id, OWNER_USER);
+            assert!(
+                entry
+                    .problems
+                    .iter()
+                    .any(|problem| problem.contains("run_env") && problem.contains(name)),
+                "{id} {name}: {:?}",
+                entry.problems
             );
         }
     }
@@ -663,7 +732,8 @@ mod tests {
             view.credentials,
             KindCredentials {
                 supported: true,
-                imported: true
+                imported: true,
+                sign_in: Some(wire::SignIn::Accounts),
             }
         );
         let claude = views.iter().find(|kind| kind.id == "claude").unwrap();
@@ -739,6 +809,55 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn views_say_how_each_kind_signs_in_and_derive_an_undeclared_value() {
+        let profile = tempfile::tempdir().unwrap();
+        let bare = json!({ "id": "bare", "name": "Bare", "program": ["bare-agent-not-here"] });
+        let filed = json!({
+            "id": "filed",
+            "name": "Filed",
+            "program": ["filed-agent-not-here"],
+            "credentials": { "home_env": "FILED_AGENT_HOME", "files": ["token.json"] }
+        });
+        write_kind(profile.path(), "bare.json", &bare.to_string());
+        write_kind(profile.path(), "filed.json", &filed.to_string());
+        let views = Catalog::load(&BuiltInPackages, profile.path())
+            .views(profile.path(), &SearchEnv::default());
+        let sign_in = |id: &str| {
+            views
+                .iter()
+                .find(|kind| kind.id == id)
+                .unwrap_or_else(|| panic!("{id} is listed"))
+                .credentials
+                .sign_in
+        };
+        // No value declared and no credential files: nothing to say.
+        assert_eq!(sign_in("bare"), None);
+        // No value declared, but credential files: the account flow.
+        assert_eq!(sign_in("filed"), Some(wire::SignIn::Accounts));
+        // The declared values of the bundled kinds reach the wire.
+        assert_eq!(sign_in("claude"), Some(wire::SignIn::Accounts));
+        assert_eq!(sign_in("gentle-shell"), Some(wire::SignIn::Own));
+        assert_eq!(sign_in("antigravity"), Some(wire::SignIn::Host));
+    }
+
+    #[test]
+    fn bundled_kinds_declare_how_they_sign_in() {
+        use massorca_protocol::methods::agents::SignIn;
+
+        let sign_in = |id: &str| {
+            built_ins()
+                .into_iter()
+                .find(|kind| kind.id == id)
+                .unwrap_or_else(|| panic!("{id} is bundled"))
+                .sign_in
+        };
+        assert_eq!(sign_in("claude"), Some(SignIn::Accounts));
+        assert_eq!(sign_in("codex"), Some(SignIn::Accounts));
+        assert_eq!(sign_in("gentle-shell"), Some(SignIn::Own));
+        assert_eq!(sign_in("antigravity"), Some(SignIn::Host));
     }
 
     #[test]

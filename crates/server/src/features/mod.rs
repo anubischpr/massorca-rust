@@ -20,9 +20,11 @@ pub(crate) mod first_prompt_rename;
 mod forwards;
 mod git;
 mod glab_login;
+mod history;
 mod host;
 mod hosted_review;
 mod hosted_services;
+mod marketplace_audit;
 mod orchestration;
 mod port_urls;
 mod projects;
@@ -48,6 +50,7 @@ mod workspaces;
 
 pub(crate) use automations::follow_automations;
 pub(crate) use config::{default_workspace_root, stored_terminal_theme};
+pub(crate) use hosted_review::follow_review_refresh;
 pub(crate) use service::info_of;
 pub(crate) use teams::{follow_routines, follow_task_outcomes};
 pub(crate) use usage::{UsageBook, follow_usage};
@@ -84,6 +87,7 @@ const FEATURES: &[(Register, Descriptors)] = &[
     (host::register, host::commands::descriptors),
     (self_update::register, self_update::commands::descriptors),
     (usage::register, usage::commands::descriptors),
+    (history::register, history::commands::descriptors),
     (tools::register, tools::commands::descriptors),
     (config::register, config::commands::descriptors),
     (projects::register, projects::commands::descriptors),
@@ -109,6 +113,10 @@ const FEATURES: &[(Register, Descriptors)] = &[
     (
         hosted_services::register,
         hosted_services::commands::descriptors,
+    ),
+    (
+        marketplace_audit::register,
+        marketplace_audit::commands::descriptors,
     ),
     (git::register, git::commands::descriptors),
     (

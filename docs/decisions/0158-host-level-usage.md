@@ -66,8 +66,12 @@ service lends no credential, and 0176 does not apply.
 - **Gentle Shell, next.** It is detected always, and its reader reads its gateway's usage with the key the agents
   session holds. The table takes it as one more entry; no loop or cache changes.
 - **Antigravity's reader.** It calls `antigravity_usage::read_usage` in core-agents:
-  - the version probe `agy --version` runs first (5 seconds). A version below 1.1.11, or one that cannot be read, is
-    `update_required`, and `/usage` never runs;
+  - the version probe `agy --version` runs first (15 seconds: a busy host can take seconds to start a program). A
+    printed version below 1.1.11 is `update_required`, and `/usage` never runs. A probe that times out, fails or prints
+    no version says nothing about the version: it is `error` with a fixed text and the usual backoff, never
+    `update_required` (amendment of 2026-12-01: a slow probe of agy 1.5.20 had read as an update request). A refresh
+    the person asks for reads a host row in `error` or `update_required` again once its interval has passed, without
+    waiting out its backoff; the background refresher still waits it out;
   - `--disable-slash-commands` is never passed: with it, `/usage` is sent to the model as a prompt, which is a billed
     turn;
   - a usage read that times out is retried once after 1.5 seconds, then reported as `error`, unless the timed-out run
@@ -108,5 +112,31 @@ service lends no credential, and 0176 does not apply.
   without unsafe, which this workspace denies. The host-layer tests put a decoy on an injected search path and assert it
   findable first, so a passing test proves the decoy would have been found. The service tests register a fake, and a
   refresh answers before its read lands, so they wait for the row to read.
-- `Ctx` carries no `Agents` handle yet. Nothing reads it, and an unread field fails the clippy gate. Gentle Shell adds
-  it with its key read.
+- `Ctx` carried no `Agents` handle until Gentle Shell added it with its key read (amendment below).
+
+## Amendment 2026-11-30: Gentle Shell
+
+Gentle Shell registers in `READERS` (`usage/nan_api.rs`); no second path. Its row is listed when the kind is declared,
+valid and enabled on this host (`Agents::kind_enabled`) and the gateway's origin is reachable from the build: always in
+production, only with a fake loopback origin in a build with test hooks, so the service tests list no Gentle Shell row.
+
+- **Read.** `GET https://cloud-api.nan.builders/api/usage/quota` with `Authorization: Bearer <key>` and
+  `Accept: application/json`, the key lent by `Agents::with_usual_key` (0176, amendment for Gentle Shell). The client is
+  the official endpoint's (no proxy, no redirect, 1 MiB), with a 15-second limit. Source `official_api`.
+- **Mapping.** Each `models[]` entry with a non-empty `model` and an allowance (`fullCap` when positive, else `cap`) is a
+  monthly window (43200 minutes) named by its model, at `tokensUsed / allowance * 100`, unclamped, limited at 100,
+  resetting at `periodEnd`; most used first. A metered entry whose `tokensUsed` is not a finite non-negative number fails
+  the whole read, and so does a percent that is not finite (a tiny allowance). A model name loses its control
+  characters and is cut to 64 characters; at most 24 windows are kept, the most used. No metered entry is not reported
+  (`no_data`, no error).
+- **No key** reads as not configured: the row is kept as `no_data`, with no error and no ring, and nothing is sent.
+- **A refused key.** HTTP 401 or 403 is the new `HostRead::Refused`, stored as the new state `key_refused`
+  (`UsageState::KeyRefused`, additive; an older client reads it as unknown). The key's fingerprint is kept in the row's
+  marks and the same key is not sent again until it changes; the row is read each minute, as a file read only. Never
+  `refreshing`, never a delegated refresh. Other failures are errors with the usual backoff.
+- **Remote hosts.** The reader runs on the host that runs the agent. A remote host's service environment may lack the
+  `NAN_API_KEY` the person's shell has, even when that shell has it, and it reads that host's `auth.json`.
+- **Diagnosis.** After each read one debug line gives the status class, the number of model entries, how many were
+  metered, and the names of the keys the mapping did not use (only `[A-Za-z0-9_]{1,40}`, at most 20, the rest counted).
+  Never a value, a model name or the key.
+- `Ctx` now carries the `Agents` handle, the key source and the refused fingerprint.

@@ -12,6 +12,8 @@
 //! form that names a chat (decision 0167): it prints one reply, as its `--fake-mode` argument says, and reports its
 //! working folder and run identity variables when asked. Otherwise, as the Claude adapter starts a chat run, it plays a
 //! hand-written script of stream-json frames ([`claude_stream`]), and `--version` prints a Claude-style version line.
+//! Started as `gentle-shell`, it is a stand-in for the Gentle Shell TUI (decision 0083, amended): an update dialog, a delay,
+//! the header, a ready rule and the input line, redrawn on each change ([`gentle_shell`]).
 //! Started as `app-server`, it is a stand-in for Codex's app-server (decision 0173): it answers the handshake, the thread
 //! and the turn requests itself and plays a script of JSON-RPC messages ([`codex_app_server`]).
 
@@ -125,6 +127,13 @@ const CODEX_RESUME_SCRIPT_ENV: &str = "FAKE_CODEX_RESUME_SCRIPT";
 const CODEX_STDIN_LOG_ENV: &str = "FAKE_CODEX_STDIN_LOG";
 /// A file the `app-server` mode appends its arguments to, as one JSON array per run.
 const CODEX_ARGS_LOG_ENV: &str = "FAKE_CODEX_ARGS_LOG";
+/// A file holding the `result` the app-server mode answers `model/list` with (decision 0166, amendment); without it the
+/// answer lists no models.
+const CODEX_MODELS_ENV: &str = "FAKE_CODEX_MODELS";
+/// The number of models one `model/list` page holds; without it the whole document is one page (decision 0166, amendment).
+const CODEX_PAGE_SIZE_ENV: &str = "FAKE_CODEX_PAGE_SIZE";
+/// A line the app-server mode writes to standard error when it starts, the way a log line of the real CLI reads.
+const CODEX_STDERR_ENV: &str = "FAKE_CODEX_STDERR";
 /// The id of the thread a `thread/start` opens; `thr-fake` when unset.
 const CODEX_THREAD_ENV: &str = "FAKE_CODEX_THREAD";
 
@@ -142,6 +151,7 @@ fn main() -> ExitCode {
         Some("dev-server") => return dev_server(),
         Some("hang-child") => return hang_child(),
         Some("chat") => return chat(),
+        Some("gentle-shell") => return gentle_shell(),
         Some("app-server") => return codex_app_server(),
         Some("models") => return models(),
         // Print mode is the title one-shot (it asks for text output), a chat run (it asks for partial messages) or the
@@ -1289,6 +1299,7 @@ impl FakeCodex {
                 serde_json::json!({ "turn": { "id": format!("turn-{}", self.turns), "status": "inProgress" } })
             }
             Some("turn/interrupt") => serde_json::json!({}),
+            Some("model/list") => codex_model_list(message),
             _ => return,
         };
         if !id.is_null() {
@@ -1301,6 +1312,37 @@ impl FakeCodex {
         step.replace("$THREAD", &self.thread)
             .replace("$TURN", &format!("turn-{}", self.turns))
     }
+}
+
+/// The `result` of `model/list` for the request `message`: the document in the file [`CODEX_MODELS_ENV`] names, or an empty
+/// list when it names none or the file cannot be read. With [`CODEX_PAGE_SIZE_ENV`] set, the document's models are served
+/// that many at a time, the cursor of a page being the offset of the next one.
+fn codex_model_list(message: &Value) -> Value {
+    let Some(document) = env::var_os(CODEX_MODELS_ENV)
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    else {
+        return serde_json::json!({ "data": [], "nextCursor": null });
+    };
+    let Some(size) = env::var(CODEX_PAGE_SIZE_ENV)
+        .ok()
+        .and_then(|text| text.parse::<usize>().ok())
+    else {
+        return document;
+    };
+    let models = document["data"].as_array().cloned().unwrap_or_default();
+    let offset = message["params"]["cursor"]
+        .as_str()
+        .and_then(|cursor| cursor.parse::<usize>().ok())
+        .unwrap_or(0);
+    let page: Vec<Value> = models.iter().skip(offset).take(size).cloned().collect();
+    let next = offset + size;
+    let cursor = if next < models.len() {
+        Value::from(next.to_string())
+    } else {
+        Value::Null
+    };
+    serde_json::json!({ "data": page, "nextCursor": cursor })
 }
 
 /// Whether a line of standard input is what an `app-server` script's `await` waits for: a message with that method, or
@@ -1329,6 +1371,9 @@ fn held_open_gate(script: &str, folder: &Path) -> Option<PathBuf> {
 /// serves requests until its input ends, then exits 0. A `{"hold_open":"<name>"}` step keeps the `thread/start` answer
 /// back until the file `<name>` in the script's folder exists, so a test can act while the thread still opens.
 fn codex_app_server() -> ExitCode {
+    if let Some(line) = env::var_os(CODEX_STDERR_ENV) {
+        let _ = writeln!(io::stderr(), "{}", line.to_string_lossy());
+    }
     let args: Vec<Value> = env::args().skip(1).map(Value::from).collect();
     append_to(CODEX_ARGS_LOG_ENV, &Value::from(args).to_string());
     let (lines, input) = std::sync::mpsc::channel::<Value>();
@@ -1397,4 +1442,115 @@ fn codex_app_server() -> ExitCode {
         codex.serve(&message);
     }
     ExitCode::SUCCESS
+}
+
+/// The ready rule of the Gentle Shell stand-in: it shows when the TUI waits for input.
+const GS_READY_RULE: &str = "--------------- ✿ waiting for input ---------------";
+/// The rule of the stand-in while the model works.
+const GS_WORKING_RULE: &str = "--------------- ✾ working… ---------------";
+/// The input line under the rule.
+const GS_INPUT_LINE: &str = "›   type, or / for commands";
+/// The modes the stand-in answers, with the label each prints.
+const GS_MODES: &[(&str, &str)] = &[
+    ("normal", "NORMAL"),
+    ("auto", "AUTO"),
+    ("yolo", "YOLO"),
+    ("super-yolo", "SUPER-YOLO"),
+];
+/// How long the update dialog stays before the stand-in dismisses it itself.
+const GS_DIALOG_MS: u64 = 1500;
+
+/// Gentle Shell's TUI, as the readiness tests need it (decision 0083, amended). Flags after `gentle-shell`: `--log <path>`
+/// appends each line it reads as `early <line>` (read before the ready rule showed) or `typed <line>`; `--dialog` shows an
+/// update dialog first; `--provision-ms <N>` waits before the TUI draws; `--no-confirm` leaves out the status line a mode
+/// command prints. A line `/gentle:mode <id>` for a known mode prints `Permissions: <LABEL>` above the rule. Any other
+/// line goes to the model: the rule shows it works, and nothing more is answered.
+fn gentle_shell() -> ExitCode {
+    let args: Vec<String> = env::args().skip(2).collect();
+    let value = |name: &str| {
+        args.iter()
+            .position(|arg| arg == name)
+            .and_then(|index| args.get(index + 1))
+            .cloned()
+    };
+    let log = value("--log").map(PathBuf::from);
+    let provision = value("--provision-ms")
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or(0);
+    let confirm = !args.iter().any(|arg| arg == "--no-confirm");
+    let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (sender, lines) = std::sync::mpsc::channel::<String>();
+    let reader_ready = std::sync::Arc::clone(&ready);
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            let line = clean(&line);
+            if let Some(path) = &log {
+                let early = !reader_ready.load(std::sync::atomic::Ordering::SeqCst);
+                let kind = if early { "early" } else { "typed" };
+                append_to_file(path, &format!("{kind} {line}"));
+            }
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    if args.iter().any(|arg| arg == "--dialog") {
+        paint(&[
+            "Gentle Shell update available",
+            "1. Update now",
+            "> 2. Not now",
+            "3. Skip this version",
+        ]);
+        thread::sleep(Duration::from_millis(GS_DIALOG_MS));
+    }
+    thread::sleep(Duration::from_millis(provision));
+    paint_ui(None, GS_READY_RULE);
+    ready.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut working = false;
+    while let Ok(line) = lines.recv() {
+        if working || line.is_empty() {
+            continue;
+        }
+        if line == "exit" {
+            return ExitCode::SUCCESS;
+        }
+        if let Some(id) = line.strip_prefix("/gentle:mode ")
+            && let Some((_, label)) = GS_MODES.iter().find(|(mode, _)| *mode == id)
+        {
+            let status = confirm.then(|| format!("Permissions: {label}"));
+            paint_ui(status.as_deref(), GS_READY_RULE);
+            continue;
+        }
+        working = true;
+        paint_ui(None, GS_WORKING_RULE);
+    }
+    ExitCode::SUCCESS
+}
+
+/// Clears the screen and draws `lines` on it.
+fn paint(lines: &[&str]) {
+    let mut out = String::from("[2J[H");
+    for line in lines {
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    let mut stdout = io::stdout().lock();
+    let _ = stdout.write_all(out.as_bytes());
+    let _ = stdout.flush();
+}
+
+/// Draws the TUI: its header, the status line when there is one, the rule and the input line.
+fn paint_ui(status: Option<&str>, rule: &str) {
+    let mut lines = vec!["glm5.3 · medium", ""];
+    lines.extend(status);
+    lines.extend([rule, GS_INPUT_LINE]);
+    paint(&lines);
+}
+
+/// Appends `text` and a line feed to the file at `path`; a failure is ignored, as a test log's is.
+fn append_to_file(path: &Path, text: &str) {
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{text}");
+    }
 }

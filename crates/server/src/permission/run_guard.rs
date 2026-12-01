@@ -164,6 +164,7 @@ const READS: &[&str] = &[
     "extensions.program_update_review",
     "file.list",
     "file.read",
+    "file.search",
     "git.branches",
     "git.diff",
     "git.diff_file",
@@ -174,10 +175,14 @@ const READS: &[&str] = &[
     "git.watch",
     "host.forwards",
     "hosted_review.creation_eligibility",
+    "hosted_review.enqueue_refresh",
     "hosted_review.for_branch",
     "hosted_review.provider_status",
+    "hosted_review.rate_limit",
+    "hosted_review.refresh_now",
     "host.memory",
     "host.ports",
+    "marketplace.catalog.audit",
     "marketplace.service.status",
     "network.status",
     "orchestration.request_show",
@@ -297,7 +302,7 @@ const HANDLER: &[(&str, &str)] = &[
     ),
     (
         "team.create",
-        "a team record; the handler refuses full access",
+        "the handler refuses a run: the owner addresses a team by its name (G-i)",
     ),
     (
         "team.project_add",
@@ -329,7 +334,7 @@ const HANDLER: &[(&str, &str)] = &[
     ),
     (
         "team.update",
-        "a team record; the handler refuses full access",
+        "the handler refuses full access and checks a name, purpose or workspaces change by every place the team uses (G-i)",
     ),
 ];
 
@@ -357,6 +362,9 @@ const HOST_WIDE: &[&str] = &[
     "extensions.rollback",
     "extensions.set_enabled",
     "extensions.update",
+    // The host user's own Claude Code and Codex conversations (decision 0157).
+    "history.list",
+    "history.show",
     "host.forward",
     "host.forward_connect",
     "host.forward_stop",

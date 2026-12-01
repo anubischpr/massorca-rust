@@ -4,7 +4,8 @@ use massorca_protocol::capabilities;
 use massorca_protocol::methods::hosted_review::{
     self, HostedReviewCreateParams, HostedReviewCreated, HostedReviewCreationEligibility,
     HostedReviewForBranch, HostedReviewProviderStatusList, HostedReviewProviderStatusParams,
-    HostedReviewWorkspaceParams,
+    HostedReviewRateLimit, HostedReviewRateLimitParams, HostedReviewRefreshParams,
+    HostedReviewRefreshQueued, HostedReviewWorkspaceParams,
 };
 
 use crate::client::Client;
@@ -48,5 +49,51 @@ impl Client {
             });
         }
         self.call(hosted_review::PROVIDER_STATUS, params).await
+    }
+
+    /// `hosted_review.rate_limit`: the request budget of the host's `gh` and the pause after a rate-limit refusal
+    /// (decision 0189). A host without `hosted-review-pacing/1` is refused here with `CapabilityMissing`, before any
+    /// request is sent.
+    pub async fn hosted_review_rate_limit(
+        &self,
+        params: &HostedReviewRateLimitParams,
+    ) -> Result<HostedReviewRateLimit, ClientError> {
+        if !self.has_capability(capabilities::HOSTED_REVIEW_PACING) {
+            return Err(ClientError::CapabilityMissing {
+                what: "the provider request budget".to_owned(),
+                capability: capabilities::HOSTED_REVIEW_PACING.to_owned(),
+            });
+        }
+        self.call(hosted_review::RATE_LIMIT, params).await
+    }
+
+    /// `hosted_review.enqueue_refresh`: queues a background refresh of a workspace's review (decision 0200). A host
+    /// without `hosted-review-refresh/1` is refused here with `CapabilityMissing`, before any request is sent.
+    pub async fn hosted_review_enqueue_refresh(
+        &self,
+        params: &HostedReviewRefreshParams,
+    ) -> Result<HostedReviewRefreshQueued, ClientError> {
+        self.require_review_refresh()?;
+        self.call(hosted_review::ENQUEUE_REFRESH, params).await
+    }
+
+    /// `hosted_review.refresh_now`: a workspace's review asked of the provider now, within a small burst (decision 0200).
+    /// A host without `hosted-review-refresh/1` is refused here with `CapabilityMissing`.
+    pub async fn hosted_review_refresh_now(
+        &self,
+        params: &HostedReviewWorkspaceParams,
+    ) -> Result<HostedReviewForBranch, ClientError> {
+        self.require_review_refresh()?;
+        self.call(hosted_review::REFRESH_NOW, params).await
+    }
+
+    fn require_review_refresh(&self) -> Result<(), ClientError> {
+        if self.has_capability(capabilities::HOSTED_REVIEW_REFRESH) {
+            return Ok(());
+        }
+        Err(ClientError::CapabilityMissing {
+            what: "the paced review refresh".to_owned(),
+            capability: capabilities::HOSTED_REVIEW_REFRESH.to_owned(),
+        })
     }
 }

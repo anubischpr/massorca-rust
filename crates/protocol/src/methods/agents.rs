@@ -246,6 +246,29 @@ pub struct KindCredentials {
     pub supported: bool,
     /// The profile holds a credential home for the kind.
     pub imported: bool,
+    /// How the kind signs in (decision 0056, amendment of 2026-12-01). Absent from an older peer and from a kind with no
+    /// value: a client reads `accounts` when `supported` is set, else no value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignIn>,
+}
+
+/// How a kind signs in, as its declaration states it (decision 0056, amendment). `accounts`: the account flow MassOrca
+/// runs, such as Claude and Codex. `own`: the kind signs in with its own configuration, so there is nothing to add, such
+/// as Gentle Shell. `host`: the kind's single account is the one its own CLI is signed in with on this host, shown
+/// read-only (design ruling A123), such as Antigravity. `accounts_planned`: the product has accounts that MassOrca has not
+/// built yet; no bundled kind declares it now.
+///
+/// A client must treat `unknown` like `own`: it shows the kind's own sign-in card and never offers Add or Remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignIn {
+    Accounts,
+    Own,
+    Host,
+    AccountsPlanned,
+    /// A value from a newer peer that this build does not know; never sent by this build. Clients treat it like `own`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One declared agent kind, as `agent.kinds` lists it.
@@ -812,6 +835,18 @@ pub struct AgentDelegateParams {
     /// The child's permission mode (decision 0083); the child kind's default when absent, never the parent's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// The child's model, one its kind takes at start (decisions 0094, 0096); the kind's default when absent. A host that
+    /// does not offer `agent-delegate-options/1` would ignore it, so a client refuses a call that names it there
+    /// (decision 0055).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The child's reasoning effort, as `agent.start` takes it (decision 0096); the kind's default when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Fast mode for the child (decision 0165): `true` turns it on where the child's kind and model offer it; absent
+    /// means off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
 }
 
 /// Result of `agent.delegate`: the child's record, with its fields at the top level, and an optional note. A reader that
@@ -1292,6 +1327,8 @@ pub enum AccountOrigin {
     Import,
     /// Made from the single home of 0056, or adopted from a home that had no row.
     Migrated,
+    /// The agent's own sign-in on this host, shown as its single `host` account and never stored (decision 0159).
+    Host,
     /// A value from a newer peer that this build does not know. Also what a peer that omits the field decodes to.
     #[default]
     #[serde(other)]
@@ -1724,6 +1761,7 @@ mod tests {
             ("sign_in", AccountOrigin::SignIn),
             ("import", AccountOrigin::Import),
             ("migrated", AccountOrigin::Migrated),
+            ("host", AccountOrigin::Host),
             ("from_a_newer_peer", AccountOrigin::Unknown),
         ] {
             let decoded: AccountOrigin =

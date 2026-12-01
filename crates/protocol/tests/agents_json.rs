@@ -236,6 +236,7 @@ fn a_kind_lists_its_mechanism_in_kebab_case_and_omits_no_problems() {
         credentials: KindCredentials {
             supported: false,
             imported: false,
+            sign_in: None,
         },
         problems: Vec::new(),
         permission_modes: Vec::new(),
@@ -283,6 +284,7 @@ fn a_kind_lists_its_model_choices_and_effort_levels_and_an_older_one_has_neither
         credentials: KindCredentials {
             supported: true,
             imported: false,
+            sign_in: None,
         },
         problems: Vec::new(),
         permission_modes: Vec::new(),
@@ -369,6 +371,7 @@ fn a_listed_package_carries_its_id_and_version_and_no_program() {
         credentials: KindCredentials {
             supported: true,
             imported: false,
+            sign_in: None,
         },
         problems: Vec::new(),
         permission_modes: Vec::new(),
@@ -714,6 +717,38 @@ fn start_and_delegate_take_an_optional_permission_mode() {
     let old: AgentDelegateParams =
         serde_json::from_value(json!({ "parent": "p", "prompt": "go" })).unwrap();
     assert_eq!(old.permission_mode, None);
+}
+
+#[test]
+fn delegate_takes_an_optional_model_effort_and_fast_mode() {
+    // A peer that predates the options sends none, and a call that sets none writes none (decision 0055).
+    let old: AgentDelegateParams =
+        serde_json::from_value(json!({ "parent": "p", "prompt": "go" })).unwrap();
+    assert_eq!(old.model, None);
+    assert_eq!(old.effort, None);
+    assert_eq!(old.fast, None);
+    let value = serde_json::to_value(&old).unwrap();
+    for field in ["model", "effort", "fast"] {
+        assert!(
+            value.get(field).is_none(),
+            "{field} is written only when it is set: {value}"
+        );
+    }
+
+    let params: AgentDelegateParams = serde_json::from_value(json!({
+        "parent": "p",
+        "prompt": "go",
+        "model": "big",
+        "effort": "low",
+        "fast": true
+    }))
+    .unwrap();
+    assert_eq!(params.model.as_deref(), Some("big"));
+    assert_eq!(params.effort.as_deref(), Some("low"));
+    assert_eq!(params.fast, Some(true));
+    let round_trip: AgentDelegateParams =
+        serde_json::from_value(serde_json::to_value(&params).unwrap()).unwrap();
+    assert_eq!(round_trip, params);
 }
 
 #[test]
@@ -1601,4 +1636,55 @@ fn session_metadata_is_flat_on_the_wire() {
         expected[key] = json!(value);
     }
     assert_wire(&session, &expected);
+}
+
+#[test]
+fn sign_in_is_a_snake_case_string_and_a_newer_value_decodes_as_unknown() {
+    assert_eq!(
+        serde_json::to_value(agents::SignIn::AccountsPlanned).unwrap(),
+        serde_json::json!("accounts_planned")
+    );
+    assert_eq!(
+        serde_json::to_value(agents::SignIn::Host).unwrap(),
+        serde_json::json!("host")
+    );
+    assert_eq!(
+        serde_json::from_value::<agents::SignIn>(serde_json::json!("own")).unwrap(),
+        agents::SignIn::Own
+    );
+    assert_eq!(
+        serde_json::from_value::<agents::SignIn>(serde_json::json!("sso_later")).unwrap(),
+        agents::SignIn::Unknown
+    );
+}
+
+#[test]
+fn a_kinds_sign_in_is_absent_when_none_is_known_and_unknown_when_newer() {
+    // A peer that predates `sign_in` sends none, and this build sends none when it has no value.
+    let absent = KindCredentials {
+        supported: true,
+        imported: false,
+        sign_in: None,
+    };
+    assert_wire(&absent, &json!({ "supported": true, "imported": false }));
+    let declared = KindCredentials {
+        supported: false,
+        imported: false,
+        sign_in: Some(agents::SignIn::Host),
+    };
+    assert_wire(
+        &declared,
+        &json!({ "supported": false, "imported": false, "sign_in": "host" }),
+    );
+    let planned: KindCredentials = serde_json::from_value(
+        json!({ "supported": false, "imported": false, "sign_in": "accounts_planned" }),
+    )
+    .expect("a planned sign-in still decodes");
+    assert_eq!(planned.sign_in, Some(agents::SignIn::AccountsPlanned));
+    // A value a newer peer sends reads as `unknown`.
+    let newer: KindCredentials = serde_json::from_value(
+        json!({ "supported": false, "imported": false, "sign_in": "sso_later" }),
+    )
+    .expect("a newer sign-in decodes");
+    assert_eq!(newer.sign_in, Some(agents::SignIn::Unknown));
 }

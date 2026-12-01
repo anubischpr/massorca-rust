@@ -8,6 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use massorca_protocol::codes;
+use massorca_protocol::methods::agents::SignIn;
 
 pub use crate::event::{DoneOutcome, EventTarget};
 use crate::sessions::AgentError;
@@ -45,11 +46,22 @@ pub struct KindDecl {
     pub fork: Option<Vec<String>>,
     #[serde(default)]
     pub status: StatusDecl,
+    /// Text the run's terminal shows once the agent waits for input (decision 0083, amended). A mode with a live switch and
+    /// no idle state is typed only after it shows, once, and its confirm line is awaited. Matched without whitespace or
+    /// escape sequences, as `usage_refresh.ready` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_screen: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<CredentialsDecl>,
     /// Sign-in, check and sign-out of the kind's accounts (decision 0059); absent means the kind has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounts: Option<AccountsDecl>,
+    /// How the kind signs in, as the desktop shows it: `accounts` (the account flow MassOrca runs), `own` (the kind
+    /// signs in with its own configuration), `host` (its single account is the one its own CLI is signed in with on this
+    /// host, shown read-only) or `accounts_planned` (accounts the product has and MassOrca has not built).
+    /// Absent: `accounts` when the kind has credential files, else none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignIn>,
     /// The permission modes the vendor documents (decision 0083); empty means the kind declares none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permission_modes: Vec<PermissionModeDecl>,
@@ -73,6 +85,10 @@ pub struct KindDecl {
     /// Windows. A name the launch itself sets is set, not stripped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strip_inherited_env: Vec<String>,
+    /// The variables an agent run may set in its own start's `env` for this kind (decision 0191, G-h): an allowlist. Empty
+    /// means a run sets none; the owner's start is unchanged. The catalog refuses a name on the run floor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_env: Vec<String>,
     /// Where the kind's CLI saves a conversation per agent ref (decision 0160). When the file for a session's ref is not
     /// there, the session cannot resume. Absent means no check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,6 +288,8 @@ pub enum ListingFormat {
     Lines,
     /// A stream-json `control_response` whose `models` lists the CLI's picker rows.
     ClaudeControl,
+    /// The `model/list` reply of `app-server`, asked over the chat client's handshake (decision 0166, amendment).
+    CodexAppServer,
 }
 
 impl ModelDecl {
@@ -455,6 +473,21 @@ pub struct LiveSwitchDecl {
     #[serde(rename = "type")]
     pub kind: LiveSwitchType,
     pub text: String,
+    /// The line the terminal shows once the switch took effect, such as `Permissions: YOLO`. Only a switch typed after the
+    /// kind's `ready_screen` shows waits for it; matched as `ready_screen` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+/// Longest text a `ready_screen` or a live switch's `confirm` may declare.
+pub const MAX_SCREEN_TEXT_LEN: usize = 128;
+
+/// Whether `text` can be matched on a terminal screen: one non-blank line of at most [`MAX_SCREEN_TEXT_LEN`] bytes, with no
+/// control character.
+pub(crate) fn valid_screen_text(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= MAX_SCREEN_TEXT_LEN
+        && !text.chars().any(char::is_control)
 }
 
 /// A flag that can take a value: it starts with `-` and holds no spaces, `=` or control characters.
@@ -844,6 +877,19 @@ impl KindDecl {
                 .any(|target| *target == EventTarget::Idle)
     }
 
+    /// The readiness marker a live switch without an idle state may wait for (decision 0083, amended): the kind's
+    /// `ready_screen`, but only for a kind whose marker and permission modes equal the built-in declaration of the same id.
+    /// A package or profile kind that declares a marker gets none, as a usage refresh is not run from one either.
+    pub fn ready_screen_of(&self) -> Option<&str> {
+        let declared = self.ready_screen.as_deref()?;
+        let built_in = crate::catalog::built_ins()
+            .into_iter()
+            .find(|built_in| built_in.id == self.id)?;
+        (built_in.ready_screen.as_deref() == Some(declared)
+            && built_in.permission_modes == self.permission_modes)
+            .then_some(declared)
+    }
+
     /// Whether `agent.credentials.import` works for the kind.
     pub fn credentials_supported(&self) -> bool {
         self.credentials
@@ -918,6 +964,7 @@ impl KindDecl {
         if let Some(accounts) = &self.accounts {
             accounts_problems(self.credentials.as_ref(), accounts, &mut problems);
         }
+        sign_in_problems(self, &mut problems);
         self.mode_problems(&mut problems);
         self.model_problems(&mut problems);
         self.effort_problems(&mut problems);
@@ -1307,6 +1354,12 @@ impl KindDecl {
                     "model.discover.stdin is longer than {MAX_DISCOVER_STDIN} bytes"
                 ));
             }
+            if discover.format == ListingFormat::CodexAppServer && discover.stdin.is_some() {
+                problems.push(
+                    "model.discover.stdin is not used by the codex-app-server format: its requests wait for each reply"
+                        .to_owned(),
+                );
+            }
         }
         let mut seen = std::collections::HashSet::new();
         let mut defaults = 0;
@@ -1434,6 +1487,16 @@ impl KindDecl {
                     "{field}: live_switch.text must be one line of text without control characters"
                 ));
             }
+            if let Some(confirm) = mode
+                .live_switch
+                .as_ref()
+                .and_then(|switch| switch.confirm.as_deref())
+                && !valid_screen_text(confirm)
+            {
+                problems.push(format!(
+                    "{field}: live_switch.confirm must be one line of text without control characters, at most {MAX_SCREEN_TEXT_LEN} bytes"
+                ));
+            }
             if let Some(icon) = &mode.icon
                 && !valid_icon_name(icon)
             {
@@ -1463,6 +1526,13 @@ impl KindDecl {
                     "{field}: a mode with no args and no live_switch can only be the default"
                 ));
             }
+        }
+        if let Some(ready) = &self.ready_screen
+            && !valid_screen_text(ready)
+        {
+            problems.push(format!(
+                "ready_screen must be one line of text without control characters, at most {MAX_SCREEN_TEXT_LEN} bytes"
+            ));
         }
         match (
             &self.default_permission_mode,
@@ -1542,6 +1612,33 @@ impl KindDecl {
         {
             problems.push("status.result_field must not be empty".to_owned());
         }
+    }
+}
+
+/// `sign_in` is one of the four ways (`unknown` is refused). `accounts` needs credential files to import, and `own`,
+/// `host` or `accounts_planned` cannot sit beside an account login.
+fn sign_in_problems(decl: &KindDecl, problems: &mut Vec<String>) {
+    match decl.sign_in {
+        None => {}
+        Some(SignIn::Unknown) => {
+            problems.push("sign_in must be accounts, own, host or accounts_planned".to_owned());
+        }
+        Some(SignIn::Accounts) if !decl.credentials_supported() => {
+            problems.push(
+                "sign_in accounts needs credentials.files (the files an account keeps)".to_owned(),
+            );
+        }
+        Some(SignIn::Own) if decl.accounts_supported() => {
+            problems.push("sign_in own cannot be declared with accounts.login".to_owned());
+        }
+        Some(SignIn::Host) if decl.accounts_supported() => {
+            problems.push("sign_in host cannot be declared with accounts.login".to_owned());
+        }
+        Some(SignIn::AccountsPlanned) if decl.accounts_supported() => {
+            problems
+                .push("sign_in accounts_planned cannot be declared with accounts.login".to_owned());
+        }
+        Some(_) => {}
     }
 }
 
@@ -1803,7 +1900,7 @@ fn valid_event_name(name: &str) -> bool {
 }
 
 /// `[A-Za-z_][A-Za-z0-9_]*`.
-fn valid_env_name(name: &str) -> bool {
+pub(crate) fn valid_env_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()
@@ -2436,6 +2533,72 @@ mod tests {
         })
     }
 
+    /// A kind with credential files, with an account login when `login` is set, and `sign_in` when one is given.
+    fn with_sign_in(sign_in: &str, login: bool) -> Vec<String> {
+        problems_of(|value| {
+            value["credentials"] =
+                serde_json::json!({ "home_env": "FAKE_AGENT_HOME", "files": ["token.json"] });
+            if login {
+                value["accounts"] = serde_json::json!({ "login": ["login"] });
+            }
+            value["sign_in"] = serde_json::json!(sign_in);
+        })
+    }
+
+    #[test]
+    fn sign_in_is_absent_or_one_of_the_declared_ways() {
+        assert_eq!(parse(minimal()).sign_in, None);
+        let own = problems_of(|value| value["sign_in"] = serde_json::json!("own"));
+        assert!(own.is_empty(), "{own:?}");
+        let host = problems_of(|value| value["sign_in"] = serde_json::json!("host"));
+        assert!(host.is_empty(), "{host:?}");
+        let planned = problems_of(|value| value["sign_in"] = serde_json::json!("accounts_planned"));
+        assert!(planned.is_empty(), "{planned:?}");
+        let accounts = with_sign_in("accounts", true);
+        assert!(accounts.is_empty(), "{accounts:?}");
+        assert_eq!(
+            parse(serde_json::json!({
+                "id": "fake", "name": "Fake agent", "program": ["fake-agent"], "sign_in": "own"
+            }))
+            .sign_in,
+            Some(SignIn::Own)
+        );
+    }
+
+    #[test]
+    fn sign_in_accounts_needs_credential_files() {
+        let without = problems_of(|value| value["sign_in"] = serde_json::json!("accounts"));
+        assert_eq!(
+            without,
+            ["sign_in accounts needs credentials.files (the files an account keeps)"]
+        );
+    }
+
+    #[test]
+    fn sign_in_own_host_and_accounts_planned_are_refused_beside_an_account_login() {
+        assert_eq!(
+            with_sign_in("own", true),
+            ["sign_in own cannot be declared with accounts.login"]
+        );
+        assert_eq!(
+            with_sign_in("host", true),
+            ["sign_in host cannot be declared with accounts.login"]
+        );
+        assert_eq!(
+            with_sign_in("accounts_planned", true),
+            ["sign_in accounts_planned cannot be declared with accounts.login"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_sign_in_is_refused() {
+        let unknown = problems_of(|value| value["sign_in"] = serde_json::json!("sso"));
+        assert_eq!(
+            unknown,
+            ["sign_in must be accounts, own, host or accounts_planned"]
+        );
+    }
+
     #[test]
     fn the_json_fields_of_a_check_are_validated() {
         let check = |fields: serde_json::Value| {
@@ -2585,12 +2748,93 @@ mod tests {
             wild.live_switch,
             Some(LiveSwitchDecl {
                 kind: LiveSwitchType::Input,
-                text: "/mode wild".to_owned()
+                text: "/mode wild".to_owned(),
+                confirm: None,
             })
         );
         assert!(
             parse(minimal()).permission_modes.is_empty(),
             "a kind may declare none"
+        );
+    }
+
+    #[test]
+    fn the_shipped_gentle_shell_declares_a_typed_model_and_effort_without_discovery() {
+        const CORE: &str = include_str!("../kinds/gentle-shell.json");
+        const PACKAGE: &str =
+            include_str!("../../../packages/agents/massorca.gentle-shell/agents/gentle-shell.json");
+        assert_eq!(
+            CORE, PACKAGE,
+            "the package copy is byte-identical to the core one"
+        );
+        let kind = KindDecl::from_json(CORE).unwrap();
+        assert!(kind.problems().is_empty(), "{:?}", kind.problems());
+        let model = kind.model.as_ref().expect("a model is declared");
+        assert_eq!(model.flag.as_deref(), Some("--model"));
+        assert!(model.choices.is_empty(), "the choices come from no listing");
+        assert!(model.discover.is_none(), "model discovery is not declared");
+        assert!(
+            model.live.is_none(),
+            "a model change waits for the next resume"
+        );
+        let effort = kind.effort.as_ref().expect("an effort is declared");
+        assert_eq!(effort.flag.as_deref(), Some("--thinking"));
+        let levels: Vec<&str> = effort
+            .levels
+            .iter()
+            .map(|level| level.id.as_str())
+            .collect();
+        assert_eq!(
+            levels,
+            ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+    }
+
+    #[test]
+    fn a_ready_screen_and_a_confirm_line_are_one_line_of_screen_text() {
+        let declared = |ready: &str, confirm: &str| {
+            serde_json::json!({
+                "id": "gs", "name": "Gs", "program": ["gs"], "ready_screen": ready,
+                "permission_modes": [
+                    { "id": "normal", "label": "Normal" },
+                    {
+                        "id": "yolo", "label": "YOLO",
+                        "live_switch": { "type": "input", "text": "/gentle:mode yolo", "confirm": confirm }
+                    }
+                ],
+                "default_permission_mode": "normal"
+            })
+        };
+        let good = parse(declared("✿ waiting for input", "Permissions: YOLO"));
+        assert!(good.problems().is_empty(), "{:?}", good.problems());
+        assert_eq!(good.ready_screen.as_deref(), Some("✿ waiting for input"));
+        let switch = good.permission_mode("yolo").unwrap().live_switch.clone();
+        assert_eq!(
+            switch.and_then(|switch| switch.confirm).as_deref(),
+            Some("Permissions: YOLO")
+        );
+        let blank = parse(declared("  ", "Permissions: YOLO")).problems();
+        assert!(
+            blank.iter().any(|p| p.starts_with("ready_screen")),
+            "{blank:?}"
+        );
+        let control = parse(declared("ready\u{7}", "Permissions: YOLO")).problems();
+        assert!(
+            control.iter().any(|p| p.starts_with("ready_screen")),
+            "{control:?}"
+        );
+        let long = "x".repeat(MAX_SCREEN_TEXT_LEN + 1);
+        let confirm = parse(declared("ready", &long)).problems();
+        assert!(
+            confirm.iter().any(|p| p.contains("live_switch.confirm")),
+            "{confirm:?}"
+        );
+        assert!(
+            parse(declared("ready", " "))
+                .problems()
+                .iter()
+                .any(|p| p.contains("live_switch.confirm")),
+            "a blank confirm line is refused"
         );
     }
 
@@ -3077,6 +3321,32 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_app_server_listing_takes_no_stdin() {
+        let listing = |stdin: Option<&str>| {
+            let mut discover =
+                serde_json::json!({ "args": ["app-server"], "format": "codex-app-server" });
+            if let Some(text) = stdin {
+                discover["stdin"] = serde_json::json!(text);
+            }
+            problems_of(|value| {
+                value["model"] = serde_json::json!({ "flag": "--model", "discover": discover });
+            })
+        };
+        let parsed: DiscoverDecl = serde_json::from_value(serde_json::json!({
+            "args": ["app-server"], "format": "codex-app-server"
+        }))
+        .expect("the format parses");
+        assert_eq!(parsed.format, ListingFormat::CodexAppServer);
+        let valid = listing(None);
+        assert!(valid.is_empty(), "{valid:?}");
+        let with_stdin = listing(Some("{}\n"));
+        assert!(
+            with_stdin.iter().any(|problem| problem.contains("stdin")),
+            "a stdin is refused: {with_stdin:?}"
+        );
+    }
+
+    #[test]
     fn the_built_in_kinds_list_models_only_where_their_vendor_has_a_listing() {
         let claude =
             KindDecl::from_json(include_str!("../kinds/claude.json")).expect("claude parses");
@@ -3115,17 +3385,44 @@ mod tests {
         assert_eq!(discover.args, ["models"]);
         assert_eq!(discover.stdin, None);
 
-        for text in [
-            include_str!("../kinds/codex.json"),
-            include_str!("../kinds/gentle-shell.json"),
-        ] {
-            let kind = KindDecl::from_json(text).expect("parses");
-            assert!(
-                kind.model
-                    .as_ref()
-                    .is_none_or(|model| model.discover.is_none())
-            );
-        }
+        let gentle =
+            KindDecl::from_json(include_str!("../kinds/gentle-shell.json")).expect("parses");
+        assert!(
+            gentle
+                .model
+                .as_ref()
+                .is_none_or(|model| model.discover.is_none())
+        );
+    }
+
+    #[test]
+    fn codex_lists_its_models_from_the_app_server_and_declares_the_families_it_features() {
+        let codex = KindDecl::from_json(include_str!("../kinds/codex.json")).expect("codex parses");
+        let discover = codex
+            .model
+            .as_ref()
+            .and_then(|model| model.discover.as_ref())
+            .expect("codex lists its models");
+        assert_eq!(discover.format, ListingFormat::CodexAppServer);
+        assert_eq!(discover.args, ["app-server"]);
+        assert_eq!(discover.stdin, None);
+        let ids: Vec<&str> = codex
+            .model
+            .as_ref()
+            .expect("codex takes a model")
+            .choices
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "gpt-6.2-astra",
+                "gpt-6.2-sol",
+                "gpt-6.1-terra",
+                "gpt-6-luna"
+            ]
+        );
     }
 
     #[test]
@@ -3177,11 +3474,10 @@ mod tests {
                 .and_then(|efforts| efforts.last())
                 .cloned()
         };
-        assert_eq!(ceiling("gpt-5.6-sol").as_deref(), Some("ultra"));
-        assert_eq!(ceiling("gpt-5.6-terra").as_deref(), Some("ultra"));
-        assert_eq!(ceiling("gpt-5.6-luna").as_deref(), Some("max"));
-        assert_eq!(ceiling("gpt-5.5").as_deref(), Some("xhigh"));
-        assert_eq!(ceiling("gpt-5.2-codex").as_deref(), Some("xhigh"));
+        assert_eq!(ceiling("gpt-6.2-sol").as_deref(), Some("ultra"));
+        assert_eq!(ceiling("gpt-6.1-terra").as_deref(), Some("ultra"));
+        assert_eq!(ceiling("gpt-6-luna").as_deref(), Some("max"));
+        assert_eq!(ceiling("gpt-6.2-astra").as_deref(), Some("ultra"));
         assert_eq!(
             codex
                 .effort
@@ -3189,13 +3485,13 @@ mod tests {
                 .and_then(|effort| effort.default.as_deref()),
             Some("medium")
         );
-        let (code, _) = refusal(codex.option_args(Some("gpt-5.5"), Some("ultra")));
+        let (code, _) = refusal(codex.option_args(Some("gpt-6-luna"), Some("ultra")));
         assert_eq!(code, codes::REQUEST_INVALID_PARAMS);
         assert_eq!(
             codex
-                .option_args(Some("gpt-5.6-sol"), Some("ultra"))
+                .option_args(Some("gpt-6.2-sol"), Some("ultra"))
                 .expect("sol goes up to ultra"),
-            ["-m", "gpt-5.6-sol", "-c", "model_reasoning_effort=ultra"]
+            ["-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=ultra"]
         );
 
         let antigravity = KindDecl::from_json(include_str!("../kinds/antigravity.json"))
@@ -3230,7 +3526,19 @@ mod tests {
 
         let gentle = KindDecl::from_json(include_str!("../kinds/gentle-shell.json"))
             .expect("gentle-shell parses");
-        assert!(gentle.model.is_none() && gentle.effort.is_none());
+        let gentle_model = gentle.model.as_ref().expect("gentle-shell takes a model");
+        assert_eq!(gentle_model.flag.as_deref(), Some("--model"));
+        assert!(
+            gentle_model.choices.is_empty(),
+            "no listing declares its choices"
+        );
+        assert_eq!(
+            gentle
+                .effort
+                .as_ref()
+                .and_then(|effort| effort.flag.as_deref()),
+            Some("--thinking")
+        );
     }
 
     fn with_sources(credentials: serde_json::Value) -> Vec<String> {

@@ -2,6 +2,7 @@
   "id": "claude",
   "name": "Claude",
   "icon": "claude",
+  "sign_in": "accounts",
   "program": ["claude"],
   "args": [],
   "prompt": { "mode": "argv", "separator": false, "paste": "bracketed", "submit": "\r", "mention": "@{path}" },

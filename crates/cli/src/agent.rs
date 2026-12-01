@@ -98,10 +98,11 @@ pub enum AgentCommand {
     SetOptions {
         /// Session id, or a unique prefix of at least 8 characters.
         session: String,
-        /// The model, one the kind takes at start.
+        /// The model, one the kind takes at start. Its ids come from `massorca agent models <kind>` (declared and listed).
         #[arg(long)]
         model: Option<String>,
-        /// The effort level, one the kind takes at start.
+        /// The effort level, one the kind takes at start. Its ids come from `massorca agent kinds` (the kind's levels) and
+        /// `massorca agent models <kind>` (a model's own levels).
         #[arg(long)]
         effort: Option<String>,
         /// Turns fast mode on.
@@ -243,6 +244,17 @@ pub struct AgentDelegateArgs {
     /// The child's permission mode, one its kind lists in `agent kinds`; the kind's default otherwise, never the parent's.
     #[arg(long, value_name = "MODE")]
     pub mode: Option<String>,
+    /// The child's model, passed to the kind's model flag; a kind that declares no model flag refuses it. Its ids come from
+    /// `massorca agent models <kind>` (declared and listed).
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// The child's reasoning effort, passed to the kind's effort flag; a kind that declares no effort flag refuses it. Its
+    /// ids come from `massorca agent kinds` (the kind's levels) and `massorca agent models <kind>` (a model's own levels).
+    #[arg(long, value_name = "EFFORT")]
+    pub effort: Option<String>,
+    /// Fast mode for the child: passed to the settings its kind declares for it. Needs a kind and a model that offer it.
+    #[arg(long)]
+    pub fast: bool,
 }
 
 #[derive(Debug, Args)]
@@ -352,10 +364,12 @@ pub struct AgentStartArgs {
     /// The permission mode, one the kind lists in `agent kinds`; the kind's default otherwise. A bypass mode must be named.
     #[arg(long, value_name = "MODE")]
     pub mode: Option<String>,
-    /// The model, passed to the kind's model flag; a kind that declares no model flag refuses it.
+    /// The model, passed to the kind's model flag; a kind that declares no model flag refuses it. Its ids come from
+    /// `massorca agent models <kind>` (declared and listed).
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
-    /// The reasoning effort, passed to the kind's effort flag; a kind that declares no effort flag refuses it.
+    /// The reasoning effort, passed to the kind's effort flag; a kind that declares no effort flag refuses it. Its ids come
+    /// from `massorca agent kinds` (the kind's levels) and `massorca agent models <kind>` (a model's own levels).
     #[arg(long, value_name = "EFFORT")]
     pub effort: Option<String>,
     /// Fast mode: passed to the settings the kind declares for it. Needs a kind and a model that offer it; a kind that
@@ -825,6 +839,9 @@ pub async fn execute(
                     same_workspace: args.same_workspace,
                     request_id: None,
                     permission_mode: args.mode,
+                    model: args.model,
+                    effort: args.effort,
+                    fast: args.fast.then_some(true),
                 })
                 .await?;
             let mut lines = agent_text::session_details(&delegated.session);

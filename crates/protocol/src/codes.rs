@@ -71,6 +71,8 @@ pub const SKILL_NOT_FOUND: &str = "skill.not_found";
 pub const SKILL_NOT_PLACEABLE: &str = "skill.not_placeable";
 /// Skill placement (SKL-02): the placement record on this host cannot be read, so nothing is removed.
 pub const SKILL_RECORD_INVALID: &str = "skill.record_invalid";
+/// Skill placement: another placement holds this host's placement lock past the wait; try again when it is done.
+pub const SKILL_PLACEMENT_BUSY: &str = "skill.placement_busy";
 /// A workspace has a live terminal or agent run, or is being removed: a removal whose runs did not stop stays
 /// `removing`, and a project with such a workspace cannot be forgotten.
 pub const WORKSPACE_BUSY: &str = "workspace.busy";
@@ -244,6 +246,9 @@ pub const SECRET_REQUEST_NOT_FOUND: &str = "secret.request_not_found";
 /// The request is no longer pending.
 pub const SECRET_REQUEST_RESOLVED: &str = "secret.request_resolved";
 
+/// No conversation with that id is in the logs this host reads (decision 0157).
+pub const HISTORY_NOT_FOUND: &str = "history.not_found";
+
 pub const AGENT_NOT_FOUND: &str = "agent.not_found";
 pub const AGENT_KIND_NOT_FOUND: &str = "agent.kind_not_found";
 /// The kind's package is available or disabled, not enabled (decision 0059); the data names the kind, the package and its
@@ -395,6 +400,8 @@ pub const EXTENSION_UNSAFE_PATH: &str = "extension.unsafe_path";
 pub const EXTENSION_UNSAFE_ENTRY: &str = "extension.unsafe_entry";
 pub const EXTENSION_LIMIT_EXCEEDED: &str = "extension.limit_exceeded";
 pub const EXTENSION_MISSING_FILE: &str = "extension.missing_file";
+/// The package needs a newer MassOrca than this host (`requires.massorca`); clients show its message.
+pub const EXTENSION_MIN_HOST_NOT_MET: &str = "extension.min_host_not_met";
 /// The source is not `catalogue:<id>`, `dir:<path>` or `file:<path>`.
 pub const EXTENSION_INVALID_SOURCE: &str = "extension.invalid_source";
 /// No catalogue entry has that id.

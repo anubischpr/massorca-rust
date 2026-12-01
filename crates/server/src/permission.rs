@@ -8,9 +8,11 @@ use massorca_protocol::methods::devices::scopes;
 use massorca_protocol::{ErrorBody, codes};
 
 mod board_place;
+mod list_scope;
 mod run_guard;
 
 pub(crate) use board_place::{BoardPlace, board_place, linked_place};
+pub(crate) use list_scope::{scope_project_list, scope_workspace_list};
 pub(crate) use run_guard::guard_run;
 
 /// What a method needs (`read`, `workspace`, `host-admin` in ADR 0002; `device-admin` in 0041).

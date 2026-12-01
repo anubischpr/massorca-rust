@@ -7,13 +7,17 @@
 
 use std::path::{Path, PathBuf};
 
+use massorca_core_agents::account_credential::Fingerprint;
 use massorca_core_agents::antigravity_usage::{self, AgyProgram, UsageOutcome, host_programs};
 use massorca_core_agents::resolve::{SearchEnv, VendorSearch, resolve_first};
-use massorca_core_agents::{KindDecl, built_ins};
+use massorca_core_agents::usual_key::KeySource;
+use massorca_core_agents::vendor_endpoint;
+use massorca_core_agents::{Agents, KindDecl, built_ins};
 use massorca_core_store::AgentAccountRow;
 use massorca_protocol::methods::usage::{HOST_ACCOUNT, UsageSource, UsageState};
 
-use super::{Outcome, Reading};
+use super::recovery::AuthMarks;
+use super::{Outcome, Reading, nan_api};
 
 /// The file that records the agy versions which billed a turn for `/usage`, in the host's profile folder.
 const ANTIGRAVITY_LATCH: &str = "antigravity-billed.json";
@@ -32,23 +36,39 @@ pub(super) enum HostRead {
     SignedOut,
     /// The agent's program is no longer a file on this host: its row keeps a backoff until detection drops it.
     Absent,
+    /// The vendor refused the key the agent uses on this host (HTTP 401 or 403), or it is the key it already refused,
+    /// which is not sent again. The fingerprint says which key, without it.
+    Refused(Fingerprint),
 }
 
-/// What a reader reads with: the kind's declaration, the program it runs on this host, and the host's profile folder,
-/// where a reader keeps what it needs between runs.
+/// What a reader reads with: the kind's declaration, the program it runs on this host, the host's profile folder,
+/// where a reader keeps what it needs between runs, the agent service, which knows the kinds and lends a usual key
+/// (decision 0176, amendment for Gentle Shell), where that key is looked for, and a key the vendor already refused.
 pub(super) struct Ctx {
     pub(super) decl: KindDecl,
     pub(super) program: Option<PathBuf>,
     pub(super) profile_dir: PathBuf,
+    pub(super) agents: Agents,
+    pub(super) keys: KeySource,
+    pub(super) refused: Option<Fingerprint>,
 }
 
 impl Ctx {
-    fn new(decl: KindDecl, search: &SearchEnv, profile_dir: &Path) -> Self {
+    fn new(
+        decl: KindDecl,
+        search: &SearchEnv,
+        profile_dir: &Path,
+        agents: &Agents,
+        refused: Option<Fingerprint>,
+    ) -> Self {
         let program = program_of(&decl, search);
         Self {
             decl,
             program,
             profile_dir: profile_dir.to_path_buf(),
+            agents: agents.clone(),
+            keys: KeySource::process(),
+            refused,
         }
     }
 }
@@ -70,14 +90,29 @@ pub(super) struct HostReader {
     pub(super) read: fn(&Ctx) -> HostRead,
 }
 
-/// The host readers. Antigravity's row exists when its `agy` is found on this host.
-pub(super) const READERS: &[HostReader] = &[ANTIGRAVITY];
+/// The host readers. Antigravity's row exists when its `agy` is found on this host; Gentle Shell's when its kind is
+/// enabled here and the gateway is reachable from this build.
+pub(super) const READERS: &[HostReader] = &[ANTIGRAVITY, GENTLE_SHELL];
 
 const ANTIGRAVITY: HostReader = HostReader {
     kind: "antigravity",
     detect: antigravity_detect,
     read: antigravity_read,
 };
+
+const GENTLE_SHELL: HostReader = HostReader {
+    kind: nan_api::KIND,
+    detect: gentle_shell_detect,
+    read: nan_api::read,
+};
+
+/// Gentle Shell is on this host when its kind is declared, valid and enabled here. Its gateway must also be reachable
+/// from this build: always in production, and in a build with test hooks only with a fake origin, so no test lists its
+/// row or reaches the real gateway.
+fn gentle_shell_detect(ctx: &Ctx) -> bool {
+    vendor_endpoint::reachable_origin(nan_api::KIND).is_some()
+        && ctx.agents.kind_enabled(nan_api::KIND)
+}
 
 /// `agy` is on this host when its program is found here.
 fn antigravity_detect(ctx: &Ctx) -> bool {
@@ -130,6 +165,20 @@ pub(super) fn outcome(read: HostRead) -> Outcome {
         HostRead::Failed(reason) => Outcome::Failed(reason.to_owned()),
         HostRead::SignedOut => Outcome::Parked(UsageState::SignedOut),
         HostRead::Absent => Outcome::Failed(ABSENT.to_owned()),
+        HostRead::Refused(_) => Outcome::KeyRefused,
+    }
+}
+
+/// The sign-in marks a host read leaves: a refused key's fingerprint, so it is not sent again until it changes;
+/// none after a read that worked or found nothing to read; `previous` otherwise.
+pub(super) fn marks(read: &HostRead, previous: AuthMarks) -> AuthMarks {
+    match read {
+        HostRead::Refused(fingerprint) => AuthMarks {
+            refused: Some(*fingerprint),
+            ..AuthMarks::default()
+        },
+        HostRead::NotConfigured | HostRead::Reading(_) => AuthMarks::default(),
+        _ => previous,
     }
 }
 
@@ -152,13 +201,13 @@ pub(super) fn reader_of(row: &AgentAccountRow) -> Option<&'static HostReader> {
 }
 
 /// The host rows on this host, one per reader whose kind is detected here.
-pub(super) fn rows(profile_dir: &Path) -> Vec<AgentAccountRow> {
-    rows_with(&VendorSearch::host().env(), profile_dir)
+pub(super) fn rows(agents: &Agents, profile_dir: &Path) -> Vec<AgentAccountRow> {
+    rows_with(agents, &VendorSearch::host().env(), profile_dir)
 }
 
 /// [`rows`] with the search path given.
-fn rows_with(search: &SearchEnv, profile_dir: &Path) -> Vec<AgentAccountRow> {
-    rows_of(READERS, &built_ins(), search, profile_dir)
+fn rows_with(agents: &Agents, search: &SearchEnv, profile_dir: &Path) -> Vec<AgentAccountRow> {
+    rows_of(READERS, &built_ins(), search, profile_dir, agents)
 }
 
 /// [`rows`] over `readers`, with the declarations and the search path given.
@@ -167,12 +216,13 @@ fn rows_of(
     decls: &[KindDecl],
     search: &SearchEnv,
     profile_dir: &Path,
+    agents: &Agents,
 ) -> Vec<AgentAccountRow> {
     readers
         .iter()
         .filter_map(|reader| {
             let decl = decls.iter().find(|decl| decl.id == reader.kind)?;
-            let ctx = Ctx::new(decl.clone(), search, profile_dir);
+            let ctx = Ctx::new(decl.clone(), search, profile_dir, agents, None);
             (reader.detect)(&ctx).then(|| row(&ctx))
         })
         .collect()
@@ -192,17 +242,90 @@ fn row(ctx: &Ctx) -> AgentAccountRow {
     }
 }
 
-/// Reads `reader` on this host with its kind's declaration, resolved here.
-pub(super) fn read(reader: &HostReader, profile_dir: &Path) -> HostRead {
-    read_with(reader, &VendorSearch::host().env(), profile_dir)
+/// Reads `reader` on this host with its kind's declaration, resolved here; `refused` is a key the vendor already
+/// refused, which is not sent again.
+pub(super) fn read(
+    reader: &HostReader,
+    agents: &Agents,
+    profile_dir: &Path,
+    refused: Option<Fingerprint>,
+) -> HostRead {
+    read_with(
+        reader,
+        agents,
+        &VendorSearch::host().env(),
+        profile_dir,
+        refused,
+    )
 }
 
 /// [`read`] with the search path given.
-fn read_with(reader: &HostReader, search: &SearchEnv, profile_dir: &Path) -> HostRead {
+fn read_with(
+    reader: &HostReader,
+    agents: &Agents,
+    search: &SearchEnv,
+    profile_dir: &Path,
+    refused: Option<Fingerprint>,
+) -> HostRead {
     match built_ins().into_iter().find(|decl| decl.id == reader.kind) {
-        Some(decl) => (reader.read)(&Ctx::new(decl, search, profile_dir)),
+        Some(decl) => (reader.read)(&Ctx::new(decl, search, profile_dir, agents, refused)),
         None => HostRead::NotConfigured,
     }
+}
+
+/// An agent service over an in-memory store and `profile`, that starts nothing, for the readers' tests.
+#[cfg(test)]
+pub(super) fn test_agents(profile: &Path) -> Agents {
+    use std::sync::Arc;
+
+    use massorca_core_agents::{AgentsConfig, BuiltInPackages};
+    use massorca_core_git::Git;
+    use massorca_core_store::Store;
+    use massorca_core_terminal::shell::EnvSnapshot;
+    use massorca_core_terminal::{ManagerConfig, TerminalManager};
+    use massorca_core_workspace::Workspaces;
+
+    let store = Store::open_in_memory().expect("an in-memory store");
+    Agents::new(AgentsConfig {
+        store: store.clone(),
+        terminals: TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test")),
+        workspaces: Arc::new(Workspaces::new(
+            store,
+            Git::with_binary("git"),
+            profile.join("workspaces"),
+        )),
+        profile_dir: profile.to_path_buf(),
+        massorca_bin: PathBuf::from("massorca"),
+        conversations_default: profile.join("Conversations"),
+        env_provider: None,
+        kind_packages: Arc::new(BuiltInPackages),
+        vendor_env: None,
+        vendor_search: VendorSearch::fixed(SearchEnv::default()),
+        kind_settings: None,
+    })
+}
+
+/// The host row of `kind`, for the readers' tests.
+#[cfg(test)]
+pub(super) fn test_row(kind: &str) -> AgentAccountRow {
+    AgentAccountRow {
+        id: HOST_ACCOUNT.to_owned(),
+        kind: kind.to_owned(),
+        label: kind.to_owned(),
+        created_at: 0,
+        identity: None,
+        state: "signed_in".to_owned(),
+        origin: "host".to_owned(),
+    }
+}
+
+/// The tests that point `gentle-shell` at a fake gateway, or list the host rows, take this lock: the fake origin is one
+/// global, and it makes Gentle Shell's row appear.
+#[cfg(test)]
+pub(super) fn gateway_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -294,39 +417,58 @@ mod tests {
     fn a_reader_is_listed_under_the_reserved_id_only_when_its_kind_is_detected() {
         let decls = built_ins();
         let search = SearchEnv::default();
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let agents = test_agents(dir.path());
         let profile = Path::new("profile");
-        let listed = rows_of(&[reader(detected)], &decls, &search, profile);
+        let listed = rows_of(&[reader(detected)], &decls, &search, profile, &agents);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, HOST_ACCOUNT);
         assert_eq!(listed[0].kind, "antigravity");
         assert_eq!(listed[0].label, "Antigravity");
-        assert!(rows_of(&[reader(undetected)], &decls, &search, profile).is_empty());
+        assert!(rows_of(&[reader(undetected)], &decls, &search, profile, &agents).is_empty());
     }
 
     #[test]
     fn a_reader_whose_kind_has_no_declaration_lists_no_row() {
         let search = SearchEnv::default();
-        let listed = rows_of(&[reader(detected)], &[], &search, Path::new("profile"));
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let agents = test_agents(dir.path());
+        let listed = rows_of(
+            &[reader(detected)],
+            &[],
+            &search,
+            Path::new("profile"),
+            &agents,
+        );
         assert!(listed.is_empty());
     }
 
     #[test]
     fn with_nothing_registered_a_test_build_never_searches_the_path() {
         let _lock = registry_lock();
+        let _gateway = gateway_lock();
         let dir = tempfile::tempdir().expect("a temporary folder");
         let (search, decoy_marker) = decoy_on_path(dir.path());
         let profile = dir.path().join("profile");
-        assert!(rows_with(&search, &profile).is_empty());
-        assert!(matches!(
-            read_with(&READERS[0], &search, &profile),
-            HostRead::NotConfigured
-        ));
+        let agents = test_agents(&profile);
+        assert!(rows_with(&agents, &search, &profile).is_empty());
+        for reader in READERS {
+            assert!(
+                matches!(
+                    read_with(reader, &agents, &search, &profile, None),
+                    HostRead::NotConfigured
+                ),
+                "{}",
+                reader.kind
+            );
+        }
         assert!(!decoy_marker.exists(), "the decoy agy on PATH never ran");
     }
 
     #[test]
     fn a_registered_program_is_the_one_a_test_build_lists_and_reads() {
         let _lock = registry_lock();
+        let _gateway = gateway_lock();
         let dir = tempfile::tempdir().expect("a temporary folder");
         let (search, decoy_marker) = decoy_on_path(dir.path());
         let fake_folder = dir.path().join("fake");
@@ -334,10 +476,11 @@ mod tests {
         let fake_marker = dir.path().join("fake-ran");
         let fake = write_agy(&fake_folder, &fake_marker);
         let profile = dir.path().join("profile");
+        let agents = test_agents(&profile);
         let _registration = host_programs::register_program("antigravity", &fake);
-        assert_eq!(rows_with(&search, &profile).len(), 1);
+        assert_eq!(rows_with(&agents, &search, &profile).len(), 1);
         assert!(matches!(
-            read_with(&READERS[0], &search, &profile),
+            read_with(&READERS[0], &agents, &search, &profile, None),
             HostRead::Reading(_)
         ));
         assert!(fake_marker.exists(), "the registered program ran");
@@ -434,5 +577,43 @@ mod tests {
             outcome(HostRead::Absent),
             Outcome::Failed(text) if text == ABSENT
         ));
+        let refused = Fingerprint::of(b"fake-refused-key");
+        assert!(matches!(
+            outcome(HostRead::Refused(refused)),
+            Outcome::KeyRefused
+        ));
+    }
+
+    #[test]
+    fn a_refused_key_is_remembered_until_a_read_works_or_finds_no_key() {
+        let refused = Fingerprint::of(b"fake-refused-key");
+        let kept = AuthMarks {
+            refused: Some(refused),
+            ..AuthMarks::default()
+        };
+        assert_eq!(
+            marks(&HostRead::Refused(refused), AuthMarks::default()),
+            kept
+        );
+        assert_eq!(marks(&HostRead::Failed("the read failed"), kept), kept);
+        assert_eq!(marks(&HostRead::NotConfigured, kept), AuthMarks::default());
+        let reading = HostRead::Reading(Reading::default());
+        assert_eq!(marks(&reading, kept), AuthMarks::default());
+    }
+
+    #[test]
+    fn gentle_shell_is_listed_only_with_a_fake_gateway_in_a_test_build() {
+        use massorca_core_agents::vendor_endpoint::test_hooks;
+        let _gateway = gateway_lock();
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let agents = test_agents(dir.path());
+        let search = SearchEnv::default();
+        assert!(rows_with(&agents, &search, dir.path()).is_empty());
+        let _fake = test_hooks::override_origin("gentle-shell", "http://127.0.0.1:9");
+        let listed = rows_with(&agents, &search, dir.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, "gentle-shell");
+        assert_eq!(listed[0].id, HOST_ACCOUNT);
+        assert_eq!(listed[0].label, "Gentle Shell");
     }
 }

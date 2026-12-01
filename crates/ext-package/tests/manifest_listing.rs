@@ -13,7 +13,7 @@ fn sticky_wall() -> Value {
         "publisher": "massorca",
         "description": "Notes on a wall, shared with your agents.",
         "api": "1.0",
-        "requires": { "massorca": ">=0.6.0" },
+        "requires": { "massorca": ">=0.1.0" },
         "views": 1,
         "surfaces": ["desktop", "android"],
         "modes": ["workspaces"],
@@ -34,7 +34,7 @@ fn agent_package(publisher: &str, id: &str) -> Value {
         "publisher": publisher,
         "description": "A coding agent.",
         "api": "1.0",
-        "requires": { "massorca": ">=0.6.0" },
+        "requires": { "massorca": ">=0.1.0" },
         "surfaces": ["desktop"],
         "modes": ["workspaces"],
         "permissions": [
@@ -97,7 +97,7 @@ fn a_data_only_theme_package_is_valid_and_categorised_as_themes() {
         "publisher": "acme",
         "description": "A dark theme.",
         "api": "1.0",
-        "requires": { "massorca": ">=0.6.0" },
+        "requires": { "massorca": ">=0.1.0" },
         "surfaces": ["desktop"],
         "modes": ["workspaces"],
         "contributes": { "themes": [{ "id": "night", "title": "Night", "document": "themes/night.json" }] }
