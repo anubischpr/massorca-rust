@@ -141,3 +141,63 @@ fn the_ssh_program_that_add_ssh_runs_is_the_one_massorca_ssh_names() {
     let runs = fs::read_to_string(&fixture.log).expect("the fake ssh logged its run");
     assert!(runs.contains("deploy@ssh-host.example"), "{runs}");
 }
+
+/// The argv of every run the fake logged, in order.
+fn logged_args(fixture: &Throwaway) -> Vec<Value> {
+    let Ok(text) = fs::read_to_string(&fixture.log) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(|line| {
+            let run: Value = serde_json::from_str(line).expect("a JSON line");
+            run["args"].clone()
+        })
+        .collect()
+}
+
+/// `host ssh-info --version` as JSON, with the fake's banner set to `banner`.
+fn version_document(banner: &str) -> (Throwaway, Value) {
+    let fixture = Throwaway::new();
+    let mut command = fixture.command(&with_json(&["host", "ssh-info", "--version"]));
+    command.env("FAKE_SSH_VERSION", banner);
+    let outcome = execute(&mut command).success();
+    let document = single_document(&outcome);
+    (fixture, document)
+}
+
+#[test]
+fn without_the_flag_there_is_no_openssh_field_and_no_run() {
+    let fixture = Throwaway::new();
+    let outcome = execute(&mut fixture.command(&with_json(&["host", "ssh-info"]))).success();
+    let document = single_document(&outcome);
+    assert!(document["result"].get("openssh").is_none(), "{document}");
+    assert!(
+        logged_args(&fixture).is_empty(),
+        "ssh-info must not run ssh"
+    );
+}
+
+#[test]
+fn version_runs_exactly_ssh_dash_v_and_allows_brokering_from_8_4() {
+    let (fixture, document) = version_document("OpenSSH_9.6p1, OpenSSL 3.0.13");
+    let openssh = &document["result"]["openssh"];
+    assert_eq!(openssh["version"], "9.6", "{document}");
+    assert_eq!(openssh["askpass_brokering"], "available", "{document}");
+    assert_eq!(logged_args(&fixture), vec![serde_json::json!(["-V"])]);
+}
+
+#[test]
+fn version_below_8_4_is_too_old_for_brokering() {
+    let (_fixture, document) = version_document("OpenSSH_8.3p1, OpenSSL 1.1.1");
+    let openssh = &document["result"]["openssh"];
+    assert_eq!(openssh["version"], "8.3", "{document}");
+    assert_eq!(openssh["askpass_brokering"], "too_old", "{document}");
+}
+
+#[test]
+fn an_unreadable_version_is_unknown_and_never_assumed_new_enough() {
+    let (_fixture, document) = version_document("not openssh at all");
+    let openssh = &document["result"]["openssh"];
+    assert!(openssh["version"].is_null(), "{document}");
+    assert_eq!(openssh["askpass_brokering"], "unknown", "{document}");
+}

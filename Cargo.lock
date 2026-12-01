@@ -3626,6 +3626,7 @@ dependencies = [
  "tracing-subscriber",
  "vt100",
  "windows-sys 0.61.2",
+ "zeroize",
  "zip",
 ]
 
@@ -3763,13 +3764,17 @@ name = "massorca-core-remote"
 version = "0.1.0"
 dependencies = [
  "massorca-process",
+ "rustix",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "uuid",
  "win32job",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

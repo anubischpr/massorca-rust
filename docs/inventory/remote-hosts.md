@@ -218,10 +218,28 @@ These rules recur across the features. They are the ones the owner's plan calls 
   - `ORCA_SSH_FORCE_SYSTEM_TRANSPORT` is not read.
   - No binary: a route dial fails with `host.unreachable` (exit 4); bootstrap fails with
     `ssh.not_found` (exit 1). The message names the fix: install OpenSSH or set `MASSORCA_SSH`.
-  - `massorca host ssh-info` shows the program that would run and where it came from.
+  - `massorca host ssh-info` shows the program that would run, where it came from, and the
+    options of each mode.
   - A relative `MASSORCA_SSH` is refused, not ignored.
-- **Not built:** ControlMaster connection reuse, interactive prompts (every connection is batch
-  mode), SOCKS proxying, and file transfer or SFTP (no folder downloads over SSH).
+  - Every ssh run is batch mode (`BatchMode=yes`) and fails fast, except
+    `host add-ssh --interactive`: its install steps drop batch mode and leave ssh's stderr on the
+    terminal, so a security key touch notice, a PIN, a password or a new host key can be asked
+    there. Each step is one ssh run and may ask again (decision 0137).
+  - No mode names an authentication method, so the user's config decides between keys, security
+    keys, GSSAPI and passwords; GSSAPI with an existing Kerberos ticket works in batch mode.
+  - A batch login failure has its own code (exit 4): `ssh.host_key_changed`,
+    `ssh.host_key_unknown`, `ssh.security_key_required`, `ssh.kerberos_failed` or
+    `ssh.login_refused`. The message says what to do (`--interactive`, `kinit`, ssh-agent) and
+    quotes ssh. A changed host key only says to confirm the new key with the host's owner first;
+    it never offers `--interactive`.
+  - On Windows an interactive ssh shares the CLI's console (no `CREATE_NO_WINDOW`), so its
+    prompts are not lost in a hidden console. Other failures stay
+    `host.unreachable`. The desktop still reports these as `host.unreachable`.
+  - Tested against a fake ssh only; a real key touch and a real Kerberos exchange are not proven
+    (decision 0137).
+- **Not built:** ControlMaster connection reuse, an askpass program of MassOrca's own (REM-03),
+  interactive route dials, SOCKS proxying, and file transfer or SFTP (no folder downloads over
+  SSH).
 - **Depends on:** REM-03, REM-05.
 
 ### REM-07 Connection lifecycle, reconnect and status

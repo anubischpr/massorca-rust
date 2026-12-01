@@ -11,13 +11,30 @@ publish.workspace = true
 massorca-process.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
 
-# A suspended spawn into a kill-on-close job, shared by core-git and the service (decision 0062).
+# The owner of the askpass endpoint's folder is checked by its effective uid (decision 0139).
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+# A suspended spawn into a kill-on-close job, shared by core-git and the service (decision 0062). The askpass pipe
+# and its owner-only DACL live in `ssh_pipe_windows` (decision 0139).
 [target.'cfg(windows)'.dependencies]
 win32job.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 massorca-process = { workspace = true, features = ["test-support"] }
