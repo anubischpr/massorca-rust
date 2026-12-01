@@ -106,8 +106,12 @@ and 0176 stands (the refresh token never leaves core-agents).
   Codex's app-server gets `account/rateLimits/read` over a pipe. Never a
   login. It is stopped, its whole process tree, when the credential file
   changes, when it exits, or at its time limit (25 s), whatever happens,
-  and the account is busy meanwhile: no removal, sign-in again or session
-  launch takes it. It may also write the CLI's own state in that home
+  and the account is busy meanwhile: no removal or sign-in again takes it.
+  A session launch on it always wins: it waits for the refresh, up to the
+  refresh's own bound, then stops it and starts; the launched CLI rotates
+  its own credential, and usage reads again later. A run whose CLI never
+  showed its prompt is an error that says so, not a refusal. It may also
+  write the CLI's own state in that home
   (`.claude.json` counters, history). The credential is then read again;
   a rotated token is sent once more, and an unchanged one is the token the
   endpoint already refused, so it is not sent again.

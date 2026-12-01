@@ -94,3 +94,37 @@ fn history_lists_and_shows_the_vendor_logs_through_an_autostarted_service() {
         "{stdout}"
     );
 }
+
+/// A service a test starts reads no real folder: the harness removes the vendor folder overrides and points the user home
+/// at an empty folder of the test's own, which on Windows is the only thing that keeps it off the real home.
+#[test]
+fn a_history_command_under_the_harness_sees_an_empty_fake_home() {
+    let sandbox = Sandbox::new();
+    sandbox.prepare_profile("default");
+    let command = sandbox.command("default");
+    let env: Vec<(String, Option<String>)> = command
+        .get_envs()
+        .map(|(name, value)| {
+            (
+                name.to_string_lossy().into_owned(),
+                value.map(|value| value.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    for name in ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
+        assert!(env.contains(&(name.to_owned(), None)), "{name} is removed");
+    }
+    let user_home = env
+        .iter()
+        .find(|(name, _)| name == "MASSORCA_SKILL_HOME")
+        .and_then(|(_, value)| value.clone())
+        .expect("the harness sets the user home");
+    assert!(
+        Path::new(&user_home).starts_with(sandbox.home()),
+        "the user home is inside the test's home"
+    );
+
+    let listed = sandbox.json_ok("default", &["history", "list"]);
+
+    assert_eq!(listed["conversations"], json!([]));
+}

@@ -219,3 +219,39 @@ fn create_opens_the_review_of_a_published_branch_and_refuses_an_unpublished_one(
         "https://github.com/acme/widgets/pull/8"
     );
 }
+
+#[test]
+fn refresh_now_asks_the_provider_again_and_refresh_queues_the_workspace() {
+    let sandbox = Sandbox::new();
+    let stand_in = tempfile::tempdir().expect("temp dir");
+    sandbox.set_env(
+        "MASSORCA_GH",
+        stand_in_gh(stand_in.path(), "[]")
+            .to_str()
+            .expect("utf-8 path"),
+    );
+    project_with_workspace(&sandbox, GITHUB, true);
+    let before = sandbox.json_ok("default", &["review", "show", "-w", "feature"]);
+    assert_eq!(before["outcome"], "no_review", "{before}");
+
+    std::fs::write(stand_in.path().join("list.json"), OPEN_FAILING).expect("a new answer");
+    let now = sandbox.json_ok("default", &["review", "refresh-now", "-w", "feature"]);
+    assert_eq!(now["outcome"], "review", "{now}");
+    assert_eq!(now["review"]["number"], 7);
+
+    let queued = sandbox.json_ok(
+        "default",
+        &["review", "refresh", "-w", "feature", "--active"],
+    );
+    assert_eq!(queued["queued"], true, "{queued}");
+    assert!(
+        queued["waiting"]
+            .as_u64()
+            .is_some_and(|waiting| waiting >= 1),
+        "{queued}"
+    );
+    sandbox
+        .run("default", &["review", "refresh", "-w", "feature"])
+        .success()
+        .stdout(contains("refresh queued"));
+}

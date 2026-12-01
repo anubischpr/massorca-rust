@@ -1,5 +1,6 @@
 //! `massorca review ...`: the pull or merge request of a workspace's branch, its checks, and creating one (decision 0186),
-//! the sign-in status of the host's provider tools (decision 0188), and the host's `gh` request budget (decision 0189).
+//! the sign-in status of the host's provider tools (decision 0188), the host's `gh` request budget (decision 0189), and
+//! the paced refresh of a workspace's review (decision 0200).
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -12,8 +13,8 @@ use massorca_protocol::methods::hosted_review::{
     HostedReviewCreateParams, HostedReviewCreated, HostedReviewCreationEligibility,
     HostedReviewForBranch, HostedReviewLookup, HostedReviewProgram, HostedReviewProviderStatusList,
     HostedReviewProviderStatusParams, HostedReviewRateLimit, HostedReviewRateLimitParams,
-    HostedReviewSignedIn, HostedReviewStale, HostedReviewStaleReason, HostedReviewState,
-    HostedReviewWorkspaceParams,
+    HostedReviewRefreshParams, HostedReviewSignedIn, HostedReviewStale, HostedReviewStaleReason,
+    HostedReviewState, HostedReviewWorkspaceParams,
 };
 
 use crate::connect::connect;
@@ -37,6 +38,22 @@ pub enum ReviewCommand {
     /// whether branch lookups are paused after a rate-limit refusal. Kept for 30 seconds; --force reads it again. Works
     /// with --host.
     Budget(BudgetArgs),
+    /// Queues a background refresh of the workspace's pull or merge request; the host refreshes at most 20 in five
+    /// minutes, 10 seconds apart, and --active ones first. Prints whether it was queued and how many wait.
+    Refresh(RefreshArgs),
+    /// Asks the provider for the workspace's pull or merge request now instead of the kept answer; past three in 30
+    /// seconds it prints the kept answer.
+    RefreshNow(WorkspaceArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RefreshArgs {
+    /// Workspace id, name or path; defaults to the current directory.
+    #[arg(short = 'w', long = "workspace")]
+    pub workspace: Option<String>,
+    /// The workspace is on screen: refresh it before the others.
+    #[arg(long)]
+    pub active: bool,
 }
 
 #[derive(Debug, Args)]
@@ -96,7 +113,35 @@ pub async fn execute(
         ReviewCommand::CanCreate(args) => can_create(&client, args, output).await,
         ReviewCommand::Providers(args) => providers(&client, args, output).await,
         ReviewCommand::Budget(args) => budget(&client, args, output).await,
+        ReviewCommand::Refresh(args) => refresh(&client, args, output).await,
+        ReviewCommand::RefreshNow(args) => refresh_now(&client, args, output).await,
     }
+}
+
+async fn refresh(client: &Client, args: RefreshArgs, output: Output) -> Result<(), CliError> {
+    let params = HostedReviewRefreshParams {
+        workspace: workspace_params(args.workspace)?.workspace,
+        active: args.active,
+    };
+    let queued = client.hosted_review_enqueue_refresh(&params).await?;
+    let line = if queued.queued {
+        format!("refresh queued; {} waiting", queued.waiting)
+    } else {
+        format!(
+            "not queued: {} active workspaces already wait",
+            queued.waiting
+        )
+    };
+    output.success(&queued, &[line]);
+    Ok(())
+}
+
+async fn refresh_now(client: &Client, args: WorkspaceArgs, output: Output) -> Result<(), CliError> {
+    let answer = client
+        .hosted_review_refresh_now(&workspace_params(args.workspace)?)
+        .await?;
+    output.success(&answer, &show_lines(&answer));
+    Ok(())
 }
 
 async fn budget(client: &Client, args: BudgetArgs, output: Output) -> Result<(), CliError> {
