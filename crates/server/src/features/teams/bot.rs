@@ -54,18 +54,24 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 }
 
 async fn list(ctx: RequestCtx, params: TeamRef) -> Result<BotList, ErrorBody> {
-    blocking(&ctx, move |store, _agents| {
-        let team = selectors::team(store, &params.team)?;
-        let rows = store.list_bots(&team.id).map_err(store_error)?;
-        let mut skills = store.team_bot_skills(&team.id).map_err(store_error)?;
-        Ok(BotList {
-            bots: rows
-                .iter()
-                .map(|row| bot_view(row, skills.remove(&row.id).unwrap_or_default()))
-                .collect(),
-        })
+    blocking(&ctx, move |store, agents| list_bots(store, agents, &params)).await
+}
+
+/// `team.bot_list` for the caller of `agents`: a run reads only a team with a place in its scope (decision 0191, G-d).
+pub(super) fn list_bots(
+    store: &Store,
+    agents: &Agents,
+    params: &TeamRef,
+) -> Result<BotList, ErrorBody> {
+    let team = super::run_lists::visible_team(store, agents, teams::BOT_LIST, &params.team)?;
+    let rows = store.list_bots(&team.id).map_err(store_error)?;
+    let mut skills = store.team_bot_skills(&team.id).map_err(store_error)?;
+    Ok(BotList {
+        bots: rows
+            .iter()
+            .map(|row| bot_view(row, skills.remove(&row.id).unwrap_or_default()))
+            .collect(),
     })
-    .await
 }
 
 async fn add(ctx: RequestCtx, params: BotAddParams) -> Result<Bot, ErrorBody> {

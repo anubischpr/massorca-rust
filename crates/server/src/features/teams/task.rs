@@ -224,7 +224,9 @@ pub(super) fn new_task_row(store: &Store, params: TaskCreateParams) -> Result<Ta
     Ok(row)
 }
 
-fn list_tasks(
+/// `task.list` for the caller of `agents`: an agent run sees its own team's tasks and those whose place is in its scope
+/// (decision 0191, G-d).
+pub(super) fn list_tasks(
     store: &Store,
     agents: &Agents,
     params: TaskListParams,
@@ -243,6 +245,7 @@ fn list_tasks(
     let rows = store
         .list_tasks(team.as_ref().map(|team| team.id.as_str()))
         .map_err(store_error)?;
+    let rows = super::run_lists::tasks_in_scope(store, agents, rows)?;
     let mut tasks = Vec::new();
     for row in rows {
         if project
