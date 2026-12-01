@@ -93,17 +93,17 @@ fn is_thread_config(value: &str) -> bool {
 }
 
 /// A JSON-RPC request line (the app-server leaves out the `jsonrpc` member on the wire).
-pub(super) fn request(id: u64, method: &str, params: Value) -> Vec<u8> {
+pub(crate) fn request(id: u64, method: &str, params: Value) -> Vec<u8> {
     line_of(&json!({ "id": id, "method": method, "params": params }))
 }
 
 /// A JSON-RPC notification line.
-pub(super) fn notification(method: &str) -> Vec<u8> {
+pub(crate) fn notification(method: &str) -> Vec<u8> {
     line_of(&json!({ "method": method, "params": {} }))
 }
 
 /// The `initialize` params: MassOrca's client info, with the experimental API pv96 opts into.
-pub(super) fn initialize_params() -> Value {
+pub(crate) fn initialize_params() -> Value {
     json!({
         "clientInfo": { "name": "massorca", "title": "MassOrca", "version": env!("CARGO_PKG_VERSION") },
         "capabilities": { "experimentalApi": true }

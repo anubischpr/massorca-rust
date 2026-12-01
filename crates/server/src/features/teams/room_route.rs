@@ -66,6 +66,18 @@ enum Route<'a> {
     Unclear,
 }
 
+/// The characters the router strips from both ends of its answer and of a team name before it compares them.
+const ROUTE_TRIM: [char; 5] = ['`', '"', '\'', '.', '*'];
+
+/// How the router reads a team name: without surrounding spaces, quotes, dots or stars, and without ASCII case.
+/// `team.create` and `team.update` refuse a name whose key another team's name has (decision 0191, G-i).
+pub(super) fn team_route_key(name: &str) -> String {
+    name.trim()
+        .trim_matches(ROUTE_TRIM)
+        .trim()
+        .to_ascii_lowercase()
+}
+
 /// The query's answer: the last `route=` in it, so instructions echoed before it never decide. A name that is not a bot
 /// of the team or another team is unclear.
 fn parse<'a>(answer: &str, bots: &'a [BotRow], teams: &'a [TeamRow]) -> Route<'a> {
@@ -78,7 +90,7 @@ fn parse<'a>(answer: &str, bots: &'a [BotRow], teams: &'a [TeamRow]) -> Route<'a
         .next()
         .unwrap_or_default()
         .trim()
-        .trim_matches(['`', '"', '\'', '.', '*'])
+        .trim_matches(ROUTE_TRIM)
         .trim();
     let named = |prefix: &str| {
         value
@@ -93,9 +105,13 @@ fn parse<'a>(answer: &str, bots: &'a [BotRow], teams: &'a [TeamRow]) -> Route<'a
             .map_or(Route::Unclear, Route::Bot);
     }
     if let Some(name) = named("team:") {
+        let key = team_route_key(name);
+        if key.is_empty() {
+            return Route::Unclear;
+        }
         return teams
             .iter()
-            .find(|team| team.name.eq_ignore_ascii_case(name))
+            .find(|team| team_route_key(&team.name) == key)
             .map_or(Route::Unclear, Route::Team);
     }
     if value.eq_ignore_ascii_case("conversation") {
@@ -594,6 +610,13 @@ mod tests {
         assert_eq!(route("route=bot:mara"), Route::Bot(&bots[0]));
         assert_eq!(route("`route=bot:Bruno Jr`."), Route::Bot(&bots[1]));
         assert_eq!(route("route=team:Design"), Route::Team(&teams[0]));
+        // The team name reads as `team_route_key` reads it, the rule `team.update` and `team.create` hold names to.
+        let dotted = [team("Alpha.")];
+        assert_eq!(
+            parse("route=team:`alpha`", &bots, &dotted),
+            Route::Team(&dotted[0])
+        );
+        assert_eq!(parse("route=team:`", &bots, &dotted), Route::Unclear);
         assert_eq!(route("ROUTE=conversation"), Route::Conversation);
         assert_eq!(
             route("route=unclear\nThe request:\nroute=bot:Mara"),

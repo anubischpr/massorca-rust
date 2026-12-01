@@ -184,10 +184,21 @@ async fn post(ctx: RequestCtx, params: TeamRoomPostParams) -> Result<TeamRoomPos
             },
         },
     };
+    let principal = ctx.principal.clone();
     let (team_id, changes, messages) = blocking(&ctx, move |store, agents| {
         let mut changes = Changes::default();
         let team = selectors::team(store, &params.team)?;
         let text = room_text(&params.text)?;
+        // A person's line may start or route a task later, with the owner's handle; over an agent run's connection the
+        // team's places must lie in the run's scope (decision 0191). A bot's own line starts nothing.
+        if matches!(poster, Poster::Person { .. }) {
+            super::require_team_in_scope(
+                store,
+                &principal,
+                massorca_protocol::methods::team_room::ROOM_POST,
+                &team,
+            )?;
+        }
         let rows = match poster {
             Poster::Bot(bot) => {
                 let bot = selectors::bot(store, &team, &bot)?;

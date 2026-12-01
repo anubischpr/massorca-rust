@@ -237,8 +237,9 @@ fn a_service_restart_leaves_the_session_exited_by_the_service_stopping() {
     let shown = sandbox.json_ok("default", &["agent", "status", &session]);
     assert_eq!(shown["execution"]["state"], "exited");
     assert_eq!(shown["execution"]["exit"]["reason"], "service_stopped");
-    // Either service may record the end: the stopping one with the program's exit code when it saw the program end
-    // with one, the next one with no code. Both read "service stopped".
+    // Either service may record the end: the stopping one with what the program ended with (an exit code, or on
+    // Windows the console close it sent, read as signal Interrupt), the next one with neither. All read "service
+    // stopped": the host stopped its own session, the agent did not crash.
     let listed = sandbox.run("default", &["agent", "list"]).success();
     let line = stdout_text(&listed)
         .lines()
@@ -246,9 +247,11 @@ fn a_service_restart_leaves_the_session_exited_by_the_service_stopping() {
         .map(str::to_owned)
         .expect("the session is listed");
     let code = shown["execution"]["exit"]["code"].as_i64();
-    let expected = match code {
-        Some(code) => format!("exited (service stopped, code {code})"),
-        None => "exited (service stopped)".to_owned(),
+    let signal = shown["execution"]["exit"]["signal"].as_str();
+    let expected = match (code, signal) {
+        (Some(code), _) => format!("exited (service stopped, code {code})"),
+        (None, Some(signal)) => format!("exited (service stopped, signal {signal})"),
+        (None, None) => "exited (service stopped)".to_owned(),
     };
     assert!(line.contains(&expected), "{line}");
 }

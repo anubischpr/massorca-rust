@@ -1,6 +1,7 @@
 //! Where the shell's view models come from (decision 0023). Sample data now;
 //! a `ClientDataSource` on the `client` crate later, through the same trait.
 
+use crate::model::agent_sessions::built_in_agent_name;
 use crate::model::project_icon::ProjectGlyph;
 use crate::model::shell::{
     Agent, AgentState, HostGroup, HostReach, ProjectGroup, SessionRow, ShellSnapshot,
@@ -22,6 +23,7 @@ pub struct SampleDataSource;
 struct Ws(&'static str, Option<&'static str>, &'static str);
 
 fn session(ws: Ws, id: &str, title: &str, agent: Agent, state: AgentState) -> SessionRow {
+    let agent_name = built_in_agent_name(&agent).to_owned();
     SessionRow {
         id: id.into(),
         title: title.into(),
@@ -36,6 +38,10 @@ fn session(ws: Ws, id: &str, title: &str, agent: Agent, state: AgentState) -> Se
         can_bring_back: false,
         unread: false,
         archived: false,
+        last_activity_ms: None,
+        agent_name,
+        model_label: None,
+        preview: None,
         children: Vec::new(),
     }
 }
@@ -174,6 +180,15 @@ impl DataSource for SampleDataSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sample_sessions_name_their_agents_as_the_service_does() {
+        let snap = SampleDataSource.snapshot();
+        let sessions = &snap.projects[0].hosts[0].sessions;
+        assert_eq!(sessions[0].title, "Implementation of master catalogs");
+        assert_eq!(sessions[0].agent_name, "Claude", "the tooltip names it");
+        assert_eq!(sessions[1].agent_name, "Codex");
+    }
 
     #[test]
     fn sample_data_covers_every_agent_state_shown_in_the_sidebar() {

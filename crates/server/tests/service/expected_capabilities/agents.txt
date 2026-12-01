@@ -9,7 +9,9 @@ agent-options/1
 agent-options-live/1
 agent-fast/1
 agent-fork/1
+agent-delegate-options/1
 agent-import-detect/1
 agent-models/1
 agent-title/1
 agent-prompt-attachments/1
+agent-run-identity/1

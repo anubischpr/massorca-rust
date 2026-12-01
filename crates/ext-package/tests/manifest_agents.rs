@@ -12,7 +12,7 @@ fn agent_package(publisher: &str, id: &str) -> Value {
         "publisher": publisher,
         "description": "A coding agent.",
         "api": "1.0",
-        "requires": { "massorca": ">=0.6.0" },
+        "requires": { "massorca": ">=0.1.0" },
         "surfaces": ["desktop"],
         "modes": ["workspaces"],
         "permissions": [
