@@ -154,6 +154,7 @@ fn main() -> ExitCode {
         Some("gentle-shell") => return gentle_shell(),
         Some("app-server") => return codex_app_server(),
         Some("models") => return models(),
+        Some("--list-models") => return pi_models(),
         // Print mode is the title one-shot (it asks for text output), a chat run (it asks for partial messages) or the
         // model listing (decision 0166).
         Some("-p") if prints_text() => return oneshot(),
@@ -711,6 +712,25 @@ fn models() -> ExitCode {
         None => {
             let _ = writeln!(out, "nothing a listing can read");
         }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Set to a file, each `--list-models` run appends a line to it, so a test can count the runs (decision 0166, amendment).
+const PI_RUNS_ENV: &str = "FAKE_AGENT_PI_RUNS";
+/// Set to a file, `--list-models` prints the file's text: the preamble and the table a Gentle Shell CLI prints.
+const PI_OUTPUT_ENV: &str = "FAKE_AGENT_PI_OUTPUT";
+/// Set to any value, `--list-models` exits 1 after its output: a setup that failed.
+const PI_EXIT_FAIL_ENV: &str = "FAKE_AGENT_PI_EXIT_FAIL";
+
+/// `--list-models`: prints the output file's text and counts the run (decision 0166, amendment).
+fn pi_models() -> ExitCode {
+    append_to(PI_RUNS_ENV, "run");
+    if let Some(text) = env::var_os(PI_OUTPUT_ENV).and_then(|path| fs::read_to_string(path).ok()) {
+        let _ = io::stdout().lock().write_all(text.as_bytes());
+    }
+    if env::var_os(PI_EXIT_FAIL_ENV).is_some() {
+        return ExitCode::from(1);
     }
     ExitCode::SUCCESS
 }

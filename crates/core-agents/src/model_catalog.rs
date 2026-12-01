@@ -3,13 +3,14 @@
 //! cached per (kind, account) for a while, and a failed listing is remembered for a shorter time.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use massorca_core_store::now_ms;
 use massorca_protocol::codes;
@@ -493,11 +494,36 @@ pub struct Failed {
     pub error: ModelListingError,
 }
 
+/// The program file a `pi-table` listing ran from: its resolved path, size and modified time (decision 0166, amendment). Its
+/// listing runs once per stamp, so an installed version of the program is run at most once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramStamp {
+    path: PathBuf,
+    len: u64,
+    modified_ms: u64,
+}
+
+impl ProgramStamp {
+    /// The stamp of the program file at `path`, or `None` when its metadata cannot be read. Nothing runs to read it:
+    /// `--version` is not asked, since it may provision the agent home too.
+    pub fn of(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            len: metadata.len(),
+            modified_ms: u64::try_from(modified.as_millis()).unwrap_or(u64::MAX),
+        })
+    }
+}
+
 /// What is known about one listing: the latest answer, and the latest failure when that came after the answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Entry {
     pub listed: Option<Fetched>,
     pub failed: Option<Failed>,
+    /// The program stamp the latest outcome came from. Set for a `pi-table` listing only (decision 0166, amendment).
+    pub stamp: Option<ProgramStamp>,
 }
 
 impl Entry {
@@ -616,6 +642,8 @@ pub struct Leader<'a> {
     key: ListingKey,
     running: Arc<Running>,
     started_ms: u64,
+    /// The program stamp the listing runs for, recorded with its outcome (decision 0166, amendment).
+    stamp: Option<ProgramStamp>,
     finished: bool,
 }
 
@@ -623,8 +651,13 @@ impl Leader<'_> {
     /// Reports the outcome to this call and to the calls waiting for the listing, and returns the answer.
     pub fn finish(mut self, outcome: Result<Vec<Listed>, ModelListingError>) -> Entry {
         self.finished = true;
-        self.cache
-            .settle(&self.key, &self.running, self.started_ms, outcome)
+        self.cache.settle(
+            &self.key,
+            &self.running,
+            self.started_ms,
+            self.stamp.clone(),
+            outcome,
+        )
     }
 }
 
@@ -635,8 +668,13 @@ impl Drop for Leader<'_> {
                 ModelListingFailure::Failed,
                 "the listing ended without an answer",
             );
-            self.cache
-                .settle(&self.key, &self.running, self.started_ms, Err(error));
+            self.cache.settle(
+                &self.key,
+                &self.running,
+                self.started_ms,
+                self.stamp.clone(),
+                Err(error),
+            );
         }
     }
 }
@@ -649,6 +687,39 @@ impl ModelCache {
         if !refresh && let Some(entry) = fresh_entry(state.entries.get(key), now_ms) {
             return Claim::Fresh(entry);
         }
+        self.lead(&mut state, key, now_ms, None)
+    }
+
+    /// What a call gets for a `pi-table` listing, which runs once per program stamp (decision 0166, amendment): the cached
+    /// outcome while it came from `stamp`, however old it is, since no refresh asks it again. Otherwise the call waits for
+    /// a running listing or leads a new one, which records `stamp` with its outcome, so a failure of that program is kept
+    /// too. Without a stamp, nothing is served as fresh.
+    pub fn claim_stamped(
+        &self,
+        key: &ListingKey,
+        stamp: Option<&ProgramStamp>,
+        now_ms: u64,
+    ) -> Claim<'_> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(stamp) = stamp
+            && let Some(entry) = state
+                .entries
+                .get(key)
+                .filter(|entry| entry.stamp.as_ref() == Some(stamp))
+        {
+            return Claim::Fresh(entry.clone());
+        }
+        self.lead(&mut state, key, now_ms, stamp.cloned())
+    }
+
+    /// The listing already running for `key`, or the lead of a new one, which records `stamp` with its outcome.
+    fn lead(
+        &self,
+        state: &mut CacheState,
+        key: &ListingKey,
+        now_ms: u64,
+        stamp: Option<ProgramStamp>,
+    ) -> Claim<'_> {
         if let Some(running) = state.running.get(key) {
             return Claim::Waiting(Arc::clone(running));
         }
@@ -659,6 +730,7 @@ impl ModelCache {
             key: key.clone(),
             running,
             started_ms: now_ms,
+            stamp,
             finished: false,
         })
     }
@@ -747,6 +819,7 @@ impl ModelCache {
         key: &ListingKey,
         running: &Arc<Running>,
         at_ms: u64,
+        stamp: Option<ProgramStamp>,
         outcome: Result<Vec<Listed>, ModelListingError>,
     ) -> Entry {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -754,6 +827,7 @@ impl ModelCache {
             Ok(models) => Entry {
                 listed: Some(Fetched { at_ms, models }),
                 failed: None,
+                stamp,
             },
             Err(error) => Entry {
                 listed: state
@@ -761,6 +835,7 @@ impl ModelCache {
                     .get(key)
                     .and_then(|cached| cached.listed.clone()),
                 failed: Some(Failed { at_ms, error }),
+                stamp,
             },
         };
         if !running.superseded.load(Ordering::SeqCst) {
@@ -950,16 +1025,31 @@ impl Agents {
             account: home.as_ref().map(|(id, _)| id.clone()),
         };
         let now = u64::try_from(now_ms()).unwrap_or(0);
-        let entry = match self.model_cache().claim(&key, now, refresh) {
+        // A `pi-table` listing runs once per program stamp, whatever `refresh` asks (decision 0166, amendment).
+        let pi_table = discover.format == ListingFormat::PiTable;
+        let stamp = program
+            .as_deref()
+            .filter(|_| pi_table)
+            .and_then(ProgramStamp::of);
+        let claim = if pi_table {
+            self.model_cache().claim_stamped(&key, stamp.as_ref(), now)
+        } else {
+            self.model_cache().claim(&key, now, refresh)
+        };
+        let entry = match claim {
             Claim::Fresh(entry) => entry,
             Claim::Waiting(running) => running.wait(),
             Claim::Lead(leader) => {
-                let outcome = match program {
+                let outcome = match &program {
                     None => Err(listing_error(
                         ModelListingFailure::CliMissing,
                         "the kind's program was not found",
                     )),
-                    Some(program) => self.list_models(&decl, &program, discover, home.as_ref()),
+                    Some(_) if pi_table && stamp.is_none() => Err(listing_error(
+                        ModelListingFailure::Failed,
+                        "the kind's program cannot be read",
+                    )),
+                    Some(program) => self.list_models(&decl, program, discover, home.as_ref()),
                 };
                 leader.finish(outcome)
             }
@@ -990,15 +1080,17 @@ impl Agents {
             if let Some(listed) = self.model_cache().last_listing(&key) {
                 version_choices(&mut model.choices, &listed);
             }
-            let discovers = catalog.find(&kind.id).is_some_and(|entry| {
+            // A `pi-table` listing is only ever run on demand, since its program may provision (decision 0166, amendment).
+            let background = catalog.find(&kind.id).is_some_and(|entry| {
                 entry.enabled()
                     && entry
                         .valid()
                         .and_then(|decl| decl.model.as_ref())
-                        .is_some_and(|model| model.discover.is_some())
+                        .and_then(|model| model.discover.as_ref())
+                        .is_some_and(|discover| discover.format != ListingFormat::PiTable)
             });
             // An active account with no usable home is refused by the listing anyway, so none is started for it.
-            if kind.detected && kind.credentials.imported && discovers && key.account.is_some() {
+            if kind.detected && kind.credentials.imported && background && key.account.is_some() {
                 self.list_in_background(key);
             }
         }
@@ -1129,7 +1221,16 @@ impl Agents {
             self.listing_timeout(),
         )
         .and_then(|stdout| {
-            let listed = within_declared_levels(parse_listing(discover.format, &stdout), decl);
+            let rows = match discover.format {
+                ListingFormat::PiTable => pi_table::pi_table_rows(&stdout).ok_or_else(|| {
+                    listing_error(
+                        ModelListingFailure::Failed,
+                        "the vendor CLI printed no model table",
+                    )
+                })?,
+                format => parse_listing(format, &stdout),
+            };
+            let listed = within_declared_levels(rows, decl);
             if listed.is_empty() {
                 Err(listing_error(
                     ModelListingFailure::NoModels,
@@ -1199,7 +1300,9 @@ fn run_listing(
             "the vendor CLI did not list its models in time",
         ));
     }
-    if run.exit != Some(0) {
+    // A `pi-table` listing reads its table whatever the exit status: a setup that failed may still print one. A run that
+    // prints no table is refused when its output is read (decision 0166, amendment).
+    if run.exit != Some(0) && discover.format != ListingFormat::PiTable {
         return Err(listing_error(
             ModelListingFailure::Failed,
             "the vendor CLI exited without listing its models",
@@ -1931,6 +2034,7 @@ mod tests {
                 at_ms: 9,
                 error: failure(ModelListingFailure::Failed, "exit 2"),
             }),
+            stamp: None,
         };
         let shown = view(&declared, Some(&entry));
         assert_eq!(shown.fetched_at_ms, Some(7));
@@ -2137,6 +2241,97 @@ mod tests {
         assert!(
             cache.start_background(&key, 50_000).is_some(),
             "an account change drops the refusal"
+        );
+    }
+
+    fn program_stamp(name: &str, len: u64, modified_ms: u64) -> ProgramStamp {
+        ProgramStamp {
+            path: PathBuf::from(name),
+            len,
+            modified_ms,
+        }
+    }
+
+    #[test]
+    fn pi_table_answer_is_served_for_its_program_stamp_only() {
+        let cache = ModelCache::default();
+        let usual = key("gentle-shell", None);
+        let first = program_stamp("gentle-shell", 10, 1_000);
+        let Claim::Lead(leader) = cache.claim_stamped(&usual, Some(&first), 5) else {
+            panic!("the first request runs the listing");
+        };
+        leader.finish(Ok(listed("nan/glm5.3")));
+        let hour = 60 * 60 * 1000;
+        match cache.claim_stamped(&usual, Some(&first), hour) {
+            Claim::Fresh(entry) => assert_eq!(
+                entry.listed.map(|listing| listing.models[0].id.clone()),
+                Some("nan/glm5.3".to_owned()),
+                "the same program is answered from the cache, however old the answer is"
+            ),
+            other => panic!("the same program is not run again: {other:?}"),
+        }
+        let grown = program_stamp("gentle-shell", 11, 1_000);
+        assert!(
+            matches!(
+                cache.claim_stamped(&usual, Some(&grown), hour),
+                Claim::Lead(_)
+            ),
+            "a program that changed runs again"
+        );
+    }
+
+    #[test]
+    fn pi_table_failure_is_kept_for_its_program_stamp() {
+        let cache = ModelCache::default();
+        let usual = key("gentle-shell", None);
+        let first = program_stamp("gentle-shell", 10, 1_000);
+        let Claim::Lead(leader) = cache.claim_stamped(&usual, Some(&first), 5) else {
+            panic!("the first request runs the listing");
+        };
+        leader.finish(Err(failure(
+            ModelListingFailure::Failed,
+            "the output has no model table",
+        )));
+        match cache.claim_stamped(&usual, Some(&first), 60 * 60 * 1000) {
+            Claim::Fresh(entry) => assert_eq!(
+                entry.failed.map(|failed| failed.error.code),
+                Some(ModelListingFailure::Failed),
+                "a failed run is the answer for its program until the program changes"
+            ),
+            other => panic!("a failed run is not run again for its program: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pi_table_program_stamp_follows_the_file_size_and_modified_time() {
+        use std::{fs, time::SystemTime};
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let program = folder.path().join("gentle-shell-program");
+        fs::write(&program, b"one").expect("the program file");
+        let first = ProgramStamp::of(&program).expect("a readable program has a stamp");
+        assert_eq!(
+            ProgramStamp::of(&program),
+            Some(first.clone()),
+            "reading it again gives the same stamp"
+        );
+        fs::write(&program, b"three").expect("the program grows");
+        let grown = ProgramStamp::of(&program).expect("a stamp after the program grew");
+        assert_ne!(grown, first, "a new size is a new program");
+        let file = fs::File::options()
+            .write(true)
+            .open(&program)
+            .expect("the program file");
+        file.set_modified(SystemTime::now() + Duration::from_secs(3600))
+            .expect("a new modified time");
+        assert_ne!(
+            ProgramStamp::of(&program),
+            Some(grown),
+            "a new modified time is a new program"
+        );
+        assert_eq!(
+            ProgramStamp::of(&folder.path().join("missing")),
+            None,
+            "a missing program has no stamp"
         );
     }
 
