@@ -3,8 +3,8 @@
 use clap::{Args, Subcommand};
 use massorca_client::Client;
 use massorca_protocol::methods::files::{
-    FileEntry, FileKind, FileList, FileListParams, FileRead, FileReadParams, MAX_RANGE_BYTES,
-    MAX_READ_BYTES,
+    FileEntry, FileKind, FileList, FileListParams, FileRead, FileReadParams,
+    FileReadRecordedParams, MAX_RANGE_BYTES, MAX_READ_BYTES,
 };
 
 use crate::connect::connect;
@@ -20,6 +20,9 @@ pub enum FileCommand {
     /// Prints a workspace file. A whole file is read up to 4 MiB; `--offset` and `--length` read a range of at
     /// most 256 KiB.
     Cat(CatArgs),
+    /// Prints a file an agent wrote in a chat (REM-27): an absolute path the chat's journal records as written by a
+    /// file-writing tool. Only that path is read, whole and up to 4 MiB; other paths are refused.
+    Recorded(RecordedArgs),
 }
 
 /// The workspace whose files are read.
@@ -39,6 +42,15 @@ pub struct LsArgs {
     /// Most entries listed (default 1000, at most 10000).
     #[arg(long, value_name = "N")]
     pub limit: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub struct RecordedArgs {
+    /// The absolute path, spelled as the chat's journal spells it.
+    pub path: String,
+    /// The chat session whose journal recorded the write.
+    #[arg(long, value_name = "ID")]
+    pub chat: String,
 }
 
 #[derive(Debug, Args)]
@@ -67,6 +79,7 @@ pub async fn execute(
     match command {
         FileCommand::Ls(args) => run_ls(&client, rules, args, output).await,
         FileCommand::Cat(args) => run_cat(&client, rules, args, output).await,
+        FileCommand::Recorded(args) => run_recorded(&client, args, output).await,
     }
 }
 
@@ -105,6 +118,17 @@ async fn run_cat(
     Ok(())
 }
 
+async fn run_recorded(client: &Client, args: RecordedArgs, output: Output) -> Result<(), CliError> {
+    let read = client
+        .file_read_recorded(&FileReadRecordedParams {
+            session: args.chat,
+            path: args.path,
+        })
+        .await?;
+    output.success(&read, &[recorded_text(&read)]);
+    Ok(())
+}
+
 /// One line per entry: its kind, a file's size, and its name, a directory's with a trailing `/`.
 pub fn list_lines(list: &FileList) -> Vec<String> {
     let mut lines: Vec<String> = list.entries.iter().map(entry_line).collect();
@@ -131,6 +155,29 @@ fn entry_line(entry: &FileEntry) -> String {
     format!("{kind:<5} {size:>10}  {}{suffix}", entry.name)
 }
 
+/// A recorded file's text. A binary file cannot be previewed and a file over the whole-read limit is refused, so each
+/// is said rather than printed.
+pub fn recorded_text(read: &FileRead) -> String {
+    if read.too_large {
+        return format!(
+            "{}: {} bytes, over the {} MiB limit of a whole read; it is refused",
+            read.path,
+            read.size,
+            MAX_READ_BYTES >> 20
+        );
+    }
+    let bytes = read.decoded().unwrap_or_default();
+    if read.binary {
+        return format!(
+            "{}: {} bytes of binary data; it cannot be previewed; use --json for the bytes",
+            read.path,
+            bytes.len()
+        );
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    text.strip_suffix('\n').unwrap_or(&text).to_owned()
+}
+
 /// The file's text, or a summary when it is binary or too large to read whole.
 pub fn cat_text(read: &FileRead) -> String {
     if read.too_large {
@@ -153,4 +200,57 @@ pub fn cat_text(read: &FileRead) -> String {
     }
     let text = String::from_utf8_lossy(&bytes);
     text.strip_suffix('\n').unwrap_or(&text).to_owned()
+}
+
+#[cfg(test)]
+mod recorded_tests {
+    use massorca_client::ClientError;
+    use massorca_protocol::methods::files::FileRead;
+
+    use super::recorded_text;
+    use crate::error::CliError;
+
+    fn read(size: u64, base64: Option<&str>, binary: bool, too_large: bool) -> FileRead {
+        FileRead {
+            path: "/work/out/report.html".to_owned(),
+            size,
+            offset: 0,
+            content_base64: base64.map(str::to_owned),
+            binary,
+            too_large,
+        }
+    }
+
+    #[test]
+    fn a_recorded_text_file_prints_its_text_without_the_final_line_break() {
+        let text = recorded_text(&read(12, Some("PGgxPmhpPC9oMT4K"), false, false));
+        assert_eq!(text, "<h1>hi</h1>");
+    }
+
+    #[test]
+    fn a_binary_recorded_file_is_said_not_to_be_previewable() {
+        let text = recorded_text(&read(3, Some("AAEC"), true, false));
+        assert!(text.contains("cannot be previewed"), "{text}");
+        assert!(!text.contains('\u{0}'));
+    }
+
+    #[test]
+    fn an_oversize_recorded_file_is_said_to_be_refused() {
+        let text = recorded_text(&read(5 << 20, None, false, true));
+        assert!(text.contains("is refused"), "{text}");
+    }
+
+    #[test]
+    fn an_older_host_is_reported_with_the_update_the_host_message() {
+        let error = CliError::from(ClientError::HostTooOld {
+            what: "file.read_recorded".to_owned(),
+        });
+        assert_eq!(error.code, "host.too_old");
+        assert_eq!(error.exit_code, 1);
+        assert!(
+            error.message.contains("update the host"),
+            "{}",
+            error.message
+        );
+    }
 }
