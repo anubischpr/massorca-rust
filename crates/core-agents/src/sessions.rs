@@ -766,6 +766,8 @@ impl Agents {
         if let Some(request_id) = &params.request_id
             && let Some(row) = self.store().find_agent_session_by_request_id(request_id)?
         {
+            // A run gets a repeated start's session only inside its scope (decision 0191).
+            self.check_caller_at(&row.workspace_id, "repeating a start")?;
             return self.view(row);
         }
         let chosen = match params.workspace.as_deref() {
@@ -1088,7 +1090,7 @@ impl Agents {
     ) -> Result<AgentSession, AgentError> {
         let row = self.resolve(selector)?;
         // An agent run resumes only sessions of its own scope (decision 0191).
-        self.check_caller_at(&row.workspace_id)?;
+        self.check_caller_at(&row.workspace_id, "resuming a session")?;
         // A chat session resumes as a chat (decision 0101, D9), never as a terminal run; it needs the same support as a chat
         // start. A caller may hold a gate, so the support is read from the cache with no wait: the caller waits for a
         // pending probe before its gates with `prepare_chat_resume`, as `resume` does.
@@ -3796,6 +3798,56 @@ pub(crate) mod tests {
             .resume_at(&other, None, SecretGrant::Provide, None, None)
             .unwrap_err();
         assert_ne!(owner.code, codes::PERMISSION_RUN_SCOPE, "{}", owner.message);
+    }
+
+    /// A repeated start's answer is the session it made first, so a run gets it only inside its scope (decision 0191): a
+    /// run that names the request id of an owner's start elsewhere is refused, not shown that session. The owner is not.
+    #[test]
+    fn a_run_handle_reads_no_repeated_start_outside_its_scope() {
+        let (agents, workspace, profile) = service();
+        let other_project = scope_project(&agents, ProjectKind::Folder, false);
+        let elsewhere = scope_workspace(
+            &agents,
+            profile.path(),
+            &other_project,
+            WorkspaceKind::Folder,
+        );
+        let owners = |workspace: &str, request: &str| {
+            let id = scope_run(&agents, workspace, &format!("{request}-token"));
+            let mut row = agents.store().get_agent_session(&id).unwrap().unwrap();
+            agents.store().delete_agent_session(&id).unwrap();
+            row.request_id = Some(request.to_owned());
+            agents.store().insert_agent_session(&row).unwrap();
+            id
+        };
+        let outside = owners(&elsewhere, "owner-request");
+        let inside = owners(&workspace, "own-request");
+        let session = scope_run(&agents, &workspace, "run-token");
+        let identity = agents.run_identity(&session, "run-token").unwrap().unwrap();
+        let run = agents.for_caller(Some(Arc::new(identity)));
+        let repeat = |workspace: &str, request: &str| AgentStartParams {
+            request_id: Some(request.to_owned()),
+            ..start_in(Some(workspace), None)
+        };
+
+        let refused = run
+            .start(repeat(&workspace, "owner-request"), SecretGrant::Provide)
+            .unwrap_err();
+        assert_eq!(
+            refused.code,
+            codes::PERMISSION_RUN_SCOPE,
+            "{}",
+            refused.message
+        );
+        assert!(!refused.message.contains(&outside), "{}", refused.message);
+        let own = run
+            .start(repeat(&workspace, "own-request"), SecretGrant::Provide)
+            .unwrap();
+        assert_eq!(own.id, inside);
+        let owner = agents
+            .start(repeat(&elsewhere, "owner-request"), SecretGrant::Provide)
+            .unwrap();
+        assert_eq!(owner.id, outside);
     }
 
     /// A run passes no launch arguments of its own at all (decision 0191): it picks model, effort and mode through the

@@ -185,7 +185,11 @@ impl Agents {
     }
 
     /// The check every resume passes: the session's workspace `workspace_id` lies in the run's scope. Read only for a run.
-    pub(crate) fn check_caller_at(&self, workspace_id: &str) -> Result<(), AgentError> {
+    pub(crate) fn check_caller_at(
+        &self,
+        workspace_id: &str,
+        action: &str,
+    ) -> Result<(), AgentError> {
         let Some(run) = self.caller() else {
             return Ok(());
         };
@@ -196,7 +200,7 @@ impl Agents {
         if run.permits(Some(workspace_id), project.as_deref()) {
             Ok(())
         } else {
-            Err(run.refusal("resuming a session", project.as_deref()))
+            Err(run.refusal(action, project.as_deref()))
         }
     }
 }
