@@ -19,8 +19,17 @@ service lends no credential, and 0176 does not apply.
   its kind. No account can take it: account ids are UUIDs. The client renders the row as "on This computer" (A116).
 - **Listed where the agent is.** A reader's row is listed only when its kind is detected on this host. Antigravity is
   detected when its declared program, `["agy"]`, resolves through `resolve_first` over `VendorSearch::host()`, the
-  search path the service's agents use on this host. A kind that does not resolve has no row at all (A118). A detected reader lists its
-  row even when it has nothing to read (`no_data`, no error, no ring).
+  search path the service's agents use on this host. A kind that does not resolve has no row at all (A118). A detected
+  reader lists its row even when it has nothing to read (`no_data`, no error, no ring).
+- **Test builds never search PATH.** In a build with test hooks (the `test-hooks` feature, which the server's test targets
+  enable through a dev-dependency) a reader's program comes only from
+  `massorca_core_agents::antigravity_usage::host_programs::register_program(kind, path)`, whose guard removes it on drop.
+  With none registered the row is not listed and a read reports `NotConfigured`, whatever PATH holds. This is the rule of
+  the usage endpoint's reach gate (`vendor_endpoint::reachable_origin`): with hooks built, a kind with no fake origin
+  never goes out. The guard is `program_of` in `usage/host.rs`, which every reader's context passes through. The registry
+  sits in core-agents because the server's integration tests reach core-agents' test hooks only through a dev-dependency,
+  and the test-hooks gate test (`core-agents/tests/test_hooks_gate.rs`) allows the feature only in a dev-dependency
+  section or core-agents' own manifest. Production builds have no registry, so PATH is searched as before.
 - **One path with account rows.** A host row goes through the same machinery as an account's: the cache, `usage.list`
   from the cache, `usage.refresh` with one fetch per row and the 5-second gap, the 60-second cadence, the doubling
   backoff up to 15 minutes, and the 30-minute and 24-hour retention of 0154 and ACC-15. `selected()` accepts the id.
@@ -33,7 +42,8 @@ service lends no credential, and 0176 does not apply.
 
   `Ctx` holds the kind's built-in declaration, the program it resolves to on this host, and the host's profile folder.
   A read runs on the refresher's blocking path, like an account read. `HostRead` is one of:
-  - `NotConfigured`: the row is kept with state `no_data`, no error and no ring;
+  - `NotConfigured`: the row is kept with state `no_data`, no error and no ring. A reader with no program on this host
+    reports it too;
   - `Reading`: the windows, stored as an `ok` reading;
   - `UpdateRequired`: the agent cannot report usage, so the row waits for an update;
   - `Failed(fixed text)`: an `error` with normal backoff;
@@ -43,6 +53,9 @@ service lends no credential, and 0176 does not apply.
 
   A key-refused outcome (`key_refused` on the wire, later) joins the table with the first reader that can be refused.
   Nothing constructs it yet, and an unconstructed variant fails the clippy gate.
+- **Known difference.** `agy models` (0166) resolves its program with `SearchEnv::current()`, the process PATH, while host
+  readers use `VendorSearch::host()`. The difference predates this decision. On Windows, a PATH entry that only the
+  registry merge adds can resolve for one and not the other.
 - **Gentle Shell, next.** It is detected always, and its reader reads its gateway's usage with the key the agents
   session holds. The table takes it as one more entry; no loop or cache changes.
 - **Antigravity's reader.** It calls `antigravity_usage::read_usage` in core-agents:
@@ -68,8 +81,8 @@ service lends no credential, and 0176 does not apply.
 
 ## Consequences
 
-- A machine with Antigravity installed lists its `host` row. Service tests that list every kind on such a machine see
-  it; the host-row tests use `claude`, which has no host reader.
+- A machine with Antigravity installed lists its `host` row in production. In a build with test hooks no row appears
+  unless a test registers a program, so the service tests see the same rows whether or not agy is installed.
 - Reading Antigravity takes up to about 70 seconds (probe, read, pause, retry). The refresher awaits it like an account
   read, and one row fetches at a time.
 - Gentle Shell reuses the table: one entry, one reader, and no new cadence.
@@ -79,7 +92,7 @@ service lends no credential, and 0176 does not apply.
 - When Antigravity gets accounts (accounts phase 1), its account rows take over the `host` entry for that kind: the
   host row is listed only for a kind with no account. No Antigravity account exists yet, so the code does not enforce
   this.
-- The service-level test with a fake agy is not written: the in-process test service has no way to put a program on
-  its PATH. The mapping and the cache rules of a host row are unit-tested in the server crate instead.
+- A decoy `agy` on the service's own PATH cannot be set up in-process, because the test crate may not change PATH
+  without unsafe. The host-layer tests put a decoy on an injected search path, and the service tests register a fake.
 - `Ctx` carries no `Agents` handle yet. Nothing reads it, and an unread field fails the clippy gate. Gentle Shell adds
   it with its key read.

@@ -1,10 +1,13 @@
 //! Host-level usage (decision 0158): a kind with no MassOrca account reads its usage on this host, as one row under the
 //! reserved account id `host`. A reader is one entry of [`READERS`]: its row is listed when its kind is detected here,
 //! and it is read on the refresher's blocking path, then cached, cadenced and backed off like an account's reading.
+//!
+//! In a build with test hooks no reader searches PATH for its program: [`program_of`] gives it only a program a test
+//! registered, and none when no test did.
 
 use std::path::{Path, PathBuf};
 
-use massorca_core_agents::antigravity_usage::{self, AgyProgram, UsageOutcome};
+use massorca_core_agents::antigravity_usage::{self, AgyProgram, UsageOutcome, host_programs};
 use massorca_core_agents::resolve::{SearchEnv, VendorSearch, resolve_first};
 use massorca_core_agents::{KindDecl, built_ins};
 use massorca_core_store::AgentAccountRow;
@@ -17,7 +20,7 @@ const ANTIGRAVITY_LATCH: &str = "antigravity-billed.json";
 
 /// What a host reader found, before the refresher stores it.
 pub(super) enum HostRead {
-    /// The reader has no declaration on this host, so nothing is read: the row is kept with no data.
+    /// The reader has no declaration or no program on this host, so nothing is read: the row is kept with no data.
     NotConfigured,
     /// The reader's windows.
     Reading(Reading),
@@ -31,8 +34,8 @@ pub(super) enum HostRead {
     Absent,
 }
 
-/// What a reader reads with: the kind's declaration, the program it resolves to on this host, and the host's profile
-/// folder, where a reader keeps what it needs between runs.
+/// What a reader reads with: the kind's declaration, the program it runs on this host, and the host's profile folder,
+/// where a reader keeps what it needs between runs.
 pub(super) struct Ctx {
     pub(super) decl: KindDecl,
     pub(super) program: Option<PathBuf>,
@@ -41,12 +44,22 @@ pub(super) struct Ctx {
 
 impl Ctx {
     fn new(decl: KindDecl, search: &SearchEnv, profile_dir: &Path) -> Self {
-        let program = resolve_first(&decl.program, search);
+        let program = program_of(&decl, search);
         Self {
             decl,
             program,
             profile_dir: profile_dir.to_path_buf(),
         }
+    }
+}
+
+/// The program a reader of `decl` runs on this host. In a build with test hooks it is only a program a test registered,
+/// so PATH is never searched; any other build resolves the kind's declared program on `search` (decision 0158).
+fn program_of(decl: &KindDecl, search: &SearchEnv) -> Option<PathBuf> {
+    if host_programs::test_hooks_built() {
+        host_programs::registered_program(&decl.id)
+    } else {
+        resolve_first(&decl.program, search)
     }
 }
 
@@ -57,7 +70,7 @@ pub(super) struct HostReader {
     pub(super) read: fn(&Ctx) -> HostRead,
 }
 
-/// The host readers. Antigravity's row exists when its `agy` resolves on this host.
+/// The host readers. Antigravity's row exists when its `agy` is found on this host.
 pub(super) const READERS: &[HostReader] = &[ANTIGRAVITY];
 
 const ANTIGRAVITY: HostReader = HostReader {
@@ -66,18 +79,17 @@ const ANTIGRAVITY: HostReader = HostReader {
     read: antigravity_read,
 };
 
-/// `agy` is on this host when it resolves on the host's search path.
+/// `agy` is on this host when its program is found here.
 fn antigravity_detect(ctx: &Ctx) -> bool {
     ctx.program.is_some()
 }
 
 /// Antigravity's own usage command, run with `agy`'s own sign-in: no credential is lent (decision 0158).
 fn antigravity_read(ctx: &Ctx) -> HostRead {
-    let Some(program) = ctx
-        .program
-        .as_deref()
-        .and_then(|path| AgyProgram::new(path).ok())
-    else {
+    let Some(path) = ctx.program.as_deref() else {
+        return HostRead::NotConfigured;
+    };
+    let Ok(program) = AgyProgram::new(path) else {
         return HostRead::Absent;
     };
     let latch = ctx.profile_dir.join("usage").join(ANTIGRAVITY_LATCH);
@@ -117,14 +129,6 @@ pub(super) fn outcome(read: HostRead) -> Option<Outcome> {
     })
 }
 
-/// Reads `reader` on this host with its kind's declaration, resolved here.
-pub(super) fn read(reader: &HostReader, profile_dir: &Path) -> HostRead {
-    match built_ins().into_iter().find(|decl| decl.id == reader.kind) {
-        Some(decl) => (reader.read)(&Ctx::new(decl, &VendorSearch::host().env(), profile_dir)),
-        None => HostRead::NotConfigured,
-    }
-}
-
 /// Whether `row` is a host-level row, which the refresher reads through its reader.
 pub(super) fn is_host_row(row: &AgentAccountRow) -> bool {
     row.id == HOST_ACCOUNT
@@ -138,14 +142,14 @@ pub(super) fn reader_of(row: &AgentAccountRow) -> Option<&'static HostReader> {
     READERS.iter().find(|reader| reader.kind == row.kind)
 }
 
-/// The host rows on this host: one per reader whose kind is detected here.
+/// The host rows on this host, one per reader whose kind is detected here.
 pub(super) fn rows(profile_dir: &Path) -> Vec<AgentAccountRow> {
-    rows_of(
-        READERS,
-        &built_ins(),
-        &VendorSearch::host().env(),
-        profile_dir,
-    )
+    rows_with(&VendorSearch::host().env(), profile_dir)
+}
+
+/// [`rows`] with the search path given.
+fn rows_with(search: &SearchEnv, profile_dir: &Path) -> Vec<AgentAccountRow> {
+    rows_of(READERS, &built_ins(), search, profile_dir)
 }
 
 /// [`rows`] over `readers`, with the declarations and the search path given.
@@ -179,12 +183,31 @@ fn row(ctx: &Ctx) -> AgentAccountRow {
     }
 }
 
+/// Reads `reader` on this host with its kind's declaration, resolved here.
+pub(super) fn read(reader: &HostReader, profile_dir: &Path) -> HostRead {
+    read_with(reader, &VendorSearch::host().env(), profile_dir)
+}
+
+/// [`read`] with the search path given.
+fn read_with(reader: &HostReader, search: &SearchEnv, profile_dir: &Path) -> HostRead {
+    match built_ins().into_iter().find(|decl| decl.id == reader.kind) {
+        Some(decl) => (reader.read)(&Ctx::new(decl, search, profile_dir)),
+        None => HostRead::NotConfigured,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
     use massorca_core_agents::antigravity_usage::FailureReason;
     use massorca_protocol::methods::usage::{UsageWindow, WindowKind};
 
     use super::*;
+
+    /// The usage reply of agy 1.2.11 for one weekly pool at 60% used.
+    const FAKE_USAGE: &str = r#"{"conversation_id":"","status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.4,"reset_time":"2026-10-07T08:08:35Z"}]}]}}}"#;
 
     fn detected(_ctx: &Ctx) -> bool {
         true
@@ -206,6 +229,48 @@ mod tests {
         }
     }
 
+    /// The registry is process-wide, so the tests that register a program take this lock.
+    fn registry_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Writes an `agy` program into `folder`: it writes `marker` when it runs, then answers `--version` and `/usage` as
+    /// agy 1.2.11 does. A `.cmd` script on Windows, an executable shell script elsewhere.
+    fn write_agy(folder: &Path, marker: &Path) -> PathBuf {
+        let marker = marker.display().to_string();
+        if cfg!(windows) {
+            let path = folder.join("agy.cmd");
+            let body = format!(
+                "@echo off\r\ntype nul > \"{marker}\"\r\nif \"%~1\"==\"--version\" (\r\necho agy version 1.2.11\r\n) else (\r\necho {usage}\r\n)\r\n",
+                usage = FAKE_USAGE
+            );
+            fs::write(&path, body).expect("the fake agy");
+            path
+        } else {
+            let path = folder.join("agy");
+            let body = format!(
+                "#!/bin/sh\ntouch '{marker}'\ncase \"$1\" in\n--version) echo 'agy version 1.2.11' ;;\n*) echo '{usage}' ;;\nesac\n",
+                usage = FAKE_USAGE
+            );
+            massorca_process::test_executable::write_executable(&path, &body);
+            path
+        }
+    }
+
+    /// A folder holding a decoy `agy` that no test build may run, and the search path that puts it first.
+    fn decoy_on_path(root: &Path) -> (SearchEnv, PathBuf) {
+        let folder = root.join("decoy");
+        fs::create_dir_all(&folder).expect("the decoy folder");
+        let marker = root.join("decoy-ran");
+        write_agy(&folder, &marker);
+        let search = SearchEnv {
+            path: Some(folder.as_os_str().to_owned()),
+            pathext: None,
+        };
+        (search, marker)
+    }
+
     #[test]
     fn a_reader_is_listed_under_the_reserved_id_only_when_its_kind_is_detected() {
         let decls = built_ins();
@@ -224,6 +289,40 @@ mod tests {
         let search = SearchEnv::default();
         let listed = rows_of(&[reader(detected)], &[], &search, Path::new("profile"));
         assert!(listed.is_empty());
+    }
+
+    #[test]
+    fn with_nothing_registered_a_test_build_never_searches_the_path() {
+        let _lock = registry_lock();
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (search, decoy_marker) = decoy_on_path(dir.path());
+        let profile = dir.path().join("profile");
+        assert!(rows_with(&search, &profile).is_empty());
+        assert!(matches!(
+            read_with(&READERS[0], &search, &profile),
+            HostRead::NotConfigured
+        ));
+        assert!(!decoy_marker.exists(), "the decoy agy on PATH never ran");
+    }
+
+    #[test]
+    fn a_registered_program_is_the_one_a_test_build_lists_and_reads() {
+        let _lock = registry_lock();
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let (search, decoy_marker) = decoy_on_path(dir.path());
+        let fake_folder = dir.path().join("fake");
+        fs::create_dir_all(&fake_folder).expect("the fake folder");
+        let fake_marker = dir.path().join("fake-ran");
+        let fake = write_agy(&fake_folder, &fake_marker);
+        let profile = dir.path().join("profile");
+        let _registration = host_programs::register_program("antigravity", &fake);
+        assert_eq!(rows_with(&search, &profile).len(), 1);
+        assert!(matches!(
+            read_with(&READERS[0], &search, &profile),
+            HostRead::Reading(_)
+        ));
+        assert!(fake_marker.exists(), "the registered program ran");
+        assert!(!decoy_marker.exists(), "the decoy agy on PATH never ran");
     }
 
     #[test]

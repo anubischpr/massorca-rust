@@ -7,6 +7,7 @@
 
 mod command;
 pub mod failure;
+pub mod host_programs;
 mod latch;
 pub mod reading;
 mod run;
