@@ -35,6 +35,8 @@ use crate::store_blocking;
 
 mod claude_api;
 mod codex_api;
+#[cfg(test)]
+mod fake_endpoint;
 mod host;
 mod official;
 mod recovery;
