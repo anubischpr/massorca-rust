@@ -15,7 +15,7 @@ use harness::{execute, massorca_in, single_document, with_json};
 use massorca_core_remote::ssh::{RemoteOutput, RemoteShell, SshMode, SystemSsh};
 use massorca_core_remote::ssh_askpass::{ENDPOINT_ENV, NONCE_ENV};
 use massorca_core_remote::ssh_prompt::{
-    AnswerError, Prompt, PromptAnswerer, PromptKind, PromptSetup,
+    AnswerCancel, AnswerError, MAX_PROMPT_CHARS, Prompt, PromptAnswerer, PromptKind, PromptSetup,
 };
 use massorca_core_remote::ssh_prompt_broker::PromptBroker;
 use serde_json::Value;
@@ -29,11 +29,14 @@ const SECRET: &str = "test-only-passphrase-7f3a";
 const PASSWORD_PROMPT: &str = "Password for askpass@vps: ";
 const HOST_KEY_PROMPT: &str =
     "Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
+const CONFIRM_PROMPT: &str = "Allow use of key deploy@vps?";
+const TOUCH_NOTICE: &str = "Confirm user presence for key ED25519-SK SHA256:placeholder";
 
-/// Answers from a script and records each prompt, as the terminal would show it.
+/// Answers from a script and records each prompt, as the terminal would show it, and each notice shown.
 struct Scripted {
     replies: Mutex<VecDeque<Result<String, AnswerError>>>,
     asked: Mutex<Vec<Prompt>>,
+    noticed: Mutex<Vec<Prompt>>,
 }
 
 impl Scripted {
@@ -46,16 +49,32 @@ impl Scripted {
                     .collect(),
             ),
             asked: Mutex::new(Vec::new()),
+            noticed: Mutex::new(Vec::new()),
         })
     }
 
     fn asked(&self) -> Vec<Prompt> {
         self.asked.lock().expect("the record").clone()
     }
+
+    fn noticed(&self) -> Vec<Prompt> {
+        self.noticed.lock().expect("the record").clone()
+    }
 }
 
 impl PromptAnswerer for Scripted {
-    fn answer(&self, prompt: &Prompt) -> Result<Zeroizing<String>, AnswerError> {
+    fn notify(&self, prompt: &Prompt) {
+        self.noticed
+            .lock()
+            .expect("the record")
+            .push(prompt.clone());
+    }
+
+    fn answer(
+        &self,
+        prompt: &Prompt,
+        _cancel: &AnswerCancel,
+    ) -> Result<Zeroizing<String>, AnswerError> {
         self.asked.lock().expect("the record").push(prompt.clone());
         let reply = self
             .replies
@@ -147,15 +166,26 @@ fn fake_ssh_program() -> PathBuf {
     program
 }
 
-/// Runs one interactive ssh step through the fake, which asks `prompts` through SSH_ASKPASS, with `answerer` as the
-/// terminal. The fake logs the run to this fixture's log.
+/// Runs one interactive ssh step through the fake, which asks `prompts` through SSH_ASKPASS with no prompt type, as
+/// ssh asks for a secret, with `answerer` as the terminal. The fake logs the run to this fixture's log.
 fn askpass_run(fixture: &Throwaway, answerer: &Arc<Scripted>, prompts: &[&str]) -> RemoteOutput {
+    let typed: Vec<(Option<&str>, &str)> = prompts.iter().map(|prompt| (None, *prompt)).collect();
+    typed_askpass_run(fixture, answerer, &typed)
+}
+
+/// As `askpass_run`, with the `SSH_ASKPASS_PROMPT` the fake sets for each prompt, as real ssh does.
+fn typed_askpass_run(
+    fixture: &Throwaway,
+    answerer: &Arc<Scripted>,
+    prompts: &[(Option<&str>, &str)],
+) -> RemoteOutput {
     let mut extra = vec![format!("--fake-ssh-log={}", fixture.log.display())];
-    extra.extend(
-        prompts
-            .iter()
-            .map(|prompt| format!("--fake-prompt={prompt}")),
-    );
+    for (prompt_type, prompt) in prompts {
+        if let Some(prompt_type) = prompt_type {
+            extra.push(format!("--fake-prompt-type={prompt_type}"));
+        }
+        extra.push(format!("--fake-prompt={prompt}"));
+    }
     let setup = PromptSetup {
         helper: PathBuf::from(MASSORCA),
         answerer: Arc::clone(answerer) as Arc<dyn PromptAnswerer>,
@@ -180,6 +210,116 @@ fn helper(endpoint: &str, nonce: &str, prompt: &str) -> Output {
 
 fn stdout_of(output: &RemoteOutput) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn an_unset_prompt_type_asks_for_a_secret_read_without_echo() {
+    let fixture = Throwaway::new();
+    let answerer = Scripted::new(vec![Ok(SECRET)]);
+    let output = typed_askpass_run(&fixture, &answerer, &[(None, PASSWORD_PROMPT)]);
+    assert_eq!(output.status, 0, "{}", stdout_of(&output));
+    assert_eq!(stdout_of(&output), format!("answer: {SECRET}\n"));
+    assert_eq!(
+        answerer.asked()[0].kind,
+        PromptKind::Secret,
+        "a secret prompt, which the terminal reads hidden"
+    );
+}
+
+#[test]
+fn a_confirm_question_is_answered_yes_only_for_an_explicit_yes() {
+    let fixture = Throwaway::new();
+    let answerer = Scripted::new(vec![Ok("yes")]);
+    let output = typed_askpass_run(&fixture, &answerer, &[(Some("confirm"), CONFIRM_PROMPT)]);
+    assert_eq!(output.status, 0, "{}", stdout_of(&output));
+    assert_eq!(stdout_of(&output), "answer: yes\n");
+    assert_eq!(answerer.asked()[0].kind, PromptKind::Confirm);
+}
+
+#[test]
+fn a_confirm_question_answered_with_enter_is_no_and_the_helper_exits_non_zero() {
+    let fixture = Throwaway::new();
+    let answerer = Scripted::new(vec![Ok("")]);
+    let output = typed_askpass_run(&fixture, &answerer, &[(Some("confirm"), CONFIRM_PROMPT)]);
+    assert_eq!(stdout_of(&output), "refused: exit 1\n", "never a yes");
+}
+
+#[test]
+fn a_confirm_question_that_fails_or_is_closed_is_no_and_the_helper_exits_non_zero() {
+    let fixture = Throwaway::new();
+    let answerer = Scripted::new(vec![
+        Err(AnswerError::TimedOut),
+        Err(AnswerError::Declined),
+        Err(AnswerError::Failed("the terminal went away".to_owned())),
+    ]);
+    let confirm = (Some("confirm"), CONFIRM_PROMPT);
+    let output = typed_askpass_run(&fixture, &answerer, &[confirm, confirm, confirm]);
+    assert_eq!(
+        stdout_of(&output),
+        "refused: exit 1\n".repeat(3),
+        "never a yes"
+    );
+}
+
+#[test]
+fn a_notice_returns_at_once_without_reading_and_is_shown() {
+    let fixture = Throwaway::new();
+    let answerer = Scripted::new(vec![Ok("must not be read")]);
+    let started = Instant::now();
+    let output = typed_askpass_run(&fixture, &answerer, &[(Some("none"), TOUCH_NOTICE)]);
+    assert!(started.elapsed() < Duration::from_secs(60), "no waiting");
+    assert_eq!(output.status, 0, "{}", stdout_of(&output));
+    assert_eq!(stdout_of(&output), "notice: exit 0, 0 stdout bytes\n");
+    assert!(answerer.asked().is_empty(), "a notice reads nothing");
+    let noticed = answerer.noticed();
+    assert_eq!(noticed.len(), 1, "the notice is shown");
+    assert_eq!(noticed[0].kind, PromptKind::Notice);
+    assert_eq!(noticed[0].text, TOUCH_NOTICE);
+}
+
+#[test]
+fn an_unknown_prompt_type_is_a_confirm_question_so_enter_is_no() {
+    let fixture = Throwaway::new();
+    let answerer = Scripted::new(vec![Ok("")]);
+    let output = typed_askpass_run(&fixture, &answerer, &[(Some("future-kind"), "Proceed?")]);
+    assert_eq!(stdout_of(&output), "refused: exit 1\n", "never a yes");
+    assert_eq!(answerer.asked()[0].kind, PromptKind::Confirm);
+}
+
+#[test]
+fn a_host_key_prompt_longer_than_the_display_cut_is_still_a_host_key_question() {
+    let fixture = Throwaway::new();
+    let answerer = Scripted::new(vec![Ok("")]);
+    let long = format!("{}{HOST_KEY_PROMPT}", "a".repeat(MAX_PROMPT_CHARS + 100));
+    let output = typed_askpass_run(&fixture, &answerer, &[(None, &long)]);
+    assert_eq!(
+        stdout_of(&output),
+        "answer: no\n",
+        "Enter is no, never a secret"
+    );
+    let asked = answerer.asked();
+    assert_eq!(asked[0].kind, PromptKind::HostKey);
+    assert_eq!(
+        asked[0].text.chars().count(),
+        MAX_PROMPT_CHARS,
+        "cut for display"
+    );
+}
+
+#[test]
+fn the_endpoint_variable_with_normal_cli_arguments_runs_the_cli() {
+    let fixture = Throwaway::new();
+    let mut command = fixture.command(&with_json(&["host", "ssh-info"]));
+    command
+        .env(
+            ENDPOINT_ENV,
+            fixture.home.join("massorca-askpass-none.sock"),
+        )
+        .env(NONCE_ENV, "inherited-by-a-proxy-command");
+    let outcome = execute(&mut command).success();
+    let document = single_document(&outcome);
+    assert_eq!(document["result"]["found"], true, "{document}");
+    assert_eq!(fixture.logged_runs().len(), 0, "ssh-info runs nothing");
 }
 
 #[test]

@@ -16,8 +16,10 @@
 //! - The only remote command it answers is `uname -sm`, with `Darwin arm64`.
 //! - `-V` prints its banner to stderr, as OpenSSH does: `FAKE_SSH_VERSION`, else OpenSSH 9.6.
 //! - `askpass@`: asks each `--fake-prompt=TEXT` as OpenSSH does with `SSH_ASKPASS`: it runs the askpass program with the
-//!   prompt as its only argument, reads its first stdout line, and prints `answer: <line>` on stdout. A failed askpass
-//!   fails the run with 255.
+//!   prompt as its only argument and `SSH_ASKPASS_PROMPT` set to the `--fake-prompt-type=TYPE` given just before that
+//!   prompt (unset without one, as ssh leaves it for a secret). It reads the first stdout line and prints
+//!   `answer: <line>`, or `refused: exit <code>` for a failed askpass, which ssh reads as no answer, and goes on.
+//!   A notice (`none`) prints `notice: exit <code>, <n> stdout bytes`, since ssh reads nothing from it.
 //! - `--fake-ssh-log=PATH` names the log instead of `FAKE_SSH_LOG`. The log also records the askpass variables, never
 //!   a secret, which a test checks.
 
@@ -41,15 +43,27 @@ const LOGGED_ENV: [&str; 4] = [
 /// OpenSSH exits with 255 when its own connection or authentication fails.
 const SSH_OWN_FAILURE: u8 = 255;
 
+/// One prompt to ask through askpass, with the `SSH_ASKPASS_PROMPT` ssh would set for it.
+struct FakePrompt {
+    prompt_type: Option<String>,
+    text: String,
+}
+
 fn main() -> ExitCode {
     let mut args: Vec<String> = Vec::new();
-    let mut prompts: Vec<String> = Vec::new();
+    let mut prompts: Vec<FakePrompt> = Vec::new();
+    let mut prompt_type: Option<String> = None;
     let mut log_path: Option<PathBuf> = env::var_os("FAKE_SSH_LOG").map(PathBuf::from);
     for arg in env::args().skip(1) {
         if let Some(path) = arg.strip_prefix("--fake-ssh-log=") {
             log_path = Some(PathBuf::from(path));
+        } else if let Some(kind) = arg.strip_prefix("--fake-prompt-type=") {
+            prompt_type = Some(kind.to_owned());
         } else if let Some(text) = arg.strip_prefix("--fake-prompt=") {
-            prompts.push(text.to_owned());
+            prompts.push(FakePrompt {
+                prompt_type: prompt_type.take(),
+                text: text.to_owned(),
+            });
         } else {
             args.push(arg);
         }
@@ -91,7 +105,7 @@ fn main() -> ExitCode {
 }
 
 /// `ssh [options] -- <target> <command>`, answered as the target's user says.
-fn remote_command(args: &[String], prompts: &[String]) -> ExitCode {
+fn remote_command(args: &[String], prompts: &[FakePrompt]) -> ExitCode {
     let operands = args
         .iter()
         .position(|arg| arg == "--")
@@ -164,26 +178,42 @@ fn say(text: &str) {
     let _ = writeln!(io::stderr().lock(), "{text}");
 }
 
-/// Asks each prompt through the program in `SSH_ASKPASS`, as OpenSSH does: the prompt is its only argument, and its
-/// first stdout line is the answer. The answer is echoed on stdout for the test; the run fails when an askpass fails.
-fn ask(prompts: &[String]) -> ExitCode {
+/// Asks each prompt through the program in `SSH_ASKPASS`, as OpenSSH does: the prompt is its only argument, its type
+/// is in `SSH_ASKPASS_PROMPT`, and its first stdout line is the answer. Each outcome is printed on stdout for the test;
+/// a failed askpass is no answer, as for ssh's own yes-or-no questions, and the run goes on.
+fn ask(prompts: &[FakePrompt]) -> ExitCode {
     let Some(askpass) = env::var_os("SSH_ASKPASS") else {
         return refused("fake ssh: SSH_ASKPASS is not set");
     };
     for prompt in prompts {
-        let Ok(output) = massorca_process::command(&askpass).arg(prompt).output() else {
+        let mut command = massorca_process::command(&askpass);
+        command.arg(&prompt.text);
+        match &prompt.prompt_type {
+            Some(kind) => command.env("SSH_ASKPASS_PROMPT", kind),
+            None => command.env_remove("SSH_ASKPASS_PROMPT"),
+        };
+        let Ok(output) = command.output() else {
             return refused("fake ssh: the askpass program did not start");
         };
         let _ = io::stderr().write_all(&output.stderr);
-        if !output.status.success() {
-            return refused(&format!("fake ssh: {prompt} was not answered"));
+        let code = output.status.code().unwrap_or(-1);
+        let mut stdout = io::stdout().lock();
+        if prompt.prompt_type.as_deref() == Some("none") {
+            let _ = writeln!(
+                stdout,
+                "notice: exit {code}, {} stdout bytes",
+                output.stdout.len()
+            );
+        } else if output.status.success() {
+            let answer = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            let _ = writeln!(stdout, "answer: {answer}");
+        } else {
+            let _ = writeln!(stdout, "refused: exit {code}");
         }
-        let answer = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .to_owned();
-        let _ = writeln!(io::stdout().lock(), "answer: {answer}");
     }
     ExitCode::SUCCESS
 }

@@ -44,7 +44,7 @@ where
 {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     // ssh runs this binary as its askpass program for one run's prompts, before anything else (decision 0139).
-    if askpass_helper::requested() {
+    if askpass_helper::requested(&args) {
         return askpass_helper::run(&args);
     }
     let json_requested = args.iter().any(|arg| arg == "--json");
