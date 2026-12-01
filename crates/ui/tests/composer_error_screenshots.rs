@@ -59,6 +59,7 @@ fn picker_state() -> PickerState {
             list: ModelList::Loaded,
             brand: None,
             listing_reason: None,
+            featured_rows: None,
             models: vec![ModelOption {
                 id: "opus".into(),
                 name: "Opus 5.5".into(),

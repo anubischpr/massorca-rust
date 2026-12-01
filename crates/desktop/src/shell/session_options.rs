@@ -55,6 +55,8 @@ impl Shell {
                     };
                     let reasons =
                         crate::model::agent_models::listing_reasons(&state.agent_model_listings);
+                    let featured =
+                        crate::model::agent_models::featured_rows(&state.agent_model_listings);
                     let agents = picker_agents(
                         &state.agent_kinds,
                         &choices,
@@ -62,6 +64,7 @@ impl Shell {
                         state.agent_fast,
                         &reasons,
                         &state.agent_model_reading,
+                        &featured,
                     );
                     (!agents.is_empty()).then(|| (agents, session_choice(kind, record)))
                 }

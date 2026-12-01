@@ -1684,6 +1684,7 @@ fn picker_of(
             false,
             &std::collections::BTreeMap::new(),
             &std::collections::BTreeSet::new(),
+            &std::collections::BTreeMap::new(),
         ),
         Choice {
             model: model.to_owned().into(),
@@ -1969,6 +1970,7 @@ fn the_picker_gets_each_kinds_declared_levels_and_its_listed_brand_colours() {
         false,
         &std::collections::BTreeMap::new(),
         &std::collections::BTreeSet::new(),
+        &std::collections::BTreeMap::new(),
     );
     let row = &agents[0].models[0];
     assert_eq!(
@@ -2012,6 +2014,7 @@ fn a_kind_with_levels_but_no_model_sends_only_the_chosen_level() {
         false,
         &std::collections::BTreeMap::new(),
         &std::collections::BTreeSet::new(),
+        &std::collections::BTreeMap::new(),
     );
     let picker = PickerState::new(
         agents,
@@ -2159,6 +2162,7 @@ fn a_failed_listing_names_its_reason_on_its_agent() {
         false,
         &reasons,
         &std::collections::BTreeSet::new(),
+        &std::collections::BTreeMap::new(),
     );
     assert_eq!(
         agents[0].listing_reason.as_deref(),
@@ -2190,6 +2194,7 @@ fn an_on_demand_listing_being_read_is_loading_under_its_agent() {
             false,
             &BTreeMap::new(),
             reading,
+            &BTreeMap::new(),
         )[0]
         .list
     };

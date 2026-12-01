@@ -876,6 +876,13 @@ impl Agents {
         // amendment of 2026-11-30).
         let (gate, access) =
             self.resolve_home_waiting(&decl, &workspace.project_id, params.account.as_deref())?;
+        self.check_grouped_effort(
+            &decl,
+            &params.kind,
+            access.account.as_deref(),
+            params.model.as_deref(),
+            params.effort.as_deref(),
+        )?;
         // Only at a session's start, under the homes gate: its exact folder is trusted in the account home's vendor
         // store (decision 0099, amended 2026-11-28). A store that cannot take it only loses the trust, with a note.
         let trust_note = crate::folder_trust::trust_folder(

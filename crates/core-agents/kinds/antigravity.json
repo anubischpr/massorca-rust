@@ -48,7 +48,12 @@
   "model": {
     "flag": "--model",
     "choices": [],
-    "discover": { "args": ["models"], "format": "lines" }
+    "discover": {
+      "args": ["models"],
+      "format": "lines",
+      "group_levels": true,
+      "featured_prefix": "gemini-"
+    }
   },
   "effort": {
     "flag": "--effort",
@@ -58,7 +63,6 @@
       { "id": "high", "label": "High" },
       { "id": "xhigh", "label": "Extra high" },
       { "id": "max", "label": "Max" }
-    ],
-    "default": "high"
+    ]
   }
 }

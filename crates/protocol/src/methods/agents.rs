@@ -1607,6 +1607,10 @@ pub struct AgentModels {
     /// Why the latest listing failed. The declared models are still listed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ModelListingError>,
+    /// How many leading rows of `models` the kind's featured prefix names (its vendor's own models). Absent when the kind
+    /// declares no featured prefix; a picker shows that many rows before "More models".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub featured: Option<u32>,
 }
 
 /// One model a picker offers: declared by the kind, or listed by its vendor CLI.
