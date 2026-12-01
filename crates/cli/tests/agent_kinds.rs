@@ -56,6 +56,34 @@ fn built_in_kinds_are_listed_with_owner_core() {
     assert_eq!(claude["resumable"], true);
     assert_eq!(claude["credentials"]["supported"], true);
     assert_eq!(claude["credentials"]["imported"], false);
+    assert_eq!(claude["credentials"]["sign_in"], "accounts");
+    assert_eq!(
+        kind(&kinds, "codex", "core")["credentials"]["sign_in"],
+        "accounts"
+    );
+    assert_eq!(gentle["credentials"]["sign_in"], "own");
+    assert_eq!(
+        kind(&kinds, "antigravity", "core")["credentials"]["sign_in"],
+        "host"
+    );
+}
+
+#[test]
+fn sign_in_is_listed_as_declared_and_absent_when_a_kind_has_none() {
+    let sandbox = Sandbox::new();
+    let mut own = fake_kind();
+    own["sign_in"] = json!("own");
+    declare(&sandbox, "own.json", &own.to_string());
+    let mut plain = fake_kind();
+    plain["id"] = json!("plain");
+    plain["name"] = json!("Plain agent");
+    declare(&sandbox, "plain.json", &plain.to_string());
+    let kinds = sandbox.json_ok("default", &["agent", "kinds"]);
+    assert_eq!(
+        kind(&kinds, "fake", "user")["credentials"]["sign_in"],
+        "own"
+    );
+    assert!(kind(&kinds, "plain", "user")["credentials"]["sign_in"].is_null());
 }
 
 #[test]

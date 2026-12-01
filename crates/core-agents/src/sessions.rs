@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::credentials;
 use crate::fast_mode;
 use massorca_core_store::{
     AgentSessionRow, RunExit, RunExitReason, RunMode, SessionDetails, SessionOrigin, Store,
@@ -858,13 +857,10 @@ impl Agents {
         let token = new_token();
         let new_ref = uuid::Uuid::new_v4().to_string();
         // The gate holds from the account's resolution until the run is registered, so a removal of the account sees it.
-        let gate = credentials::lock_homes();
-        let access = self.resolve_home(
-            &gate,
-            &decl,
-            &workspace.project_id,
-            params.account.as_deref(),
-        )?;
+        // A delegated usage refresh of the account is waited for, or stopped, first: the launch always wins (decision 0056,
+        // amendment of 2026-11-30).
+        let (gate, access) =
+            self.resolve_home_waiting(&decl, &workspace.project_id, params.account.as_deref())?;
         // Only at a session's start, under the homes gate: its exact folder is trusted in the account home's vendor
         // store (decision 0099, amended 2026-11-28). A store that cannot take it only loses the trust, with a note.
         let trust_note = crate::folder_trust::trust_folder(
@@ -1249,8 +1245,7 @@ impl Agents {
             !provided.is_empty() || parent_holds || row.holds_secrets || standing_env.holds_secrets;
         let token = new_token();
         // The gate holds from the account's resolution until the run is registered (see `start`).
-        let gate = credentials::lock_homes();
-        let access = self.resolve_home(&gate, &decl, &workspace.project_id, None)?;
+        let (gate, access) = self.resolve_home_waiting(&decl, &workspace.project_id, None)?;
         // What the session records is kept (decision 0168): the model and the effort it names, where the kind still takes
         // them. The fast mode is the one `agent.set_options` chose for it (decision 0171).
         let origin = self

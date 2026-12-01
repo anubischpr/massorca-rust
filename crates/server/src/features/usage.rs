@@ -35,7 +35,10 @@ use crate::store_blocking;
 
 mod claude_api;
 mod codex_api;
+#[cfg(test)]
+mod fake_endpoint;
 mod host;
+mod nan_api;
 mod official;
 mod recovery;
 
@@ -124,6 +127,9 @@ enum Outcome {
     /// A host-level row that its agent cannot fix by a retry: `state` is update-required or signed out. Kept without
     /// figures, and read again only after the longest wait.
     Parked(UsageState),
+    /// A host-level row whose API key the vendor refused: kept without figures or an error, and read again on the usual
+    /// cadence, where the same key is a file read only and is not sent again (decision 0158, amendment for Gentle Shell).
+    KeyRefused,
 }
 
 impl From<Result<Option<Reading>, String>> for Outcome {
@@ -401,6 +407,12 @@ impl UsageBook {
                 drop_reading(usage);
                 entry.failures = PARKED_FAILURES;
             }
+            Outcome::KeyRefused => {
+                usage.state = UsageState::KeyRefused;
+                usage.error = None;
+                drop_reading(usage);
+                entry.failures = 0;
+            }
             Outcome::SignInRefused => {
                 usage.state = UsageState::SignedOut;
                 usage.error = None;
@@ -590,7 +602,8 @@ async fn accounts(state: &AppState) -> Result<Vec<AgentAccountRow>, ErrorBody> {
         .collect();
     // The host rows, listed where their agent is found on this host (decision 0158).
     let profile_dir = state.profile.dir().to_path_buf();
-    let hosted = tokio::task::spawn_blocking(move || host::rows(&profile_dir))
+    let agents = state.agents.clone();
+    let hosted = tokio::task::spawn_blocking(move || host::rows(&agents, &profile_dir))
         .await
         .unwrap_or_default();
     rows.extend(hosted);
@@ -683,32 +696,37 @@ fn start_host_fetch(
 ) {
     state.usage.begin_fetch(row);
     let profile_dir = state.profile.dir().to_path_buf();
+    let agents = state.agents.clone();
+    // A key the vendor refused is remembered by its fingerprint only, and not sent again until it changes.
+    let previous = state.usage.marks(&(row.kind.clone(), row.id.clone()));
     let work = state.activity.enter();
     let state = Arc::clone(state);
     let row = row.clone();
     tokio::spawn(async move {
         let read = tokio::task::spawn_blocking(move || {
             let _work = work;
-            host::read(reader, &profile_dir)
+            host::read(reader, &agents, &profile_dir, previous.refused)
         })
         .await
         .unwrap_or(host::HostRead::Failed("the usage read did not finish"));
+        let marks = host::marks(&read, previous);
         if state
             .usage
-            .store_read(&row, host::outcome(read), AuthMarks::default(), now_ms())
+            .store_read(&row, host::outcome(read), marks, now_ms())
         {
             publish(&state, format!("{}/{}", row.kind, row.id));
         }
     });
 }
 
-/// Runs the delegated refresh of `account` (decision 0056, amendment of 2026-11-30); `Ok` once its run completed. Only
-/// the kind and whether it ran are logged, at debug.
+/// Runs the delegated refresh of `account` (decision 0056, amendment of 2026-11-30); `Ok` with how its run ended. Only
+/// the kind and how it ended are logged, at debug.
 fn refresh_sign_in(
     agents: &massorca_core_agents::Agents,
     kind: &str,
     account: &str,
-) -> Result<(), ()> {
+) -> Result<recovery::Ran, ()> {
+    use massorca_core_agents::usage_refresh::Refreshed;
     match agents.refresh_usage_credential(kind, account) {
         Ok(refreshed) => {
             tracing::debug!(
@@ -716,7 +734,11 @@ fn refresh_sign_in(
                 ?refreshed,
                 "a delegated sign-in refresh ran for usage"
             );
-            Ok(())
+            Ok(match refreshed {
+                Refreshed::Rotated | Refreshed::Unchanged => recovery::Ran::Completed,
+                Refreshed::PromptNotFound => recovery::Ran::PromptNotFound,
+                Refreshed::Stopped => recovery::Ran::Stopped,
+            })
         }
         Err(error) => {
             tracing::debug!(kind, %error, "no delegated sign-in refresh ran for usage");
@@ -1084,7 +1106,7 @@ mod tests {
                     live: &|| false,
                     refresh: &mut || {
                         refreshes.set(refreshes.get() + 1);
-                        Ok(())
+                        Ok(super::recovery::Ran::Completed)
                     },
                     read_again: &mut |_| expired(),
                     logs: &mut || Ok(None),

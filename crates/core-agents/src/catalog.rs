@@ -281,6 +281,7 @@ fn view(
             credentials: KindCredentials {
                 supported: false,
                 imported,
+                sign_in: None,
             },
             problems: entry.problems.clone(),
             permission_modes: Vec::new(),
@@ -310,6 +311,7 @@ fn view(
     );
     let timed_out = probed.as_ref().is_some_and(|(_, timed_out)| *timed_out);
     let chat = probed.map(|(chat, _)| chat);
+    let supported = decl.credentials_supported();
     let kind = AgentKind {
         id: entry.id.clone(),
         name: decl.name.clone(),
@@ -322,8 +324,10 @@ fn view(
         resumable: decl.resumable(),
         status_mechanism: mechanism_of(decl.status.mechanism),
         credentials: KindCredentials {
-            supported: decl.credentials_supported(),
+            supported,
             imported,
+            // The declared value, else `accounts` for a kind with credential files (decision 0056, amendment of 2026-12-01).
+            sign_in: decl.sign_in.or(supported.then_some(wire::SignIn::Accounts)),
         },
         problems: entry.problems.clone(),
         permission_modes: decl.permission_modes.iter().map(mode_view).collect(),
@@ -737,7 +741,8 @@ mod tests {
             view.credentials,
             KindCredentials {
                 supported: true,
-                imported: true
+                imported: true,
+                sign_in: Some(wire::SignIn::Accounts),
             }
         );
         let claude = views.iter().find(|kind| kind.id == "claude").unwrap();
@@ -813,6 +818,55 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn views_say_how_each_kind_signs_in_and_derive_an_undeclared_value() {
+        let profile = tempfile::tempdir().unwrap();
+        let bare = json!({ "id": "bare", "name": "Bare", "program": ["bare-agent-not-here"] });
+        let filed = json!({
+            "id": "filed",
+            "name": "Filed",
+            "program": ["filed-agent-not-here"],
+            "credentials": { "home_env": "FILED_AGENT_HOME", "files": ["token.json"] }
+        });
+        write_kind(profile.path(), "bare.json", &bare.to_string());
+        write_kind(profile.path(), "filed.json", &filed.to_string());
+        let views = Catalog::load(&BuiltInPackages, profile.path())
+            .views(profile.path(), &SearchEnv::default());
+        let sign_in = |id: &str| {
+            views
+                .iter()
+                .find(|kind| kind.id == id)
+                .unwrap_or_else(|| panic!("{id} is listed"))
+                .credentials
+                .sign_in
+        };
+        // No value declared and no credential files: nothing to say.
+        assert_eq!(sign_in("bare"), None);
+        // No value declared, but credential files: the account flow.
+        assert_eq!(sign_in("filed"), Some(wire::SignIn::Accounts));
+        // The declared values of the bundled kinds reach the wire.
+        assert_eq!(sign_in("claude"), Some(wire::SignIn::Accounts));
+        assert_eq!(sign_in("gentle-shell"), Some(wire::SignIn::Own));
+        assert_eq!(sign_in("antigravity"), Some(wire::SignIn::Host));
+    }
+
+    #[test]
+    fn bundled_kinds_declare_how_they_sign_in() {
+        use massorca_protocol::methods::agents::SignIn;
+
+        let sign_in = |id: &str| {
+            built_ins()
+                .into_iter()
+                .find(|kind| kind.id == id)
+                .unwrap_or_else(|| panic!("{id} is bundled"))
+                .sign_in
+        };
+        assert_eq!(sign_in("claude"), Some(SignIn::Accounts));
+        assert_eq!(sign_in("codex"), Some(SignIn::Accounts));
+        assert_eq!(sign_in("gentle-shell"), Some(SignIn::Own));
+        assert_eq!(sign_in("antigravity"), Some(SignIn::Host));
     }
 
     #[test]

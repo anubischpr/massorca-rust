@@ -23,7 +23,7 @@ const BODY_LIMIT: u64 = 1024 * 1024;
 
 /// A request header: its name, and a value zeroed when it is dropped, since it may hold the token. ureq copies the
 /// value into its own request headers, which are not zeroed; that copy lives only for the one request.
-type Header = (&'static str, Zeroizing<String>);
+pub(super) type Header = (&'static str, Zeroizing<String>);
 
 /// A kind's usage endpoint: the path on its official origin, its request headers and the reading of its answer.
 struct Endpoint {
@@ -124,15 +124,66 @@ fn credential_reason(error: &CredentialAccessError) -> &'static str {
 /// One GET of `url` with `headers`: the answer's body on a 2xx, a short reason otherwise. Refuses before any network
 /// when `url` is not reachable from this build.
 pub(super) fn get(url: &CheckedUrl, headers: &[Header]) -> Result<Vec<u8>, String> {
+    match fetch(url, headers, TIMEOUT) {
+        Ok(Fetched::Body(body)) => Ok(body),
+        Ok(Fetched::Status(status @ 300..=399)) => Err(format!(
+            "the vendor's usage endpoint answered with a redirect (HTTP {status}), which is not followed"
+        )),
+        Ok(Fetched::Status(401)) => Err(UNAUTHORIZED.to_owned()),
+        Ok(Fetched::Status(429)) => {
+            Err("the vendor's usage endpoint is rate limiting (HTTP 429)".to_owned())
+        }
+        Ok(Fetched::Status(status)) => Err(format!(
+            "the vendor's usage endpoint answered HTTP {status}"
+        )),
+        Err(failure) => Err(failure.reason().to_owned()),
+    }
+}
+
+/// What a GET answered: the body of a 2xx, or the status of any other answer, whose body is not read.
+pub(super) enum Fetched {
+    Body(Vec<u8>),
+    Status(u16),
+}
+
+/// Why a GET gave no answer. Its reason is fixed: never the client's error text or anything of the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FetchFailure {
+    /// A build with test hooks, and no fake origin for the kind: nothing was sent.
+    NotReachable,
+    Unreachable,
+    Unreadable,
+    TooLarge,
+}
+
+impl FetchFailure {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::NotReachable => "the vendor's usage endpoint is not reachable from this build",
+            Self::Unreachable => "the vendor's usage endpoint could not be reached",
+            Self::Unreadable => "the vendor's usage answer could not be read",
+            Self::TooLarge => "the vendor's usage answer is over 1 MiB",
+        }
+    }
+}
+
+/// One GET of `url` with `headers` within `timeout`, with no proxy and no redirect followed: the body of a 2xx, at
+/// most 1 MiB, or the status of any other answer. Refuses before any network when `url` is not reachable from this
+/// build.
+pub(super) fn fetch(
+    url: &CheckedUrl,
+    headers: &[Header],
+    timeout: Duration,
+) -> Result<Fetched, FetchFailure> {
     if !url.reachable() {
-        return Err("the vendor's usage endpoint is not reachable from this build".to_owned());
+        return Err(FetchFailure::NotReachable);
     }
     let config = Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
         .max_redirects_will_error(false)
         .http_status_as_error(false)
-        .timeout_global(Some(TIMEOUT))
+        .timeout_global(Some(timeout))
         .build();
     let agent = Agent::new_with_config(config);
     let mut request = agent.get(url.as_str());
@@ -140,24 +191,10 @@ pub(super) fn get(url: &CheckedUrl, headers: &[Header]) -> Result<Vec<u8>, Strin
         request = request.header(*name, value.as_str());
     }
     // The client's error text is not kept: only that the endpoint could not be reached.
-    let mut response = request
-        .call()
-        .map_err(|_| "the vendor's usage endpoint could not be reached".to_owned())?;
+    let mut response = request.call().map_err(|_| FetchFailure::Unreachable)?;
     let status = response.status().as_u16();
-    match status {
-        200..=299 => {}
-        300..=399 => {
-            return Err(format!(
-                "the vendor's usage endpoint answered with a redirect (HTTP {status}), which is not followed"
-            ));
-        }
-        401 => return Err(UNAUTHORIZED.to_owned()),
-        429 => return Err("the vendor's usage endpoint is rate limiting (HTTP 429)".to_owned()),
-        _ => {
-            return Err(format!(
-                "the vendor's usage endpoint answered HTTP {status}"
-            ));
-        }
+    if !(200..=299).contains(&status) {
+        return Ok(Fetched::Status(status));
     }
     let mut body = Vec::new();
     response
@@ -165,11 +202,11 @@ pub(super) fn get(url: &CheckedUrl, headers: &[Header]) -> Result<Vec<u8>, Strin
         .as_reader()
         .take(BODY_LIMIT + 1)
         .read_to_end(&mut body)
-        .map_err(|_| "the vendor's usage answer could not be read".to_owned())?;
+        .map_err(|_| FetchFailure::Unreadable)?;
     if body.len() as u64 > BODY_LIMIT {
-        return Err("the vendor's usage answer is over 1 MiB".to_owned());
+        return Err(FetchFailure::TooLarge);
     }
-    Ok(body)
+    Ok(Fetched::Body(body))
 }
 
 /// The answer's JSON object, or the reason it is not one; the reason never repeats the body.

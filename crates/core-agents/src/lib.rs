@@ -47,6 +47,7 @@ pub mod status;
 pub mod title;
 pub mod usage;
 pub mod usage_refresh;
+pub mod usual_key;
 pub mod vendor_endpoint;
 
 pub use account_credential::{Credential, CredentialAccessError, Secret};

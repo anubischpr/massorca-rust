@@ -180,6 +180,11 @@ directory that does not exist has no kinds.
   names (no separator, `..`, drive or absolute path). Every declared file is required by
   import unless `optional` lists it (decision 0097). `state` declares how the CLI's own state
   file is built and repaired (decision 0099).
+- `sign_in` (top level, decision 0056 amendment of 2026-12-01): `accounts`, `own`, `host` or
+  `accounts_planned`. `accounts` needs `credentials.files`; `own`, `host` and `accounts_planned`
+  are refused beside `accounts.login`. Absent means `accounts` when the kind has credential files,
+  else no value. It reaches `agent.kinds` as `credentials.sign_in`; a client treats `unknown` like
+  `own`.
 - `permission_modes` and `default_permission_mode` (decision 0083): optional together. Each
   mode has the vendor's `id` and `label`, `args` that select it at launch (placed after the
   kind's own `args`), an optional deterministic `live_switch` typed into a running session,
@@ -318,6 +323,21 @@ the local logs (0154 and 0176, amendments of 2026-11-29).
 - Secret: `Credential::token()` and `account_id()` are `Secret`s: zeroed on drop, `Debug` is `[redacted]`, no
   `Display`, `Serialize` or `Clone`; never logged, never in argv, a child's environment or a protocol type.
 
+## Usual key access (decision 0176, amendment for Gentle Shell)
+
+`Agents::with_usual_key(kind, url, source, |checked, key| ...)` (`usual_key.rs`) checks `url` first, then lends the API
+key a built-in agent keeps in the person's usual home, as a `UsualKey` (`Secret` plus `Fingerprint`). Its one caller is
+the server's Gentle Shell usage reader (`features/usage/nan_api.rs`, decision 0158).
+
+- Table: code only (`USUAL_KEYS`). `gentle-shell`: `<agent home>/auth.json`, entry `nan` (`type` absent or
+  `api_key`), field `key`; agent home `PI_CODING_AGENT_DIR`, else `<user home>/.gentle-shell/agent`; fallback
+  `NAN_API_KEY`. Origin `https://cloud-api.nan.builders` in `vendor_endpoint`'s table.
+- A usable key is trimmed, non-empty, without CR or LF, and does not start with `!` (a shell command to the agent,
+  never run). The file is read only, at lend time, with `credentials::read_exact_capped`; never written, logged or
+  stored.
+- `KeySource` injects the environment and the user home; `KeySource::process()` is empty in a build with test hooks.
+- `Agents::kind_enabled(kind)`: the kind is declared, valid and its package enabled; the reader's row needs it.
+
 ## Session record (`AgentSession`)
 
 | Field | Meaning |
@@ -352,7 +372,7 @@ Capability `agents/1`, and `agent-modes/1` for permission modes (decision 0083).
 
 | Method | Permission | Params | Result |
 |---|---|---|---|
-| `agent.kinds` | read | — | `{ kinds: [{ id, name, icon, owner, installed (deprecated: = detected), detected, package: { state, id?, version? }, program_path?, resumable, status_mechanism, credentials: { supported, imported }, problems, permission_modes?: [{ id, label, description?, bypass, live_switch, may_fall_back, icon?, tone?, selectable? }], default_permission_mode?, model?: { choices?: [{ id, label, default?, efforts?, fast? }] }, effort?: { levels?: [{ id, label }], default? }, fast?: { supported, reason? } }] }` |
+| `agent.kinds` | read | — | `{ kinds: [{ id, name, icon, owner, installed (deprecated: = detected), detected, package: { state, id?, version? }, program_path?, resumable, status_mechanism, credentials: { supported, imported, sign_in? }, problems, permission_modes?: [{ id, label, description?, bypass, live_switch, may_fall_back, icon?, tone?, selectable? }], default_permission_mode?, model?: { choices?: [{ id, label, default?, efforts?, fast? }] }, effort?: { levels?: [{ id, label }], default? }, fast?: { supported, reason? } }] }` |
 | `agent.start` | workspace, or none for a session with no project | `workspace?`, `kind`, `prompt?`, `args?`, `env?`, `read_only?`, `title?`, `cols?`, `rows?`, `request_id?`, `permission_mode?`, `model?`, `effort?`, `fast?`, `account?` | `AgentSession`. An absent `workspace` needs capability `agent-no-project/1`; `model` and `effort` need `agent-options/1`; `fast` needs `agent-fast/1` (decision 0165); `account` needs `workspace-startup-agent/1` (decision 0175). The client refuses each before sending when the service does not offer it. |
 | `agent.list` | read | `workspace?`, `include_archived?` | `{ sessions }`, newest first; archived sessions only with `include_archived` (capability `agent-archive/1`) |
 | `agent.show` | read | `session` | `AgentSession` |
@@ -1505,8 +1525,17 @@ A kind may declare how its CLI refreshes an expired sign-in for usage:
 - Refused before anything starts: a kind without `usage_refresh` or `credentials`, a program that cannot run, an
   unknown account, an unusable home, and an account that is signing in, decided, being removed, already refreshing or
   used by a live run (`agent.busy`). While it runs the account is marked refreshing in the busy set (`RefreshMark`,
-  dropped on every path out): removal, sign-in again, a decision and a session launch on it are refused with
-  `agent.busy` until it ends, at most `timeout_ms` later.
+  dropped on every path out): removal, sign-in again and a decision on it are refused with `agent.busy` until it ends,
+  at most `timeout_ms` later.
+- A session launch always wins (`Agents::resolve_home_waiting`): holding neither the homes gate nor the busy lock, it
+  waits for the refresh to end, and then starts with the rotated credential; 0.5 s before the refresh's own deadline it
+  asks it to stop, waits at most 5 s for its CLI tree to be killed and its mark dropped, and starts. A refresh a launch
+  stopped ends `Stopped`, which usage reads as `refreshing`, keeping the refused token but counting no run: the
+  launched session refreshes the credential, and usage reads again on its next cycle. While a launch waits it is
+  counted in the busy set (`launching`), so no new refresh starts before its run is registered and one wait is enough:
+  a launch waits at most the refresh's bound and 5 s.
+- A terminal run whose CLI never showed its prompt ends `PromptNotFound`, which usage reports as an `error` whose text
+  says so; a run that was handed `/usage` and did not rotate the token is the vendor's refusal, read as `signed_out`.
 - Besides the credential, the run may write the CLI's own state in the account home, as any start of it does: Claude
   Code's `.claude.json` (start counters, the trusted folder), its history and project folders.
 - `Agents::account_in_live_session(account)` is the live runs' own test, the one a removal refuses on.
