@@ -324,6 +324,8 @@ pub struct AgentsConfig {
 #[derive(Clone)]
 pub struct Agents {
     inner: Arc<Inner>,
+    /// The agent run this handle acts for (decision 0191): starts and resumes stay in its scope. `None` is the owner.
+    pub(crate) caller: Option<Arc<crate::RunIdentity>>,
 }
 
 impl fmt::Debug for Agents {
@@ -390,7 +392,7 @@ pub(crate) struct WeakAgents(Weak<Inner>);
 impl WeakAgents {
     /// The service, while it exists.
     pub(crate) fn upgrade(&self) -> Option<Agents> {
-        self.0.upgrade().map(|inner| Agents { inner })
+        self.0.upgrade().map(Agents::owner_of)
     }
 }
 
@@ -512,6 +514,7 @@ impl Agents {
                 check_settings: Mutex::new(crate::check_retry::CheckSettings::default()),
                 check_retries: Mutex::new(crate::check_retry::CheckRetries::default()),
             }),
+            caller: None,
         };
         let weak = Arc::downgrade(&agents.inner);
         let _ = thread::Builder::new()
@@ -561,6 +564,14 @@ impl Agents {
     /// How long a sign-in terminal may stay open with no result (decision 0059).
     pub(crate) fn sign_in_timeout(&self) -> Duration {
         self.inner.sign_in_timeout
+    }
+
+    /// The owner's handle on a live service, for a callback or background thread.
+    fn owner_of(inner: Arc<Inner>) -> Self {
+        Self {
+            inner,
+            caller: None,
+        }
     }
 
     /// A handle on the service that does not keep it alive.
@@ -761,6 +772,10 @@ impl Agents {
             Some(selector) => Some(self.started_workspace(selector)?),
             None => None,
         };
+        // An agent run starts sessions only in its own scope (decision 0191).
+        self.check_caller_scope(chosen.as_ref())?;
+        self.check_caller_args(&params.args)?;
+        self.check_caller_env(&params.env)?;
         let (decl, program, standing) = self.installed_kind_with(&params.kind, true)?;
         // The kind's standing arguments come before the start's, and its standing variables under the start's (decision
         // 0174): what a start names wins. The variables reach a host-admin caller's run only, which then holds secrets.
@@ -1072,6 +1087,8 @@ impl Agents {
         rows: Option<u16>,
     ) -> Result<AgentSession, AgentError> {
         let row = self.resolve(selector)?;
+        // An agent run resumes only sessions of its own scope (decision 0191).
+        self.check_caller_at(&row.workspace_id)?;
         // A chat session resumes as a chat (decision 0101, D9), never as a terminal run; it needs the same support as a chat
         // start. A caller may hold a gate, so the support is read from the cache with no wait: the caller waits for a
         // pending probe before its gates with `prepare_chat_resume`, as `resume` does.
@@ -1961,7 +1978,7 @@ impl Agents {
         thread::spawn(move || {
             thread::sleep(until.saturating_duration_since(Instant::now()));
             if let Some(inner) = weak.upgrade() {
-                Agents { inner }.end_settle(&id, until);
+                Agents::owner_of(inner).end_settle(&id, until);
             }
         });
     }
@@ -3130,7 +3147,7 @@ fn sweep_loop(service: &Weak<Inner>) {
         let Some(inner) = service.upgrade() else {
             return;
         };
-        let agents = Agents { inner };
+        let agents = Agents::owner_of(inner);
         if !lock(&agents.inner.status).is_empty() {
             agents.sweep();
         }
@@ -3308,6 +3325,7 @@ pub(crate) mod tests {
     use massorca_protocol::methods::agents::MAX_PROMPT_BYTES;
 
     use super::*;
+    use crate::RunIdentity;
 
     /// A service over an in-memory store with one workspace; returns it, the workspace id and the profile directory.
     pub(crate) fn service() -> (Agents, String, tempfile::TempDir) {
@@ -3555,6 +3573,444 @@ pub(crate) mod tests {
             live["late"].pending_switch.is_none(),
             "a held mode switch expires with the prompt"
         );
+    }
+
+    /// A project row: a listed one, or the hidden project of a conversations folder.
+    fn scope_project(agents: &Agents, kind: ProjectKind, conversations: bool) -> String {
+        let id = new_id();
+        let row = ProjectRow {
+            id: id.clone(),
+            kind,
+            path: format!("/scope/{id}"),
+            path_key: format!("/scope/{id}"),
+            name: format!("scope-{id}"),
+            workspaces_root: format!("/scope/{id}-workspaces"),
+            added_at: now_ms(),
+            base_ref: None,
+            icon: None,
+        };
+        if conversations {
+            agents.store().insert_conversations_project(&row).unwrap();
+        } else {
+            agents.store().insert_project(&row).unwrap();
+        }
+        id
+    }
+
+    /// A workspace of `project` whose folder exists under `dir`, so a start reaches the scope check.
+    fn scope_workspace(agents: &Agents, dir: &Path, project: &str, kind: WorkspaceKind) -> String {
+        let id = new_id();
+        let folder = dir.join(&id);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.to_string_lossy().into_owned();
+        agents
+            .store()
+            .insert_workspace(&WorkspaceRow {
+                in_place: false,
+                id: id.clone(),
+                project_id: project.to_owned(),
+                kind,
+                name: format!("ws-{id}"),
+                path: path.clone(),
+                path_key: path,
+                branch: None,
+                base_ref: None,
+                created_branch: false,
+                state: WorkspaceState::Ready,
+                request_id: None,
+                created_at: now_ms(),
+                comment: None,
+                name_generated: false,
+            })
+            .unwrap();
+        id
+    }
+
+    /// A live run with `token` of a new session in `workspace`, as a start registers it.
+    fn scope_run(agents: &Agents, workspace: &str, token: &str) -> String {
+        let session = AgentSessionRow {
+            id: new_id(),
+            kind: "fake".to_owned(),
+            workspace_id: workspace.to_owned(),
+            parent_id: None,
+            title: None,
+            read_only: false,
+            agent_ref: None,
+            terminal_id: Some(new_id()),
+            request_id: None,
+            created_at: now_ms(),
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+        };
+        agents.store().insert_agent_session(&session).unwrap();
+        lock(&agents.inner.status).insert(
+            session.id.clone(),
+            LiveRun {
+                token: token.to_owned(),
+                rules: HookRules::default(),
+                prompt: PromptRules {
+                    mention: None,
+                    has_status: true,
+                    paste: PasteMode::Plain,
+                    submit: "\r".to_owned(),
+                },
+                pending: None,
+                pending_switch: None,
+                typed_since_report: false,
+                settle_until: None,
+                switching: false,
+                delivering: false,
+                finished: false,
+                account: None,
+            },
+        );
+        session.id
+    }
+
+    fn start_in(workspace: Option<&str>, mode: Option<&str>) -> AgentStartParams {
+        AgentStartParams {
+            account: None,
+            workspace: workspace.map(str::to_owned),
+            kind: "not-installed".to_owned(),
+            prompt: None,
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            read_only: true,
+            title: None,
+            cols: None,
+            rows: None,
+            request_id: None,
+            permission_mode: mode.map(str::to_owned),
+            model: None,
+            effort: None,
+            fast: None,
+        }
+    }
+
+    /// A project's git worktree and a plain folder workspace both scope a run to the whole project; a conversation and a
+    /// team folder, whose projects are shared containers, scope it to its own workspace (decision 0191).
+    #[test]
+    fn a_run_is_scoped_to_its_project_or_to_its_workspace_in_a_shared_container() {
+        let (agents, folder_workspace, profile) = service();
+        let dir = profile.path();
+        let git = scope_project(&agents, ProjectKind::Git, false);
+        let worktree = scope_workspace(&agents, dir, &git, WorkspaceKind::Worktree);
+        let conversations = scope_project(&agents, ProjectKind::Folder, true);
+        let conversation = scope_workspace(&agents, dir, &conversations, WorkspaceKind::Folder);
+        let teams = scope_project(&agents, ProjectKind::Folder, false);
+        let team_folder = scope_workspace(&agents, dir, &teams, WorkspaceKind::Folder);
+        let team = massorca_core_store::TeamRow {
+            id: new_id(),
+            name: "builders".to_owned(),
+            purpose: String::new(),
+            character: String::new(),
+            access: "full".to_owned(),
+            workspaces: true,
+            created_at: now_ms(),
+        };
+        agents.store().insert_team(&team).unwrap();
+        agents
+            .store()
+            .set_team_workspace(&team.id, &team_folder)
+            .unwrap();
+
+        for (workspace, workspace_only) in [
+            (folder_workspace.as_str(), false),
+            (worktree.as_str(), false),
+            (conversation.as_str(), true),
+            (team_folder.as_str(), true),
+        ] {
+            let session = scope_run(&agents, workspace, "run-token");
+            let identity = agents
+                .run_identity(&session, "run-token")
+                .unwrap()
+                .expect("a live run's token");
+            assert_eq!(identity.session, session);
+            assert_eq!(identity.workspace, workspace);
+            assert_eq!(identity.workspace_only, workspace_only, "{workspace}");
+        }
+    }
+
+    /// The one start check: through a run's handle a start outside its scope, or with no workspace, is refused before
+    /// anything is made; inside it the start goes on to the kind check. The owner's handle is never scoped.
+    #[test]
+    fn a_run_handle_starts_and_resumes_only_in_the_run_scope() {
+        let (agents, workspace, profile) = service();
+        let other_project = scope_project(&agents, ProjectKind::Folder, false);
+        let elsewhere = scope_workspace(
+            &agents,
+            profile.path(),
+            &other_project,
+            WorkspaceKind::Folder,
+        );
+        let session = scope_run(&agents, &workspace, "run-token");
+        let identity = agents.run_identity(&session, "run-token").unwrap().unwrap();
+        let run = agents.for_caller(Some(Arc::new(identity)));
+        assert!(run.caller().is_some());
+        assert!(agents.caller().is_none());
+
+        for refused in [Some(elsewhere.as_str()), None] {
+            let error = run
+                .start(start_in(refused, None), SecretGrant::Provide)
+                .unwrap_err();
+            assert_eq!(
+                error.code,
+                codes::PERMISSION_RUN_SCOPE,
+                "{refused:?}: {}",
+                error.message
+            );
+        }
+        let inside = run
+            .start(start_in(Some(&workspace), None), SecretGrant::Provide)
+            .unwrap_err();
+        assert_ne!(
+            inside.code,
+            codes::PERMISSION_RUN_SCOPE,
+            "{}",
+            inside.message
+        );
+        let owner = agents
+            .start(start_in(Some(&elsewhere), None), SecretGrant::Provide)
+            .unwrap_err();
+        assert_ne!(owner.code, codes::PERMISSION_RUN_SCOPE, "{}", owner.message);
+
+        // A resume of a session in another project is refused for the run alone, before its kind is read.
+        let other = scope_run(&agents, &elsewhere, "other-token");
+        let resumed = run
+            .resume_at(&other, None, SecretGrant::Provide, None, None)
+            .unwrap_err();
+        assert_eq!(
+            resumed.code,
+            codes::PERMISSION_RUN_SCOPE,
+            "{}",
+            resumed.message
+        );
+        let owner = agents
+            .resume_at(&other, None, SecretGrant::Provide, None, None)
+            .unwrap_err();
+        assert_ne!(owner.code, codes::PERMISSION_RUN_SCOPE, "{}", owner.message);
+    }
+
+    /// A run passes no launch arguments of its own at all (decision 0191): it picks model, effort and mode through the
+    /// typed options, which are checked. Long flags, short flags and `-c key=value` alike; the owner's start goes on.
+    #[test]
+    fn a_run_handle_passes_no_launch_arguments_of_its_own() {
+        let (agents, _workspace, profile) = service();
+        let project = scope_project(&agents, ProjectKind::Folder, false);
+        let own = scope_workspace(&agents, profile.path(), &project, WorkspaceKind::Folder);
+        let session = scope_run(&agents, &own, "run-token");
+        let identity = agents.run_identity(&session, "run-token").unwrap().unwrap();
+        let run = agents.for_caller(Some(Arc::new(identity)));
+        let start = |args: &[&str]| AgentStartParams {
+            kind: "not-installed".to_owned(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ..start_in(Some(&own), None)
+        };
+
+        for args in [
+            &["--dangerously-skip-permissions"][..],
+            &["--permission-mode", "bypassPermissions"][..],
+            &["--model", "opus"][..],
+            &["--verbose"][..],
+            &["-s", "danger-full-access", "-a", "never"][..],
+            &["-c", "sandbox_mode=danger-full-access"][..],
+        ] {
+            let error = run.start(start(args), SecretGrant::Provide).unwrap_err();
+            assert_eq!(
+                error.code,
+                codes::REQUEST_INVALID_PARAMS,
+                "{args:?}: {}",
+                error.message
+            );
+            for named in [
+                "--model",
+                "--effort",
+                "--permission-mode",
+                "permission_mode",
+            ] {
+                assert!(error.message.contains(named), "{named}: {}", error.message);
+            }
+        }
+        // Without arguments the run's start goes on to the kind check, and so does the owner's start with them.
+        let plain = run.start(start(&[]), SecretGrant::Provide).unwrap_err();
+        assert_eq!(plain.code, codes::AGENT_KIND_NOT_FOUND, "{}", plain.message);
+        let owner = agents
+            .start(start(&["-s", "danger-full-access"]), SecretGrant::Provide)
+            .unwrap_err();
+        assert_eq!(owner.code, codes::AGENT_KIND_NOT_FOUND, "{}", owner.message);
+    }
+
+    /// A run sets no variable that redirects a home, a credential, a vendor endpoint or config, or names the run itself
+    /// (decision 0191, G-b): the fixed core set and every name the kinds declare. A harmless name and the owner go on.
+    #[test]
+    fn a_run_handle_sets_no_home_credential_endpoint_or_identity_variable() {
+        let (agents, _workspace, profile) = service();
+        let project = scope_project(&agents, ProjectKind::Folder, false);
+        let own = scope_workspace(&agents, profile.path(), &project, WorkspaceKind::Folder);
+        let session = scope_run(&agents, &own, "run-token");
+        let identity = agents.run_identity(&session, "run-token").unwrap().unwrap();
+        let run = agents.for_caller(Some(Arc::new(identity)));
+        let start = |name: &str| AgentStartParams {
+            env: [(name.to_owned(), "value".to_owned())].into(),
+            ..start_in(Some(&own), None)
+        };
+
+        for name in [
+            // The core set.
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_CONFIG_HOME",
+            "xdg_data_home",
+            "PATH",
+            "MASSORCA_AGENT_TOKEN",
+            "massorca_profile",
+            "OPENAI_API_KEY",
+            "GH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "SOME_VENDOR_BASE_URL",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            // Cloud and tool credentials, profiles, endpoints, hosts and config, by suffix or name.
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "AWS_PROFILE",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AZURE_OPENAI_ENDPOINT",
+            "OLLAMA_HOST",
+            "GNUPGHOME",
+            "KUBECONFIG",
+            "DOCKER_CONFIG",
+            "ZDOTDIR",
+            "CLOUDSDK_CONFIG",
+            "GEMINI_API_URL",
+            "NPM_CONFIG_FILE",
+            // Names only the kinds' declarations give: an account variable, a home and an inherited session marker.
+            "ANTHROPIC_PROFILE",
+            "PI_CODING_AGENT_DIR",
+            "CLAUDECODE",
+        ] {
+            let error = run.start(start(name), SecretGrant::Provide).unwrap_err();
+            assert_eq!(
+                error.code,
+                codes::REQUEST_INVALID_PARAMS,
+                "{name}: {}",
+                error.message
+            );
+            assert!(error.message.contains(name), "{name}: {}", error.message);
+            assert!(error.message.contains("owner"), "{name}: {}", error.message);
+        }
+        // A harmless name goes on to the kind check, and so does the owner's start with a refused one.
+        let plain = run
+            .start(start("MY_FEATURE_FLAG"), SecretGrant::Provide)
+            .unwrap_err();
+        assert_eq!(plain.code, codes::AGENT_KIND_NOT_FOUND, "{}", plain.message);
+        let owner = agents
+            .start(start("CLAUDE_CONFIG_DIR"), SecretGrant::Provide)
+            .unwrap_err();
+        assert_eq!(owner.code, codes::AGENT_KIND_NOT_FOUND, "{}", owner.message);
+    }
+
+    /// A run never asks for a bypass mode itself (decision 0083, R1); the owner may, and a run may ask for another mode.
+    #[test]
+    fn a_run_handle_never_asks_for_a_bypass_mode() {
+        let (agents, workspace, _profile) = service();
+        let session = scope_run(&agents, &workspace, "run-token");
+        let identity = agents.run_identity(&session, "run-token").unwrap().unwrap();
+        let run = agents.for_caller(Some(Arc::new(identity)));
+
+        let refused = run
+            .refuse_requested_bypass("claude", Some("bypassPermissions"))
+            .unwrap_err();
+        assert_eq!(refused.code, codes::AGENT_MODE_UNAVAILABLE);
+        assert!(refused.message.contains("person"), "{}", refused.message);
+        assert!(run.refuse_requested_bypass("claude", Some("plan")).is_ok());
+        assert!(run.refuse_requested_bypass("claude", None).is_ok());
+        assert!(
+            agents
+                .refuse_requested_bypass("claude", Some("bypassPermissions"))
+                .is_ok()
+        );
+    }
+
+    /// A run's token proves its session, its workspace and that workspace's project (decision 0191); anything else
+    /// proves nothing.
+    #[test]
+    fn a_live_run_token_names_the_run_its_workspace_and_its_project() {
+        let (agents, workspace_id, _profile) = service();
+        let session = AgentSessionRow {
+            id: new_id(),
+            kind: "fake".to_owned(),
+            workspace_id: workspace_id.clone(),
+            parent_id: None,
+            title: None,
+            read_only: false,
+            agent_ref: None,
+            terminal_id: Some(new_id()),
+            request_id: None,
+            created_at: now_ms(),
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+        };
+        agents.store().insert_agent_session(&session).unwrap();
+        let project = agents
+            .store()
+            .get_workspace(&workspace_id)
+            .unwrap()
+            .expect("the workspace")
+            .project_id;
+        assert_eq!(agents.run_identity(&session.id, "run-token").unwrap(), None);
+        lock(&agents.inner.status).insert(
+            session.id.clone(),
+            LiveRun {
+                token: "run-token".to_owned(),
+                rules: HookRules::default(),
+                prompt: PromptRules {
+                    mention: None,
+                    has_status: true,
+                    paste: PasteMode::Plain,
+                    submit: "\r".to_owned(),
+                },
+                pending: None,
+                pending_switch: None,
+                typed_since_report: false,
+                settle_until: None,
+                switching: false,
+                delivering: false,
+                finished: false,
+                account: None,
+            },
+        );
+
+        assert_eq!(
+            agents.run_identity(&session.id, "run-token").unwrap(),
+            Some(RunIdentity {
+                session: session.id.clone(),
+                workspace: workspace_id,
+                project,
+                workspace_only: false,
+            })
+        );
+        assert_eq!(agents.run_identity(&session.id, "run-tokem").unwrap(), None);
+        assert_eq!(agents.run_identity(&session.id, "").unwrap(), None);
+        assert_eq!(agents.run_identity("another", "run-token").unwrap(), None);
     }
 
     /// A first input the exit sweep drops is noted on its run, where a session view reads it (decision 0168).

@@ -37,6 +37,7 @@
     }]
   },
   "listing": {
+    "logo": "media/icon.svg",
     "category": "tools",
     "developer": { "name": "Git project" },
     "website": "https://git-scm.com/downloads"

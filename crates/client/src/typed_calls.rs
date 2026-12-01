@@ -184,11 +184,19 @@ impl Client {
         self.call(workspaces::CREATE, params).await
     }
 
-    /// `workspace.list`: every workspace, or only those of one project.
+    /// `workspace.list`: every workspace that is not archived, or only those of one project. Archived ones are asked for
+    /// with `include_archived`, which is never sent to a service without `workspace-archive/1` (decision 0187).
     pub async fn workspace_list(
         &self,
         params: &WorkspaceListParams,
     ) -> Result<WorkspaceList, ClientError> {
+        if params.include_archived {
+            require_offered(
+                self.has_capability(capabilities::WORKSPACE_ARCHIVE),
+                capabilities::WORKSPACE_ARCHIVE,
+                "archived workspaces",
+            )?;
+        }
         self.call(workspaces::LIST, params).await
     }
 
@@ -243,6 +251,49 @@ impl Client {
         params: &WorkspaceRef,
     ) -> Result<WorkspaceRunsStopped, ClientError> {
         self.call(workspaces::STOP_RUNS, params).await
+    }
+
+    /// `workspace.archive`: leaves a workspace out of `workspace.list` (decision 0187).
+    pub async fn workspace_archive(&self, params: &WorkspaceRef) -> Result<Workspace, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::WORKSPACE_ARCHIVE),
+            capabilities::WORKSPACE_ARCHIVE,
+            "archiving a workspace",
+        )?;
+        self.call(workspaces::ARCHIVE, params).await
+    }
+
+    /// `workspace.unarchive`: lists an archived workspace again (decision 0187).
+    pub async fn workspace_unarchive(
+        &self,
+        params: &WorkspaceRef,
+    ) -> Result<Workspace, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::WORKSPACE_ARCHIVE),
+            capabilities::WORKSPACE_ARCHIVE,
+            "unarchiving a workspace",
+        )?;
+        self.call(workspaces::UNARCHIVE, params).await
+    }
+
+    /// `workspace.pin`: pins a workspace; a pin orders no listing (decision 0187).
+    pub async fn workspace_pin(&self, params: &WorkspaceRef) -> Result<Workspace, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::WORKSPACE_PIN),
+            capabilities::WORKSPACE_PIN,
+            "pinning a workspace",
+        )?;
+        self.call(workspaces::PIN, params).await
+    }
+
+    /// `workspace.unpin`: unpins a workspace (decision 0187).
+    pub async fn workspace_unpin(&self, params: &WorkspaceRef) -> Result<Workspace, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::WORKSPACE_PIN),
+            capabilities::WORKSPACE_PIN,
+            "unpinning a workspace",
+        )?;
+        self.call(workspaces::UNPIN, params).await
     }
 
     /// `terminal.create`: starts a terminal in a workspace.

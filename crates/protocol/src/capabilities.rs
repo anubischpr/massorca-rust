@@ -33,6 +33,10 @@ pub const WORKSPACE_STARTUP_AGENT: &str = "workspace-startup-agent/1";
 pub const WORKSPACE_IN_PLACE: &str = "workspace-in-place/1";
 /// `workspace.stop_runs`: stopping every agent run and terminal of a workspace while the workspace stays.
 pub const WORKSPACE_STOP_RUNS: &str = "workspace-stop-runs/1";
+/// `workspace.archive`, `workspace.unarchive` and `include_archived` on `workspace.list` (decision 0187).
+pub const WORKSPACE_ARCHIVE: &str = "workspace-archive/1";
+/// `workspace.pin` and `workspace.unpin` (decision 0187): a pin is stored, and no listing is ordered by it.
+pub const WORKSPACE_PIN: &str = "workspace-pin/1";
 pub const EVENTS: &str = "events/1";
 pub const CONFIG: &str = "config/1";
 /// Paired devices and pairing offers (decision 0041).
@@ -185,3 +189,7 @@ pub const TEAM_MESSAGES: &str = "team-messages/1";
 /// Orchestration Runs and their tasks (`orchestration.*`, CLI-12, decision 0190), apart from the Bot Teams Board. A CLI
 /// refuses an orchestration mutation with `orchestration.migration_required` when the host does not offer it.
 pub const ORCHESTRATION: &str = "orchestration/1";
+/// Agent run identity (decision 0191): a local `hello.auth` may carry a run's session and token, and the connection then
+/// acts as that run, which may create sessions, workspaces and terminals only in its own project. A client without it
+/// acts as the owner, as before.
+pub const AGENT_RUN_IDENTITY: &str = "agent-run-identity/1";

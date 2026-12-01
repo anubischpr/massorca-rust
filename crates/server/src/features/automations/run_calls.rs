@@ -4,7 +4,7 @@
 
 use massorca_core_store::{AutomationRow, AutomationRunRow, Store, now_ms, run_state};
 use massorca_protocol::methods::automations::{
-    AutomationOwner, AutomationRun, AutomationRunList, AutomationRunNowParams,
+    self, AutomationOwner, AutomationRun, AutomationRunList, AutomationRunNowParams,
     AutomationRunsParams, DEFAULT_RUNS_LIMIT, MAX_RUNS_LIMIT,
 };
 use massorca_protocol::methods::events::{ChangeEvent, TOPIC_WORKSPACE_CREATED};
@@ -14,6 +14,7 @@ use super::destination::{Refusal, refusal};
 use super::launch::dispatch;
 use super::launch_options::session_refusal;
 use super::ownership::{fence_run, lost_fence};
+use super::run_scope;
 use super::runs::{TRIGGER_MANUAL, placed_run, prune, publish, run_view};
 use super::selectors::automation;
 use crate::context::RequestCtx;
@@ -25,8 +26,11 @@ pub(super) async fn run_now(
     params: AutomationRunNowParams,
 ) -> Result<AutomationRun, ErrorBody> {
     let workspaces = for_mutation(&ctx).await?;
+    let principal = ctx.principal.clone();
     let (run, made) = blocking(&ctx, move |store, agents| {
         let row = automation(store, &params.automation)?;
+        // A run starts automations of its own scope only, before anything is recorded (decision 0191).
+        run_scope(&principal, automations::RUN_NOW, row.project_id.as_deref())?;
         let (run, revision) = record(store, &row, params.expected_owner.as_ref(), |row| {
             refusal(&workspaces, row).or_else(|| session_refusal(store, agents, row))
         })?;

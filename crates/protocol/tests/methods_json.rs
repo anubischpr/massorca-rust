@@ -41,10 +41,37 @@ fn sample_project_json() -> Value {
     })
 }
 
+#[test]
+fn archive_pin_and_the_archived_listing_option_are_absent_until_set() {
+    let plain = serde_json::to_value(sample_workspace()).expect("serializes");
+    assert!(plain.get("archived").is_none());
+    assert!(plain.get("pinned").is_none());
+
+    let flagged = workspaces::Workspace {
+        archived: true,
+        pinned: true,
+        ..sample_workspace()
+    };
+    let mut expected = sample_workspace_json();
+    expected["archived"] = json!(true);
+    expected["pinned"] = json!(true);
+    assert_wire(&flagged, &expected);
+
+    assert_wire(
+        &workspaces::WorkspaceListParams {
+            project: None,
+            include_archived: true,
+        },
+        &json!({ "include_archived": true }),
+    );
+}
+
 fn sample_workspace() -> workspaces::Workspace {
     workspaces::Workspace {
         startup_agent: None,
         in_place: false,
+        archived: false,
+        pinned: false,
         id: "w-1".to_owned(),
         project_id: "p-1".to_owned(),
         kind: workspaces::WorkspaceKind::Worktree,
@@ -444,12 +471,16 @@ fn workspace_create_params_write_in_place_only_when_it_is_set() {
 #[test]
 fn workspace_list_params_project_is_optional() {
     assert_wire(
-        &workspaces::WorkspaceListParams { project: None },
+        &workspaces::WorkspaceListParams {
+            project: None,
+            include_archived: false,
+        },
         &json!({}),
     );
     assert_wire(
         &workspaces::WorkspaceListParams {
             project: Some("app".to_owned()),
+            include_archived: false,
         },
         &json!({ "project": "app" }),
     );
