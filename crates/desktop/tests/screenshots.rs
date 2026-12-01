@@ -124,6 +124,7 @@ enum FixtureState {
     RefreshingKept,
     RefreshingDropped,
     UpdateRequired,
+    HostRow,
 }
 
 impl Data {
@@ -437,6 +438,14 @@ fn fixture_account(state: FixtureState) -> AccountUsage {
             account.state = UsageState::UpdateRequired;
             account.windows_read_at_ms = None;
         }
+        FixtureState::HostRow => {
+            account.kind = "gentle-shell".into();
+            account.account = HOST_ACCOUNT.into();
+            account.windows = vec![
+                named_monthly("GLM-4.6", 82.0, 9 * DAY_MS),
+                named_monthly("GPT-5", 40.0, 9 * DAY_MS),
+            ];
+        }
         FixtureState::Unavailable => account.state = UsageState::Unknown,
         FixtureState::NotReported => {
             account.state = UsageState::NoData;
@@ -505,6 +514,16 @@ fn named_weekly(name: &str, percent: f64, resets_in_ms: i64) -> UsageWindow {
     UsageWindow {
         name: Some(name.to_owned()),
         ..weekly(percent, resets_in_ms)
+    }
+}
+
+/// A monthly window of one model, such as "GLM-4.6": the gateway's allowance per model (A116).
+fn named_monthly(name: &str, percent: f64, resets_in_ms: i64) -> UsageWindow {
+    UsageWindow {
+        name: Some(name.to_owned()),
+        used_percent: Some(percent),
+        resets_at_ms: Some(FIXTURE_NOW_MS + resets_in_ms),
+        ..UsageWindow::new(WindowKind::Monthly)
     }
 }
 
@@ -664,6 +683,12 @@ const USAGE_FIXTURE_SHOTS: &[Shot] = &[
         name: "usage-popover-update-required",
         width: WIDTH,
         data: Data::UsageFixture(FixtureState::UpdateRequired),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-host-row",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::HostRow),
         reach: usage_popover,
     },
     Shot {

@@ -3,8 +3,8 @@
 //! cannot report usage. Free of GPUI.
 
 use massorca_protocol::methods::usage::{
-    AccountUsage, Collection, ExtraUsage, UsageList, UsageParams, UsageState, UsageWindow,
-    WindowKind,
+    AccountUsage, Collection, ExtraUsage, HOST_ACCOUNT, UsageList, UsageParams, UsageState,
+    UsageWindow, WindowKind,
 };
 
 use super::agent_sessions::agent_of_kind;
@@ -303,6 +303,14 @@ fn placeholder(status: UsageStatus) -> UsageModel {
 }
 
 impl UsageModel {
+    /// Whether this ring is a host-level row: the reserved account id `host`, which any kind may use, and which no MassOrca
+    /// account owns (A116, A118, A120). Its title says it reads on this computer.
+    pub fn is_host_row(&self) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|account| account.account == HOST_ACCOUNT)
+    }
+
     /// What a refresh of this ring names: its account. `None` for a ring that is not one, such as a placeholder, so a
     /// refresh never reads every account of a kind (A104).
     pub fn refresh_params(&self) -> Option<UsageParams> {
@@ -523,6 +531,29 @@ mod tests {
             "the footer shows when the check succeeded"
         );
         assert!(ring.windows.is_empty());
+    }
+
+    #[test]
+    fn a_host_row_of_any_kind_is_keyed_on_the_host_account_and_reads_its_own_agent() {
+        fn monthly_named(name: &str, used: f64) -> UsageWindow {
+            UsageWindow {
+                name: Some(name.into()),
+                used_percent: Some(used),
+                ..UsageWindow::new(WindowKind::Monthly)
+            }
+        }
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        gentle.windows = vec![monthly_named("GLM-4.6", 82.0), monthly_named("GPT-5", 40.0)];
+        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), NOW)[0];
+        assert!(
+            ring.is_host_row(),
+            "the reserved account id makes a host row"
+        );
+        assert_eq!(ring.agent, Agent::GentleShell);
+        assert_eq!(ring.windows.len(), 2, "the monthly named windows are kept");
+        let mut claude = account("claude", "a-1", UsageState::Ok);
+        claude.windows = vec![session(Some(62.0), None)];
+        assert!(!rings(true, true, Some(&UsageList::on(vec![claude])), NOW)[0].is_host_row());
     }
 
     #[test]
