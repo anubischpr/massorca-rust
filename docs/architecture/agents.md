@@ -148,6 +148,11 @@ directory that does not exist has no kinds.
   resumed run's output that means the CLI found none; both need `resume` (decision 0160).
 - `strip_inherited_env`: variable names, each once, that no run of the kind and none of its
   account commands may inherit from the service (decision 0160).
+- `run_env`: optional, variable names, each once, that an agent run may set in its own start's
+  `env` for this kind (decision 0191, G-h). It is an allowlist: absent or empty means a run sets
+  none, and the owner's start is unchanged. A name on the run floor, a `MASSORCA_` or `XDG_`
+  name, a home, credential, endpoint or config variable, or one the kind itself declares, makes
+  the declaration invalid. A service older than the field refuses a declaration that has it.
 - `instructions`: optional, `{ "args": [...] }` with `{text}` exactly once and no other
   placeholder (decision 0161). `supported_when: { args, contains }` declares a support probe:
   the kind's program run with `args`, without an account home and with the names an account

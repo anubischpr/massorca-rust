@@ -775,7 +775,7 @@ impl Agents {
         // An agent run starts sessions only in its own scope (decision 0191).
         self.check_caller_scope(chosen.as_ref())?;
         self.check_caller_args(&params.args)?;
-        self.check_caller_env(&params.env)?;
+        self.check_caller_env(&params.kind, &params.env)?;
         let (decl, program, standing) = self.installed_kind_with(&params.kind, true)?;
         // The kind's standing arguments come before the start's, and its standing variables under the start's (decision
         // 0174): what a start names wins. The variables reach a host-admin caller's run only, which then holds secrets.
@@ -3910,15 +3910,102 @@ pub(crate) mod tests {
             assert!(error.message.contains(name), "{name}: {}", error.message);
             assert!(error.message.contains("owner"), "{name}: {}", error.message);
         }
-        // A harmless name goes on to the kind check, and so does the owner's start with a refused one.
-        let plain = run
-            .start(start("MY_FEATURE_FLAG"), SecretGrant::Provide)
-            .unwrap_err();
-        assert_eq!(plain.code, codes::AGENT_KIND_NOT_FOUND, "{}", plain.message);
+        // The owner's start with a refused name goes on to the kind check.
         let owner = agents
             .start(start("CLAUDE_CONFIG_DIR"), SecretGrant::Provide)
             .unwrap_err();
         assert_eq!(owner.code, codes::AGENT_KIND_NOT_FOUND, "{}", owner.message);
+    }
+
+    /// A run sets only the env names its kind lists in `run_env` (decision 0191, G-h): a listed name goes on, any other
+    /// is refused naming the allowed ones, a kind with none says so, and the owner is unchanged.
+    #[test]
+    fn a_run_handle_sets_only_the_env_names_its_kind_allows() {
+        let (agents, _workspace, profile) = service();
+        let kinds = crate::paths::kinds_dir(profile.path());
+        std::fs::create_dir_all(&kinds).unwrap();
+        let kind = |id: &str, run_env: serde_json::Value| {
+            serde_json::json!({
+                "id": id,
+                "name": id,
+                "program": ["massorca-absent-test-program"],
+                "run_env": run_env,
+            })
+            .to_string()
+        };
+        std::fs::write(
+            kinds.join("allows.json"),
+            kind("allows", serde_json::json!(["MY_FEATURE_FLAG"])),
+        )
+        .unwrap();
+        std::fs::write(
+            kinds.join("plain.json"),
+            kind("plain", serde_json::json!([])),
+        )
+        .unwrap();
+        let project = scope_project(&agents, ProjectKind::Folder, false);
+        let own = scope_workspace(&agents, profile.path(), &project, WorkspaceKind::Folder);
+        let session = scope_run(&agents, &own, "run-token");
+        let identity = agents.run_identity(&session, "run-token").unwrap().unwrap();
+        let run = agents.for_caller(Some(Arc::new(identity)));
+        let start = |kind: &str, name: &str| AgentStartParams {
+            kind: kind.to_owned(),
+            env: [(name.to_owned(), "value".to_owned())].into(),
+            ..start_in(Some(&own), None)
+        };
+
+        // A listed name passes the env check and goes on to the program lookup; case does not matter.
+        for name in ["MY_FEATURE_FLAG", "my_feature_flag"] {
+            let listed = run
+                .start(start("allows", name), SecretGrant::Provide)
+                .unwrap_err();
+            assert_ne!(
+                listed.code,
+                codes::REQUEST_INVALID_PARAMS,
+                "{}",
+                listed.message
+            );
+        }
+
+        let unlisted = run
+            .start(start("allows", "OTHER_FLAG"), SecretGrant::Provide)
+            .unwrap_err();
+        assert_eq!(
+            unlisted.code,
+            codes::REQUEST_INVALID_PARAMS,
+            "{}",
+            unlisted.message
+        );
+        for named in ["OTHER_FLAG", "MY_FEATURE_FLAG", "allows", "owner"] {
+            assert!(
+                unlisted.message.contains(named),
+                "{named}: {}",
+                unlisted.message
+            );
+        }
+
+        for kind in ["plain", "not-installed"] {
+            let none = run
+                .start(start(kind, "MY_FEATURE_FLAG"), SecretGrant::Provide)
+                .unwrap_err();
+            assert_eq!(none.code, codes::REQUEST_INVALID_PARAMS, "{}", none.message);
+            assert!(
+                none.message.contains("no variable"),
+                "{kind}: {}",
+                none.message
+            );
+            assert!(none.message.contains("owner"), "{kind}: {}", none.message);
+        }
+
+        let owner = agents
+            .start(start("allows", "OTHER_FLAG"), SecretGrant::Provide)
+            .unwrap_err();
+        assert_ne!(
+            owner.code,
+            codes::REQUEST_INVALID_PARAMS,
+            "{}",
+            owner.message
+        );
     }
 
     /// A run never asks for a bypass mode itself (decision 0083, R1); the owner may, and a run may ask for another mode.

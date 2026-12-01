@@ -59,7 +59,9 @@ fn fake_kind() -> Value {
         "program": [env!("CARGO_BIN_EXE_massorca-fake-agent")],
         "prompt": { "mode": "argv" },
         "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "session_id" },
-        "status": status()
+        "status": status(),
+        // The only variable a run may set for this kind (decision 0191, G-h).
+        "run_env": ["MY_FLAG"]
     })
 }
 

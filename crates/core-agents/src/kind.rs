@@ -73,6 +73,10 @@ pub struct KindDecl {
     /// Windows. A name the launch itself sets is set, not stripped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strip_inherited_env: Vec<String>,
+    /// The variables an agent run may set in its own start's `env` for this kind (decision 0191, G-h): an allowlist. Empty
+    /// means a run sets none; the owner's start is unchanged. The catalog refuses a name on the run floor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run_env: Vec<String>,
     /// Where the kind's CLI saves a conversation per agent ref (decision 0160). When the file for a session's ref is not
     /// there, the session cannot resume. Absent means no check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1741,7 +1745,7 @@ fn valid_event_name(name: &str) -> bool {
 }
 
 /// `[A-Za-z_][A-Za-z0-9_]*`.
-fn valid_env_name(name: &str) -> bool {
+pub(crate) fn valid_env_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()

@@ -13,6 +13,7 @@ use crate::credentials;
 use crate::kind::{EffortDecl, KindDecl, ModelDecl, PermissionModeDecl, StatusMechanism};
 use crate::packages::{BuiltInPackages, FIRST_PARTY_PREFIX, KindPackages, PackageKind};
 use crate::paths;
+use crate::provided_env::run_env_problems;
 use crate::resolve::{SearchEnv, resolve_first};
 
 /// Owner of the kinds first-party packages (`massorca.*`) provide.
@@ -147,6 +148,7 @@ fn package_entry(kind: PackageKind, earlier: &[CatalogEntry]) -> CatalogEntry {
     match parsed {
         Ok(decl) => {
             entry.problems = decl.problems();
+            entry.problems.extend(run_env_problems(&decl));
             if decl.id != kind.kind_id {
                 entry.problems.push(format!(
                     "package {} declares kind {:?} as {:?}",
@@ -215,6 +217,7 @@ fn load_file(file: &Path, earlier: &[CatalogEntry]) -> CatalogEntry {
         }
     };
     let mut problems = decl.problems();
+    problems.extend(run_env_problems(&decl));
     if let Some(taken) = earlier.iter().find(|entry| entry.id == decl.id) {
         problems.push(if taken.owner == OWNER_CORE {
             format!("id {:?} is a built-in kind and cannot be replaced", decl.id)
@@ -441,6 +444,68 @@ mod tests {
                 "{}: {:?}",
                 kind.id,
                 kind.problems()
+            );
+        }
+    }
+
+    /// A kind's `run_env` may never list a name on the run floor (decision 0191, G-h): a `MASSORCA_` variable, a home, a
+    /// credential, or a variable the kind itself names. A plain name is fine, and a kind without the field is valid.
+    #[test]
+    fn a_kind_cannot_allow_a_run_to_set_a_floor_variable() {
+        let profile = tempfile::tempdir().unwrap();
+        let kind = |id: &str, run_env: serde_json::Value| {
+            json!({
+                "id": id,
+                "name": id,
+                "program": ["fake-agent"],
+                "credentials": { "home_env": "FAKE_HOME_DIR", "files": ["token.json"] },
+                "run_env": run_env,
+            })
+            .to_string()
+        };
+        write_kind(profile.path(), "a.json", &kind("ok", json!(["MY_FLAG"])));
+        write_kind(
+            profile.path(),
+            "b.json",
+            &kind("massorca", json!(["MASSORCA_X"])),
+        );
+        write_kind(profile.path(), "c.json", &kind("home", json!(["HOME"])));
+        write_kind(
+            profile.path(),
+            "d.json",
+            &kind("own", json!(["fake_home_dir"])),
+        );
+        write_kind(
+            profile.path(),
+            "e.json",
+            &kind("bad", json!(["BAD-NAME", "TWICE", "twice"])),
+        );
+        write_kind(
+            profile.path(),
+            "f.json",
+            &json!({ "id": "absent", "name": "absent", "program": ["fake-agent"] }).to_string(),
+        );
+        let catalog = Catalog::load(&crate::BuiltInPackages, profile.path());
+
+        assert!(by_id(&catalog, "ok", OWNER_USER).valid().is_some());
+        let absent = by_id(&catalog, "absent", OWNER_USER);
+        assert!(absent.valid().is_some(), "{:?}", absent.problems);
+        assert!(absent.decl.as_ref().unwrap().run_env.is_empty());
+        for (id, name) in [
+            ("massorca", "MASSORCA_X"),
+            ("home", "HOME"),
+            ("own", "fake_home_dir"),
+            ("bad", "BAD-NAME"),
+            ("bad", "twice"),
+        ] {
+            let entry = by_id(&catalog, id, OWNER_USER);
+            assert!(
+                entry
+                    .problems
+                    .iter()
+                    .any(|problem| problem.contains("run_env") && problem.contains(name)),
+                "{id} {name}: {:?}",
+                entry.problems
             );
         }
     }
