@@ -8,6 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use massorca_protocol::codes;
+use massorca_protocol::methods::agents::SignIn;
 
 pub use crate::event::{DoneOutcome, EventTarget};
 use crate::sessions::AgentError;
@@ -50,6 +51,12 @@ pub struct KindDecl {
     /// Sign-in, check and sign-out of the kind's accounts (decision 0059); absent means the kind has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounts: Option<AccountsDecl>,
+    /// How the kind signs in, as the desktop shows it: `accounts` (the account flow MassOrca runs), `own` (the kind
+    /// signs in with its own configuration), `host` (its single account is the one its own CLI is signed in with on this
+    /// host, shown read-only) or `accounts_planned` (accounts the product has and MassOrca has not built).
+    /// Absent: `accounts` when the kind has credential files, else none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignIn>,
     /// The permission modes the vendor documents (decision 0083); empty means the kind declares none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permission_modes: Vec<PermissionModeDecl>,
@@ -924,6 +931,7 @@ impl KindDecl {
         if let Some(accounts) = &self.accounts {
             accounts_problems(self.credentials.as_ref(), accounts, &mut problems);
         }
+        sign_in_problems(self, &mut problems);
         self.mode_problems(&mut problems);
         self.model_problems(&mut problems);
         self.effort_problems(&mut problems);
@@ -1554,6 +1562,33 @@ impl KindDecl {
         {
             problems.push("status.result_field must not be empty".to_owned());
         }
+    }
+}
+
+/// `sign_in` is one of the four ways (`unknown` is refused). `accounts` needs credential files to import, and `own`,
+/// `host` or `accounts_planned` cannot sit beside an account login.
+fn sign_in_problems(decl: &KindDecl, problems: &mut Vec<String>) {
+    match decl.sign_in {
+        None => {}
+        Some(SignIn::Unknown) => {
+            problems.push("sign_in must be accounts, own, host or accounts_planned".to_owned());
+        }
+        Some(SignIn::Accounts) if !decl.credentials_supported() => {
+            problems.push(
+                "sign_in accounts needs credentials.files (the files an account keeps)".to_owned(),
+            );
+        }
+        Some(SignIn::Own) if decl.accounts_supported() => {
+            problems.push("sign_in own cannot be declared with accounts.login".to_owned());
+        }
+        Some(SignIn::Host) if decl.accounts_supported() => {
+            problems.push("sign_in host cannot be declared with accounts.login".to_owned());
+        }
+        Some(SignIn::AccountsPlanned) if decl.accounts_supported() => {
+            problems
+                .push("sign_in accounts_planned cannot be declared with accounts.login".to_owned());
+        }
+        Some(_) => {}
     }
 }
 
@@ -2446,6 +2481,72 @@ mod tests {
                 serde_json::json!({ "home_env": "FAKE_AGENT_HOME", "files": ["token.json"] });
             value["accounts"] = accounts.clone();
         })
+    }
+
+    /// A kind with credential files, with an account login when `login` is set, and `sign_in` when one is given.
+    fn with_sign_in(sign_in: &str, login: bool) -> Vec<String> {
+        problems_of(|value| {
+            value["credentials"] =
+                serde_json::json!({ "home_env": "FAKE_AGENT_HOME", "files": ["token.json"] });
+            if login {
+                value["accounts"] = serde_json::json!({ "login": ["login"] });
+            }
+            value["sign_in"] = serde_json::json!(sign_in);
+        })
+    }
+
+    #[test]
+    fn sign_in_is_absent_or_one_of_the_declared_ways() {
+        assert_eq!(parse(minimal()).sign_in, None);
+        let own = problems_of(|value| value["sign_in"] = serde_json::json!("own"));
+        assert!(own.is_empty(), "{own:?}");
+        let host = problems_of(|value| value["sign_in"] = serde_json::json!("host"));
+        assert!(host.is_empty(), "{host:?}");
+        let planned = problems_of(|value| value["sign_in"] = serde_json::json!("accounts_planned"));
+        assert!(planned.is_empty(), "{planned:?}");
+        let accounts = with_sign_in("accounts", true);
+        assert!(accounts.is_empty(), "{accounts:?}");
+        assert_eq!(
+            parse(serde_json::json!({
+                "id": "fake", "name": "Fake agent", "program": ["fake-agent"], "sign_in": "own"
+            }))
+            .sign_in,
+            Some(SignIn::Own)
+        );
+    }
+
+    #[test]
+    fn sign_in_accounts_needs_credential_files() {
+        let without = problems_of(|value| value["sign_in"] = serde_json::json!("accounts"));
+        assert_eq!(
+            without,
+            ["sign_in accounts needs credentials.files (the files an account keeps)"]
+        );
+    }
+
+    #[test]
+    fn sign_in_own_host_and_accounts_planned_are_refused_beside_an_account_login() {
+        assert_eq!(
+            with_sign_in("own", true),
+            ["sign_in own cannot be declared with accounts.login"]
+        );
+        assert_eq!(
+            with_sign_in("host", true),
+            ["sign_in host cannot be declared with accounts.login"]
+        );
+        assert_eq!(
+            with_sign_in("accounts_planned", true),
+            ["sign_in accounts_planned cannot be declared with accounts.login"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_sign_in_is_refused() {
+        let unknown = problems_of(|value| value["sign_in"] = serde_json::json!("sso"));
+        assert_eq!(
+            unknown,
+            ["sign_in must be accounts, own, host or accounts_planned"]
+        );
     }
 
     #[test]
