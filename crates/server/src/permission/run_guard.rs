@@ -264,6 +264,22 @@ const HANDLER: &[(&str, &str)] = &[
         "the handler checks the terminal it binds, when it names one",
     ),
     (
+        "orchestration.send",
+        "the handler checks the Run's bound terminals against the run's scope and sends as the run's own session",
+    ),
+    (
+        "orchestration.check",
+        "the handler checks the Run's bound terminals against the run's scope and reads only the caller's messages",
+    ),
+    (
+        "orchestration.reply",
+        "the handler checks the answered message's Run and that the caller is its recipient",
+    ),
+    (
+        "orchestration.inbox",
+        "the handler checks the coordinator and the Run's bound terminals against the run's scope",
+    ),
+    (
         "task.done",
         "the handler checks the task's team and project (require_task_in_scope)",
     ),
