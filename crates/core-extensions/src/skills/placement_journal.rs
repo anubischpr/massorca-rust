@@ -406,22 +406,15 @@ pub(super) fn recover_locked(
         Operation::Unplace => {
             let agents = agents_of(&tx.journal.removing)?;
             settle(
-                unplace_locked(
-                    caller.root,
-                    caller.scope,
-                    store,
-                    &tx.journal.name,
-                    &agents,
-                )
-                .map(drop),
+                unplace_locked(caller.root, caller.scope, store, &tx.journal.name, &agents)
+                    .map(drop),
                 store,
             )
         }
         Operation::Refresh => {
             tx.undo_placing()?;
-            let skill = find_bundled(&tx.journal.name).ok_or_else(|| {
-                refused("names a bundled skill this build does not ship")
-            })?;
+            let skill = find_bundled(&tx.journal.name)
+                .ok_or_else(|| refused("names a bundled skill this build does not ship"))?;
             settle(
                 refresh_locked(caller.root, store, &bundled_staging(store), skill).map(drop),
                 store,
@@ -431,7 +424,10 @@ pub(super) fn recover_locked(
 }
 
 /// A rerun that has nothing left to do ends the journal; any other failure keeps it for the next recovery.
-fn settle(result: Result<(), PlacementError>, store: &PlacementStore) -> Result<(), PlacementError> {
+fn settle(
+    result: Result<(), PlacementError>,
+    store: &PlacementStore,
+) -> Result<(), PlacementError> {
     match result {
         Ok(()) | Err(PlacementError::NotPlaced(_) | PlacementError::NoAgents) => remove(store),
         Err(error) => Err(error),
@@ -479,7 +475,9 @@ fn check(journal: &Journal) -> Result<(), PlacementError> {
         return Err(refused("names a skill that is not a plain skill name"));
     }
     if !is_plain_root(&journal.root) {
-        return Err(refused("names a folder that is not an absolute path without parent parts"));
+        return Err(refused(
+            "names a folder that is not an absolute path without parent parts",
+        ));
     }
     if !is_digest(&journal.digest) {
         return Err(refused("holds a digest that is not a SHA-256 digest"));
@@ -500,10 +498,10 @@ fn check(journal: &Journal) -> Result<(), PlacementError> {
                 return Err(refused("names a staging folder it could not have made"));
             }
         }
-        if let Some(staging) = &placing.canonical_staging {
-            if !staging_is_of(&journal.name, staging) {
-                return Err(refused("names a staging folder it could not have made"));
-            }
+        if let Some(staging) = &placing.canonical_staging
+            && !staging_is_of(&journal.name, staging)
+        {
+            return Err(refused("names a staging folder it could not have made"));
         }
     }
     for tombstone in &journal.tombstones {
@@ -511,7 +509,9 @@ fn check(journal: &Journal) -> Result<(), PlacementError> {
             agent_of(agent)?;
         }
         if !tombstone_is_of(&journal.name, &tombstone.name) {
-            return Err(refused("names a folder moved aside under a name it could not have taken"));
+            return Err(refused(
+                "names a folder moved aside under a name it could not have taken",
+            ));
         }
     }
     Ok(())

@@ -290,10 +290,7 @@ fn io_at(message: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Placem
 /// `.<name>.placing-<pid>-<nanos>` go, and only once older than `STALE_STAGING`, so another process's copy in progress,
 /// a link and a folder the user made are never touched.
 pub(super) fn sweep_staging(folder: &Path, name: &str) {
-    let prefixes = [
-        format!(".{name}.placing-"),
-        format!(".{name}.removing-"),
-    ];
+    let prefixes = [format!(".{name}.placing-"), format!(".{name}.removing-")];
     let now = now_nanos();
     let Ok(entries) = fs::read_dir(folder) else {
         return;

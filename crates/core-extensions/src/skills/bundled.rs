@@ -240,9 +240,15 @@ pub fn bundled_status(
     skill: &'static BundledSkill,
 ) -> Result<BundledStatus, PlacementError> {
     let global = PlacementScope::Global;
-    with_lock(store, Caller { root: home, scope: &global }, false, || {
-        bundled_status_locked(store, skill)
-    })
+    with_lock(
+        store,
+        Caller {
+            root: home,
+            scope: &global,
+        },
+        false,
+        || bundled_status_locked(store, skill),
+    )
 }
 
 /// The state of every bundled skill, in registry order. Recovers an interrupted write first.
@@ -251,12 +257,20 @@ pub fn bundled_statuses(
     store: &PlacementStore,
 ) -> Result<Vec<BundledStatus>, PlacementError> {
     let global = PlacementScope::Global;
-    with_lock(store, Caller { root: home, scope: &global }, false, || {
-        bundled_skills()
-            .iter()
-            .map(|skill| bundled_status_locked(store, skill))
-            .collect()
-    })
+    with_lock(
+        store,
+        Caller {
+            root: home,
+            scope: &global,
+        },
+        false,
+        || {
+            bundled_skills()
+                .iter()
+                .map(|skill| bundled_status_locked(store, skill))
+                .collect()
+        },
+    )
 }
 
 /// The folder a bundled skill is written to before it is placed: beside the placement record in the profile.
@@ -289,17 +303,25 @@ pub fn install_bundled(
 ) -> Result<PlacementReport, PlacementError> {
     require_command_reference(staging)?;
     let global = PlacementScope::Global;
-    with_lock(store, Caller { root: home, scope: &global }, true, || {
-        let source = skill.write_source(staging)?;
-        place_locked(
-            home,
-            &PlacementScope::Global,
-            store,
-            &source,
-            agents,
-            LinkMode::Prefer,
-        )
-    })
+    with_lock(
+        store,
+        Caller {
+            root: home,
+            scope: &global,
+        },
+        true,
+        || {
+            let source = skill.write_source(staging)?;
+            place_locked(
+                home,
+                &PlacementScope::Global,
+                store,
+                &source,
+                agents,
+                LinkMode::Prefer,
+            )
+        },
+    )
 }
 
 /// Brings a placed bundled skill to this build's text. An outdated skill is removed and placed again for the agents it had;
@@ -312,9 +334,15 @@ pub fn refresh_bundled(
     skill: &'static BundledSkill,
 ) -> Result<PlacementReport, PlacementError> {
     let global = PlacementScope::Global;
-    with_lock(store, Caller { root: home, scope: &global }, true, || {
-        refresh_locked(home, store, staging, skill)
-    })
+    with_lock(
+        store,
+        Caller {
+            root: home,
+            scope: &global,
+        },
+        true,
+        || refresh_locked(home, store, staging, skill),
+    )
 }
 
 /// `refresh_bundled` under the store's lock. Its removal and its placement are one journaled write: an interrupted one is

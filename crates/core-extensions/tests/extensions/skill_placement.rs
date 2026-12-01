@@ -64,7 +64,11 @@ fn outcome_of(report: &PlacementReport, agent: PlacementAgent) -> Outcome {
         .clone()
 }
 
-fn managed_named(home: &std::path::Path, store: &PlacementStore, name: &str) -> Option<ManagedSkill> {
+fn managed_named(
+    home: &std::path::Path,
+    store: &PlacementStore,
+    name: &str,
+) -> Option<ManagedSkill> {
     managed_placements(home, store)
         .expect("the record reads")
         .into_iter()

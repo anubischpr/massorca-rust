@@ -19,12 +19,12 @@ use super::bundled::{
 use super::placement::{
     managed_placements, place_skill_in, place_skill_with, recover_placements, unplace_skill_in,
 };
-use super::placement_tree::tree_digest;
 use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
 use super::placement_journal::{CHECKPOINT, journal_path};
 use super::placement_lock;
 use super::placement_model::{LinkMode, PlacementReport, PlacementScope, PlacementStore};
+use super::placement_tree::tree_digest;
 
 /// The command reference the tests render the bundled skill with; the child process sets the same one.
 const REFERENCE: &str = "- `massorca test` (a fixture reference)";
@@ -178,7 +178,11 @@ fn an_interrupted_place_is_undone_by_recovery() {
     recover_placements(&fixture.home, &fixture.store).expect("recovered");
 
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
-    assert!(managed_placements(&fixture.home, &fixture.store).expect("read").is_empty());
+    assert!(
+        managed_placements(&fixture.home, &fixture.store)
+            .expect("read")
+            .is_empty()
+    );
     assert!(
         !journal_path(&fixture.store).exists(),
         "the journal is gone"
@@ -241,7 +245,11 @@ fn an_interrupted_removal_is_finished_by_recovery() {
 
     recover_placements(&fixture.home, &fixture.store).expect("recovered");
 
-    assert!(managed_placements(&fixture.home, &fixture.store).expect("read").is_empty());
+    assert!(
+        managed_placements(&fixture.home, &fixture.store)
+            .expect("read")
+            .is_empty()
+    );
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
     assert!(
         !journal_path(&fixture.store).exists(),
@@ -261,7 +269,11 @@ fn a_removal_stopped_at_its_record_is_finished_by_recovery() {
 
     recover_placements(&fixture.home, &fixture.store).expect("recovered");
 
-    assert!(managed_placements(&fixture.home, &fixture.store).expect("read").is_empty());
+    assert!(
+        managed_placements(&fixture.home, &fixture.store)
+            .expect("read")
+            .is_empty()
+    );
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
 }
 
@@ -297,7 +309,12 @@ fn refresh(outdated: &Outdated) -> Result<PlacementReport, PlacementError> {
 }
 
 fn assert_refreshed(outdated: &Outdated) {
-    let status = bundled_status(&outdated.fixture.home, &outdated.fixture.store, outdated.skill).expect("read");
+    let status = bundled_status(
+        &outdated.fixture.home,
+        &outdated.fixture.store,
+        outdated.skill,
+    )
+    .expect("read");
     assert_eq!(status.state, BundledState::Current, "{status:?}");
     assert_eq!(status.agents.len(), 2, "{status:?}");
     let text = outdated.skill.text();
@@ -484,7 +501,11 @@ fn a_place_killed_mid_copy_leaves_nothing_behind_after_recovery() {
     recover_placements(&fixture.home, &fixture.store).expect("recovered");
 
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
-    assert!(managed_placements(&fixture.home, &fixture.store).expect("read").is_empty());
+    assert!(
+        managed_placements(&fixture.home, &fixture.store)
+            .expect("read")
+            .is_empty()
+    );
     assert!(
         !journal_path(&fixture.store).exists(),
         "the journal is gone"
@@ -509,7 +530,11 @@ fn an_unplace_killed_between_two_agents_is_finished_after_recovery() {
 
     recover_placements(&fixture.home, &fixture.store).expect("recovered");
 
-    assert!(managed_placements(&fixture.home, &fixture.store).expect("read").is_empty());
+    assert!(
+        managed_placements(&fixture.home, &fixture.store)
+            .expect("read")
+            .is_empty()
+    );
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
 }
 
@@ -690,12 +715,17 @@ fn a_delete_interrupted_after_its_tombstone_rename_is_completed_by_recovery() {
         .expect("the canonical root")
         .flatten()
         .any(|entry| entry.file_name().to_string_lossy().contains(".removing-"));
-    assert!(moved_aside, "the canonical copy was moved aside before the crash");
+    assert!(
+        moved_aside,
+        "the canonical copy was moved aside before the crash"
+    );
 
     recover_placements(&fixture.home, &fixture.store).expect("recovered");
 
-    assert!(managed_placements(&fixture.home, &fixture.store)
-        .expect("read")
-        .is_empty());
+    assert!(
+        managed_placements(&fixture.home, &fixture.store)
+            .expect("read")
+            .is_empty()
+    );
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
 }

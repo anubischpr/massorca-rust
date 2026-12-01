@@ -197,15 +197,9 @@ fn place_steps(
     let mut rows = Vec::with_capacity(prepared.slots.len());
     for slot in &prepared.slots {
         let outcome = match (&slot.plan, &slot.path, &slot.staging) {
-            (Plan::Create, Some(path), Some(staging)) => place_one(
-                tx,
-                prepared,
-                slot.agent,
-                path,
-                staging,
-                source,
-                links,
-            )?,
+            (Plan::Create, Some(path), Some(staging)) => {
+                place_one(tx, prepared, slot.agent, path, staging, source, links)?
+            }
             _ => settled(slot),
         };
         rows.push(AgentOutcome {
@@ -472,16 +466,30 @@ pub fn managed_placements(
     store: &PlacementStore,
 ) -> Result<Vec<ManagedSkill>, PlacementError> {
     let global = PlacementScope::Global;
-    with_lock(store, Caller { root: home, scope: &global }, false, || {
-        load(store)
-    })
+    with_lock(
+        store,
+        Caller {
+            root: home,
+            scope: &global,
+        },
+        false,
+        || load(store),
+    )
 }
 
 /// Recovers an interrupted placement write for the folder `home`, if one was left (decision 0150). The service runs this at
 /// start, so no placement state is read before it.
 pub fn recover_placements(home: &Path, store: &PlacementStore) -> Result<(), PlacementError> {
     let global = PlacementScope::Global;
-    with_lock(store, Caller { root: home, scope: &global }, false, || Ok(()))
+    with_lock(
+        store,
+        Caller {
+            root: home,
+            scope: &global,
+        },
+        false,
+        || Ok(()),
+    )
 }
 
 /// The checks and per-agent plan that placing `source` needs. Refusals come out here, before anything is written.
@@ -611,9 +619,7 @@ fn agent_plan(
     };
     let intact = match row.topology {
         Topology::Alias => link_points_to(path, canonical),
-        Topology::Copy | Topology::Canonical => {
-            tree_digest(path).ok().as_deref() == Some(digest)
-        }
+        Topology::Copy | Topology::Canonical => tree_digest(path).ok().as_deref() == Some(digest),
     };
     if intact {
         Plan::AlreadyPlaced(row.topology)
