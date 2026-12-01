@@ -261,6 +261,16 @@ pub(super) fn unused(object: &Map<String, Value>, used: &[&str]) -> BTreeSet<Str
         .collect()
 }
 
+/// What kind of value a key holds, for a debug line: absent, null, an object or other. Never the value.
+pub(super) fn shape_of(value: Option<&Value>) -> &'static str {
+    match value {
+        None => "absent",
+        Some(Value::Null) => "null",
+        Some(Value::Object(_)) => "object",
+        Some(_) => "other",
+    }
+}
+
 /// A time in epoch milliseconds from a vendor number: above 1e10 it is milliseconds, otherwise seconds.
 pub(super) fn epoch_ms(value: f64) -> Option<i64> {
     if !value.is_finite() || value < 0.0 {
