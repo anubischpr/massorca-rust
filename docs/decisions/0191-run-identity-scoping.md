@@ -174,7 +174,10 @@ Named gaps, each a follow-up row:
   only what its scope permits, by `RunIdentity::permits`, the guard's own predicate. In a project, that is the project's
   sessions, workspaces, unregistered worktrees and the project itself. In a conversation or team folder, it is its own
   workspace's sessions and workspace, and no project or unregistered worktree: the guard refuses that run every
-  project read, so the list does not show what it cannot open. The owner and devices are unchanged. Part 2 (open):
+  project read, so the list does not show what it cannot open. The owner and devices are unchanged. `agent.tree` (fixed): a run whose tree is rooted outside its scope is refused with
+  `permission.run_scope`, rather than shown a root it may not see or a cut-down tree (fail closed). Its children outside
+  its scope are omitted. An in-scope child's `parent_id` can name an out-of-scope parent's opaque id; the run learns that
+  id and nothing else of the parent. Part 2 (open):
   `task.list`, `team.board`, `team.project_list` and `team.show` still show a run items outside its scope; they follow
   the Board PR that edits the Teams files, and are left out of this change.
 - G-b (fixed, 2026-11-30) `agent.start --env` names were not checked for a run. The rule is in D6: no home,
