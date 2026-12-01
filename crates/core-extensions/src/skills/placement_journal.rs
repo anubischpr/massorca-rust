@@ -194,8 +194,8 @@ impl<'a> Transaction<'a> {
         write(self.store, &self.journal)
     }
 
-    /// Records a folder or link this write created, with its identity. `owner` is the agent id, or `None` for the canonical
-    /// copy.
+    /// Records a folder or link this write made, with its identity, before it is moved into place. `owner` is the agent id, or
+    /// `None` for the canonical copy.
     pub(super) fn record_created(
         &mut self,
         owner: Option<&str>,
@@ -313,14 +313,14 @@ impl<'a> Transaction<'a> {
                 continue;
             };
             if let Some(staging) = placing.agent_staging.get(id) {
-                remove_staging(&path, &name, staging)?;
+                remove_staging(&path, &name, staging, &canonical)?;
             }
             if let Some(identity) = placing.agent_identity.get(id).copied() {
                 self.undo_own(Some(id), &path, identity, &digest, &canonical)?;
             }
         }
         if let Some(staging) = &placing.canonical_staging {
-            remove_staging(&canonical, &name, staging)?;
+            remove_staging(&canonical, &name, staging, &canonical)?;
         }
         if let Some(identity) = placing.canonical_identity {
             self.undo_own(None, &canonical, identity, &digest, &canonical)?;
@@ -530,8 +530,14 @@ fn tombstone_folder(
     }
 }
 
-/// Removes the staging folder a write named beside `target`, if one is there. A name the skill could not have made is refused.
-fn remove_staging(target: &Path, name: &str, staging: &str) -> Result<(), PlacementError> {
+/// Removes the staging copy or link a write named beside `target`, if one is there. A link is removed only while it reaches
+/// the canonical copy; a name the skill could not have made is refused.
+fn remove_staging(
+    target: &Path,
+    name: &str,
+    staging: &str,
+    canonical: &Path,
+) -> Result<(), PlacementError> {
     if !staging_is_of(name, staging) {
         return Err(refused("names a staging folder it could not have made"));
     }
@@ -539,7 +545,18 @@ fn remove_staging(target: &Path, name: &str, staging: &str) -> Result<(), Placem
         return Ok(());
     };
     let path = parent.join(staging);
-    if is_plain_folder(&path) {
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Ok(());
+    };
+    if is_link(&meta) {
+        if link_points_to(&path, canonical) {
+            remove_link(&path).map_err(|source| PlacementError::Io {
+                message: "cannot remove a link an interrupted write left",
+                path: path.clone(),
+                source,
+            })?;
+        }
+    } else if is_plain_folder(&path) {
         fs::remove_dir_all(&path).map_err(|source| PlacementError::Io {
             message: "cannot remove a copy an interrupted write left",
             path,

@@ -23,7 +23,9 @@ use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
 use super::placement_journal::{CHECKPOINT, journal_path};
 use super::placement_lock;
-use super::placement_model::{LinkMode, PlacementReport, PlacementScope, PlacementStore};
+use super::placement_model::{
+    LinkMode, Outcome, PlacementReport, PlacementScope, PlacementStore, Topology,
+};
 use super::placement_tree::tree_digest;
 
 /// The command reference the tests render the bundled skill with; the child process sets the same one.
@@ -536,6 +538,110 @@ fn an_unplace_killed_between_two_agents_is_finished_after_recovery() {
             .is_empty()
     );
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+}
+
+#[test]
+fn a_crash_after_the_canonical_copy_moves_into_place_is_undone_by_recovery() {
+    let fixture = Fixture::new(SKILL);
+    let agents = [PlacementAgent::Claude, PlacementAgent::Cursor];
+    crash_at(&fixture.store, "moved:canonical", || {
+        let _ = place_skill_with(
+            &fixture.home,
+            &fixture.store,
+            &fixture.source,
+            &agents,
+            LinkMode::Unavailable,
+        );
+    });
+    assert!(
+        fixture.canonical().exists(),
+        "the canonical copy was moved into place"
+    );
+
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
+
+    assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+    assert!(
+        !journal_path(&fixture.store).exists(),
+        "the journal is gone"
+    );
+    fixture
+        .place(&agents)
+        .expect("the next placement is not blocked");
+}
+
+#[test]
+fn a_crash_after_an_agent_link_moves_into_place_is_undone_by_recovery() {
+    let fixture = Fixture::new(SKILL);
+    let agents = [PlacementAgent::Claude, PlacementAgent::Cursor];
+    crash_at(&fixture.store, "moved:claude", || {
+        let _ = fixture.place(&agents);
+    });
+    assert!(
+        fixture
+            .agent_folder(PlacementAgent::Claude)
+            .symlink_metadata()
+            .is_ok(),
+        "the link was moved into place"
+    );
+
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
+
+    assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+    assert!(
+        !journal_path(&fixture.store).exists(),
+        "the journal is gone"
+    );
+    let report = fixture
+        .place(&agents)
+        .expect("the next placement is not blocked");
+    let claude = report
+        .agents
+        .iter()
+        .find(|row| row.agent == PlacementAgent::Claude)
+        .expect("Claude's row");
+    assert_eq!(claude.outcome, Outcome::Placed(Topology::Alias));
+}
+
+#[test]
+fn a_crash_after_an_agent_copy_moves_into_place_is_undone_by_recovery() {
+    let fixture = Fixture::new(SKILL);
+    let agents = [PlacementAgent::Claude, PlacementAgent::Cursor];
+    crash_at(&fixture.store, "moved:claude", || {
+        let _ = place_skill_with(
+            &fixture.home,
+            &fixture.store,
+            &fixture.source,
+            &agents,
+            LinkMode::Unavailable,
+        );
+    });
+    assert!(
+        fixture.agent_folder(PlacementAgent::Claude).exists(),
+        "the copy was moved into place"
+    );
+
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
+
+    assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+    assert!(
+        !journal_path(&fixture.store).exists(),
+        "the journal is gone"
+    );
+    let report = place_skill_with(
+        &fixture.home,
+        &fixture.store,
+        &fixture.source,
+        &agents,
+        LinkMode::Unavailable,
+    )
+    .expect("the next placement is not blocked");
+    let claude = report
+        .agents
+        .iter()
+        .find(|row| row.agent == PlacementAgent::Claude)
+        .expect("Claude's row");
+    assert_eq!(claude.outcome, Outcome::Placed(Topology::Copy));
 }
 
 /// Writes `journal` as the leftover journal of the store, as a crash or a tampered file would leave it.
