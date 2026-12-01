@@ -141,8 +141,22 @@ async fn reopen(ctx: RequestCtx, params: TaskRef) -> Result<Task, ErrorBody> {
 async fn stop(ctx: RequestCtx, params: TaskStopParams) -> Result<Task, ErrorBody> {
     let principal = ctx.principal.clone();
     let task = blocking(&ctx, move |store, agents| {
-        // An agent run manages only Board tasks in its scope (decision 0191).
-        super::require_task_selector_in_scope(store, &principal, tasks::STOP, &params.task)?;
+        // An agent run stops only a run in its scope (decision 0191, G-f): where the task's session runs.
+        if principal.run().is_some() {
+            let row = selectors::task(store, &params.task)?;
+            let running_in = row
+                .session_id
+                .as_deref()
+                .and_then(|session| agents.show(session).ok())
+                .map(|session| session.workspace_id);
+            super::require_task_run_in_scope(
+                store,
+                &principal,
+                tasks::STOP,
+                &row,
+                running_in.as_deref(),
+            )?;
+        }
         stop_task(store, agents, &params.task, params.force)
     })
     .await?;

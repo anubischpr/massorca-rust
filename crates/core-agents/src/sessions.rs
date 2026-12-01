@@ -775,6 +775,7 @@ impl Agents {
         // An agent run starts sessions only in its own scope (decision 0191).
         self.check_caller_scope(chosen.as_ref())?;
         self.check_caller_args(&params.args)?;
+        self.check_caller_env(&params.env)?;
         let (decl, program, standing) = self.installed_kind_with(&params.kind, true)?;
         // The kind's standing arguments come before the start's, and its standing variables under the start's (decision
         // 0174): what a start names wins. The variables reach a host-admin caller's run only, which then holds secrets.
@@ -3842,6 +3843,80 @@ pub(crate) mod tests {
         assert_eq!(plain.code, codes::AGENT_KIND_NOT_FOUND, "{}", plain.message);
         let owner = agents
             .start(start(&["-s", "danger-full-access"]), SecretGrant::Provide)
+            .unwrap_err();
+        assert_eq!(owner.code, codes::AGENT_KIND_NOT_FOUND, "{}", owner.message);
+    }
+
+    /// A run sets no variable that redirects a home, a credential, a vendor endpoint or config, or names the run itself
+    /// (decision 0191, G-b): the fixed core set and every name the kinds declare. A harmless name and the owner go on.
+    #[test]
+    fn a_run_handle_sets_no_home_credential_endpoint_or_identity_variable() {
+        let (agents, _workspace, profile) = service();
+        let project = scope_project(&agents, ProjectKind::Folder, false);
+        let own = scope_workspace(&agents, profile.path(), &project, WorkspaceKind::Folder);
+        let session = scope_run(&agents, &own, "run-token");
+        let identity = agents.run_identity(&session, "run-token").unwrap().unwrap();
+        let run = agents.for_caller(Some(Arc::new(identity)));
+        let start = |name: &str| AgentStartParams {
+            env: [(name.to_owned(), "value".to_owned())].into(),
+            ..start_in(Some(&own), None)
+        };
+
+        for name in [
+            // The core set.
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_CONFIG_HOME",
+            "xdg_data_home",
+            "PATH",
+            "MASSORCA_AGENT_TOKEN",
+            "massorca_profile",
+            "OPENAI_API_KEY",
+            "GH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "SOME_VENDOR_BASE_URL",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            // Cloud and tool credentials, profiles, endpoints, hosts and config, by suffix or name.
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "AWS_PROFILE",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AZURE_OPENAI_ENDPOINT",
+            "OLLAMA_HOST",
+            "GNUPGHOME",
+            "KUBECONFIG",
+            "DOCKER_CONFIG",
+            "ZDOTDIR",
+            "CLOUDSDK_CONFIG",
+            "GEMINI_API_URL",
+            "NPM_CONFIG_FILE",
+            // Names only the kinds' declarations give: an account variable, a home and an inherited session marker.
+            "ANTHROPIC_PROFILE",
+            "PI_CODING_AGENT_DIR",
+            "CLAUDECODE",
+        ] {
+            let error = run.start(start(name), SecretGrant::Provide).unwrap_err();
+            assert_eq!(
+                error.code,
+                codes::REQUEST_INVALID_PARAMS,
+                "{name}: {}",
+                error.message
+            );
+            assert!(error.message.contains(name), "{name}: {}", error.message);
+            assert!(error.message.contains("owner"), "{name}: {}", error.message);
+        }
+        // A harmless name goes on to the kind check, and so does the owner's start with a refused one.
+        let plain = run
+            .start(start("MY_FEATURE_FLAG"), SecretGrant::Provide)
+            .unwrap_err();
+        assert_eq!(plain.code, codes::AGENT_KIND_NOT_FOUND, "{}", plain.message);
+        let owner = agents
+            .start(start("CLAUDE_CONFIG_DIR"), SecretGrant::Provide)
             .unwrap_err();
         assert_eq!(owner.code, codes::AGENT_KIND_NOT_FOUND, "{}", owner.message);
     }
