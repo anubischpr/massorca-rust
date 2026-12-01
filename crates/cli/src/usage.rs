@@ -182,8 +182,8 @@ mod tests {
 
     #[test]
     fn the_long_help_says_where_a_host_reads_an_api_key_from() {
-        use clap::Args;
-        let help = super::UsageArgs::augment_args(clap::Command::new("usage"))
+        use clap::{Args, Command as Cli};
+        let help = super::UsageArgs::augment_args(Cli::new("usage"))
             .render_long_help()
             .to_string();
         assert!(help.contains("no data"), "{help}");
