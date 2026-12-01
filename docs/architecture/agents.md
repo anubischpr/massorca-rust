@@ -1455,6 +1455,45 @@ A kind may declare a non-interactive form that names a chat from its first promp
 - Open: Claude's print mode may keep its own transcript under the account home. `--no-session-persistence` would stop
   that, but it is not declared because it cannot be checked here without running the real CLI.
 
+## Delegated usage refresh (decision 0056, amendment of 2026-11-30)
+
+A kind may declare how its CLI refreshes an expired sign-in for usage:
+
+```json
+"usage_refresh": { "args": [], "input": ["/usage\r"], "start_delay_ms": 2000, "timeout_ms": 25000, "terminal": true,
+                   "ready": ["? for shortcuts"] }
+```
+
+- Only a built-in kind's block is used (`built_in_refresh`): a package or profile that declares one, or changes the
+  built-in one, gets none, so no third party can make the service start a program unattended.
+- `Agents::refresh_usage_credential(kind, account)` (`usage_refresh.rs`) runs `program` with `args`, the kind's home
+  variable set to the account's own home, in a fixed empty folder inside it (`.massorca-usage-refresh`), which is first
+  recorded as trusted in that home's own trust store (`folder_trust`; never the person's own vendor files). Its
+  environment is an account command's (`account_strip_names`) without `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` and
+  `NODE_OPTIONS` (`RUN_STRIP`). It writes each `input` string once `start_delay_ms` passed and, in a terminal, once the
+  screen shows one of `ready` (compared without whitespace or escape sequences): nothing is typed into a screen it does
+  not know, and when the prompt never shows nothing is sent. It stops the whole process tree when the credential file's size or time changes, when the CLI exits, or at `timeout_ms` (1000 to
+  60000), through a guard that runs on every path out. While it runs only the file's metadata is looked at: opening it
+  could make the CLI's own write fail on Windows. Then the file is read through the usual checks and the answer is
+  `Rotated` or `Unchanged`.
+- `terminal: true` runs it in a hidden pseudo-terminal (`core-terminal::pty::spawn`): not one of the service's
+  terminals, so no client lists it, and its output is read only to answer a cursor position query, never kept or
+  logged. Otherwise its standard input is a pipe and its output goes nowhere (`massorca_process`, in a process tree).
+- Refused before anything starts: a kind without `usage_refresh` or `credentials`, a program that cannot run, an
+  unknown account, an unusable home, and an account that is signing in, decided, being removed, already refreshing or
+  used by a live run (`agent.busy`). While it runs the account is marked refreshing in the busy set (`RefreshMark`,
+  dropped on every path out): removal, sign-in again, a decision and a session launch on it are refused with
+  `agent.busy` until it ends, at most `timeout_ms` later.
+- Besides the credential, the run may write the CLI's own state in the account home, as any start of it does: Claude
+  Code's `.claude.json` (start counters, the trusted folder), its history and project folders.
+- `Agents::account_in_live_session(account)` is the live runs' own test, the one a removal refuses on.
+- The server's usage feature decides when it runs (`features/usage/recovery.rs`): only with no live session, at most
+  once per token, under the usual backoff.
+- Claude declares `/usage` in a pseudo-terminal, as pv96 does. Codex declares its app-server over a pipe with
+  `initialize`, `initialized` and `account/rateLimits/read`, as pv96's rate-limit probe sends them. Neither was run
+  against the real CLI here. Open: `? for shortcuts` is the footer Claude Code 2.x draws under its input; a release
+  that draws another must update `ready`, or the run sends nothing and ends unchanged.
+
 ## Follow-ups
 
 - Agent sessions (runs) keep the vendor credential variables; whether they strip `accounts.strip_env` is open (decision 0059, amendment 2026-11-22).

@@ -57,7 +57,10 @@ pub fn status_of(account: &AccountUsage) -> UsageStatus {
         },
         // A signed-out account is never read, so it shows as signed out, not as unavailable.
         UsageState::SignedOut => UsageStatus::SignedOut,
-        UsageState::Unknown => UsageStatus::Unavailable,
+        // Drawn as an older client would until the refreshing look (A114) and an update state land in the desktop.
+        UsageState::Refreshing | UsageState::UpdateRequired | UsageState::Unknown => {
+            UsageStatus::Unavailable
+        }
     }
 }
 
@@ -163,17 +166,26 @@ pub fn span_text(ms: i64) -> String {
 
 /// How long ago a time was, such as "just now", "3 min ago" or "2 days ago".
 pub fn ago_text(ms: i64) -> String {
+    if ms.max(0) / 60_000 < 1 {
+        "just now".to_owned()
+    } else {
+        format!("{} ago", age_text(ms))
+    }
+}
+
+/// How long a time was, without "ago", such as "12 min", "3 h" or "2 days"; under a minute, "just now".
+pub fn age_text(ms: i64) -> String {
     let minutes = ms.max(0) / 60_000;
     if minutes < 1 {
         "just now".to_owned()
     } else if minutes < 60 {
-        format!("{minutes} min ago")
+        format!("{minutes} min")
     } else if minutes < 24 * 60 {
-        format!("{} h ago", minutes / 60)
+        format!("{} h", minutes / 60)
     } else {
         match minutes / (24 * 60) {
-            1 => "1 day ago".to_owned(),
-            days => format!("{days} days ago"),
+            1 => "1 day".to_owned(),
+            days => format!("{days} days"),
         }
     }
 }

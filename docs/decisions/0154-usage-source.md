@@ -84,6 +84,14 @@ that hands a credential out yet.
 - **An unknown account is refused.** `usage.list` or `usage.refresh` for an account id the host does not know answers
   `request.invalid_params`, never an empty or `off` answer.
 
+## Amendment 2026-11-30: `refreshing`, and `signed_out` after a refused sign-in
+
+A new state `refreshing` is an account whose sign-in expired, or was refused with HTTP 401, while a live session of it
+runs: that session refreshes it, the last good windows are kept as an error keeps them (A103), and it is read again on
+the next cycle. A client that does not know it reads it as `unknown`. `signed_out` is also the state of a signed-in
+account whose sign-in the endpoint still refuses after its own CLI ran to refresh it (0056, amendment of 2026-11-30);
+the account's own state does not change.
+
 ## Amendment 2026-11-29: usage popover fields
 
 - **Plan and reset credits.** A reading carries `plan` (the vendor's name for the subscription plan) and
@@ -165,3 +173,7 @@ capability is added.
   every service test.
 - **Consequence.** Claude windows now show a percent when the endpoint answers. A `Retry-After` on a 429 is not read
   yet: the 429 backs off as any other failure.
+
+## Amendment 2026-11-30: host-level rows
+
+A kind with no account reads its usage on the host as one row under the reserved account id `host`; see 0158.

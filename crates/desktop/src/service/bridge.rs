@@ -1048,7 +1048,10 @@ impl Link {
         let events = client.subscribe_events().await?;
         let projects = client.project_list().await?.projects;
         let workspaces = client
-            .workspace_list(&WorkspaceListParams { project: None })
+            .workspace_list(&WorkspaceListParams {
+                project: None,
+                include_archived: false,
+            })
             .await?
             .workspaces;
         self.emit(StoreUpdate::Resync {

@@ -13,7 +13,6 @@ use crate::create::{invalid, refused_write};
 use crate::error::DomainError;
 use crate::names;
 use crate::unique_names::Search;
-use crate::views;
 use crate::workspaces::Workspaces;
 
 impl Workspaces {
@@ -75,7 +74,7 @@ impl Workspaces {
         let name = self.free_name(&project, &base, Search::Rename(&row))?;
         // A settling rename still writes the flag when the name stays, so the trigger's name is the person's.
         if name == row.name && !settle {
-            return Ok(views::workspace(&row));
+            return Ok(self.view(&row));
         }
         let moved = match current {
             Some(current) => {
@@ -109,7 +108,7 @@ impl Workspaces {
         row.name = name;
         row.branch = branch;
         row.name_generated = !settle;
-        Ok(views::workspace(&row))
+        Ok(self.view(&row))
     }
 
     /// The worktree's checked-out branch, once it is the recorded one, the expected one, and on no remote.

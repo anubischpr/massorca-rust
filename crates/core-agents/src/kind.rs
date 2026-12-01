@@ -96,6 +96,37 @@ pub struct KindDecl {
     /// How the kind runs as a structured chat (decision 0101). Absent means it runs in a terminal only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat: Option<ChatDecl>,
+    /// How an account's expired sign-in is refreshed for its usage reading (decision 0056, amendment of 2026-11-30): the
+    /// kind's own CLI, started hidden in the account's home, which rotates the credential itself. Absent means usage never
+    /// starts the CLI, and an expired sign-in stays expired until a session of the account or a new sign-in refreshes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_refresh: Option<UsageRefreshDecl>,
+}
+
+/// The longest a usage refresh may run, in milliseconds.
+pub const USAGE_REFRESH_MAX_MS: u64 = 60_000;
+
+/// A delegated usage refresh (decision 0056, amendment of 2026-11-30): the kind's program with `args`, its home variable
+/// set to the account's own home, which is also its working directory. `input` is written to it, in order, once
+/// `start_delay_ms` has passed; it is stopped when the credential file changes, when it exits, or at `timeout_ms`,
+/// whichever comes first, and always by its own process tree. `terminal` runs it in a hidden pseudo-terminal, for a CLI
+/// whose command needs its interactive form; otherwise its standard input is a pipe. Never a login: the input is the
+/// vendor's own usage command, which a signed-in CLI answers after refreshing its sign-in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageRefreshDecl {
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub input: Vec<String>,
+    #[serde(default)]
+    pub start_delay_ms: u64,
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub terminal: bool,
+    /// Text the terminal shows once the CLI waits for input, any one of them: until one shows, nothing is written to it.
+    /// Compared without whitespace or escape sequences. Required with `terminal`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ready: Vec<String>,
 }
 
 /// The structured dialects MassOrca speaks, by the name a kind's `chat.adapter` gives.
@@ -900,7 +931,38 @@ impl KindDecl {
         self.instructions_problems(&mut problems);
         self.oneshot_problems(&mut problems);
         self.chat_problems(&mut problems);
+        self.usage_refresh_problems(&mut problems);
         problems
+    }
+
+    /// `usage_refresh` needs `credentials` (its home variable), an input of non-empty strings, a time limit from 1 s to
+    /// [`USAGE_REFRESH_MAX_MS`], and a start delay below that limit.
+    fn usage_refresh_problems(&self, problems: &mut Vec<String>) {
+        let Some(refresh) = &self.usage_refresh else {
+            return;
+        };
+        if self.credentials.is_none() {
+            problems.push("usage_refresh needs credentials".to_owned());
+        }
+        if refresh.input.is_empty() || refresh.input.iter().any(String::is_empty) {
+            problems.push("usage_refresh.input must hold one or more non-empty strings".to_owned());
+        }
+        if !(1_000..=USAGE_REFRESH_MAX_MS).contains(&refresh.timeout_ms) {
+            problems.push(format!(
+                "usage_refresh.timeout_ms must be from 1000 to {USAGE_REFRESH_MAX_MS}"
+            ));
+        }
+        if refresh.start_delay_ms >= refresh.timeout_ms {
+            problems.push("usage_refresh.start_delay_ms must be below timeout_ms".to_owned());
+        }
+        if refresh.terminal
+            && (refresh.ready.is_empty() || refresh.ready.iter().any(|text| text.trim().is_empty()))
+        {
+            problems.push(
+                "usage_refresh.ready must hold one or more non-blank strings with terminal"
+                    .to_owned(),
+            );
+        }
     }
 
     /// `chat.adapter` names a dialect MassOrca speaks, and its range is a version and a major version no older than it.
@@ -3760,5 +3822,66 @@ mod fast_tests {
             "fast": { "settings": { "fastMode": true }, "bogus": 1 }
         });
         assert!(KindDecl::from_json(&value.to_string()).is_err());
+    }
+}
+
+/// The `usage_refresh` declaration (decision 0056, amendment of 2026-11-30).
+#[cfg(test)]
+mod usage_refresh_tests {
+    use serde_json::json;
+
+    const HOME_ENV: &str = "MASSORCA_FAKE_USAGE_HOME";
+    const FILE: &str = "token.json";
+
+    #[test]
+    fn a_declared_usage_refresh_is_checked() {
+        let problems = |refresh: serde_json::Value, credentials: bool| {
+            let mut kind = json!({ "id": "fake", "name": "Fake", "program": ["fake"], "usage_refresh": refresh });
+            if credentials {
+                kind["credentials"] = json!({ "home_env": HOME_ENV, "files": [FILE] });
+            }
+            serde_json::from_value::<crate::KindDecl>(kind)
+                .unwrap()
+                .problems()
+        };
+        let good = json!({ "input": ["/usage\r"], "timeout_ms": 25_000, "start_delay_ms": 2_000, "terminal": true, "ready": ["? for shortcuts"] });
+        assert!(problems(good.clone(), true).is_empty());
+        assert_eq!(problems(good, false), ["usage_refresh needs credentials"]);
+        for (bad, problem) in [
+            (
+                json!({ "input": [], "timeout_ms": 25_000 }),
+                "usage_refresh.input",
+            ),
+            (
+                json!({ "input": [""], "timeout_ms": 25_000 }),
+                "usage_refresh.input",
+            ),
+            (
+                json!({ "input": ["/usage"], "timeout_ms": 999 }),
+                "usage_refresh.timeout_ms",
+            ),
+            (
+                json!({ "input": ["/usage"], "timeout_ms": 60_001 }),
+                "usage_refresh.timeout_ms",
+            ),
+            (
+                json!({ "input": ["/usage"], "timeout_ms": 5_000, "start_delay_ms": 5_000 }),
+                "usage_refresh.start_delay_ms",
+            ),
+            (
+                json!({ "input": ["/usage"], "timeout_ms": 5_000, "terminal": true }),
+                "usage_refresh.ready",
+            ),
+            (
+                json!({ "input": ["/usage"], "timeout_ms": 5_000, "terminal": true, "ready": [" "] }),
+                "usage_refresh.ready",
+            ),
+        ] {
+            let found = problems(bad.clone(), true);
+            assert!(
+                found.iter().any(|found| found.starts_with(problem)),
+                "{bad}: {found:?}"
+            );
+        }
     }
 }
