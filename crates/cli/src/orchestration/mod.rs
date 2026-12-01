@@ -5,6 +5,7 @@
 //! in every terminal it starts with its `MASSORCA_HOME` and `MASSORCA_PROFILE`. The id is sent only to that service:
 //! not with `--host`, and not to another home or profile. Elsewhere `--run` names the Run.
 
+mod messages;
 mod text;
 
 use std::path::Path;
@@ -60,6 +61,14 @@ pub enum OrchestrationCommand {
     },
     /// Clears one orchestration state scope.
     Reset(ResetArgs),
+    /// Sends a message to the Run's coordinator or to one of its tasks.
+    Send(messages::SendArgs),
+    /// Marks the caller's unread messages read and prints them.
+    Check(messages::CheckArgs),
+    /// Answers a message by id, on its thread, to whoever wrote it.
+    Reply(messages::ReplyArgs),
+    /// Lists the Run's messages, oldest first; coordinator only.
+    Inbox(messages::InboxArgs),
     /// Retired: prints where coordination moved and does nothing.
     CoordinatorStart(RetiredArgs),
     /// Retired: prints where coordination moved and does nothing.
@@ -281,7 +290,8 @@ pub fn with_recovery(error: CliError, request: &str) -> CliError {
 /// (CLI-03).
 pub fn call_error(error: ClientError) -> CliError {
     if let ClientError::CapabilityMissing { capability, .. } = &error
-        && capability == capabilities::ORCHESTRATION
+        && (capability == capabilities::ORCHESTRATION
+            || capability == capabilities::ORCHESTRATION_MESSAGES)
     {
         return CliError::new(
             codes::ORCHESTRATION_MIGRATION_REQUIRED,
@@ -421,6 +431,10 @@ pub async fn execute(
                 .map_err(call_error)?;
             output.success(&receipt, &text::receipt_lines(&receipt));
         }
+        OrchestrationCommand::Send(args) => messages::send(&client, target, args, output).await?,
+        OrchestrationCommand::Check(args) => messages::check(&client, target, args, output).await?,
+        OrchestrationCommand::Reply(args) => messages::reply(&client, args, output).await?,
+        OrchestrationCommand::Inbox(args) => messages::inbox(&client, target, args, output).await?,
         OrchestrationCommand::Reset(args) => {
             let request = request_id(args.request);
             let params = ResetParams {
