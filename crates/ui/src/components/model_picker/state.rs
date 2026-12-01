@@ -408,6 +408,13 @@ pub(crate) mod fixtures {
         state
     }
 
+    /// The sample picker, with the first agent's on-demand listing in progress: a row says so above its models.
+    pub(crate) fn sample_with_listing_progress() -> PickerState {
+        let mut state = sample();
+        state.agents[0].list = ModelList::Loading;
+        state
+    }
+
     pub(crate) fn sample() -> PickerState {
         let levels = ["Low", "Medium", "High", "Max"];
         let claude = agent(

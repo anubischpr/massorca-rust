@@ -75,6 +75,8 @@ pub enum ModelPickerAction {
     OpenMarketplace,
     /// The user asked for the open agent's models to be read again.
     RefreshModels(AgentKind),
+    /// The picker opened on an agent: its models may be asked for, when its listing runs on demand.
+    ListingOpened(AgentKind),
 }
 
 /// A level change in progress: the level the slider moves from and when the move started.
@@ -168,6 +170,13 @@ impl ModelPicker {
         } else {
             self.search
                 .update(cx, |search, cx| search.focus(window, cx));
+        }
+        // The owner asks for the open agent's models when its listing runs on demand (decision 0166, amendment).
+        if let PickerView::Agent(agent) = self.state.view()
+            && let Some(option) = self.state.agents().get(agent)
+            && !self.state.no_agents_installed()
+        {
+            cx.emit(ModelPickerAction::ListingOpened(option.kind));
         }
         cx.notify();
     }
@@ -440,7 +449,9 @@ impl ModelPicker {
 
 #[cfg(test)]
 mod tests {
-    use super::state::fixtures::{sample, sample_with_listing_reason};
+    use super::state::fixtures::{
+        sample, sample_with_listing_progress, sample_with_listing_reason,
+    };
     use super::*;
 
     use gpui::{TestAppContext, VisualTestContext};
@@ -814,13 +825,26 @@ mod tests {
     #[gpui::test]
     fn refresh_asks_for_the_open_agents_listing_again(cx: &mut TestAppContext) {
         let (picker, cx) = picker_in(cx);
-        let actions = record_actions(&picker, cx);
+        // Opening asks for the agent's listing too, so the record starts once the picker is open.
         open_and_draw(&picker, cx);
+        let actions = record_actions(&picker, cx);
         click(cx, "model-picker-refresh");
         assert_eq!(
             *actions.borrow(),
             vec![ModelPickerAction::RefreshModels(AgentKind::Claude)],
             "the refresh names the agent whose list is open"
+        );
+    }
+
+    #[gpui::test]
+    fn opening_the_picker_asks_for_the_open_agents_listing(cx: &mut TestAppContext) {
+        let (picker, cx) = picker_in(cx);
+        let actions = record_actions(&picker, cx);
+        open_and_draw(&picker, cx);
+        assert_eq!(
+            *actions.borrow(),
+            vec![ModelPickerAction::ListingOpened(AgentKind::Claude)],
+            "the picker asks for the models of the agent it opens on"
         );
     }
 
@@ -836,6 +860,43 @@ mod tests {
         assert!(
             cx.debug_bounds("model-picker-listing-reason").is_some(),
             "the reason is drawn under the agent whose listing failed"
+        );
+    }
+
+    #[gpui::test]
+    fn a_listing_in_progress_is_said_under_its_agent(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::components::text_field::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let (picker, cx) =
+            cx.add_window_view(|_, cx| ModelPicker::new(sample_with_listing_progress(), cx));
+        open_and_draw(&picker, cx);
+        assert!(
+            cx.debug_bounds("model-picker-listing-progress").is_some(),
+            "the progress is drawn under the agent whose on-demand listing runs"
+        );
+        assert!(
+            cx.debug_bounds("model-star-0").is_some(),
+            "the agent's rows are listed while its listing runs"
+        );
+    }
+
+    #[gpui::test]
+    fn a_finished_listing_drops_its_progress_row(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::components::text_field::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let (picker, cx) = cx.add_window_view(|_, cx| ModelPicker::new(sample(), cx));
+        open_and_draw(&picker, cx);
+        assert!(
+            cx.debug_bounds("model-picker-listing-progress").is_none(),
+            "a listing that is not in progress shows no progress row"
+        );
+        assert!(
+            cx.debug_bounds("model-star-0").is_some(),
+            "the agent's rows are listed once its listing answered"
         );
     }
 
