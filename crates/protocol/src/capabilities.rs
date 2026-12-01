@@ -6,6 +6,8 @@ pub const SERVICE_TOOLS: &str = "service-tools/1";
 pub const PROJECTS: &str = "projects/1";
 /// `project.init_git` (decision 0115): turning a folder project into a git project.
 pub const PROJECT_INIT_GIT: &str = "project-init-git/1";
+/// `project.clone` (decision 0201): cloning a git URL into a new folder on the host and registering it.
+pub const PROJECT_CLONE: &str = "project-clone/1";
 /// `project.update` (decision 0091): changing a project's icon.
 pub const PROJECT_UPDATE: &str = "project-update/1";
 /// The colour of a Lucide project icon (`ProjectIcon::Lucide` `color`): an older service would drop it silently.

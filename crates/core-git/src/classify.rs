@@ -70,4 +70,63 @@ pub fn failure_code(error: &GitError) -> Option<&'static str> {
         .iter()
         .find(|(_, phrase)| stderr.contains(phrase))
         .map(|(code, _)| *code)
+        .or_else(|| names_missing_repository(stderr).then_some(codes::GIT_REMOTE_NOT_FOUND))
+}
+
+/// `fatal: repository '<url>' does not exist` (a clone of a missing local path, every version since the 2.25
+/// baseline) and `fatal: repository '<url>' not found` (an HTTP 404). Matched as a whole line, so a path that "does
+/// not exist" in another command's message is never read as a missing remote.
+fn names_missing_repository(stderr: &str) -> bool {
+    stderr.lines().map(str::trim_end).any(|line| {
+        line.strip_prefix("fatal: repository '")
+            .is_some_and(|rest| rest.ends_with("' does not exist") || rest.ends_with("' not found"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use massorca_protocol::codes;
+
+    use super::failure_code;
+    use crate::error::GitError;
+
+    fn code_of(stderr: &str) -> Option<&'static str> {
+        failure_code(&GitError::Failed {
+            args: vec!["clone".to_owned()],
+            code: Some(128),
+            stderr: stderr.to_owned(),
+        })
+    }
+
+    /// Each wording git prints for a clone of a repository that is not there, by transport and platform.
+    #[test]
+    fn every_missing_repository_wording_is_remote_not_found() {
+        let wordings = [
+            // A missing local path, Linux and macOS, Git 2.25 through current.
+            "fatal: repository '/tmp/origin/no-such.git' does not exist\n",
+            // A missing local path on Windows, where Git for Windows hands the path to upload-pack.
+            "fatal: 'C:/Users/someone/AppData/Local/Temp/origin/no-such.git' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n",
+            // A missing file:// URL and a missing ssh path.
+            "fatal: '/srv/git/no-such.git' does not appear to be a git repository\nfatal: Could not read from remote repository.\n",
+            // HTTPS 404 from a hosting provider, with and without its remote line.
+            "remote: Repository not found.\nfatal: repository 'https://example.invalid/acme/no-such.git/' not found\n",
+            "fatal: repository 'https://example.invalid/acme/no-such.git/' not found\n",
+        ];
+        for wording in wordings {
+            assert_eq!(
+                code_of(wording),
+                Some(codes::GIT_REMOTE_NOT_FOUND),
+                "{wording}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_missing_in_another_command_is_not_a_missing_remote() {
+        assert_eq!(
+            code_of("fatal: path 'src/a.rs' does not exist in 'HEAD'\n"),
+            None
+        );
+        assert_eq!(code_of("fatal: repository 'x' was moved\n"), None);
+    }
 }
