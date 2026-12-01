@@ -23,7 +23,7 @@ use massorca_protocol::methods::config::{self, ConfigKey, ConfigList, ConfigSet,
 use massorca_protocol::methods::events;
 use massorca_protocol::methods::host::{self, HostMemory, HostPorts};
 use massorca_protocol::methods::projects::{
-    self, Project, ProjectAddParams, ProjectList, ProjectRef,
+    self, Project, ProjectAddParams, ProjectCloneParams, ProjectList, ProjectRef,
 };
 use massorca_protocol::methods::service::{self, ServiceInfo, ToolList, ToolsParams};
 use massorca_protocol::methods::terminals::{
@@ -151,6 +151,17 @@ impl Client {
     /// `project.add`: registers a repository or a folder.
     pub async fn project_add(&self, params: &ProjectAddParams) -> Result<Project, ClientError> {
         self.call(projects::ADD, params).await
+    }
+
+    /// `project.clone`: clones a git URL into a new folder on the host and registers it (decision 0201). A host without
+    /// `project-clone/1` is refused here, before any request is sent.
+    pub async fn project_clone(&self, params: &ProjectCloneParams) -> Result<Project, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::PROJECT_CLONE),
+            capabilities::PROJECT_CLONE,
+            "project.clone",
+        )?;
+        self.call(projects::CLONE, params).await
     }
 
     /// `project.list`: every registered project, ordered by name.
