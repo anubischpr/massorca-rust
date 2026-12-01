@@ -308,6 +308,21 @@ the local logs (0154 and 0176, amendments of 2026-11-29).
 - Secret: `Credential::token()` and `account_id()` are `Secret`s: zeroed on drop, `Debug` is `[redacted]`, no
   `Display`, `Serialize` or `Clone`; never logged, never in argv, a child's environment or a protocol type.
 
+## Usual key access (decision 0176, amendment for Gentle Shell)
+
+`Agents::with_usual_key(kind, url, source, |checked, key| ...)` (`usual_key.rs`) checks `url` first, then lends the API
+key a built-in agent keeps in the person's usual home, as a `UsualKey` (`Secret` plus `Fingerprint`). Its one caller is
+the server's Gentle Shell usage reader (`features/usage/nan_api.rs`, decision 0158).
+
+- Table: code only (`USUAL_KEYS`). `gentle-shell`: `<agent home>/auth.json`, entry `nan` (`type` absent or
+  `api_key`), field `key`; agent home `PI_CODING_AGENT_DIR`, else `<user home>/.gentle-shell/agent`; fallback
+  `NAN_API_KEY`. Origin `https://cloud-api.nan.builders` in `vendor_endpoint`'s table.
+- A usable key is trimmed, non-empty, without CR or LF, and does not start with `!` (a shell command to the agent,
+  never run). The file is read only, at lend time, with `credentials::read_exact_capped`; never written, logged or
+  stored.
+- `KeySource` injects the environment and the user home; `KeySource::process()` is empty in a build with test hooks.
+- `Agents::kind_enabled(kind)`: the kind is declared, valid and its package enabled; the reader's row needs it.
+
 ## Session record (`AgentSession`)
 
 | Field | Meaning |

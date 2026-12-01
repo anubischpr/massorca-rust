@@ -172,3 +172,28 @@ usage endpoint of a signed-in `claude` or `codex` account before its local logs 
 token, its keys random per run of the service, so usage can tell a rotated token from a refused one without keeping
 it. Neither is the token. The refresh token still never leaves core-agents, and MassOrca still never sends it: an
 expired sign-in is refreshed by the account's own CLI (0056, amendment of 2026-11-30).
+
+## Amendment 2026-11-30: a key lent from the person's usual home (Gentle Shell)
+
+Gentle Shell has no MassOrca account: it runs with the person's own configuration. Its usage (0158, amendment for Gentle
+Shell) is the first reader that lends a key from the person's usual home rather than from an account's home.
+
+- **Where.** `Agents::with_usual_key(kind, url, source, |checked, key| ...)` in `core-agents/src/usual_key.rs`. Which
+  kinds have such a key, and where it is, is a code table (`USUAL_KEYS`), never kind data. Its only entry is
+  `gentle-shell`: `<agent home>/auth.json`, entry `nan`, an object whose `type` is absent or `api_key`, field `key`. The
+  agent home is `PI_CODING_AGENT_DIR` (trimmed, a local absolute path that does not climb) when it is set, else
+  `<user home>/.gentle-shell/agent`. Without a usable key there, `NAN_API_KEY` is used.
+- **Usable key.** Trimmed, not empty, no CR or LF, and not starting with `!`. Gentle Shell runs a `!` value as a shell
+  command; MassOrca never runs it, and treats it as no key.
+- **Order.** `check_url` against the origin table first (`gentle-shell` is `https://cloud-api.nan.builders`); then
+  the kind must have a usual key and be declared on this host; only then is the file read. A refused URL reads nothing.
+- **Read only, at lend time.** The file is read through `credentials::read_exact_capped` (a regular file, no final link
+  followed, at most 1 MiB, into a zeroed buffer) each time the key is lent. MassOrca never edits `auth.json`, and never
+  writes, logs or stores the key, or puts it on the wire. It is a `Secret` lent only to that origin, beside a
+  `Fingerprint` so a refused key is not sent again until it changes.
+- **Injected environment.** The variables and the user home come from a `KeySource`. Only `KeySource::process()` reads
+  this process's environment and home, and in a build with test hooks it is empty, so no test reads a real home or a
+  real key.
+- **Remote hosts.** The key is read on the host that runs the agent, by that host's service. A remote host's service
+  environment may lack the `NAN_API_KEY` the person's own shell has, and it reads that host's `auth.json`, not the
+  client's.
