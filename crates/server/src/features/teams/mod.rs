@@ -40,7 +40,7 @@ use massorca_protocol::{ErrorBody, capabilities, codes};
 use crate::context::{AppState, Registries, RequestCtx};
 use crate::error::ServiceError;
 use crate::owner::Owner;
-use crate::permission::{BoardPlace, Principal, board_place, require_run_scope};
+use crate::permission::{BoardPlace, Principal, board_place, require_run_scope, run_own_team};
 use crate::registry::RegistrationHandle;
 
 pub(crate) use task_outcome::follow_task_outcomes;
@@ -156,10 +156,8 @@ pub(crate) fn require_task_in_scope(
         return Ok(());
     };
     if !PLACE_RULE_ONLY.contains(&method) {
-        let own_task = store
-            .find_task_by_session(&run.session)
-            .map_err(store_error)?;
-        if own_task.is_some_and(|own| own.team_id == task.team_id) {
+        let own_team = run_own_team(store, run).map_err(store_error)?;
+        if own_team.as_deref() == Some(task.team_id.as_str()) {
             return Ok(());
         }
     }
