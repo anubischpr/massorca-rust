@@ -1,6 +1,7 @@
 //! Installs, upgrades and removes the MassOrca service on a Linux host over SSH (decisions 0044, 0045). A macOS host is
 //! probed and its program checked, but not installed yet (REM-23).
 
+use std::fmt::Write;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -430,14 +431,38 @@ fn target_of_uname(stdout: &[u8]) -> Option<HostTarget> {
     }
 }
 
-/// A probe's reply as an error shows it: the text it printed, or its error output when it printed none, and its status.
+/// A probe's reply as an error shows it: the text it printed, or its error output when it printed none, with its control
+/// characters visible and capped by `excerpt`, then its status.
 fn reply_of(output: &RemoteOutput) -> String {
-    let text = if output.stdout.iter().all(u8::is_ascii_whitespace) {
+    let raw = if output.stdout.iter().all(u8::is_ascii_whitespace) {
         &output.stderr
     } else {
         &output.stdout
     };
-    format!("`{}` (exit status {})", excerpt(text), output.status)
+    let visible = visible_text(String::from_utf8_lossy(raw).trim());
+    format!(
+        "`{}` (exit status {})",
+        excerpt(visible.as_bytes()),
+        output.status
+    )
+}
+
+/// The text with every control character written as a visible escape (`\r`, `\n`, `\t`, or `\xNN`), so a remote reply
+/// cannot move the cursor or hide text in an error.
+fn visible_text(text: &str) -> String {
+    let mut visible = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => visible.push_str("\\n"),
+            '\r' => visible.push_str("\\r"),
+            '\t' => visible.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(visible, "\\x{:02x}", u32::from(c));
+            }
+            c => visible.push(c),
+        }
+    }
+    visible
 }
 
 /// Checks the ELF header of `bytes` against the host's machine type.

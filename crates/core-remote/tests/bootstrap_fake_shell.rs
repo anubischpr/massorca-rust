@@ -727,3 +727,20 @@ fn a_macos_target_is_named_for_its_release_program() {
     assert_eq!(HostTarget::LinuxX86_64.name(), "linux-x86_64");
     assert_eq!(HostTarget::LinuxAarch64.name(), "linux-aarch64");
 }
+
+#[test]
+fn a_probe_reply_shows_its_control_characters_as_visible_escapes() {
+    let shell = FakeShell::new(|command: &str| {
+        if command == "uname -sm" {
+            ok("FreeBSD \x1b[2Jamd64\rX\n")
+        } else {
+            ok("\x07Microsoft\r\n")
+        }
+    });
+    let text = probe_machine(&shell)
+        .expect_err("FreeBSD is refused")
+        .to_string();
+    assert!(!text.chars().any(char::is_control), "{text:?}");
+    assert!(text.contains(r"FreeBSD \x1b[2Jamd64\rX"), "{text}");
+    assert!(text.contains(r"\x07Microsoft"), "{text}");
+}
