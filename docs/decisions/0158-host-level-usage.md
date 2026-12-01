@@ -1,0 +1,85 @@
+# 0158: Host-level usage
+
+Status: accepted, 2026-11-30. Covers the usage rows of agent kinds that have no MassOrca account, on top of 0154 (usage
+source). 0176 (account credential access) does not apply here, since no credential is lent. Design rulings A116 (Gentle Shell usage on This computer) and A118 (a kind that is not installed has no
+ring) shape the wording; A118 is not yet recorded in `docs/design/agreements.md`.
+
+## Context
+
+0154 gives each agent account its own usage row. Some kinds have no account in MassOrca: Antigravity runs with its own
+sign-in, and Gentle Shell with its own configuration. Their usage had no source, so the rail showed nothing for them.
+
+Antigravity's `agy` answers its quota through its own CLI: `agy -p /usage --output-format json` in print mode, with the
+Google credential that agy keeps in the OS keyring. Nothing outside agy can authenticate the quota endpoint, so the
+service lends no credential, and 0176 does not apply.
+
+## Decision
+
+- **Reserved id.** A host-level row has the account id `host` (`massorca_protocol::methods::usage::HOST_ACCOUNT`) under
+  its kind. No account can take it: account ids are UUIDs. The client renders the row as "on This computer" (A116).
+- **Listed where the agent is.** A reader's row is listed only when its kind is detected on this host. Antigravity is
+  detected when its declared program, `["agy"]`, resolves through `resolve_first` over `VendorSearch::host()`, the
+  search path the service's agents use on this host. A kind that does not resolve has no row at all (A118). A detected reader lists its
+  row even when it has nothing to read (`no_data`, no error, no ring).
+- **One path with account rows.** A host row goes through the same machinery as an account's: the cache, `usage.list`
+  from the cache, `usage.refresh` with one fetch per row and the 5-second gap, the 60-second cadence, the doubling
+  backoff up to 15 minutes, and the 30-minute and 24-hour retention of 0154 and ACC-15. `selected()` accepts the id.
+  Host rows never show `refreshing` and never take a delegated refresh, since no credential is lent.
+- **The reader table.** `crates/server/src/features/usage/host.rs` holds one entry per reader:
+
+  ```rust
+  struct HostReader { kind: &'static str, detect: fn(&Ctx) -> bool, read: fn(&Ctx) -> HostRead }
+  ```
+
+  `Ctx` holds the kind's built-in declaration, the program it resolves to on this host, and the host's profile folder.
+  A read runs on the refresher's blocking path, like an account read. `HostRead` is one of:
+  - `NotConfigured`: the row is kept with state `no_data`, no error and no ring;
+  - `Reading`: the windows, stored as an `ok` reading;
+  - `UpdateRequired`: the agent cannot report usage, so the row waits for an update;
+  - `Failed(fixed text)`: an `error` with normal backoff;
+  - `SignedOut`: state `signed_out`;
+  - `Absent`: the agent is not on this host any more, so the row is dropped (A118). `Absent` is added here, and
+    `Refused` waits for the reader that can be refused (below).
+
+  A key-refused outcome (`key_refused` on the wire, later) joins the table with the first reader that can be refused.
+  Nothing constructs it yet, and an unconstructed variant fails the clippy gate.
+- **Gentle Shell, next.** It is detected always, and its reader reads its gateway's usage with the key the agents
+  session holds. The table takes it as one more entry; no loop or cache changes.
+- **Antigravity's reader.** It calls `antigravity_usage::read_usage` in core-agents:
+  - the version probe `agy --version` runs first (5 seconds). A version below 1.1.11, or one that cannot be read, is
+    `update_required`, and `/usage` never runs;
+  - `--disable-slash-commands` is never passed: with it, `/usage` is sent to the model as a prompt, which is a billed
+    turn;
+  - a usage read that times out is retried once after 1.5 seconds, then reported as `error`;
+  - one agy run at a time in the process, behind one gate;
+  - output is capped at 512 KiB per stream, read as data and never logged. Failures map to fixed texts, from the
+    `AGY_ERROR` line when there is one, else from its sentences;
+  - a program is the absolute path of an existing file that the caller resolved. Spaces in it are allowed, since it is
+    never run through a shell.
+- **Billed-turn latch.** If `/usage` ran as a model turn (a `num_turns` above zero, or a conversation id, and no
+  reading), the agy version is recorded in `<profile>/usage/antigravity-billed.json`. That version is never asked
+  again: its row is `update_required`. The latch survives restarts and holds only version strings. A different version
+  is a different string and is read.
+- **Update required, no retry loop.** The row keeps state `update_required` with no figures and no error. Its next read
+  waits the longest wait, 15 minutes, which is a version probe and nothing more. An explicit `usage.refresh` inside
+  that wait answers the cache, as a failed account read does.
+- **Wire.** `UsageSource::Cli` (`cli`), `UsageState::UpdateRequired` (`update_required`) and `HOST_ACCOUNT`. All three are
+  additive, and an older client reads the new state and source as unknown.
+
+## Consequences
+
+- A machine with Antigravity installed lists its `host` row. Service tests that list every kind on such a machine see
+  it; the host-row tests use `claude`, which has no host reader.
+- Reading Antigravity takes up to about 70 seconds (probe, read, pause, retry). The refresher awaits it like an account
+  read, and one row fetches at a time.
+- Gentle Shell reuses the table: one entry, one reader, and no new cadence.
+
+## Remaining
+
+- When Antigravity gets accounts (accounts phase 1), its account rows take over the `host` entry for that kind: the
+  host row is listed only for a kind with no account. No Antigravity account exists yet, so the code does not enforce
+  this.
+- The service-level test with a fake agy is not written: the in-process test service has no way to put a program on
+  its PATH. The mapping and the cache rules of a host row are unit-tested in the server crate instead.
+- `Ctx` carries no `Agents` handle yet. Nothing reads it, and an unread field fails the clippy gate. Gentle Shell adds
+  it with its key read.
