@@ -126,7 +126,15 @@ pub enum UsageState {
     /// `windows_read_at_ms`. The service tries again later, backing off.
     Error,
     /// The account's vendor sign-in is missing, so its usage is not read at all; it is read again once it is signed in.
+    /// Also the state of a signed-in account whose sign-in the vendor's usage endpoint still refuses after its own CLI
+    /// was run to refresh it (decision 0056, amendment of 2026-11-30); the account's own state is not changed by that,
+    /// and its usage is read again once its credential changes.
     SignedOut,
+    /// The account's sign-in expired, or the vendor's usage endpoint refused it, while a live session of the account
+    /// runs: that session's CLI refreshes the sign-in itself, and the service reads again on its next cycle (decision
+    /// 0056, amendment of 2026-11-30). Not an error. Windows still shown are those of an earlier `ok` reading, as of
+    /// `windows_read_at_ms`, kept as an `error` keeps them. A client that does not know it reads it as `Unknown`.
+    Refreshing,
     /// A state this client does not know.
     #[serde(other)]
     Unknown,

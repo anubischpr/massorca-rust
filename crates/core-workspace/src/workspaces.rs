@@ -117,6 +117,64 @@ impl Workspaces {
         self.workspaces_with_git_state(&rows)
     }
 
+    /// Every workspace the listing shows: those of `project` (a selector) or of every project, oldest first, with git's
+    /// lock and prune state. An archived workspace is left out unless `include_archived` asks for it (decision 0187).
+    pub fn list_visible_workspaces(
+        &self,
+        project: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<Workspace>, DomainError> {
+        let project_id = match project {
+            Some(selector) => Some(self.resolve_project(selector)?.id),
+            None => None,
+        };
+        let mut rows = Vec::new();
+        for row in self.store.list_workspaces(project_id.as_deref())? {
+            let archived = self
+                .store
+                .workspace_flags(&row.id)?
+                .is_some_and(|flags| flags.archived);
+            if include_archived || !archived {
+                rows.push(row);
+            }
+        }
+        self.workspaces_with_git_state(&rows)
+    }
+
+    /// Archives (`archived` true) or unarchives the workspace `selector` names, and returns it. Archiving changes
+    /// nothing else, and repeating it is fine (decision 0187).
+    pub fn set_workspace_archived(
+        &self,
+        selector: &str,
+        archived: bool,
+    ) -> Result<Workspace, DomainError> {
+        let row = self.resolve_workspace(selector)?;
+        if !self.store.set_workspace_archived(&row.id, archived)? {
+            return Err(DomainError::new(
+                massorca_protocol::codes::WORKSPACE_NOT_FOUND,
+                format!("no workspace named {selector:?}"),
+            ));
+        }
+        Ok(self.view(&row))
+    }
+
+    /// Pins (`pinned` true) or unpins the workspace `selector` names, and returns it. A pin is stored and orders
+    /// nothing (decision 0187).
+    pub fn set_workspace_pinned(
+        &self,
+        selector: &str,
+        pinned: bool,
+    ) -> Result<Workspace, DomainError> {
+        let row = self.resolve_workspace(selector)?;
+        if !self.store.set_workspace_pinned(&row.id, pinned)? {
+            return Err(DomainError::new(
+                massorca_protocol::codes::WORKSPACE_NOT_FOUND,
+                format!("no workspace named {selector:?}"),
+            ));
+        }
+        Ok(self.view(&row))
+    }
+
     /// The workspace `selector` names: id, then exact name (unique within a project only),
     /// then path.
     pub fn show_workspace(&self, selector: &str) -> Result<Workspace, DomainError> {

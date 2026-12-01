@@ -163,6 +163,14 @@ impl Shell {
         cx.notify();
     }
 
+    /// Selects a Project sidebar tab by its place in the strip (0 Files, 1 Sessions, 2 Source control, 3 Checks). The
+    /// screenshot harness calls it, since it cannot click the strip at a position it cannot measure.
+    pub fn select_project_tab_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(tab) = ProjectTab::at(index) {
+            self.select_project_tab(tab, cx);
+        }
+    }
+
     /// Brings the panel's state and its watch in line with the selection and the layout. It runs on
     /// each frame and sends a call only when something changed.
     pub(super) fn sync_source_control(&mut self, window: &mut Window, cx: &mut Context<Self>) {
