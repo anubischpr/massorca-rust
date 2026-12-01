@@ -474,3 +474,55 @@ fn a_run_creates_no_team_and_renames_only_a_team_in_its_scope() {
     assert_eq!(store.get_team("a").unwrap().unwrap().name, "spare");
 }
 
+/// A run filing a child in another team is refused in the shape of every run-scope refusal (decision 0191, G-j, D5): the
+/// way out names the owner's own client, and `data` says where the run is and where it asked to act.
+#[test]
+fn a_run_delegating_into_another_team_is_refused_with_the_run_scope_shape() {
+    let store = board();
+    let caller = bot(&store, "a", "Mara");
+    bot(&store, "b", "Gil");
+    let parent = task(&store, "a", Some("linked"), Some("a-lead"));
+    let in_app = run("a-lead", "app-wt", "app", false);
+    let params = TeamDelegateParams {
+        bot: Some("Gil".to_owned()),
+        text: "write the guide".to_owned(),
+        team: Some("b".to_owned()),
+        read_only: false,
+        session: Some("a-lead".to_owned()),
+        agent_token: Some("token".to_owned()),
+        request_id: None,
+    };
+
+    let refused =
+        super::team_delegate::plan_child(&store, &in_app, &params, &parent, &caller).unwrap_err();
+    assert_eq!(
+        refused.code,
+        codes::PERMISSION_RUN_SCOPE,
+        "{}",
+        refused.message
+    );
+    for named in [
+        "a-lead",
+        "ask the owner",
+        "from their own client",
+        "leave out team",
+        "room",
+    ] {
+        assert!(
+            refused.message.contains(named),
+            "{named}: {}",
+            refused.message
+        );
+    }
+    let data = refused.data.expect("the refusal's data");
+    assert_eq!(data["session"], "a-lead");
+    assert_eq!(data["workspace"], "app-wt");
+    assert_eq!(data["project"], "app");
+    assert_eq!(data["workspace_only"], false);
+    assert_eq!(data["requested_project"], "bot-teams");
+    // The owner's client may file it there.
+    assert!(
+        super::team_delegate::plan_child(&store, &Principal::Owner, &params, &parent, &caller)
+            .is_ok()
+    );
+}
