@@ -16,12 +16,15 @@ use super::bundled::{
     BundledState, bundled_staging, bundled_status, find_bundled, refresh_bundled,
     set_command_reference,
 };
-use super::placement::{managed_placements, place_skill_in, recover_placements, unplace_skill_in};
+use super::placement::{
+    managed_placements, place_skill_in, place_skill_with, recover_placements, unplace_skill_in,
+};
+use super::placement_tree::tree_digest;
 use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
 use super::placement_journal::{CHECKPOINT, journal_path};
 use super::placement_lock;
-use super::placement_model::{PlacementReport, PlacementScope, PlacementStore};
+use super::placement_model::{LinkMode, PlacementReport, PlacementScope, PlacementStore};
 
 /// The command reference the tests render the bundled skill with; the child process sets the same one.
 const REFERENCE: &str = "- `massorca test` (a fixture reference)";
@@ -172,10 +175,10 @@ fn an_interrupted_place_is_undone_by_recovery() {
         "the first agent's folder was made"
     );
 
-    recover_placements(&fixture.store).expect("recovered");
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
 
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
-    assert!(managed_placements(&fixture.store).expect("read").is_empty());
+    assert!(managed_placements(&fixture.home, &fixture.store).expect("read").is_empty());
     assert!(
         !journal_path(&fixture.store).exists(),
         "the journal is gone"
@@ -190,9 +193,9 @@ fn an_interrupted_place_after_its_commit_is_finished_by_recovery() {
         let _ = fixture.place(&agents);
     });
 
-    recover_placements(&fixture.store).expect("recovered");
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
 
-    let placed = managed_placements(&fixture.store).expect("read");
+    let placed = managed_placements(&fixture.home, &fixture.store).expect("read");
     assert_eq!(placed.len(), 1, "{placed:?}");
     assert_eq!(placed[0].agents.len(), 2, "{placed:?}");
     assert!(fixture.agent_folder(PlacementAgent::Claude).exists());
@@ -213,7 +216,7 @@ fn a_folder_the_user_made_survives_the_undo_of_a_place() {
         let _ = fixture.place(&agents);
     });
 
-    recover_placements(&fixture.store).expect("recovered");
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
 
     assert_eq!(
         fs::read_to_string(mine.join("SKILL.md")).expect("the user's file"),
@@ -236,9 +239,9 @@ fn an_interrupted_removal_is_finished_by_recovery() {
         let _ = fixture.unplace(&[]);
     });
 
-    recover_placements(&fixture.store).expect("recovered");
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
 
-    assert!(managed_placements(&fixture.store).expect("read").is_empty());
+    assert!(managed_placements(&fixture.home, &fixture.store).expect("read").is_empty());
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
     assert!(
         !journal_path(&fixture.store).exists(),
@@ -256,9 +259,9 @@ fn a_removal_stopped_at_its_record_is_finished_by_recovery() {
         let _ = fixture.unplace(&[]);
     });
 
-    recover_placements(&fixture.store).expect("recovered");
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
 
-    assert!(managed_placements(&fixture.store).expect("read").is_empty());
+    assert!(managed_placements(&fixture.home, &fixture.store).expect("read").is_empty());
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
 }
 
@@ -294,7 +297,7 @@ fn refresh(outdated: &Outdated) -> Result<PlacementReport, PlacementError> {
 }
 
 fn assert_refreshed(outdated: &Outdated) {
-    let status = bundled_status(&outdated.fixture.store, outdated.skill).expect("read");
+    let status = bundled_status(&outdated.fixture.home, &outdated.fixture.store, outdated.skill).expect("read");
     assert_eq!(status.state, BundledState::Current, "{status:?}");
     assert_eq!(status.agents.len(), 2, "{status:?}");
     let text = outdated.skill.text();
@@ -315,7 +318,7 @@ fn an_interrupted_refresh_is_finished_when_it_stops_while_removing() {
         let _ = refresh(&outdated);
     });
 
-    recover_placements(&outdated.fixture.store).expect("recovered");
+    recover_placements(&outdated.fixture.home, &outdated.fixture.store).expect("recovered");
 
     assert_refreshed(&outdated);
 }
@@ -327,7 +330,7 @@ fn an_interrupted_refresh_is_finished_when_it_stops_while_placing() {
         let _ = refresh(&outdated);
     });
 
-    recover_placements(&outdated.fixture.store).expect("recovered");
+    recover_placements(&outdated.fixture.home, &outdated.fixture.store).expect("recovered");
 
     assert_refreshed(&outdated);
 }
@@ -341,7 +344,7 @@ fn a_journal_from_a_newer_build_is_refused_and_kept() {
     )
     .expect("the journal");
 
-    assert!(recover_placements(&fixture.store).is_err());
+    assert!(recover_placements(&fixture.home, &fixture.store).is_err());
     assert!(journal_path(&fixture.store).exists(), "the journal is kept");
 }
 
@@ -478,10 +481,10 @@ fn a_place_killed_mid_copy_leaves_nothing_behind_after_recovery() {
         });
     assert!(staging_left, "the killed copy left its staging folder");
 
-    recover_placements(&fixture.store).expect("recovered");
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
 
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
-    assert!(managed_placements(&fixture.store).expect("read").is_empty());
+    assert!(managed_placements(&fixture.home, &fixture.store).expect("read").is_empty());
     assert!(
         !journal_path(&fixture.store).exists(),
         "the journal is gone"
@@ -504,8 +507,153 @@ fn an_unplace_killed_between_two_agents_is_finished_after_recovery() {
         "the first agent's folder was removed before the kill"
     );
 
-    recover_placements(&fixture.store).expect("recovered");
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
 
-    assert!(managed_placements(&fixture.store).expect("read").is_empty());
+    assert!(managed_placements(&fixture.home, &fixture.store).expect("read").is_empty());
     assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
 }
+
+/// Writes `journal` as the leftover journal of the store, as a crash or a tampered file would leave it.
+fn write_journal(store: &PlacementStore, journal: serde_json::Value) {
+    fs::write(journal_path(store), journal.to_string()).expect("the journal");
+}
+
+#[test]
+fn a_journal_with_an_absolute_name_deletes_nothing_and_is_refused() {
+    let fixture = Fixture::new(SKILL);
+    let victim = fixture.temp.path().join("victim");
+    write_skill(&victim, "precious");
+    let name = victim.to_string_lossy().into_owned();
+    let digest = tree_digest(&victim).expect("a digest");
+    write_journal(
+        &fixture.store,
+        serde_json::json!({
+            "version": 1,
+            "operation": "place",
+            "name": name,
+            "root": fixture.home,
+            "digest": digest,
+            "placing": { "agents": [], "canonical_staging": format!(".{name}.placing-1-1") },
+        }),
+    );
+
+    assert!(recover_placements(&fixture.home, &fixture.store).is_err());
+
+    assert_eq!(
+        fs::read_to_string(victim.join("SKILL.md")).expect("the folder survives"),
+        "precious"
+    );
+    assert!(journal_path(&fixture.store).exists(), "the journal is kept");
+}
+
+#[test]
+fn a_journal_with_a_parent_name_deletes_nothing_and_is_refused() {
+    let fixture = Fixture::new(SKILL);
+    let victim = fixture.home.join(".agents").join("victim");
+    write_skill(&victim, "precious");
+    let digest = tree_digest(&victim).expect("a digest");
+    write_journal(
+        &fixture.store,
+        serde_json::json!({
+            "version": 1,
+            "operation": "place",
+            "name": "../victim",
+            "root": fixture.home,
+            "digest": digest,
+            "placing": { "agents": [], "canonical_staging": ".../victim.placing-1-1" },
+        }),
+    );
+
+    assert!(recover_placements(&fixture.home, &fixture.store).is_err());
+
+    assert_eq!(
+        fs::read_to_string(victim.join("SKILL.md")).expect("the folder survives"),
+        "precious"
+    );
+}
+
+#[test]
+fn a_journal_for_another_folder_is_refused_and_leaves_its_copy() {
+    let fixture = Fixture::new(SKILL);
+    let other = fixture.temp.path().join("other");
+    let copy = other.join(".agents").join("skills").join(SKILL);
+    write_skill(&copy, "first");
+    let digest = tree_digest(&fixture.source).expect("a digest");
+    write_journal(
+        &fixture.store,
+        serde_json::json!({
+            "version": 1,
+            "operation": "place",
+            "name": SKILL,
+            "root": other,
+            "digest": digest,
+            "placing": { "agents": [], "canonical_staging": format!(".{SKILL}.placing-1-1") },
+        }),
+    );
+
+    assert!(recover_placements(&fixture.home, &fixture.store).is_err());
+
+    assert_eq!(
+        fs::read_to_string(copy.join("SKILL.md")).expect("the copy survives"),
+        "first"
+    );
+    assert!(journal_path(&fixture.store).exists(), "the journal is kept");
+}
+
+#[test]
+fn a_journal_with_a_relative_root_or_a_foreign_staging_name_is_refused() {
+    let fixture = Fixture::new(SKILL);
+    let digest = tree_digest(&fixture.source).expect("a digest");
+    write_journal(
+        &fixture.store,
+        serde_json::json!({
+            "version": 1,
+            "operation": "place",
+            "name": SKILL,
+            "root": "relative/home",
+            "digest": digest,
+            "placing": {},
+        }),
+    );
+    assert!(recover_placements(&fixture.home, &fixture.store).is_err());
+
+    write_journal(
+        &fixture.store,
+        serde_json::json!({
+            "version": 1,
+            "operation": "place",
+            "name": SKILL,
+            "root": fixture.home,
+            "digest": digest,
+            "placing": { "agents": [], "canonical_staging": "../escape.placing-1-1" },
+        }),
+    );
+    assert!(recover_placements(&fixture.home, &fixture.store).is_err());
+}
+
+
+#[test]
+fn a_placed_copy_edited_before_recovery_survives() {
+    let fixture = Fixture::new(SKILL);
+    let agents = [PlacementAgent::Claude, PlacementAgent::Cursor];
+    crash_at(&fixture.store, "agent:cursor", || {
+        let _ = place_skill_with(
+            &fixture.home,
+            &fixture.store,
+            &fixture.source,
+            &agents,
+            LinkMode::Unavailable,
+        );
+    });
+    let copy = fixture.agent_folder(PlacementAgent::Claude);
+    fs::write(copy.join("notes.md"), "mine").expect("the user's edit");
+
+    recover_placements(&fixture.home, &fixture.store).expect("recovered");
+
+    assert_eq!(
+        fs::read_to_string(copy.join("notes.md")).expect("the edit survives"),
+        "mine"
+    );
+    assert!(!fixture.canonical().exists());
+}
+

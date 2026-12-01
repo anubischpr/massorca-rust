@@ -13,7 +13,7 @@ use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
 use super::placement_journal::{Journal, Operation, Placing, Transaction, checkpoint};
 use super::placement_link::{create_link, link_points_to, remove_link};
-use super::placement_lock::with_lock;
+use super::placement_lock::{Caller, with_lock};
 use super::placement_model::{
     AgentOutcome, LinkMode, ManagedAgent, ManagedSkill, Outcome, PlacementPreview, PlacementReport,
     PlacementScope, PlacementStore, Plan, PlannedAgent, SkipCause, Topology,
@@ -41,7 +41,7 @@ pub fn preview_placement_in(
     source: &Path,
     agents: &[PlacementAgent],
 ) -> Result<PlacementPreview, PlacementError> {
-    with_lock(store, false, || {
+    with_lock(store, Caller { root, scope }, false, || {
         let skills = load(store)?;
         let prepared = prepare(root, scope, &skills, source, agents)?;
         Ok(PlacementPreview {
@@ -103,7 +103,7 @@ pub fn place_skill_with_in(
     agents: &[PlacementAgent],
     links: LinkMode,
 ) -> Result<PlacementReport, PlacementError> {
-    with_lock(store, true, || {
+    with_lock(store, Caller { root, scope }, true, || {
         place_locked(root, scope, store, source, agents, links)
     })
 }
@@ -282,7 +282,7 @@ pub fn unplace_skill_in(
     name: &str,
     agents: &[PlacementAgent],
 ) -> Result<PlacementReport, PlacementError> {
-    with_lock(store, true, || {
+    with_lock(store, Caller { root, scope }, true, || {
         unplace_locked(root, scope, store, name, agents)
     })
 }
@@ -337,7 +337,7 @@ pub fn switch_agents_in(
     add: &[PlacementAgent],
     drop: &[PlacementAgent],
 ) -> Result<PlacementReport, PlacementError> {
-    with_lock(store, true, || {
+    with_lock(store, Caller { root, scope }, true, || {
         switch_locked(root, scope, store, name, add, drop)
     })
 }
@@ -456,14 +456,19 @@ pub(super) fn remove_steps(
 }
 
 /// The skills MassOrca placed, as recorded, in every scope. Recovers an interrupted write first.
-pub fn managed_placements(store: &PlacementStore) -> Result<Vec<ManagedSkill>, PlacementError> {
-    with_lock(store, false, || load(store))
+pub fn managed_placements(
+    home: &Path,
+    store: &PlacementStore,
+) -> Result<Vec<ManagedSkill>, PlacementError> {
+    let global = PlacementScope::Global;
+    with_lock(store, Caller { root: home, scope: &global }, false, || load(store))
 }
 
 /// Recovers an interrupted placement write, if one was left (decision 0150). The service runs this at start, so no
 /// placement state is read before it.
-pub fn recover_placements(store: &PlacementStore) -> Result<(), PlacementError> {
-    with_lock(store, false, || Ok(()))
+pub fn recover_placements(home: &Path, store: &PlacementStore) -> Result<(), PlacementError> {
+    let global = PlacementScope::Global;
+    with_lock(store, Caller { root: home, scope: &global }, false, || Ok(()))
 }
 
 /// The checks and per-agent plan that placing `source` needs. Refusals come out here, before anything is written.

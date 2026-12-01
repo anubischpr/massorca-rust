@@ -15,7 +15,7 @@ use super::placement::{
 use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
 use super::placement_journal::{Journal, Operation, Transaction};
-use super::placement_lock::with_lock;
+use super::placement_lock::{Caller, with_lock};
 use super::placement_model::{LinkMode, PlacementReport, PlacementScope, PlacementStore};
 use super::placement_record::load;
 use super::placement_tree::{FolderDigest, is_plain_folder};
@@ -235,15 +235,23 @@ fn bundled_status_locked(
 
 /// The state of one bundled skill, from the placement record. Recovers an interrupted write first.
 pub fn bundled_status(
+    home: &Path,
     store: &PlacementStore,
     skill: &'static BundledSkill,
 ) -> Result<BundledStatus, PlacementError> {
-    with_lock(store, false, || bundled_status_locked(store, skill))
+    let global = PlacementScope::Global;
+    with_lock(store, Caller { root: home, scope: &global }, false, || {
+        bundled_status_locked(store, skill)
+    })
 }
 
 /// The state of every bundled skill, in registry order. Recovers an interrupted write first.
-pub fn bundled_statuses(store: &PlacementStore) -> Result<Vec<BundledStatus>, PlacementError> {
-    with_lock(store, false, || {
+pub fn bundled_statuses(
+    home: &Path,
+    store: &PlacementStore,
+) -> Result<Vec<BundledStatus>, PlacementError> {
+    let global = PlacementScope::Global;
+    with_lock(store, Caller { root: home, scope: &global }, false, || {
         bundled_skills()
             .iter()
             .map(|skill| bundled_status_locked(store, skill))
@@ -280,7 +288,8 @@ pub fn install_bundled(
     agents: &[PlacementAgent],
 ) -> Result<PlacementReport, PlacementError> {
     require_command_reference(staging)?;
-    with_lock(store, true, || {
+    let global = PlacementScope::Global;
+    with_lock(store, Caller { root: home, scope: &global }, true, || {
         let source = skill.write_source(staging)?;
         place_locked(
             home,
@@ -302,7 +311,10 @@ pub fn refresh_bundled(
     staging: &Path,
     skill: &'static BundledSkill,
 ) -> Result<PlacementReport, PlacementError> {
-    with_lock(store, true, || refresh_locked(home, store, staging, skill))
+    let global = PlacementScope::Global;
+    with_lock(store, Caller { root: home, scope: &global }, true, || {
+        refresh_locked(home, store, staging, skill)
+    })
 }
 
 /// `refresh_bundled` under the store's lock. Its removal and its placement are one journaled write: an interrupted one is

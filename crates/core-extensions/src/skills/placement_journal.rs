@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,9 +16,11 @@ use serde_json::Value;
 use super::bundled::{bundled_staging, find_bundled, refresh_locked};
 use super::placement::{
     Removal, agent_folder, canonical_path, remove_copy, remove_placement, unplace_locked,
+    valid_name,
 };
 use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
+use super::placement_lock::Caller;
 use super::placement_model::{ManagedSkill, PlacementScope, PlacementStore, Topology};
 use super::placement_record;
 use super::placement_tree::{is_link, is_plain_folder, staging_is_of};
@@ -167,11 +169,16 @@ impl<'a> Transaction<'a> {
     }
 }
 
-/// Recovers an interrupted write. Runs under the store's lock, before any placement state is read.
-pub(super) fn recover_locked(store: &PlacementStore) -> Result<(), PlacementError> {
+/// Recovers an interrupted write for the folder and scope `caller` works under. Runs under the store's lock, before any
+/// placement state is read. A journal for another folder or scope is refused, and nothing is removed.
+pub(super) fn recover_locked(
+    store: &PlacementStore,
+    caller: &Caller<'_>,
+) -> Result<(), PlacementError> {
     let Some(journal) = read(store)? else {
         return Ok(());
     };
+    check_caller(&journal, caller)?;
     if let Some(record) = &journal.committed {
         // Why: every change is final, so only the record is left to write.
         placement_record::save_value(store, record)?;
@@ -183,10 +190,10 @@ pub(super) fn recover_locked(store: &PlacementStore) -> Result<(), PlacementErro
             remove(store)
         }
         Operation::Unplace => {
-            let scope = scope_of(&journal);
             let agents = agents_of(&journal.removing)?;
             settle(
-                unplace_locked(&journal.root, &scope, store, &journal.name, &agents).map(drop),
+                unplace_locked(caller.root, caller.scope, store, &journal.name, &agents)
+                    .map(drop),
                 store,
             )
         }
@@ -199,11 +206,82 @@ pub(super) fn recover_locked(store: &PlacementStore) -> Result<(), PlacementErro
                 ))
             })?;
             settle(
-                refresh_locked(&journal.root, store, &bundled_staging(store), skill).map(drop),
+                refresh_locked(caller.root, store, &bundled_staging(store), skill).map(drop),
                 store,
             )
         }
     }
+}
+
+/// The refusal for a journal that does not check out. The message names no path (decision 0150 says how to resolve it).
+fn refused(why: &str) -> PlacementError {
+    PlacementError::InvalidRecord(format!(
+        "the placement journal {why}; decision 0150 says how to resolve it"
+    ))
+}
+
+/// Refuses a journal for another folder or scope than the call's: its paths would not be the call's to change.
+fn check_caller(journal: &Journal, caller: &Caller<'_>) -> Result<(), PlacementError> {
+    if journal.root.as_path() != caller.root || scope_of(journal) != *caller.scope {
+        return Err(refused("belongs to another folder or scope than this call"));
+    }
+    Ok(())
+}
+
+/// Whether `path` is absolute and made only of prefix, root and normal parts: no `..` and no `.`.
+fn is_plain_root(path: &Path) -> bool {
+    path.is_absolute()
+        && path.components().all(|part| {
+            matches!(
+                part,
+                Component::Prefix(_) | Component::RootDir | Component::Normal(_)
+            )
+        })
+}
+
+/// Whether `text` is a SHA-256 digest as the placement writes it: 64 lowercase hexadecimal digits.
+fn is_digest(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Refuses a journal whose names, paths or digests could not have come from this build's writes. Every path a recovery
+/// removes is built from the journal's name and root, so both are checked before anything else reads them.
+fn check(journal: &Journal) -> Result<(), PlacementError> {
+    if !valid_name(&journal.name) {
+        return Err(refused("names a skill that is not a plain skill name"));
+    }
+    if !is_plain_root(&journal.root) {
+        return Err(refused("names a folder that is not an absolute path without parent parts"));
+    }
+    if !is_digest(&journal.digest) {
+        return Err(refused("holds a digest that is not a SHA-256 digest"));
+    }
+    if journal.workspace.as_deref() == Some("") {
+        return Err(refused("names an empty workspace"));
+    }
+    for id in &journal.removing {
+        agent_of(id)?;
+    }
+    if let Some(placing) = &journal.placing {
+        for id in &placing.agents {
+            agent_of(id)?;
+        }
+        for (id, staging) in &placing.agent_staging {
+            agent_of(id)?;
+            if !staging_is_of(&journal.name, staging) {
+                return Err(refused("names a staging folder it could not have made"));
+            }
+        }
+        if let Some(staging) = &placing.canonical_staging {
+            if !staging_is_of(&journal.name, staging) {
+                return Err(refused("names a staging folder it could not have made"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A rerun that has nothing left to do ends the journal; any other failure keeps it for the next recovery.
@@ -322,6 +400,7 @@ fn read(store: &PlacementStore) -> Result<Option<Journal>, PlacementError> {
             journal.version
         )));
     }
+    check(&journal)?;
     Ok(Some(journal))
 }
 

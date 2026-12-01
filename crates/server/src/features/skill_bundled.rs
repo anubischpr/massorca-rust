@@ -48,8 +48,9 @@ async fn list(
     ctx: RequestCtx,
     _params: wire::SkillsBundledListParams,
 ) -> Result<wire::SkillsBundledListResult, ErrorBody> {
+    let home = ctx.state.skills.home()?;
     let store = record(&ctx);
-    let statuses = run(move || core::bundled_statuses(&store)).await?;
+    let statuses = run(move || core::bundled_statuses(&home, &store)).await?;
     Ok(wire::SkillsBundledListResult {
         skills: statuses.iter().map(bundled_to_wire).collect(),
     })

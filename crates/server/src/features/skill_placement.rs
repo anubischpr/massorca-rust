@@ -137,8 +137,9 @@ async fn managed(
     _params: wire::SkillsManagedParams,
 ) -> Result<wire::SkillsManagedResult, ErrorBody> {
     let show_paths = authorize(&ctx.principal, Permission::HostAdmin).is_ok();
+    let home = ctx.state.skills.home()?;
     let store = record(&ctx);
-    let skills = run(move || core::managed_placements(&store)).await?;
+    let skills = run(move || core::managed_placements(&home, &store)).await?;
     Ok(wire::SkillsManagedResult {
         skills: skills
             .iter()

@@ -441,7 +441,13 @@ impl Service {
         });
         // An interrupted skill placement is recovered before any placement state is read (decision 0150).
         let placements = PlacementStore::in_profile(profile.dir());
-        match tokio::task::spawn_blocking(move || recover_placements(&placements)).await {
+        let placement_home = discovery_options.home.clone();
+        let recovered = tokio::task::spawn_blocking(move || match placement_home {
+            Some(home) => recover_placements(&home, &placements),
+            None => Ok(()),
+        })
+        .await;
+        match recovered {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 tracing::warn!(%error, "an interrupted skill placement was not recovered")

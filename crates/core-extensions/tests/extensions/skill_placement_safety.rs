@@ -130,7 +130,7 @@ fn an_agent_row_pointing_at_an_unrelated_folder_is_kept_and_that_folder_is_untou
     );
     assert!(fx.home.join(".cursor/skills/release-notes").is_dir());
     assert!(fx.home.join(".agents/skills/release-notes").is_dir());
-    let left = managed_placements(&fx.store).expect("the record reads");
+    let left = managed_placements(&fx.home, &fx.store).expect("the record reads");
     assert_eq!(left.len(), 1, "the row stays recorded");
     assert_eq!(left[0].agents.len(), 1);
 }
