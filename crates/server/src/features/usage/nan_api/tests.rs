@@ -12,10 +12,10 @@ use massorca_core_agents::{Agents, built_ins};
 use massorca_protocol::methods::usage::{UsageSource, UsageState, WindowKind};
 use serde_json::{Value, json};
 
-use super::super::fake_endpoint::{Fake, reply};
+use super::super::fake_endpoint::{Captured, Fake, reply};
 use super::super::host::{self, Ctx, HostRead, gateway_lock};
 use super::super::{Outcome, Reading};
-use super::{BAD_COUNT, read};
+use super::{BAD_COUNT, key_names, read};
 
 const KEY: &str = "fake-nan-key-5d2a";
 
@@ -302,4 +302,57 @@ fn the_key_is_in_no_failure_text() {
         };
         assert!(!reason.contains(KEY), "{reason}");
     }
+}
+
+/// The debug line holds the shape of the answer only: counts and plain key names, never a value, a model name, an odd
+/// key name or the key.
+#[test]
+fn the_debug_line_holds_counts_and_plain_key_names_only() {
+    let _lock = gateway_lock();
+    const MARKER: &str = "zqxmarker";
+    let fake = fake_json(&json!({
+        "accountEmail": format!("{MARKER}-value@example.invalid"),
+        format!("odd-{MARKER} key"): 1,
+        "models": [
+            { "model": format!("{MARKER}-model"), "fullCap": 100, "tokensUsed": 10,
+              "planTier": format!("{MARKER}-tier"), "x".repeat(41): MARKER },
+            { "model": "fake-free", "requests": 3 },
+        ],
+    }));
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .finish();
+    let read = tracing::subscriber::with_default(subscriber, || read_from(&fake));
+    assert!(matches!(read, HostRead::Reading(_)), "{}", name(&read));
+    let logs = captured.text();
+    assert!(logs.contains("read the gateway's usage"), "{logs}");
+    assert!(
+        logs.contains("status=\"2xx\"") || logs.contains("status=2xx"),
+        "{logs}"
+    );
+    assert!(logs.contains("models=2"), "{logs}");
+    assert!(logs.contains("metered=1"), "{logs}");
+    assert!(logs.contains("accountEmail"), "{logs}");
+    assert!(logs.contains("planTier"), "{logs}");
+    assert!(logs.contains("requests"), "{logs}");
+    assert!(logs.contains("and 1 other keys"), "{logs}");
+    assert!(!logs.contains(MARKER), "{logs}");
+    assert!(!logs.contains("fake-free"), "no model name: {logs}");
+    assert!(!logs.contains(KEY), "{logs}");
+}
+
+#[test]
+fn at_most_twenty_key_names_are_named_and_the_rest_counted() {
+    let mut keys: std::collections::BTreeSet<String> =
+        (0..25).map(|index| format!("key_{index:02}")).collect();
+    keys.insert("odd key".to_owned());
+    keys.insert(String::new());
+    let text = key_names(&keys);
+    assert_eq!(text.matches("key_").count(), 20, "{text}");
+    assert!(text.ends_with(" and 7 other keys"), "{text}");
+    assert!(!text.contains("odd key"), "{text}");
+    assert_eq!(key_names(&Default::default()), "none");
 }

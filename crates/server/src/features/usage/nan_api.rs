@@ -15,8 +15,10 @@
 //! - Windows are sorted most used first. An answer with no metered entry is not an error: the row reads as not reported.
 //!
 //! A key the gateway refuses (HTTP 401 or 403) is [`HostRead::Refused`] with its fingerprint, and it is not sent again
-//! until it changes. The key is never in an error, a log line or the wire.
+//! until it changes. The key is never in an error, a log line or the wire. After each read one debug line gives its
+//! shape only: the status class, the counts, and the names of the keys the mapping did not use, never a value.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use massorca_core_agents::account_credential::Fingerprint;
@@ -41,12 +43,20 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const MONTH_MINUTES: u32 = 43_200;
 /// The reason of a metered entry whose token count is not a finite non-negative number.
 const BAD_COUNT: &str = "the gateway's usage answer has an unusable token count";
+/// The answer's keys the mapping reads.
+const TOP_KEYS: &[&str] = &["models", "periodEnd"];
+/// An entry's keys the mapping reads.
+const ENTRY_KEYS: &[&str] = &["model", "fullCap", "cap", "tokensUsed", "periodEnd"];
+/// How many unused key names the debug line names; the others are counted.
+const NAMED_KEYS: usize = 20;
+
 /// What the request inside the lend gave.
 enum Answer {
     Body(Vec<u8>),
-    /// The key is refused now, or it is the key already refused, which is not sent again.
-    Refused(Fingerprint),
-    Failed(&'static str),
+    /// The key is refused, and the HTTP status when it was sent; `None` for a key already refused, not sent again.
+    Refused(Fingerprint, Option<u16>),
+    /// A failure, and the HTTP status when there was one.
+    Failed(&'static str, Option<u16>),
 }
 
 /// Reads the gateway's quota with the key in `ctx`'s source. With no key, or in a build that may not reach the
@@ -61,28 +71,38 @@ pub(super) fn read(ctx: &Ctx) -> HostRead {
         .with_usual_key(KIND, &url, &ctx.keys, |checked, key| {
             let fingerprint = key.fingerprint();
             if ctx.refused == Some(fingerprint) {
-                return Answer::Refused(fingerprint);
+                return Answer::Refused(fingerprint, None);
             }
             match official::fetch(checked, &headers(key), TIMEOUT) {
                 Ok(Fetched::Body(body)) => Answer::Body(body),
-                Ok(Fetched::Status(401 | 403)) => Answer::Refused(fingerprint),
-                Ok(Fetched::Status(status)) => Answer::Failed(status_reason(status)),
-                Err(failure) => Answer::Failed(failure.reason()),
+                Ok(Fetched::Status(status @ (401 | 403))) => {
+                    Answer::Refused(fingerprint, Some(status))
+                }
+                Ok(Fetched::Status(status)) => Answer::Failed(status_reason(status), Some(status)),
+                Err(failure) => Answer::Failed(failure.reason(), None),
             }
         });
-    match lent {
-        Err(UsualKeyError::Missing { .. } | UsualKeyError::Refused(_)) => HostRead::NotConfigured,
-        Err(UsualKeyError::Endpoint(_) | UsualKeyError::Unsupported { .. }) => {
-            HostRead::Failed("the gateway's usage endpoint was refused")
+    let (read, status, shape) = match lent {
+        Err(UsualKeyError::Missing { .. } | UsualKeyError::Refused(_)) => {
+            return HostRead::NotConfigured;
         }
-        Ok(Answer::Refused(fingerprint)) => HostRead::Refused(fingerprint),
-        Ok(Answer::Failed(reason)) => HostRead::Failed(reason),
-        Ok(Answer::Body(body)) => match parse(&body) {
-            Ok(Some(reading)) => HostRead::Reading(reading),
-            Ok(None) => HostRead::NotConfigured,
-            Err(reason) => HostRead::Failed(reason),
-        },
-    }
+        Err(UsualKeyError::Endpoint(_) | UsualKeyError::Unsupported { .. }) => {
+            return HostRead::Failed("the gateway's usage endpoint was refused");
+        }
+        Ok(Answer::Refused(fingerprint, status)) => (HostRead::Refused(fingerprint), status, None),
+        Ok(Answer::Failed(reason, status)) => (HostRead::Failed(reason), status, None),
+        Ok(Answer::Body(body)) => {
+            let (mapped, shape) = parse(&body);
+            let read = match mapped {
+                Ok(Some(reading)) => HostRead::Reading(reading),
+                Ok(None) => HostRead::NotConfigured,
+                Err(reason) => HostRead::Failed(reason),
+            };
+            (read, Some(200), Some(shape))
+        }
+    };
+    log_shape(status, shape.as_ref());
+    read
 }
 
 /// `Authorization: Bearer <key>` in a zeroed buffer, and `Accept: application/json`.
@@ -105,20 +125,97 @@ fn status_reason(status: u16) -> &'static str {
     }
 }
 
-/// The reading of an answer (`None` when no entry is metered), or why it is not one.
-fn parse(body: &[u8]) -> Result<Option<Reading>, &'static str> {
-    let answer = official::object(body).map_err(|_| NOT_EXPECTED)?;
-    let models = answer
-        .get("models")
-        .and_then(Value::as_array)
-        .ok_or(NOT_EXPECTED)?;
+/// What the debug line says of an answer: its counts and the names of the keys the mapping did not use.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Shape {
+    models: usize,
+    metered: usize,
+    top_unused: BTreeSet<String>,
+    entry_unused: BTreeSet<String>,
+}
+
+/// One debug line with the shape of a read: never a value, a model name or a key name outside `[A-Za-z0-9_]{1,40}`.
+fn log_shape(status: Option<u16>, shape: Option<&Shape>) {
+    let class = status.map_or("none", |status| match status / 100 {
+        2 => "2xx",
+        3 => "3xx",
+        4 => "4xx",
+        5 => "5xx",
+        _ => "other",
+    });
+    let empty = Shape::default();
+    let shape = shape.unwrap_or(&empty);
+    tracing::debug!(
+        kind = KIND,
+        status = class,
+        models = shape.models,
+        metered = shape.metered,
+        unused_top_keys = %key_names(&shape.top_unused),
+        unused_entry_keys = %key_names(&shape.entry_unused),
+        "read the gateway's usage"
+    );
+}
+
+/// The key names a log line may hold: those matching `[A-Za-z0-9_]{1,40}`, at most [`NAMED_KEYS`], then how many
+/// others there were.
+fn key_names(keys: &BTreeSet<String>) -> String {
+    let plain = |key: &&String| {
+        (1..=40).contains(&key.len())
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    let named: Vec<&str> = keys
+        .iter()
+        .filter(plain)
+        .take(NAMED_KEYS)
+        .map(String::as_str)
+        .collect();
+    let others = keys.len() - named.len();
+    let mut text = if named.is_empty() {
+        "none".to_owned()
+    } else {
+        named.join(", ")
+    };
+    if others > 0 {
+        text.push_str(&format!(" and {others} other keys"));
+    }
+    text
+}
+
+/// The reading of an answer (`None` when no entry is metered), or why it is not one, with its shape.
+fn parse(body: &[u8]) -> (Result<Option<Reading>, &'static str>, Shape) {
+    let mut shape = Shape::default();
+    let answer = match official::object(body) {
+        Ok(answer) => answer,
+        Err(_) => return (Err(NOT_EXPECTED), shape),
+    };
+    shape.top_unused = unused(&answer, TOP_KEYS);
+    let Some(models) = answer.get("models").and_then(Value::as_array) else {
+        return (Err(NOT_EXPECTED), shape);
+    };
+    shape.models = models.len();
     let period_end = answer.get("periodEnd").and_then(reset_time);
     let mut windows = Vec::new();
+    let mut failed = None;
+    let mut unusable = 0;
     for entry in models.iter().filter_map(Value::as_object) {
-        windows.extend(window(entry, period_end)?);
+        shape.entry_unused.extend(unused(entry, ENTRY_KEYS));
+        match window(entry, period_end) {
+            Ok(Some(window)) => windows.push(window),
+            Ok(None) => {}
+            Err(reason) => {
+                unusable += 1;
+                failed = failed.or(Some(reason));
+            }
+        }
+    }
+    shape.metered = windows.len() + unusable;
+    if let Some(reason) = failed {
+        return (Err(reason), shape);
     }
     if windows.is_empty() {
-        return Ok(None);
+        return (Ok(None), shape);
     }
     // Most used first; a stable sort keeps the answer's order among equals.
     windows.sort_by(|a, b| {
@@ -126,11 +223,12 @@ fn parse(body: &[u8]) -> Result<Option<Reading>, &'static str> {
             .unwrap_or(0.0)
             .total_cmp(&a.used_percent.unwrap_or(0.0))
     });
-    Ok(Some(Reading {
+    let reading = Reading {
         source: UsageSource::OfficialApi,
         windows,
         ..Reading::default()
-    }))
+    };
+    (Ok(Some(reading)), shape)
 }
 
 /// One entry's window: `None` when it names no model or has no allowance; an error when it is metered and its token
@@ -172,6 +270,15 @@ fn positive(value: Option<&Value>) -> Option<f64> {
     value?
         .as_f64()
         .filter(|number| number.is_finite() && *number > 0.0)
+}
+
+/// The keys of `object` that are not in `used`.
+fn unused(object: &Map<String, Value>, used: &[&str]) -> BTreeSet<String> {
+    object
+        .keys()
+        .filter(|key| !used.contains(&key.as_str()))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
