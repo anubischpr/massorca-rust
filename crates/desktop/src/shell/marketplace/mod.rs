@@ -21,6 +21,9 @@ mod item;
 mod item_images;
 #[cfg(test)]
 mod item_images_tests;
+pub(in crate::shell) mod launch_settings;
+#[cfg(test)]
+mod launch_settings_tests;
 mod log_view;
 mod more_menu;
 mod package;
@@ -144,6 +147,8 @@ pub(super) struct MarketplaceFrame {
     apps: installed::YourApps,
     /// What each installed item's More menu offers.
     offers: BTreeMap<MarketplaceItemId, RowOffers>,
+    /// The launch settings of agent kinds, which the item page's settings part shows when a kind declares any.
+    launch: launch_settings::LaunchView,
     /// Whether the item page shows Update: a host program MassOrca installed, and the service offers updates.
     updatable: bool,
     shell: WeakEntity<Shell>,
@@ -184,6 +189,7 @@ pub(super) fn frame(
         skills,
         apps,
         offers,
+        launch: shell.marketplace_launch.view.clone(),
         updatable: match page {
             MarketplacePage::Item(id) => shell.updatable_program(id, cx).is_some(),
             _ => false,
