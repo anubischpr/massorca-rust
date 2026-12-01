@@ -617,7 +617,9 @@ impl StoreState {
             StoreUpdate::ProjectInitGitOffered(offered) => self.project_init_git = offered,
             StoreUpdate::UsageOffered(offered) => self.usage_offered = offered,
             StoreUpdate::UsageResync(list) => self.usage = Some(list),
-            StoreUpdate::UsageRefreshed(list) => self.usage = Some(list),
+            StoreUpdate::UsageRefreshed(list) => {
+                self.usage = crate::model::usage::merge_refreshed(self.usage.take(), list);
+            }
             StoreUpdate::ToolsResync(list) => self.tools = Some(list),
             StoreUpdate::GitSyncOffered(offered) => self.git_sync = offered,
             StoreUpdate::ProjectEditsOffered(offered) => self.project_edits = offered,

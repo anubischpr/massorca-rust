@@ -44,6 +44,25 @@ pub fn rings(
     }
 }
 
+/// Merges the readings a `usage.refresh` answered into the list held. The answer names only the rows its params selected, so
+/// each row replaces the held row of the same kind and account, or is added at the end, and every other row keeps its place
+/// (A104): a refresh of one account never removes another account's ring. With no list held, the answer is not a list of
+/// this computer, so nothing is kept until the next full list arrives.
+pub fn merge_refreshed(held: Option<UsageList>, answer: UsageList) -> Option<UsageList> {
+    let mut held = held?;
+    for row in answer.accounts {
+        let position = held
+            .accounts
+            .iter()
+            .position(|account| account.kind == row.kind && account.account == row.account);
+        match position {
+            Some(index) => held.accounts[index] = row,
+            None => held.accounts.push(row),
+        }
+    }
+    Some(held)
+}
+
 /// The ring's reading for an account: the percentage left of the window that draws the ring, token counts only, or not
 /// reported (A102, A106). A missing percent is unknown and never zero; an error keeps the last value only while the service
 /// keeps the windows (A103).
@@ -564,6 +583,28 @@ mod tests {
         assert_eq!(ring.status, UsageStatus::Unavailable);
         assert_eq!(ring.error, None, "an unknown state is never an error");
         assert_eq!(ring.read_text, "", "the footer shows no Checked line");
+    }
+
+    #[test]
+    fn a_refresh_answer_merges_by_kind_and_account_so_host_rows_of_two_kinds_stay_apart() {
+        let held = UsageList::on(vec![
+            account("antigravity", HOST_ACCOUNT, UsageState::UpdateRequired),
+            account("gentle-shell", HOST_ACCOUNT, UsageState::Pending),
+        ]);
+        let answer = UsageList::on(vec![account("gentle-shell", HOST_ACCOUNT, UsageState::Ok)]);
+        let merged = merge_refreshed(Some(held), answer).expect("the list is held");
+        let rows: Vec<(&str, UsageState)> = merged
+            .accounts
+            .iter()
+            .map(|account| (account.kind.as_str(), account.state))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("antigravity", UsageState::UpdateRequired),
+                ("gentle-shell", UsageState::Ok)
+            ]
+        );
     }
 
     #[test]
