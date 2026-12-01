@@ -398,6 +398,8 @@ pub const EXTENSION_UNSAFE_PATH: &str = "extension.unsafe_path";
 pub const EXTENSION_UNSAFE_ENTRY: &str = "extension.unsafe_entry";
 pub const EXTENSION_LIMIT_EXCEEDED: &str = "extension.limit_exceeded";
 pub const EXTENSION_MISSING_FILE: &str = "extension.missing_file";
+/// The package needs a newer MassOrca than this host (`requires.massorca`); clients show its message.
+pub const EXTENSION_MIN_HOST_NOT_MET: &str = "extension.min_host_not_met";
 /// The source is not `catalogue:<id>`, `dir:<path>` or `file:<path>`.
 pub const EXTENSION_INVALID_SOURCE: &str = "extension.invalid_source";
 /// No catalogue entry has that id.
