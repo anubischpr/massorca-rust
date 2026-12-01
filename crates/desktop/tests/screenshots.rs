@@ -121,6 +121,8 @@ enum FixtureState {
     Extra,
     TokenOnly,
     AllTokenOnly,
+    RefreshingKept,
+    RefreshingDropped,
 }
 
 impl Data {
@@ -416,6 +418,18 @@ fn fixture_account(state: FixtureState) -> AccountUsage {
                 weekly(41.0, 3 * DAY_MS),
             ];
         }
+        FixtureState::RefreshingKept => {
+            account.state = UsageState::Refreshing;
+            account.windows = vec![
+                session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
+                weekly(41.0, 3 * DAY_MS),
+            ];
+            account.windows_read_at_ms = Some(FIXTURE_NOW_MS - 12 * MINUTE_MS);
+        }
+        FixtureState::RefreshingDropped => {
+            account.state = UsageState::Refreshing;
+            account.windows_read_at_ms = None;
+        }
         FixtureState::Unavailable => account.state = UsageState::Unknown,
         FixtureState::NotReported => {
             account.state = UsageState::NoData;
@@ -625,6 +639,18 @@ const USAGE_FIXTURE_SHOTS: &[Shot] = &[
         name: "usage-popover-all-token-only",
         width: WIDTH,
         data: Data::UsageFixture(FixtureState::AllTokenOnly),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-refreshing-kept",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::RefreshingKept),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-refreshing-dropped",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::RefreshingDropped),
         reach: usage_popover,
     },
     Shot {

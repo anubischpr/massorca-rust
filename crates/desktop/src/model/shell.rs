@@ -136,6 +136,9 @@ pub enum UsageStatus {
     SignedOut,
     /// The last read failed (A103). `last` is the percentage left of the windows the service still keeps, when it keeps any.
     Failed { last: Option<u8> },
+    /// The sign-in is refreshing by the agent's own CLI (A114). `last` is the percentage left of the windows the service
+    /// still keeps, when it keeps any: the ring keeps its arc and the popover its bars.
+    Refreshing { last: Option<u8> },
     /// The service does not report usage (`usage/1`), so it needs a newer MassOrca.
     NeedsNewerService,
 }
@@ -151,6 +154,7 @@ impl UsageStatus {
             Self::Unavailable => Some("Usage unavailable".into()),
             Self::SignedOut => Some("Signed out".into()),
             Self::Failed { .. } => Some("Usage could not be read".into()),
+            Self::Refreshing { .. } => Some("Refreshing sign-in".into()),
             Self::NeedsNewerService => Some("Usage unavailable".into()),
         }
     }
@@ -521,6 +525,12 @@ mod tests {
         assert_eq!(
             UsageStatus::NeedsNewerService.headline().as_deref(),
             Some("Usage unavailable")
+        );
+        assert_eq!(
+            UsageStatus::Refreshing { last: Some(38) }
+                .headline()
+                .as_deref(),
+            Some("Refreshing sign-in")
         );
     }
 }

@@ -12,6 +12,7 @@ use massorca_ui::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
 use massorca_ui::components::button::ButtonSize;
 use massorca_ui::components::icon_button::IconButton;
 use massorca_ui::components::popover::{Popover, PopoverPlacement, PopoverVariant, PopoverWidth};
+use massorca_ui::components::progress::Spinner;
 use massorca_ui::components::skeleton::{LineWidth, Skeleton};
 use massorca_ui::components::tooltip::TooltipTrigger;
 use massorca_ui::components::usage_ring::{
@@ -42,6 +43,8 @@ const RING_TOP_INSET: f32 = (SIZE_RAIL_BUTTON - SIZE_USAGE_RING) / 2.0;
 const REFRESH_LABEL: &str = "Refresh usage";
 /// The footer's reading while a refresh runs over a shown reading (A104).
 const CHECKING_LABEL: &str = "Checking…";
+/// The refresh button's tooltip while the agent's CLI refreshes the sign-in: the button is disabled (A114).
+const SIGN_IN_REFRESHING_LABEL: &str = "Refreshing sign-in";
 /// The note under a list whose windows all count tokens only: their limits were not reported (A106).
 const TOKENS_ONLY_NOTE: &str = "Limits were not reported, so only token counts show.";
 
@@ -288,6 +291,14 @@ fn status_body(
             blocks.push(error_row(true, theme).into_any_element());
             blocks
         }
+        UsageStatus::Refreshing { .. } if usage.windows.is_empty() => {
+            vec![refreshing_row(false, theme)]
+        }
+        UsageStatus::Refreshing { .. } => {
+            let mut blocks = windows_section(usage, position, palette, theme);
+            blocks.push(refreshing_row(true, theme));
+            blocks
+        }
         UsageStatus::Percent(_) | UsageStatus::TokensOnly => {
             windows_section(usage, position, palette, theme)
         }
@@ -458,7 +469,8 @@ fn checked_text(status: UsageStatus, read_text: &str) -> Option<String> {
         UsageStatus::Percent(_)
         | UsageStatus::TokensOnly
         | UsageStatus::NotReported
-        | UsageStatus::Failed { .. } => read_text,
+        | UsageStatus::Failed { .. }
+        | UsageStatus::Refreshing { .. } => read_text,
         UsageStatus::Loading
         | UsageStatus::Unavailable
         | UsageStatus::NeedsNewerService
@@ -567,6 +579,36 @@ fn error_row(showing_last: bool, theme: &Theme) -> impl IntoElement {
         .child(div().flex_1().min_w_0().child(error_text(showing_last)))
 }
 
+/// The refreshing row's words: the last value is kept under them, or it is gone (A114).
+fn refreshing_text(showing_last: bool) -> &'static str {
+    if showing_last {
+        "Refreshing sign-in. Showing the last value."
+    } else {
+        "Refreshing sign-in."
+    }
+}
+
+/// The refreshing row (A114): a 12 px spinner arc and the words, in `body-sm` `text.secondary`.
+fn refreshing_row(showing_last: bool, theme: &Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(SPACE_1))
+        .text_style(TYPE_BODY_SM)
+        .text_color(theme.palette.text.secondary)
+        .child(
+            Spinner::new()
+                .size(IconSize::XSmall)
+                .color(theme.palette.text.secondary),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(refreshing_text(showing_last)),
+        )
+}
+
 /// The footer (A102, A104): the age of the reading and the refresh button at the start, and the link at the trailing edge.
 /// The link can take focus, and Tab out of it closes the popover.
 fn popover_footer(
@@ -647,6 +689,11 @@ fn refresh_button(
     let params = usage.refresh_params();
     let state = refresh_button_state(params.as_ref(), usage.status, refreshing);
     let busy = state == RefreshButtonState::Busy;
+    let disabled = state != RefreshButtonState::Enabled;
+    let tooltip = match state {
+        RefreshButtonState::SignInRefreshing => SIGN_IN_REFRESHING_LABEL,
+        RefreshButtonState::Enabled | RefreshButtonState::Busy => REFRESH_LABEL,
+    };
     let shell = shell.clone();
     let button = IconButton::new(
         SharedString::from(format!("usage-refresh-{position}")),
@@ -656,14 +703,14 @@ fn refresh_button(
     .size(ButtonSize::Compact)
     .focus_handle(focus.clone())
     .loading(busy)
-    .disabled(busy)
+    .disabled(disabled)
     .on_click(move |_, cx| {
         let params = params.clone();
         let _ = shell.update(cx, |shell, cx| shell.refresh_usage(params, cx));
     });
     TooltipTrigger::new(
         SharedString::from(format!("usage-refresh-tip-{position}")),
-        REFRESH_LABEL,
+        tooltip,
         button,
     )
 }
@@ -678,6 +725,8 @@ fn refresh_busy(status: UsageStatus, refreshing: bool) -> bool {
 enum RefreshButtonState {
     Enabled,
     Busy,
+    /// A sign-in the agent's CLI is refreshing: disabled with its normal icon, not the loading state (A114).
+    SignInRefreshing,
 }
 
 /// A ring refreshes only the account it reads, so a ring that names none is busy: a refresh never reads every account of a kind.
@@ -686,6 +735,9 @@ fn refresh_button_state(
     status: UsageStatus,
     refreshing: bool,
 ) -> RefreshButtonState {
+    if !refreshing && matches!(status, UsageStatus::Refreshing { .. }) {
+        return RefreshButtonState::SignInRefreshing;
+    }
     let names_account = params.is_some_and(|params| params.account.is_some());
     if names_account && !refresh_busy(status, refreshing) {
         RefreshButtonState::Enabled
@@ -754,6 +806,9 @@ fn usage_reading(status: UsageStatus) -> UsageReading {
         UsageStatus::Unavailable | UsageStatus::NeedsNewerService => UsageReading::Unavailable,
         UsageStatus::SignedOut => UsageReading::SignedOut,
         UsageStatus::Failed { last } => UsageReading::Failed {
+            last: last.map(f32::from),
+        },
+        UsageStatus::Refreshing { last } => UsageReading::Refreshing {
             last: last.map(f32::from),
         },
     }
@@ -926,6 +981,57 @@ mod tests {
         assert_eq!(
             tokens_block_name(&weekly),
             "Weekly window 297k tokens, limit not reported"
+        );
+    }
+
+    #[test]
+    fn the_refresh_button_is_disabled_with_its_normal_icon_while_the_sign_in_refreshes() {
+        let account = UsageParams {
+            kind: Some("claude".into()),
+            account: Some("a-1".into()),
+        };
+        let refreshing = UsageStatus::Refreshing { last: Some(38) };
+        assert_eq!(
+            refresh_button_state(Some(&account), refreshing, false),
+            RefreshButtonState::SignInRefreshing
+        );
+        assert_eq!(
+            refresh_button_state(Some(&account), refreshing, true),
+            RefreshButtonState::Busy,
+            "a refresh the person started shows the loading state"
+        );
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_reads_its_row_with_or_without_the_last_value() {
+        assert_eq!(
+            refreshing_text(true),
+            "Refreshing sign-in. Showing the last value."
+        );
+        assert_eq!(refreshing_text(false), "Refreshing sign-in.");
+    }
+
+    #[test]
+    fn the_checked_line_of_a_refreshing_sign_in_shows_only_while_values_are_kept() {
+        assert_eq!(
+            checked_text(UsageStatus::Refreshing { last: Some(38) }, "12 min ago"),
+            Some("Checked 12 min ago".into())
+        );
+        assert_eq!(
+            checked_text(UsageStatus::Refreshing { last: None }, ""),
+            None
+        );
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_is_drawn_with_the_last_value_it_keeps() {
+        assert_eq!(
+            usage_reading(UsageStatus::Refreshing { last: Some(38) }),
+            UsageReading::Refreshing { last: Some(38.0) }
+        );
+        assert_eq!(
+            usage_reading(UsageStatus::Refreshing { last: None }),
+            UsageReading::Refreshing { last: None }
         );
     }
 }

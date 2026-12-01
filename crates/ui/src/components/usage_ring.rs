@@ -142,6 +142,9 @@ pub enum UsageReading {
     SignedOut,
     /// The reading failed: the last percentage left keeps its arc while the service keeps it (A103), with a danger dot.
     Failed { last: Option<f32> },
+    /// The sign-in is refreshing (A114): the last percentage left keeps its arc in the colour it was read with, with its
+    /// warning or limit dot, and no danger dot. Nothing kept draws the track only.
+    Refreshing { last: Option<f32> },
 }
 
 /// The accessible name and tooltip (UsageRing.md copy), such as "Claude usage 62 percent,
@@ -173,6 +176,11 @@ pub fn usage_name(
             whole_percent(last)
         ),
         UsageReading::Failed { last: None } => "Usage could not be read".to_owned(),
+        UsageReading::Refreshing { last: Some(last) } => format!(
+            "{agent} usage {} percent left, refreshing sign-in",
+            whole_percent(last)
+        ),
+        UsageReading::Refreshing { last: None } => format!("{agent} refreshing sign-in"),
     }
 }
 
@@ -200,9 +208,9 @@ pub fn arc_for(
     spin_start: f32,
 ) -> Option<UsageArc> {
     match reading {
-        UsageReading::Percent(left) | UsageReading::Failed { last: Some(left) } => {
-            percent_arc(left, dimmed, slot, palette)
-        }
+        UsageReading::Percent(left)
+        | UsageReading::Failed { last: Some(left) }
+        | UsageReading::Refreshing { last: Some(left) } => percent_arc(left, dimmed, slot, palette),
         UsageReading::Loading => Some(UsageArc {
             start: spin_start,
             sweep: LOADING_SWEEP,
@@ -212,7 +220,8 @@ pub fn arc_for(
         | UsageReading::TokensOnly
         | UsageReading::Unavailable
         | UsageReading::SignedOut
-        | UsageReading::Failed { last: None } => None,
+        | UsageReading::Failed { last: None }
+        | UsageReading::Refreshing { last: None } => None,
     }
 }
 
@@ -252,17 +261,20 @@ pub fn corner_dot(reading: UsageReading, dimmed: bool) -> Option<CornerDot> {
         return None;
     }
     match reading {
-        UsageReading::Percent(left) => match usage_level(left) {
-            UsageLevel::Normal => None,
-            UsageLevel::Warn => Some(CornerDot::Warn),
-            UsageLevel::Limit => Some(CornerDot::Limit),
-        },
+        UsageReading::Percent(left) | UsageReading::Refreshing { last: Some(left) } => {
+            match usage_level(left) {
+                UsageLevel::Normal => None,
+                UsageLevel::Warn => Some(CornerDot::Warn),
+                UsageLevel::Limit => Some(CornerDot::Limit),
+            }
+        }
         UsageReading::Failed { .. } => Some(CornerDot::Danger),
         UsageReading::Loading
         | UsageReading::NotReported
         | UsageReading::TokensOnly
         | UsageReading::Unavailable
-        | UsageReading::SignedOut => None,
+        | UsageReading::SignedOut
+        | UsageReading::Refreshing { last: None } => None,
     }
 }
 
@@ -684,6 +696,7 @@ mod tests {
             UsageReading::TokensOnly,
             UsageReading::SignedOut,
             UsageReading::Failed { last: None },
+            UsageReading::Refreshing { last: None },
         ] {
             assert_eq!(
                 arc_for(reading, false, slot, &palette, 0.0),
@@ -725,6 +738,92 @@ mod tests {
         let (left, top) = dot_origin();
         assert_close(left, 21.0);
         assert_close(top, 5.0);
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_names_its_last_value_until_the_value_is_dropped() {
+        assert_eq!(
+            usage_name(
+                "Claude",
+                UsageReading::Refreshing { last: Some(38.0) },
+                None,
+                None
+            ),
+            "Claude usage 38 percent left, refreshing sign-in"
+        );
+        assert_eq!(
+            usage_name(
+                "Claude",
+                UsageReading::Refreshing { last: None },
+                None,
+                None
+            ),
+            "Claude refreshing sign-in"
+        );
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_keeps_its_last_arc_in_the_colour_it_was_read_with() {
+        let palette = Palette::DARK;
+        let slot = UsageSlot::default();
+        let kept = arc_for(
+            UsageReading::Refreshing { last: Some(38.0) },
+            false,
+            slot,
+            &palette,
+            0.0,
+        )
+        .expect("the last value keeps its arc");
+        assert_close(kept.sweep, 136.8);
+        assert_eq!(kept.color, slot.color(&palette));
+        let warn = arc_for(
+            UsageReading::Refreshing { last: Some(15.0) },
+            false,
+            slot,
+            &palette,
+            0.0,
+        )
+        .expect("a warning value keeps its arc");
+        assert_eq!(warn.color, palette.usage.ring_warn);
+        let limit = arc_for(
+            UsageReading::Refreshing { last: Some(3.0) },
+            false,
+            slot,
+            &palette,
+            0.0,
+        )
+        .expect("a limit value keeps its arc");
+        assert_eq!(limit.color, palette.usage.ring_limit);
+        assert_eq!(
+            arc_for(
+                UsageReading::Refreshing { last: None },
+                false,
+                slot,
+                &palette,
+                0.0
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_shows_the_dot_of_its_last_value_and_never_a_danger_dot() {
+        assert_eq!(
+            corner_dot(UsageReading::Refreshing { last: Some(38.0) }, false),
+            None
+        );
+        assert_eq!(
+            corner_dot(UsageReading::Refreshing { last: Some(15.0) }, false),
+            Some(CornerDot::Warn)
+        );
+        assert_eq!(
+            corner_dot(UsageReading::Refreshing { last: Some(3.0) }, false),
+            Some(CornerDot::Limit)
+        );
+        assert_eq!(
+            corner_dot(UsageReading::Refreshing { last: None }, false),
+            None
+        );
     }
 
     #[test]

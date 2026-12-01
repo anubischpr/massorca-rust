@@ -57,10 +57,11 @@ pub fn status_of(account: &AccountUsage) -> UsageStatus {
         },
         // A signed-out account is never read, so it shows as signed out, not as unavailable.
         UsageState::SignedOut => UsageStatus::SignedOut,
-        // Drawn as an older client would until the refreshing look (A114) and an update state land in the desktop.
-        UsageState::Refreshing | UsageState::UpdateRequired | UsageState::Unknown => {
-            UsageStatus::Unavailable
-        }
+        UsageState::Refreshing => UsageStatus::Refreshing {
+            last: ring_window(account).and_then(window_left),
+        },
+        // Drawn as an older client would until the update state (A118) lands; an unknown state is never an error.
+        UsageState::UpdateRequired | UsageState::Unknown => UsageStatus::Unavailable,
     }
 }
 
@@ -480,6 +481,27 @@ mod tests {
         assert_eq!(status_of(&unknown), UsageStatus::Unavailable);
         let signed_out = account("claude", "a-4", UsageState::SignedOut);
         assert_eq!(status_of(&signed_out), UsageStatus::SignedOut);
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_keeps_its_last_value_only_while_the_service_keeps_the_windows() {
+        let mut claude = account("claude", "a-1", UsageState::Refreshing);
+        claude.windows = vec![session(Some(62.0), None)];
+        claude.windows_read_at_ms = Some(NOW - HOUR);
+        let kept = &rings(true, true, Some(&UsageList::on(vec![claude.clone()])), NOW)[0];
+        assert_eq!(kept.status, UsageStatus::Refreshing { last: Some(38) });
+        assert_eq!(
+            kept.read_text, "1 h ago",
+            "the footer shows the age of the last good read"
+        );
+        claude.windows.clear();
+        claude.windows_read_at_ms = None;
+        let dropped = &rings(true, true, Some(&UsageList::on(vec![claude])), NOW)[0];
+        assert_eq!(dropped.status, UsageStatus::Refreshing { last: None });
+        assert_eq!(
+            dropped.read_text, "",
+            "no Checked line once the values are dropped"
+        );
     }
 
     #[test]
