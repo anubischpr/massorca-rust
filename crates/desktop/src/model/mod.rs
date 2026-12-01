@@ -46,6 +46,8 @@ pub mod service_view;
 pub mod session_delete;
 pub mod session_ended;
 pub mod session_menu;
+pub mod session_tooltip;
+pub mod sessions_tab;
 pub mod setting_rows;
 pub mod settings;
 pub mod settings_sections;
