@@ -171,6 +171,20 @@ fn a_missing_repository_is_remote_not_found_and_leaves_nothing() {
 }
 
 #[test]
+fn a_failed_clone_into_an_existing_empty_folder_keeps_the_folder_empty() {
+    let origin = Origin::new();
+    let dest = origin.dest("kept-after-failure");
+    std::fs::create_dir_all(&dest).expect("create empty dest");
+
+    git()
+        .clone_repository(text(&origin.dest("no-such.git")), &dest, CLONE_TIMEOUT)
+        .expect_err("no such repository");
+
+    assert!(dest.is_dir());
+    assert_eq!(std::fs::read_dir(&dest).expect("read").count(), 0);
+}
+
+#[test]
 fn a_timed_out_clone_removes_only_a_folder_it_created() {
     let origin = Origin::new();
     let created = origin.dest("timed-out");
@@ -182,13 +196,19 @@ fn a_timed_out_clone_removes_only_a_folder_it_created() {
         let error = git()
             .clone_repository(text(&origin.bare), dest, short)
             .expect_err("a one-millisecond clone times out");
-        assert!(
-            matches!(error, RemoteError::Git(GitError::Timeout { .. })),
-            "{error:?}"
-        );
+        let RemoteError::Refused { code, message } = error else {
+            panic!("a stopped clone is a refusal, got {error:?}");
+        };
+        assert_eq!(code, codes::GIT_REMOTE_UNREACHABLE);
+        assert!(message.contains("ten-minute limit"), "{message}");
     }
     assert!(!created.exists(), "the folder the clone created is removed");
     assert!(kept.is_dir(), "a folder that existed before stays");
+    assert_eq!(
+        std::fs::read_dir(&kept).expect("read").count(),
+        0,
+        "what the stopped clone wrote is removed"
+    );
     assert!(
         origin.bare.join("HEAD").is_file(),
         "the origin is untouched"
