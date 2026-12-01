@@ -7,6 +7,7 @@ mod access_token;
 pub mod account_check;
 pub mod account_credential;
 pub mod accounts;
+pub mod antigravity_identity;
 pub mod antigravity_usage;
 mod attachments;
 pub mod catalog;
