@@ -33,6 +33,7 @@ const STATES: &[(&str, UsageReading)] = &[
     ("error-last-kept", UsageReading::Failed { last: Some(38.0) }),
     ("signed-out", UsageReading::SignedOut),
     ("unavailable", UsageReading::Unavailable),
+    ("key-refused", UsageReading::KeyRefused),
 ];
 
 /// A window that shows one ring on the canvas colour, as the rail paints it.

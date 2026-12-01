@@ -142,6 +142,13 @@ pub enum UsageReading {
     SignedOut,
     /// The reading failed: the last percentage left keeps its arc while the service keeps it (A103), with a danger dot.
     Failed { last: Option<f32> },
+    /// The sign-in is refreshing (A114): the last percentage left keeps its arc in the colour it was read with, with its
+    /// warning or limit dot, and no danger dot. Nothing kept draws the track only.
+    Refreshing { last: Option<f32> },
+    /// The agent is too old to report usage: track only, with no dot. The name says to update the agent (A118).
+    UpdateRequired,
+    /// The gateway refused the API key the host reads with (A116): track only, with no dot.
+    KeyRefused,
 }
 
 /// The accessible name and tooltip (UsageRing.md copy), such as "Claude usage 62 percent,
@@ -173,6 +180,26 @@ pub fn usage_name(
             whole_percent(last)
         ),
         UsageReading::Failed { last: None } => "Usage could not be read".to_owned(),
+        UsageReading::Refreshing { last: Some(last) } => format!(
+            "{agent} usage {} percent left, refreshing sign-in",
+            whole_percent(last)
+        ),
+        UsageReading::Refreshing { last: None } => format!("{agent} refreshing sign-in"),
+        UsageReading::UpdateRequired => format!("{agent} usage: update {agent} to read usage"),
+        UsageReading::KeyRefused => format!("{agent} usage: key refused"),
+    }
+}
+
+/// The name of a Gentle Shell ring, which names the headline model it reads: "Gentle Shell usage, GLM-4.6: 18 percent left,
+/// resets December 1" (A116).
+pub fn gateway_usage_name(agent: &str, model: &str, percent: f32, reset: Option<&str>) -> String {
+    let name = format!(
+        "{agent} usage, {model}: {} percent left",
+        whole_percent(percent)
+    );
+    match reset {
+        Some(reset) => format!("{name}, {reset}"),
+        None => name,
     }
 }
 
@@ -200,9 +227,9 @@ pub fn arc_for(
     spin_start: f32,
 ) -> Option<UsageArc> {
     match reading {
-        UsageReading::Percent(left) | UsageReading::Failed { last: Some(left) } => {
-            percent_arc(left, dimmed, slot, palette)
-        }
+        UsageReading::Percent(left)
+        | UsageReading::Failed { last: Some(left) }
+        | UsageReading::Refreshing { last: Some(left) } => percent_arc(left, dimmed, slot, palette),
         UsageReading::Loading => Some(UsageArc {
             start: spin_start,
             sweep: LOADING_SWEEP,
@@ -212,7 +239,10 @@ pub fn arc_for(
         | UsageReading::TokensOnly
         | UsageReading::Unavailable
         | UsageReading::SignedOut
-        | UsageReading::Failed { last: None } => None,
+        | UsageReading::Failed { last: None }
+        | UsageReading::Refreshing { last: None }
+        | UsageReading::UpdateRequired
+        | UsageReading::KeyRefused => None,
     }
 }
 
@@ -252,17 +282,22 @@ pub fn corner_dot(reading: UsageReading, dimmed: bool) -> Option<CornerDot> {
         return None;
     }
     match reading {
-        UsageReading::Percent(left) => match usage_level(left) {
-            UsageLevel::Normal => None,
-            UsageLevel::Warn => Some(CornerDot::Warn),
-            UsageLevel::Limit => Some(CornerDot::Limit),
-        },
+        UsageReading::Percent(left) | UsageReading::Refreshing { last: Some(left) } => {
+            match usage_level(left) {
+                UsageLevel::Normal => None,
+                UsageLevel::Warn => Some(CornerDot::Warn),
+                UsageLevel::Limit => Some(CornerDot::Limit),
+            }
+        }
         UsageReading::Failed { .. } => Some(CornerDot::Danger),
         UsageReading::Loading
         | UsageReading::NotReported
         | UsageReading::TokensOnly
         | UsageReading::Unavailable
-        | UsageReading::SignedOut => None,
+        | UsageReading::SignedOut
+        | UsageReading::Refreshing { last: None }
+        | UsageReading::UpdateRequired
+        | UsageReading::KeyRefused => None,
     }
 }
 
@@ -321,6 +356,8 @@ pub struct UsageRing {
     resets_in: Option<SharedString>,
     host_age: Option<SharedString>,
     tokens: Option<SharedString>,
+    headline_model: Option<SharedString>,
+    headline_reset: Option<SharedString>,
 }
 
 impl UsageRing {
@@ -332,6 +369,8 @@ impl UsageRing {
             resets_in: None,
             host_age: None,
             tokens: None,
+            headline_model: None,
+            headline_reset: None,
         }
     }
 
@@ -358,6 +397,17 @@ impl UsageRing {
         self.tokens = Some(tokens.into());
         self
     }
+
+    /// Sets the headline model a Gentle Shell ring reads, and when its window resets (A116).
+    pub fn headline(
+        mut self,
+        model: impl Into<SharedString>,
+        reset: Option<impl Into<SharedString>>,
+    ) -> Self {
+        self.headline_model = Some(model.into());
+        self.headline_reset = reset.map(|reset| reset.into());
+        self
+    }
 }
 
 impl RenderOnce for UsageRing {
@@ -371,17 +421,29 @@ impl RenderOnce for UsageRing {
         let spin_start = if loading { spin_angle_now() } else { 0.0 };
         let arc = arc_for(self.reading, dimmed, self.slot, &palette, spin_start);
         let track = Hsla::from(palette.usage.ring_track);
-        let name = SharedString::from(match (self.reading, self.tokens.as_deref()) {
-            (UsageReading::TokensOnly, Some(tokens)) => {
-                tokens_only_name(self.agent.label(), tokens)
-            }
-            _ => usage_name(
-                self.agent.label(),
+        let name = SharedString::from(
+            match (
                 self.reading,
-                self.resets_in.as_deref(),
-                self.host_age.as_deref(),
-            ),
-        });
+                self.tokens.as_deref(),
+                self.headline_model.as_deref(),
+            ) {
+                (UsageReading::TokensOnly, Some(tokens), _) => {
+                    tokens_only_name(self.agent.label(), tokens)
+                }
+                (UsageReading::Percent(percent), _, Some(model)) => gateway_usage_name(
+                    self.agent.label(),
+                    model,
+                    percent,
+                    self.headline_reset.as_deref(),
+                ),
+                _ => usage_name(
+                    self.agent.label(),
+                    self.reading,
+                    self.resets_in.as_deref(),
+                    self.host_age.as_deref(),
+                ),
+            },
+        );
         let value = match self.reading {
             UsageReading::Percent(percent) => Some(f64::from(clamp_percent(percent))),
             _ => None,
@@ -684,6 +746,7 @@ mod tests {
             UsageReading::TokensOnly,
             UsageReading::SignedOut,
             UsageReading::Failed { last: None },
+            UsageReading::Refreshing { last: None },
         ] {
             assert_eq!(
                 arc_for(reading, false, slot, &palette, 0.0),
@@ -725,6 +788,142 @@ mod tests {
         let (left, top) = dot_origin();
         assert_close(left, 21.0);
         assert_close(top, 5.0);
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_names_its_last_value_until_the_value_is_dropped() {
+        assert_eq!(
+            usage_name(
+                "Claude",
+                UsageReading::Refreshing { last: Some(38.0) },
+                None,
+                None
+            ),
+            "Claude usage 38 percent left, refreshing sign-in"
+        );
+        assert_eq!(
+            usage_name(
+                "Claude",
+                UsageReading::Refreshing { last: None },
+                None,
+                None
+            ),
+            "Claude refreshing sign-in"
+        );
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_keeps_its_last_arc_in_the_colour_it_was_read_with() {
+        let palette = Palette::DARK;
+        let slot = UsageSlot::default();
+        let kept = arc_for(
+            UsageReading::Refreshing { last: Some(38.0) },
+            false,
+            slot,
+            &palette,
+            0.0,
+        )
+        .expect("the last value keeps its arc");
+        assert_close(kept.sweep, 136.8);
+        assert_eq!(kept.color, slot.color(&palette));
+        let warn = arc_for(
+            UsageReading::Refreshing { last: Some(15.0) },
+            false,
+            slot,
+            &palette,
+            0.0,
+        )
+        .expect("a warning value keeps its arc");
+        assert_eq!(warn.color, palette.usage.ring_warn);
+        let limit = arc_for(
+            UsageReading::Refreshing { last: Some(3.0) },
+            false,
+            slot,
+            &palette,
+            0.0,
+        )
+        .expect("a limit value keeps its arc");
+        assert_eq!(limit.color, palette.usage.ring_limit);
+        assert_eq!(
+            arc_for(
+                UsageReading::Refreshing { last: None },
+                false,
+                slot,
+                &palette,
+                0.0
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_shows_the_dot_of_its_last_value_and_never_a_danger_dot() {
+        assert_eq!(
+            corner_dot(UsageReading::Refreshing { last: Some(38.0) }, false),
+            None
+        );
+        assert_eq!(
+            corner_dot(UsageReading::Refreshing { last: Some(15.0) }, false),
+            Some(CornerDot::Warn)
+        );
+        assert_eq!(
+            corner_dot(UsageReading::Refreshing { last: Some(3.0) }, false),
+            Some(CornerDot::Limit)
+        );
+        assert_eq!(
+            corner_dot(UsageReading::Refreshing { last: None }, false),
+            None
+        );
+    }
+
+    #[test]
+    fn an_agent_that_cannot_report_usage_is_named_for_its_update_and_draws_only_the_track() {
+        assert_eq!(
+            usage_name("Antigravity", UsageReading::UpdateRequired, None, None),
+            "Antigravity usage: update Antigravity to read usage"
+        );
+        assert_eq!(
+            arc_for(
+                UsageReading::UpdateRequired,
+                false,
+                UsageSlot::default(),
+                &Palette::DARK,
+                0.0
+            ),
+            None
+        );
+        assert_eq!(corner_dot(UsageReading::UpdateRequired, false), None);
+    }
+
+    #[test]
+    fn gateway_ring_name_carries_the_headline_model_and_its_reset() {
+        assert_eq!(
+            gateway_usage_name("Gentle Shell", "GLM-4.6", 18.0, Some("resets December 1")),
+            "Gentle Shell usage, GLM-4.6: 18 percent left, resets December 1"
+        );
+        assert_eq!(
+            gateway_usage_name("Gentle Shell", "GLM-4.6", 0.0, None),
+            "Gentle Shell usage, GLM-4.6: 0 percent left"
+        );
+    }
+
+    #[test]
+    fn gateway_key_refused_is_track_only_and_named_for_the_key() {
+        assert_eq!(
+            usage_name("Gentle Shell", UsageReading::KeyRefused, None, None),
+            "Gentle Shell usage: key refused"
+        );
+        assert_eq!(
+            arc_for(
+                UsageReading::KeyRefused,
+                false,
+                UsageSlot::default(),
+                &Palette::DARK,
+                0.0
+            ),
+            None
+        );
+        assert_eq!(corner_dot(UsageReading::KeyRefused, false), None);
     }
 
     #[test]

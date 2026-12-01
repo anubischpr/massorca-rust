@@ -12,11 +12,12 @@ use massorca_ui::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
 use massorca_ui::components::button::ButtonSize;
 use massorca_ui::components::icon_button::IconButton;
 use massorca_ui::components::popover::{Popover, PopoverPlacement, PopoverVariant, PopoverWidth};
+use massorca_ui::components::progress::Spinner;
 use massorca_ui::components::skeleton::{LineWidth, Skeleton};
 use massorca_ui::components::tooltip::TooltipTrigger;
 use massorca_ui::components::usage_ring::{
-    UsageReading, UsageRing, UsageSlot, arc_color, tokens_only_name, usage_bar, usage_level,
-    usage_name,
+    UsageReading, UsageRing, UsageSlot, arc_color, gateway_usage_name, tokens_only_name, usage_bar,
+    usage_level, usage_name,
 };
 use massorca_ui::icon::{Icon, IconSize};
 use massorca_ui::style::FocusRing;
@@ -42,6 +43,8 @@ const RING_TOP_INSET: f32 = (SIZE_RAIL_BUTTON - SIZE_USAGE_RING) / 2.0;
 const REFRESH_LABEL: &str = "Refresh usage";
 /// The footer's reading while a refresh runs over a shown reading (A104).
 const CHECKING_LABEL: &str = "Checking…";
+/// The refresh button's tooltip while the agent's CLI refreshes the sign-in: the button is disabled (A114).
+const SIGN_IN_REFRESHING_LABEL: &str = "Refreshing sign-in";
 /// The note under a list whose windows all count tokens only: their limits were not reported (A106).
 const TOKENS_ONLY_NOTE: &str = "Limits were not reported, so only token counts show.";
 
@@ -89,13 +92,23 @@ pub(super) fn usage_ring(
     let kind = super::rail::agent_kind(usage.agent);
     let reading = usage_reading(usage.status);
     let resets = (!usage.resets_in.is_empty()).then_some(usage.resets_in.as_str());
-    let name = match (reading, usage.ring_tokens.as_deref()) {
-        (UsageReading::TokensOnly, Some(tokens)) => tokens_only_name(kind.label(), tokens),
+    let name = match (
+        reading,
+        usage.ring_tokens.as_deref(),
+        usage.ring_model.as_deref(),
+    ) {
+        (UsageReading::TokensOnly, Some(tokens), _) => tokens_only_name(kind.label(), tokens),
+        (UsageReading::Percent(percent), _, Some(model)) => {
+            gateway_usage_name(kind.label(), model, percent, usage.ring_reset.as_deref())
+        }
         _ => usage_name(kind.label(), reading, resets, None),
     };
     let mut ring = UsageRing::new(kind, reading);
     if let Some(tokens) = usage.ring_tokens.as_deref() {
         ring = ring.tokens(tokens.to_owned());
+    }
+    if let Some(model) = usage.ring_model.as_deref() {
+        ring = ring.headline(model.to_owned(), usage.ring_reset.clone());
     }
     if let Some(resets) = resets {
         ring = ring.resets_in(resets.to_owned());
@@ -234,7 +247,12 @@ fn usage_popover_body(
         .flex()
         .flex_col()
         .gap(px(SPACE_3))
-        .child(popover_header(kind, usage.plan.as_deref(), theme))
+        .child(popover_header(
+            kind,
+            usage.plan.as_deref(),
+            usage.is_host_row(),
+            theme,
+        ))
         .children(status_body(usage, position, kind, &palette, theme))
         .children(extras_section(usage, &palette, theme));
     // Signed out hides the refresh (A104).
@@ -244,7 +262,7 @@ fn usage_popover_body(
     body.child(popover_footer(
         footer_reading(checked, refreshing),
         refresh,
-        usage.status == UsageStatus::SignedOut,
+        footer_link_label(usage.status),
         position,
         link,
         shell,
@@ -270,6 +288,13 @@ fn status_body(
             );
             vec![usage_text(text, theme).into_any_element()]
         }
+        UsageStatus::UpdateRequired => {
+            vec![usage_text(update_required_text(kind.label()), theme).into_any_element()]
+        }
+        UsageStatus::KeyRefused => {
+            let text = "The gateway refused the API key, so usage can't be read.".to_owned();
+            vec![usage_text(text, theme).into_any_element()]
+        }
         UsageStatus::Unavailable | UsageStatus::NeedsNewerService => {
             vec![usage_text("Usage unavailable".to_owned(), theme).into_any_element()]
         }
@@ -286,6 +311,14 @@ fn status_body(
         UsageStatus::Failed { .. } => {
             let mut blocks = windows_section(usage, position, palette, theme);
             blocks.push(error_row(true, theme).into_any_element());
+            blocks
+        }
+        UsageStatus::Refreshing { .. } if usage.windows.is_empty() => {
+            vec![refreshing_row(false, theme).into_any_element()]
+        }
+        UsageStatus::Refreshing { .. } => {
+            let mut blocks = windows_section(usage, position, palette, theme);
+            blocks.push(refreshing_row(true, theme).into_any_element());
             blocks
         }
         UsageStatus::Percent(_) | UsageStatus::TokensOnly => {
@@ -458,7 +491,10 @@ fn checked_text(status: UsageStatus, read_text: &str) -> Option<String> {
         UsageStatus::Percent(_)
         | UsageStatus::TokensOnly
         | UsageStatus::NotReported
-        | UsageStatus::Failed { .. } => read_text,
+        | UsageStatus::Failed { .. }
+        | UsageStatus::Refreshing { .. }
+        | UsageStatus::UpdateRequired
+        | UsageStatus::KeyRefused => read_text,
         UsageStatus::Loading
         | UsageStatus::Unavailable
         | UsageStatus::NeedsNewerService
@@ -524,9 +560,24 @@ fn loading_blocks() -> AnyElement {
         .into_any_element()
 }
 
-/// The header, one row of 20 px: the agent's mark at 16 px, the title "{agent} usage" and, when the provider reports one, the
-/// plan at the trailing edge (A102).
-fn popover_header(kind: AgentKind, plan: Option<&str>, theme: &Theme) -> impl IntoElement {
+/// The popover's title (A102): "{agent} usage", with "on This computer" after it for a host-level row (A116, A120). Keyed on
+/// the reserved account id, so every kind gets the same title.
+fn usage_title(label: &str, host_row: bool) -> String {
+    if host_row {
+        format!("{label} usage on This computer")
+    } else {
+        format!("{label} usage")
+    }
+}
+
+/// The header, one row of 20 px: the agent's mark at 16 px, the title, and, when the provider reports one, the plan at the
+/// trailing edge (A102).
+fn popover_header(
+    kind: AgentKind,
+    plan: Option<&str>,
+    host_row: bool,
+    theme: &Theme,
+) -> impl IntoElement {
     div()
         .h(px(20.))
         .flex()
@@ -540,7 +591,7 @@ fn popover_header(kind: AgentKind, plan: Option<&str>, theme: &Theme) -> impl In
                 .truncate()
                 .text_style(TYPE_BODY_STRONG)
                 .text_color(theme.palette.text.primary)
-                .child(format!("{} usage", kind.label())),
+                .child(usage_title(kind.label(), host_row)),
         )
         .children(plan.map(|plan| {
             div()
@@ -567,23 +618,62 @@ fn error_row(showing_last: bool, theme: &Theme) -> impl IntoElement {
         .child(div().flex_1().min_w_0().child(error_text(showing_last)))
 }
 
+/// The update-required copy (A118): this version of the agent cannot report usage, so the person updates the agent.
+fn update_required_text(agent: &str) -> String {
+    format!("This version of {agent} can't report usage. Update {agent} to read it.")
+}
+
+/// The refreshing row's words: the last value is kept under them, or it is gone (A114).
+fn refreshing_text(showing_last: bool) -> &'static str {
+    if showing_last {
+        "Refreshing sign-in. Showing the last value."
+    } else {
+        "Refreshing sign-in."
+    }
+}
+
+/// The refreshing row (A114): a 12 px spinner arc and the words, in `body-sm` `text.secondary`.
+fn refreshing_row(showing_last: bool, theme: &Theme) -> impl IntoElement {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(SPACE_1))
+        .text_style(TYPE_BODY_SM)
+        .text_color(theme.palette.text.secondary)
+        .child(
+            Spinner::new()
+                .size(IconSize::XSmall)
+                .color(theme.palette.text.secondary),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(refreshing_text(showing_last)),
+        )
+}
+
+/// The footer link: the accounts when the sign-in is gone, else the usage page (A116). Both open Settings at Agents, where
+/// the accounts are: no usage page exists yet (D-AC-06).
+fn footer_link_label(status: UsageStatus) -> &'static str {
+    if status == UsageStatus::SignedOut {
+        "Open accounts"
+    } else {
+        "Open usage page"
+    }
+}
+
 /// The footer (A102, A104): the age of the reading and the refresh button at the start, and the link at the trailing edge.
 /// The link can take focus, and Tab out of it closes the popover.
 fn popover_footer(
     reading: Option<String>,
     refresh: Option<impl IntoElement>,
-    signed_out: bool,
+    link_label: &'static str,
     position: usize,
     link: &FocusHandle,
     shell: &WeakEntity<Shell>,
     theme: &Theme,
 ) -> impl IntoElement {
-    // Signed out sends the person to the accounts page instead of the usage page (A102).
-    let link_label = if signed_out {
-        "Open accounts"
-    } else {
-        "Open usage page"
-    };
     let leave = shell.clone();
     let accounts = shell.clone();
     let link_focus = link.clone().tab_stop(true);
@@ -626,12 +716,10 @@ fn popover_footer(
                     }
                 })
                 .on_click(move |_, _, cx| {
-                    if signed_out {
-                        let _ = accounts.update(cx, |shell, cx| {
-                            shell.model.close_usage_popover();
-                            shell.open_settings(SettingsSection::Agents, cx);
-                        });
-                    }
+                    let _ = accounts.update(cx, |shell, cx| {
+                        shell.model.close_usage_popover();
+                        shell.open_settings(SettingsSection::Agents, cx);
+                    });
                 })
                 .child(link_label),
         )
@@ -649,6 +737,11 @@ fn refresh_button(
     let params = usage.refresh_params();
     let state = refresh_button_state(params.as_ref(), usage.status, refreshing);
     let busy = state == RefreshButtonState::Busy;
+    let disabled = state != RefreshButtonState::Enabled;
+    let tooltip = match state {
+        RefreshButtonState::SignInRefreshing => SIGN_IN_REFRESHING_LABEL,
+        RefreshButtonState::Enabled | RefreshButtonState::Busy => REFRESH_LABEL,
+    };
     let shell = shell.clone();
     let button = IconButton::new(
         SharedString::from(format!("usage-refresh-{position}")),
@@ -658,14 +751,14 @@ fn refresh_button(
     .size(ButtonSize::Compact)
     .focus_handle(focus.clone())
     .loading(busy)
-    .disabled(busy)
+    .disabled(disabled)
     .on_click(move |_, cx| {
         let params = params.clone();
         let _ = shell.update(cx, |shell, cx| shell.refresh_usage(params, cx));
     });
     TooltipTrigger::new(
         SharedString::from(format!("usage-refresh-tip-{position}")),
-        REFRESH_LABEL,
+        tooltip,
         button,
     )
 }
@@ -680,6 +773,8 @@ fn refresh_busy(status: UsageStatus, refreshing: bool) -> bool {
 enum RefreshButtonState {
     Enabled,
     Busy,
+    /// A sign-in the agent's CLI is refreshing: disabled with its normal icon, not the loading state (A114).
+    SignInRefreshing,
 }
 
 /// A ring refreshes only the account it reads, so a ring that names none is busy: a refresh never reads every account of a kind.
@@ -688,6 +783,9 @@ fn refresh_button_state(
     status: UsageStatus,
     refreshing: bool,
 ) -> RefreshButtonState {
+    if !refreshing && matches!(status, UsageStatus::Refreshing { .. }) {
+        return RefreshButtonState::SignInRefreshing;
+    }
     let names_account = params.is_some_and(|params| params.account.is_some());
     if names_account && !refresh_busy(status, refreshing) {
         RefreshButtonState::Enabled
@@ -754,8 +852,13 @@ fn usage_reading(status: UsageStatus) -> UsageReading {
         UsageStatus::Loading => UsageReading::Loading,
         UsageStatus::NotReported => UsageReading::NotReported,
         UsageStatus::Unavailable | UsageStatus::NeedsNewerService => UsageReading::Unavailable,
+        UsageStatus::KeyRefused => UsageReading::KeyRefused,
         UsageStatus::SignedOut => UsageReading::SignedOut,
         UsageStatus::Failed { last } => UsageReading::Failed {
+            last: last.map(f32::from),
+        },
+        UsageStatus::UpdateRequired => UsageReading::UpdateRequired,
+        UsageStatus::Refreshing { last } => UsageReading::Refreshing {
             last: last.map(f32::from),
         },
     }
@@ -930,4 +1033,130 @@ mod tests {
             "Weekly window 297k tokens, limit not reported"
         );
     }
+
+    #[test]
+    fn the_refresh_button_is_disabled_with_its_normal_icon_while_the_sign_in_refreshes() {
+        let account = UsageParams {
+            kind: Some("claude".into()),
+            account: Some("a-1".into()),
+        };
+        let refreshing = UsageStatus::Refreshing { last: Some(38) };
+        assert_eq!(
+            refresh_button_state(Some(&account), refreshing, false),
+            RefreshButtonState::SignInRefreshing
+        );
+        assert_eq!(
+            refresh_button_state(Some(&account), refreshing, true),
+            RefreshButtonState::Busy,
+            "a refresh the person started shows the loading state"
+        );
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_reads_its_row_with_or_without_the_last_value() {
+        assert_eq!(
+            refreshing_text(true),
+            "Refreshing sign-in. Showing the last value."
+        );
+        assert_eq!(refreshing_text(false), "Refreshing sign-in.");
+    }
+
+    #[test]
+    fn the_checked_line_of_a_refreshing_sign_in_shows_only_while_values_are_kept() {
+        assert_eq!(
+            checked_text(UsageStatus::Refreshing { last: Some(38) }, "12 min ago"),
+            Some("Checked 12 min ago".into())
+        );
+        assert_eq!(
+            checked_text(UsageStatus::Refreshing { last: None }, ""),
+            None
+        );
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_is_drawn_with_the_last_value_it_keeps() {
+        assert_eq!(
+            usage_reading(UsageStatus::Refreshing { last: Some(38) }),
+            UsageReading::Refreshing { last: Some(38.0) }
+        );
+        assert_eq!(
+            usage_reading(UsageStatus::Refreshing { last: None }),
+            UsageReading::Refreshing { last: None }
+        );
+    }
+
+    #[test]
+    fn an_agent_too_old_to_report_usage_says_to_update_it_and_shows_when_it_was_checked() {
+        assert_eq!(
+            update_required_text("Antigravity"),
+            "This version of Antigravity can't report usage. Update Antigravity to read it."
+        );
+        assert_eq!(
+            checked_text(UsageStatus::UpdateRequired, "1 min ago"),
+            Some("Checked 1 min ago".into())
+        );
+    }
+
+    #[test]
+    fn a_host_row_of_any_kind_is_titled_on_this_computer_and_draws_its_own_mark() {
+        use crate::model::usage::rings;
+        use massorca_protocol::methods::usage::{
+            AccountUsage, HOST_ACCOUNT, UsageList, UsageState, UsageWindow, WindowKind,
+        };
+        let mut gentle = AccountUsage::pending("gentle-shell", HOST_ACCOUNT, "");
+        gentle.state = UsageState::Ok;
+        gentle.windows = vec![UsageWindow {
+            name: Some("GLM-4.6".into()),
+            used_percent: Some(82.0),
+            ..UsageWindow::new(WindowKind::Monthly)
+        }];
+        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), 1_000_000)[0];
+        let kind = super::super::rail::agent_kind(ring.agent);
+        assert_eq!(
+            usage_title(kind.label(), ring.is_host_row()),
+            "Gentle Shell usage on This computer"
+        );
+        assert!(
+            matches!(kind, AgentKind::GentleShell),
+            "the host row draws the agent's own mark"
+        );
+        assert!(kind.asset().is_some(), "Gentle Shell has its own asset");
+        assert_eq!(usage_title("Claude", false), "Claude usage");
+    }
+
+    #[test]
+    fn gateway_refused_key_reads_as_its_own_state_with_a_checked_line() {
+        assert_eq!(
+            usage_reading(UsageStatus::KeyRefused),
+            UsageReading::KeyRefused
+        );
+        assert_eq!(
+            checked_text(UsageStatus::KeyRefused, "1 min ago"),
+            Some("Checked 1 min ago".to_owned())
+        );
+    }
+
+    #[test]
+    fn gateway_refused_key_keeps_the_usage_page_link() {
+        assert_eq!(
+            footer_link_label(UsageStatus::KeyRefused),
+            "Open usage page"
+        );
+        assert_eq!(footer_link_label(UsageStatus::SignedOut), "Open accounts");
+    }
+
+    #[test]
+    fn gateway_refused_key_keeps_the_host_row_refresh_enabled() {
+        let host = UsageParams {
+            kind: Some("gentle-shell".into()),
+            account: Some(massorca_protocol::methods::usage::HOST_ACCOUNT.into()),
+        };
+        assert_eq!(
+            refresh_button_state(Some(&host), UsageStatus::KeyRefused, false),
+            RefreshButtonState::Enabled
+        );
+    }
 }
+
+#[cfg(test)]
+mod link_tests;
