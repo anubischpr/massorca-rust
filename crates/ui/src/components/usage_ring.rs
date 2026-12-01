@@ -190,6 +190,19 @@ pub fn usage_name(
     }
 }
 
+/// The name of a Gentle Shell ring, which names the headline model it reads: "Gentle Shell usage, GLM-4.6: 18 percent left,
+/// resets December 1" (A116).
+pub fn gateway_usage_name(agent: &str, model: &str, percent: f32, reset: Option<&str>) -> String {
+    let name = format!(
+        "{agent} usage, {model}: {} percent left",
+        whole_percent(percent)
+    );
+    match reset {
+        Some(reset) => format!("{name}, {reset}"),
+        None => name,
+    }
+}
+
 /// The name of a tokens-only ring: its counts stand in for the limit, which is not reported (A106).
 pub fn tokens_only_name(agent: &str, tokens: &str) -> String {
     format!("{agent} usage: {tokens}, limit not reported")
@@ -343,6 +356,8 @@ pub struct UsageRing {
     resets_in: Option<SharedString>,
     host_age: Option<SharedString>,
     tokens: Option<SharedString>,
+    headline_model: Option<SharedString>,
+    headline_reset: Option<SharedString>,
 }
 
 impl UsageRing {
@@ -354,6 +369,8 @@ impl UsageRing {
             resets_in: None,
             host_age: None,
             tokens: None,
+            headline_model: None,
+            headline_reset: None,
         }
     }
 
@@ -380,6 +397,17 @@ impl UsageRing {
         self.tokens = Some(tokens.into());
         self
     }
+
+    /// Sets the headline model a Gentle Shell ring reads, and when its window resets (A116).
+    pub fn headline(
+        mut self,
+        model: impl Into<SharedString>,
+        reset: Option<impl Into<SharedString>>,
+    ) -> Self {
+        self.headline_model = Some(model.into());
+        self.headline_reset = reset.map(|reset| reset.into());
+        self
+    }
 }
 
 impl RenderOnce for UsageRing {
@@ -393,17 +421,29 @@ impl RenderOnce for UsageRing {
         let spin_start = if loading { spin_angle_now() } else { 0.0 };
         let arc = arc_for(self.reading, dimmed, self.slot, &palette, spin_start);
         let track = Hsla::from(palette.usage.ring_track);
-        let name = SharedString::from(match (self.reading, self.tokens.as_deref()) {
-            (UsageReading::TokensOnly, Some(tokens)) => {
-                tokens_only_name(self.agent.label(), tokens)
-            }
-            _ => usage_name(
-                self.agent.label(),
+        let name = SharedString::from(
+            match (
                 self.reading,
-                self.resets_in.as_deref(),
-                self.host_age.as_deref(),
-            ),
-        });
+                self.tokens.as_deref(),
+                self.headline_model.as_deref(),
+            ) {
+                (UsageReading::TokensOnly, Some(tokens), _) => {
+                    tokens_only_name(self.agent.label(), tokens)
+                }
+                (UsageReading::Percent(percent), _, Some(model)) => gateway_usage_name(
+                    self.agent.label(),
+                    model,
+                    percent,
+                    self.headline_reset.as_deref(),
+                ),
+                _ => usage_name(
+                    self.agent.label(),
+                    self.reading,
+                    self.resets_in.as_deref(),
+                    self.host_age.as_deref(),
+                ),
+            },
+        );
         let value = match self.reading {
             UsageReading::Percent(percent) => Some(f64::from(clamp_percent(percent))),
             _ => None,
@@ -853,6 +893,18 @@ mod tests {
             None
         );
         assert_eq!(corner_dot(UsageReading::UpdateRequired, false), None);
+    }
+
+    #[test]
+    fn gateway_ring_name_carries_the_headline_model_and_its_reset() {
+        assert_eq!(
+            gateway_usage_name("Gentle Shell", "GLM-4.6", 18.0, Some("resets December 1")),
+            "Gentle Shell usage, GLM-4.6: 18 percent left, resets December 1"
+        );
+        assert_eq!(
+            gateway_usage_name("Gentle Shell", "GLM-4.6", 0.0, None),
+            "Gentle Shell usage, GLM-4.6: 0 percent left"
+        );
     }
 
     #[test]

@@ -16,8 +16,8 @@ use massorca_ui::components::progress::Spinner;
 use massorca_ui::components::skeleton::{LineWidth, Skeleton};
 use massorca_ui::components::tooltip::TooltipTrigger;
 use massorca_ui::components::usage_ring::{
-    UsageReading, UsageRing, UsageSlot, arc_color, tokens_only_name, usage_bar, usage_level,
-    usage_name,
+    UsageReading, UsageRing, UsageSlot, arc_color, gateway_usage_name, tokens_only_name, usage_bar,
+    usage_level, usage_name,
 };
 use massorca_ui::icon::{Icon, IconSize};
 use massorca_ui::style::FocusRing;
@@ -92,13 +92,23 @@ pub(super) fn usage_ring(
     let kind = super::rail::agent_kind(usage.agent);
     let reading = usage_reading(usage.status);
     let resets = (!usage.resets_in.is_empty()).then_some(usage.resets_in.as_str());
-    let name = match (reading, usage.ring_tokens.as_deref()) {
-        (UsageReading::TokensOnly, Some(tokens)) => tokens_only_name(kind.label(), tokens),
+    let name = match (
+        reading,
+        usage.ring_tokens.as_deref(),
+        usage.ring_model.as_deref(),
+    ) {
+        (UsageReading::TokensOnly, Some(tokens), _) => tokens_only_name(kind.label(), tokens),
+        (UsageReading::Percent(percent), _, Some(model)) => {
+            gateway_usage_name(kind.label(), model, percent, usage.ring_reset.as_deref())
+        }
         _ => usage_name(kind.label(), reading, resets, None),
     };
     let mut ring = UsageRing::new(kind, reading);
     if let Some(tokens) = usage.ring_tokens.as_deref() {
         ring = ring.tokens(tokens.to_owned());
+    }
+    if let Some(model) = usage.ring_model.as_deref() {
+        ring = ring.headline(model.to_owned(), usage.ring_reset.clone());
     }
     if let Some(resets) = resets {
         ring = ring.resets_in(resets.to_owned());
@@ -252,7 +262,7 @@ fn usage_popover_body(
     body.child(popover_footer(
         footer_reading(checked, refreshing),
         refresh,
-        usage.status == UsageStatus::SignedOut,
+        footer_link_label(usage.status),
         position,
         link,
         shell,
@@ -643,23 +653,27 @@ fn refreshing_row(showing_last: bool, theme: &Theme) -> impl IntoElement {
         )
 }
 
+/// The footer link: the accounts when the sign-in is gone, else the usage page (A116). Both open Settings at Agents, where
+/// the accounts are: no usage page exists yet (D-AC-06).
+fn footer_link_label(status: UsageStatus) -> &'static str {
+    if status == UsageStatus::SignedOut {
+        "Open accounts"
+    } else {
+        "Open usage page"
+    }
+}
+
 /// The footer (A102, A104): the age of the reading and the refresh button at the start, and the link at the trailing edge.
 /// The link can take focus, and Tab out of it closes the popover.
 fn popover_footer(
     reading: Option<String>,
     refresh: Option<impl IntoElement>,
-    signed_out: bool,
+    link_label: &'static str,
     position: usize,
     link: &FocusHandle,
     shell: &WeakEntity<Shell>,
     theme: &Theme,
 ) -> impl IntoElement {
-    // Both links open Settings at Agents, where the accounts are: no usage page exists yet (D-AC-06).
-    let link_label = if signed_out {
-        "Open accounts"
-    } else {
-        "Open usage page"
-    };
     let leave = shell.clone();
     let accounts = shell.clone();
     let link_focus = link.clone().tab_stop(true);
@@ -1120,6 +1134,15 @@ mod tests {
             checked_text(UsageStatus::KeyRefused, "1 min ago"),
             Some("Checked 1 min ago".to_owned())
         );
+    }
+
+    #[test]
+    fn gateway_refused_key_keeps_the_usage_page_link() {
+        assert_eq!(
+            footer_link_label(UsageStatus::KeyRefused),
+            "Open usage page"
+        );
+        assert_eq!(footer_link_label(UsageStatus::SignedOut), "Open accounts");
     }
 
     #[test]

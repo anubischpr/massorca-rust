@@ -39,7 +39,8 @@ pub fn rings(
             .accounts
             .iter()
             .enumerate()
-            .map(|(index, account)| ring(account, index, now_ms))
+            .map(|(index, account)| ring(&listed_account(account), index, now_ms))
+            .filter(|ring| !draws_no_ring(ring))
             .collect(),
     }
 }
@@ -295,6 +296,13 @@ fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
     ring.reset_credits = account.reset_credits_available;
     ring.extra = account.extra_usage.as_ref().and_then(extra_of);
     ring.ring_tokens = ring_token_counts(account);
+    if let Some(window) = ring_window(account).filter(|window| window.name.is_some()) {
+        ring.ring_model = window.name.clone();
+        ring.ring_reset = window
+            .resets_at_ms
+            .filter(|at| *at > now_ms)
+            .map(|at| ring_reset_phrase(window.window, at, now_ms));
+    }
     ring.read_text = read_at(account)
         .map(|at| ago_text(now_ms - at))
         .unwrap_or_default();
@@ -303,6 +311,36 @@ fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
         .clone()
         .filter(|_| account.state == UsageState::Error);
     ring
+}
+
+/// The account as the rail lists it: a Gentle Shell model with no allowance is neither listed nor counted (A116).
+fn listed_account(account: &AccountUsage) -> AccountUsage {
+    let mut listed = account.clone();
+    if matches!(agent_of_kind(&account.kind), Agent::GentleShell) {
+        listed
+            .windows
+            .retain(|window| window.used_percent.is_some());
+    }
+    listed
+}
+
+/// Gentle Shell draws no ring when it has nothing to read: no key, or no model with an allowance (A116).
+fn draws_no_ring(ring: &UsageModel) -> bool {
+    matches!(ring.agent, Agent::GentleShell) && ring.status == UsageStatus::NotReported
+}
+
+/// When a Gentle Shell ring's window resets, as its name says it: "resets December 1" when a monthly window is more than
+/// six days away, else "resets in 3 days" (A116).
+fn ring_reset_phrase(kind: WindowKind, at: i64, now_ms: i64) -> String {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    if kind == WindowKind::Monthly
+        && at - now_ms > 6 * DAY_MS
+        && let Ok(when) = jiff::Timestamp::from_millisecond(at)
+    {
+        let local = when.to_zoned_datetime(jiff::tz::TimeZone::system());
+        return format!("resets {} {}", local.strftime("%B"), local.day());
+    }
+    format!("resets in {}", span_text(at - now_ms))
 }
 
 /// When the shown values were read (A103): the windows' own read time, or a fresh reading's fetch time. A kept error never
@@ -535,6 +573,64 @@ mod tests {
         assert_eq!(status_of(&unknown), UsageStatus::Unavailable);
         let signed_out = account("claude", "a-4", UsageState::SignedOut);
         assert_eq!(status_of(&signed_out), UsageStatus::SignedOut);
+    }
+
+    #[test]
+    fn gateway_ring_names_its_headline_model_and_when_it_resets() {
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        gentle.windows = vec![UsageWindow {
+            resets_at_ms: Some(NOW + 9 * DAY_MS),
+            ..gateway_monthly("GLM-4.6", 82.0)
+        }];
+        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), NOW)[0];
+        let when = jiff::Timestamp::from_millisecond(NOW + 9 * DAY_MS).expect("a valid time");
+        let local = when.to_zoned_datetime(jiff::tz::TimeZone::system());
+        assert_eq!(ring.ring_model.as_deref(), Some("GLM-4.6"));
+        assert_eq!(
+            ring.ring_reset,
+            Some(format!("resets {} {}", local.strftime("%B"), local.day()))
+        );
+    }
+
+    #[test]
+    fn gateway_ring_reset_within_six_days_reads_in_days() {
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        gentle.windows = vec![UsageWindow {
+            resets_at_ms: Some(NOW + 3 * DAY_MS),
+            ..gateway_monthly("GLM-4.6", 82.0)
+        }];
+        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), NOW)[0];
+        assert_eq!(ring.ring_reset.as_deref(), Some("resets in 3 days"));
+    }
+
+    #[test]
+    fn gateway_model_with_no_allowance_is_neither_listed_nor_counted() {
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        gentle.windows = vec![
+            gateway_monthly("GLM-4.6", 82.0),
+            UsageWindow {
+                name: Some("Idle".into()),
+                ..UsageWindow::new(WindowKind::Monthly)
+            },
+        ];
+        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), NOW)[0];
+        let titles: Vec<String> = ring.windows.iter().map(|line| line.title.clone()).collect();
+        assert_eq!(titles, ["Monthly, GLM-4.6"]);
+    }
+
+    #[test]
+    fn gateway_without_a_key_or_a_metered_model_draws_no_ring() {
+        let no_key = account("gentle-shell", HOST_ACCOUNT, UsageState::NoData);
+        assert!(rings(true, true, Some(&UsageList::on(vec![no_key])), NOW).is_empty());
+        let mut idle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        idle.windows = vec![UsageWindow {
+            name: Some("Idle".into()),
+            ..UsageWindow::new(WindowKind::Monthly)
+        }];
+        assert!(rings(true, true, Some(&UsageList::on(vec![idle])), NOW).is_empty());
+        let claude = account("claude", "a-1", UsageState::NoData);
+        let claude_rings = rings(true, true, Some(&UsageList::on(vec![claude])), NOW);
+        assert_eq!(claude_rings[0].status, UsageStatus::NotReported);
     }
 
     fn gateway_monthly(name: &str, used: f64) -> UsageWindow {

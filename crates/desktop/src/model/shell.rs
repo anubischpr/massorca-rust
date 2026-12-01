@@ -193,6 +193,10 @@ pub struct UsageModel {
     pub read_text: String,
     /// The counts a tokens-only ring names, such as "297k tokens this week"; `None` when no window counts tokens (A106).
     pub ring_tokens: Option<String>,
+    /// The headline model a Gentle Shell ring reads, as the gateway names it, such as "GLM-4.6"; `None` for other rings (A116).
+    pub ring_model: Option<String>,
+    /// When that model's window resets, as the ring name says it: "resets December 1" or "resets in 3 days" (A116).
+    pub ring_reset: Option<String>,
     /// Why the last read failed; the ring then holds no numbers.
     pub error: Option<String>,
 }
@@ -246,6 +250,8 @@ impl UsageModel {
             reset_credits: None,
             extra: None,
             ring_tokens: None,
+            ring_model: None,
+            ring_reset: None,
             windows: Vec::new(),
             read_text: String::new(),
             error: None,
