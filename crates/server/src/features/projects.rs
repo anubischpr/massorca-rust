@@ -25,7 +25,7 @@ use crate::features::workspace_domain::{
 };
 use crate::owner::Owner;
 use crate::owner_avatar::fetch_owner_avatar;
-use crate::permission::Permission;
+use crate::permission::{Permission, projects_in_scope};
 use crate::registry::RegistrationHandle;
 
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
@@ -143,7 +143,10 @@ async fn avatar_fetch_enabled(state: &AppState) -> bool {
 async fn list(ctx: RequestCtx, _params: NoParams) -> Result<ProjectList, ErrorBody> {
     let domain = shared(&ctx);
     let projects = blocking(move || domain.list_projects()).await?;
-    Ok(ProjectList { projects })
+    // A run sees only its own project (decision 0191, G-d).
+    Ok(ProjectList {
+        projects: projects_in_scope(&ctx.principal, projects),
+    })
 }
 
 async fn show(ctx: RequestCtx, params: ProjectRef) -> Result<Project, ErrorBody> {

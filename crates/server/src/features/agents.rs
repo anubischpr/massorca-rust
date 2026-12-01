@@ -449,7 +449,10 @@ async fn start(ctx: RequestCtx, params: AgentStartParams) -> Result<AgentSession
 
 async fn list(ctx: RequestCtx, params: AgentListParams) -> Result<AgentSessionList, ErrorBody> {
     let sessions = on_agents(&ctx, move |agents| {
-        agents.list_visible(params.workspace.as_deref(), params.include_archived)
+        // A run sees only the sessions its scope permits (decision 0191, G-d).
+        agents
+            .list_visible(params.workspace.as_deref(), params.include_archived)
+            .and_then(|sessions| agents.visible_to_caller(sessions))
     })
     .await?;
     Ok(AgentSessionList {
@@ -921,12 +924,31 @@ impl Selection {
     /// Every selected session now, newest first.
     fn snapshot(&self, agents: &Agents) -> Result<AgentWatchEvent, AgentError> {
         let sessions = agents
-            .list(self.workspace_id.as_deref())?
+            .visible_to_caller(agents.list(self.workspace_id.as_deref())?)?
             .into_iter()
             .filter(|session| self.selects(session))
             .collect();
         Ok(AgentWatchEvent::Snapshot { sessions })
     }
+}
+
+/// The changed session when the watcher's run may see it (decision 0191, G-d). The owner's watcher sees every change, and
+/// a run's check reads the store off the async task.
+async fn visible_change(agents: &Agents, session: Box<AgentSession>) -> Option<Box<AgentSession>> {
+    if agents.caller().is_none() {
+        return Some(session);
+    }
+    let agents = agents.clone();
+    tokio::task::spawn_blocking(move || {
+        agents
+            .visible_to_caller(vec![*session])
+            .ok()
+            .and_then(|mut sessions| sessions.pop())
+            .map(Box::new)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Streams the selected sessions: a `snapshot` first, then a `changed` item after every change, in the order the store
@@ -941,7 +963,7 @@ async fn watch(ctx: RequestCtx, params: AgentWatchParams) -> Result<StreamSource
     })
     .await?;
     let (items, source) = mpsc::channel(WATCH_QUEUE_CAPACITY);
-    let agents = ctx.state.agents.clone();
+    let agents = agents_for(&ctx);
     let admin = is_host_admin(&ctx);
     tokio::spawn(async move {
         let mut next = Some(first);
@@ -959,7 +981,9 @@ async fn watch(ctx: RequestCtx, params: AgentWatchParams) -> Result<StreamSource
             };
             next = match change {
                 Ok(Change::Updated(session)) if selection.selects(&session) => {
-                    Some(AgentWatchEvent::Changed { session })
+                    visible_change(&agents, session)
+                        .await
+                        .map(|session| AgentWatchEvent::Changed { session })
                 }
                 Ok(_) => None,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
