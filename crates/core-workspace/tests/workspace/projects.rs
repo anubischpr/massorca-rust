@@ -504,3 +504,31 @@ fn a_failed_forget_keeps_the_project_and_every_workspace_row() {
         created.id
     );
 }
+
+#[test]
+fn a_new_projects_name_icon_and_workspaces_root_are_checked_before_any_folder_exists() {
+    use massorca_protocol::methods::projects::ProjectIcon;
+
+    let fx = Fixture::new();
+    fx.workspaces
+        .add_project(project_add(&fx.repo()))
+        .expect("add project");
+    let blank = ProjectIcon::Emoji {
+        emoji: "   ".to_owned(),
+    };
+    let check = |name: &str, icon: Option<&ProjectIcon>, root: Option<&str>| {
+        fx.workspaces.check_new_project(name, icon, root)
+    };
+
+    assert!(check("fresh", None, None).is_ok());
+    expect_code(check("bad/name", None, None), codes::REQUEST_INVALID_PARAMS);
+    expect_code(check("repo", None, None), codes::PROJECT_EXISTS);
+    expect_code(
+        check("fresh", Some(&blank), None),
+        codes::REQUEST_INVALID_PARAMS,
+    );
+    expect_code(
+        check("fresh", None, Some("relative/root")),
+        codes::REQUEST_INVALID_PARAMS,
+    );
+}
