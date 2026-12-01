@@ -576,3 +576,13 @@ The desktop's New project form sends `team.project_add` (a name, a goal, and a c
 
 The one-writer rule above (`agent.workspace_busy`) now covers worktrees only. A folder workspace takes several writing
 sessions at once, and a folder marked to share writers needs no mark for it. See decision 0169.
+
+## Amendment 2026-11-30: Board column names (A121)
+
+The owner named the Board's four columns: To do, Running, Waiting for you and Done. Where the table above says Open,
+read To do. The column ids stay `open`, `running`, `waiting` and `done`, so older clients keep decoding them; only the
+names shown change.
+
+Unknown moves from Waiting for you to Running. A session whose activity is Unknown, and a Done with no known outcome,
+show the card as Unknown in Running. Stuck, Stopped, Idle and Waiting for you stay in Waiting for you, and a failed
+start stays in To do with its error.
