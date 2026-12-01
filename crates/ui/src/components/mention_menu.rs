@@ -127,10 +127,34 @@ impl MentionMenu {
         menu
     }
 
-    /// Replaces the items, keeping the query; the first row becomes active.
+    /// Replaces the items, keeping the query. The highlighted item stays highlighted while it is in the
+    /// new list, wherever it now sits; once it has gone, the first row becomes active.
     pub fn set_items(&mut self, items: Vec<MentionItem>) {
+        let highlighted = self.active_key();
         self.items = items;
         self.rebuild();
+        if let Some(position) = highlighted.and_then(|key| {
+            self.visible
+                .iter()
+                .position(|&index| item_key(&self.items[index]) == key)
+        }) {
+            self.select(position);
+        }
+    }
+
+    /// The identity of the highlighted item, which survives a replaced list.
+    fn active_key(&self) -> Option<ItemKey> {
+        self.active_item()
+            .and_then(|index| self.items.get(index))
+            .map(item_key)
+    }
+
+    /// Moves the active row to `position` among the visible rows, counting from the first.
+    fn select(&mut self, position: usize) {
+        self.picker.move_active(ListMove::First);
+        for _ in 0..position {
+            self.picker.move_active(ListMove::Next);
+        }
     }
 
     /// Filters by `query` (the text after the `@`); the first row becomes active.
@@ -230,6 +254,13 @@ fn visible_items(sections: &[MentionSection], items: &[MentionItem], query: &str
         visible.extend(matching.into_iter().take(limit).map(|(_, index)| index));
     }
     visible
+}
+
+/// What identifies a menu item across a replaced list: its section and the text Copy gives it.
+type ItemKey = (MentionSection, SharedString);
+
+fn item_key(item: &MentionItem) -> ItemKey {
+    (item.section, item.token.copy.clone())
 }
 
 fn starts_with_ignoring_case(label: &str, query: &str) -> bool {
@@ -488,6 +519,59 @@ mod tests {
             "an at inside a word opens nothing"
         );
         assert_eq!(mention_query(""), None);
+    }
+
+    fn highlighted_label(menu: &MentionMenu) -> Option<String> {
+        menu.active_item()
+            .and_then(|index| menu.item(index))
+            .map(|item| item.label.to_string())
+    }
+
+    #[test]
+    fn the_highlighted_item_stays_highlighted_when_the_list_is_replaced() {
+        let mut menu = MentionMenu::new(
+            &SESSION_SECTIONS,
+            vec![
+                item(MentionSection::Agents, "Claude"),
+                item(MentionSection::Sessions, "Fix"),
+                item(MentionSection::Sessions, "Notes"),
+            ],
+        );
+        menu.move_active(ListMove::Next);
+        assert_eq!(highlighted_label(&menu).as_deref(), Some("Fix"));
+        menu.set_items(vec![
+            item(MentionSection::Agents, "Gemini"),
+            item(MentionSection::Agents, "Claude"),
+            item(MentionSection::Sessions, "Fix"),
+            item(MentionSection::Sessions, "Notes"),
+        ]);
+        assert_eq!(
+            highlighted_label(&menu).as_deref(),
+            Some("Fix"),
+            "an item that moved down the list stays highlighted"
+        );
+    }
+
+    #[test]
+    fn the_first_row_is_highlighted_when_the_highlighted_item_goes() {
+        let mut menu = MentionMenu::new(
+            &SESSION_SECTIONS,
+            vec![
+                item(MentionSection::Agents, "Claude"),
+                item(MentionSection::Sessions, "Fix"),
+                item(MentionSection::Sessions, "Notes"),
+            ],
+        );
+        menu.move_active(ListMove::Next);
+        menu.set_items(vec![
+            item(MentionSection::Agents, "Claude"),
+            item(MentionSection::Sessions, "Notes"),
+        ]);
+        assert_eq!(
+            highlighted_label(&menu).as_deref(),
+            Some("Claude"),
+            "the highlighted item has gone, so the first row is highlighted"
+        );
     }
 
     #[test]

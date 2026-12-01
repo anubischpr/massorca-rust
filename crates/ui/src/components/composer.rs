@@ -168,6 +168,8 @@ pub struct Composer {
     mention_sections: Vec<MentionSection>,
     /// The rows the menu names in its no-match line, such as "agents, files or sessions".
     mention_noun: SharedString,
+    /// Counts the query changes of the open menu, so an owner can tell a stale search from the newest one.
+    mention_query_id: u64,
 }
 
 impl std::fmt::Debug for Composer {
@@ -238,6 +240,7 @@ impl Composer {
             mention: None,
             mention_sections: Vec::new(),
             mention_noun: SharedString::from("agents, files or sessions"),
+            mention_query_id: 0,
         }
     }
 
@@ -562,6 +565,12 @@ impl Composer {
         self.mention.as_ref().map(MentionMenu::query)
     }
 
+    /// The id of the open menu's current query. It changes with each new query and not when the menu
+    /// closes, so a search started for an earlier id is stale.
+    pub fn mention_query_id(&self) -> u64 {
+        self.mention_query_id
+    }
+
     /// Replaces the open menu's rows. The owner answers `ComposerEvent::MentionQuery` with them.
     pub fn set_mention_items(&mut self, items: Vec<MentionItem>, cx: &mut Context<Self>) {
         if let Some(menu) = self.mention.as_mut() {
@@ -598,6 +607,7 @@ impl Composer {
             return;
         }
         menu.set_query(&query);
+        self.mention_query_id += 1;
         self.text
             .update(cx, |area, _| area.set_claims_navigation(true));
         cx.emit(ComposerEvent::MentionQuery(query.into()));
@@ -917,6 +927,19 @@ mod tests {
         cx.simulate_input(" ");
         assert!(!composer.read_with(cx, |composer, _| composer.mention_open()));
         assert_eq!(draft_of(&composer, cx), "@c ");
+    }
+
+    #[gpui::test]
+    fn each_new_query_gets_a_new_id_so_an_older_search_can_be_dropped(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_with_mentions(cx);
+        cx.simulate_input("@");
+        let opened = composer.read_with(cx, |composer, _| composer.mention_query_id());
+        cx.simulate_input("c");
+        let typed = composer.read_with(cx, |composer, _| composer.mention_query_id());
+        assert!(typed > opened, "a new query gets a new id");
+        cx.simulate_input(" ");
+        let closed = composer.read_with(cx, |composer, _| composer.mention_query_id());
+        assert_eq!(closed, typed, "closing the menu starts no new query");
     }
 
     #[gpui::test]

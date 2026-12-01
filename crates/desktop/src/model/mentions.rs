@@ -91,6 +91,12 @@ pub fn file_rows(matches: &[FileMatch]) -> Vec<MentionRow> {
         .collect()
 }
 
+/// Whether a file search started for the query id `asked` is still the newest. A search that waited out a newer
+/// keystroke does not run, and an answer that comes after one does not replace the rows.
+pub fn is_latest(asked: u64, latest: u64) -> bool {
+    asked == latest
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +141,15 @@ mod tests {
         let rows = session_rows(&[candidate("a", Some(1), false)], "other");
         assert_eq!(rows[0].label, "title a");
         assert_eq!(rows[0].detail.as_deref(), Some("Codex"));
+    }
+
+    #[test]
+    fn a_search_is_current_only_while_its_query_is_the_newest() {
+        assert!(is_latest(4, 4));
+        assert!(
+            !is_latest(4, 5),
+            "the user typed on, so the older search is stale"
+        );
     }
 
     #[test]

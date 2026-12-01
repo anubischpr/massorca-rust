@@ -48,7 +48,7 @@ use crate::model::agent_sessions::{agent_of_kind, session_state, sessions_by_wor
 use crate::model::canvas::Canvas;
 use crate::model::chat_transcript::ChatTranscript;
 use crate::model::mentions::{
-    MentionRow, MentionTarget, SessionCandidate, agent_rows, file_rows, session_rows,
+    MentionRow, MentionTarget, SessionCandidate, agent_rows, file_rows, is_latest, session_rows,
 };
 use crate::model::pairing::now_ms;
 use crate::model::parent_wait::{child_wait, elapsed_words};
@@ -931,6 +931,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         const MENTION_FILE_LIMIT: u32 = 5;
+        // The file search waits this long after the last keystroke; a newer query in that time cancels it.
+        const MENTION_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
         let items = Self::mention_items(self.store.read(cx).state(), session, &[]);
         composer.update(cx, |composer, cx| composer.set_mention_items(items, cx));
         let Some(service) = self.service.clone() else {
@@ -942,25 +944,31 @@ impl Shell {
         if query.trim().is_empty() {
             return;
         }
-        let params = FileSearchParams {
-            workspace,
-            query: query.to_string(),
-            limit: Some(MENTION_FILE_LIMIT),
-        };
+        let asked = composer.read(cx).mention_query_id();
         let (session, shell) = (session.to_owned(), cx.entity().downgrade());
         cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(MENTION_DEBOUNCE).await;
+            let latest = composer.read_with(cx, |composer, _| composer.mention_query_id());
+            if !is_latest(asked, latest) {
+                return;
+            }
+            let params = FileSearchParams {
+                workspace,
+                query: query.to_string(),
+                limit: Some(MENTION_FILE_LIMIT),
+            };
             let files = service
                 .file_search(params)
                 .await
                 .map(|found| found.matches)
                 .unwrap_or_default();
             let _ = shell.update(cx, |shell, cx| {
+                // An answer for a query the user has typed past is stale and does not replace the rows.
+                if !is_latest(asked, composer.read(cx).mention_query_id()) {
+                    return;
+                }
                 let items = Self::mention_items(shell.store.read(cx).state(), &session, &files);
-                composer.update(cx, |composer, cx| {
-                    if composer.mention_query() == Some(query.as_ref()) {
-                        composer.set_mention_items(items, cx);
-                    }
-                });
+                composer.update(cx, |composer, cx| composer.set_mention_items(items, cx));
             });
         })
         .detach();
