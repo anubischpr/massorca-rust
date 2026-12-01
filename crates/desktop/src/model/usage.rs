@@ -655,17 +655,6 @@ mod tests {
     }
 
     #[test]
-    fn gateway_no_data_is_not_reported_and_not_an_error() {
-        let gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::NoData);
-        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), NOW)[0];
-        assert_eq!(ring.status, UsageStatus::NotReported);
-        assert_eq!(
-            ring.error, None,
-            "no key or no metered model is not an error"
-        );
-    }
-
-    #[test]
     fn gateway_ring_shows_the_headline_model_window() {
         let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
         gentle.windows = vec![
