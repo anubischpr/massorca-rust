@@ -42,7 +42,7 @@ use crate::model::agent_models::{
 use crate::model::agent_sessions::agent_of_kind;
 use crate::model::home_start::{ADD_A_PROJECT, HOME_START, home_choice};
 use crate::model::marketplace::ItemKind;
-use crate::model::navigation::{MarketplacePage, Page};
+use crate::model::navigation::MarketplacePage;
 use crate::model::permission_modes::{DEFAULT_TAG, ModeChoice, remembered_mode, start_choices};
 use crate::model::start_page::{
     CHOOSE_AN_AGENT, ChatAvailability, GIT_LATER, KEY_HINTS, NO_AGENTS_INSTALLED, StartMode,
@@ -1138,9 +1138,7 @@ impl Shell {
 
     /// Opens Settings at General, where the workspace folder is set.
     fn open_general_settings(&mut self, cx: &mut Context<Self>) {
-        self.model.open_page(Page::Settings);
-        self.settings.section = crate::model::settings_sections::SettingsSection::General;
-        cx.notify();
+        self.open_settings(crate::model::settings_sections::SettingsSection::General, cx);
     }
 
     /// Puts the focus in the selected workspace's start page composer (the debug focus).
