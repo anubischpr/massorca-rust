@@ -85,11 +85,20 @@ through the extension install, so placement has its own methods.
   creates with their staging names. Its commit is the record: once the journal holds the final record every change is
   done. The record is then written atomically and the journal removed.
 - **Recovery.** Every call takes the lock below and recovers a leftover journal before it reads placement state; the service
-  does the same at start. A committed journal rolls forward by writing its record. An uncommitted place rolls back: it
-  removes only what the journal proves MassOrca made (a link to the canonical copy, a copy with the journal's digest, the
-  staging folder the journal names). An uncommitted removal or refresh rolls forward, since its removed copies cannot be
-  restored; a refresh places this build's text. A journal this build cannot read is kept, and placement calls refuse until
-  it is resolved.
+  does the same at start, with the home folder. Before anything in a journal is used, its skill name must be a plain skill
+  name, its folder an absolute path with no parent parts, its digest a SHA-256 digest, and each staging name one the skill
+  could have made. A journal for another folder or scope than the call's is refused. A committed journal rolls forward by
+  writing its record. An uncommitted place rolls back: it removes only what the journal proves MassOrca made, a link to the
+  canonical copy, or a folder whose identity and digest match what the journal recorded when the write made it. An
+  uncommitted removal or refresh rolls forward, since its removed copies cannot be restored; a refresh places this build's
+  text.
+- **Removal.** A folder MassOrca placed is first renamed to a tombstone in its own folder, `.<skill>.removing-<pid>-<nanos>`,
+  which the journal records before the rename. It is deleted after the rename. Recovery deletes a recorded tombstone only
+  where its name and identity match, and the sweep removes old tombstones a failed delete left. A half-deleted folder never
+  keeps the skill's own name, so it does not block the next placement.
+- **Refusal and resolution.** A journal that is refused keeps placement calls refused, with `skill.record_invalid`. To resolve
+  it, check the folders the journal names (the journal file lists them), remove what MassOrca left there that the record does
+  not hold, then delete `skills/placements.journal.json` in the profile.
 - **Lock.** Placement reads and writes of one profile hold `<profile>/skills/.lock` exclusively. The operating system releases
   it when its holder exits, killed or not; a second caller waits up to ten seconds, then fails with `skill.placement_busy`. Desktop, headless, CLI and SSH callers
   that use one profile serialise on it. A profile with no placement folder takes no lock and creates nothing on a read.
