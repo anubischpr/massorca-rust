@@ -19,6 +19,7 @@ use massorca_ui::tokens::{
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 
 use super::Shell;
+use super::sessions_tab::sessions_tab;
 use super::source_control::{OpenFile, ProjectTab};
 use crate::model::source_control::{ChangeRow, CommitRow, History, Panel, PanelView, panel_view};
 use crate::model::source_control_flow::DiscardTarget;
@@ -36,6 +37,7 @@ pub(super) fn project_body(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) 
             }
         });
     let content = match tab {
+        ProjectTab::Sessions => sessions_tab(shell, handle, cx),
         ProjectTab::SourceControl => source_control(shell, handle, cx),
         other => EmptyState::new("project-tab-empty", other.label())
             .explanation("Not available yet.")

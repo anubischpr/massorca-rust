@@ -231,6 +231,7 @@ jobs:
         run: |
           cargo test -p massorca-ui --test usage_ring_screenshots --locked -- --ignored
           cargo test -p massorca-desktop --test screenshots --locked -- --ignored --exact usage_fixture_screenshots
+          cargo test -p massorca-desktop --test screenshots --locked -- --ignored --exact hist02_fixture_screenshots
       - name: Upload the usage screenshots
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v7
