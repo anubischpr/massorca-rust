@@ -3,11 +3,12 @@
 //! level labels, and reports each change to its owner, which keeps the popover open.
 
 mod brand;
-pub(super) mod effects;
 mod effect_sprites;
+pub(super) mod effects;
 mod stops;
 mod track_paint;
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::accesskit::Orientation;
@@ -30,7 +31,9 @@ use crate::components::popover::TriggerBounds;
 use crate::key_table::{self, KeyGroup};
 use crate::theme::{ActiveTheme, TextStyled, box_shadows};
 use crate::tokens::Color;
-use crate::tokens::{RADIUS_FULL, SIZE_REASONING_SLIDER_TRACK, TYPE_BODY, TYPE_BODY_STRONG};
+use crate::tokens::{
+    RADIUS_FULL, SIZE_REASONING_SLIDER_TRACK, ShadowToken, TYPE_BODY, TYPE_BODY_STRONG,
+};
 
 /// The track's height before its first paint measures it: the picker's column leaves this much for it.
 const EFFECTS_TRACK_HEIGHT: f32 = 220.0;
@@ -66,12 +69,16 @@ pub struct ReasoningSlider {
     pub track: TriggerBounds,
     pub on_change: Pick,
     /// Seconds on the effects clock, frozen under reduced motion.
+    #[expect(
+        dead_code,
+        reason = "columns.rs still sets it; the top effects move on the app's animation clock"
+    )]
     pub elapsed: f32,
     pub reduced: bool,
     /// The level the thumb and fill are moving from, and how far the move has got (0 to 1).
     pub moving_from: Option<usize>,
     pub progress: f32,
-    /// How far the top effects have faded in (0 to 1): the band, the particles, the thumb rings and the
+    /// How far the top effects have faded in (0 to 1): the shimmer, the particles, the thumb rings and the
     /// sparkle.
     pub effects_fade: f32,
     /// How far the halo has faded in (0 to 1), over a longer fade than the effects.
@@ -98,6 +105,25 @@ fn top_rings(colour: Color, fade: f32) -> [BoxShadow; 2] {
             inset: false,
         },
     ]
+}
+
+thread_local! {
+    /// The thumb's base shadow for the last set of shadow tokens, keyed by the tokens' address.
+    static THUMB_SHADOWS: RefCell<Option<(usize, Rc<[BoxShadow]>)>> = const { RefCell::new(None) };
+}
+
+/// The shadow under the thumb for `tokens`, built once per set of tokens: each theme's tokens are static.
+fn thumb_shadows(tokens: &'static [ShadowToken]) -> Rc<[BoxShadow]> {
+    let key = tokens.as_ptr() as usize;
+    THUMB_SHADOWS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, shadows)) = cache.as_ref().filter(|(cached, _)| *cached == key) {
+            return Rc::clone(shadows);
+        }
+        let shadows: Rc<[BoxShadow]> = box_shadows(tokens).into();
+        *cache = Some((key, Rc::clone(&shadows)));
+        shadows
+    })
 }
 
 /// Moves the selection by `slide` and reports the new level when it changes.
@@ -169,10 +195,6 @@ impl RenderOnce for ReasoningSlider {
         let pick = self.on_change.clone();
         let value: SharedString = value_text(&self.levels[selected], selected, count).into();
 
-        let mut thumb_shadows = box_shadows(theme.shadows.e1);
-        if top {
-            thumb_shadows.extend(top_rings(self.brand.second, self.effects_fade));
-        }
         let paint = Rc::new(TrackPaint {
             fraction,
             count,
@@ -184,21 +206,16 @@ impl RenderOnce for ReasoningSlider {
             thumb_ring: Hsla::from(p.border.default).opacity(0.5),
             stop_on: gpui::white().opacity(0.7),
             stop_off: tertiary.opacity(0.45),
-            thumb_shadows,
-            elapsed: self.elapsed,
-            reduced: self.reduced,
-            effects_fade: self.effects_fade,
+            thumb_shadows: thumb_shadows(theme.shadows.e1),
+            thumb_rings: top.then(|| top_rings(self.brand.second, self.effects_fade)),
             halo_fade: self.halo_fade,
         });
         // The fill, stops and thumb are painted from the track's own bounds, not laid out as children.
-        // The particles sit between the two canvases: over the fill and band, under the stops and thumb.
-        let back = canvas(
-            |_, _, _| {},
-            {
-                let paint = Rc::clone(&paint);
-                move |bounds, _, window, _| track_paint::paint_track_base(bounds, &paint, window)
-            },
-        )
+        // The top effects sit between the two canvases: over the fill, under the stops and the thumb.
+        let back = canvas(|_, _, _| {}, {
+            let paint = Rc::clone(&paint);
+            move |bounds, _, window, _| track_paint::paint_track_base(bounds, &paint, window)
+        })
         .size_full();
         let front = canvas(
             |_, _, _| {},

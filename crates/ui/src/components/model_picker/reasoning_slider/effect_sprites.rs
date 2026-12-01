@@ -1,6 +1,6 @@
-//! The top-level particles as sprites: one sprite per particle, each moving on its own period in the
-//! window's scene, which the window presents again between frames. The straight part of the track clips
-//! them, which keeps them inside the track.
+//! The top-level effects as sprites: the shimmer band, and one sprite per particle. Each moves on its own
+//! period in the window's scene, which the window presents again between frames, so the picker does not
+//! draw while they move. The straight part of the track clips them, which keeps them inside the track.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -12,8 +12,9 @@ use gpui::{
 };
 
 use super::effects::{
-    PARTICLE_MAX_RADIUS, Particle, TrackSpan, particle_brightness, particle_held_top,
-    particle_period, particle_start, particle_travel, particles,
+    PARTICLE_MAX_RADIUS, Particle, SHIMMER_ALPHA, SHIMMER_BAND, TrackSpan, particle_brightness,
+    particle_held_top, particle_period, particle_start, particle_travel, particles,
+    shimmer_held_top, shimmer_period, shimmer_travel,
 };
 
 /// One sprite's motion: the translation in px of its pose at the start and at the end of each period.
@@ -34,10 +35,11 @@ struct Sprite {
     svg: Vec<u8>,
 }
 
-/// The sprites of one track size, one per particle in `effects::particles()` order.
+/// The sprites of one track size: the band, then one per particle in `effects::particles()` order.
 #[derive(Debug)]
 struct Art {
     span: TrackSpan,
+    band: Sprite,
     particles: Vec<Sprite>,
 }
 
@@ -60,9 +62,24 @@ fn art(span: TrackSpan) -> Rc<Art> {
     })
 }
 
-/// Each particle's box spans its whole pass, from the box's top to the travel's end, and is as wide as
-/// its largest dot. Its dot is drawn at the particle's start inside the box.
+/// Where the band's box starts its pass, in px from the top of the straight part: the band's top edge is
+/// then one cap below the straight part, out of sight.
+fn band_start(span: TrackSpan) -> f32 {
+    span.straight + span.cap()
+}
+
+/// The sprites' boxes: the band's box is as tall as its start plus its height, so the box overlaps the
+/// straight part when its pass starts. Each particle's box spans its whole pass, from its start to the
+/// travel's end, and is as wide as its largest dot.
 fn build(span: TrackSpan) -> Art {
+    let start = band_start(span);
+    let band_height = start + SHIMMER_BAND;
+    let band = Sprite {
+        left: 0.0,
+        width: span.width,
+        height: band_height,
+        svg: band_svg(span.width, band_height, start),
+    };
     let half = PARTICLE_MAX_RADIUS + 1.0;
     let height = particle_travel(span);
     let particles = particles()
@@ -80,7 +97,25 @@ fn build(span: TrackSpan) -> Art {
             ),
         })
         .collect();
-    Art { span, particles }
+    Art {
+        span,
+        band,
+        particles,
+    }
+}
+
+/// The band's artwork: a vertical gradient from clear to `SHIMMER_ALPHA` at its middle and back to clear,
+/// filling the band's rows at `top` in a box `height` px tall.
+fn band_svg(width: f32, height: f32, top: f32) -> Vec<u8> {
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" \
+         viewBox=\"0 0 {width} {height}\"><defs><linearGradient id=\"band\" x1=\"0\" y1=\"0\" \
+         x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"#fff\" stop-opacity=\"0\"/>\
+         <stop offset=\"0.5\" stop-color=\"#fff\" stop-opacity=\"{SHIMMER_ALPHA}\"/>\
+         <stop offset=\"1\" stop-color=\"#fff\" stop-opacity=\"0\"/></linearGradient></defs>\
+         <rect x=\"0\" y=\"{top}\" width=\"{width}\" height=\"{SHIMMER_BAND}\" fill=\"url(#band)\"/></svg>"
+    )
+    .into_bytes()
 }
 
 /// A particle's artwork: a white dot of `radius`, centred at (`cx`, `cy`), in a box `width` by `height` px.
@@ -91,6 +126,24 @@ fn dot_svg(width: f32, height: f32, cx: f32, cy: f32, radius: f32) -> Vec<u8> {
          fill=\"#fff\"/></svg>"
     )
     .into_bytes()
+}
+
+/// The band's motion: one travel up the track per period, from the box's own place. Reduced motion holds
+/// the band at the top of the track.
+fn band_motion(span: TrackSpan, reduced: bool) -> Motion {
+    if reduced {
+        let held = shimmer_held_top(span) - band_start(span);
+        return Motion {
+            from: held,
+            to: held,
+            period: 0.0,
+        };
+    }
+    Motion {
+        from: 0.0,
+        to: -shimmer_travel(span),
+        period: shimmer_period(),
+    }
 }
 
 /// A particle's motion: one pass per period, at its own rise. Reduced motion holds it where the frame at
@@ -131,11 +184,12 @@ fn sprite(sprite: &Sprite, motion: Motion, alpha: f32) -> impl IntoElement {
         .with_timed_transformation(timed)
 }
 
-/// The top level's particles over a track of `span`, clipped to the straight part. `fade` is how far they
-/// have faded in, 0 to 1.
+/// The top level's effects over a track of `span`: the band, then the particles, clipped to the straight
+/// part. `fade` is how far they have faded in, 0 to 1.
 pub fn top_effects(span: TrackSpan, fade: f32, reduced: bool) -> AnyElement {
     let art = art(span);
-    let particle_sprites = particles()
+    let band = sprite(&art.band, band_motion(span, reduced), fade);
+    let particles = particles()
         .iter()
         .zip(&art.particles)
         .map(|(particle, particle_art)| {
@@ -153,7 +207,8 @@ pub fn top_effects(span: TrackSpan, fade: f32, reduced: bool) -> AnyElement {
         .w(px(span.width))
         .h(px(span.straight))
         .overflow_hidden()
-        .children(particle_sprites)
+        .child(band)
+        .children(particles)
         .into_any_element()
 }
 
@@ -166,7 +221,10 @@ mod tests {
     }
 
     #[test]
-    fn reduced_particles_hold_still() {
+    fn reduced_sprites_hold_still() {
+        let band = band_motion(span(), true);
+        assert_eq!(band.period, 0.0);
+        assert_eq!(band.from, band.to);
         for particle in particles() {
             let motion = particle_motion(particle, span(), true);
             assert_eq!(motion.period, 0.0, "x {}", particle.x);
@@ -175,22 +233,30 @@ mod tests {
     }
 
     #[test]
-    fn animated_particles_start_in_their_box_and_travel_once_per_period() {
+    fn animated_sprites_start_in_their_box_and_travel_once_per_period() {
+        let band = band_motion(span(), false);
+        assert_eq!(
+            band.from, 0.0,
+            "the pose starts over the box, inside the straight part"
+        );
+        assert_eq!(band.to, -shimmer_travel(span()));
+        assert_eq!(band.period, shimmer_period());
         for particle in particles() {
             let motion = particle_motion(particle, span(), false);
-            assert_eq!(motion.from, 0.0, "the pose starts over the box, inside the straight part");
+            assert_eq!(motion.from, 0.0, "x {}", particle.x);
             assert_eq!(motion.to, -particle_travel(span()), "x {}", particle.x);
             assert!((motion.period - particle_period(particle, span())).abs() < 1e-6);
         }
     }
 
     #[test]
-    fn every_particle_has_one_sprite_whose_box_spans_its_pass() {
+    fn the_band_box_reaches_past_the_straight_part_at_its_start() {
         let art = art(span());
+        assert!(
+            art.band.height > span().straight + span().cap(),
+            "the band's pass starts inside its box"
+        );
         assert_eq!(art.particles.len(), particles().len());
-        for sprite in &art.particles {
-            assert_eq!(sprite.height, particle_travel(span()));
-        }
     }
 
     #[test]

@@ -282,9 +282,12 @@ impl Render for ModelPicker {
         if self.effort_move.is_some() && !moving {
             self.effort_move = None;
         }
-        if reasoning_slider::effects::effect_frames(open, self.top_level_shown(), reduced)
-            || (open && moving)
-        {
+        // The top effects' shimmer and particles are sprites the window moves, so only the fade-in and
+        // the move need the picker to draw.
+        let fading = self.top_since.is_some_and(|since| {
+            reasoning_slider::effects::fade_running(since.elapsed().as_secs_f32(), reduced)
+        });
+        if fading || (open && moving) {
             reasoning_slider::effects::request_frame(window);
         }
         let aria = match &effort {

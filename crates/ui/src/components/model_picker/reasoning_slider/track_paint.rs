@@ -1,10 +1,11 @@
-//! Paints the reasoning track from its own bounds: the halo, the brand fill and the shimmer band below the
-//! particles, and the stops and the thumb above them. Layout rounds every child to whole device pixels, so
-//! a thumb laid out as a child can land off the track's axis at 125 or 150 percent; placing each one from
-//! the track's bounds keeps them on it.
+//! Paints the reasoning track from its own bounds: the halo and the brand fill below the top effects, and
+//! the stops and the thumb above them. Layout rounds every child to whole device pixels, so a thumb laid
+//! out as a child can land off the track's axis at 125 or 150 percent; placing each one from the track's
+//! bounds keeps them on it.
 
 #[cfg(test)]
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use gpui::{
     BorderStyle, Bounds, BoxShadow, Corners, Edges, Hsla, Pixels, Point, Window, fill,
@@ -51,13 +52,11 @@ pub(super) struct TrackPaint {
     pub thumb_ring: Hsla,
     pub stop_on: Hsla,
     pub stop_off: Hsla,
-    pub thumb_shadows: Vec<BoxShadow>,
-    /// Seconds on the effects clock, frozen under reduced motion.
-    pub elapsed: f32,
-    pub reduced: bool,
-    /// How far the top effects have faded in, 0 to 1.
-    pub effects_fade: f32,
-    /// How far the halo has faded in, 0 to 1.
+    /// The theme's shadow under the thumb.
+    pub thumb_shadows: Rc<[BoxShadow]>,
+    /// The thumb's rings at the top level, which fade in with the effects.
+    pub thumb_rings: Option<[BoxShadow; 2]>,
+    /// How far the halo has faded in (0 to 1), over a longer fade than the effects.
     pub halo_fade: f32,
 }
 
@@ -91,8 +90,8 @@ impl Frame {
     }
 }
 
-/// Paints the track's back layer into `bounds`: the halo at the top level, the brand fill, then the
-/// shimmer band over it. The particles are drawn over this layer, and the front layer over them.
+/// Paints the track's back layer into `bounds`: the halo at the top level, then the brand fill. The top
+/// effects are drawn over it, and the front layer over them.
 pub(super) fn paint_track_base(bounds: Bounds<Pixels>, paint: &TrackPaint, window: &mut Window) {
     let frame = Frame::of(bounds);
     #[cfg(test)]
@@ -101,15 +100,6 @@ pub(super) fn paint_track_base(bounds: Bounds<Pixels>, paint: &TrackPaint, windo
         paint_halo(frame, paint, window);
     }
     paint_fill(frame, paint, window);
-    if paint.top {
-        effects::paint_top(
-            bounds,
-            paint.elapsed,
-            paint.reduced,
-            paint.effects_fade,
-            window,
-        );
-    }
 }
 
 /// Paints the track's front layer into `bounds`: the stops, then the thumb.
@@ -177,6 +167,9 @@ fn paint_thumb(frame: Frame, paint: &TrackPaint, window: &mut Window) {
         size(px(2.0 * radius), px(2.0 * radius)),
     );
     window.paint_drop_shadows(at, Corners::all(px(radius)), &paint.thumb_shadows);
+    if let Some(rings) = &paint.thumb_rings {
+        window.paint_drop_shadows(at, Corners::all(px(radius)), rings);
+    }
     window.paint_quad(quad(
         at,
         Corners::all(px(radius)),
