@@ -386,9 +386,12 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   message and `data` name the run's workspace and project, so the agent uses one of those or
   asks the owner. A run never changes the vault, devices, settings, extensions or accounts
   (`secret request` still works), never asks for a bypass mode, types only into agent runs'
-  terminals, and sees only its own `secret requests`. Its `agent start --env` sets no home,
+  terminals, and sees only its own `secret requests`. Its `agent start --env` sets only the
+  variables the kind lists in `run_env` (none for the built-in kinds), and never a home,
   credential, vendor endpoint, config or `MASSORCA_*` variable, nor any variable an agent kind
-  declares (`request.invalid_params`). A run's `agent delegate` must carry
+  declares (`request.invalid_params`, naming the allowed names). A run never makes a team
+  (`team create`), and renames one (`team update --name`) only when every place the team runs
+  is in its scope. A run's `agent delegate` must carry
   the parent run's token (`agent.delegate_token_required` otherwise), and the sessions a run
   starts never receive vault variables. A command run
   after its run has ended fails the handshake with `auth.run_token_invalid`, whose message
