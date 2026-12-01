@@ -25,34 +25,61 @@ use crate::context::RequestCtx;
 use crate::features::NoParams;
 use crate::features::teams::{blocking, non_blank, optional_text, store_error};
 use crate::features::workspace_domain::shared;
+use crate::permission::{Principal, automations_in_scope};
 
 pub(super) async fn list(ctx: RequestCtx, _params: NoParams) -> Result<AutomationList, ErrorBody> {
     let host = HostZone::read();
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, _agents| {
-        let rows = store.list_automations().map_err(store_error)?;
-        let automations = rows
-            .iter()
-            .map(|row| automation_view(store, row, &host))
-            .collect::<Result<Vec<_>, _>>()?;
-        let orphans = automations
-            .iter()
-            .filter(|automation| is_orphan(automation.owner.as_ref()))
-            .count();
-        Ok(AutomationList {
-            automations,
-            orphan_count: u32::try_from(orphans).unwrap_or(u32::MAX),
-        })
+        list_automations(store, &principal, &host)
     })
     .await
 }
 
+/// `automation.list`: an agent run sees only its own project's automations (decision 0191, G-d), and the orphan count
+/// counts only those.
+fn list_automations(
+    store: &Store,
+    principal: &Principal,
+    host: &HostZone,
+) -> Result<AutomationList, ErrorBody> {
+    let rows = store.list_automations().map_err(store_error)?;
+    let rows = automations_in_scope(principal, rows);
+    let automations = rows
+        .iter()
+        .map(|row| automation_view(store, row, host))
+        .collect::<Result<Vec<_>, _>>()?;
+    let orphans = automations
+        .iter()
+        .filter(|automation| is_orphan(automation.owner.as_ref()))
+        .count();
+    Ok(AutomationList {
+        automations,
+        orphan_count: u32::try_from(orphans).unwrap_or(u32::MAX),
+    })
+}
+
 pub(super) async fn show(ctx: RequestCtx, params: AutomationRef) -> Result<Automation, ErrorBody> {
     let host = HostZone::read();
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, _agents| {
-        let row = automation(store, &params.automation)?;
+        let row = readable_automation(store, &principal, automations::SHOW, &params.automation)?;
         automation_view(store, &row, &host)
     })
     .await
+}
+
+/// The automation `selector` names, for `automation.show` and `automation.runs`: an agent run reads only its own
+/// project's (decision 0191, G-d), as `automation.list` shows it.
+pub(super) fn readable_automation(
+    store: &Store,
+    principal: &Principal,
+    method: &str,
+    selector: &str,
+) -> Result<AutomationRow, ErrorBody> {
+    let row = automation(store, selector)?;
+    run_scope(principal, method, row.project_id.as_deref())?;
+    Ok(row)
 }
 
 pub(super) async fn create(
@@ -532,7 +559,9 @@ mod tests {
     use super::super::definition::compile;
     use super::super::ownership::{fence_cleanup, ownership};
     use super::super::timer::tick;
-    use super::{Fenced, NextRun, remove_at, switch, write_edit};
+    use super::{
+        Fenced, NextRun, list_automations, readable_automation, remove_at, switch, write_edit,
+    };
 
     const MINUTE: i64 = 60_000;
     const DAY: i64 = 24 * 60 * MINUTE;
@@ -765,5 +794,51 @@ mod tests {
 
         remove_at(&store, &row.id, &owner(&store, &row.id)).unwrap();
         assert!(store.get_automation(&row.id).unwrap().is_none());
+    }
+
+    /// `automation.list` shows an agent run only its own project's automations, and counts orphans among those, and
+    /// `automation.show` and `automation.runs` refuse it another's (decision 0191, G-d); the owner sees every one.
+    #[test]
+    fn a_run_lists_and_reads_only_its_own_projects_automations() {
+        use std::sync::Arc;
+
+        use massorca_core_agents::RunIdentity;
+
+        use super::super::definition::HostZone;
+        use crate::permission::Principal;
+
+        let (store, row) = store_with_due_automation();
+        let project = row.project_id.clone().unwrap();
+        let run = |project: &str, workspace_only: bool| {
+            Principal::Run(Arc::new(RunIdentity {
+                session: "run-1".to_owned(),
+                workspace: "ws-1".to_owned(),
+                project: project.to_owned(),
+                workspace_only,
+            }))
+        };
+        let listed = |principal: &Principal| {
+            list_automations(&store, principal, &HostZone::read())
+                .unwrap()
+                .automations
+                .into_iter()
+                .map(|automation| automation.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&run(&project, false)), vec![row.id.clone()]);
+        assert!(listed(&run("other", false)).is_empty());
+        assert!(listed(&run(&project, true)).is_empty());
+        assert_eq!(listed(&Principal::Owner), vec![row.id.clone()]);
+        let read = |principal: &Principal| {
+            readable_automation(&store, principal, "automation.runs", &row.id).map(|row| row.id)
+        };
+        assert!(read(&run(&project, false)).is_ok());
+        for outside in [run("other", false), run(&project, true)] {
+            assert_eq!(
+                read(&outside).unwrap_err().code,
+                codes::PERMISSION_RUN_SCOPE
+            );
+        }
+        assert!(read(&Principal::Owner).is_ok());
     }
 }

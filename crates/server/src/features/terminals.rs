@@ -27,7 +27,7 @@ use crate::error::ServiceError;
 use crate::features::sees_account_details;
 use crate::features::workspace_domain::{blocking, shared};
 use crate::owner::Owner;
-use crate::permission::{Permission, Principal, authorize, require_run_scope};
+use crate::permission::{Permission, Principal, authorize, require_run_scope, scope_terminal_list};
 use crate::registry::RegistrationHandle;
 
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
@@ -161,7 +161,13 @@ async fn list(ctx: RequestCtx, params: TerminalListParams) -> Result<TerminalLis
         .into_iter()
         .map(|info| terminal_for(&ctx.principal, info))
         .collect();
-    Ok(TerminalList { terminals })
+    let list = TerminalList { terminals };
+    if ctx.principal.run().is_none() {
+        return Ok(list);
+    }
+    // An agent run sees only its scope's terminals (decision 0191, G-d); the scope reads the store.
+    let (principal, store) = (ctx.principal.clone(), ctx.state.store.clone());
+    blocking(move || Ok(scope_terminal_list(&principal, &store, list))).await
 }
 
 async fn show(ctx: RequestCtx, params: TerminalRef) -> Result<TerminalDetails, ErrorBody> {

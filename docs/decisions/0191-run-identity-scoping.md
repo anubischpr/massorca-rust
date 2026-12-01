@@ -164,7 +164,7 @@ Named gaps, each a follow-up row:
   run. The guard now reads an unstarted task where its team runs it, and the `project` of `task.list`, `team.board`
   and `team.project_show` as the named team's project (D4). Both stay scoped: another team's task or project, or one
   linked to a project outside the run's scope, is refused.
-- G-d (part 1 fixed, part 2 open) What a run's lists show. With no place named, these reads return the same as for the owner:
+- G-d (fixed, 2026-12-01) What a run's lists show. With no place named, these reads return the same as for the owner:
   `agent.list` every session of every project, `workspace.list` every workspace with the unregistered worktrees,
   `project.list` every listed project, `task.list` the tasks of the team named, any team, `team.board` and
   `team.project_list` without `--project` the Board and projects of the team named with `--team`, any team,
@@ -178,9 +178,35 @@ Named gaps, each a follow-up row:
   project read, so the list does not show what it cannot open. The owner and devices are unchanged. `agent.tree` (fixed): a run whose tree is rooted outside its scope is refused with
   `permission.run_scope`, rather than shown a root it may not see or a cut-down tree (fail closed). Its children outside
   its scope are omitted. An in-scope child's `parent_id` can name an out-of-scope parent's opaque id; the run learns that
-  id and nothing else of the parent. Part 2 (open):
-  `task.list`, `team.board`, `team.project_list` and `team.show` still show a run items outside its scope; they follow
-  the Board PR that edits the Teams files, and are left out of this change.
+  id and nothing else of the parent. Part 2 (fixed): the
+  Teams lists and the remaining list reads filter for a run by the same predicate, through the place the run guard
+  reads for each record (`board_place`). A task's place is the workspace its session runs in once started, else its
+  team's folder or the project its team project links; a team project's place is that linked project, else the folder.
+  `task.list` and `team.board` (any `--team`, with or without `--project`) keep the tasks whose place is in scope, as
+  `task.show` is guarded; team membership, which still lets a run manage its team's tasks (G-e), does not widen what it
+  reads. `team.project_list` keeps the team projects whose place is in scope, as `team.project_show` is guarded.
+  `team.list` keeps a team with *any* place in scope (its folder or a linked project), not every place: a bot in its
+  team's folder must see its own team even when the team also links a project it may not touch, and a run of a linked
+  project sees the team that works there. A team with no folder and no link has no place and is in no scope.
+  `team.show` refuses a run a team with no place in its scope with `permission.run_scope` (fail closed); a team's view
+  lists no bots, projects or tasks, so there is nothing to trim. `terminal.list` keeps a run's terminals by their
+  workspace and its project (a workspace the store no longer has is in none). `automation.list` keeps the
+  automations of the run's project, as the automation writes are checked, so a workspace-only run sees none, and its
+  `orphan_count` counts only those; `automation.show` and `automation.runs`, which name an automation, not a place,
+  refuse one outside the run's project with `permission.run_scope`. There is no team watch: Teams changes reach a run
+  as `events.subscribe` ids only, and reading one goes through the reads above. The other reads of the run guard's
+  `READS` list that name no place are safe for these reasons, and stay as they are:
+  `team.bot_list`, `team.memory_list`, `team.routine_list`, `team.routine_runs`, `team.room_list`,
+  `team.room_mentions`, `team.room_resolve`, `team.delegation_list` and `team.delegation_tree` name a team and return
+  team records with no workspace or project (G4); `orchestration.run_list`, `run_show`, `run_current`,
+  `request_show` and `task_list` return Runs, records with no workspace (G4); `usage.list` and `usage.refresh`,
+  `secret.list` and `secret.status` (names, never values), `agent.accounts.*`, `agent.kinds`, `skills.*`,
+  `extensions.*`, `config.*`, `commands.describe`, `service.*`, `network.status`, `marketplace.service.status` and
+  `hosted_review.provider_status` and `rate_limit` are host-wide state with no workspace or project. What remains open
+  (G-d2, each a follow-up row, outside this change's files): `calendar.occurrences` lists every routine's and
+  automation's upcoming run with its `project_id`; `host.memory` and `host.ports` list every live terminal with its
+  `workspace_id` and session; `host.forwards` lists every forward; and `events.subscribe` carries every change's id.
+  Each reveals another scope's existence and names, never its files, and none starts or changes anything.
 - G-b (fixed, 2026-11-30) `agent.start --env` names were not checked for a run. The rule is in D6: no home,
   credential, vendor endpoint, config or `MASSORCA_*` name, derived from the vault's refused names, a fixed set of
   prefixes, suffixes and names, and every variable the declared kinds name. It is deliberately broad: a run asks the
@@ -259,6 +285,9 @@ fake agent as the run. Each run's session and token are read from its own termin
   in `run_env` and refuses an unlisted name (G-h). Unit tests: `a_run_handle_sets_only_the_env_names_its_kind_allows`
   and `a_kind_cannot_allow_a_run_to_set_a_floor_variable` (core-agents).
 - G-i: `record_scope_tests::a_run_creates_no_team_and_renames_only_a_team_in_its_scope` (server).
+- G-d part 2: `teams::run_list_tests` (`team.list`, `team.show`, `task.list`, `team.board`, `team.project_list`),
+  `list_scope::tests::a_run_lists_only_the_terminals_of_its_scope` and
+  `automations::calls::tests::a_run_lists_and_reads_only_its_own_projects_automations` (server).
 - D2: `agents::a_stale_run_token_fails_the_handshake_once_the_run_has_ended`.
 - The owner keeps access: `agents::the_owner_keeps_the_commands_a_run_is_refused`, and the owner halves of the automation,
   orchestration and team cases.

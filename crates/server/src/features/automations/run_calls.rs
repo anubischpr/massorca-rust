@@ -10,6 +10,7 @@ use massorca_protocol::methods::automations::{
 use massorca_protocol::methods::events::{ChangeEvent, TOPIC_WORKSPACE_CREATED};
 use massorca_protocol::{ErrorBody, codes};
 
+use super::calls::readable_automation;
 use super::destination::{Refusal, refusal};
 use super::launch::dispatch;
 use super::launch_options::session_refusal;
@@ -72,8 +73,9 @@ pub(super) async fn runs(
         .unwrap_or(DEFAULT_RUNS_LIMIT)
         .clamp(1, MAX_RUNS_LIMIT);
     let limit = usize::try_from(limit).unwrap_or(1);
+    let principal = ctx.principal.clone();
     blocking(&ctx, move |store, _agents| {
-        let row = automation(store, &params.automation)?;
+        let row = readable_automation(store, &principal, automations::RUNS, &params.automation)?;
         let mut rows = store
             .list_automation_runs(&row.id, limit + 1, params.before)
             .map_err(store_error)?;
