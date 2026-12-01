@@ -773,8 +773,8 @@ pub enum HostCommand {
     /// Makes no connection.
     Route(HostRouteArgs),
     /// Shows the `ssh` program that SSH routes and installs run, and where it came from: `MASSORCA_SSH`, a fixed
-    /// OpenSSH location or `PATH`. Spawns nothing and reads no ssh configuration.
-    SshInfo,
+    /// OpenSSH location or `PATH`. Spawns nothing unless `--version` asks for `ssh -V`, and reads no ssh configuration.
+    SshInfo(SshInfoArgs),
     /// Shows the memory of the service and of its terminals, read on the host that runs them. Works with --host.
     Memory,
     /// Shows the TCP ports that the processes of each live terminal listen on, read on the host that runs them, with the
@@ -924,6 +924,14 @@ pub struct HostRouteArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct SshInfoArgs {
+    /// Also runs `ssh -V` and prints its banner and whether SSH_ASKPASS brokering is available (OpenSSH 8.4 or later).
+    /// Runs nothing else: no connection and no prompt.
+    #[arg(long)]
+    pub version: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct HostAddSshArgs {
     /// SSH destination, as ssh takes it: [user@]host.
     pub target: String,
@@ -946,4 +954,8 @@ pub struct HostAddSshArgs {
     /// ssh reaches (`host route`).
     #[arg(long)]
     pub tunnel: bool,
+    /// Runs the install's ssh steps without batch mode, so ssh can ask on this terminal: a security key touch or PIN,
+    /// a password or passphrase, a new host key. Every step is one ssh run and may ask again.
+    #[arg(long)]
+    pub interactive: bool,
 }

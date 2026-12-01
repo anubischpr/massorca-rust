@@ -8,7 +8,8 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::process::excerpt;
-use crate::ssh::{RemoteOutput, RemoteShell, SshError, SystemSsh};
+use crate::ssh::{RemoteOutput, RemoteShell, SshError, SshMode, SystemSsh};
+use crate::ssh_prompt::PromptSetup;
 
 /// Install directory on the host unless the plan says otherwise.
 pub const DEFAULT_REMOTE_DIR: &str = "~/.massorca";
@@ -244,7 +245,33 @@ pub fn install_over_ssh(
     plan: &BootstrapPlan,
     progress: &mut dyn FnMut(&str),
 ) -> Result<BootstrapReport, BootstrapError> {
-    let shell = SystemSsh::new(target, ssh_args)?;
+    install_over_ssh_in(SshMode::Batch, target, ssh_args, plan, progress)
+}
+
+/// `install_over_ssh` in `mode`: `Interactive` lets every ssh step of the install ask on the terminal (decision 0137).
+pub fn install_over_ssh_in(
+    mode: SshMode,
+    target: &str,
+    ssh_args: Vec<String>,
+    plan: &BootstrapPlan,
+    progress: &mut dyn FnMut(&str),
+) -> Result<BootstrapReport, BootstrapError> {
+    install_over_ssh_with(mode, None, target, ssh_args, plan, progress)
+}
+
+/// `install_over_ssh_in` with `prompts` answering each interactive step's prompts through the askpass broker, one
+/// broker per ssh step (decision 0139). `None` leaves the prompts to the terminal, as `install_over_ssh_in` does.
+pub fn install_over_ssh_with(
+    mode: SshMode,
+    prompts: Option<PromptSetup>,
+    target: &str,
+    ssh_args: Vec<String>,
+    plan: &BootstrapPlan,
+    progress: &mut dyn FnMut(&str),
+) -> Result<BootstrapReport, BootstrapError> {
+    let shell = SystemSsh::new(target, ssh_args)?
+        .with_mode(mode)
+        .with_prompts(prompts);
     bootstrap(&shell, plan, progress)
 }
 

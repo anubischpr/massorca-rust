@@ -16,6 +16,7 @@ use crate::args::{
     Cli, Commands, HistoryCommand, HostCommand, PairCommand, ProfileCommand, ServerCommand,
     ServiceCommand, ServiceLogCommand,
 };
+use crate::askpass_helper;
 use crate::cli_install;
 use crate::config;
 use crate::device;
@@ -43,6 +44,10 @@ where
     T: Into<OsString> + Clone,
 {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    // ssh runs this binary as its askpass program for one run's prompts, before anything else (decision 0139).
+    if askpass_helper::requested(&args) {
+        return askpass_helper::run(&args);
+    }
     let json_requested = args.iter().any(|arg| arg == "--json");
     let cli = match Cli::try_parse_from(args.iter().cloned()) {
         Ok(cli) => cli,
@@ -160,10 +165,10 @@ fn dispatch(cli: Cli, output: Output) -> Result<(), CliError> {
         }
         // Names this computer's ssh program only: no profile, no service, and no ssh is run.
         Commands::Host {
-            command: HostCommand::SshInfo,
+            command: HostCommand::SshInfo(info_args),
         } => {
             globals.local_only("host ssh-info")?;
-            host::ssh_info::execute(output)
+            host::ssh_info::execute(info_args.version, output)
         }
         // The host is NAME, so `--host` is refused as for the other `host` commands.
         Commands::Host {
