@@ -12,6 +12,7 @@ pub mod codes {
     pub const UNSAFE_ENTRY: &str = "extension.unsafe_entry";
     pub const LIMIT_EXCEEDED: &str = "extension.limit_exceeded";
     pub const MISSING_FILE: &str = "extension.missing_file";
+    pub const MIN_HOST_NOT_MET: &str = "extension.min_host_not_met";
 }
 
 /// One rule the manifest breaks. `path` is a JSON-pointer-like location such as `/contributes/commands/0/id`; the
@@ -52,6 +53,8 @@ pub enum Error {
     LimitExceeded(String),
     #[error("referenced files are missing: {}", join(.0))]
     MissingFiles(Vec<Problem>),
+    #[error("this package needs MassOrca {required}; this host runs {host}")]
+    MinHostNotMet { required: String, host: String },
 }
 
 impl Error {
@@ -66,6 +69,7 @@ impl Error {
             Self::UnsafeEntry { .. } => codes::UNSAFE_ENTRY,
             Self::LimitExceeded(_) => codes::LIMIT_EXCEEDED,
             Self::MissingFiles(_) => codes::MISSING_FILE,
+            Self::MinHostNotMet { .. } => codes::MIN_HOST_NOT_MET,
         }
     }
 }
@@ -128,6 +132,10 @@ mod tests {
             },
             Error::LimitExceeded(String::new()),
             Error::MissingFiles(Vec::new()),
+            Error::MinHostNotMet {
+                required: String::new(),
+                host: String::new(),
+            },
         ];
         let mut codes_seen: Vec<&str> = errors.iter().map(Error::code).collect();
         codes_seen.sort_unstable();

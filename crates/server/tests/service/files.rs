@@ -13,7 +13,7 @@ use super::git_fixture::GitService;
 
 /// Makes `link` a link to the directory `target`: a symlink on Unix, and a junction on Windows, which needs no
 /// privilege.
-fn link_directory(target: &Path, link: &Path) {
+pub(super) fn link_directory(target: &Path, link: &Path) {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(target, link).expect("create symlink");
@@ -35,7 +35,7 @@ fn link_directory(target: &Path, link: &Path) {
 }
 
 /// Removes a link made by [`link_directory`], never its target.
-fn unlink_directory(link: &Path) {
+pub(super) fn unlink_directory(link: &Path) {
     #[cfg(windows)]
     std::fs::remove_dir(link).expect("remove the junction");
     #[cfg(unix)]

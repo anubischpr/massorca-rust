@@ -35,6 +35,10 @@ pub struct BundledSkill {
     /// The agents the skill is placed for; empty when it is not placed.
     #[serde(default)]
     pub agents: Vec<PlacementAgent>,
+    /// The skill's icon as SVG markup in one ink: its fills are `currentColor`, so a client draws it in its text colour.
+    /// Absent from an older host, or for a skill without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 /// Where a bundled skill stands on this host.

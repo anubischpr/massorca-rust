@@ -1,5 +1,6 @@
-//! A host whose service predates the provider sign-in status (decision 0188): it offers no `hosted-review-status/1`, so
-//! the call is refused on the client with `CapabilityMissing`, and no status request reaches the host.
+//! A host whose service predates the provider sign-in status (decision 0188) and the request budget (decision 0189): it
+//! offers neither `hosted-review-status/1` nor `hosted-review-pacing/1`, so both calls are refused on the client with
+//! `CapabilityMissing`, and neither request reaches the host.
 
 use std::path::Path;
 use std::time::Duration;
@@ -8,7 +9,9 @@ use interprocess::local_socket::ListenerOptions;
 use interprocess::local_socket::traits::tokio::Listener as _;
 use massorca_client::{Client, ClientError, ConnectOptions};
 use massorca_profile::{Profile, ensure_dir, local_socket_name};
-use massorca_protocol::methods::hosted_review::HostedReviewProviderStatusParams;
+use massorca_protocol::methods::hosted_review::{
+    HostedReviewProviderStatusParams, HostedReviewRateLimitParams,
+};
 use massorca_protocol::{
     Frame, MAX_FRAME_LEN_LOCAL, Message, PROTOCOL_VERSION, PeerInfo, capabilities, read_frame,
     write_frame,
@@ -92,6 +95,16 @@ async fn a_host_without_the_status_capability_refuses_the_call_before_sending() 
         }
         other => panic!("expected a missing capability, got {other:?}"),
     }
+    let refused = client
+        .hosted_review_rate_limit(&HostedReviewRateLimitParams::default())
+        .await
+        .expect_err("refused");
+    match refused {
+        ClientError::CapabilityMissing { capability, .. } => {
+            assert_eq!(capability, capabilities::HOSTED_REVIEW_PACING);
+        }
+        other => panic!("expected a missing capability, got {other:?}"),
+    }
 
     let _: serde_json::Value = client
         .call("service.info", &())
@@ -105,6 +118,6 @@ async fn a_host_without_the_status_capability_refuses_the_call_before_sending() 
     assert_eq!(
         methods,
         ["service.info"],
-        "no status request reached the host"
+        "no status or budget request reached the host"
     );
 }

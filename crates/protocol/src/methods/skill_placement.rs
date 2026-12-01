@@ -36,6 +36,8 @@ pub enum PlacementAgent {
     Aug,
     Muse,
     Zcode,
+    /// Decision 0192; an older peer decodes it as `Unknown` and refuses it.
+    Antigravity,
     /// A value from a newer peer that this build does not know; refused, never sent by this build.
     #[serde(other)]
     Unknown,
@@ -188,4 +190,33 @@ pub enum PlacementTopology {
     /// A value from a newer peer that this build does not know; never sent by this build.
     #[serde(other)]
     Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An agent id as an older peer's `PlacementAgent` decodes it: the ids it was built with, else `Unknown`.
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum OlderAgent {
+        Codex,
+        Zcode,
+        #[serde(other)]
+        Unknown,
+    }
+
+    #[test]
+    fn antigravity_is_a_placement_id_and_an_older_peer_decodes_it_as_unknown() {
+        let agent: PlacementAgent =
+            serde_json::from_value(serde_json::json!("antigravity")).expect("decodes");
+        assert_ne!(agent, PlacementAgent::Unknown);
+        let sent = serde_json::to_value(agent).expect("encodes");
+        assert_eq!(sent, "antigravity");
+        let older: OlderAgent = serde_json::from_value(sent).expect("an older peer decodes it");
+        assert_eq!(older, OlderAgent::Unknown);
+        let known: OlderAgent =
+            serde_json::from_value(serde_json::json!("zcode")).expect("decodes");
+        assert_eq!(known, OlderAgent::Zcode);
+    }
 }

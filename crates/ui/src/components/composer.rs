@@ -574,12 +574,17 @@ impl Composer {
 
 #[cfg(test)]
 mod tests {
+    use super::chrome::error_row;
     use super::policy::{PrimaryAction, primary_action};
     use super::*;
+    use crate::a11y::probe::{reported, root};
     use crate::components::agent_icon::AgentKind;
     use crate::components::model_picker::{AgentAvailability, AgentOption, ModelList, ModelOption};
+    use crate::tokens::{DURATION_TOOLTIP_DELAY, TYPE_BODY_SM};
+    use gpui::accesskit::Role;
     use gpui::{
-        InteractiveElement, IntoElement, ParentElement, TestAppContext, VisualTestContext, div,
+        InteractiveElement, IntoElement, ParentElement, Render, Styled, TestAppContext,
+        VisualTestContext, div,
     };
     use std::{cell::RefCell, rc::Rc};
 
@@ -774,6 +779,126 @@ mod tests {
         focus_and_draw(&composer, cx);
         cx.simulate_keystrokes("enter");
         assert_eq!(*events.borrow(), vec![ComposerEvent::Send(String::new())]);
+    }
+
+    /// The composer at a fixed width, as a narrow pane draws it.
+    struct AtWidth {
+        composer: Entity<Composer>,
+        width: gpui::Pixels,
+    }
+
+    impl Render for AtWidth {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(self.width).child(self.composer.clone())
+        }
+    }
+
+    /// A send error as the service words it: long enough to need more than one line at every width tested.
+    const LONG_ERROR: &str = "Permission mode yolo of agent kind gentle-shell has no launch arguments, and the kind reports no idle state to switch to it on; start without it and switch once the run is up";
+
+    #[gpui::test]
+    fn a_very_long_send_error_clamps_to_three_lines_and_keeps_its_full_text(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(bind_keys);
+        let reason: SharedString = format!("{LONG_ERROR} {LONG_ERROR} {LONG_ERROR}").into();
+        let full = format!("Message not sent: {reason}");
+        let line = TYPE_BODY_SM.line_height;
+        // The row is named by its full text, and it is an alert.
+        let node = root(cx, {
+            let reason = reason.clone();
+            move |_, cx| {
+                let composer = cx.new(|cx| Composer::new(picker_state(), access(), cx));
+                reported(error_row(&composer, &reason, None, cx))
+            }
+        })
+        .expect("the row reports a node");
+        assert_eq!(node.role(), Role::Alert);
+        assert_eq!(node.label(), Some(full.as_str()));
+
+        let (view, cx) = cx.add_window_view(|_, cx| AtWidth {
+            composer: cx.new(|cx| Composer::new(picker_state(), access(), cx)),
+            width: gpui::px(260.0),
+        });
+        let composer = view.read_with(cx, |view, _| view.composer.clone());
+        composer.update(cx, |composer, cx| {
+            composer.set_error(Some(reason.clone()), cx)
+        });
+        cx.run_until_parked();
+        let column = cx
+            .debug_bounds("composer-column")
+            .expect("the composer is drawn");
+        let error = cx
+            .debug_bounds("composer-error")
+            .expect("the line is drawn");
+        let text = cx
+            .debug_bounds("composer-error-text")
+            .expect("the message is drawn");
+        assert!(
+            text.size.height <= gpui::px(3.0 * line + 0.5),
+            "the message clamps to three lines"
+        );
+        assert!(
+            text.size.height > gpui::px(2.0 * line),
+            "a message this long fills the three lines"
+        );
+        assert!(
+            text.left() >= column.left()
+                && text.right() <= column.right()
+                && error.right() <= column.right()
+                && text.bottom() <= column.bottom(),
+            "the clamped message stays inside the composer"
+        );
+        // Hovering the message shows its full text, which runs past one line.
+        cx.simulate_mouse_move(text.center(), None, gpui::Modifiers::none());
+        cx.executor().advance_clock(DURATION_TOOLTIP_DELAY);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        let tip = cx
+            .debug_bounds("tooltip-panel")
+            .expect("the full text shows on hover");
+        assert!(
+            tip.size.height > gpui::px(2.0 * line),
+            "the tooltip holds the whole message, not one line of it"
+        );
+    }
+
+    #[gpui::test]
+    fn a_long_send_error_wraps_inside_the_composer_at_every_width(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        for width in [220.0_f32, 320.0, 640.0] {
+            let (view, cx) = cx.add_window_view(|_, cx| AtWidth {
+                composer: cx.new(|cx| Composer::new(picker_state(), access(), cx)),
+                width: gpui::px(width),
+            });
+            let composer = view.read_with(cx, |view, _| view.composer.clone());
+            composer.update(cx, |composer, cx| {
+                composer.set_error(Some(LONG_ERROR.into()), cx)
+            });
+            cx.run_until_parked();
+            let column = cx
+                .debug_bounds("composer-column")
+                .expect("the composer is drawn");
+            let error = cx
+                .debug_bounds("composer-error")
+                .expect("the line is drawn");
+            let text = cx
+                .debug_bounds("composer-error-text")
+                .expect("the message is drawn");
+            assert!(
+                text.left() >= column.left() && text.right() <= column.right(),
+                "the message stays inside the composer at {width} px"
+            );
+            assert!(
+                error.right() <= column.right() && text.bottom() <= column.bottom(),
+                "the line stays inside the composer at {width} px"
+            );
+            assert!(
+                text.size.height > gpui::px(18.),
+                "the message wraps onto more than one line at {width} px"
+            );
+        }
     }
 
     #[gpui::test]
