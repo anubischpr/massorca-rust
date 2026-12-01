@@ -196,8 +196,19 @@ pub fn terminal_for(
 ) -> Option<String> {
     let terminal = terminal.filter(|id| !id.trim().is_empty())?;
     let same_profile = terminal_profile.as_deref() == Some(target.profile.name());
-    let same_home = terminal_home.is_none_or(|home| Path::new(&home) == target.profile.home());
+    let same_home =
+        terminal_home.is_none_or(|home| same_folder(Path::new(&home), target.profile.home()));
     (target.is_local() && same_profile && same_home).then_some(terminal)
+}
+
+/// Whether two spellings name one folder: equal, or equal once canonicalised, which settles case on Windows and
+/// macOS and `.` or `..` parts anywhere. A folder that cannot be read is equal only to its own spelling.
+fn same_folder(left: &Path, right: &Path) -> bool {
+    left == right
+        || matches!(
+            (std::fs::canonicalize(left), std::fs::canonicalize(right)),
+            (Ok(left), Ok(right)) if left == right
+        )
 }
 
 fn calling_terminal(target: &Target) -> Option<String> {
@@ -492,6 +503,24 @@ mod tests {
         assert_eq!(terminal_for(&local, id(), Some(other_home), work()), None);
         let remote = target(&home_text, "work", Some("server"));
         assert_eq!(terminal_for(&remote, id(), same(), work()), None);
+    }
+
+    #[test]
+    fn a_home_spelled_another_way_is_the_same_service() {
+        let home = tempfile::tempdir().expect("a home");
+        let home_text = home.path().to_string_lossy().into_owned();
+        let local = target(&home_text, "work", None);
+        let id = || Some("term-1".to_owned());
+        let work = || Some("work".to_owned());
+
+        let dotted = home.path().join(".").to_string_lossy().into_owned();
+        assert_eq!(terminal_for(&local, id(), Some(dotted), work()), id());
+        if cfg!(windows) {
+            let shouted = home_text.to_uppercase();
+            assert_eq!(terminal_for(&local, id(), Some(shouted), work()), id());
+        }
+        let missing = home.path().join("missing").to_string_lossy().into_owned();
+        assert_eq!(terminal_for(&local, id(), Some(missing), work()), None);
     }
 
     #[test]

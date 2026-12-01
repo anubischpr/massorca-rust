@@ -379,6 +379,25 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   as a refused report (`agent.hook_refused`), goes to stderr only, so a status problem never
   breaks the agent. Its command line never fails either: a missing event is reported on
   stderr, words after the payload are ignored, and values may start with `-`.
+- Run identity (decision 0191, capability `agent-run-identity/1`). Inside an agent run, every
+  command that connects to the local service sends the run's `MASSORCA_AGENT_SESSION` and
+  `MASSORCA_AGENT_TOKEN` in the handshake, but only to the service that started the run: the
+  run's terminal exported its `MASSORCA_HOME` and `MASSORCA_PROFILE`, and the command must
+  address that home and profile without `--host`, as for `MASSORCA_TERMINAL_ID`. The
+  connection then acts as the run: whatever it starts, prompts, stops, removes or opens a
+  terminal in must lie in the run's scope, which is its project, or only its own workspace in
+  a conversation or a team folder. Elsewhere it fails with `permission.run_scope`, whose
+  message and `data` name the run's workspace and project, so the agent uses one of those or
+  asks the owner. A run never changes the vault, devices, settings, extensions or accounts
+  (`secret request` still works), never asks for a bypass mode, types only into agent runs'
+  terminals, and sees only its own `secret requests`. A run's `agent delegate` must carry
+  the parent run's token (`agent.delegate_token_required` otherwise), and the sessions a run
+  starts never receive vault variables. A command run
+  after its run has ended fails the handshake with `auth.run_token_invalid`, whose message
+  says to run it from the owner's own terminal. Commands outside a
+  run, older CLIs, the desktop and paired devices act as before. This guards against an agent
+  acting by mistake or on an instruction it read; a process that drops these variables acts
+  as the owner, so it is not a boundary against a hostile process.
 - `agent attach` needs a terminal like `terminal attach`. It refuses a run that has exited
   and names the terminal whose last screen `terminal screen` can print.
 - `agent accounts` (decision 0059) keeps several credential homes per kind, one of them
