@@ -20,9 +20,6 @@ use crate::owner::Owner;
 use crate::permission::{Permission, authorize};
 use crate::registry::RegistrationHandle;
 
-/// The placement record: a file in the profile, beside its other state.
-const RECORD: [&str; 2] = ["skills", "placements.json"];
-
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
     let cap = capabilities::SKILLS_PLACE;
     let scopes = capabilities::SKILLS_PLACE_SCOPES;
@@ -140,8 +137,9 @@ async fn managed(
     _params: wire::SkillsManagedParams,
 ) -> Result<wire::SkillsManagedResult, ErrorBody> {
     let show_paths = authorize(&ctx.principal, Permission::HostAdmin).is_ok();
+    let home = ctx.state.skills.home()?;
     let store = record(&ctx);
-    let skills = run(move || core::managed_placements(&store)).await?;
+    let skills = run(move || core::managed_placements(&home, &store)).await?;
     Ok(wire::SkillsManagedResult {
         skills: skills
             .iter()
@@ -236,8 +234,9 @@ async fn resolve(ctx: &RequestCtx, skill_id: &str, refresh: bool) -> Result<Path
     Ok(skill.directory_path.clone())
 }
 
+/// The placement record of the profile, a file beside the skills it places.
 pub(crate) fn record(ctx: &RequestCtx) -> PlacementStore {
-    PlacementStore::new(ctx.state.profile.dir().join(RECORD[0]).join(RECORD[1]))
+    PlacementStore::in_profile(ctx.state.profile.dir())
 }
 
 /// Runs one placement call on the blocking pool and maps its refusal to the protocol error.
@@ -278,6 +277,10 @@ fn placement_error(error: PlacementError) -> ErrorBody {
         PlacementError::NotPlaced(name) => ErrorBody::new(
             codes::SKILL_NOT_PLACED,
             format!("MassOrca did not place {name}"),
+        ),
+        PlacementError::Busy => ErrorBody::new(
+            codes::SKILL_PLACEMENT_BUSY,
+            "another skill placement is running on this host; try again",
         ),
         PlacementError::Unsupported { reason, .. } => ErrorBody::new(
             codes::SKILL_NOT_PLACEABLE,
@@ -485,5 +488,15 @@ mod tests {
 
         assert_eq!(error.code, codes::INTERNAL);
         assert_eq!(error.message, "the placement task failed");
+    }
+
+    #[test]
+    fn a_placement_held_past_the_wait_is_reported_as_busy_not_internal() {
+        let body = placement_error(PlacementError::Busy);
+        assert_eq!(body.code, codes::SKILL_PLACEMENT_BUSY);
+        assert_eq!(
+            body.message,
+            "another skill placement is running on this host; try again"
+        );
     }
 }
