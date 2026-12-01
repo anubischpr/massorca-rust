@@ -14,8 +14,8 @@ use crate::style::FocusRing;
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{Palette, RADIUS_MD, SPACE_3, SPACE_4, TYPE_BODY_SM, TYPE_BODY_STRONG};
 use gpui::{
-    AnyElement, App, InteractiveElement, IntoElement, ParentElement, RenderOnce, Role,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, ImageSource, InteractiveElement, IntoElement, ParentElement, RenderOnce, Role,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, img, px,
 };
 use std::rc::Rc;
 
@@ -34,6 +34,7 @@ pub struct ExtensionManagerRow {
     contribution: SharedString,
     icon: IconName,
     agent: Option<AgentKind>,
+    logo: Option<ImageSource>,
     state: ExtensionState,
     status_word: SharedString,
     on_action: Option<ActionHandler>,
@@ -64,6 +65,7 @@ impl ExtensionManagerRow {
             contribution: SharedString::default(),
             icon: IconName::Puzzle,
             agent: None,
+            logo: None,
             state,
             status_word: SharedString::default(),
             on_action: None,
@@ -96,6 +98,12 @@ impl ExtensionManagerRow {
     /// The agent's own mark, drawn in the plate in place of the icon.
     pub fn agent(mut self, agent: AgentKind) -> Self {
         self.agent = Some(agent);
+        self
+    }
+
+    /// The item's own logo, drawn in the plate before the agent's mark and the icon.
+    pub fn logo(mut self, logo: impl Into<ImageSource>) -> Self {
+        self.logo = Some(logo.into());
         self
     }
 
@@ -150,6 +158,7 @@ impl RenderOnce for ExtensionManagerRow {
             p.text.primary
         };
 
+        let plate_key = key.clone();
         let plate = div()
             .flex_none()
             .size(px(PLATE_SIZE))
@@ -158,13 +167,23 @@ impl RenderOnce for ExtensionManagerRow {
             .flex()
             .items_center()
             .justify_center()
-            .child(match self.agent {
-                Some(agent) => AgentIcon::new(agent)
-                    .size(AgentIconSize::Small)
+            .child(match (self.logo, self.agent) {
+                (Some(logo), _) => div()
+                    .debug_selector(move || format!("row-logo:{plate_key}"))
+                    .size_full()
+                    .child(img(logo).size_full())
                     .into_any_element(),
-                None => Icon::new(self.icon)
-                    .size(IconSize::Small)
-                    .color(p.text.secondary)
+                (None, Some(agent)) => div()
+                    .debug_selector(move || format!("row-agent:{plate_key}"))
+                    .child(AgentIcon::new(agent).size(AgentIconSize::Small))
+                    .into_any_element(),
+                (None, None) => div()
+                    .debug_selector(move || format!("row-icon:{plate_key}"))
+                    .child(
+                        Icon::new(self.icon)
+                            .size(IconSize::Small)
+                            .color(p.text.secondary),
+                    )
                     .into_any_element(),
             });
 
@@ -289,8 +308,10 @@ fn status_content(state: &ExtensionState, word: SharedString, p: &Palette) -> An
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Image, ImageFormat};
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::sync::Arc;
 
     struct RowHarness {
         state: ExtensionState,
@@ -428,6 +449,100 @@ mod tests {
         assert!(
             cx.debug_bounds("button:row-1-update").is_none(),
             "the update is named in the status; Discover and Updates keep the Update button"
+        );
+    }
+
+    /// A one-pixel SVG, enough for the plate to draw an image.
+    const LOGO: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/>";
+
+    /// The mark a row's plate draws.
+    #[derive(Clone, Copy)]
+    enum PlateSource {
+        Logo,
+        Agent,
+        Kind,
+    }
+
+    /// Hosts one installed row whose plate draws `source`.
+    struct PlateHarness {
+        source: PlateSource,
+    }
+
+    impl gpui::Render for PlateHarness {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let row = ExtensionManagerRow::new(
+                "row-1",
+                "Notes",
+                ExtensionState::Installed {
+                    enabled: true,
+                    update: None,
+                },
+            );
+            match self.source {
+                PlateSource::Logo => {
+                    row.logo(Arc::new(Image::from_bytes(ImageFormat::Svg, LOGO.to_vec())))
+                }
+                PlateSource::Agent => row.agent(AgentKind::Claude),
+                PlateSource::Kind => row.icon(IconName::Terminal),
+            }
+        }
+    }
+
+    /// Draws one installed row whose plate shows `source`, and returns the window for its checks.
+    fn plated(cx: &mut gpui::TestAppContext, source: PlateSource) -> &mut gpui::VisualTestContext {
+        let (_, cx) = cx.add_window_view(|_, _| PlateHarness { source });
+        cx.run_until_parked();
+        cx
+    }
+
+    #[gpui::test]
+    fn a_row_with_a_logo_draws_the_logo_in_its_plate(cx: &mut gpui::TestAppContext) {
+        let cx = plated(cx, PlateSource::Logo);
+        assert!(
+            cx.debug_bounds("row-logo:row-1").is_some(),
+            "the logo is drawn"
+        );
+        assert!(
+            cx.debug_bounds("row-agent:row-1").is_none(),
+            "the agent mark makes way for the logo"
+        );
+        assert!(
+            cx.debug_bounds("row-icon:row-1").is_none(),
+            "the kind icon makes way for the logo"
+        );
+    }
+
+    #[gpui::test]
+    fn a_row_with_an_agent_and_no_logo_draws_the_agents_mark(cx: &mut gpui::TestAppContext) {
+        let cx = plated(cx, PlateSource::Agent);
+        assert!(
+            cx.debug_bounds("row-agent:row-1").is_some(),
+            "the agent mark is drawn"
+        );
+        assert!(
+            cx.debug_bounds("row-logo:row-1").is_none(),
+            "no logo is drawn"
+        );
+        assert!(
+            cx.debug_bounds("row-icon:row-1").is_none(),
+            "the kind icon makes way for the mark"
+        );
+    }
+
+    #[gpui::test]
+    fn a_row_with_neither_logo_nor_agent_draws_the_kind_icon(cx: &mut gpui::TestAppContext) {
+        let cx = plated(cx, PlateSource::Kind);
+        assert!(
+            cx.debug_bounds("row-icon:row-1").is_some(),
+            "the kind icon is drawn"
+        );
+        assert!(
+            cx.debug_bounds("row-logo:row-1").is_none(),
+            "no logo is drawn"
+        );
+        assert!(
+            cx.debug_bounds("row-agent:row-1").is_none(),
+            "no agent mark is drawn"
         );
     }
 }
