@@ -23,7 +23,7 @@ env:
 # protocol, server and what it runs), so a core-only change also runs the
 # desktop's real-service integration tests (`desktop-integration`), without
 # the ui unit suite. `release` is core, ui or scripts/ together: it gates the
-# Linux programs and the desktop bundles, which need both halves.
+# Linux and macOS programs and the desktop bundles, which need both halves.
 # `check workspace` is not filtered: every pull request compiles every crate and
 # target on both systems, so a change to a shared crate cannot break one the
 # filter skipped. `guards` is not filtered either: it runs the tests that scan
@@ -545,11 +545,50 @@ jobs:
           path: dist/resources
           if-no-files-found: error
 
-  # Desktop bundle per OS: the app plus resources/massorca-linux-<arch> next to its executable (decisions 0075, 0077).
-  # Build and check only: no release, no signing, no secrets.
+  # The macOS program (REM-23): the arm64 `massorca` that a macOS SSH host runs. It builds the host program only, checks
+  # its Mach-O header and runs `--version`; there are no tests here. Gated like the Linux programs.
+  darwin-programs:
+    name: macOS program (aarch64)
+    needs: changes
+    if: needs.changes.outputs.release == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      sha256_aarch64: ${{ steps.stage.outputs.sha256_aarch64 }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - run: rustup target add aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: darwin-programs
+      - name: Build massorca for aarch64 macOS
+        run: cargo build --release --locked -p massorca-cli --bin massorca --target aarch64-apple-darwin
+      - name: Stage the program as the desktop bundle carries it
+        id: stage
+        run: |
+          set -euo pipefail
+          mkdir -p dist/resources
+          install -m 0755 target/aarch64-apple-darwin/release/massorca dist/resources/massorca-darwin-aarch64
+          echo "sha256_aarch64=$(shasum -a 256 dist/resources/massorca-darwin-aarch64 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Check the Mach-O arm64 program and run its version
+        run: |
+          set -euo pipefail
+          file dist/resources/massorca-darwin-aarch64 | grep -q 'Mach-O 64-bit executable arm64'
+          dist/resources/massorca-darwin-aarch64 --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: massorca-darwin-resources
+          path: dist/resources
+          if-no-files-found: error
+
+  # Desktop bundle per OS: the app plus resources/massorca-linux-<arch> and resources/massorca-darwin-aarch64 next to its
+  # executable (decisions 0075, 0077; REM-23). Build and check only: no release, no signing, no secrets.
   desktop-bundle:
     name: Desktop bundle (${{ matrix.os }})
-    needs: [changes, linux-programs]
+    needs: [changes, linux-programs, darwin-programs]
     if: needs.changes.outputs.release == 'true'
     strategy:
       fail-fast: false
@@ -563,6 +602,7 @@ jobs:
       GLIBC_FLOOR: "2.31"
       SHA256_X86_64: ${{ needs.linux-programs.outputs.sha256_x86_64 }}
       SHA256_AARCH64: ${{ needs.linux-programs.outputs.sha256_aarch64 }}
+      SHA256_DARWIN_AARCH64: ${{ needs.darwin-programs.outputs.sha256_aarch64 }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
@@ -590,6 +630,11 @@ jobs:
         with:
           name: massorca-linux-resources
           path: bundle/resources
+      - name: Put the macOS program in resources/
+        uses: actions/download-artifact@v8
+        with:
+          name: massorca-darwin-resources
+          path: bundle/resources
       - name: Check the layout, the checksums and the glibc floor
         shell: bash
         run: |
@@ -597,9 +642,10 @@ jobs:
           ext=""
           if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
           test -f "bundle/massorca-desktop$ext"
-          test "$(ls -1 bundle/resources | sort)" = "$(printf 'massorca-linux-aarch64\nmassorca-linux-x86_64')"
+          test "$(ls -1 bundle/resources | sort)" = "$(printf 'massorca-darwin-aarch64\nmassorca-linux-aarch64\nmassorca-linux-x86_64')"
           test "$(sha256sum bundle/resources/massorca-linux-x86_64 | cut -d' ' -f1)" = "$SHA256_X86_64"
           test "$(sha256sum bundle/resources/massorca-linux-aarch64 | cut -d' ' -f1)" = "$SHA256_AARCH64"
+          test "$(sha256sum bundle/resources/massorca-darwin-aarch64 | cut -d' ' -f1)" = "$SHA256_DARWIN_AARCH64"
           # The floor check reads ELF headers with readelf; the Linux bundle job runs it on the same bytes.
           if [ "$RUNNER_OS" = "Linux" ]; then
             scripts/check-glibc-floor.sh "$GLIBC_FLOOR" bundle/resources/massorca-linux-x86_64 bundle/resources/massorca-linux-aarch64
