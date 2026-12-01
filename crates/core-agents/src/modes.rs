@@ -27,6 +27,22 @@ pub(crate) struct ModePlan {
     pub args: Vec<String>,
     /// A live switch typed at the run's first `idle` (D3), for a chosen mode without launch arguments.
     pub switch_at_idle: Option<String>,
+    /// A live switch typed once the run's screen shows the kind's readiness marker, for a kind that reports no idle state
+    /// (decision 0083, amended), and checked against its confirm line afterwards.
+    pub ready_switch: Option<ReadySwitch>,
+    /// Notes for the run about what was left out of its mode (decision 0083, amended), in plain words.
+    pub notes: Vec<String>,
+}
+
+/// A live switch for a kind without an idle state: typed once `ready` shows on the run's screen, then `confirm` is awaited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadySwitch {
+    /// The command typed as one write, then the kind's submit sequence.
+    pub text: String,
+    /// The kind's readiness marker: the text the screen shows once the agent waits for input.
+    pub ready: String,
+    /// The line the screen shows once the switch took effect. Without one, the switch is typed and nothing confirms it.
+    pub confirm: Option<String>,
 }
 
 impl ModePlan {
@@ -101,6 +117,23 @@ pub(crate) fn plan_resume(
         .filter(|_| last.source.as_deref() == Some(SOURCE_CHOSEN))
         .and_then(|id| decl.permission_mode(id))
         .filter(|mode| !mode.bypass);
+    // A readiness-gated switch comes back only when its run confirmed it: one that was typed but never confirmed, or
+    // stopped, is not typed again (decision 0083, amended).
+    if let Some(mode) = kept
+        && watched_switch(decl, mode).is_some()
+        && !last.confirmed
+    {
+        return Ok((
+            ModePlan {
+                notes: vec![format!(
+                    "mode {} was not confirmed before the run stopped, so it is not typed again on resume",
+                    mode.id
+                )],
+                ..ModePlan::vendor_default(decl)
+            },
+            None,
+        ));
+    }
     let plan = kept
         .and_then(|mode| plan(decl, mode, program).ok())
         .unwrap_or_else(|| ModePlan::vendor_default(decl));
@@ -108,9 +141,10 @@ pub(crate) fn plan_resume(
 }
 
 /// How a chosen `mode` reaches a run of `decl`. Launch arguments are confirmed unless the vendor may fall back from the
-/// mode (R3). A mode with only a live switch is typed at the first `idle`, which only a kind that reports one can do; for
-/// any other kind it is `agent.mode_unavailable` (R5). A mode with neither is the vendor's default. `program` chooses the
-/// launch value of a mode that declares `launch_values` (decision 0164).
+/// mode (R3). A mode with only a live switch is typed at the first `idle`, which only a kind that reports one can do; a
+/// kind that declares a `ready_screen` instead gets it typed once that marker shows (decision 0083, amended); for any other
+/// kind it is `agent.mode_unavailable` (R5). A mode with neither is the vendor's default. `program` chooses the launch
+/// value of a mode that declares `launch_values` (decision 0164).
 pub(crate) fn plan(
     decl: &KindDecl,
     mode: &PermissionModeDecl,
@@ -125,18 +159,39 @@ pub(crate) fn plan(
         return Ok(ModePlan {
             mode: chosen(!mode.may_fall_back),
             args: mode.args_for(&launch_value(decl, mode, program)),
-            switch_at_idle: None,
+            ..ModePlan::default()
         });
     }
     match &mode.live_switch {
         Some(switch) if decl.reports_idle() => Ok(ModePlan {
             mode: chosen(false),
-            args: Vec::new(),
             switch_at_idle: Some(switch.text.clone()),
+            ..ModePlan::default()
         }),
-        Some(_) => Err(unappliable(decl, mode)),
+        Some(_) => match watched_switch(decl, mode) {
+            Some(ready) => Ok(ModePlan {
+                mode: chosen(false),
+                ready_switch: Some(ready),
+                ..ModePlan::default()
+            }),
+            None => Err(unappliable(decl, mode)),
+        },
         None => Ok(ModePlan::vendor_default(decl)),
     }
+}
+
+/// The readiness-gated switch of `mode` in `decl` (decision 0083, amended): a switch-only mode of a kind without an idle
+/// state, whose readiness marker is the built-in one ([`KindDecl::ready_screen_of`]). `None` for any other mode.
+pub(crate) fn watched_switch(decl: &KindDecl, mode: &PermissionModeDecl) -> Option<ReadySwitch> {
+    let switch = mode.live_switch.as_ref()?;
+    if !mode.args.is_empty() || decl.reports_idle() {
+        return None;
+    }
+    Some(ReadySwitch {
+        text: switch.text.clone(),
+        ready: decl.ready_screen_of()?.to_owned(),
+        confirm: switch.confirm.clone(),
+    })
 }
 
 /// Whether a resume could apply `mode`: it has launch arguments, or a live switch the first `idle` can carry (R9). The
@@ -178,7 +233,7 @@ fn unappliable(decl: &KindDecl, mode: &PermissionModeDecl) -> AgentError {
     AgentError::new(
         codes::AGENT_MODE_UNAVAILABLE,
         format!(
-            "permission mode {} of agent kind {} has no launch arguments, and the kind reports no idle state to switch to it on; start without it and switch once the run is up",
+            "permission mode {} of agent kind {} has no launch arguments, and the kind reports no idle state nor a ready_screen to switch it on; start without it and switch once the run is up",
             mode.id, decl.id
         ),
     )
@@ -338,6 +393,131 @@ mod tests {
         let quiet = silent.permission_mode("quiet").unwrap();
         assert!(applies_at_resume(&silent, quiet).is_err());
         assert!(applies_at_resume(&idle_kind(), quiet).is_ok());
+    }
+
+    /// The built-in Gentle Shell declaration: the only kind whose readiness marker the planner honours.
+    fn built_in_gentle() -> KindDecl {
+        crate::catalog::built_ins()
+            .into_iter()
+            .find(|kind| kind.id == "gentle-shell")
+            .expect("gentle-shell is built in")
+    }
+
+    /// A profile kind that declares the same marker and modes as Gentle Shell, which the planner must not honour.
+    fn profile_gentle() -> KindDecl {
+        let mut kind = built_in_gentle();
+        kind.id = "gentle-copy".to_owned();
+        kind
+    }
+
+    #[test]
+    fn a_switch_only_mode_waits_for_the_ready_screen_of_the_built_in_kind_without_idle() {
+        let kind = built_in_gentle();
+        let plan = plan_start(&kind, Some("yolo"), None).unwrap();
+        assert!(plan.args.is_empty());
+        assert_eq!(
+            plan.switch_at_idle, None,
+            "no idle state, so nothing waits for one"
+        );
+        assert_eq!(
+            plan.mode,
+            chosen("yolo", false),
+            "typed, so unconfirmed until its line shows"
+        );
+        assert_eq!(
+            plan.ready_switch,
+            Some(ReadySwitch {
+                text: "/gentle:mode yolo".to_owned(),
+                ready: "✿ waiting for input".to_owned(),
+                confirm: Some("Permissions: YOLO".to_owned()),
+            })
+        );
+        let (resumed, _) = plan_resume(&kind, Some("yolo"), &vendor(), None, None).unwrap();
+        assert_eq!(
+            resumed.ready_switch, plan.ready_switch,
+            "a resume applies it the same way"
+        );
+        assert!(applies_at_resume(&kind, kind.permission_mode("yolo").unwrap()).is_ok());
+    }
+
+    #[test]
+    fn a_profile_kind_that_declares_the_same_marker_refuses_its_switch_only_mode() {
+        let error = plan_start(&profile_gentle(), Some("yolo"), None).unwrap_err();
+        assert_eq!(
+            error.code,
+            codes::AGENT_MODE_UNAVAILABLE,
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("ready_screen"), "{}", error.message);
+        assert_eq!(
+            plan_start(&profile_gentle(), None, None)
+                .unwrap()
+                .ready_switch,
+            None,
+            "the vendor default still starts"
+        );
+    }
+
+    #[test]
+    fn a_kind_without_a_ready_screen_still_refuses_a_switch_only_mode() {
+        let silent = kind(json!({ "mechanism": "none" }));
+        let error = plan_start(&silent, Some("quiet"), None).unwrap_err();
+        assert_eq!(error.code, codes::AGENT_MODE_UNAVAILABLE);
+        assert!(error.message.contains("ready_screen"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_resume_types_a_confirmed_switch_again_and_drops_an_unconfirmed_one_with_a_note() {
+        let kind = built_in_gentle();
+        let (again, pending) =
+            plan_resume(&kind, None, &chosen("normal", true), None, None).unwrap();
+        assert_eq!(
+            again.ready_switch.map(|switch| switch.text),
+            Some("/gentle:mode normal".to_owned())
+        );
+        assert_eq!(pending, None);
+        assert!(again.notes.is_empty());
+        let (dropped, pending) =
+            plan_resume(&kind, None, &chosen("normal", false), None, None).unwrap();
+        assert_eq!(
+            dropped.ready_switch, None,
+            "an unconfirmed switch is not typed again"
+        );
+        assert_eq!(dropped.mode, vendor());
+        assert_eq!(pending, None);
+        assert_eq!(dropped.notes.len(), 1, "{:?}", dropped.notes);
+        assert!(
+            dropped.notes[0].contains("not typed again on resume"),
+            "{:?}",
+            dropped.notes
+        );
+        let (named, _) =
+            plan_resume(&kind, Some("normal"), &chosen("normal", false), None, None).unwrap();
+        assert!(
+            named.ready_switch.is_some(),
+            "a resume that names the mode asks for it again"
+        );
+    }
+
+    #[test]
+    fn an_idle_state_takes_a_switch_over_the_ready_screen() {
+        let both = KindDecl::from_json(
+            &json!({
+                "id": "both", "name": "Both", "program": ["both"],
+                "status": { "mechanism": "env-command", "events": { "start": "idle" } },
+                "ready_screen": "ready",
+                "permission_modes": [{
+                    "id": "quiet", "label": "Quiet", "live_switch": { "type": "input", "text": "/mode quiet" }
+                }],
+                "default_permission_mode": "quiet"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let plan = plan_start(&both, Some("quiet"), None).unwrap();
+        assert_eq!(plan.switch_at_idle.as_deref(), Some("/mode quiet"));
+        assert_eq!(plan.ready_switch, None);
     }
 
     #[test]
