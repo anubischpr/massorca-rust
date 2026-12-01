@@ -9,7 +9,7 @@ use massorca_client::{
     Client, ClientError, DeviceRevocation, HostRecord, Hosts, default_device_name,
 };
 use massorca_core_remote::bootstrap::{
-    BootstrapError, BootstrapPlan, BootstrapReport, DEFAULT_LISTEN, RemoteMachine,
+    BootstrapError, BootstrapPlan, BootstrapReport, DEFAULT_LISTEN, HostTarget, RemoteMachine,
     install_over_ssh, probe_over_ssh,
 };
 use massorca_core_remote::ssh::SshError;
@@ -432,20 +432,17 @@ async fn probe_ssh(target: String, ssh_args: Vec<String>) -> Result<RemoteMachin
         })
 }
 
-/// The Linux `massorca` program packaged for `arch`: `resources/massorca-linux-<arch>` next to this executable
-/// (decision 0075). None when the app has no program for that machine.
-pub fn bundled_program(arch: &str) -> Option<PathBuf> {
+/// The `massorca` program packaged for `target`: `resources/massorca-<target>` next to this executable (decision 0075,
+/// REM-23). None when the app has no program for that machine.
+pub fn bundled_program(target: HostTarget) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    bundled_program_in(exe.parent()?, arch)
+    bundled_program_in(exe.parent()?, target)
 }
 
-fn bundled_program_in(folder: &Path, arch: &str) -> Option<PathBuf> {
-    if !matches!(arch, "x86_64" | "aarch64") {
-        return None;
-    }
+fn bundled_program_in(folder: &Path, target: HostTarget) -> Option<PathBuf> {
     let program = folder
         .join("resources")
-        .join(format!("massorca-linux-{arch}"));
+        .join(format!("massorca-{}", target.name()));
     program.is_file().then_some(program)
 }
 
@@ -509,22 +506,35 @@ mod tests {
         let folder = tempfile::tempdir().expect("a temporary folder");
         let resources = folder.path().join("resources");
         std::fs::create_dir(&resources).expect("a resources folder");
-        std::fs::write(resources.join("massorca-linux-x86_64"), b"program").expect("a program");
+        std::fs::write(resources.join("massorca-darwin-aarch64"), b"program").expect("a program");
         assert_eq!(
-            bundled_program_in(folder.path(), "x86_64"),
-            Some(resources.join("massorca-linux-x86_64"))
+            bundled_program_in(folder.path(), HostTarget::DarwinAarch64),
+            Some(resources.join("massorca-darwin-aarch64"))
         );
         assert_eq!(
-            bundled_program_in(folder.path(), "aarch64"),
+            bundled_program_in(folder.path(), HostTarget::LinuxX86_64),
             None,
             "a program for one machine is not offered for another"
         );
     }
 
     #[test]
-    fn no_bundled_program_is_offered_for_a_machine_massorca_does_not_run_on() {
+    fn each_target_is_offered_the_program_the_release_names_for_it() {
         let folder = tempfile::tempdir().expect("a temporary folder");
-        assert_eq!(bundled_program_in(folder.path(), "armv7l"), None);
+        let resources = folder.path().join("resources");
+        std::fs::create_dir(&resources).expect("a resources folder");
+        for (target, name) in [
+            (HostTarget::LinuxX86_64, "massorca-linux-x86_64"),
+            (HostTarget::LinuxAarch64, "massorca-linux-aarch64"),
+            (HostTarget::DarwinAarch64, "massorca-darwin-aarch64"),
+        ] {
+            std::fs::write(resources.join(name), b"program").expect("a program");
+            assert_eq!(
+                bundled_program_in(folder.path(), target),
+                Some(resources.join(name)),
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -8,7 +8,7 @@ use super::settings_tests::{Rig, click, draw, paired_host, settings_rig};
 use crate::model::add_host::Check;
 use crate::service::{Command, Refusal, SshAdded, SshFailed};
 use gpui::{TestAppContext, VisualTestContext};
-use massorca_core_remote::bootstrap::RemoteMachine;
+use massorca_core_remote::bootstrap::{HostTarget, RemoteMachine};
 
 /// Opens Settings, Hosts and the dialog from its button.
 fn open_dialog(cx: &mut VisualTestContext) {
@@ -73,7 +73,7 @@ fn the_host_is_checked_before_anything_is_added(cx: &mut TestAppContext) {
     assert_eq!(
         check_of(&rig, cx),
         Check::Passed {
-            arch: "x86_64".to_owned()
+            target: HostTarget::LinuxX86_64
         }
     );
 }

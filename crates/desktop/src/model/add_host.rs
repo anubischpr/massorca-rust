@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+use massorca_core_remote::bootstrap::HostTarget;
+
 /// The ssh target of an SSH add: `[user@]address`, and the ssh options the port needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SshTarget {
@@ -18,8 +20,8 @@ pub enum Check {
     Idle,
     /// The host is being checked.
     Checking,
-    /// The host answered and runs Linux on this machine.
-    Passed { arch: String },
+    /// The host answered and runs MassOrca on this machine, with the program for `target`.
+    Passed { target: HostTarget },
     /// The host could not be checked: the sentence, and the log of the check.
     Failed { sentence: String, log: Vec<String> },
 }
@@ -214,29 +216,33 @@ pub fn can_add(
         && !adding
 }
 
-/// The sentence a macOS host's check fails with: the host can be checked, but MassOrca cannot install on it yet.
-pub const MACOS_INSTALL_UNAVAILABLE: &str =
-    "Installing MassOrca on a macOS host is not available yet.";
-
-/// The check a probed machine gets: a Linux host passes with its machine, and a macOS host fails, since its install is
-/// refused, so the dialog never offers to add it.
+/// The check a probed machine gets: a machine MassOrca runs on passes with its target; any other fails, so the dialog
+/// never offers to add it.
 pub fn check_for_machine(os: &str, arch: &str) -> Check {
-    if os == "Darwin" {
-        return Check::Failed {
-            sentence: MACOS_INSTALL_UNAVAILABLE.to_owned(),
+    match HostTarget::from_machine(os, arch) {
+        Some(target) => Check::Passed { target },
+        None => Check::Failed {
+            sentence: "MassOrca does not run on this machine.".to_owned(),
             log: Vec::new(),
-        };
-    }
-    Check::Passed {
-        arch: arch.to_owned(),
+        },
     }
 }
 
 /// The line for a machine the app has no program for: plain, and it names the override.
-pub fn no_program_sentence(arch: &str) -> String {
+pub fn no_program_sentence(target: HostTarget) -> String {
     format!(
-        "This app has no MassOrca program for Linux on {arch}. Choose a program file under Advanced options."
+        "This app has no MassOrca program for {}. Choose a program file under Advanced options.",
+        machine_words(target)
     )
+}
+
+/// What the dialog calls a machine: its system and processor, as the program is built for them.
+pub fn machine_words(target: HostTarget) -> &'static str {
+    match target {
+        HostTarget::LinuxX86_64 => "Linux on x86_64",
+        HostTarget::LinuxAarch64 => "Linux on aarch64",
+        HostTarget::DarwinAarch64 => "macOS on arm64",
+    }
 }
 
 /// The tone of a notice under the fields; the shell maps it to a banner.
@@ -268,18 +274,18 @@ pub fn test_notices(check: &Check, has_program: bool) -> Vec<Notice> {
             message: "Checking the host.".to_owned(),
             busy: true,
         }],
-        Check::Passed { arch } => {
+        Check::Passed { target } => {
             let mut notices = vec![Notice {
                 tone: Tone::Success,
                 lead: Some("Connected.".to_owned()),
-                message: format!("The host runs Linux on {arch}."),
+                message: format!("The host runs {}.", machine_words(*target)),
                 busy: false,
             }];
             if !has_program {
                 notices.push(Notice {
                     tone: Tone::Warning,
                     lead: None,
-                    message: no_program_sentence(arch),
+                    message: no_program_sentence(*target),
                     busy: false,
                 });
             }
@@ -358,7 +364,7 @@ mod tests {
     #[test]
     fn a_host_is_added_only_for_the_target_its_test_checked() {
         let passed = Check::Passed {
-            arch: "x86_64".to_owned(),
+            target: HostTarget::LinuxX86_64,
         };
         let program = Path::new("program");
         let checked = target("vps");
@@ -424,8 +430,8 @@ mod tests {
 
     #[test]
     fn a_machine_without_a_program_is_said_plainly_with_the_override_named() {
-        let line = no_program_sentence("x86_64");
-        assert!(line.contains("x86_64"), "{line}");
+        let line = no_program_sentence(HostTarget::LinuxX86_64);
+        assert!(line.contains("Linux on x86_64"), "{line}");
         assert!(
             line.ends_with("Choose a program file under Advanced options."),
             "{line}"
@@ -576,7 +582,7 @@ mod tests {
     #[test]
     fn a_passed_check_says_connected_and_names_the_machine() {
         let passed = Check::Passed {
-            arch: "x86_64".to_owned(),
+            target: HostTarget::LinuxX86_64,
         };
         assert_eq!(
             test_notices(&passed, true),
@@ -592,12 +598,15 @@ mod tests {
     #[test]
     fn a_machine_without_a_program_adds_the_warning_that_names_the_override() {
         let passed = Check::Passed {
-            arch: "aarch64".to_owned(),
+            target: HostTarget::LinuxAarch64,
         };
         let notices = test_notices(&passed, false);
         assert_eq!(notices.len(), 2);
         assert_eq!(notices[1].tone, Tone::Warning);
-        assert_eq!(notices[1].message, no_program_sentence("aarch64"));
+        assert_eq!(
+            notices[1].message,
+            no_program_sentence(HostTarget::LinuxAarch64)
+        );
     }
 
     #[test]
@@ -637,19 +646,37 @@ mod tests {
         assert_eq!(
             check_for_machine("Linux", "x86_64"),
             Check::Passed {
-                arch: "x86_64".to_owned(),
+                target: HostTarget::LinuxX86_64,
             }
         );
     }
 
     #[test]
-    fn a_macos_host_fails_its_check_because_its_install_is_not_available() {
+    fn a_macos_arm64_host_passes_its_check_and_says_it_runs_macos() {
         assert_eq!(
             check_for_machine("Darwin", "aarch64"),
-            Check::Failed {
-                sentence: MACOS_INSTALL_UNAVAILABLE.to_owned(),
-                log: Vec::new(),
+            Check::Passed {
+                target: HostTarget::DarwinAarch64,
             }
         );
+        let passed = Check::Passed {
+            target: HostTarget::DarwinAarch64,
+        };
+        assert_eq!(
+            test_notices(&passed, true)[0].message,
+            "The host runs macOS on arm64."
+        );
+    }
+
+    #[test]
+    fn a_machine_massorca_does_not_run_on_fails_its_check() {
+        assert!(matches!(
+            check_for_machine("Darwin", "x86_64"),
+            Check::Failed { .. }
+        ));
+        assert!(matches!(
+            check_for_machine("FreeBSD", "amd64"),
+            Check::Failed { .. }
+        ));
     }
 }

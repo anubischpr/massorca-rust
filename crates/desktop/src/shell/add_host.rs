@@ -259,14 +259,14 @@ impl Shell {
         let Some(flow) = self.add_host.as_mut() else {
             return;
         };
-        let Check::Passed { arch } = flow.check.clone() else {
+        let Check::Passed { target } = flow.check.clone() else {
             return;
         };
         if flow.kind != HostKind::Ssh {
             return;
         }
         let typed = typed_target(flow, cx).ok();
-        let program = program_for(flow.chosen_program.clone(), bundled_program(&arch));
+        let program = program_for(flow.chosen_program.clone(), bundled_program(target));
         let name = name_or_none(flow.name.read(cx).text());
         if !can_add(
             &flow.check,
@@ -315,7 +315,7 @@ pub(super) fn add_host_dialog(flow: &AddHostFlow, shell: &WeakEntity<Shell>, cx:
     let theme = *cx.theme();
     let typed = typed_target(flow, cx).ok();
     let packaged = match &flow.check {
-        Check::Passed { arch } => bundled_program(arch),
+        Check::Passed { target } => bundled_program(*target),
         _ => None,
     };
     let program = program_for(flow.chosen_program.clone(), packaged);
