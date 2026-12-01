@@ -1,5 +1,5 @@
-//! The hosted review commands (decisions 0186, 0188 and 0189): one per `hosted-review/1`, `hosted-review-status/1` and
-//! `hosted-review-pacing/1` method.
+//! The hosted review commands (decisions 0186, 0188, 0189 and 0200): one per `hosted-review/1`, `hosted-review-status/1`,
+//! `hosted-review-pacing/1` and `hosted-review-refresh/1` method.
 //! Ids are the CLI paths.
 
 use serde_json::{Value, json};
@@ -53,6 +53,18 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 "type": "object",
                 "properties": { "force": { "type": "boolean" } }
             }),
+        ),
+        command(
+            "review.refresh",
+            "Queue a background refresh of a workspace's pull or merge request; --active refreshes it first",
+            "hosted_review.enqueue_refresh",
+            workspace_args(json!({ "active": { "type": "boolean" } })),
+        ),
+        command(
+            "review.refresh-now",
+            "Ask the provider for a workspace's pull or merge request now, within a small burst",
+            "hosted_review.refresh_now",
+            workspace_args(json!({})),
         ),
     ]
 }

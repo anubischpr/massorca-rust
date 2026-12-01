@@ -21,6 +21,12 @@ pub const PROVIDER_STATUS: &str = "hosted_review.provider_status";
 /// (decision 0189).
 pub const RATE_LIMIT: &str = "hosted_review.rate_limit";
 
+/// Params: [`HostedReviewRefreshParams`]. Result: [`HostedReviewRefreshQueued`]. Capability `hosted-review-refresh/1`
+/// (decision 0200).
+pub const ENQUEUE_REFRESH: &str = "hosted_review.enqueue_refresh";
+/// Params: [`HostedReviewWorkspaceParams`]. Result: [`HostedReviewForBranch`]. Capability `hosted-review-refresh/1`.
+pub const REFRESH_NOW: &str = "hosted_review.refresh_now";
+
 /// Params of the methods that only name a workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedReviewWorkspaceParams {
@@ -322,4 +328,20 @@ pub struct HostedReviewRateLimit {
     pub paused_until: Option<u64>,
     /// A short sentence for a person. Never the tool's own output.
     pub diagnostic: String,
+}
+
+/// Params of `hosted_review.enqueue_refresh`. `active` marks a workspace a person is looking at; it is refreshed first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReviewRefreshParams {
+    pub workspace: String,
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// Result of `hosted_review.enqueue_refresh`. `queued` is false when the queue is full of active workspaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReviewRefreshQueued {
+    pub queued: bool,
+    /// How many workspaces wait, this one included when queued.
+    pub waiting: u32,
 }
