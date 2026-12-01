@@ -74,7 +74,7 @@ pub use team_routines::{TeamRoutineRow, TeamRoutineRunRow};
 pub use teams::TeamRow;
 pub use workspaces::{
     TASK_START_REQUEST_PREFIX, TASK_WORKTREE_REQUEST_PREFIX, WorkspaceFlags, WorkspaceKind,
-    WorkspaceRow, WorkspaceState,
+    WorkspaceParentLink, WorkspaceParentOrigin, WorkspaceRow, WorkspaceState,
 };
 
 /// A new UUID v7 string; ids sort by creation time.

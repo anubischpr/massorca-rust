@@ -85,6 +85,50 @@ pub struct WorkspaceFlags {
     pub pinned: bool,
 }
 
+/// How a parent link was made (decision 0202). A value a newer build wrote reads as `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceParentOrigin {
+    Manual,
+    Orchestration,
+    Cli,
+    Unknown,
+}
+
+impl WorkspaceParentOrigin {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Orchestration => "orchestration",
+            Self::Cli => "cli",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl ToSql for WorkspaceParentOrigin {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(self.as_str().into())
+    }
+}
+
+impl FromSql for WorkspaceParentOrigin {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        Ok(match value.as_str()? {
+            "manual" => Self::Manual,
+            "orchestration" => Self::Orchestration,
+            "cli" => Self::Cli,
+            _ => Self::Unknown,
+        })
+    }
+}
+
+/// The parent of a workspace: the parent's id and how the link was made (decision 0202).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceParentLink {
+    pub parent_id: String,
+    pub origin: WorkspaceParentOrigin,
+}
+
 /// One row of `workspaces`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRow {
@@ -134,6 +178,15 @@ fn flags_from_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceFlags> {
     Ok(WorkspaceFlags {
         archived: row.get("archived")?,
         pinned: row.get("pinned")?,
+    })
+}
+
+fn parent_link_from_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceParentLink> {
+    Ok(WorkspaceParentLink {
+        parent_id: row.get("parent_workspace_id")?,
+        origin: row
+            .get::<_, Option<WorkspaceParentOrigin>>("parent_origin")?
+            .unwrap_or(WorkspaceParentOrigin::Unknown),
     })
 }
 
@@ -311,6 +364,33 @@ impl Store {
         let changed = self.lock().execute(
             "UPDATE workspaces SET pinned = ?2 WHERE id = ?1",
             params![id, pinned],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The parent link of workspace `id`; `None` when it has no parent or there is no such workspace.
+    pub fn workspace_parent(&self, id: &str) -> Result<Option<WorkspaceParentLink>, StoreError> {
+        self.query_optional(
+            "SELECT parent_workspace_id, parent_origin FROM workspaces WHERE id = ?1 AND parent_workspace_id IS NOT NULL",
+            [id],
+            parent_link_from_row,
+        )
+    }
+
+    /// Sets (`Some`) or clears (`None`) the parent link of workspace `id`. Returns whether a row was found. A parent
+    /// that is not a stored workspace is `StoreError`, since the id must name a row.
+    pub fn set_workspace_parent(
+        &self,
+        id: &str,
+        link: Option<&WorkspaceParentLink>,
+    ) -> Result<bool, StoreError> {
+        let (parent_id, origin) = match link {
+            Some(link) => (Some(link.parent_id.as_str()), Some(link.origin)),
+            None => (None, None),
+        };
+        let changed = self.lock().execute(
+            "UPDATE workspaces SET parent_workspace_id = ?2, parent_origin = ?3 WHERE id = ?1",
+            params![id, parent_id, origin],
         )?;
         Ok(changed > 0)
     }
