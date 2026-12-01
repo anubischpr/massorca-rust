@@ -5,9 +5,6 @@
 //! the journal proves MassOrca made: a link to the canonical copy, a folder with the journal's digest, or a staging folder
 //! the journal names.
 
-// Temporary: nothing calls the journal until the write-path commit, which removes this allow.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;

@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use super::placement_error::PlacementError;
+use super::placement_journal::checkpoint;
 
 /// The most files one placed skill may hold.
 const MAX_FILES: usize = 2_000;
@@ -28,15 +29,21 @@ struct Survey {
     files: Vec<(PathBuf, PathBuf)>,
 }
 
-/// Copies `source` to `target`, which must not exist. The copy is staged beside `target` and renamed into place.
-pub(super) fn place_copy(source: &Path, target: &Path) -> Result<(), PlacementError> {
+/// Copies `source` to `target`, which must not exist. The copy is staged beside `target`, under the name `staging` that the
+/// journal recorded before the copy, and renamed into place.
+pub(super) fn place_copy(
+    source: &Path,
+    target: &Path,
+    staging: &str,
+) -> Result<(), PlacementError> {
     let parent = target.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent).map_err(io_at("cannot create", parent))?;
-    let staging = parent.join(staging_name(target));
+    let staging = parent.join(staging);
     if let Err(error) = copy_tree(source, &staging) {
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
+    checkpoint("copy");
     if fs::symlink_metadata(target).is_ok() {
         let _ = fs::remove_dir_all(&staging);
         return Err(PlacementError::Io {
@@ -181,7 +188,8 @@ fn relative(path: &Path) -> String {
         .join("/")
 }
 
-fn staging_name(target: &Path) -> String {
+/// A fresh staging name for a copy of `target`, `.<name>.placing-<pid>-<nanos>`.
+pub(super) fn staging_name(target: &Path) -> String {
     let name = target
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -190,8 +198,6 @@ fn staging_name(target: &Path) -> String {
 }
 
 /// Whether `staging` is a staging folder name a copy of the skill `name` could have made.
-// Temporary: the journal's undo is the first caller, and it lands with the write path; the allow goes there.
-#[allow(dead_code)]
 pub(super) fn staging_is_of(name: &str, staging: &str) -> bool {
     staging
         .strip_prefix(&format!(".{name}.placing-"))

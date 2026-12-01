@@ -2,7 +2,8 @@
 //! chosen agent's folder an alias to that copy (a relative symlink on Unix, a junction on Windows), or a verified copy when
 //! an alias is refused. Removal checks each placement by how it was made: an alias by its target, a copy by its digest. A
 //! folder the user already has is never overwritten. The root is the home folder for a global placement, or a workspace's
-//! root for a workspace placement (decision 0150); the same rules apply to both.
+//! root for a workspace placement (decision 0150); the same rules apply to both. Every write is journaled and runs under the
+//! store's lock, and an interrupted one is recovered before any placement state is read (decision 0150, crash safety).
 
 use std::fs;
 use std::io;
@@ -10,14 +11,17 @@ use std::path::{Path, PathBuf};
 
 use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
+use super::placement_journal::{Journal, Operation, Placing, Transaction, checkpoint};
 use super::placement_link::{create_link, link_points_to, remove_link};
 use super::placement_lock::with_lock;
 use super::placement_model::{
     AgentOutcome, LinkMode, ManagedAgent, ManagedSkill, Outcome, PlacementPreview, PlacementReport,
     PlacementScope, PlacementStore, Plan, PlannedAgent, SkipCause, Topology,
 };
-use super::placement_record::{load, save};
-use super::placement_tree::{is_link, is_plain_folder, place_copy, sweep_staging, tree_digest};
+use super::placement_record::load;
+use super::placement_tree::{
+    is_link, is_plain_folder, place_copy, staging_name, sweep_staging, tree_digest,
+};
 
 /// What placing `source` in the global folders would do, and the refusals that would stop it. Writes nothing.
 pub fn preview_placement(
@@ -29,7 +33,7 @@ pub fn preview_placement(
     preview_placement_in(home, &PlacementScope::Global, store, source, agents)
 }
 
-/// What placing `source` under `root` for `scope` would do. Writes nothing.
+/// What placing `source` under `root` for `scope` would do. Recovers an interrupted write first; otherwise writes nothing.
 pub fn preview_placement_in(
     root: &Path,
     scope: &PlacementScope,
@@ -38,7 +42,8 @@ pub fn preview_placement_in(
     agents: &[PlacementAgent],
 ) -> Result<PlacementPreview, PlacementError> {
     with_lock(store, false, || {
-        let prepared = prepare(root, scope, store, source, agents)?;
+        let skills = load(store)?;
+        let prepared = prepare(root, scope, &skills, source, agents)?;
         Ok(PlacementPreview {
             name: prepared.name,
             canonical: prepared.canonical,
@@ -103,7 +108,7 @@ pub fn place_skill_with_in(
     })
 }
 
-/// Places `source` under `root` for `scope`; the caller holds the store's lock.
+/// Places `source` under `root` for `scope`. The caller holds the store's lock, which recovery has run under.
 pub(super) fn place_locked(
     root: &Path,
     scope: &PlacementScope,
@@ -112,24 +117,119 @@ pub(super) fn place_locked(
     agents: &[PlacementAgent],
     links: LinkMode,
 ) -> Result<PlacementReport, PlacementError> {
-    let prepared = prepare(root, scope, store, source, agents)?;
-    for folder in skill_folders(root) {
-        sweep_staging(&folder, &prepared.name);
+    let skills = load(store)?;
+    let prepared = prepare(root, scope, &skills, source, agents)?;
+    let journal = Journal::new(
+        Operation::Place,
+        root,
+        scope,
+        &prepared.name,
+        &prepared.digest,
+        Vec::new(),
+    )
+    .with_placing(placing_of(&prepared));
+    let mut tx = Transaction::begin(store, journal)?;
+    sweep_staging_of(root, &prepared.name);
+    match place_steps(&mut tx, &prepared, source, links) {
+        Ok(rows) => {
+            let intended = record_after_placement(skills, scope, &prepared, &rows);
+            tx.commit(&intended)?;
+            Ok(PlacementReport {
+                name: prepared.name,
+                canonical: prepared.canonical,
+                agents: rows,
+            })
+        }
+        Err(error) => {
+            // Why: when the undo fails too, the journal stays for recovery to finish.
+            let _ = tx.abandon();
+            Err(error)
+        }
     }
-    if !prepared.canonical_managed {
-        place_verified_copy(source, &prepared.canonical, &prepared.digest)?;
+}
+
+/// Places `source` as one step of a journaled write whose removals are already made (a refresh). The caller commits the
+/// record that comes back, or undoes the placement and commits `skills` when this fails.
+pub(super) fn place_within(
+    tx: &mut Transaction<'_>,
+    root: &Path,
+    scope: &PlacementScope,
+    skills: &[ManagedSkill],
+    source: &Path,
+    agents: &[PlacementAgent],
+) -> Result<(PlacementReport, Vec<ManagedSkill>), PlacementError> {
+    let prepared = prepare(root, scope, skills, source, agents)?;
+    tx.plan_placing(placing_of(&prepared))?;
+    sweep_staging_of(root, &prepared.name);
+    let rows = place_steps(tx, &prepared, source, LinkMode::Prefer)?;
+    let intended = record_after_placement(skills.to_vec(), scope, &prepared, &rows);
+    Ok((
+        PlacementReport {
+            name: prepared.name,
+            canonical: prepared.canonical,
+            agents: rows,
+        },
+        intended,
+    ))
+}
+
+/// Makes the changes of a placement, each recorded as it completes, and returns what happened for each agent.
+fn place_steps(
+    tx: &mut Transaction<'_>,
+    prepared: &Prepared,
+    source: &Path,
+    links: LinkMode,
+) -> Result<Vec<AgentOutcome>, PlacementError> {
+    if let Some(staging) = &prepared.canonical_staging {
+        checkpoint("canonical");
+        place_verified_copy(source, &prepared.canonical, &prepared.digest, staging)?;
+        tx.complete("canonical".to_owned())?;
     }
-    let rows: Vec<AgentOutcome> = prepared
-        .slots
-        .iter()
-        .map(|slot| AgentOutcome {
+    let mut rows = Vec::with_capacity(prepared.slots.len());
+    for slot in &prepared.slots {
+        let outcome = match (&slot.plan, &slot.path, &slot.staging) {
+            (Plan::Create, Some(path), Some(staging)) => {
+                let step = format!("agent:{}", slot.agent.id());
+                checkpoint(&step);
+                let outcome = place_one(
+                    path,
+                    source,
+                    &prepared.canonical,
+                    &prepared.digest,
+                    links,
+                    staging,
+                );
+                tx.complete(step)?;
+                outcome
+            }
+            _ => settled(slot),
+        };
+        rows.push(AgentOutcome {
             agent: slot.agent,
             path: slot.path.clone(),
-            outcome: act(slot, source, &prepared, links),
-        })
-        .collect();
+            outcome,
+        });
+    }
+    Ok(rows)
+}
 
-    let mut skills = load(store)?;
+/// The outcome of an agent that needs no change: it reads the canonical copy, or its folder is placed or skipped already.
+/// A folder to create always carries its staging name (see `prepare`), so `Create` here means no folder of its own.
+fn settled(slot: &Slot) -> Outcome {
+    match &slot.plan {
+        Plan::Canonical | Plan::Create => Outcome::Canonical,
+        Plan::AlreadyPlaced(topology) => Outcome::AlreadyPlaced(*topology),
+        Plan::Skipped(cause) => Outcome::Skipped(cause.clone()),
+    }
+}
+
+/// The record once a placement has made its changes: the skill with the agents that now hold it, the other skills unchanged.
+fn record_after_placement(
+    mut skills: Vec<ManagedSkill>,
+    scope: &PlacementScope,
+    prepared: &Prepared,
+    rows: &[AgentOutcome],
+) -> Vec<ManagedSkill> {
     let previous = skills
         .iter()
         .position(|skill| skill.name == prepared.name && skill.scope == *scope)
@@ -143,7 +243,7 @@ pub(super) fn place_locked(
             }) || !rows.iter().any(|row| row.agent == kept.agent)
         })
         .collect();
-    for row in &rows {
+    for row in rows {
         if let Some(topology) = placed_topology(&row.outcome) {
             agents_now.push(ManagedAgent {
                 agent: row.agent,
@@ -156,15 +256,10 @@ pub(super) fn place_locked(
         name: prepared.name.clone(),
         scope: scope.clone(),
         canonical: prepared.canonical.clone(),
-        digest: prepared.digest,
+        digest: prepared.digest.clone(),
         agents: agents_now,
     });
-    save(store, &skills)?;
-    Ok(PlacementReport {
-        name: prepared.name,
-        canonical: prepared.canonical,
-        agents: rows,
-    })
+    skills
 }
 
 /// Removes the global MassOrca placements of `name` for `agents`; see [`unplace_skill_in`].
@@ -192,7 +287,7 @@ pub fn unplace_skill_in(
     })
 }
 
-/// Removes the placements of `name` for `scope` under `root`; the caller holds the store's lock.
+/// Removes the placements of `name` for `agents`, as [`unplace_skill_in`]. The caller holds the store's lock.
 pub(super) fn unplace_locked(
     root: &Path,
     scope: &PlacementScope,
@@ -200,83 +295,33 @@ pub(super) fn unplace_locked(
     name: &str,
     agents: &[PlacementAgent],
 ) -> Result<PlacementReport, PlacementError> {
-    let mut skills = load(store)?;
-    let index = skills
+    let skills = load(store)?;
+    let skill = skills
         .iter()
-        .position(|skill| skill.name == name && skill.scope == *scope)
+        .find(|skill| skill.name == name && skill.scope == *scope)
         .ok_or_else(|| PlacementError::NotPlaced(name.to_owned()))?;
-    let mut skill = skills.remove(index);
-    let canonical = canonical_path(root, name);
-    for folder in skill_folders(root) {
-        sweep_staging(&folder, name);
-    }
     let wanted: Vec<PlacementAgent> = if agents.is_empty() {
         skill.agents.iter().map(|row| row.agent).collect()
     } else {
         agents.to_vec()
     };
-
-    let mut rows = Vec::new();
-    let mut kept = Vec::new();
-    for row in std::mem::take(&mut skill.agents) {
-        if !wanted.contains(&row.agent) {
-            kept.push(row);
-            continue;
-        }
-        let expected = agent_folder(root, row.agent, name);
-        // Why: the record never names what is deleted; only the folder this agent reads can go.
-        let outcome = if row.path != expected {
-            Outcome::Skipped(SkipCause::Modified)
-        } else {
-            match expected.as_deref() {
-                // A canonical row is settled once the canonical copy's fate is known.
-                None => Outcome::Removed,
-                Some(path) => removal_outcome(&remove_placement(
-                    path,
-                    row.topology,
-                    &skill.digest,
-                    &canonical,
-                )),
-            }
-        };
-        if matches!(outcome, Outcome::Skipped(_)) {
-            kept.push(row.clone());
-        }
-        rows.push(AgentOutcome {
-            agent: row.agent,
-            path: row.path,
-            outcome,
-        });
-    }
-
-    // Why: the canonical copy goes only when nothing still reaches it, so no alias is left dangling.
-    let canonical_removal = kept
-        .is_empty()
-        .then(|| remove_copy(&canonical, &skill.digest));
-    for row in &mut rows {
-        if row.path.is_none() && row.outcome == Outcome::Removed {
-            row.outcome = match &canonical_removal {
-                None => Outcome::Canonical,
-                Some(removal) => removal_outcome(removal),
-            };
-            if matches!(row.outcome, Outcome::Skipped(_)) {
-                kept.push(ManagedAgent {
-                    agent: row.agent,
-                    path: None,
-                    topology: Topology::Canonical,
-                });
-            }
-        }
-    }
-    let canonical_gone = matches!(canonical_removal, Some(Removal::Gone | Removal::Removed));
-    if !canonical_gone {
-        skill.agents = kept;
-        skills.push(skill);
-    }
-    save(store, &skills)?;
+    let removing = wanted.iter().map(|agent| agent.id().to_owned()).collect();
+    let journal = Journal::new(
+        Operation::Unplace,
+        root,
+        scope,
+        name,
+        &skill.digest,
+        removing,
+    );
+    let mut tx = Transaction::begin(store, journal)?;
+    sweep_staging_of(root, name);
+    // Why: a removal cannot be undone, so a failure here leaves the journal for recovery to finish.
+    let (rows, intended) = remove_steps(&mut tx, root, scope, skills, name, &wanted)?;
+    tx.commit(&intended)?;
     Ok(PlacementReport {
         name: name.to_owned(),
-        canonical,
+        canonical: canonical_path(root, name),
         agents: rows,
     })
 }
@@ -328,7 +373,89 @@ fn switch_locked(
     })
 }
 
-/// The skills MassOrca placed, as recorded, in every scope.
+/// Removes `name`'s placements for `wanted`, each recorded as it completes, and the canonical copy once nothing reaches it.
+/// Returns what happened for each agent and the record that results.
+pub(super) fn remove_steps(
+    tx: &mut Transaction<'_>,
+    root: &Path,
+    scope: &PlacementScope,
+    mut skills: Vec<ManagedSkill>,
+    name: &str,
+    wanted: &[PlacementAgent],
+) -> Result<(Vec<AgentOutcome>, Vec<ManagedSkill>), PlacementError> {
+    let index = skills
+        .iter()
+        .position(|skill| skill.name == name && skill.scope == *scope)
+        .ok_or_else(|| PlacementError::NotPlaced(name.to_owned()))?;
+    let mut skill = skills.remove(index);
+    let canonical = canonical_path(root, name);
+    let mut rows = Vec::new();
+    let mut kept = Vec::new();
+    for row in std::mem::take(&mut skill.agents) {
+        if !wanted.contains(&row.agent) {
+            kept.push(row);
+            continue;
+        }
+        let expected = agent_folder(root, row.agent, name);
+        // Why: the record never names what is deleted; only the folder this agent reads can go.
+        let outcome = if row.path != expected {
+            Outcome::Skipped(SkipCause::Modified)
+        } else {
+            match expected.as_deref() {
+                // A canonical row is settled once the canonical copy's fate is known.
+                None => Outcome::Removed,
+                Some(path) => {
+                    let step = format!("remove:{}", row.agent.id());
+                    checkpoint(&step);
+                    let removal = remove_placement(path, row.topology, &skill.digest, &canonical);
+                    tx.complete(step)?;
+                    removal_outcome(&removal)
+                }
+            }
+        };
+        if matches!(outcome, Outcome::Skipped(_)) {
+            kept.push(row.clone());
+        }
+        rows.push(AgentOutcome {
+            agent: row.agent,
+            path: row.path,
+            outcome,
+        });
+    }
+
+    // Why: the canonical copy goes only when nothing still reaches it, so no alias is left dangling.
+    let canonical_removal = if kept.is_empty() {
+        checkpoint("remove:canonical");
+        let removal = remove_copy(&canonical, &skill.digest);
+        tx.complete("remove:canonical".to_owned())?;
+        Some(removal)
+    } else {
+        None
+    };
+    for row in &mut rows {
+        if row.path.is_none() && row.outcome == Outcome::Removed {
+            row.outcome = match &canonical_removal {
+                None => Outcome::Canonical,
+                Some(removal) => removal_outcome(removal),
+            };
+            if matches!(row.outcome, Outcome::Skipped(_)) {
+                kept.push(ManagedAgent {
+                    agent: row.agent,
+                    path: None,
+                    topology: Topology::Canonical,
+                });
+            }
+        }
+    }
+    let canonical_gone = matches!(canonical_removal, Some(Removal::Gone | Removal::Removed));
+    if !canonical_gone {
+        skill.agents = kept;
+        skills.push(skill);
+    }
+    Ok((rows, skills))
+}
+
+/// The skills MassOrca placed, as recorded, in every scope. Recovers an interrupted write first.
 pub fn managed_placements(store: &PlacementStore) -> Result<Vec<ManagedSkill>, PlacementError> {
     with_lock(store, false, || load(store))
 }
@@ -338,7 +465,8 @@ struct Prepared {
     name: String,
     digest: String,
     canonical: PathBuf,
-    canonical_managed: bool,
+    /// The staging name of the canonical copy, when placing creates it.
+    canonical_staging: Option<String>,
     slots: Vec<Slot>,
 }
 
@@ -346,12 +474,32 @@ struct Slot {
     agent: PlacementAgent,
     path: Option<PathBuf>,
     plan: Plan,
+    /// The staging name of the copy this slot makes, when it makes one.
+    staging: Option<String>,
+}
+
+/// What a placement creates, for the journal: the agent folders it makes and the canonical copy when it makes that.
+fn placing_of(prepared: &Prepared) -> Placing {
+    Placing {
+        agents: prepared
+            .slots
+            .iter()
+            .filter(|slot| slot.staging.is_some())
+            .map(|slot| slot.agent.id().to_owned())
+            .collect(),
+        canonical_staging: prepared.canonical_staging.clone(),
+        agent_staging: prepared
+            .slots
+            .iter()
+            .filter_map(|slot| Some((slot.agent.id().to_owned(), slot.staging.clone()?)))
+            .collect(),
+    }
 }
 
 fn prepare(
     root: &Path,
     scope: &PlacementScope,
-    store: &PlacementStore,
+    skills: &[ManagedSkill],
     source: &Path,
     agents: &[PlacementAgent],
 ) -> Result<Prepared, PlacementError> {
@@ -366,13 +514,10 @@ fn prepare(
     }
     let name = source_name(source)?;
     let digest = tree_digest(source)?;
-    let recorded = load(store)?
-        .into_iter()
+    let recorded = skills
+        .iter()
         .find(|skill| skill.name == name && skill.scope == *scope);
-    if recorded
-        .as_ref()
-        .is_some_and(|skill| skill.digest != digest)
-    {
+    if recorded.is_some_and(|skill| skill.digest != digest) {
         return Err(PlacementError::ContentChanged(name));
     }
 
@@ -396,13 +541,16 @@ fn prepare(
                 agent,
                 path: None,
                 plan: Plan::Canonical,
+                staging: None,
             },
             Some(path) => {
-                let plan = agent_plan(&path, agent, recorded.as_ref(), &digest, &canonical);
+                let plan = agent_plan(&path, agent, recorded, &digest, &canonical);
+                let staging = (plan == Plan::Create).then(|| staging_name(&path));
                 Slot {
                     agent,
                     path: Some(path),
                     plan,
+                    staging,
                 }
             }
         })
@@ -410,8 +558,8 @@ fn prepare(
     Ok(Prepared {
         name,
         digest,
+        canonical_staging: (!canonical_managed).then(|| staging_name(&canonical)),
         canonical,
-        canonical_managed,
         slots,
     })
 }
@@ -448,17 +596,6 @@ fn agent_plan(
     }
 }
 
-fn act(slot: &Slot, source: &Path, prepared: &Prepared, links: LinkMode) -> Outcome {
-    match (&slot.plan, &slot.path) {
-        (Plan::Create, Some(path)) => {
-            place_one(path, source, &prepared.canonical, &prepared.digest, links)
-        }
-        (Plan::Create, None) | (Plan::Canonical, _) => Outcome::Canonical,
-        (Plan::AlreadyPlaced(topology), _) => Outcome::AlreadyPlaced(*topology),
-        (Plan::Skipped(cause), _) => Outcome::Skipped(cause.clone()),
-    }
-}
-
 /// Places one missing folder: an alias when links are preferred and the filesystem takes one, else a copy that must
 /// match the source's digest before it counts.
 fn place_one(
@@ -467,6 +604,7 @@ fn place_one(
     canonical: &Path,
     digest: &str,
     links: LinkMode,
+    staging: &str,
 ) -> Outcome {
     if links == LinkMode::Prefer {
         if let Some(parent) = path.parent() {
@@ -476,15 +614,20 @@ fn place_one(
             return Outcome::Placed(Topology::Alias);
         }
     }
-    match place_verified_copy(source, path, digest) {
+    match place_verified_copy(source, path, digest, staging) {
         Ok(()) => Outcome::Placed(Topology::Copy),
         Err(_) => Outcome::Skipped(SkipCause::CopyFailed),
     }
 }
 
-/// Copies `source` to `target` and keeps the copy only when it matches `digest`.
-fn place_verified_copy(source: &Path, target: &Path, digest: &str) -> Result<(), PlacementError> {
-    place_copy(source, target)?;
+/// Copies `source` to `target`, under the staging name the journal recorded, and keeps the copy only when it matches `digest`.
+fn place_verified_copy(
+    source: &Path,
+    target: &Path,
+    digest: &str,
+    staging: &str,
+) -> Result<(), PlacementError> {
+    place_copy(source, target, staging)?;
     if tree_digest(target).ok().as_deref() == Some(digest) {
         return Ok(());
     }
@@ -504,6 +647,7 @@ fn placed_topology(outcome: &Outcome) -> Option<Topology> {
     }
 }
 
+/// What a removal of one folder or the canonical copy did.
 pub(super) enum Removal {
     Gone,
     Removed,
@@ -584,10 +728,12 @@ pub(super) fn valid_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
+/// The canonical copy of the skill `name` under `root`.
 pub(super) fn canonical_path(root: &Path, name: &str) -> PathBuf {
     root.join(".agents").join("skills").join(name)
 }
 
+/// The folder an agent reads the skill `name` from under `root`, or `None` when it reads the canonical root instead.
 pub(super) fn agent_folder(root: &Path, agent: PlacementAgent, name: &str) -> Option<PathBuf> {
     agent.home_folder().map(|segments| {
         segments
@@ -595,6 +741,13 @@ pub(super) fn agent_folder(root: &Path, agent: PlacementAgent, name: &str) -> Op
             .fold(root.to_path_buf(), |dir, part| dir.join(part))
             .join(name)
     })
+}
+
+/// Removes the staging folders a crash left for the skill `name` under `root`, once they are stale (decision 0150).
+pub(super) fn sweep_staging_of(root: &Path, name: &str) {
+    for folder in skill_folders(root) {
+        sweep_staging(&folder, name);
+    }
 }
 
 /// The folders a placement of any skill can write into under `root`: the canonical root and each agent's own folder.
@@ -623,13 +776,14 @@ mod tests {
         fs::create_dir_all(&source).expect("the source");
         fs::write(source.join("SKILL.md"), "body").expect("the file");
         let target = temp.path().join("skills/release-notes");
+        let staging = staging_name(&target);
 
-        let result = place_verified_copy(&source, &target, "not-the-digest");
+        let result = place_verified_copy(&source, &target, "not-the-digest", &staging);
 
         assert!(matches!(result, Err(PlacementError::Io { .. })));
         assert!(!target.exists(), "the unverified copy is removed");
         let digest = tree_digest(&source).expect("a digest");
-        place_verified_copy(&source, &target, &digest).expect("a matching copy stays");
+        place_verified_copy(&source, &target, &digest, &staging).expect("a matching copy stays");
         assert!(target.join("SKILL.md").is_file());
     }
 }

@@ -18,8 +18,8 @@ mod roots;
 mod walk;
 
 pub use bundled::{
-    BundledSkill, BundledState, BundledStatus, COMMANDS_MARKER, bundled_skills, bundled_status,
-    bundled_statuses, find_bundled, install_bundled, refresh_bundled, render_skill,
+    BundledSkill, BundledState, BundledStatus, COMMANDS_MARKER, bundled_skills, bundled_staging,
+    bundled_status, bundled_statuses, find_bundled, install_bundled, refresh_bundled, render_skill,
     set_command_reference,
 };
 pub use placement::{
