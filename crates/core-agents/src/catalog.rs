@@ -10,7 +10,9 @@ use massorca_protocol::methods::agents::{self as wire, AgentKind, KindCredential
 
 use crate::check_retry::CheckRunner;
 use crate::credentials;
-use crate::kind::{EffortDecl, KindDecl, ModelDecl, PermissionModeDecl, StatusMechanism};
+use crate::kind::{
+    EffortDecl, KindDecl, ListingFormat, ModelDecl, PermissionModeDecl, StatusMechanism,
+};
 use crate::packages::{BuiltInPackages, FIRST_PARTY_PREFIX, KindPackages, PackageKind};
 use crate::paths;
 use crate::provided_env::run_env_problems;
@@ -352,6 +354,13 @@ fn fast_view(decl: &KindDecl) -> wire::KindFast {
 /// A declared `model` as `agent.kinds` lists it: its choices, and never its flag.
 fn model_view(model: &ModelDecl) -> wire::KindModel {
     wire::KindModel {
+        listing: model.discover.as_ref().map(|discover| {
+            if discover.format == ListingFormat::PiTable {
+                wire::ModelListing::OnDemand
+            } else {
+                wire::ModelListing::Background
+            }
+        }),
         choices: model
             .choices
             .iter()

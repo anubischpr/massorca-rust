@@ -11,8 +11,8 @@ use massorca_protocol::methods::agents::{
     AgentModeSet, AgentQueueEditParams, AgentQueueItemRef, AgentQueueList, AgentQueueParams,
     AgentResumeParams, AgentSession, AgentSetModeParams, AgentStartParams, AgentWatchEvent,
     Execution, KindCredentials, KindEffort, KindEffortLevel, KindModel, KindModelChoice,
-    KindPackage, ModeApplied, ModeSource, Outcome, PackageState, PermissionMode, PromptReceipt,
-    ReceiptKind, StatusMechanism,
+    KindPackage, ModeApplied, ModeSource, ModelListing, Outcome, PackageState, PermissionMode,
+    PromptReceipt, ReceiptKind, StatusMechanism,
 };
 use massorca_protocol::methods::agents::{
     AgentArchiveSessionParams, AgentForgetParams, AgentForgetPreview, AgentForgotten,
@@ -289,6 +289,7 @@ fn a_kind_lists_its_model_choices_and_effort_levels_and_an_older_one_has_neither
         default_permission_mode: None,
         chat: None,
         model: Some(KindModel {
+            listing: None,
             choices: vec![
                 KindModelChoice {
                     id: "sonnet".to_owned(),
@@ -1439,6 +1440,7 @@ fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_sess
     );
 
     let choices = KindModel {
+        listing: None,
         choices: vec![
             KindModelChoice {
                 id: "opus".to_owned(),
@@ -1633,4 +1635,18 @@ fn session_metadata_is_flat_on_the_wire() {
         expected[key] = json!(value);
     }
     assert_wire(&session, &expected);
+}
+
+#[test]
+fn a_model_listing_says_when_it_may_run_and_a_newer_value_decodes_as_unknown() {
+    let on_demand = KindModel {
+        listing: Some(ModelListing::OnDemand),
+        choices: Vec::new(),
+    };
+    assert_wire(&on_demand, &json!({ "listing": "on_demand" }));
+    let absent: KindModel = serde_json::from_value(json!({})).expect("an older service's model");
+    assert_eq!(absent.listing, None);
+    let newer: KindModel =
+        serde_json::from_value(json!({ "listing": "hourly" })).expect("a newer service's model");
+    assert_eq!(newer.listing, Some(ModelListing::Unknown));
 }

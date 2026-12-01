@@ -199,6 +199,7 @@ mod tests {
     fn claude() -> AgentKind {
         let mut kind = agent_kind("claude", "Claude", PackageState::Enabled);
         kind.model = Some(KindModel {
+            listing: None,
             choices: vec![choice("opus", false, true), choice("sonnet", true, false)],
         });
         kind.effort = Some(KindEffort {

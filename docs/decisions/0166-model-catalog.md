@@ -162,3 +162,9 @@ This amendment supersedes the exclusion of Gentle Shell and of the Pi table in t
   captured model names and the `glm5.3` row. Its preamble lines and its other cells are approximations, and it has one
   synthetic row without thinking. The capture does not show which stream carries the table; standard output is assumed.
   What a run provisions was not observed.
+
+- **When a client may list (amendment of 2026-12-01).** `agent.kinds` shows each model block's `listing`: `background`
+  for a listing a client may read at any time, `on_demand` for one that runs a program that may change the vendor's own
+  files (Gentle Shell's `pi-table`). A client reads an `on_demand` listing only when the person asks for the models, such
+  as when a picker opens, never on connect or in the background. Absent means the kind lists no models or the service is
+  older; an unknown value is treated like `on_demand`.
