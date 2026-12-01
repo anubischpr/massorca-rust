@@ -500,6 +500,7 @@ impl Composer {
             TextAreaEvent::Key(TextAreaKey::Enter) => self.enter(false, cx),
             TextAreaEvent::Key(TextAreaKey::ModifiedEnter) => self.enter(true, cx),
             TextAreaEvent::Key(TextAreaKey::Escape) => self.escape(cx),
+            TextAreaEvent::Key(TextAreaKey::Up | TextAreaKey::Down) | TextAreaEvent::CaretMoved => {}
             TextAreaEvent::HistoryPrevious => {
                 if let Some(text) = self.history.older() {
                     self.set_draft(&text, cx);

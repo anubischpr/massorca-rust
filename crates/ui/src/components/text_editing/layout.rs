@@ -6,7 +6,11 @@ use std::ops::Range;
 
 use gpui::{Bounds, Hsla, PaintQuad, Pixels, Point, WrappedLine, fill, point, px};
 
+use super::text_area::inline_token::{TokenSpan, buffer_offset, display_offset};
+
 /// The lines of the last shaping, with the byte offset and the top of each hard line.
+/// Every offset this type takes or returns is a buffer offset; the token spans map them to the
+/// shaped text, where each token shows its label.
 #[derive(Debug)]
 pub struct Shaped {
     pub lines: Vec<WrappedLine>,
@@ -15,10 +19,16 @@ pub struct Shaped {
     pub line_height: Pixels,
     wrap_width: Pixels,
     pub content_height: Pixels,
+    spans: Vec<TokenSpan>,
 }
 
 impl Shaped {
-    pub fn new(lines: Vec<WrappedLine>, line_height: Pixels, wrap_width: Pixels) -> Self {
+    pub(crate) fn new(
+        lines: Vec<WrappedLine>,
+        line_height: Pixels,
+        wrap_width: Pixels,
+        spans: Vec<TokenSpan>,
+    ) -> Self {
         let mut starts = Vec::with_capacity(lines.len());
         let mut tops = Vec::with_capacity(lines.len());
         let (mut start, mut top) = (0, px(0.));
@@ -36,7 +46,33 @@ impl Shaped {
             line_height,
             wrap_width,
             content_height,
+            spans,
         }
+    }
+
+    /// The token spans in order, for the chips the element paints.
+    pub(crate) fn token_spans(&self) -> &[TokenSpan] {
+        &self.spans
+    }
+
+    /// The rectangle of a chip in window coordinates, centred on its row; `None` when the chip
+    /// wraps onto another row, which it does not draw as one piece.
+    pub(crate) fn chip_rect(
+        &self,
+        span: &TokenSpan,
+        origin: Point<Pixels>,
+        height: Pixels,
+    ) -> Option<Bounds<Pixels>> {
+        let start = self.point_for_display(span.display.start)?;
+        let end = self.point_for_display(span.display.end)?;
+        if start.y != end.y {
+            return None;
+        }
+        let top = origin.y + start.y + (self.line_height - height) / 2.;
+        Some(Bounds::from_corners(
+            point(origin.x + start.x, top),
+            point(origin.x + end.x, top + height),
+        ))
     }
 
     /// The hard line that holds `offset`; a newline belongs to the line before it.
@@ -48,6 +84,11 @@ impl Shaped {
 
     /// The caret position of `offset`, relative to the top-left of the content.
     pub fn point_for_offset(&self, offset: usize) -> Option<Point<Pixels>> {
+        self.point_for_display(display_offset(&self.spans, offset))
+    }
+
+    /// The position of an offset in the shaped text.
+    fn point_for_display(&self, offset: usize) -> Option<Point<Pixels>> {
         let line = self.line_for_offset(offset);
         let local = offset.checked_sub(*self.starts.get(line)?)?;
         let at = self
@@ -70,11 +111,19 @@ impl Shaped {
             match self.lines[line].closest_index_for_position(point(at.x, y), self.line_height) {
                 Ok(index) | Err(index) => index,
             };
-        self.starts[line] + within.min(self.lines[line].len())
+        buffer_offset(
+            &self.spans,
+            self.starts[line] + within.min(self.lines[line].len()),
+        )
     }
 
     /// The visual row that holds `offset`, as absolute byte offsets.
     pub fn row_range(&self, offset: usize) -> Range<usize> {
+        let row = self.row_range_display(display_offset(&self.spans, offset));
+        buffer_offset(&self.spans, row.start)..buffer_offset(&self.spans, row.end)
+    }
+
+    fn row_range_display(&self, offset: usize) -> Range<usize> {
         let line = self.line_for_offset(offset);
         let start = self.starts[line];
         let wrapped = &self.lines[line];
@@ -93,6 +142,8 @@ impl Shaped {
         origin: Point<Pixels>,
         color: Hsla,
     ) -> Vec<PaintQuad> {
+        let range =
+            display_offset(&self.spans, range.start)..display_offset(&self.spans, range.end);
         let mut quads = Vec::new();
         for (index, line) in self.lines.iter().enumerate() {
             let start = self.starts[index];

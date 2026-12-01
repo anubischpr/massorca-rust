@@ -4,6 +4,7 @@
 
 mod editing;
 mod element;
+pub(crate) mod inline_token;
 mod pointer;
 mod render;
 mod shaping;
@@ -21,6 +22,9 @@ use super::layout::Shaped;
 use super::{TextBuffer, normalize_line_breaks};
 use crate::key_table::{self, KeyGroup};
 use crate::tokens::{SIZE_COMPOSER_MAX_HEIGHT, SIZE_COMPOSER_MIN_HEIGHT};
+use inline_token::{expand, next_glyph};
+
+pub use inline_token::{InlineToken, TokenIcon};
 
 actions!(
     text_area,
@@ -70,6 +74,10 @@ pub enum TextAreaKey {
     ModifiedEnter,
     /// Escape.
     Escape,
+    /// Up, only while the owner claims navigation (see `set_claims_navigation`).
+    Up,
+    /// Down, only while the owner claims navigation.
+    Down,
 }
 
 /// What a [`TextArea`] emits; subscribe with `cx.subscribe`.
@@ -83,6 +91,8 @@ pub enum TextAreaEvent {
     HistoryPrevious,
     /// Down in an empty area.
     HistoryNext,
+    /// The caret moved by a key; the owner may re-read the text around it.
+    CaretMoved,
 }
 
 /// Multi-line text input. It owns its text and focus; the owner subscribes to its events.
@@ -103,6 +113,10 @@ pub struct TextArea {
     /// Scroll so the caret row is in view on the next paint; set by edits and caret moves.
     ensure_caret: bool,
     selecting: bool,
+    /// The tokens in the buffer, each by the private-use character that stands for it.
+    tokens: Vec<(char, InlineToken)>,
+    /// Whether the owner takes Up, Down (and Tab) for its own list; see `set_claims_navigation`.
+    claims_navigation: bool,
 }
 
 impl EventEmitter<TextAreaEvent> for TextArea {}
@@ -129,6 +143,8 @@ impl TextArea {
             scroll: px(0.),
             ensure_caret: false,
             selecting: false,
+            tokens: Vec::new(),
+            claims_navigation: false,
         }
     }
 
@@ -177,6 +193,76 @@ impl TextArea {
     /// Whether an IME composition is in progress; Enter then confirms it.
     pub fn is_composing(&self) -> bool {
         self.buffer.marked().is_some()
+    }
+
+    /// Lets the owner take Up, Down and Tab for its own list: while set they emit `Key` events
+    /// and the caret stays put.
+    pub fn set_claims_navigation(&mut self, claims: bool) {
+        self.claims_navigation = claims;
+    }
+
+    /// Inserts a token at the caret, replacing the selection, without a window.
+    pub fn insert_token(&mut self, token: InlineToken, cx: &mut Context<Self>) {
+        let text = self.register_token(token);
+        self.edit_in_place(|buffer| buffer.insert(&text), cx);
+    }
+
+    /// Replaces the `bytes` before the caret with a token, as accepting a mention does.
+    pub fn replace_before_caret_with_token(
+        &mut self,
+        bytes: usize,
+        token: InlineToken,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.register_token(token);
+        let end = self.buffer.cursor();
+        let start = end.saturating_sub(bytes);
+        self.edit_in_place(
+            |buffer| {
+                buffer.move_to(start);
+                buffer.select_to(end);
+                buffer.insert(&text)
+            },
+            cx,
+        );
+    }
+
+    /// The attachment paths of the tokens still in the text, in order.
+    pub fn attachments(&self) -> Vec<SharedString> {
+        self.buffer
+            .text()
+            .chars()
+            .filter_map(|character| {
+                let (_, token) = self.tokens.iter().find(|(glyph, _)| *glyph == character)?;
+                token.attachment.clone()
+            })
+            .collect()
+    }
+
+    /// The text a message carries: each token's wire text in its place.
+    pub fn sent_text(&self) -> String {
+        expand(self.buffer.text(), &self.tokens, |token| token.wire.as_ref())
+    }
+
+    /// The caret in the last paint, relative to the top-left of the text.
+    pub fn caret_point(&self) -> Option<Point<Pixels>> {
+        self.shaped.as_ref()?.point_for_offset(self.buffer.cursor())
+    }
+
+    /// The plain text of a range, each token as its copy text.
+    fn plain_text(&self, range: Range<usize>) -> String {
+        expand(&self.buffer.text()[range], &self.tokens, |token| token.copy.as_ref())
+    }
+
+    /// Records a token and returns the text that stands for it in the buffer.
+    fn register_token(&mut self, token: InlineToken) -> String {
+        match next_glyph(self.tokens.len()) {
+            Some(glyph) => {
+                self.tokens.push((glyph, token));
+                glyph.to_string()
+            }
+            None => token.wire.to_string(),
+        }
     }
 
     /// Replaces the whole text without a window; emits `Changed` when the text differed.
@@ -393,6 +479,62 @@ mod tests {
                 TextAreaEvent::HistoryPrevious,
             ]
         );
+    }
+
+    #[gpui::test]
+    fn a_token_is_one_step_for_the_caret_and_one_press_to_delete(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (area, cx) = cx.add_window_view(|_, cx| TextArea::new(cx));
+        focus_and_draw(&area, cx);
+        cx.simulate_input("x");
+        area.update(cx, |area, cx| {
+            area.insert_token(InlineToken::new("Claude", "@Claude", "@Claude"), cx)
+        });
+        cx.simulate_input("y");
+        cx.simulate_keystrokes("left left");
+        assert_eq!(area.read_with(cx, |area, _| area.cursor()), 1, "the token is one step");
+        cx.simulate_keystrokes("delete");
+        assert_eq!(text_of(&area, cx), "xy", "one press removes the whole token");
+    }
+
+    #[gpui::test]
+    fn copy_gives_the_plain_text_and_send_gives_the_wire_text(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (area, cx) = cx.add_window_view(|_, cx| TextArea::new(cx));
+        focus_and_draw(&area, cx);
+        cx.simulate_input("ask ");
+        area.update(cx, |area, cx| {
+            area.insert_token(
+                InlineToken::new("Fix the build", "@Fix the build", "@Fix the build"),
+                cx,
+            )
+        });
+        cx.simulate_input(" now");
+        assert_eq!(area.read_with(cx, |area, _| area.sent_text()), "ask @Fix the build now");
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_keystrokes("secondary-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            Some("ask @Fix the build now")
+        );
+    }
+
+    #[gpui::test]
+    fn up_and_down_reach_the_owner_while_it_claims_them(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (area, cx) = cx.add_window_view(|_, cx| TextArea::new(cx).with_text("ab\ncd"));
+        area.update(cx, |area, _| area.set_claims_navigation(true));
+        let events = record_events(&area, cx);
+        focus_and_draw(&area, cx);
+        cx.simulate_keystrokes("up down");
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                TextAreaEvent::Key(TextAreaKey::Up),
+                TextAreaEvent::Key(TextAreaKey::Down),
+            ]
+        );
+        assert_eq!(area.read_with(cx, |area, _| area.cursor()), 5, "the caret stays put");
     }
 
     #[gpui::test]

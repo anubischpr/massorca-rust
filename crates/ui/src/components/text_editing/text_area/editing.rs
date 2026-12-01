@@ -2,7 +2,7 @@
 
 use gpui::{ClipboardItem, Context, Window, point};
 
-use super::{TextArea, TextAreaEvent};
+use super::{TextArea, TextAreaEvent, TextAreaKey};
 use crate::components::text_editing::{TextBuffer, normalize_line_breaks};
 
 impl TextArea {
@@ -17,10 +17,12 @@ impl TextArea {
         self.ensure_caret = ensure_caret;
         change(&mut self.buffer);
         window.notify_text_selection_changed(&self.focus_handle);
+        cx.emit(TextAreaEvent::CaretMoved);
         cx.notify();
     }
 
     /// Up and Down move between visual rows; with nothing typed they ask the owner for history.
+    /// While the owner claims navigation they only ask the owner.
     pub(super) fn move_vertical(
         &mut self,
         down: bool,
@@ -28,6 +30,11 @@ impl TextArea {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.claims_navigation {
+            let key = if down { TextAreaKey::Down } else { TextAreaKey::Up };
+            cx.emit(TextAreaEvent::Key(key));
+            return;
+        }
         if self.buffer.is_empty() {
             let event = if down {
                 TextAreaEvent::HistoryNext
@@ -101,9 +108,9 @@ impl TextArea {
     }
 
     pub(super) fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        let selected = self.buffer.selected_text();
+        let selected = self.plain_text(self.buffer.selected());
         if !selected.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(selected.to_owned()));
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
         }
     }
 

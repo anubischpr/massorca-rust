@@ -4,14 +4,19 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, AvailableSpace, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity,
-    GlobalElementId, Hsla, LayoutId, PaintQuad, Pixels, Style, TextAlign, Window, fill, point, px,
-    relative, size,
+    AnyElement, App, AvailableSpace, BorderStyle, Bounds, ContentMask, Corners, Edges, Element,
+    ElementId, ElementInputHandler, Entity, GlobalElementId, Hsla, LayoutId, PaintQuad, Point, Pixels,
+    Style, TextAlign, Window, fill, point, px, quad, relative, size,
 };
 
 use super::TextArea;
 use crate::components::text_editing::layout::{Shaped, scroll_for_caret};
 use crate::theme::ActiveTheme;
+
+/// A chip's height, the icon's size and the icon's inset from the chip's left edge.
+const CHIP_HEIGHT: f32 = 20.;
+const CHIP_ICON_SIZE: f32 = 16.;
+const CHIP_ICON_LEFT: f32 = 4.;
 
 /// Lays out the text, paints it and registers the platform input handler.
 pub(super) struct TextAreaElement {
@@ -23,6 +28,10 @@ pub(super) struct Prepaint {
     scroll: Pixels,
     selection: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
+    /// The chips' rounded rectangles, painted under the text.
+    chips: Vec<PaintQuad>,
+    /// The chips' icons, laid out at their places and painted last.
+    icons: Vec<AnyElement>,
 }
 
 impl Element for TextAreaElement {
@@ -87,6 +96,14 @@ impl Element for TextAreaElement {
             f32::from(shaped.content_height),
         ));
         let origin = point(bounds.left(), bounds.top() - scroll);
+        let (chips, icons) = chip_paint(
+            &shaped,
+            origin,
+            Hsla::from(palette.surface.sunken),
+            Hsla::from(palette.border.subtle),
+            window,
+            cx,
+        );
         let (selection, caret) = if !selected.is_empty() {
             let quads = shaped.selection_quads(selected, origin, Hsla::from(palette.selection.bg));
             (quads, None)
@@ -116,6 +133,8 @@ impl Element for TextAreaElement {
             scroll,
             selection,
             caret,
+            chips,
+            icons,
         }
     }
 
@@ -138,6 +157,9 @@ impl Element for TextAreaElement {
         let top = bounds.top() - prepaint.scroll;
         let line_height = prepaint.shaped.line_height;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for quad in prepaint.chips.drain(..) {
+                window.paint_quad(quad);
+            }
             for quad in prepaint.selection.drain(..) {
                 window.paint_quad(quad);
             }
@@ -155,6 +177,47 @@ impl Element for TextAreaElement {
             if let Some(caret) = prepaint.caret.take() {
                 window.paint_quad(caret);
             }
+            for icon in prepaint.icons.iter_mut() {
+                icon.paint(window, cx);
+            }
         });
     }
+}
+
+/// The chips' rounded rectangles and their icons, placed in window coordinates. A chip that
+/// wraps onto another row draws no rectangle.
+fn chip_paint(
+    shaped: &Shaped,
+    origin: Point<Pixels>,
+    fill_color: Hsla,
+    border_color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Vec<PaintQuad>, Vec<AnyElement>) {
+    let mut quads = Vec::new();
+    let mut icons = Vec::new();
+    for span in shaped.token_spans() {
+        let Some(rect) = shaped.chip_rect(span, origin, px(CHIP_HEIGHT)) else {
+            continue;
+        };
+        quads.push(quad(
+            rect,
+            Corners::all(px(CHIP_HEIGHT / 2.)),
+            fill_color,
+            Edges::all(px(1.)),
+            border_color,
+            BorderStyle::default(),
+        ));
+        if let Some(icon) = &span.icon {
+            let mut element = icon.build();
+            let at = point(
+                rect.left() + px(CHIP_ICON_LEFT),
+                rect.top() + px((CHIP_HEIGHT - CHIP_ICON_SIZE) / 2.),
+            );
+            let edge = AvailableSpace::Definite(px(CHIP_ICON_SIZE));
+            element.prepaint_as_root(at, size(edge, edge), window, cx);
+            icons.push(element);
+        }
+    }
+    (quads, icons)
 }
