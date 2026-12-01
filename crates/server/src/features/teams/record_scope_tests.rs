@@ -5,8 +5,8 @@ use massorca_core_store::{BotRow, Store, TaskRow, now_ms};
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::codes;
 use massorca_protocol::methods::teams::{
-    BotAddParams, BotRemoveParams, BotUpdateParams, TeamDelegateParams, TeamProjectAddParams,
-    TeamProjectUpdateParams,
+    BotAddParams, BotRemoveParams, BotUpdateParams, TeamCreateParams, TeamDelegateParams,
+    TeamProjectAddParams, TeamProjectUpdateParams, TeamUpdateParams,
 };
 
 use super::scope_tests::{board, project, run, task};
@@ -385,3 +385,92 @@ fn a_coordinator_edits_what_runs_in_its_scope_and_nothing_else() {
     refused(create(&in_app, "scratch", None));
     refused(create(&coordinator, "code", Some("app")));
 }
+
+fn team_change(team: &str) -> TeamUpdateParams {
+    TeamUpdateParams {
+        team: team.to_owned(),
+        name: None,
+        purpose: None,
+        character: None,
+        access: None,
+        workspaces: None,
+    }
+}
+
+/// The owner addresses a team by its name (`@team:Name` in a room line), so a run never makes a team nor changes what
+/// a name points to outside its scope (decision 0191, G-i): its create is refused, and so is a rename of a team that
+/// runs outside its scope. Other edits stay as they were, and the owner is unaffected.
+#[test]
+fn a_run_creates_no_team_and_renames_only_a_team_in_its_scope() {
+    let store = board();
+    let in_folder_b = run("b-lead", "folder-b", "bot-teams", true);
+    let create = |principal: &Principal, name: &str| {
+        super::team::create_team(
+            &store,
+            principal,
+            TeamCreateParams {
+                name: name.to_owned(),
+                purpose: None,
+                character: None,
+                access: None,
+                workspaces: None,
+            },
+        )
+    };
+
+    let created = create(&in_folder_b, "a-twin").unwrap_err();
+    assert_eq!(
+        created.code,
+        codes::PERMISSION_RUN_SCOPE,
+        "{}",
+        created.message
+    );
+    assert!(created.message.contains("owner"), "{}", created.message);
+    assert!(
+        created.message.contains("team.create"),
+        "{}",
+        created.message
+    );
+    let data = created.data.expect("the refusal's data");
+    assert_eq!(data["session"], "b-lead");
+    assert_eq!(data["workspace"], "folder-b");
+    assert!(
+        store
+            .list_teams()
+            .unwrap()
+            .iter()
+            .all(|team| team.name != "a-twin")
+    );
+
+    // Team a runs in its folder and in project app, neither the run's: its name is not the run's to move.
+    let rename_a = TeamUpdateParams {
+        name: Some("spare".to_owned()),
+        ..team_change("a")
+    };
+    let renamed = super::team::update_team(&store, &in_folder_b, rename_a.clone()).unwrap_err();
+    assert_eq!(
+        renamed.code,
+        codes::PERMISSION_RUN_SCOPE,
+        "{}",
+        renamed.message
+    );
+    assert_eq!(store.get_team("a").unwrap().unwrap().name, "a");
+
+    // Its own team it renames, and a purpose is no name: those go on, as before.
+    let rename_b = TeamUpdateParams {
+        name: Some("b-renamed".to_owned()),
+        ..team_change("b")
+    };
+    assert!(super::team::update_team(&store, &in_folder_b, rename_b).is_ok());
+    let purpose = TeamUpdateParams {
+        purpose: Some("ships the parser".to_owned()),
+        ..team_change("a")
+    };
+    assert!(super::team::update_team(&store, &in_folder_b, purpose).is_ok());
+
+    // The owner creates and renames any team.
+    assert!(create(&Principal::Owner, "a-twin").is_ok());
+    assert!(super::team::update_team(&store, &Principal::Owner, rename_a).is_ok());
+    assert_eq!(store.get_team("a").unwrap().unwrap().name, "spare");
+}
+

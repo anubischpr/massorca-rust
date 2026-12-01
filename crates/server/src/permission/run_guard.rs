@@ -293,7 +293,7 @@ const HANDLER: &[(&str, &str)] = &[
     ),
     (
         "team.create",
-        "a team record; the handler refuses full access",
+        "the handler refuses a run: the owner addresses a team by its name (G-i)",
     ),
     (
         "team.project_add",
@@ -325,7 +325,7 @@ const HANDLER: &[(&str, &str)] = &[
     ),
     (
         "team.update",
-        "a team record; the handler refuses full access",
+        "the handler refuses full access and checks a rename by every place the team uses (G-i)",
     ),
 ];
 

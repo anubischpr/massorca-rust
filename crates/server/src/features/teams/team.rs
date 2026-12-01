@@ -79,7 +79,11 @@ async fn create(ctx: RequestCtx, mut params: TeamCreateParams) -> Result<Team, E
         None if !is_host_admin(&ctx) || ctx.principal.run().is_some() => TeamAccess::Default,
         access => checked_access(&ctx, access.unwrap_or_default())?,
     });
-    let team = blocking(&ctx, move |store, _agents| create_team(store, params)).await?;
+    let principal = ctx.principal.clone();
+    let team = blocking(&ctx, move |store, _agents| {
+        create_team(store, &principal, params)
+    })
+    .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &team.id);
     Ok(team)
 }
@@ -104,7 +108,11 @@ async fn update(ctx: RequestCtx, params: TeamUpdateParams) -> Result<Team, Error
     if let Some(access) = params.access {
         checked_access(&ctx, access)?;
     }
-    let team = blocking(&ctx, move |store, _agents| update_team(store, params)).await?;
+    let principal = ctx.principal.clone();
+    let team = blocking(&ctx, move |store, _agents| {
+        update_team(store, &principal, params)
+    })
+    .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &team.id);
     Ok(team)
 }
@@ -122,7 +130,22 @@ async fn remove(ctx: RequestCtx, params: TeamRemoveParams) -> Result<Team, Error
     Ok(team)
 }
 
-fn create_team(store: &Store, params: TeamCreateParams) -> Result<Team, ErrorBody> {
+/// Makes a team. Refused for an agent run (decision 0191, G-i): the owner addresses a team by its name, so a run never
+/// makes one, which could take a name the owner means for another.
+pub(super) fn create_team(
+    store: &Store,
+    principal: &Principal,
+    params: TeamCreateParams,
+) -> Result<Team, ErrorBody> {
+    if let Some(run) = principal.run() {
+        let mut refusal = run.refusal(teams::CREATE, None);
+        refusal.message = format!(
+            "team.create from agent run {} is refused: the owner addresses a team by its name, so a run never makes \
+             one; delegate to your own team with team delegate, or ask the owner to create it from their own client",
+            run.session
+        );
+        return Err(refusal.into());
+    }
     let row = TeamRow {
         id: new_id(),
         name: non_blank(&params.name, "the team name")?,
@@ -136,8 +159,17 @@ fn create_team(store: &Store, params: TeamCreateParams) -> Result<Team, ErrorBod
     Ok(team_view(&row))
 }
 
-fn update_team(store: &Store, params: TeamUpdateParams) -> Result<Team, ErrorBody> {
+/// Changes a team. A run renames only a team whose every place is in its scope (decision 0191, G-i), as a bot's rename:
+/// a room line names a team, so a run never changes what a name points to elsewhere.
+pub(super) fn update_team(
+    store: &Store,
+    principal: &Principal,
+    params: TeamUpdateParams,
+) -> Result<Team, ErrorBody> {
     let mut row = selectors::team(store, &params.team)?;
+    if params.name.is_some() {
+        super::require_team_in_scope(store, principal, teams::UPDATE, &row)?;
+    }
     if let Some(name) = params.name {
         row.name = non_blank(&name, "the team name")?;
     }
