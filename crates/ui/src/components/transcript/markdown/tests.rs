@@ -1,9 +1,10 @@
 //! The markdown subset: what the parser makes of each construct, and the styled runs the renderer gives each span.
 
-use gpui::{FontStyle, FontWeight, Hsla, TextRun};
+use gpui::{FontStyle, FontWeight, Hsla, SharedString, TextRun};
 
 use super::inline::{Span, Style, spans};
 use super::parse::{Block, Item, blocks};
+use super::prose_cache::{ProseCache, parses_on_this_thread};
 use super::render::text_runs;
 use crate::text_preferences::monospace_family;
 use crate::theme::Theme;
@@ -322,4 +323,39 @@ fn runs_cover_the_whole_text_in_order() {
         .collect();
     assert_eq!(text.as_ref(), joined.as_str());
     assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), text.len());
+}
+
+#[test]
+fn the_same_text_of_a_row_is_parsed_once() {
+    let cache = ProseCache::default();
+    let answer: SharedString = "answer".into();
+    let before = parses_on_this_thread();
+    cache.blocks(&answer, "## Plan\n\nSome **text**.");
+    cache.blocks(&answer, "## Plan\n\nSome **text**.");
+    assert_eq!(parses_on_this_thread() - before, 1);
+}
+
+#[test]
+fn a_changed_text_is_parsed_again_but_a_repeat_is_not() {
+    let cache = ProseCache::default();
+    let answer: SharedString = "answer".into();
+    let before = parses_on_this_thread();
+    cache.blocks(&answer, "abc");
+    cache.blocks(&answer, "abc");
+    cache.blocks(&answer, "xyz");
+    cache.blocks(&answer, "xyz, grown");
+    assert_eq!(parses_on_this_thread() - before, 3);
+}
+
+#[test]
+fn each_row_keeps_its_own_blocks() {
+    let cache = ProseCache::default();
+    let answer: SharedString = "answer".into();
+    let other: SharedString = "other".into();
+    let before = parses_on_this_thread();
+    cache.blocks(&answer, "same");
+    cache.blocks(&other, "same");
+    cache.blocks(&answer, "same");
+    cache.blocks(&other, "same");
+    assert_eq!(parses_on_this_thread() - before, 2);
 }

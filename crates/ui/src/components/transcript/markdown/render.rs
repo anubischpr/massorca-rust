@@ -8,7 +8,8 @@ use gpui::{
 };
 
 use super::inline::{Span, Style};
-use super::parse::{Block, Item, blocks};
+use super::parse::{Block, Item};
+use super::prose_cache::ProseCache;
 use crate::components::transcript::cards::caption;
 use crate::text_preferences::{interface_family, monospace_family};
 use crate::theme::TextStyled;
@@ -17,18 +18,24 @@ use crate::tokens::{
     TYPE_BODY_STRONG, TYPE_CHAT, TYPE_LABEL, TYPE_MONO, TYPE_TITLE_SM, TextStyleToken,
 };
 
-/// The markdown source drawn as a column of blocks.
-pub(in crate::components::transcript) fn render_markdown(source: &str, p: Palette) -> AnyElement {
+/// A prose row drawn from its cached blocks, which are parsed again only when the row's text changes.
+pub(in crate::components::transcript) fn render_prose(
+    cache: &ProseCache,
+    id: &SharedString,
+    text: &str,
+    p: Palette,
+) -> AnyElement {
+    render_blocks(&cache.blocks(id, text), p)
+}
+
+/// The blocks of one message as a column of elements.
+fn render_blocks(blocks: &[Block], p: Palette) -> AnyElement {
     let ink = Hsla::from(p.text.primary);
     div()
         .flex()
         .flex_col()
         .gap(px(SPACE_2))
-        .children(
-            blocks(source)
-                .iter()
-                .map(|block| block_element(block, ink, p)),
-        )
+        .children(blocks.iter().map(|block| block_element(block, ink, p)))
         .into_any_element()
 }
 

@@ -434,3 +434,16 @@ fn a_markdown_answer_draws_each_of_its_blocks(cx: &mut TestAppContext) {
     let answer = "## Archivos principales\n\n**Sentipensantes** with `code` and a [link](https://example.com).\n\n- one\n  - nested\n\n> quoted\n\n| Name | Size |\n|---|---|\n| a.html | 42 KB |\n\n```rust\nfn main() {}\n```";
     let _ = open(cx, vec![prose("answer", answer)], None);
 }
+
+#[gpui::test]
+fn an_unchanged_answer_is_parsed_once_across_frames(cx: &mut TestAppContext) {
+    let before = super::markdown::parses_on_this_thread();
+    let (_view, _asked, cx) = open(
+        cx,
+        vec![prose("answer", "## Plan\n\nRead **two** files.")],
+        None,
+    );
+    draw(cx);
+    draw(cx);
+    assert_eq!(super::markdown::parses_on_this_thread() - before, 1);
+}

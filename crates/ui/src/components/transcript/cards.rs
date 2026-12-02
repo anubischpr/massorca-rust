@@ -16,6 +16,7 @@ use crate::tokens::{
     TYPE_BODY_SM, TYPE_CAPTION, TYPE_CHAT, TYPE_MONO_SM,
 };
 
+use super::markdown::ProseCache;
 use super::{NoticeLevel, StepRow, StepState, TurnState};
 
 /// A diff in a transcript is a snippet; the Work panel opens the whole file.
@@ -40,9 +41,14 @@ pub fn user_message(text: &SharedString, p: Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// The agent's text: markdown drawn in the chat style on the canvas.
-pub fn prose(text: &SharedString, p: Palette) -> AnyElement {
-    super::markdown::render_markdown(text, p)
+/// The agent's text: markdown drawn in the chat style on the canvas, from the row's cached blocks.
+pub(super) fn prose(
+    id: &SharedString,
+    text: &SharedString,
+    cache: &ProseCache,
+    p: Palette,
+) -> AnyElement {
+    super::markdown::render_prose(cache, id, text, p)
 }
 
 /// Opens or closes a thinking row.
