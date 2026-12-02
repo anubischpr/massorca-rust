@@ -65,6 +65,7 @@ fn picker_state() -> PickerState {
                 name: "Opus 5.5".into(),
                 efforts: levels,
                 default_effort: 1,
+                variants: Vec::new(),
                 fast: false,
                 fast_reason: None,
             }],

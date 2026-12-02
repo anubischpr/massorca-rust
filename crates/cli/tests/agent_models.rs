@@ -982,7 +982,12 @@ fn grouped_kind_json() -> String {
                 "format": "lines",
                 "group_levels": true,
                 "group_variants": true,
-                "featured_prefix": "gemini-"
+                "featured_prefix": "gemini-",
+                "variant_planners": [
+                    { "variant": "gemini-pro-orchestrator-neon", "planner": "gemini-4-neon" },
+                    { "variant": "gemini-pro-orchestrator", "planner": "gemini-4-carbon" },
+                    { "variant": "gemini-pro-orchestrator-argon", "planner": "claude-opus-5-5" }
+                ]
             }
         },
         "effort": {
@@ -993,6 +998,15 @@ fn grouped_kind_json() -> String {
                 { "id": "high", "label": "High" },
                 { "id": "xhigh", "label": "Extra high" },
                 { "id": "max", "label": "Max" }
+            ]
+        },
+        "launch_settings": {
+            "flag": "--settings",
+            "json_path": "orchestrator",
+            "when_model_prefix": "gemini-pro-orchestrator",
+            "fields": [
+                { "id": "planner", "label": "Orchestrator model", "help": "Plans the work." },
+                { "id": "executor", "label": "Executor model", "help": "Carries out the plan." }
             ]
         }
     })
@@ -1065,11 +1079,15 @@ fn a_grouped_listing_shows_one_row_per_model_with_its_levels_and_the_vendors_mod
     assert_eq!(
         models["models"][2]["variants"],
         json!([
-            { "id": "gemini-pro-orchestrator-neon", "label": "Neon" },
-            { "id": "gemini-pro-orchestrator", "label": "Carbon" },
-            { "id": "gemini-pro-orchestrator-argon", "label": "Argon" }
+            { "id": "gemini-pro-orchestrator-neon", "label": "Gemini 4 Neon", "planner": "gemini-4-neon" },
+            { "id": "gemini-pro-orchestrator", "label": "Gemini 4 Carbon", "planner": "gemini-4-carbon" },
+            { "id": "gemini-pro-orchestrator-argon", "label": "Claude Opus 5.5", "planner": "claude-opus-5-5" }
         ]),
         "{models}"
+    );
+    assert!(
+        !models.to_string().contains("Argon"),
+        "the retired name never shows: {models}"
     );
     assert_eq!(
         models["models"][3]["efforts"],

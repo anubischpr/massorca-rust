@@ -132,8 +132,7 @@ fn text_rows_draw_in_timeline_order(cx: &mut TestAppContext) {
     let tops: Vec<gpui::Pixels> = [
         "transcript-row-ask",
         "transcript-row-answer",
-        "transcript-row-think",
-        "transcript-row-tool",
+        "transcript-row-think-fold",
         "transcript-row-note",
         "transcript-row-turn",
     ]
@@ -152,7 +151,7 @@ fn text_rows_draw_in_timeline_order(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_plan_and_a_truncated_diff_draw_in_their_rows(cx: &mut TestAppContext) {
+fn a_plan_draws_in_its_row_and_a_file_change_in_its_fold(cx: &mut TestAppContext) {
     let plan = Rc::new(Plan {
         steps: vec![
             PlanStep::new("Read the spec", StepStatus::Done),
@@ -180,7 +179,9 @@ fn a_plan_and_a_truncated_diff_draw_in_their_rows(cx: &mut TestAppContext) {
     let (_view, _asked, cx) = open(cx, rows, None);
 
     assert!(cx.debug_bounds("transcript-row-plan").is_some());
-    assert!(cx.debug_bounds("transcript-row-diff").is_some());
+    assert!(cx.debug_bounds("transcript-row-diff-fold").is_some());
+    click(cx, "diff-fold-toggle");
+    assert!(cx.debug_bounds("diff-toggle").is_some());
 }
 
 #[gpui::test]
@@ -353,6 +354,7 @@ fn opening_a_thinking_row_shows_its_text(cx: &mut TestAppContext) {
     let (_view, _asked, cx) = open(cx, rows, None);
     assert!(cx.debug_bounds("think-thinking-text").is_none());
 
+    click(cx, "think-fold-toggle");
     click(cx, "think-thinking-toggle");
     assert!(cx.debug_bounds("think-thinking-text").is_some());
 
@@ -446,4 +448,69 @@ fn an_unchanged_answer_is_parsed_once_across_frames(cx: &mut TestAppContext) {
     draw(cx);
     draw(cx);
     assert_eq!(super::markdown::parses_on_this_thread() - before, 1);
+}
+
+fn step_row(id: &str, title: &str, state: StepState) -> TranscriptRow {
+    TranscriptRow::Step {
+        id: id.into(),
+        step: StepRow {
+            title: title.into(),
+            detail: "src/parser.rs".into(),
+            state,
+            output: Some("ok".into()),
+            truncated: false,
+        },
+    }
+}
+
+#[gpui::test]
+fn a_fold_of_steps_is_collapsed_until_it_is_opened(cx: &mut TestAppContext) {
+    let rows = vec![
+        step_row("read", "Read", StepState::Done),
+        step_row("bash", "Bash", StepState::Done),
+        prose("answer", "Done."),
+    ];
+    let (_view, _asked, cx) = open(cx, rows, None);
+    assert!(cx.debug_bounds("transcript-row-read-fold").is_some());
+    assert!(cx.debug_bounds("read-toggle").is_none());
+
+    click(cx, "read-fold-toggle");
+    assert!(cx.debug_bounds("read-toggle").is_some());
+    assert!(cx.debug_bounds("bash-toggle").is_some());
+    assert!(cx.debug_bounds("read-body").is_none());
+
+    click(cx, "read-toggle");
+    assert!(cx.debug_bounds("read-body").is_some());
+}
+
+#[gpui::test]
+fn a_failed_step_and_a_permission_request_show_without_opening_a_fold(cx: &mut TestAppContext) {
+    let rows = vec![
+        step_row("read", "Read", StepState::Done),
+        step_row("bash", "Bash", StepState::Failed),
+        approval("ask", ApprovalState::Pending, false),
+    ];
+    let (_view, _asked, cx) = open(cx, rows, None);
+    assert!(cx.debug_bounds("transcript-row-bash").is_some());
+    assert!(cx.debug_bounds("transcript-row-ask").is_some());
+    assert!(cx.debug_bounds("read-toggle").is_none());
+}
+
+#[gpui::test]
+fn a_file_change_in_a_fold_opens_to_its_diff(cx: &mut TestAppContext) {
+    let file = FileDiff {
+        path: "src/main.rs".into(),
+        status: FileStatus::Modified,
+        hunks: Vec::new(),
+        hidden_after: Vec::new(),
+    };
+    let rows = vec![TranscriptRow::Diff {
+        id: "edit".into(),
+        diff: Rc::new(DiffModel::new(file)),
+        truncated: false,
+    }];
+    let (_view, _asked, cx) = open(cx, rows, None);
+    click(cx, "edit-fold-toggle");
+    click(cx, "edit-toggle");
+    assert!(cx.debug_bounds("edit-toggle").is_some());
 }

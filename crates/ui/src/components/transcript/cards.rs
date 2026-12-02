@@ -16,6 +16,7 @@ use crate::tokens::{
     TYPE_BODY_SM, TYPE_CAPTION, TYPE_CHAT, TYPE_MONO_SM,
 };
 
+use super::fold::Fold;
 use super::markdown::ProseCache;
 use super::{NoticeLevel, StepRow, StepState, TurnState};
 
@@ -111,12 +112,7 @@ pub fn thinking(
 /// A tool call or a subagent: its status glyph and word, its input in mono, and its output in a sunken well. A failed
 /// step is drawn on the error tint.
 pub fn step(step: &StepRow, p: Palette) -> AnyElement {
-    let (agent, word) = match step.state {
-        StepState::Running => (AgentState::Running, "Running"),
-        StepState::Done => (AgentState::Done, "Done"),
-        StepState::Failed => (AgentState::Error, "Failed"),
-        StepState::Interrupted => (AgentState::Idle, "Interrupted"),
-    };
+    let (agent, word) = step_status(step.state);
     let tint = match step.state {
         StepState::Failed => p.agent.error_bg,
         _ => p.surface.raised,
@@ -164,6 +160,137 @@ pub fn step(step: &StepRow, p: Palette) -> AnyElement {
             card.child(sunken_text(&output, step.truncated, p))
         })
         .into_any_element()
+}
+
+/// The status glyph and word a step shows.
+fn step_status(state: StepState) -> (AgentState, &'static str) {
+    match state {
+        StepState::Running => (AgentState::Running, "Running"),
+        StepState::Done => (AgentState::Done, "Done"),
+        StepState::Failed => (AgentState::Error, "Failed"),
+        StepState::Interrupted => (AgentState::Idle, "Interrupted"),
+    }
+}
+
+/// A fold's header: "Thinking", a live glyph while a step runs, then the step count and the last step's name.
+pub(super) fn fold_header(
+    id: &SharedString,
+    fold: &Fold,
+    expanded: bool,
+    toggle: ThinkingToggle,
+    p: Palette,
+) -> AnyElement {
+    let summary = format!("{} · {}", fold.count_text(), fold.last_name());
+    disclosure(
+        id,
+        fold.running(),
+        SharedString::from("Thinking"),
+        Some(SharedString::from(summary)),
+        expanded,
+        toggle,
+        p,
+    )
+}
+
+/// A tool step's one-line header: its glyph, tool name, target, status word and a chevron. A click calls `toggle`.
+pub fn step_header(
+    id: &SharedString,
+    step: &StepRow,
+    expanded: bool,
+    toggle: ThinkingToggle,
+    p: Palette,
+) -> AnyElement {
+    let (agent, word) = step_status(step.state);
+    let key = format!("{id}-toggle");
+    div()
+        .id(key.clone())
+        .debug_selector(move || key)
+        .flex()
+        .items_center()
+        .gap(px(SPACE_2))
+        .cursor_pointer()
+        .child(AgentStatus::new(agent).size(AgentStatusSize::Small))
+        .child(
+            div()
+                .flex_none()
+                .text_style(TYPE_MONO_SM)
+                .text_color(p.text.primary)
+                .child(step.title.clone()),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .text_style(TYPE_MONO_SM)
+                .text_color(p.text.secondary)
+                .child(step.detail.clone()),
+        )
+        .child(caption(word, p))
+        .child(chevron(expanded, p))
+        .on_click(move |_, window, cx| toggle(window, cx))
+        .into_any_element()
+}
+
+/// A tool step's body: its output in a sunken well, or "No output" when it printed nothing.
+pub fn step_body(id: &SharedString, step: &StepRow, p: Palette) -> AnyElement {
+    let key = format!("{id}-body");
+    div()
+        .debug_selector(move || key)
+        .min_w_0()
+        .child(match &step.output {
+            Some(output) => sunken_text(output, step.truncated, p),
+            None => caption("No output", p),
+        })
+        .into_any_element()
+}
+
+/// A one-line disclosure: a live glyph, a title, a detail and a chevron. A click calls `toggle`.
+fn disclosure(
+    id: &SharedString,
+    live: bool,
+    title: SharedString,
+    detail: Option<SharedString>,
+    expanded: bool,
+    toggle: ThinkingToggle,
+    p: Palette,
+) -> AnyElement {
+    let key = format!("{id}-toggle");
+    div()
+        .id(key.clone())
+        .debug_selector(move || key)
+        .flex()
+        .items_center()
+        .gap(px(SPACE_2))
+        .cursor_pointer()
+        .when(live, |row| {
+            row.child(AgentStatus::new(AgentState::Running).size(AgentStatusSize::XSmall))
+        })
+        .child(caption(title, p))
+        .when_some(detail, |row, detail| {
+            row.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_style(TYPE_CAPTION)
+                    .text_color(p.text.tertiary)
+                    .child(detail),
+            )
+        })
+        .child(chevron(expanded, p))
+        .on_click(move |_, window, cx| toggle(window, cx))
+        .into_any_element()
+}
+
+fn chevron(expanded: bool, p: Palette) -> AnyElement {
+    Icon::new(if expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    })
+    .size(IconSize::XSmall)
+    .color(p.text.tertiary)
+    .into_any_element()
 }
 
 /// The plan the agent reported, drawn by PlanView with its own id.
