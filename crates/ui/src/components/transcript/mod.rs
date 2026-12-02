@@ -18,10 +18,12 @@ use crate::tokens::{LAYOUT_CONVERSATION_READING, Palette, SPACE_1, SPACE_3, SPAC
 
 use cards::ThinkingToggle;
 use fold::{Entry, Fold};
+use markdown::ProseCache;
 
 pub mod approval;
 pub mod cards;
 mod fold;
+mod markdown;
 pub mod secret;
 #[cfg(test)]
 mod tests;
@@ -214,6 +216,8 @@ struct TranscriptUi {
     expanded: HashSet<SharedString>,
     /// The id of the first row the list last placed, to tell rows added above it from rows added below.
     first: Option<SharedString>,
+    /// The parsed blocks of each prose row, so a frame parses only the rows whose text changed.
+    prose: ProseCache,
 }
 
 /// Draws a chat session's transcript. Rows are bottom-aligned and the list follows the newest one while the agent
@@ -279,6 +283,7 @@ impl RenderOnce for TranscriptView {
                 list,
                 expanded: HashSet::new(),
                 first: None,
+                prose: ProseCache::default(),
             }
         });
         let list_state = ui.read(cx).list.clone();
@@ -320,8 +325,7 @@ impl RenderOnce for TranscriptView {
                     let key = entry.id().clone();
                     let body = match entry {
                         Entry::Row(row) => {
-                            let expanded = ui.read(cx).expanded.contains(row.id());
-                            render_row(row, ix, expanded, &ui, host.as_ref(), on_action.clone(), p)
+                            render_row(row, ix, cx, &ui, host.as_ref(), on_action.clone(), p)
                         }
                         Entry::Fold(fold) => render_fold(fold, ix, &ui, p, cx),
                     };
@@ -407,7 +411,7 @@ fn render_fold_step(
                 open.then(|| cards::diff(id, diff, *truncated, p)),
             )
         }
-        other => render_row(other, ix, open, ui, None, None, p),
+        other => render_row(other, ix, cx, ui, None, None, p),
     }
 }
 
@@ -440,15 +444,16 @@ fn toggle_at(ui: &Entity<TranscriptUi>, id: SharedString, ix: usize) -> Thinking
 fn render_row(
     row: &TranscriptRow,
     ix: usize,
-    expanded: bool,
+    cx: &App,
     ui: &Entity<TranscriptUi>,
     host: Option<&SharedString>,
     on_action: Option<TranscriptActionHandler>,
     p: Palette,
 ) -> AnyElement {
+    let expanded = ui.read(cx).expanded.contains(row.id());
     match row {
         TranscriptRow::UserMessage { text, .. } => cards::user_message(text, p),
-        TranscriptRow::Prose { text, .. } => cards::prose(text, p),
+        TranscriptRow::Prose { id, text } => cards::prose(id, text, &ui.read(cx).prose, p),
         TranscriptRow::Thinking {
             id,
             text,
