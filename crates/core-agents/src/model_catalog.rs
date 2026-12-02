@@ -289,7 +289,8 @@ pub fn versioned_label(resolved: &str) -> Option<String> {
 /// when it reads as the declared family and a version; else the declared label.
 fn declared_label(id: &str, label: &str, listed: &[Listed]) -> String {
     let Some(item) = listed.iter().find(|item| item.id == id) else {
-        return label.to_owned();
+        // The listing names no row for the alias itself, only its family's versions: the newest of them reads as the alias.
+        return newest_of_family(id, listed).unwrap_or_else(|| label.to_owned());
     };
     if item.replaces_declared {
         return item.label.clone();
@@ -299,6 +300,28 @@ fn declared_label(id: &str, label: &str, listed: &[Listed]) -> String {
         .and_then(versioned_label)
         .or_else(|| display_version(label, &item.label))
         .unwrap_or_else(|| label.to_owned())
+}
+
+/// The versioned label of the newest listed model of `family`, such as `Fable 5.2` for the alias `fable` when the listing
+/// names `claude-fable-5-2` and `claude-fable-5-1`. Only a stable id of the form `<vendor>-<family>-<numbers>` counts (see
+/// [`versioned_label`]), so a preview or dated id never names the alias.
+fn newest_of_family(family: &str, listed: &[Listed]) -> Option<String> {
+    listed
+        .iter()
+        .filter_map(|item| {
+            let mut words = item.id.split('-');
+            let (_vendor, word) = (words.next()?, words.next()?);
+            if word != family {
+                return None;
+            }
+            let version = words
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<u32>, _>>()
+                .ok()?;
+            versioned_label(&item.id).map(|label| (version, label))
+        })
+        .max_by(|left, right| left.0.cmp(&right.0))
+        .map(|(_, label)| label)
 }
 
 /// The levels a declared model offers (decision 0166, amendment). A listing that replaces the declaration for the model
@@ -2246,6 +2269,48 @@ mod tests {
     fn a_parseable_resolved_model_keeps_its_label_over_the_display_name() {
         let row = r#"{"value":"fable","displayName":"Fable 5.1","resolvedModel":"claude-fable-5-2","supportsEffort":false}"#;
         assert_eq!(fable_labels(row), ["Fable 5.2"]);
+    }
+
+    #[test]
+    fn a_declared_alias_without_its_own_row_reads_the_newest_listed_version_of_its_family() {
+        let rows = concat!(
+            r#"{"value":"opus","displayName":"Opus","resolvedModel":"claude-opus-5-5","supportsEffort":false},"#,
+            r#"{"value":"sonnet","displayName":"Sonnet","resolvedModel":"claude-sonnet-5-5","supportsEffort":false},"#,
+            r#"{"value":"claude-fable-5-1","displayName":"Fable 5.1","supportsEffort":false},"#,
+            r#"{"value":"claude-fable-5-2","displayName":"Fable 5.2","supportsEffort":false},"#,
+            r#"{"value":"claude-fable-5-2-preview","displayName":"Fable 5.2 preview","supportsEffort":false}"#,
+        );
+        let listed = parse_listing(ListingFormat::ClaudeControl, &recorded_picker_answer(rows));
+        let labels: Vec<(String, String)> = merge(
+            &[
+                choice("fable", "Fable", false, None),
+                choice("opus", "Opus", false, None),
+                choice("sonnet", "Sonnet", true, None),
+            ],
+            &listed,
+            None,
+        )
+        .into_iter()
+        .take(3)
+        .map(|model| (model.id, model.label))
+        .collect();
+        assert_eq!(
+            labels,
+            [
+                ("fable".to_owned(), "Fable 5.2".to_owned()),
+                ("opus".to_owned(), "Opus 5.5".to_owned()),
+                ("sonnet".to_owned(), "Sonnet 5.5".to_owned()),
+            ]
+        );
+        assert_eq!(
+            fable_labels(r#"{"value":"claude-fable-5-1","displayName":"Fable 5.1"}"#)[0],
+            "Fable 5.1"
+        );
+        assert_eq!(
+            fable_labels(""),
+            ["Fable"],
+            "no family version listed: the bare label stands"
+        );
     }
 
     #[test]
