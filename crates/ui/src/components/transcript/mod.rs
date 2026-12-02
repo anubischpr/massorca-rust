@@ -14,12 +14,14 @@ use crate::components::diff_view::DiffModel;
 use crate::components::plan_view::Plan;
 use crate::components::secret_request_card::{SecretAction, SecretFocus, SecretState};
 use crate::theme::ActiveTheme;
-use crate::tokens::{LAYOUT_CONVERSATION_READING, Palette, SPACE_3, SPACE_4, SPACE_12};
+use crate::tokens::{LAYOUT_CONVERSATION_READING, Palette, SPACE_1, SPACE_3, SPACE_4, SPACE_12};
 
 use cards::ThinkingToggle;
+use fold::{Entry, Fold};
 
 pub mod approval;
 pub mod cards;
+mod fold;
 pub mod secret;
 #[cfg(test)]
 mod tests;
@@ -280,23 +282,24 @@ impl RenderOnce for TranscriptView {
             }
         });
         let list_state = ui.read(cx).list.clone();
-        let first = self.rows.first().map(|row| row.id().clone());
+        let entries = Rc::new(fold::entries(&self.rows));
+        let first = entries.first().map(|entry| entry.id().clone());
         let previous_first = ui.read(cx).first.clone();
         let held = list_state.item_count();
         // Rows that arrived are measured by the list; rows that changed in place are measured again, and the scroll holds.
         // Rows added above the first one (an older page) are spliced in so the rows in view stay where they are.
         let added_above = previous_first
             .as_ref()
-            .filter(|_| held > 0 && self.rows.len() > held)
-            .and_then(|previous| self.rows.iter().position(|row| row.id() == previous))
-            .filter(|above| *above > 0 && above + held == self.rows.len());
-        if held == self.rows.len() {
+            .filter(|_| held > 0 && entries.len() > held)
+            .and_then(|previous| entries.iter().position(|entry| entry.id() == previous))
+            .filter(|above| *above > 0 && above + held == entries.len());
+        if held == entries.len() {
             list_state.remeasure();
         } else if let Some(above) = added_above {
             list_state.splice(0..0, above);
             list_state.remeasure();
         } else {
-            list_state.reset(self.rows.len());
+            list_state.reset(entries.len());
         }
         ui.update(cx, |ui, _| ui.first = first);
         if let Some(reach_top) = self.on_reach_top.clone() {
@@ -306,7 +309,6 @@ impl RenderOnce for TranscriptView {
                 }
             });
         }
-        let rows = self.rows;
         let host = self.host_unreachable;
         let on_action = self.on_action;
         div()
@@ -314,11 +316,15 @@ impl RenderOnce for TranscriptView {
             .size_full()
             .child(
                 list(list_state, move |ix, _window, cx| {
-                    let row = &rows[ix];
-                    let expanded = ui.read(cx).expanded.contains(row.id());
-                    let key = row.id().clone();
-                    let body =
-                        render_row(row, ix, expanded, &ui, host.as_ref(), on_action.clone(), p);
+                    let entry = &entries[ix];
+                    let key = entry.id().clone();
+                    let body = match entry {
+                        Entry::Row(row) => {
+                            let expanded = ui.read(cx).expanded.contains(row.id());
+                            render_row(row, ix, expanded, &ui, host.as_ref(), on_action.clone(), p)
+                        }
+                        Entry::Fold(fold) => render_fold(fold, ix, &ui, p, cx),
+                    };
                     div()
                         .debug_selector(move || format!("transcript-row-{key}"))
                         .w_full()
@@ -337,6 +343,98 @@ impl RenderOnce for TranscriptView {
                 .size_full(),
             )
     }
+}
+
+/// A fold's header, and under it its steps once it is open.
+fn render_fold(
+    fold: &Fold,
+    ix: usize,
+    ui: &Entity<TranscriptUi>,
+    p: Palette,
+    cx: &App,
+) -> AnyElement {
+    let open = ui.read(cx).expanded.contains(&fold.id);
+    let header = cards::fold_header(&fold.id, fold, open, toggle_at(ui, fold.id.clone(), ix), p);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1))
+        .child(header)
+        .when(open, |column| {
+            column.children(
+                fold.steps
+                    .iter()
+                    .map(|row| render_fold_step(row, ix, ui, p, cx)),
+            )
+        })
+        .into_any_element()
+}
+
+/// One step of an open fold, opened by its own header: thinking text, a tool step, or a file change.
+fn render_fold_step(
+    row: &TranscriptRow,
+    ix: usize,
+    ui: &Entity<TranscriptUi>,
+    p: Palette,
+    cx: &App,
+) -> AnyElement {
+    let open = ui.read(cx).expanded.contains(row.id());
+    let toggle = toggle_at(ui, row.id().clone(), ix);
+    match row {
+        TranscriptRow::Thinking {
+            id,
+            text,
+            streaming,
+        } => cards::thinking(id, text, *streaming, open, toggle, p),
+        TranscriptRow::Step { id, step } => with_body(
+            cards::step_header(id, step, open, toggle, p),
+            open.then(|| cards::step_body(id, step, p)),
+        ),
+        TranscriptRow::Diff {
+            id,
+            diff,
+            truncated,
+        } => {
+            let header = StepRow {
+                title: "Changed".into(),
+                detail: diff.file().path.clone(),
+                state: StepState::Done,
+                output: None,
+                truncated: false,
+            };
+            with_body(
+                cards::step_header(id, &header, open, toggle, p),
+                open.then(|| cards::diff(id, diff, *truncated, p)),
+            )
+        }
+        other => render_row(other, ix, open, ui, None, None, p),
+    }
+}
+
+/// A header, with its body under it when it is open.
+fn with_body(header: AnyElement, body: Option<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1))
+        .child(header)
+        .when_some(body, |column, body| column.child(body))
+        .into_any_element()
+}
+
+/// Opens or closes the row or fold `id`, and measures the entry at `ix` again.
+fn toggle_at(ui: &Entity<TranscriptUi>, id: SharedString, ix: usize) -> ThinkingToggle {
+    let ui = ui.clone();
+    let toggle: ThinkingToggle = Rc::new(move |window, cx| {
+        ui.update(cx, |ui, _| {
+            if !ui.expanded.remove(&id) {
+                ui.expanded.insert(id.clone());
+            }
+            ui.list.remeasure_items(ix..ix + 1);
+        });
+        window.refresh();
+    });
+    toggle
 }
 
 fn render_row(
