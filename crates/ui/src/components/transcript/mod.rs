@@ -20,6 +20,7 @@ use cards::ThinkingToggle;
 
 pub mod approval;
 pub mod cards;
+mod markdown;
 pub mod secret;
 #[cfg(test)]
 mod tests;

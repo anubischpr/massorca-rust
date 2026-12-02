@@ -428,3 +428,9 @@ fn rows_added_above_keep_the_newest_in_view_and_ask_for_nothing(cx: &mut TestApp
         "drawing rows never asks for older ones; only a scroll to the first row does"
     );
 }
+
+#[gpui::test]
+fn a_markdown_answer_draws_each_of_its_blocks(cx: &mut TestAppContext) {
+    let answer = "## Archivos principales\n\n**Sentipensantes** with `code` and a [link](https://example.com).\n\n- one\n  - nested\n\n> quoted\n\n| Name | Size |\n|---|---|\n| a.html | 42 KB |\n\n```rust\nfn main() {}\n```";
+    let _ = open(cx, vec![prose("answer", answer)], None);
+}

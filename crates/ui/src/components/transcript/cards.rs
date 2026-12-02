@@ -40,14 +40,9 @@ pub fn user_message(text: &SharedString, p: Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// The agent's text, in the chat style on the canvas.
-// TODO: draw Markdown once crates/ui has a renderer; until then the text is plain.
+/// The agent's text: markdown drawn in the chat style on the canvas.
 pub fn prose(text: &SharedString, p: Palette) -> AnyElement {
-    div()
-        .text_style(TYPE_CHAT)
-        .text_color(p.text.primary)
-        .child(text.clone())
-        .into_any_element()
+    super::markdown::render_markdown(text, p)
 }
 
 /// Opens or closes a thinking row.
