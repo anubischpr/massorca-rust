@@ -1897,43 +1897,129 @@ fn with_the_capability_a_kind_with_no_models_still_sends_neither(cx: &mut TestAp
     assert_eq!((params.model, params.effort), (None, None));
 }
 
-#[test]
-fn a_picked_variant_sends_its_whole_model_id_and_no_effort() {
-    use massorca_protocol::methods::agents::{KindModel, KindModelChoice, ModelVariant};
-    let variant = |id: &str, label: &str| ModelVariant {
+/// Antigravity's Orchestrator: three variants whose planners are listed, with the planners' own levels.
+fn orchestrator_kind() -> AgentKind {
+    use massorca_protocol::methods::agents::{
+        KindEffort, KindEffortLevel, KindModel, KindModelChoice, ModelVariant,
+    };
+    // A variant's label is its planner's name, as the listing gives it (decision 0211).
+    let variant = |id: &str, planner: &str, label: &str| ModelVariant {
         id: id.into(),
         label: label.into(),
+        planner: Some(planner.into()),
+    };
+    let listed = |id: &str, label: &str, efforts: &[&str]| KindModelChoice {
+        id: id.into(),
+        label: label.into(),
+        efforts: Some(efforts.iter().map(|effort| (*effort).to_owned()).collect()),
+        ..crate::service::fixtures::base_kind_model_choice()
     };
     let mut kind = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
+    kind.effort = Some(KindEffort {
+        levels: ["low", "medium", "high"]
+            .into_iter()
+            .map(|id| KindEffortLevel {
+                id: id.into(),
+                label: id.into(),
+            })
+            .collect(),
+        default: Some("high".into()),
+    });
     kind.model = Some(KindModel {
         listing: None,
-        choices: vec![KindModelChoice {
-            default_effort: None,
-            id: "gemini-pro-orchestrator-neon".into(),
-            label: "Orchestrator".into(),
-            variants: vec![
-                variant("gemini-pro-orchestrator-neon", "Neon"),
-                variant("gemini-pro-orchestrator", "Carbon"),
-                variant("gemini-pro-orchestrator-argon", "Argon"),
-            ],
-            ..crate::service::fixtures::base_kind_model_choice()
-        }],
+        choices: vec![
+            KindModelChoice {
+                default_effort: None,
+                id: "gemini-pro-orchestrator-neon".into(),
+                label: "Orchestrator".into(),
+                variants: vec![
+                    variant(
+                        "gemini-pro-orchestrator-neon",
+                        "gemini-4-neon",
+                        "Gemini 4 Neon",
+                    ),
+                    variant(
+                        "gemini-pro-orchestrator",
+                        "gemini-4-carbon",
+                        "Gemini 4 Carbon",
+                    ),
+                    variant(
+                        "gemini-pro-orchestrator-argon",
+                        "claude-opus-5-5",
+                        "Claude Opus 5.5",
+                    ),
+                ],
+                ..crate::service::fixtures::base_kind_model_choice()
+            },
+            listed("gemini-4-neon", "Gemini 4 Neon", &["low", "high"]),
+            listed(
+                "gemini-4-carbon",
+                "Gemini 4 Carbon",
+                &["low", "medium", "high"],
+            ),
+            listed("claude-opus-5-5", "Claude Opus 5.5", &["low", "high"]),
+        ],
     });
-    let kinds = [kind];
-    let picked = |index: usize| {
-        let picker = picker_of(&kinds, "gemini-pro-orchestrator-neon", Some(index));
+    kind
+}
+
+#[test]
+fn a_picked_variant_sends_its_whole_id_and_its_planner_level_as_the_effort() {
+    let kinds = [orchestrator_kind()];
+    let picked = |model: &str, index: Option<usize>| {
+        let picker = picker_of(&kinds, model, index);
         picked_options(&picker, true, &kinds)
     };
-    assert_eq!(
-        picked(2).model.as_deref(),
-        Some("gemini-pro-orchestrator-argon")
+    // Carbon at its Medium: the whole variant id, and the level the kind sends as the planner.
+    let carbon = picked("gemini-pro-orchestrator", Some(1));
+    assert_eq!(carbon.model.as_deref(), Some("gemini-pro-orchestrator"));
+    assert_eq!(carbon.effort.as_deref(), Some("medium"));
+    // No picked level sends no planner level.
+    assert_eq!(picked("gemini-pro-orchestrator", None).effort, None);
+}
+
+#[test]
+fn the_orchestrator_row_names_its_variants_by_their_planners_and_never_argon() {
+    let kinds = [orchestrator_kind()];
+    let installed = crate::model::agent_kinds::session_kind_choices(&kinds);
+    let agents = picker_agents(
+        &kinds,
+        &installed,
+        &std::collections::BTreeMap::new(),
+        false,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeSet::new(),
+        &std::collections::BTreeMap::new(),
     );
-    assert_eq!(picked(2).effort, None);
-    assert_eq!(picked(1).model.as_deref(), Some("gemini-pro-orchestrator"));
-    assert_eq!(picked(1).effort, None);
+    let row = agents
+        .iter()
+        .flat_map(|agent| agent.models.iter())
+        .find(|model| model.id.as_ref() == "gemini-pro-orchestrator-neon")
+        .expect("the Orchestrator row");
+    let names: Vec<&str> = row
+        .variants
+        .iter()
+        .map(|variant| variant.name.as_ref())
+        .collect();
     assert_eq!(
-        picked(0).model.as_deref(),
-        Some("gemini-pro-orchestrator-neon")
+        names,
+        ["Gemini 4 Neon", "Gemini 4 Carbon", "Claude Opus 5.5"]
+    );
+    let shown: Vec<String> = agents
+        .iter()
+        .flat_map(|agent| agent.models.iter())
+        .flat_map(|model| {
+            std::iter::once(model.name.to_string()).chain(
+                model
+                    .variants
+                    .iter()
+                    .map(|variant| variant.name.to_string()),
+            )
+        })
+        .collect();
+    assert!(
+        shown.iter().all(|label| !label.contains("Argon")),
+        "{shown:?}"
     );
 }
 

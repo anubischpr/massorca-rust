@@ -38,6 +38,17 @@ D5 Unconfirmed format. The vendor's parser accepts the full id with its level su
 Orchestrator turn has yet shown that the planner and executor models are used as chosen. The owner will confirm this in
 the vendor's status line. Until then the settings are a launch option, not a verified behaviour.
 
+D6 Variants take their planner's levels. A grouped model (`discover.group_variants`) may declare `variant_planners`: for
+each variant, the listed model whose levels it takes (its planner). The Antigravity Orchestrator's variants are Neon
+(`gemini-4-neon`), Carbon (`gemini-4-carbon`) and a third variant whose planner is `claude-opus-5-5`. That mapping is
+confirmed by the owner on 2026-12-01 from the vendor's menu (third entry). A variant takes its planner's label, so the
+retired name "Argon" never shows, and a variant whose planner the listing does not name is left out. The Orchestrator
+row opens a sub-menu of its variants; its bar shows the planner's levels from low to high, preselecting High when the
+planner takes it, else its highest. A picked level is sent as the planner, `<planner>-<level>`, inside the one
+`--settings` argument and over the saved planner, with no `--effort` flag. A level the listing does not name is not
+sent, so the saved planner or the vendor's default applies. The session keeps the level as its effort, so a resumed
+session shows it. A level picked on a running session is not sent to that session live.
+
 ## Consequences
 
 - The Marketplace item for an agent kind with launch options shows its fields, each picked with the shared model picker.

@@ -11,16 +11,21 @@ use crate::model::agent_models::{DeclaredModel, declared_models};
 /// The section's title. A kind's declaration names no title, only each field's id, label and help, so the title is this.
 pub const SECTION_TITLE: &str = "Launch settings";
 
-/// The id a pick sends for a field: a variant row sends the variant's whole id, a row with levels sends `<row>-<level>`,
-/// and any other row sends its own id. `None` when the kind lists no model with the picked row.
+/// The id a pick sends for a field: a variant sends its planner's level as `<planner>-<level>` (decision 0211), a row
+/// with levels sends `<row>-<level>`, and any other row sends its own id. `None` when the kind lists no model with the
+/// picked row, or a variant names no planner.
 pub fn option_id(kind: &AgentKind, choice: &Choice) -> Option<String> {
     let declared = declared_models(kind);
     let model = declared
         .iter()
-        .find(|model| model.id == choice.model.as_ref())?;
+        .find(|model| model.holds(choice.model.as_ref()))?;
+    if let Some(variant) = model.variant(choice.model.as_ref()) {
+        let planner = variant.planner.as_deref()?;
+        let level = choice.effort.and_then(|index| variant.efforts.get(index))?;
+        return Some(format!("{planner}-{}", level.id));
+    }
     let level = choice.effort.and_then(|index| model.efforts.get(index));
     Some(match level {
-        Some(level) if model.variants => level.id.clone(),
         Some(level) => format!("{}-{}", model.id, level.id),
         None => model.id.clone(),
     })
@@ -30,8 +35,22 @@ pub fn option_id(kind: &AgentKind, choice: &Choice) -> Option<String> {
 /// lists no model with that id.
 pub fn choice_of_option(kind: &AgentKind, value: &str) -> Option<Choice> {
     declared_models(kind).iter().find_map(|model| {
-        if model.variants {
-            return level_choice(model, value);
+        if !model.variants.is_empty() {
+            return model.variants.iter().find_map(|variant| {
+                let level = variant
+                    .planner
+                    .as_deref()
+                    .and_then(|planner| value.strip_prefix(planner)?.strip_prefix('-'))?;
+                let index = variant
+                    .efforts
+                    .iter()
+                    .position(|effort| effort.id == level)?;
+                Some(Choice {
+                    model: variant.id.clone().into(),
+                    effort: Some(index),
+                    fast: false,
+                })
+            });
         }
         if model.id == value {
             let effort = (!model.efforts.is_empty()).then_some(model.default_effort);
@@ -41,18 +60,12 @@ pub fn choice_of_option(kind: &AgentKind, value: &str) -> Option<Choice> {
     })
 }
 
-/// The choice of the row whose level (or variant) has `value` as its id.
+/// The choice of the row whose level has `<row>-<level>` as its value.
 fn level_choice(model: &DeclaredModel, value: &str) -> Option<Choice> {
     model
         .efforts
         .iter()
-        .position(|effort| {
-            if model.variants {
-                effort.id == value
-            } else {
-                format!("{}-{}", model.id, effort.id) == value
-            }
-        })
+        .position(|effort| format!("{}-{}", model.id, effort.id) == value)
         .map(|index| choice(model, Some(index)))
 }
 
@@ -97,18 +110,29 @@ mod tests {
         }
     }
 
-    fn variant(id: &str) -> ModelVariant {
+    fn variant(id: &str, planner: &str) -> ModelVariant {
         ModelVariant {
             id: id.into(),
-            label: id.into(),
+            label: planner.into(),
+            planner: Some(planner.into()),
         }
     }
 
-    /// Antigravity's shape: a row of three variants, and a grouped row with two levels.
+    fn listed(id: &str, efforts: &[&str]) -> KindModelChoice {
+        KindModelChoice {
+            id: id.into(),
+            label: id.into(),
+            efforts: Some(efforts.iter().map(|effort| (*effort).to_owned()).collect()),
+            ..base_kind_model_choice()
+        }
+    }
+
+    /// Antigravity's shape: an Orchestrator row whose variants take their planners' levels, and a grouped row with two
+    /// levels.
     fn antigravity() -> AgentKind {
         let mut kind = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
         kind.effort = Some(KindEffort {
-            levels: vec![level("low"), level("high")],
+            levels: vec![level("low"), level("medium"), level("high")],
             default: Some("high".into()),
         });
         kind.model = Some(KindModel {
@@ -118,18 +142,16 @@ mod tests {
                     id: "gemini-pro-orchestrator-neon".into(),
                     label: "Orchestrator".into(),
                     variants: vec![
-                        variant("gemini-pro-orchestrator-neon"),
-                        variant("gemini-pro-orchestrator"),
-                        variant("gemini-pro-orchestrator-argon"),
+                        variant("gemini-pro-orchestrator-neon", "gemini-4-neon"),
+                        variant("gemini-pro-orchestrator", "gemini-4-carbon"),
+                        variant("gemini-pro-orchestrator-argon", "claude-opus-5-5"),
                     ],
                     ..base_kind_model_choice()
                 },
-                KindModelChoice {
-                    id: "gemini-flash".into(),
-                    label: "Flash".into(),
-                    efforts: Some(vec!["low".into(), "high".into()]),
-                    ..base_kind_model_choice()
-                },
+                listed("gemini-4-neon", &["low", "high"]),
+                listed("gemini-4-carbon", &["low", "medium", "high"]),
+                listed("claude-opus-5-5", &["low", "high"]),
+                listed("gemini-flash", &["low", "high"]),
             ],
         });
         kind
@@ -144,14 +166,30 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_row_sends_the_whole_variant_id() {
+    fn a_variant_sends_its_planner_and_the_picked_level() {
+        assert_eq!(
+            option_id(&antigravity(), &pick("gemini-pro-orchestrator", Some(1))).as_deref(),
+            Some("gemini-4-carbon-medium")
+        );
         assert_eq!(
             option_id(
                 &antigravity(),
-                &pick("gemini-pro-orchestrator-neon", Some(2))
+                &pick("gemini-pro-orchestrator-argon", Some(1))
             )
             .as_deref(),
-            Some("gemini-pro-orchestrator-argon")
+            Some("claude-opus-5-5-high")
+        );
+    }
+
+    #[test]
+    fn a_variant_without_a_listed_planner_sends_nothing() {
+        let mut kind = antigravity();
+        if let Some(model) = kind.model.as_mut() {
+            model.choices[0].variants[1].planner = None;
+        }
+        assert_eq!(
+            option_id(&kind, &pick("gemini-pro-orchestrator", Some(1))),
+            None
         );
     }
 
@@ -173,11 +211,11 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_value_shows_its_row_and_level() {
+    fn a_stored_planner_value_shows_its_variant_and_level() {
         let kind = antigravity();
         assert_eq!(
-            choice_of_option(&kind, "gemini-pro-orchestrator"),
-            Some(pick("gemini-pro-orchestrator-neon", Some(1)))
+            choice_of_option(&kind, "gemini-4-carbon-medium"),
+            Some(pick("gemini-pro-orchestrator", Some(1)))
         );
         assert_eq!(
             choice_of_option(&kind, "gemini-flash-high"),
@@ -189,13 +227,18 @@ mod tests {
             "a row without a level shows the kind's default level"
         );
         assert_eq!(choice_of_option(&kind, "gemini-x"), None);
+        assert_eq!(
+            choice_of_option(&kind, "gemini-pro-orchestrator"),
+            None,
+            "a variant's stored value is its planner's level"
+        );
     }
 
     #[test]
     fn a_pick_round_trips_through_its_stored_value() {
         let kind = antigravity();
         for choice in [
-            pick("gemini-pro-orchestrator-neon", Some(2)),
+            pick("gemini-pro-orchestrator", Some(2)),
             pick("gemini-flash", Some(0)),
         ] {
             let value = option_id(&kind, &choice).expect("listed");

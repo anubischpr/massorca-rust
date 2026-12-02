@@ -25,7 +25,9 @@ use crate::accounts::repair_state;
 use crate::antigravity_usage::latch::write_atomically;
 use crate::catalog::Catalog;
 use crate::credentials;
-use crate::kind::{DiscoverDecl, KindDecl, ListingFormat, ModelChoiceDecl, valid_option_value};
+use crate::kind::{
+    DiscoverDecl, KindDecl, ListingFormat, ModelChoiceDecl, VariantPlannerDecl, valid_option_value,
+};
 use crate::paths::model_listing_file;
 use crate::process_tree;
 use crate::resolve::{SearchEnv, resolve_first};
@@ -287,7 +289,8 @@ pub fn versioned_label(resolved: &str) -> Option<String> {
 /// when it reads as the declared family and a version; else the declared label.
 fn declared_label(id: &str, label: &str, listed: &[Listed]) -> String {
     let Some(item) = listed.iter().find(|item| item.id == id) else {
-        return label.to_owned();
+        // The listing names no row for the alias itself, only its family's versions: the newest of them reads as the alias.
+        return newest_of_family(id, listed).unwrap_or_else(|| label.to_owned());
     };
     if item.replaces_declared {
         return item.label.clone();
@@ -297,6 +300,28 @@ fn declared_label(id: &str, label: &str, listed: &[Listed]) -> String {
         .and_then(versioned_label)
         .or_else(|| display_version(label, &item.label))
         .unwrap_or_else(|| label.to_owned())
+}
+
+/// The versioned label of the newest listed model of `family`, such as `Fable 5.2` for the alias `fable` when the listing
+/// names `claude-fable-5-2` and `claude-fable-5-1`. Only a stable id of the form `<vendor>-<family>-<numbers>` counts (see
+/// [`versioned_label`]), so a preview or dated id never names the alias.
+fn newest_of_family(family: &str, listed: &[Listed]) -> Option<String> {
+    listed
+        .iter()
+        .filter_map(|item| {
+            let mut words = item.id.split('-');
+            let (_vendor, word) = (words.next()?, words.next()?);
+            if word != family {
+                return None;
+            }
+            let version = words
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<u32>, _>>()
+                .ok()?;
+            versioned_label(&item.id).map(|label| (version, label))
+        })
+        .max_by(|left, right| left.0.cmp(&right.0))
+        .map(|(_, label)| label)
 }
 
 /// The levels a declared model offers (decision 0166, amendment). A listing that replaces the declaration for the model
@@ -1128,6 +1153,7 @@ fn group_named_variants(rows: Vec<Listed>) -> Vec<Listed> {
         let entry = ModelVariant {
             id: row.id.clone(),
             label,
+            planner: None,
         };
         match position.get(&name) {
             Some(&index) => grouped[index].variants.push(entry),
@@ -1144,6 +1170,42 @@ fn group_named_variants(rows: Vec<Listed>) -> Vec<Listed> {
         }
     }
     grouped
+}
+
+/// Gives each grouped variant the label of its planner, the listed model its kind names for it (decision 0211), and leaves
+/// out a variant whose planner the listing does not name; a row with no variant left goes too. A kind that names no planner
+/// keeps its variants as listed.
+fn planned_variants(rows: Vec<Listed>, planners: &[VariantPlannerDecl]) -> Vec<Listed> {
+    if planners.is_empty() {
+        return rows;
+    }
+    let labels: HashMap<String, String> = rows
+        .iter()
+        .map(|row| (row.id.clone(), row.label.clone()))
+        .collect();
+    rows.into_iter()
+        .filter_map(|mut row| {
+            if row.variants.is_empty() {
+                return Some(row);
+            }
+            row.variants = std::mem::take(&mut row.variants)
+                .into_iter()
+                .filter_map(|variant| {
+                    let planner = planners
+                        .iter()
+                        .find(|planner| planner.variant == variant.id)?;
+                    let label = labels.get(&planner.planner)?;
+                    Some(ModelVariant {
+                        id: variant.id,
+                        label: label.clone(),
+                        planner: Some(planner.planner.clone()),
+                    })
+                })
+                .collect();
+            row.id = row.variants.first()?.id.clone();
+            Some(row)
+        })
+        .collect()
 }
 
 /// The name and the variant of a label `Name (Variant)`; `None` for any other label.
@@ -1554,7 +1616,7 @@ impl Agents {
                 rows
             };
             let rows = if discover.group_variants {
-                group_named_variants(rows)
+                planned_variants(group_named_variants(rows), &discover.variant_planners)
             } else {
                 rows
             };
@@ -1875,6 +1937,104 @@ mod tests {
         assert_eq!(levels, ["low", "xhigh", "turbo"]);
     }
 
+    /// The Orchestrator's planners as the kind declares them (decision 0211).
+    fn orchestrator_planners() -> Vec<VariantPlannerDecl> {
+        [
+            ("gemini-pro-orchestrator-neon", "gemini-4-neon"),
+            ("gemini-pro-orchestrator", "gemini-4-carbon"),
+            ("gemini-pro-orchestrator-argon", "claude-opus-5-5"),
+        ]
+        .map(|(variant, planner)| VariantPlannerDecl {
+            variant: variant.to_owned(),
+            planner: planner.to_owned(),
+            note: None,
+        })
+        .to_vec()
+    }
+
+    /// The listed rows of `listing` after the Orchestrator's grouping and planners, as `agent.models` lists them.
+    fn planned_rows(listing: &str) -> Vec<Listed> {
+        let levels: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
+            .map(str::to_owned)
+            .to_vec();
+        planned_variants(
+            group_named_variants(group_levels_of(
+                parse_listing(ListingFormat::Lines, listing),
+                &levels,
+            )),
+            &orchestrator_planners(),
+        )
+    }
+
+    #[test]
+    fn a_variant_takes_its_planners_label_and_a_planner_missing_from_the_listing_leaves_it_out() {
+        let rows = planned_rows(AGY_LISTING);
+        let orchestrator = rows
+            .iter()
+            .find(|row| row.label == "Orchestrator")
+            .expect("one orchestrator row");
+        assert_eq!(orchestrator.id, "gemini-pro-orchestrator-neon");
+        let variants: Vec<(&str, &str, Option<&str>)> = orchestrator
+            .variants
+            .iter()
+            .map(|variant| {
+                (
+                    variant.id.as_str(),
+                    variant.label.as_str(),
+                    variant.planner.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            variants,
+            [
+                (
+                    "gemini-pro-orchestrator-neon",
+                    "Gemini 4 Neon",
+                    Some("gemini-4-neon")
+                ),
+                (
+                    "gemini-pro-orchestrator",
+                    "Gemini 4 Carbon",
+                    Some("gemini-4-carbon")
+                ),
+                (
+                    "gemini-pro-orchestrator-argon",
+                    "Claude Opus 5.5",
+                    Some("claude-opus-5-5")
+                ),
+            ]
+        );
+
+        let without_opus: String = AGY_LISTING
+            .lines()
+            .filter(|line| !line.contains("claude-opus"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rows = planned_rows(&without_opus);
+        let orchestrator = rows
+            .iter()
+            .find(|row| row.label == "Orchestrator")
+            .expect("the row stays with its two planned variants");
+        assert_eq!(orchestrator.variants.len(), 2);
+        assert!(
+            rows.iter()
+                .flat_map(|row| {
+                    std::iter::once(row.label.as_str())
+                        .chain(row.variants.iter().map(|variant| variant.label.as_str()))
+                })
+                .all(|label| !label.contains("Argon")),
+            "no output names the retired Argon"
+        );
+    }
+
+    #[test]
+    fn a_grouped_row_whose_planners_the_listing_does_not_name_is_left_out() {
+        let listing = "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\n";
+        let rows = planned_rows(listing);
+        assert!(rows.iter().all(|row| row.label != "Orchestrator"));
+    }
+
     #[test]
     fn orchestrator_variants_group_under_one_row_in_listed_order() {
         let levels: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
@@ -2109,6 +2269,48 @@ mod tests {
     fn a_parseable_resolved_model_keeps_its_label_over_the_display_name() {
         let row = r#"{"value":"fable","displayName":"Fable 5.1","resolvedModel":"claude-fable-5-2","supportsEffort":false}"#;
         assert_eq!(fable_labels(row), ["Fable 5.2"]);
+    }
+
+    #[test]
+    fn a_declared_alias_without_its_own_row_reads_the_newest_listed_version_of_its_family() {
+        let rows = concat!(
+            r#"{"value":"opus","displayName":"Opus","resolvedModel":"claude-opus-5-5","supportsEffort":false},"#,
+            r#"{"value":"sonnet","displayName":"Sonnet","resolvedModel":"claude-sonnet-5-5","supportsEffort":false},"#,
+            r#"{"value":"claude-fable-5-1","displayName":"Fable 5.1","supportsEffort":false},"#,
+            r#"{"value":"claude-fable-5-2","displayName":"Fable 5.2","supportsEffort":false},"#,
+            r#"{"value":"claude-fable-5-2-preview","displayName":"Fable 5.2 preview","supportsEffort":false}"#,
+        );
+        let listed = parse_listing(ListingFormat::ClaudeControl, &recorded_picker_answer(rows));
+        let labels: Vec<(String, String)> = merge(
+            &[
+                choice("fable", "Fable", false, None),
+                choice("opus", "Opus", false, None),
+                choice("sonnet", "Sonnet", true, None),
+            ],
+            &listed,
+            None,
+        )
+        .into_iter()
+        .take(3)
+        .map(|model| (model.id, model.label))
+        .collect();
+        assert_eq!(
+            labels,
+            [
+                ("fable".to_owned(), "Fable 5.2".to_owned()),
+                ("opus".to_owned(), "Opus 5.5".to_owned()),
+                ("sonnet".to_owned(), "Sonnet 5.5".to_owned()),
+            ]
+        );
+        assert_eq!(
+            fable_labels(r#"{"value":"claude-fable-5-1","displayName":"Fable 5.1"}"#)[0],
+            "Fable 5.1"
+        );
+        assert_eq!(
+            fable_labels(""),
+            ["Fable"],
+            "no family version listed: the bare label stands"
+        );
     }
 
     #[test]
