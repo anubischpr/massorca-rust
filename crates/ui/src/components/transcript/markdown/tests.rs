@@ -193,6 +193,18 @@ fn a_link_keeps_its_label_as_a_link_span_and_drops_its_address() {
 }
 
 #[test]
+fn a_table_splits_its_header_and_rows_into_cells() {
+    let source = "| Name | Size |\n|---|---|\n| a.html | 42 KB |";
+    assert_eq!(
+        blocks(source),
+        [Block::Table {
+            header: vec![vec![plain("Name")], vec![plain("Size")]],
+            rows: vec![vec![vec![plain("a.html")], vec![plain("42 KB")]]],
+        }]
+    );
+}
+
+#[test]
 fn a_block_quote_holds_blocks_of_its_own() {
     assert_eq!(
         blocks("> note\n> - item"),

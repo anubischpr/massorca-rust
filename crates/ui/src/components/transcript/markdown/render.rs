@@ -13,8 +13,8 @@ use crate::components::transcript::cards::caption;
 use crate::text_preferences::{interface_family, monospace_family};
 use crate::theme::TextStyled;
 use crate::tokens::{
-    FontFamily, Palette, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_STRONG,
-    TYPE_CHAT, TYPE_MONO, TYPE_TITLE_SM, TextStyleToken,
+    FontFamily, Palette, RADIUS_MD, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+    TYPE_BODY_STRONG, TYPE_CHAT, TYPE_LABEL, TYPE_MONO, TYPE_TITLE_SM, TextStyleToken,
 };
 
 /// The markdown source drawn as a column of blocks.
@@ -46,6 +46,7 @@ fn block_element(block: &Block, ink: Hsla, p: Palette) -> AnyElement {
         Block::Code { language, text } => code_block(language.as_deref(), text, p),
         Block::List { ordered, items } => list(*ordered, items, ink, p),
         Block::Quote(inner) => quote(inner, p),
+        Block::Table { header, rows } => table(header, rows, p),
         Block::Rule => div().h(px(1.0)).bg(p.border.subtle).into_any_element(),
     }
 }
@@ -195,5 +196,39 @@ fn quote(blocks: &[Block], p: Palette) -> AnyElement {
                 .gap(px(SPACE_2))
                 .children(blocks.iter().map(|block| block_element(block, ink, p))),
         )
+        .into_any_element()
+}
+
+/// A table: its header and rows in a bordered grid, each cell wrapping within its column.
+fn table(header: &[Vec<Span>], rows: &[Vec<Vec<Span>>], p: Palette) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(RADIUS_SM))
+        .border_1()
+        .border_color(p.border.subtle)
+        .child(table_row(header, true, p))
+        .children(rows.iter().map(|row| table_row(row, false, p)))
+        .into_any_element()
+}
+
+fn table_row(cells: &[Vec<Span>], header: bool, p: Palette) -> AnyElement {
+    let (token, ink) = if header {
+        (TYPE_LABEL, Hsla::from(p.text.secondary))
+    } else {
+        (TYPE_CHAT, Hsla::from(p.text.primary))
+    };
+    div()
+        .flex()
+        .border_b_1()
+        .border_color(p.border.subtle)
+        .children(cells.iter().map(|cell| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .p(px(SPACE_2))
+                .child(span_text(cell, token, ink, p))
+        }))
         .into_any_element()
 }

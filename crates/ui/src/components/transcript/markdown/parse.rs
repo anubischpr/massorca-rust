@@ -1,4 +1,4 @@
-//! Markdown source as blocks: headings, paragraphs, fenced code, lists, quotes and rules. Pure text, no drawing.
+//! Markdown source as blocks: headings, paragraphs, fenced code, lists, quotes, tables and rules. Pure text, no drawing.
 
 use super::inline::{Span, spans};
 
@@ -20,6 +20,10 @@ pub enum Block {
         items: Vec<Item>,
     },
     Quote(Vec<Block>),
+    Table {
+        header: Vec<Vec<Span>>,
+        rows: Vec<Vec<Vec<Span>>>,
+    },
     Rule,
 }
 
@@ -29,6 +33,7 @@ pub struct Item {
     pub number: Option<u32>,
     pub blocks: Vec<Block>,
 }
+
 
 /// The blocks of `source`, in order. An unclosed fence runs to the end and a partial marker stays literal, so a message
 /// that is still streaming parses like a finished one.
@@ -70,6 +75,10 @@ fn parse_lines(lines: &[&str]) -> Vec<Block> {
                 .collect();
             i += inner.len();
             blocks.push(Block::Quote(parse_lines(&inner)));
+        } else if is_table_start(lines, i) {
+            let (block, next) = table_at(lines, i);
+            blocks.push(block);
+            i = next;
         } else if let Some(first) = list_line(line) {
             let (block, next) = list_at(lines, i, first);
             blocks.push(block);
@@ -94,6 +103,7 @@ fn starts_block(lines: &[&str], i: usize) -> bool {
         || heading(line).is_some()
         || is_rule(line)
         || is_quote(line)
+        || is_table_start(lines, i)
         || list_line(line).is_some()
 }
 
@@ -151,6 +161,55 @@ fn is_quote(line: &str) -> bool {
 fn strip_quote(line: &str) -> &str {
     let rest = line.trim_start().strip_prefix('>').unwrap_or(line);
     rest.strip_prefix(' ').unwrap_or(rest)
+}
+
+/// Whether a table header sits at `i`: a line with a pipe, over a `|---|` delimiter row.
+fn is_table_start(lines: &[&str], i: usize) -> bool {
+    lines[i].contains('|') && lines.get(i + 1).is_some_and(|next| is_delimiter_row(next))
+}
+
+fn is_delimiter_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.contains('|')
+        && trimmed.contains('-')
+        && trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+}
+
+/// The table at `start` and the index after its last row.
+fn table_at(lines: &[&str], start: usize) -> (Block, usize) {
+    let header = split_cells(lines[start]);
+    let mut next = start + 2;
+    let mut rows = Vec::new();
+    while next < lines.len() && lines[next].contains('|') && !lines[next].trim().is_empty() {
+        rows.push(split_cells(lines[next]));
+        next += 1;
+    }
+    (Block::Table { header, rows }, next)
+}
+
+/// The cells of one table row; an escaped pipe stays inside its cell.
+fn split_cells(line: &str) -> Vec<Vec<Span>> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    unescaped_pipes(inner)
+        .into_iter()
+        .map(|cell| spans(cell.trim()))
+        .collect()
+}
+
+fn unescaped_pipes(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut cells = Vec::new();
+    let mut start = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'|' && (index == 0 || bytes[index - 1] != b'\\') {
+            cells.push(&text[start..index]);
+            start = index + 1;
+        }
+    }
+    cells.push(&text[start..]);
+    cells
 }
 
 /// A list item's marker line: its indent, kind, number, content, and the column its content starts at.
@@ -239,3 +298,4 @@ fn indented_after_blank(lines: &[&str], from: usize, base: usize) -> bool {
 fn leading_spaces(line: &str) -> usize {
     line.len() - line.trim_start_matches([' ', '\t']).len()
 }
+
