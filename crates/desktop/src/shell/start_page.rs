@@ -389,6 +389,7 @@ pub(super) fn picker_agents(
                     name: choice.name.clone().into(),
                     efforts,
                     default_effort,
+                    variants: Vec::new(),
                     fast: fast_offered && takes_fast,
                     fast_reason: kind_reason,
                 }]
@@ -404,6 +405,7 @@ pub(super) fn picker_agents(
                             .map(|effort| SharedString::from(effort.label))
                             .collect(),
                         default_effort: model.default_effort,
+                        variants: Vec::new(),
                         fast: fast_offered && model.fast,
                         fast_reason: if model.fast {
                             None

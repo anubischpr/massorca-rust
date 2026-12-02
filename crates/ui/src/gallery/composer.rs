@@ -225,6 +225,7 @@ fn model(id: &str, name: &str, efforts: &[&str], default: usize, fast: bool) -> 
             .map(|level| (*level).to_owned().into())
             .collect(),
         default_effort: default,
+        variants: Vec::new(),
         fast,
         fast_reason: None,
     }
