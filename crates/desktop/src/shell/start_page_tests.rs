@@ -1903,6 +1903,7 @@ fn a_picked_variant_sends_its_whole_model_id_and_no_effort() {
     let variant = |id: &str, label: &str| ModelVariant {
         id: id.into(),
         label: label.into(),
+        planner: None,
     };
     let mut kind = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
     kind.model = Some(KindModel {

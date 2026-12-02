@@ -16,7 +16,7 @@ use massorca_protocol::methods::agents::{KindSettings, KindSettingsSetParams};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::kind::{KindDecl, valid_option_value};
+use crate::kind::{KindDecl, PLANNER_FIELD, valid_option_value};
 use crate::model_catalog::Listed;
 use crate::provided_env::{ProviderError, SecretGrant, has_reserved_prefix, same_name};
 
@@ -136,11 +136,13 @@ pub(crate) fn listed_option_ids(decl: &KindDecl, rows: &[Listed]) -> Vec<String>
 impl KindDecl {
     /// The launch option arguments a start passes (decision 0211): `<flag>` and one JSON object,
     /// `{"<json_path>":{"<field>":"<model id>"}}` with the fields the settings set, when the start's model takes the
-    /// declared prefix. Nothing when no field is set or the model does not take the settings.
+    /// declared prefix. A planner variant's `effort` is its planner level, sent as `<planner>-<effort>` over the stored
+    /// planner. Nothing when no field is set or the model does not take the settings.
     #[must_use]
     pub(crate) fn launch_settings_args(
         &self,
         model: Option<&str>,
+        effort: Option<&str>,
         standing: &StandingSettings,
     ) -> Vec<String> {
         let Some(launch) = self
@@ -150,12 +152,15 @@ impl KindDecl {
         else {
             return Vec::new();
         };
+        let mut options = standing.options.clone();
+        if let (Some(planner), Some(level)) = (self.planner_of(model), effort) {
+            options.insert(PLANNER_FIELD.to_owned(), format!("{planner}-{level}"));
+        }
         let fields: serde_json::Map<String, serde_json::Value> = launch
             .fields
             .iter()
             .filter_map(|field| {
-                standing
-                    .options
+                options
                     .get(&field.id)
                     .map(|value| (field.id.clone(), serde_json::Value::String(value.clone())))
             })
@@ -700,7 +705,7 @@ mod tests {
             ("executor", "gemini-4-hydrogen-high"),
         ]);
         let args =
-            orchestrator().launch_settings_args(Some("gemini-pro-orchestrator-argon"), &both);
+            orchestrator().launch_settings_args(Some("gemini-pro-orchestrator-argon"), None, &both);
         assert_eq!(args.len(), 2, "{args:?}");
         assert_eq!(args[0], "--settings");
         assert_eq!(
@@ -713,7 +718,7 @@ mod tests {
 
         let planner = options(&[("planner", "gemini-4-neon-high")]);
         assert_eq!(
-            orchestrator().launch_settings_args(Some("gemini-pro-orchestrator"), &planner),
+            orchestrator().launch_settings_args(Some("gemini-pro-orchestrator"), None, &planner),
             [
                 "--settings",
                 r#"{"orchestrator":{"planner":"gemini-4-neon-high"}}"#
@@ -725,17 +730,115 @@ mod tests {
     fn no_settings_argument_without_a_set_field_or_an_orchestrator_model() {
         let set = options(&[("planner", "gemini-4-neon-high")]);
         let decl = orchestrator();
-        assert!(decl.launch_settings_args(None, &set).is_empty());
+        assert!(decl.launch_settings_args(None, None, &set).is_empty());
         assert!(
-            decl.launch_settings_args(Some("gemini-4-neon-high"), &set)
+            decl.launch_settings_args(Some("gemini-4-neon-high"), None, &set)
                 .is_empty()
         );
         assert!(
             decl.launch_settings_args(
                 Some("gemini-pro-orchestrator"),
+                None,
                 &StandingSettings::default()
             )
             .is_empty()
+        );
+    }
+
+    /// Antigravity's shape: the Orchestrator's variants take their planner's levels.
+    fn planned_json() -> serde_json::Value {
+        json!({
+                "id": "antigravity",
+                "name": "Antigravity",
+                "program": ["agy"],
+                "model": {
+                    "flag": "--model",
+                    "choices": [],
+                    "discover": {
+                        "args": ["models"],
+                        "format": "lines",
+                        "group_variants": true,
+                        "variant_planners": [
+                            { "variant": "gemini-pro-orchestrator-carbon", "planner": "gemini-4-carbon" },
+                            { "variant": "gemini-pro-orchestrator-argon", "planner": "claude-opus-5-5", "note": "Confirmed by the owner on 2026-12-01." }
+                        ]
+                    }
+                },
+                "effort": {
+                    "flag": "--effort",
+                    "levels": [
+                        { "id": "low", "label": "Low" },
+                        { "id": "medium", "label": "Medium" },
+                        { "id": "high", "label": "High" }
+                    ]
+                },
+                "launch_settings": {
+                    "flag": "--settings",
+                    "json_path": "orchestrator",
+                    "when_model_prefix": "gemini-pro-orchestrator",
+                    "fields": [
+                        { "id": "planner", "label": "Orchestrator model", "help": "Plans the work." },
+                        { "id": "executor", "label": "Executor model", "help": "Carries out the plan." }
+                    ]
+                }
+        })
+    }
+
+    fn planned_orchestrator() -> KindDecl {
+        KindDecl::from_json(&planned_json().to_string()).expect("the kind parses")
+    }
+
+    #[test]
+    fn a_planner_variant_sends_its_level_as_the_planner_and_no_effort_flag() {
+        let decl = planned_orchestrator();
+        assert!(decl.problems().is_empty(), "{:?}", decl.problems());
+        let stored = options(&[
+            ("planner", "gemini-4-neon-high"),
+            ("executor", "gemini-4-hydrogen-high"),
+        ]);
+        let args = decl.launch_settings_args(
+            Some("gemini-pro-orchestrator-carbon"),
+            Some("medium"),
+            &stored,
+        );
+        assert_eq!(
+            args,
+            [
+                "--settings",
+                r#"{"orchestrator":{"executor":"gemini-4-hydrogen-high","planner":"gemini-4-carbon-medium"}}"#
+            ]
+        );
+        assert_eq!(
+            decl.option_args(Some("gemini-pro-orchestrator-carbon"), Some("medium"))
+                .expect("valid"),
+            ["--model", "gemini-pro-orchestrator-carbon"],
+            "a planner variant sends its model and no --effort flag"
+        );
+    }
+
+    #[test]
+    fn a_planner_variant_without_a_saved_or_picked_level_keeps_the_saved_planner() {
+        let decl = planned_orchestrator();
+        let stored = options(&[("planner", "gemini-4-neon-high")]);
+        assert_eq!(
+            decl.launch_settings_args(Some("gemini-pro-orchestrator-argon"), None, &stored),
+            [
+                "--settings",
+                r#"{"orchestrator":{"planner":"gemini-4-neon-high"}}"#
+            ]
+        );
+    }
+
+    #[test]
+    fn a_planner_field_is_required_and_planners_need_grouped_variants() {
+        let mut value = planned_json();
+        value["launch_settings"]["fields"] =
+            json!([{ "id": "executor", "label": "E", "help": "h" }]);
+        let decl = KindDecl::from_json(&value.to_string()).expect("parses");
+        assert!(
+            decl.problems()
+                .iter()
+                .any(|problem| problem.contains("variant_planners"))
         );
     }
 

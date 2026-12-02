@@ -101,6 +101,7 @@ mod tests {
         ModelVariant {
             id: id.into(),
             label: id.into(),
+            planner: None,
         }
     }
 

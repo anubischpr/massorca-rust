@@ -395,6 +395,10 @@ pub struct KindModelChoice {
 pub struct ModelVariant {
     pub id: String,
     pub label: String,
+    /// The listed model whose levels the variant's launch takes, such as `gemini-4-carbon` (the kind's
+    /// `variant_planners`, decision 0211). Absent when the kind names no planner for the variant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner: Option<String>,
 }
 
 /// The `effort` option of a kind (decision 0094), as `agent.kinds` lists it: the levels its picker shows.

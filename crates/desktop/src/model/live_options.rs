@@ -296,6 +296,7 @@ mod tests {
         let variant = |id: &str, label: &str| ModelVariant {
             id: id.into(),
             label: label.into(),
+            planner: None,
         };
         let mut kind = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
         kind.model = Some(KindModel {
