@@ -1,5 +1,5 @@
-//! Draws agent prose as styled runs: each paragraph is one `StyledText` whose runs carry the spans' styles, in the chat
-//! type scale and the palette.
+//! Draws parsed markdown: each block is an element, and each paragraph is one `StyledText` whose runs carry the spans'
+//! styles, in the chat type scale and the palette.
 
 use gpui::prelude::*;
 use gpui::{
@@ -7,14 +7,47 @@ use gpui::{
     UnderlineStyle, div, font, px,
 };
 
-use super::inline::{Span, Style, spans};
+use super::inline::{Span, Style};
+use super::parse::{Block, Item, blocks};
+use crate::components::transcript::cards::caption;
 use crate::text_preferences::{interface_family, monospace_family};
 use crate::theme::TextStyled;
-use crate::tokens::{FontFamily, Palette, TYPE_CHAT, TextStyleToken};
+use crate::tokens::{
+    FontFamily, Palette, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_STRONG,
+    TYPE_CHAT, TYPE_MONO, TYPE_TITLE_SM, TextStyleToken,
+};
 
-/// The markdown source drawn as styled text in the chat style.
+/// The markdown source drawn as a column of blocks.
 pub(in crate::components::transcript) fn render_markdown(source: &str, p: Palette) -> AnyElement {
-    span_text(&spans(source), TYPE_CHAT, Hsla::from(p.text.primary), p)
+    let ink = Hsla::from(p.text.primary);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_2))
+        .children(
+            blocks(source)
+                .iter()
+                .map(|block| block_element(block, ink, p)),
+        )
+        .into_any_element()
+}
+
+fn block_element(block: &Block, ink: Hsla, p: Palette) -> AnyElement {
+    match block {
+        Block::Paragraph(spans) => span_text(spans, TYPE_CHAT, ink, p),
+        Block::Heading { level, spans } => {
+            let token = if *level == 1 {
+                TYPE_TITLE_SM
+            } else {
+                TYPE_BODY_STRONG
+            };
+            span_text(spans, token, ink, p)
+        }
+        Block::Code { language, text } => code_block(language.as_deref(), text, p),
+        Block::List { ordered, items } => list(*ordered, items, ink, p),
+        Block::Quote(inner) => quote(inner, p),
+        Block::Rule => div().h(px(1.0)).bg(p.border.subtle).into_any_element(),
+    }
 }
 
 /// One paragraph of inline text as a single `StyledText`, in `token`'s type.
@@ -78,4 +111,89 @@ fn run_font(style: Style, token: TextStyleToken) -> Font {
             interface_family()
         })
     }
+}
+
+/// A fenced block: an optional language caption over its verbatim text in mono, on a sunken well.
+fn code_block(language: Option<&str>, text: &str, p: Palette) -> AnyElement {
+    let body = Span {
+        text: text.to_owned(),
+        style: Style::default(),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1))
+        .p(px(SPACE_3))
+        .rounded(px(RADIUS_MD))
+        .border_1()
+        .border_color(p.border.subtle)
+        .bg(p.surface.sunken)
+        .when_some(language, |well, language| well.child(caption(language, p)))
+        .child(span_text(
+            std::slice::from_ref(&body),
+            TYPE_MONO,
+            Hsla::from(p.text.primary),
+            p,
+        ))
+        .into_any_element()
+}
+
+/// A list: each item's marker (a bullet or its number) beside its blocks, indented under the list.
+fn list(ordered: bool, items: &[Item], ink: Hsla, p: Palette) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_1))
+        .pl(px(SPACE_4))
+        .children(items.iter().enumerate().map(|(index, item)| {
+            let marker = if ordered {
+                let number = item
+                    .number
+                    .unwrap_or_else(|| u32::try_from(index + 1).unwrap_or(u32::MAX));
+                format!("{number}.")
+            } else {
+                "•".to_owned()
+            };
+            div()
+                .flex()
+                .gap(px(SPACE_2))
+                .child(
+                    div()
+                        .flex_none()
+                        .min_w(px(SPACE_4))
+                        .text_style(TYPE_CHAT)
+                        .text_color(p.text.secondary)
+                        .child(SharedString::from(marker)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_1))
+                        .children(item.blocks.iter().map(|block| block_element(block, ink, p))),
+                )
+                .into_any_element()
+        }))
+        .into_any_element()
+}
+
+/// A block quote: a 2 px rule on the left, and its blocks in the secondary text colour.
+fn quote(blocks: &[Block], p: Palette) -> AnyElement {
+    let ink = Hsla::from(p.text.secondary);
+    div()
+        .flex()
+        .gap(px(SPACE_3))
+        .child(div().w(px(2.0)).flex_none().bg(p.border.strong))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_2))
+                .children(blocks.iter().map(|block| block_element(block, ink, p))),
+        )
+        .into_any_element()
 }

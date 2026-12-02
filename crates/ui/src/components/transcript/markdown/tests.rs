@@ -1,9 +1,9 @@
-//! The inline markdown subset: what the parser makes of emphasis, code and links, and the styled runs the renderer gives
-//! each span.
+//! The markdown subset: what the parser makes of each construct, and the styled runs the renderer gives each span.
 
 use gpui::{FontStyle, FontWeight, Hsla, TextRun};
 
 use super::inline::{Span, Style, spans};
+use super::parse::{Block, Item, blocks};
 use super::render::text_runs;
 use crate::text_preferences::monospace_family;
 use crate::theme::Theme;
@@ -48,6 +48,10 @@ fn link() -> Style {
     }
 }
 
+fn item(number: Option<u32>, blocks: Vec<Block>) -> Item {
+    Item { number, blocks }
+}
+
 fn palette() -> Palette {
     Theme::new(Appearance::Light).palette
 }
@@ -58,6 +62,32 @@ fn ink() -> Hsla {
 
 fn runs_of(source: &str) -> Vec<TextRun> {
     text_runs(&spans(source), TYPE_CHAT, ink(), palette()).1
+}
+
+#[test]
+fn plain_text_is_one_unstyled_paragraph() {
+    assert_eq!(
+        blocks("Reading the parser now."),
+        [Block::Paragraph(vec![plain("Reading the parser now.")])]
+    );
+}
+
+#[test]
+fn headings_keep_their_level_and_their_inline_spans() {
+    assert_eq!(
+        blocks("## Archivos principales"),
+        [Block::Heading {
+            level: 2,
+            spans: vec![plain("Archivos principales")],
+        }]
+    );
+    assert_eq!(
+        blocks("### `propuesta-duwest.html` (42 KB) ###"),
+        [Block::Heading {
+            level: 3,
+            spans: vec![styled("propuesta-duwest.html", code()), plain(" (42 KB)")],
+        }]
+    );
 }
 
 #[test]
@@ -75,6 +105,36 @@ fn bold_italic_and_inline_code_are_separate_spans() {
 }
 
 #[test]
+fn a_fenced_block_keeps_its_text_and_language_and_is_not_read_as_markdown() {
+    let source = "```rust\nfn main() {\n    *x = `1`;\n}\n```";
+    assert_eq!(
+        blocks(source),
+        [Block::Code {
+            language: Some("rust".to_owned()),
+            text: "fn main() {\n    *x = `1`;\n}".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn an_unclosed_fence_runs_to_the_end_while_text_streams_in() {
+    assert_eq!(
+        blocks("```\nlet a = 1;"),
+        [Block::Code {
+            language: None,
+            text: "let a = 1;".to_owned(),
+        }]
+    );
+    assert_eq!(
+        blocks("```"),
+        [Block::Code {
+            language: None,
+            text: String::new(),
+        }]
+    );
+}
+
+#[test]
 fn a_partial_marker_stays_literal_until_it_closes() {
     assert_eq!(spans("Hello **wor"), [plain("Hello **wor")]);
     assert_eq!(
@@ -84,10 +144,65 @@ fn a_partial_marker_stays_literal_until_it_closes() {
 }
 
 #[test]
+fn nested_lists_keep_their_items_and_numbers() {
+    let source = "1. first\n   - inner a\n   - inner b\n2. second";
+    assert_eq!(
+        blocks(source),
+        [Block::List {
+            ordered: true,
+            items: vec![
+                item(
+                    Some(1),
+                    vec![
+                        Block::Paragraph(vec![plain("first")]),
+                        Block::List {
+                            ordered: false,
+                            items: vec![
+                                item(None, vec![Block::Paragraph(vec![plain("inner a")])]),
+                                item(None, vec![Block::Paragraph(vec![plain("inner b")])]),
+                            ],
+                        },
+                    ],
+                ),
+                item(Some(2), vec![Block::Paragraph(vec![plain("second")])]),
+            ],
+        }]
+    );
+}
+
+#[test]
+fn a_continuation_line_belongs_to_its_list_item() {
+    assert_eq!(
+        blocks("- one\n  more words"),
+        [Block::List {
+            ordered: false,
+            items: vec![item(
+                None,
+                vec![Block::Paragraph(vec![plain("one\nmore words")])]
+            )],
+        }]
+    );
+}
+
+#[test]
 fn a_link_keeps_its_label_as_a_link_span_and_drops_its_address() {
     assert_eq!(
         spans("see [the docs](https://example.com) now"),
         [plain("see "), styled("the docs", link()), plain(" now")]
+    );
+}
+
+#[test]
+fn a_block_quote_holds_blocks_of_its_own() {
+    assert_eq!(
+        blocks("> note\n> - item"),
+        [Block::Quote(vec![
+            Block::Paragraph(vec![plain("note")]),
+            Block::List {
+                ordered: false,
+                items: vec![item(None, vec![Block::Paragraph(vec![plain("item")])])],
+            },
+        ])]
     );
 }
 
@@ -102,6 +217,56 @@ fn underscores_inside_a_word_are_not_emphasis() {
 #[test]
 fn escaped_markers_are_literal() {
     assert_eq!(spans(r"\*not bold\*"), [plain("*not bold*")]);
+}
+
+#[test]
+fn three_dashes_on_their_own_line_are_a_rule() {
+    assert_eq!(
+        blocks("above\n\n---\n\nbelow"),
+        [
+            Block::Paragraph(vec![plain("above")]),
+            Block::Rule,
+            Block::Paragraph(vec![plain("below")]),
+        ]
+    );
+}
+
+#[test]
+fn a_line_break_inside_a_paragraph_is_kept() {
+    assert_eq!(
+        blocks("first line\nsecond line"),
+        [Block::Paragraph(vec![plain("first line\nsecond line")])]
+    );
+}
+
+#[test]
+fn a_blank_line_separates_paragraphs() {
+    assert_eq!(
+        blocks("a\n\nb"),
+        [
+            Block::Paragraph(vec![plain("a")]),
+            Block::Paragraph(vec![plain("b")]),
+        ]
+    );
+}
+
+#[test]
+fn every_prefix_of_a_message_parses_while_it_streams_in() {
+    let message = "## Plan\n\nRead **two** files:\n- `a.rs` with [docs](https://x.y)\n  1. nested\n\n> quoted\n\n| k | v |\n|---|---|\n| a | b |\n\n```rust\nfn f() {}\n```\n";
+    for (end, _) in message.char_indices() {
+        let _ = blocks(&message[..end]);
+        let _ = spans(&message[..end]);
+    }
+    assert_eq!(blocks(message).len(), 6);
+    assert!(matches!(blocks(message).last(), Some(Block::Code { .. })));
+}
+
+#[test]
+fn earlier_blocks_do_not_change_as_more_text_streams_in() {
+    let before = blocks("## Plan\n\nFirst paragraph.");
+    let after = blocks("## Plan\n\nFirst paragraph.\n\nSecond, still arriving **bo");
+    assert!(!before.is_empty());
+    assert_eq!(&after[..before.len()], &before[..]);
 }
 
 #[test]
