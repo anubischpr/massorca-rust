@@ -53,7 +53,12 @@
       "format": "lines",
       "group_levels": true,
       "group_variants": true,
-      "featured_prefix": "gemini-"
+      "featured_prefix": "gemini-",
+      "variant_planners": [
+        { "variant": "gemini-pro-orchestrator-neon", "planner": "gemini-4-neon" },
+        { "variant": "gemini-pro-orchestrator", "planner": "gemini-4-carbon" },
+        { "variant": "gemini-pro-orchestrator-argon", "planner": "claude-opus-5-5", "note": "Confirmed by the owner on 2026-12-01 from the vendor's menu (third entry)." }
+      ]
     }
   },
   "launch_settings": {

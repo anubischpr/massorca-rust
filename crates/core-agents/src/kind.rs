@@ -292,7 +292,29 @@ pub struct DiscoverDecl {
     /// The id prefix of the vendor's own models, which the picker shows first in the order listed (the rest follow).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub featured_prefix: Option<String>,
+    /// The listed model each variant of a grouped row takes its levels from (decision 0211): a variant with no entry here,
+    /// or whose planner the listing does not name, is left out. The variant's label becomes its planner's. Needs
+    /// `group_variants` and the launch field `planner`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variant_planners: Vec<VariantPlannerDecl>,
 }
+
+/// The planner a variant of a grouped model launches with (decision 0211): the listed model whose levels its sub-menu
+/// offers, such as `gemini-4-carbon` for the variant `gemini-pro-orchestrator`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VariantPlannerDecl {
+    /// The variant's whole model id, as the listing gives it.
+    pub variant: String,
+    /// The listed model whose levels the variant's launch takes, such as `gemini-4-carbon`.
+    pub planner: String,
+    /// A note for the person reading the declaration; the loader ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// The launch field a variant's planner level is sent in (decision 0211): `planner`, of the kind's `launch_settings`.
+pub const PLANNER_FIELD: &str = "planner";
 
 /// Longest `stdin` a model listing may declare; a longer one is a problem with the declaration.
 pub const MAX_DISCOVER_STDIN: usize = 4096;
@@ -1326,7 +1348,8 @@ impl KindDecl {
                 .ok_or_else(|| self.unsupported("effort"))?;
             check_option_value("effort", value)?;
             self.check_effort(decl, model, value)?;
-            if variant.is_none() {
+            // A variant with a planner sends its level in the launch settings, never as a flag (decision 0211).
+            if variant.is_none() && self.planner_of(model).is_none() {
                 args.extend(launch_args(
                     decl.flag.as_deref(),
                     decl.args.as_deref(),
@@ -1335,6 +1358,19 @@ impl KindDecl {
             }
         }
         Ok(args)
+    }
+
+    /// The planner a variant of a grouped model launches with (decision 0211), when the kind names one for `model`.
+    pub(crate) fn planner_of(&self, model: Option<&str>) -> Option<&str> {
+        let model = model?;
+        self.model
+            .as_ref()?
+            .discover
+            .as_ref()?
+            .variant_planners
+            .iter()
+            .find(|planner| planner.variant == model)
+            .map(|planner| planner.planner.as_str())
     }
 
     /// The variant id a grouped model's launch passes for `effort` (`<model>-<effort>`), when the kind's listing groups
@@ -1517,6 +1553,33 @@ impl KindDecl {
                 "model.discover.group_levels needs effort.levels, the levels a listed label names"
                     .to_owned(),
             );
+        }
+        if let Some(discover) = model.discover.as_ref()
+            && !discover.variant_planners.is_empty()
+        {
+            if !discover.group_variants {
+                problems.push(
+                    "model.discover.variant_planners needs group_variants, the variants it names"
+                        .to_owned(),
+                );
+            }
+            if self
+                .launch_settings
+                .as_ref()
+                .is_none_or(|launch| launch.field(PLANNER_FIELD).is_none())
+            {
+                problems.push(format!(
+                    "model.discover.variant_planners needs the launch_settings field {PLANNER_FIELD:?}"
+                ));
+            }
+            for planner in &discover.variant_planners {
+                if !valid_option_value(&planner.variant) || !valid_option_value(&planner.planner) {
+                    problems.push(format!(
+                        "model.discover.variant_planners pairs {:?} with {:?}: each must be a valid model id",
+                        planner.variant, planner.planner
+                    ));
+                }
+            }
         }
         let mut seen = std::collections::HashSet::new();
         let mut defaults = 0;

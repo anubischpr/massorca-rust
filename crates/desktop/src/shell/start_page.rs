@@ -17,6 +17,7 @@ use massorca_ui::components::invocation_banner::hex_colour;
 use massorca_ui::components::kbd::Kbd;
 use massorca_ui::components::model_picker::{
     AgentAvailability, AgentBrand, AgentOption, Choice, ModelList, ModelOption, PickerState,
+    VariantOption,
 };
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::rose_logo::rose_logo;
@@ -389,6 +390,7 @@ pub(super) fn picker_agents(
                     name: choice.name.clone().into(),
                     efforts,
                     default_effort,
+                    variants: Vec::new(),
                     fast: fast_offered && takes_fast,
                     fast_reason: kind_reason,
                 }]
@@ -404,6 +406,20 @@ pub(super) fn picker_agents(
                             .map(|effort| SharedString::from(effort.label))
                             .collect(),
                         default_effort: model.default_effort,
+                        variants: model
+                            .variants
+                            .into_iter()
+                            .map(|variant| VariantOption {
+                                id: variant.id.into(),
+                                name: variant.label.into(),
+                                efforts: variant
+                                    .efforts
+                                    .into_iter()
+                                    .map(|effort| SharedString::from(effort.label))
+                                    .collect(),
+                                default_effort: variant.default_effort,
+                            })
+                            .collect(),
                         fast: fast_offered && model.fast,
                         fast_reason: if model.fast {
                             None
@@ -496,12 +512,13 @@ pub(super) fn picked_options(
 ) -> StartOptions {
     let chosen = picker.choice().effort;
     if let Some((_, model)) = declared_model(kinds, &picker.choice().model) {
-        if model.variants {
-            // A variant is a whole model id: the start names the chosen one in place of the model, and sends no effort.
-            let variant = chosen
-                .and_then(|index| model.efforts.get(index))
-                .map_or(model.id.as_str(), |variant| variant.id.as_str());
-            return start_options(offered, Some(variant), None);
+        if let Some(variant) = model.variant(&picker.choice().model) {
+            // A variant is a whole model id, sent in place of the model; its chosen planner level goes as the effort, which
+            // the kind sends in its launch settings (decision 0211). No planner level, when the listing names none.
+            let level = chosen
+                .and_then(|index| variant.efforts.get(index))
+                .map(|level| level.id.as_str());
+            return start_options(offered, Some(&variant.id), level);
         }
         let effort = chosen
             .and_then(|index| model.efforts.get(index))

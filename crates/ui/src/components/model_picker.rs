@@ -10,7 +10,8 @@ pub(crate) mod reasoning_slider;
 
 pub use reasoning_slider::AgentBrand;
 pub use state::{
-    AgentAvailability, AgentOption, Choice, ModelList, ModelOption, PickerState, PickerView, RowRef,
+    AgentAvailability, AgentOption, Choice, ModelList, ModelOption, PickerState, PickerView,
+    RowRef, VariantOption,
 };
 
 use std::fmt;
@@ -19,12 +20,13 @@ use std::time::Instant;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Anchor, App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
-    FontWeight, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Render, Role,
-    StatefulInteractiveElement, Styled, Subscription, Window, actions, anchored, deferred, div,
-    point, px,
+    FontWeight, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels, Point,
+    Render, Role, StatefulInteractiveElement, Styled, Subscription, Window, actions, anchored,
+    deferred, div, point, px,
 };
 
 use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
+use crate::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuOrigin, MenuView, menu_overlay};
 use crate::components::popover::{OverlayLayer, TriggerBounds, fade_in, overlay_surface};
 use crate::components::text_field::{TextField, TextFieldEvent};
 use crate::icon::{Icon, IconName, IconSize};
@@ -86,10 +88,18 @@ struct EffortMove {
     started: Instant,
 }
 
+/// The sub-menu of a grouped model row: its variants, opened at the pointer beside the row (decision 0211).
+struct VariantMenu {
+    menu: Entity<MenuView>,
+    at: Point<Pixels>,
+    _events: Subscription,
+}
+
 /// The model picker: a trigger chip and its popover. The owner subscribes to its events.
 pub struct ModelPicker {
     state: PickerState,
     open: bool,
+    variant_menu: Option<VariantMenu>,
     trigger_focus: FocusHandle,
     marketplace_focus: FocusHandle,
     slider_focus: FocusHandle,
@@ -138,6 +148,7 @@ impl ModelPicker {
         Self {
             state,
             open: false,
+            variant_menu: None,
             trigger_focus: cx.focus_handle().tab_stop(true),
             marketplace_focus: cx.focus_handle().tab_stop(true),
             slider_focus: cx.focus_handle().tab_stop(true),
@@ -201,6 +212,62 @@ impl ModelPicker {
 
     fn emit_change(&self, cx: &mut Context<Self>) {
         cx.emit(ModelPickerEvent::Changed(self.state.choice().clone()));
+    }
+
+    /// A click on a grouped row opens its sub-menu of variants; any other row is chosen.
+    fn activate_row(&mut self, row: RowRef, window: &mut Window, cx: &mut Context<Self>) {
+        let grouped = self
+            .state
+            .model(row)
+            .is_some_and(|model| !model.variants.is_empty());
+        if grouped {
+            self.open_variant_menu(row, window, cx);
+        } else {
+            self.choose_row(row, cx);
+        }
+    }
+
+    /// Opens the sub-menu of the grouped row `row`, with its variants and the chosen one checked.
+    fn open_variant_menu(&mut self, row: RowRef, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.state.model(row) else {
+            return;
+        };
+        let chosen = self.state.choice().model.clone();
+        let entries: Vec<MenuEntry> = model
+            .variants
+            .iter()
+            .map(|variant| {
+                MenuItem::new(variant.name.clone())
+                    .checked(variant.id == chosen)
+                    .into()
+            })
+            .collect();
+        let at = window.mouse_position();
+        let menu = cx.new(|cx| MenuView::new(entries, window, cx));
+        let events = cx.subscribe(&menu, move |this: &mut Self, _, event: &MenuEvent, cx| {
+            if let MenuEvent::Chosen(choice) = event {
+                this.choose_variant(row, choice.row, cx);
+            }
+            this.variant_menu = None;
+            cx.notify();
+        });
+        self.variant_menu = Some(VariantMenu {
+            menu,
+            at,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// Chooses a variant of the grouped row `row`: the row's model becomes the variant's whole id, at its planner's
+    /// preselected level.
+    fn choose_variant(&mut self, row: RowRef, index: usize, cx: &mut Context<Self>) {
+        let before = self.state.choice().effort;
+        if self.state.select_variant(row, index) {
+            self.note_level_change(before);
+            self.emit_change(cx);
+        }
+        cx.notify();
     }
 
     fn choose_row(&mut self, row: RowRef, cx: &mut Context<Self>) {
@@ -375,9 +442,17 @@ impl ModelPicker {
             .role(Role::Dialog)
             .aria_label("Choose model")
             .child(fade_in("model-picker-enter", panel, cx));
-        deferred(layer.child(dialog))
+        let popover = deferred(layer.child(dialog))
             .priority(OverlayLayer::Page.priority())
-            .into_any_element()
+            .into_any_element();
+        match self
+            .variant_menu
+            .as_ref()
+            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx))
+        {
+            Some(sub_menu) => div().child(popover).child(sub_menu).into_any_element(),
+            None => popover,
+        }
     }
 
     fn panel(&self, cx: &mut Context<Self>) -> Div {
