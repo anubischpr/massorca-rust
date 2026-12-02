@@ -28,9 +28,35 @@ pub struct DeclaredModel {
     pub default: bool,
     /// Whether the model takes fast mode at start (decision 0165).
     pub fast: bool,
-    /// Whether the levels are the model's variants: each names a whole model id that a start sends in place of the model,
-    /// with no effort.
-    pub variants: bool,
+    /// The variants a grouped row lists (decision 0211): each names a whole model id that a start sends in place of the
+    /// row's model, with the levels of its planner. Empty for a row that is not grouped.
+    pub variants: Vec<DeclaredVariant>,
+}
+
+/// One variant of a grouped model, such as `Carbon` of the Orchestrator: the whole model id a start sends, the name the
+/// sub-menu shows (its planner's name), and the levels its planner takes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclaredVariant {
+    pub id: String,
+    pub label: String,
+    /// The listed model the variant's levels come from, such as `gemini-4-carbon`.
+    pub planner: Option<String>,
+    /// The planner's levels, low to high. Empty when the listing names no planner for the variant.
+    pub efforts: Vec<DeclaredEffort>,
+    /// The index of the level the picker preselects: High when the planner takes it, else its highest.
+    pub default_effort: usize,
+}
+
+impl DeclaredModel {
+    /// Whether the row answers to `id`: its own id, or the whole id of one of its variants.
+    pub fn holds(&self, id: &str) -> bool {
+        self.id == id || self.variants.iter().any(|variant| variant.id == id)
+    }
+
+    /// The variant `id` names, when the row groups variants.
+    pub fn variant(&self, id: &str) -> Option<&DeclaredVariant> {
+        self.variants.iter().find(|variant| variant.id == id)
+    }
 }
 
 fn level(levels: &[KindEffortLevel], id: &str) -> Option<DeclaredEffort> {
@@ -60,16 +86,28 @@ pub fn declared_models(kind: &AgentKind) -> Vec<DeclaredModel> {
         .choices
         .iter()
         .map(|choice| {
-            let variants = !choice.variants.is_empty();
-            let efforts: Vec<DeclaredEffort> = match &choice.efforts {
-                _ if variants => choice
-                    .variants
-                    .iter()
-                    .map(|variant| DeclaredEffort {
+            let variants: Vec<DeclaredVariant> = choice
+                .variants
+                .iter()
+                .map(|variant| {
+                    let efforts = variant.planner.as_deref().map_or_else(Vec::new, |planner| {
+                        planner_efforts(&model.choices, planner, levels)
+                    });
+                    let default_effort = efforts
+                        .iter()
+                        .position(|effort| effort.id == "high")
+                        .unwrap_or(efforts.len().saturating_sub(1));
+                    DeclaredVariant {
                         id: variant.id.clone(),
                         label: variant.label.clone(),
-                    })
-                    .collect(),
+                        planner: variant.planner.clone(),
+                        efforts,
+                        default_effort,
+                    }
+                })
+                .collect();
+            let efforts: Vec<DeclaredEffort> = match &choice.efforts {
+                _ if !variants.is_empty() => Vec::new(),
                 None => levels
                     .iter()
                     .map(|declared| DeclaredEffort {
@@ -108,6 +146,42 @@ pub fn declared_models(kind: &AgentKind) -> Vec<DeclaredModel> {
         .collect()
 }
 
+/// The levels a planner model takes, in the kind's order; a planner the listing does not name takes none.
+fn planner_efforts(
+    choices: &[KindModelChoice],
+    planner: &str,
+    levels: &[KindEffortLevel],
+) -> Vec<DeclaredEffort> {
+    let Some(choice) = choices.iter().find(|choice| choice.id == planner) else {
+        return Vec::new();
+    };
+    let mut efforts: Vec<DeclaredEffort> = match &choice.efforts {
+        Some(accepted) => accepted
+            .iter()
+            .map(|id| {
+                level(levels, id).unwrap_or_else(|| DeclaredEffort {
+                    id: id.clone(),
+                    label: id.clone(),
+                })
+            })
+            .collect(),
+        None => levels
+            .iter()
+            .map(|declared| DeclaredEffort {
+                id: declared.id.clone(),
+                label: declared.label.clone(),
+            })
+            .collect(),
+    };
+    efforts.sort_by_key(|effort| {
+        levels
+            .iter()
+            .position(|declared| declared.id == effort.id)
+            .unwrap_or(usize::MAX)
+    });
+    efforts
+}
+
 /// The declared model `model` names, with the kind that declares it; `None` when no kind declares it.
 pub fn declared_model<'a>(
     kinds: &'a [AgentKind],
@@ -116,7 +190,7 @@ pub fn declared_model<'a>(
     kinds.iter().find_map(|kind| {
         declared_models(kind)
             .into_iter()
-            .find(|declared| declared.id == model)
+            .find(|declared| declared.holds(model))
             .map(|declared| (kind, declared))
     })
 }
