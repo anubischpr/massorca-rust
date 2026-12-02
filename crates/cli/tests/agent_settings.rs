@@ -389,6 +389,93 @@ fn an_env_value_is_never_echoed_and_a_dangerous_name_is_refused_when_set() {
 /// A standing endpoint override (decision 0174, amendment A5) is accepted, shown by name wherever the settings are
 /// shown, reaches a host-admin run that holds secrets because of it, and never appears by value. A start's own `--env`
 /// of the same class is still refused in a run holding secrets. The endpoint is a loopback port nothing listens on.
+/// Declares kind `fake` with a model that has an Orchestrator-like choice, and the launch settings a start of that model
+/// passes as one `--settings` argument (decision 0211).
+fn declare_orchestrator(sandbox: &Sandbox) {
+    sandbox.prepare_profile("default");
+    let dir = sandbox.profile_dir("default").join("agents").join("kinds");
+    fs::create_dir_all(&dir).expect("create the kinds directory");
+    let fake = json!({
+        "id": "fake",
+        "name": "Fake agent",
+        "program": [fake_agent()],
+        "prompt": { "mode": "argv" },
+        "model": {
+            "flag": "--model",
+            "choices": [
+                { "id": "fake-orch-neon", "label": "Orchestrator (Neon)" },
+                { "id": "fake-other", "label": "Other" }
+            ]
+        },
+        "launch_settings": {
+            "flag": "--settings",
+            "json_path": "orchestrator",
+            "when_model_prefix": "fake-orch",
+            "fields": [
+                { "id": "planner", "label": "Orchestrator model", "help": "Plans the work." },
+                { "id": "executor", "label": "Executor model", "help": "Carries out the plan." }
+            ]
+        }
+    });
+    fs::write(dir.join("fake.json"), fake.to_string()).expect("write the fake kind");
+}
+
+#[test]
+fn an_orchestrator_start_passes_its_chosen_settings_and_a_model_the_kind_does_not_list_is_refused()
+{
+    let sandbox = Sandbox::new();
+    declare_orchestrator(&sandbox);
+    let _service = spawn_service(&sandbox);
+    project(&sandbox);
+
+    let set = sandbox.json_ok(
+        "default",
+        &[
+            "agent",
+            "settings",
+            "set",
+            "fake",
+            "--set",
+            "planner=fake-orch-neon",
+        ],
+    );
+    assert_eq!(set["options"]["planner"], "fake-orch-neon", "{set}");
+    assert_eq!(set["launch_fields"][0]["id"], "planner", "{set}");
+
+    sandbox
+        .run(
+            "default",
+            &[
+                "agent",
+                "settings",
+                "set",
+                "fake",
+                "--set",
+                "executor=fake-unlisted",
+            ],
+        )
+        .failure();
+    let shown = sandbox.json_ok("default", &["agent", "settings", "show", "fake"]);
+    assert_eq!(
+        shown["options"],
+        json!({ "planner": "fake-orch-neon" }),
+        "{shown}"
+    );
+
+    let terminal = start_fake(&sandbox, &["--model", "fake-orch-neon"]);
+    wait_for_line(
+        &sandbox,
+        &terminal,
+        r#"fake-agent: settings {"orchestrator":{"planner":"fake-orch-neon"}}"#,
+    );
+
+    let cleared = sandbox.json_ok(
+        "default",
+        &["agent", "settings", "set", "fake", "--clear", "planner"],
+    );
+    assert!(cleared.get("options").is_none(), "{cleared}");
+}
+
 #[test]
 fn a_standing_endpoint_override_is_accepted_shown_by_name_and_reaches_the_run() {
     const ENDPOINT: &str = "http://127.0.0.1:9/placeholder-endpoint-5d1c";

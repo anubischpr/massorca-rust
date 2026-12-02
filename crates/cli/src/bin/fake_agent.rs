@@ -347,6 +347,10 @@ impl Agent {
         if arguments.settings.as_deref().is_some_and(fast_mode_on) {
             say("fast mode on");
         }
+        // The launch settings the start passed, as the vendor received them (decision 0211).
+        if let Some(text) = &arguments.settings {
+            say(&format!("settings {text}"));
+        }
         if let Some(text) = &arguments.instructions {
             say(if text.contains(DELEGATE_COMMAND) {
                 "instructions delegate"
