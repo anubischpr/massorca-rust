@@ -34,7 +34,6 @@ pub struct Item {
     pub blocks: Vec<Block>,
 }
 
-
 /// The blocks of `source`, in order. An unclosed fence runs to the end and a partial marker stays literal, so a message
 /// that is still streaming parses like a finished one.
 pub fn blocks(source: &str) -> Vec<Block> {
@@ -298,4 +297,3 @@ fn indented_after_blank(lines: &[&str], from: usize, base: usize) -> bool {
 fn leading_spaces(line: &str) -> usize {
     line.len() - line.trim_start_matches([' ', '\t']).len()
 }
-
