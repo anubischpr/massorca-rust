@@ -19,33 +19,48 @@ use std::sync::Arc;
 /// The window every state is drawn in: square, with the 32 px ring centred and room around it.
 const WINDOW: f32 = 96.0;
 
-/// Each state's file name and its reading, as a percentage left. The warning starts at 20 percent left and the limit at 5;
+/// Each state's file name, its reading and, for a double ring, its inner reading, as a percentage left. The warning starts at 20 percent left and the limit at 5;
 /// nothing left is the limit reached, and a reading above 100 clamps. A disconnected host is not drawn: the service cannot
 /// report it yet (A103).
-const STATES: &[(&str, UsageReading)] = &[
-    ("empty", UsageReading::NotReported),
-    ("loading", UsageReading::Loading),
-    ("low", UsageReading::Percent(35.0)),
-    ("warning", UsageReading::Percent(15.0)),
-    ("over-limit", UsageReading::Percent(0.0)),
-    ("tokens-only", UsageReading::TokensOnly),
-    ("error", UsageReading::Failed { last: None }),
-    ("error-last-kept", UsageReading::Failed { last: Some(38.0) }),
-    ("signed-out", UsageReading::SignedOut),
-    ("unavailable", UsageReading::Unavailable),
-    ("key-refused", UsageReading::KeyRefused),
+const STATES: &[(&str, UsageReading, Option<f32>)] = &[
+    ("empty", UsageReading::NotReported, None),
+    ("loading", UsageReading::Loading, None),
+    ("low", UsageReading::Percent(35.0), None),
+    ("warning", UsageReading::Percent(15.0), None),
+    ("over-limit", UsageReading::Percent(0.0), None),
+    ("tokens-only", UsageReading::TokensOnly, None),
+    ("error", UsageReading::Failed { last: None }, None),
+    (
+        "error-last-kept",
+        UsageReading::Failed { last: Some(38.0) },
+        None,
+    ),
+    ("signed-out", UsageReading::SignedOut, None),
+    ("unavailable", UsageReading::Unavailable, None),
+    ("key-refused", UsageReading::KeyRefused, None),
+    ("double", UsageReading::Percent(68.0), Some(79.0)),
+    (
+        "double-inner-warning",
+        UsageReading::Percent(68.0),
+        Some(15.0),
+    ),
+    ("double-inner-limit", UsageReading::Percent(68.0), Some(3.0)),
 ];
 
 /// A window that shows one ring on the canvas colour, as the rail paints it.
 struct RingView {
     reading: UsageReading,
+    inner: Option<f32>,
 }
 
 impl Render for RingView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let canvas = cx.theme().palette.surface.canvas;
-        let ring = UsageRing::new(AgentKind::Claude, self.reading)
+        let mut ring = UsageRing::new(AgentKind::Claude, self.reading)
             .slot(UsageSlot::new(1).expect("slots run from 1 to 6"));
+        if let Some(inner) = self.inner {
+            ring = ring.inner(inner);
+        }
         div()
             .flex()
             .size_full()
@@ -68,8 +83,8 @@ fn usage_ring_screenshots() -> anyhow::Result<()> {
 
     for (theme, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
         cx.update(|app| Theme::set(appearance, app));
-        for &(name, reading) in STATES {
-            let window = open(&mut cx, reading)?;
+        for &(name, reading, inner) in STATES {
+            let window = open(&mut cx, reading, inner)?;
             let path = dir.join(format!("usage-ring-{name}-{theme}.png"));
             support::write_png(&mut cx, window, &path)?;
             cx.update_window(window, |_, window, _| window.remove_window())?;
@@ -79,9 +94,13 @@ fn usage_ring_screenshots() -> anyhow::Result<()> {
 }
 
 /// Opens a window of the ring's size showing `reading`, at 1x so the ring is its design size.
-fn open(cx: &mut HeadlessAppContext, reading: UsageReading) -> anyhow::Result<AnyWindowHandle> {
+fn open(
+    cx: &mut HeadlessAppContext,
+    reading: UsageReading,
+    inner: Option<f32>,
+) -> anyhow::Result<AnyWindowHandle> {
     let window = cx.open_window(size(px(WINDOW), px(WINDOW)), |_, cx| {
-        cx.new(|_| RingView { reading })
+        cx.new(|_| RingView { reading, inner })
     })?;
     let window: AnyWindowHandle = window.into();
     cx.simulate_window_scale_factor_change(window, 1.0);
