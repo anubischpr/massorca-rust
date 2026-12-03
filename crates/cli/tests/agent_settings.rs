@@ -400,6 +400,8 @@ fn declare_orchestrator(sandbox: &Sandbox) {
         "name": "Fake agent",
         "program": [fake_agent()],
         "prompt": { "mode": "argv" },
+        "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "session_id" },
+        "resume": ["--resume", "{ref}"],
         "model": {
             "flag": "--model",
             "choices": [
@@ -466,6 +468,21 @@ fn an_orchestrator_start_passes_its_chosen_settings_and_a_model_the_kind_does_no
     wait_for_line(
         &sandbox,
         &terminal,
+        r#"fake-agent: settings {"orchestrator":{"planner":"fake-orch-neon"}}"#,
+    );
+
+    // The vendor keeps `--settings` for one run only, so a resume passes it again (decision 0211, amendment of
+    // 2026-12-03).
+    let session = sandbox.json_ok("default", &["agent", "list"])["sessions"][0]["id"]
+        .as_str()
+        .expect("the session")
+        .to_owned();
+    sandbox.json_ok("default", &["agent", "stop", &session, "--force"]);
+    let resumed = sandbox.json_ok("default", &["agent", "resume", &session]);
+    let resumed_terminal = resumed["terminal_id"].as_str().expect("a terminal id");
+    wait_for_line(
+        &sandbox,
+        resumed_terminal,
         r#"fake-agent: settings {"orchestrator":{"planner":"fake-orch-neon"}}"#,
     );
 
