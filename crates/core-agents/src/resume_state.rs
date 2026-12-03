@@ -225,11 +225,8 @@ pub(crate) fn resume_state(inputs: &ResumeInputs<'_>) -> ResumeState {
             return ResumeState::refused(codes::AGENT_RESUME_UNAVAILABLE, reason.clone());
         }
     };
-    if !decl.resumable() {
-        return ResumeState::refused(
-            codes::AGENT_RESUME_UNAVAILABLE,
-            format!("kind {} declares no resume form", decl.id),
-        );
+    if let Some(gap) = decl.resume_gap() {
+        return ResumeState::refused(codes::AGENT_RESUME_UNAVAILABLE, gap);
     }
     let Some(agent_ref) = inputs.agent_ref else {
         return ResumeState::refused(

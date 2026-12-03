@@ -641,8 +641,9 @@ exit is cleared, and its activity is absent until the new run reports. The calle
 environment of the first start are not kept, so a resumed run gets the kind's own arguments, the
 resume arguments, and the model and effort flags of the start (decision 0168) when the kind still takes them; a stored model or effort it no longer takes is left out, the run's notes say so, and the record is rewritten to what the run uses. The run is registered under the status lock before its program starts, as in
 `agent.start`, so its first hook report is accepted. Refusals: `agent.busy` while the run is live;
-`agent.resume_unavailable` when the kind is no longer declared, declares no resume form, or the
-session's ref is not known yet (a Codex session learns its ref at a turn's end), or its last run has
+`agent.resume_unavailable` when the kind is no longer declared, declares no resume form, declares no
+`session_ref` to assign or learn the ref from (its reason says so), or the session's ref is not known yet (a
+Codex session learns its ref at a turn's end), or its last run has
 no recorded end (no terminal and no exit; decision 0058); `agent.resume_not_found` when the
 session's `resume` state says so (below); `agent.not_installed`
 when no program of the kind resolves; `agent.workspace_busy` when another session writes in the
