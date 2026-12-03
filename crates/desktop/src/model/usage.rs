@@ -420,7 +420,7 @@ fn placeholder(status: UsageStatus) -> UsageModel {
 
 impl UsageModel {
     /// Whether this ring is a host-level row: the reserved account id `host`, which any kind may use, and which no MassOrca
-    /// account owns (A116, A118, A120). Its title says it reads on this computer.
+    /// account owns (A116, A118, A120).
     pub fn is_host_row(&self) -> bool {
         self.account
             .as_ref()
@@ -1075,6 +1075,21 @@ mod tests {
         assert_eq!(ring(&claude, 0, NOW).plan.as_deref(), Some("Max"));
         let bare = account("claude", "a-2", UsageState::Ok);
         assert_eq!(ring(&bare, 1, NOW).plan, None);
+    }
+
+    #[test]
+    fn a_plan_gets_a_capital_first_letter_and_an_absent_or_empty_plan_shows_nothing() {
+        let plan_of = |plan: &str| {
+            let mut reported = account("claude", "a-1", UsageState::Ok);
+            reported.plan = Some(plan.into());
+            ring(&reported, 0, NOW).plan
+        };
+        assert_eq!(plan_of("pro").as_deref(), Some("Pro"));
+        assert_eq!(plan_of("max").as_deref(), Some("Max"));
+        assert_eq!(plan_of("Nan").as_deref(), Some("Nan"));
+        assert_eq!(plan_of("").as_deref(), None);
+        let antigravity = account("antigravity", "a-2", UsageState::Ok);
+        assert_eq!(ring(&antigravity, 1, NOW).plan, None);
     }
 
     #[test]
