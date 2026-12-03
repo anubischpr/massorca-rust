@@ -608,7 +608,17 @@ mod tests {
         );
         assert_eq!(antigravity.status.mechanism, StatusMechanism::None);
         assert!(antigravity.credentials.is_none());
-        assert!(!antigravity.resumable(), "its ref is never learned yet");
+        // Its ref is learned from the history file its runs write (decision 0054, amended), so it can resume.
+        assert!(
+            antigravity.resumable(),
+            "its ref comes from its history file"
+        );
+        assert!(
+            antigravity
+                .session_ref
+                .as_ref()
+                .is_some_and(|session_ref| session_ref.history.is_some())
+        );
 
         let gentle = &kinds[3];
         assert_eq!(

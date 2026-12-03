@@ -143,6 +143,9 @@ directory that does not exist has no kinds.
   attached to a prompt is named, with `{path}` for its path, for example `"@{path}"` for Claude.
 - `session_ref.assign`: args added at the first launch with a generated
   UUID as `{ref}`. `learn`: payload field that carries the agent's own id.
+  `history` (`{ dir, file, folder, time, conversation }`, decision 0054, amended): a JSON-lines file under the
+  home that names each run's conversation, read when a terminal run ends and no ref is known yet (Antigravity:
+  `{home}/.gemini/antigravity-cli/history.jsonl`, keys `workspace`, `timestamp`, `conversationId`).
 - `resume`: args for a new run of an exited session; absent means not
   resumable. `resume_transcript` (`{ env?, dir, glob }`) says where the CLI saves one
   conversation per ref, and `resume_not_found_pattern` is a regular expression over a failed
@@ -1040,6 +1043,14 @@ logs one that fails, by session id and error code, without stopping.
   (truncated to 16 KiB on a character boundary; a `done` without it clears the result);
   any accepted report sets `agent_ref` from the `session_ref.learn` field when none is
   set. A payload over 64 KiB is refused with `request.invalid_params`.
+  A terminal run that ends with no ref learns it from `session_ref.history` instead (decision 0054, amended):
+  the first record of the run's folder from the session's creation to the end of the run names the conversation.
+  A run the service finds left live at its start (no end recorded) learns it the same way in
+  `mark_stale_on_startup`, up to that start, before an automatic resume reads the session. Two different
+  conversations in the window name none when another session of the kind ran in that folder during it, whether
+  still running or ended inside it. The file is read-only, bounded to its newest 4 MiB, never followed through a
+  link, and a malformed line is skipped. A copy of the kind installed before this declaration learns at the
+  package refresh, which follows the start pass, so a run left live at that one start is not learned.
 - Exits: a sweep checks the terminals of live runs every 200 ms; `agent.stop` applies
   the exit it gets back from the terminal at once. A run that exits while `working` or
   `waiting` becomes `done` / `interrupted` with source `process`, also for runs found

@@ -252,7 +252,8 @@ impl Arguments {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--session-id" if words.is_empty() => parsed.session_id = args.next(),
-                "--resume" if words.is_empty() => parsed.resume = args.next(),
+                // Antigravity resumes a conversation with `--conversation <ID>` (alias -r), as the vendor CLI spells it.
+                "--resume" | "--conversation" if words.is_empty() => parsed.resume = args.next(),
                 "--fork" if words.is_empty() => parsed.fork = args.next(),
                 // The `flag` prompt mode of a test kind (0054): the next argument is the whole prompt.
                 "--prompt" if words.is_empty() => query = args.next(),
