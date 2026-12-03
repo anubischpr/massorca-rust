@@ -91,16 +91,25 @@ pub(super) fn read(
         if refused == Some(fingerprint) || credential.expired(now) {
             return Err(Failure::SignIn { fingerprint });
         }
-        get(checked, &(endpoint.headers)(credential)).map_err(|reason| {
+        let body = get(checked, &(endpoint.headers)(credential)).map_err(|reason| {
             if reason == UNAUTHORIZED {
                 Failure::SignIn { fingerprint }
             } else {
                 Failure::Other(reason)
             }
-        })
+        })?;
+        Ok((body, credential.plan().map(str::to_owned)))
     });
     Some(match answer {
-        Ok(Ok(body)) => (endpoint.parse)(&body).map_err(Failure::Other),
+        Ok(Ok((body, plan))) => (endpoint.parse)(&body)
+            .map(|mut reading| {
+                // A plan the account's file names is shown; otherwise the answer's own plan stands.
+                if plan.is_some() {
+                    reading.plan = plan;
+                }
+                reading
+            })
+            .map_err(Failure::Other),
         Ok(Err(failure)) => Err(failure),
         Err(error) => Err(Failure::Other(credential_reason(&error).to_owned())),
     })
