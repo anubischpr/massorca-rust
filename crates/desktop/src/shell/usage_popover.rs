@@ -110,6 +110,9 @@ pub(super) fn usage_ring(
     if let Some(model) = usage.ring_model.as_deref() {
         ring = ring.headline(model.to_owned(), usage.ring_reset.clone());
     }
+    if let Some(inner) = usage.ring_inner {
+        ring = ring.inner(f32::from(inner));
+    }
     if let Some(resets) = resets {
         ring = ring.resets_in(resets.to_owned());
     }

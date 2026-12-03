@@ -22,6 +22,9 @@ pub const LIMIT_LEFT: f32 = 5.0;
 /// Degrees of arc per percent of usage.
 const DEGREES_PER_PERCENT: f32 = 360.0 / 100.0;
 
+/// The inner ring's radius as a share of the outer one: the Electron rail draws 12 inside 16.
+pub const INNER_RADIUS_SHARE: f32 = 12.0 / 16.0;
+
 /// Length of the loading arc, in degrees.
 const LOADING_SWEEP: f32 = 90.0;
 
@@ -310,31 +313,57 @@ fn dot_origin() -> (f32, f32) {
     )
 }
 
-fn paint_ring(window: &mut Window, bounds: Bounds<Pixels>, track: Hsla, arc: Option<UsageArc>) {
-    let (centre, radius) = ring_in(bounds, BORDER_WIDTH_THICK);
-    stroke_polyline(
-        window,
-        &arc_points(centre, radius, 0.0, 360.0),
-        BORDER_WIDTH_THICK,
-        track,
-        true,
-    );
-    if let Some(arc) = arc {
-        let points = arc_points(centre, radius, arc.start, arc.sweep);
-        let colour = Hsla::from(arc.color);
+/// Paints each ring's track and arc, outer first; each ring's radius is its share of the outer one.
+fn paint_ring(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    track: Hsla,
+    rings: &[(f32, Option<UsageArc>)],
+) {
+    let (centre, outer) = ring_in(bounds, BORDER_WIDTH_THICK);
+    for &(share, arc) in rings {
+        let radius = outer * share;
         stroke_polyline(
             window,
-            &points,
+            &arc_points(centre, radius, 0.0, 360.0),
             BORDER_WIDTH_THICK,
-            colour,
-            arc.sweep >= 360.0,
+            track,
+            true,
         );
-        if arc.sweep < 360.0 {
-            for end in [points.first(), points.last()].into_iter().flatten() {
-                round_end(window, *end, colour);
+        if let Some(arc) = arc {
+            let points = arc_points(centre, radius, arc.start, arc.sweep);
+            let colour = Hsla::from(arc.color);
+            stroke_polyline(
+                window,
+                &points,
+                BORDER_WIDTH_THICK,
+                colour,
+                arc.sweep >= 360.0,
+            );
+            if arc.sweep < 360.0 {
+                for end in [points.first(), points.last()].into_iter().flatten() {
+                    round_end(window, *end, colour);
+                }
             }
         }
     }
+}
+
+/// The rings a usage ring draws, outer first, each with its radius as a share of the outer one: the outer arc, then the
+/// inner arc of a double ring, which takes the same colour rule.
+fn ring_layers(
+    reading: UsageReading,
+    dimmed: bool,
+    slot: UsageSlot,
+    palette: &Palette,
+    spin_start: f32,
+    inner_left: Option<f32>,
+) -> Vec<(f32, Option<UsageArc>)> {
+    let mut layers = vec![(1.0, arc_for(reading, dimmed, slot, palette, spin_start))];
+    if let Some(left) = inner_left {
+        layers.push((INNER_RADIUS_SHARE, percent_arc(left, dimmed, slot, palette)));
+    }
+    layers
 }
 
 /// A dot the width of the stroke, centred on an arc's end, so the arc ends round as the artboard draws them.
@@ -347,12 +376,14 @@ fn round_end(window: &mut Window, (x, y): (f32, f32), colour: Hsla) {
     window.paint_quad(fill(at, colour).corner_radii(Corners::all(px(radius))));
 }
 
-/// A 32 px ring around a provider's mark, showing one provider's usage. It is a read-only meter.
+/// A 32 px ring around a provider's mark, showing one provider's usage. It is a read-only meter; a double ring adds an
+/// inner arc for the account's 5-hour window.
 #[derive(Debug, IntoElement)]
 pub struct UsageRing {
     agent: AgentKind,
     reading: UsageReading,
     slot: UsageSlot,
+    inner_left: Option<f32>,
     resets_in: Option<SharedString>,
     host_age: Option<SharedString>,
     tokens: Option<SharedString>,
@@ -366,12 +397,19 @@ impl UsageRing {
             agent,
             reading,
             slot: UsageSlot::default(),
+            inner_left: None,
             resets_in: None,
             host_age: None,
             tokens: None,
             headline_model: None,
             headline_reset: None,
         }
+    }
+
+    /// Adds the inner arc: the percentage left of the account's 5-hour window, drawn inside the outer arc.
+    pub fn inner(mut self, left: f32) -> Self {
+        self.inner_left = Some(left);
+        self
     }
 
     /// Sets the provider slot that picks the arc colour.
@@ -419,7 +457,14 @@ impl RenderOnce for UsageRing {
             window.request_animation_frame();
         }
         let spin_start = if loading { spin_angle_now() } else { 0.0 };
-        let arc = arc_for(self.reading, dimmed, self.slot, &palette, spin_start);
+        let rings = ring_layers(
+            self.reading,
+            dimmed,
+            self.slot,
+            &palette,
+            spin_start,
+            self.inner_left,
+        );
         let track = Hsla::from(palette.usage.ring_track);
         let name = SharedString::from(
             match (
@@ -464,7 +509,7 @@ impl RenderOnce for UsageRing {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, (), window, _| paint_ring(window, bounds, track, arc),
+                    move |bounds, (), window, _| paint_ring(window, bounds, track, &rings),
                 )
                 .absolute()
                 .size_full(),
@@ -704,6 +749,73 @@ mod tests {
         .expect("a kept value draws its last arc");
         assert_close(kept.sweep, 136.8);
         assert_eq!(kept.color, slot.color(&palette));
+    }
+
+    #[test]
+    fn a_double_ring_draws_its_inner_arc_inside_the_outer_arc() {
+        let palette = Palette::DARK;
+        let slot = UsageSlot::default();
+        let layers = ring_layers(
+            UsageReading::Percent(68.0),
+            false,
+            slot,
+            &palette,
+            0.0,
+            Some(79.0),
+        );
+        assert_eq!(layers.len(), 2, "a double ring draws two arcs");
+        assert_close(layers[0].0, 1.0);
+        assert_close(layers[1].0, 0.75);
+        assert_close(layers[0].1.expect("68 percent left").sweep, 244.8);
+        assert_close(layers[1].1.expect("79 percent left").sweep, 284.4);
+    }
+
+    #[test]
+    fn a_single_ring_draws_one_arc_when_there_is_no_inner_window() {
+        let palette = Palette::DARK;
+        let slot = UsageSlot::default();
+        let single = ring_layers(
+            UsageReading::Percent(65.0),
+            false,
+            slot,
+            &palette,
+            0.0,
+            None,
+        );
+        assert_eq!(single.len(), 1, "one window draws one arc");
+        assert_close(single[0].1.expect("65 percent left").sweep, 234.0);
+    }
+
+    #[test]
+    fn the_inner_arc_takes_the_warn_limit_and_dimmed_colours_of_its_own_reading() {
+        let palette = Palette::DARK;
+        let slot = UsageSlot::default();
+        let inner_colour = |outer: f32, inner: f32, dimmed: bool| {
+            ring_layers(
+                UsageReading::Percent(outer),
+                dimmed,
+                slot,
+                &palette,
+                0.0,
+                Some(inner),
+            )[1]
+            .1
+            .expect("an inner reading draws an arc")
+            .color
+        };
+        assert_eq!(inner_colour(90.0, 15.0, false), palette.usage.ring_warn);
+        assert_eq!(inner_colour(90.0, 3.0, false), palette.usage.ring_limit);
+        assert_eq!(inner_colour(90.0, 50.0, false), slot.color(&palette));
+        assert_eq!(inner_colour(90.0, 50.0, true), palette.text.tertiary);
+        let empty = ring_layers(
+            UsageReading::Percent(68.0),
+            false,
+            slot,
+            &palette,
+            0.0,
+            Some(0.0),
+        );
+        assert_eq!(empty[1].1, None, "an empty inner track draws no arc");
     }
 
     #[test]

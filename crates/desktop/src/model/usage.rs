@@ -240,29 +240,54 @@ fn window_order(window: &UsageWindow) -> u8 {
     }
 }
 
-/// The window a ring reads: the account's own 5-hour, weekly or monthly window with a reading, in that order. A named window
-/// never sets the ring (A102), except a Gentle Shell row's headline model (A116).
-fn ring_window(account: &AccountUsage) -> Option<&UsageWindow> {
-    [WindowKind::Session, WindowKind::Weekly, WindowKind::Monthly]
-        .into_iter()
-        .find_map(|kind| {
-            own_windows(account)
-                .find(|window| window.window == kind && window_left(window).is_some())
-        })
-        .or_else(|| headline_window(account))
+/// The windows a ring reads, all from one group: the account's own windows with a reading, else its first-listed named
+/// group with a reading, since a named window never sets the ring while an own window reads (A102, A116).
+fn ring_windows(account: &AccountUsage) -> Vec<&UsageWindow> {
+    let own: Vec<&UsageWindow> = own_windows(account)
+        .filter(|window| window_left(window).is_some())
+        .collect();
+    if !own.is_empty() {
+        return own;
+    }
+    let Some(group) = account.windows.iter().find_map(|window| {
+        window
+            .name
+            .as_deref()
+            .filter(|_| window_left(window).is_some())
+    }) else {
+        return Vec::new();
+    };
+    account
+        .windows
+        .iter()
+        .filter(|window| window.name.as_deref() == Some(group) && window_left(window).is_some())
+        .collect()
 }
 
-/// The window a Gentle Shell gateway row's ring reads: its headline model's, the first monthly window with a reading, since
-/// the gateway lists the most used model first (A116).
-fn headline_window(account: &AccountUsage) -> Option<&UsageWindow> {
-    if !matches!(agent_of_kind(&account.kind), Agent::GentleShell) {
+/// The window the outer arc reads: the group's longest window with a reading, weekly else monthly, else its 5-hour window.
+fn ring_window(account: &AccountUsage) -> Option<&UsageWindow> {
+    let windows = ring_windows(account);
+    [WindowKind::Weekly, WindowKind::Monthly]
+        .into_iter()
+        .find_map(|kind| windows.iter().copied().find(|window| window.window == kind))
+        .or_else(|| {
+            windows
+                .iter()
+                .copied()
+                .find(|window| window.window == WindowKind::Session)
+        })
+}
+
+/// The window the inner arc reads: the group's 5-hour window, beside a longer outer window; none when the outer is the
+/// 5-hour window itself (A116).
+fn inner_window(account: &AccountUsage) -> Option<&UsageWindow> {
+    let outer = ring_window(account)?;
+    if outer.window == WindowKind::Session {
         return None;
     }
-    account.windows.iter().find(|window| {
-        window.window == WindowKind::Monthly
-            && window.name.is_some()
-            && window_left(window).is_some()
-    })
+    ring_windows(account)
+        .into_iter()
+        .find(|window| window.window == WindowKind::Session)
 }
 
 /// The account's own windows: a named window (a model's or a pool's) never sets the ring.
@@ -305,6 +330,7 @@ fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
     ring.reset_credits = account.reset_credits_available;
     ring.extra = account.extra_usage.as_ref().and_then(extra_of);
     ring.ring_tokens = ring_token_counts(account);
+    ring.ring_inner = inner_window(account).and_then(window_left);
     if let Some(window) = ring_window(account).filter(|window| window.name.is_some()) {
         ring.ring_model = window.name.clone();
         ring.ring_reset = window
@@ -560,12 +586,26 @@ mod tests {
     }
 
     #[test]
-    fn the_five_hour_window_draws_the_ring_and_the_weekly_one_is_the_fallback() {
+    fn the_longest_window_draws_the_outer_ring_and_the_five_hour_one_the_inner() {
         let mut codex = account("codex", "a-2", UsageState::Ok);
         codex.windows = vec![weekly(Some(35.0)), session(Some(62.4), None)];
-        assert_eq!(status_of(&codex), UsageStatus::Percent(37));
-        codex.windows.remove(1);
-        assert_eq!(status_of(&codex), UsageStatus::Percent(65));
+        let both = ring(&codex, 0, NOW);
+        assert_eq!(
+            (both.status, both.ring_inner),
+            (UsageStatus::Percent(65), Some(37))
+        );
+        codex.windows.remove(0);
+        let session_only = ring(&codex, 0, NOW);
+        assert_eq!(
+            (session_only.status, session_only.ring_inner),
+            (UsageStatus::Percent(37), None)
+        );
+        codex.windows = vec![weekly(Some(35.0))];
+        let weekly_only = ring(&codex, 0, NOW);
+        assert_eq!(
+            (weekly_only.status, weekly_only.ring_inner),
+            (UsageStatus::Percent(65), None)
+        );
         codex.windows.clear();
         assert_eq!(status_of(&codex), UsageStatus::NotReported);
     }
@@ -907,7 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn a_named_window_never_sets_the_ring_so_named_buckets_alone_leave_it_track_only() {
+    fn a_named_window_never_sets_the_ring_while_an_own_window_reads() {
         let mut claude = account("claude", "a-1", UsageState::Ok);
         claude.windows = vec![
             UsageWindow {
@@ -917,13 +957,53 @@ mod tests {
             session(Some(62.0), None),
         ];
         assert_eq!(status_of(&claude), UsageStatus::Percent(38));
+        assert_eq!(ring(&claude, 0, NOW).ring_model, None);
+    }
+
+    #[test]
+    fn named_windows_with_no_reading_leave_the_ring_track_only() {
         let mut gemini = account("gemini", "a-5", UsageState::Ok);
         gemini.windows = vec![UsageWindow {
             name: Some("Gemini 2.5 Pro".into()),
-            ..weekly(Some(40.0))
+            tokens: Some(297_000),
+            ..UsageWindow::new(WindowKind::Weekly)
         }];
         assert_eq!(status_of(&gemini), UsageStatus::TokensOnly);
         assert_eq!(ring(&gemini, 0, NOW).windows.len(), 1);
+    }
+
+    #[test]
+    fn antigravity_ring_reads_its_first_listed_named_group_weekly_outside_and_session_inside() {
+        let named = |name: &str, window: UsageWindow| UsageWindow {
+            name: Some(name.into()),
+            ..window
+        };
+        let mut antigravity = account("antigravity", HOST_ACCOUNT, UsageState::Ok);
+        antigravity.windows = vec![
+            named("Gemini Models", weekly(Some(32.0))),
+            named("Gemini Models", session(Some(21.0), None)),
+            named("Claude and GPT models", weekly(Some(0.0))),
+            named("Claude and GPT models", session(Some(0.0), None)),
+        ];
+        let model = ring(&antigravity, 0, NOW);
+        assert_eq!(model.status, UsageStatus::Percent(68));
+        assert_eq!(model.ring_inner, Some(79));
+        assert_eq!(model.ring_model.as_deref(), Some("Gemini Models"));
+    }
+
+    #[test]
+    fn gateway_ring_skips_a_first_model_with_no_reading_for_the_next_one() {
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        gentle.windows = vec![
+            UsageWindow {
+                name: Some("GLM-4.6".into()),
+                ..UsageWindow::new(WindowKind::Monthly)
+            },
+            gateway_monthly("GPT-5", 40.0),
+        ];
+        let model = ring(&gentle, 0, NOW);
+        assert_eq!(model.status, UsageStatus::Percent(60));
+        assert_eq!(model.ring_model.as_deref(), Some("GPT-5"));
     }
 
     #[test]
