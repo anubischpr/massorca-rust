@@ -4,12 +4,43 @@
 use std::collections::BTreeMap;
 
 use massorca_protocol::methods::agents::{AgentKind, KindSettingsSetParams};
-use massorca_ui::components::model_picker::Choice;
+use massorca_ui::components::model_picker::{AgentOption, Choice};
 
 use crate::model::agent_models::{DeclaredModel, declared_models};
 
 /// The section's title. A kind's declaration names no title, only each field's id, label and help, so the title is this.
 pub const SECTION_TITLE: &str = "Launch settings";
+
+/// The planner field of a kind's launch settings: it takes the planner models that a grouped model's variants take their
+/// levels from (decision 0211, D6).
+const PLANNER_FIELD: &str = "planner";
+
+/// The rows of `option` that `field` offers (decision 0211, D3 and D6): the planner field offers the planner models of the
+/// kind's grouped variants, and every other field the plain models, never a grouped row. The featured count follows the
+/// rows kept.
+pub fn offered_for_field(mut option: AgentOption, kind: &AgentKind, field: &str) -> AgentOption {
+    let choices = kind.model.iter().flat_map(|model| &model.choices);
+    let plain: Vec<&str> = choices
+        .clone()
+        .filter(|choice| choice.variants.is_empty())
+        .map(|choice| choice.id.as_str())
+        .collect();
+    let planners: Vec<&str> = choices
+        .flat_map(|choice| &choice.variants)
+        .filter_map(|variant| variant.planner.as_deref())
+        .collect();
+    option.models.retain(|row| {
+        let id = &*row.id;
+        let takes = if field == PLANNER_FIELD {
+            planners.contains(&id)
+        } else {
+            plain.contains(&id)
+        };
+        row.variants.is_empty() && takes
+    });
+    option.featured_rows = Some(option.models.len());
+    option
+}
 
 /// The id a pick sends for a field: a variant sends its planner's level as `<planner>-<level>` (decision 0211), a row
 /// with levels sends `<row>-<level>`, and any other row sends its own id. `None` when the kind lists no model with the
@@ -100,7 +131,11 @@ mod tests {
     use super::*;
     use crate::service::fixtures::{agent_kind, base_kind_model_choice};
     use massorca_protocol::methods::agents::{
-        KindEffort, KindEffortLevel, KindModel, KindModelChoice, ModelVariant, PackageState,
+        KindEffort, KindEffortLevel, KindModel, KindModelChoice, ModelListing, ModelVariant,
+        PackageState,
+    };
+    use massorca_ui::components::model_picker::{
+        AgentAvailability, ModelList, ModelOption, VariantOption,
     };
 
     fn level(id: &str) -> KindEffortLevel {
@@ -260,5 +295,121 @@ mod tests {
         let clear = clear_params("antigravity", "planner");
         assert_eq!(clear.remove_options, ["planner"]);
         assert!(clear.options.is_empty());
+    }
+
+    /// Antigravity's listed models as the store merges them into the kind: a grouped Orchestrator whose variants take the
+    /// planners Neon, Carbon and Opus 5.5, and the plain models.
+    fn listed_antigravity() -> AgentKind {
+        let mut kind = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
+        let plain = |id: &str| KindModelChoice {
+            id: id.into(),
+            label: id.into(),
+            efforts: Some(vec!["low".into(), "high".into()]),
+            ..base_kind_model_choice()
+        };
+        let orchestrator = KindModelChoice {
+            id: "gemini-pro-orchestrator".into(),
+            label: "Orchestrator".into(),
+            efforts: Some(Vec::new()),
+            variants: vec![
+                variant("gemini-pro-orchestrator-neon", "gemini-4-neon"),
+                variant("gemini-pro-orchestrator", "gemini-4-carbon"),
+                variant("gemini-pro-orchestrator-argon", "claude-opus-5-5"),
+            ],
+            ..base_kind_model_choice()
+        };
+        kind.model = Some(KindModel {
+            listing: Some(ModelListing::OnDemand),
+            choices: vec![
+                orchestrator,
+                plain("gemini-4-neon"),
+                plain("gemini-4-carbon"),
+                plain("gemini-4-hydrogen"),
+                plain("claude-opus-5-5"),
+                plain("claude-sonnet-5-5"),
+            ],
+        });
+        kind
+    }
+
+    /// The picker's rows for `kind`: one row per choice, a grouped row with its variants, and four featured rows.
+    fn rows_of(kind: &AgentKind) -> AgentOption {
+        let models = kind
+            .model
+            .iter()
+            .flat_map(|model| &model.choices)
+            .map(|choice| ModelOption {
+                id: choice.id.clone().into(),
+                name: choice.label.clone().into(),
+                efforts: Vec::new(),
+                default_effort: 0,
+                variants: choice
+                    .variants
+                    .iter()
+                    .map(|variant| VariantOption {
+                        id: variant.id.clone().into(),
+                        name: variant.label.clone().into(),
+                        efforts: Vec::new(),
+                        default_effort: 0,
+                    })
+                    .collect(),
+                fast: false,
+                fast_reason: None,
+            })
+            .collect();
+        AgentOption {
+            kind: massorca_ui::components::agent_icon::AgentKind::Antigravity,
+            availability: AgentAvailability::Ready,
+            list: ModelList::Loaded,
+            models,
+            brand: None,
+            listing_reason: None,
+            featured_rows: Some(4),
+        }
+    }
+
+    fn offered(kind: &AgentKind, field: &str) -> Vec<String> {
+        offered_for_field(rows_of(kind), kind, field)
+            .models
+            .iter()
+            .map(|row| row.id.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_planner_offers_the_planner_models_and_the_executor_the_plain_ones() {
+        let kind = listed_antigravity();
+        assert_eq!(
+            offered(&kind, "planner"),
+            ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5"]
+        );
+        assert_eq!(
+            offered(&kind, "executor"),
+            [
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_grouped_row_is_offered_by_no_field_and_every_offered_row_shows_before_more_models() {
+        let kind = listed_antigravity();
+        let planner = offered_for_field(rows_of(&kind), &kind, "planner");
+        assert_eq!(
+            planner.featured_rows,
+            Some(3),
+            "every planner row shows at once"
+        );
+        let executor = offered_for_field(rows_of(&kind), &kind, "executor");
+        assert_eq!(
+            executor.featured_rows,
+            Some(5),
+            "every plain row shows at once"
+        );
+        assert!(executor.models.iter().all(|row| row.variants.is_empty()));
     }
 }

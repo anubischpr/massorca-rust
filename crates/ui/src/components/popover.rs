@@ -166,11 +166,11 @@ impl OpenTracker {
 /// Where a trigger was last painted, written by its wrapper and read by the overlay that
 /// attaches to it on the next frame.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct TriggerBounds(Rc<Cell<Option<Bounds<Pixels>>>>);
+pub struct TriggerBounds(Rc<Cell<Option<Bounds<Pixels>>>>);
 
 impl TriggerBounds {
     /// Records the first child's bounds (the trigger) each time `host` is painted.
-    pub(crate) fn track(&self, host: Div) -> Div {
+    pub fn track(&self, host: Div) -> Div {
         let cell = self.0.clone();
         host.on_children_prepainted(move |children, _, _| {
             if let Some(first) = children.first() {
@@ -180,7 +180,7 @@ impl TriggerBounds {
     }
 
     /// The trigger's bounds from the last paint, if it has been painted.
-    pub(crate) fn get(&self) -> Option<Bounds<Pixels>> {
+    pub fn get(&self) -> Option<Bounds<Pixels>> {
         self.0.get()
     }
 }

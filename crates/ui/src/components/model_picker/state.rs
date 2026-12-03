@@ -130,6 +130,7 @@ pub struct PickerState {
     highlight: usize,
     no_agents_installed: bool,
     fast_reason: Option<SharedString>,
+    fast_offered: bool,
 }
 
 impl PickerState {
@@ -157,6 +158,7 @@ impl PickerState {
             highlight: 0,
             no_agents_installed: false,
             fast_reason: None,
+            fast_offered: true,
         }
     }
 
@@ -167,6 +169,32 @@ impl PickerState {
 
     pub fn set_fast_reason(&mut self, reason: Option<SharedString>) {
         self.fast_reason = reason;
+    }
+
+    /// Draws no Standard or Fast speed switch: for a choice that takes no speed at all.
+    pub fn without_fast(mut self) -> Self {
+        self.fast_offered = false;
+        self
+    }
+
+    /// Whether the Standard or Fast speed switch is drawn under the picker.
+    pub fn fast_offered(&self) -> bool {
+        self.fast_offered
+    }
+
+    /// Replaces the agents and their models; the choice, the view and the favourites stay.
+    pub fn set_agents(&mut self, agents: Vec<AgentOption>) {
+        self.agents = agents;
+        if let PickerView::Agent(agent) = self.view
+            && agent >= self.agents.len()
+        {
+            self.view = PickerView::Favourites;
+        }
+    }
+
+    /// Shows `choice` as the value, without choosing a row.
+    pub fn set_choice(&mut self, choice: Choice) {
+        self.choice = choice;
     }
 
     /// Starred models, in the order the user starred them.
