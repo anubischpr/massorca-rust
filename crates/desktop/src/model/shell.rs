@@ -206,6 +206,8 @@ pub struct UsageModel {
     pub ring_model: Option<String>,
     /// When that model's window resets, as the ring name says it: "resets December 1" or "resets in 3 days" (A116).
     pub ring_reset: Option<String>,
+    /// The 5-hour window's percentage left, which draws the inner arc of a double ring; `None` for a single ring.
+    pub ring_inner: Option<u8>,
     /// Why the last read failed; the ring then holds no numbers.
     pub error: Option<String>,
 }
@@ -261,6 +263,7 @@ impl UsageModel {
             ring_tokens: None,
             ring_model: None,
             ring_reset: None,
+            ring_inner: None,
             windows: Vec::new(),
             read_text: String::new(),
             error: None,
