@@ -7,6 +7,7 @@
   "args": [],
   "prompt": { "mode": "flag", "flag": "--prompt-interactive", "paste": "plain", "submit": "\r" },
   "resume": ["--conversation", "{ref}"],
+  "session_ref": { "history": { "dir": "{home}/.gemini/antigravity-cli", "file": "history.jsonl", "folder": "workspace", "time": "timestamp", "conversation": "conversationId" } },
   "status": { "mechanism": "none" },
   "permission_modes": [
     {
