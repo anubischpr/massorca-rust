@@ -302,9 +302,21 @@ fn listing() -> AgentModels {
         efforts: Some(Vec::new()),
         source: ModelSource::Discovered,
         variants: vec![
-            variant("gemini-pro-orchestrator-neon", "Gemini 4 Neon", "gemini-4-neon"),
-            variant("gemini-pro-orchestrator", "Gemini 4 Carbon", "gemini-4-carbon"),
-            variant("gemini-pro-orchestrator-argon", "Claude Opus 5.5", "claude-opus-5-5"),
+            variant(
+                "gemini-pro-orchestrator-neon",
+                "Gemini 4 Neon",
+                "gemini-4-neon",
+            ),
+            variant(
+                "gemini-pro-orchestrator",
+                "Gemini 4 Carbon",
+                "gemini-4-carbon",
+            ),
+            variant(
+                "gemini-pro-orchestrator-argon",
+                "Claude Opus 5.5",
+                "claude-opus-5-5",
+            ),
         ],
         default_effort: None,
     };

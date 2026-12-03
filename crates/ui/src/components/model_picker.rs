@@ -74,7 +74,10 @@ fn popover_place(
     } else {
         trigger.top() - px(POPOVER_GAP)
     };
-    let (least, most) = (area.left() + px(SPACE_2), area.right() - width - px(SPACE_2));
+    let (least, most) = (
+        area.left() + px(SPACE_2),
+        area.right() - width - px(SPACE_2),
+    );
     let left = if most < least {
         least
     } else if trigger.left() > most {
@@ -713,7 +716,8 @@ mod tests {
 
     #[gpui::test]
     fn a_picker_without_fast_mode_draws_no_speed_switch(cx: &mut TestAppContext) {
-        let (picker, cx) = cx.add_window_view(|_, cx| ModelPicker::new(sample().without_fast(), cx));
+        let (picker, cx) =
+            cx.add_window_view(|_, cx| ModelPicker::new(sample().without_fast(), cx));
         open_and_draw(&picker, cx);
         draw(cx);
         assert!(cx.debug_bounds("model-picker-dialog").is_some());

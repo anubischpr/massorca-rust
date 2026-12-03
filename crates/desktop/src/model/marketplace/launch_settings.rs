@@ -18,8 +18,27 @@ const PLANNER_FIELD: &str = "planner";
 /// The rows of `option` that `field` offers (decision 0211, D3 and D6): the planner field offers the planner models of the
 /// kind's grouped variants, and every other field the plain models, never a grouped row. The featured count follows the
 /// rows kept.
-pub fn offered_for_field(option: AgentOption, kind: &AgentKind, field: &str) -> AgentOption {
-    let _ = (kind, field);
+pub fn offered_for_field(mut option: AgentOption, kind: &AgentKind, field: &str) -> AgentOption {
+    let choices = kind.model.iter().flat_map(|model| &model.choices);
+    let plain: Vec<&str> = choices
+        .clone()
+        .filter(|choice| choice.variants.is_empty())
+        .map(|choice| choice.id.as_str())
+        .collect();
+    let planners: Vec<&str> = choices
+        .flat_map(|choice| &choice.variants)
+        .filter_map(|variant| variant.planner.as_deref())
+        .collect();
+    option.models.retain(|row| {
+        let id = &*row.id;
+        let takes = if field == PLANNER_FIELD {
+            planners.contains(&id)
+        } else {
+            plain.contains(&id)
+        };
+        row.variants.is_empty() && takes
+    });
+    option.featured_rows = Some(option.models.len());
     option
 }
 
@@ -377,15 +396,19 @@ mod tests {
     }
 
     #[test]
-    fn a_grouped_row_is_offered_by_no_field_and_the_featured_count_follows_the_rows_kept() {
+    fn a_grouped_row_is_offered_by_no_field_and_every_offered_row_shows_before_more_models() {
         let kind = listed_antigravity();
         let planner = offered_for_field(rows_of(&kind), &kind, "planner");
-        assert_eq!(planner.featured_rows, Some(2), "neon and carbon of the first four");
+        assert_eq!(
+            planner.featured_rows,
+            Some(3),
+            "every planner row shows at once"
+        );
         let executor = offered_for_field(rows_of(&kind), &kind, "executor");
         assert_eq!(
             executor.featured_rows,
-            Some(3),
-            "neon, carbon and hydrogen of the first four"
+            Some(5),
+            "every plain row shows at once"
         );
         assert!(executor.models.iter().all(|row| row.variants.is_empty()));
     }
