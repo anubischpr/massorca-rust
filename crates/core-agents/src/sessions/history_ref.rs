@@ -1,7 +1,8 @@
 //! The conversation a terminal run names in its kind's history file (decision 0054, amended). An agent that reports no
 //! hook, such as Antigravity, leaves its conversation in a JSON-lines history under the user's home. When a terminal run
-//! ends without a ref, the service reads that file, read-only and bounded, and stores the first record of the run's folder
-//! at or after the session was created, through the set-once store write that chat runs use (decision 0173).
+//! ends without a ref, or the service finds one left live at its start, the service reads that file, read-only and
+//! bounded, and stores the first record of the run's folder from the session's creation to the end of the run, through
+//! the set-once store write that chat runs use (decision 0173).
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -9,7 +10,7 @@ use std::path::Path;
 
 use massorca_core_store::AgentSessionRow;
 
-use super::{Agents, LiveRuns};
+use super::Agents;
 use crate::credentials::is_link;
 use crate::kind::{HistoryRefDecl, KindDecl};
 use crate::{paths, resume_state};
@@ -19,13 +20,14 @@ use crate::{paths, resume_state};
 const MAX_HISTORY_BYTES: u64 = 4 * 1024 * 1024;
 
 impl Agents {
-    /// Learns the ref of a terminal run that ended without one, from its kind's history file (decision 0054, amended).
-    /// Nothing else changes when the file cannot be read or no conversation is named: the run's end is recorded as it was.
+    /// Learns the ref of a terminal run without one, from its kind's history file (decision 0054, amended), for the window
+    /// from the session's creation to `window_end`: when the run ended, or when the service found it left live. Nothing else
+    /// changes when the file cannot be read or no conversation is named.
     pub(super) fn learn_ref_from_history(
         &self,
-        live: &LiveRuns,
         row: &mut AgentSessionRow,
         decl: &KindDecl,
+        window_end: i64,
     ) {
         let Some(history) = decl
             .session_ref
@@ -58,18 +60,15 @@ impl Agents {
         let Some((text, complete)) = read_tail(&path) else {
             return;
         };
-        // Another live session of this kind in the same folder: its conversation may be among the records.
-        let others_live = live
-            .keys()
-            .filter(|id| **id != row.id)
-            .any(|id| self.shares_folder(id, &row.kind, &workspace.path));
+        let shared = self.sibling_ran_in_window(row, &workspace.path, window_end);
         let Some(conversation) = conversation_in(
             &text,
             complete,
             history,
             &workspace.path,
             row.created_at,
-            others_live,
+            window_end,
+            shared,
         ) else {
             return;
         };
@@ -82,32 +81,44 @@ impl Agents {
         }
     }
 
-    /// Whether session `id` is a session of `kind` whose folder is `folder`.
-    fn shares_folder(&self, id: &str, kind: &str, folder: &str) -> bool {
-        let Ok(Some(other)) = self.store().get_agent_session(id) else {
-            return false;
+    /// Whether another session of `row`'s kind in `folder` ran at some time in the row's window, from its creation to
+    /// `window_end`. A run that has not ended counts as running through the window. A session list that cannot be read
+    /// counts as one, so no conversation is guessed.
+    fn sibling_ran_in_window(&self, row: &AgentSessionRow, folder: &str, window_end: i64) -> bool {
+        let Ok(rows) = self.store().list_agent_sessions(None) else {
+            return true;
         };
-        other.kind == kind
-            && self
-                .inner
-                .config
-                .workspaces
-                .show_workspace(&other.workspace_id)
-                .is_ok_and(|workspace| same_folder(&workspace.path, folder))
+        rows.iter().any(|other| {
+            other.id != row.id
+                && other.kind == row.kind
+                && overlaps(
+                    row.created_at,
+                    window_end,
+                    other.created_at,
+                    other.exit.as_ref().map(|exit| exit.at),
+                )
+                && self
+                    .inner
+                    .config
+                    .workspaces
+                    .show_workspace(&other.workspace_id)
+                    .is_ok_and(|workspace| same_folder(&workspace.path, folder))
+        })
     }
 }
 
-/// The conversation the records of `text` name for a run that started in `folder` at `since_ms`: the first record of that
-/// folder at or after `since_ms` (file order). Two different conversations there name none while another live session of
-/// the kind shares the folder. A cut read (`complete` false) must reach back before `since_ms`, or none is named. A line
-/// that is not a record of the history, or whose conversation is not a UUID, is skipped.
+/// The conversation the records of `text` name for a run that started in `folder` at `since_ms` and ended at `until_ms`:
+/// the first record of that folder within the window (file order). When `shared` (another session of the kind ran in the
+/// window), two different conversations there name none. A cut read (`complete` false) must reach back before `since_ms`,
+/// or none is named. A line that is not a record of the history, or whose conversation is not a UUID, is skipped.
 pub(crate) fn conversation_in(
     text: &str,
     complete: bool,
     history: &HistoryRefDecl,
     folder: &str,
     since_ms: i64,
-    others_live: bool,
+    until_ms: i64,
+    shared: bool,
 ) -> Option<String> {
     let folder = normal_folder(folder);
     let mut first: Option<String> = None;
@@ -125,6 +136,9 @@ pub(crate) fn conversation_in(
         };
         if time < since_ms {
             reaches_start = true;
+            continue;
+        }
+        if time > until_ms {
             continue;
         }
         let path = record
@@ -149,10 +163,15 @@ pub(crate) fn conversation_in(
     if !complete && !reaches_start {
         return None;
     }
-    if others_live && conversations.len() > 1 {
+    if shared && conversations.len() > 1 {
         return None;
     }
     first
+}
+
+/// Whether a run from `other_start` to `other_end` (`None` while it still runs) overlaps the window `[start, end]`.
+pub(crate) fn overlaps(start: i64, end: i64, other_start: i64, other_end: Option<i64>) -> bool {
+    other_start <= end && other_end.is_none_or(|other_end| other_end >= start)
 }
 
 /// The newest [`MAX_HISTORY_BYTES`] of the file at `path`, read without following a link, and whether the whole file was
@@ -246,20 +265,30 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(
-            conversation_in(&text, true, &history(), FOLDER, 100, false).as_deref(),
+            conversation_in(&text, true, &history(), FOLDER, 100, i64::MAX, false).as_deref(),
             Some(FIRST)
         );
     }
 
     #[test]
-    fn two_conversations_name_none_while_another_live_session_shares_the_folder() {
+    fn two_conversations_name_none_when_another_session_ran_in_the_window() {
         let text = [record(120, FOLDER, FIRST), record(130, FOLDER, SECOND)].join("\n");
         assert_eq!(
-            conversation_in(&text, true, &history(), FOLDER, 100, true),
+            conversation_in(&text, true, &history(), FOLDER, 100, i64::MAX, true),
             None
         );
         assert_eq!(
-            conversation_in(&text, true, &history(), FOLDER, 100, false).as_deref(),
+            conversation_in(&text, true, &history(), FOLDER, 100, i64::MAX, false).as_deref(),
+            Some(FIRST)
+        );
+    }
+
+    #[test]
+    fn records_after_the_end_of_the_window_are_not_read() {
+        // A later session's record, after this run ended, must not make two conversations.
+        let text = [record(120, FOLDER, FIRST), record(300, FOLDER, SECOND)].join("\n");
+        assert_eq!(
+            conversation_in(&text, true, &history(), FOLDER, 100, 200, true).as_deref(),
             Some(FIRST)
         );
     }
@@ -268,14 +297,23 @@ mod tests {
     fn a_cut_read_must_reach_back_before_the_start() {
         let window = record(120, FOLDER, FIRST);
         assert_eq!(
-            conversation_in(&window, false, &history(), FOLDER, 100, false),
+            conversation_in(&window, false, &history(), FOLDER, 100, i64::MAX, false),
             None
         );
         let reaching = [record(50, FOLDER, SECOND), record(120, FOLDER, FIRST)].join("\n");
         assert_eq!(
-            conversation_in(&reaching, false, &history(), FOLDER, 100, false).as_deref(),
+            conversation_in(&reaching, false, &history(), FOLDER, 100, i64::MAX, false).as_deref(),
             Some(FIRST)
         );
+    }
+
+    #[test]
+    fn a_run_overlaps_the_window_when_it_ended_inside_it_or_still_runs() {
+        assert!(!overlaps(100, 200, 50, Some(90)), "ended before the window");
+        assert!(overlaps(100, 200, 50, Some(120)), "ended inside the window");
+        assert!(overlaps(100, 200, 150, Some(160)), "inside the window");
+        assert!(overlaps(100, 200, 50, None), "still running");
+        assert!(!overlaps(100, 200, 250, None), "starts after the window");
     }
 
     #[test]
@@ -314,6 +352,11 @@ mod tests {
             .expect("a history source");
         assert_eq!(history.conversation, "conversationId");
         assert!(decl.resumable());
+        assert_eq!(
+            decl.resume_gap(),
+            None,
+            "its ref comes from its history file"
+        );
         assert_eq!(
             include_str!("../../kinds/antigravity.json"),
             include_str!(

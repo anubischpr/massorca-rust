@@ -93,13 +93,17 @@ Antigravity reports no hook, so its terminal runs never named their conversation
 A kind may now declare `session_ref.history`: a JSON-lines file under the user's home, with the keys that hold a
 record's folder, its time in milliseconds and its conversation id. When a terminal run of such a kind ends with no ref,
 the service reads the file (read-only, bounded to its newest 4 MiB, never through a link) and stores the first record of
-the run's folder at or after the session's creation, through the set-once ref write that chat runs use (decision 0173).
-Two different conversations for that folder name none while another live session of the kind shares the folder; a read
-that does not reach back to the creation names none; a malformed line and a conversation id that is not a UUID are
-skipped. The Antigravity kind declares `{home}/.gemini/antigravity-cli/history.jsonl` with the keys `workspace`,
-`timestamp` and `conversationId`, so its terminal runs record the conversation they made and resume with
-`--conversation <id>`. The file is read when the run ends, not while it runs: a run the service did not see end learns
-nothing, and a session that ended before this amendment keeps no ref.
+the run's folder from the session's creation to the run's end, through the set-once ref write that chat runs use
+(decision 0173). The same read runs at a service start for each run the previous service never saw end (no exit
+recorded): its window ends at that start, and it runs in `mark_stale_on_startup`, before an automatic resume reads the
+sessions. Two different conversations for that folder name none when another session of the kind ran in the folder
+during the same window, whether it is still running or ended inside the window. A read that does not reach back to the
+creation names none; records after the window's end are not read; a malformed line and a conversation id that is not a
+UUID are skipped. The Antigravity kind declares `{home}/.gemini/antigravity-cli/history.jsonl` with the keys
+`workspace`, `timestamp` and `conversationId`, so its terminal runs record the conversation they made and resume with
+`--conversation <id>`. An installed copy of the kind that predates this declaration gets it at the package refresh, which
+runs after the start pass, so a run left live at that one start is not learned. Sessions that ended before this amendment
+keep no ref (no backfill).
 
 ## Amendment 2026-12-03: automatic resume after a service restart
 

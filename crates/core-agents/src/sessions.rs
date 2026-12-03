@@ -2504,10 +2504,17 @@ impl Agents {
     pub fn mark_stale_on_startup(&self) -> Result<u64, AgentError> {
         self.settle_interrupted_starts()?;
         let at = now_ms();
-        for row in self.store().list_agent_sessions(None)? {
-            if row.exit.is_none()
-                && let Some(activity) = status::on_exit(row.activity.as_ref(), at)
-            {
+        let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
+        for mut row in self.store().list_agent_sessions(None)? {
+            if row.exit.is_some() {
+                continue;
+            }
+            // A run the previous service never saw end: its ref comes from its history, up to now, before its exit is
+            // recorded and before an automatic resume reads the session (decision 0054, amended).
+            if let Some(decl) = catalog.find(&row.kind).and_then(|entry| entry.valid()) {
+                self.learn_ref_from_history(&mut row, decl, at);
+            }
+            if let Some(activity) = status::on_exit(row.activity.as_ref(), at) {
                 self.store().set_agent_session_status(
                     &row.id,
                     Some(&activity),
@@ -2968,7 +2975,7 @@ impl Agents {
             if matches!(run, RunRef::Terminal(_))
                 && let Some(decl) = catalog.find(&row.kind).and_then(|entry| entry.valid())
             {
-                self.learn_ref_from_history(live, row, decl);
+                self.learn_ref_from_history(row, decl, exit.at);
             }
             // A resumed run that failed early because its CLI found no conversation leaves the session unable to
             // resume (decision 0160). A resume clears the activity, so one here means the run reported.

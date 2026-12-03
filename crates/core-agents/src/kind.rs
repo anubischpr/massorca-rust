@@ -1027,7 +1027,9 @@ impl KindDecl {
             return Some(format!("kind {} declares no resume form", self.id));
         }
         let knows_ref = self.session_ref.as_ref().is_some_and(|session_ref| {
-            session_ref.assign.is_some() || session_ref.learn.is_some() || session_ref.history.is_some()
+            session_ref.assign.is_some()
+                || session_ref.learn.is_some()
+                || session_ref.history.is_some()
         });
         (!knows_ref).then(|| {
             format!(

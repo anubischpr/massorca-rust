@@ -1,6 +1,7 @@
 //! A terminal run of a kind that names its conversation in a history file learns that conversation as it ends (decision
-//! 0054, amended), and a resume passes it with `--conversation`. The fake agent plays the vendor CLI; the test writes the
-//! history file the vendor would write, under a fake home.
+//! 0054, amended), or at the next service start when the service never saw it end, and a resume passes it with
+//! `--conversation`. The fake agent plays the vendor CLI; the test writes the history file the vendor would write, under a
+//! fake home.
 
 mod harness;
 
@@ -17,6 +18,9 @@ const FIRST: &str = "6f1d2c3a-4b5c-4d6e-8f70-123456789abc";
 const SECOND: &str = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
 const OTHER: &str = "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e";
 const OLD: &str = "c3d4e5f6-a7b8-4c9d-8e0f-2a3b4c5d6e7f";
+
+/// The note an automatic resume leaves on its run (decision 0054, amended).
+const AUTO_NOTE: &str = "Resumed automatically after the service restarted.";
 
 /// Declares `kind` as the fake agent with Antigravity's resume form and its history source.
 fn declare_agy(sandbox: &Sandbox, kind: &str) {
@@ -81,7 +85,7 @@ fn add_workspace(sandbox: &Sandbox) -> String {
         .to_owned()
 }
 
-/// Starts `kind` in `main`; returns the session as the start reports it.
+/// Starts `kind` in `main`, and waits until its program has printed that it is ready.
 fn start(sandbox: &Sandbox, kind: &str) -> Value {
     let started = sandbox.json_ok("default", &["agent", "start", kind, "--workspace", "main"]);
     let terminal = started["terminal_id"]
@@ -90,6 +94,10 @@ fn start(sandbox: &Sandbox, kind: &str) -> Value {
         .to_owned();
     wait_for_line(sandbox, &terminal, "fake-agent: ready");
     started
+}
+
+fn id_of(session: &Value) -> String {
+    session["id"].as_str().expect("a session id").to_owned()
 }
 
 fn status(sandbox: &Sandbox, session: &str) -> Value {
@@ -102,6 +110,18 @@ fn exited(sandbox: &Sandbox, session: &str) -> Value {
         let shown = status(sandbox, session);
         (shown["execution"]["state"] == "exited").then_some(shown)
     })
+}
+
+fn notes_of(session: &Value) -> Vec<String> {
+    session["notes"]
+        .as_array()
+        .map(|notes| {
+            notes
+                .iter()
+                .filter_map(|note| note.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Waits until `line` is on the terminal's screen.
@@ -157,7 +177,7 @@ fn a_run_names_the_conversation_its_history_records_and_a_resume_passes_it() {
     let _service = spawn_service(&sandbox, &user_home);
     let folder = add_workspace(&sandbox);
     let started = start(&sandbox, "agy");
-    let id = started["id"].as_str().expect("a session id").to_owned();
+    let id = id_of(&started);
 
     // What the vendor writes once the run has a prompt: a record from before the start, one of another folder, a line
     // that is not a record, and two records of the run's own conversation.
@@ -195,10 +215,8 @@ fn two_conversations_in_the_folder_while_another_session_of_the_kind_runs_name_n
     let user_home = fake_user_home(&sandbox);
     let _service = spawn_service(&sandbox, &user_home);
     let folder = add_workspace(&sandbox);
-    let first = start(&sandbox, "agy");
-    let first_id = first["id"].as_str().expect("a session id").to_owned();
-    let second = start(&sandbox, "agy");
-    let second_id = second["id"].as_str().expect("a session id").to_owned();
+    let first_id = id_of(&start(&sandbox, "agy"));
+    let second_id = id_of(&start(&sandbox, "agy"));
 
     let now = now_ms();
     write_history(
@@ -230,4 +248,66 @@ fn two_conversations_in_the_folder_while_another_session_of_the_kind_runs_name_n
     // The other session is still running.
     assert_eq!(status(&sandbox, &second_id)["execution"]["state"], "live");
     sandbox.json_ok("default", &["agent", "stop", &second_id, "--force"]);
+}
+
+#[test]
+fn a_session_that_ran_in_the_folder_during_the_window_names_no_conversation() {
+    // The second session's conversation is recorded before the first's, so the first session's first record in the
+    // folder is the second's. The second session ends before the first, so only the overlap of their runs shows it.
+    let sandbox = Sandbox::new();
+    declare_agy(&sandbox, "agy");
+    let user_home = fake_user_home(&sandbox);
+    let _service = spawn_service(&sandbox, &user_home);
+    let folder = add_workspace(&sandbox);
+    let first_id = id_of(&start(&sandbox, "agy"));
+    let second_id = id_of(&start(&sandbox, "agy"));
+
+    let now = now_ms();
+    write_history(
+        &user_home,
+        &[
+            record(now, &folder, SECOND),
+            record(now + 1, &folder, FIRST),
+        ],
+    );
+    sandbox.json_ok("default", &["agent", "stop", &second_id, "--force"]);
+    exited(&sandbox, &second_id);
+    sandbox.json_ok("default", &["agent", "stop", &first_id, "--force"]);
+    let stopped = exited(&sandbox, &first_id);
+    assert!(stopped["agent_ref"].is_null(), "{stopped}");
+}
+
+#[test]
+fn a_run_the_service_never_saw_end_learns_its_conversation_and_resumes_with_it_at_the_next_start() {
+    let sandbox = Sandbox::new();
+    declare_agy(&sandbox, "agy");
+    let user_home = fake_user_home(&sandbox);
+    let mut service = spawn_service(&sandbox, &user_home);
+    let folder = add_workspace(&sandbox);
+    let started = start(&sandbox, "agy");
+    let id = id_of(&started);
+
+    // The vendor records the run's conversation, then the service dies without ending the run.
+    write_history(&user_home, &[record(now_ms(), &folder, FIRST)]);
+    service.kill_now();
+    sandbox.wait_for_running("default", false);
+
+    // The next start finds the run live, learns its conversation from the history, and resumes it.
+    let _service = spawn_service(&sandbox, &user_home);
+    let resumed = eventually("the run to start again", || {
+        let shown = status(&sandbox, &id);
+        (shown["execution"]["state"] == "live" && shown["terminal_id"] != started["terminal_id"])
+            .then_some(shown)
+    });
+    assert_eq!(resumed["agent_ref"], FIRST, "{resumed}");
+    assert!(
+        notes_of(&resumed).contains(&AUTO_NOTE.to_owned()),
+        "{resumed}"
+    );
+    let terminal = resumed["terminal_id"]
+        .as_str()
+        .expect("a terminal")
+        .to_owned();
+    wait_for_line(&sandbox, &terminal, &format!("fake-agent: resumed {FIRST}"));
+    sandbox.json_ok("default", &["agent", "stop", &id, "--force"]);
 }
