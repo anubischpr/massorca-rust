@@ -100,7 +100,7 @@ fn row(usage: &AccountUsage) -> Vec<String> {
             .map_or_else(|| "-".to_owned(), window_text)
     };
     vec![
-        usage.kind.clone(),
+        kind_text(usage),
         usage.label.clone(),
         state,
         cell(WindowKind::Session),
@@ -109,6 +109,23 @@ fn row(usage: &AccountUsage) -> Vec<String> {
             .fetched_at_ms
             .map_or_else(|| "-".to_owned(), utc_minute),
     ]
+}
+
+/// The kind, then its plan in brackets when the account has one, as the popover's corner shows it: `codex (Plus)`.
+fn kind_text(usage: &AccountUsage) -> String {
+    match usage.plan.as_deref().filter(|plan| !plan.is_empty()) {
+        Some(plan) => format!("{} ({})", usage.kind, plan_text(plan)),
+        None => usage.kind.clone(),
+    }
+}
+
+/// The plan with its first letter capital, as the popover writes it: `plus` reads `Plus`.
+fn plan_text(plan: &str) -> String {
+    let mut chars = plan.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 /// `42%`, `150 tokens` or `limit reached`, then the reset when known.
@@ -165,6 +182,23 @@ mod tests {
             text[1].contains("waiting for the agent to refresh its sign-in"),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn a_plan_is_printed_after_its_kind_and_only_for_a_row_that_has_one() {
+        let mut codex = AccountUsage::pending("codex", "a-4", "work");
+        codex.state = UsageState::Ok;
+        codex.plan = Some("plus".to_owned());
+        let mut gateway = AccountUsage::pending("gentle-shell", "host", "Gentle Shell");
+        gateway.state = UsageState::Ok;
+        gateway.plan = Some("Nan".to_owned());
+        let mut claude = AccountUsage::pending("claude", "a-5", "home");
+        claude.state = UsageState::Ok;
+        let text = lines(&UsageList::on(vec![codex, gateway, claude]));
+        assert!(text[1].starts_with("codex (Plus)"), "{text:?}");
+        assert!(text[2].starts_with("gentle-shell (Nan)"), "{text:?}");
+        assert!(text[3].starts_with("claude "), "{text:?}");
+        assert!(!text[3].contains('('), "{text:?}");
     }
 
     #[test]
