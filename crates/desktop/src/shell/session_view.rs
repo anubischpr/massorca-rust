@@ -48,7 +48,7 @@ use crate::model::parent_wait::{child_wait, elapsed_words};
 use crate::model::permission_modes::{SessionModes, mode_to_set, session_modes};
 use crate::model::remote_sessions::host_label_of_session;
 use crate::model::session_ended::{
-    ENDED, ENDED_NOT_RESUMABLE, START_NEW, ended_offer, refusal_says_conversation_gone,
+    ENDED, ENDED_NOT_RESUMABLE, START_NEW, can_resume, ended_offer, refusal_says_conversation_gone,
     screen_says_conversation_gone,
 };
 use crate::model::shell::AgentState;
@@ -154,7 +154,7 @@ pub(super) fn composer_terms(
 
 /// The bar of an ended terminal-arm session: its reason and the one action its state offers.
 pub(super) struct EndedFrame {
-    pub reason: &'static str,
+    pub reason: String,
     pub resume: bool,
     pub start_new: bool,
     /// A call is in flight, or the service is not connected: the actions wait.
@@ -584,9 +584,12 @@ impl Shell {
             Some(view) => (Some(view.surface.clone()), view.failure.clone()),
             None => (None, None),
         };
-        let resumable = kinds
+        // An ended run's terminal may already be gone: its refused attach is not an error to retry.
+        let failure = failure.filter(|_| session.execution.state != TerminalState::Exited);
+        let kind_resumable = kinds
             .iter()
             .any(|kind| kind.id == session.kind && kind.resumable);
+        let resumable = can_resume(&session, kind_resumable);
         let call = self.session_calls.get(&id).copied();
         let terms = composer_terms(&session, resumable, call);
         let modes = kinds
@@ -645,10 +648,10 @@ impl Shell {
                 screen_says_conversation_gone((0..feed.lines()).map(|row| feed.row_text(row)))
             });
             let gone = self.session_resume_gone.contains(&id) || shown_gone;
-            let offer = ended_offer(resumable, gone);
+            let offer = ended_offer(&session, resumable, gone);
             let reason = match call {
-                Some(SessionCall::Resuming) => RESUMING,
-                Some(SessionCall::Starting) => STARTING,
+                Some(SessionCall::Resuming) => RESUMING.to_owned(),
+                Some(SessionCall::Starting) => STARTING.to_owned(),
                 _ => offer.reason,
             };
             EndedFrame {
