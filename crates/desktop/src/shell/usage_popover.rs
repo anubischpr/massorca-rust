@@ -250,12 +250,7 @@ fn usage_popover_body(
         .flex()
         .flex_col()
         .gap(px(SPACE_3))
-        .child(popover_header(
-            kind,
-            usage.plan.as_deref(),
-            usage.is_host_row(),
-            theme,
-        ))
+        .child(popover_header(kind, usage.plan.as_deref(), theme))
         .children(status_body(usage, position, kind, &palette, theme))
         .children(extras_section(usage, &palette, theme));
     // Signed out hides the refresh (A104).
@@ -563,24 +558,14 @@ fn loading_blocks() -> AnyElement {
         .into_any_element()
 }
 
-/// The popover's title (A102): "{agent} usage", with "on This computer" after it for a host-level row (A116, A120). Keyed on
-/// the reserved account id, so every kind gets the same title.
-fn usage_title(label: &str, host_row: bool) -> String {
-    if host_row {
-        format!("{label} usage on This computer")
-    } else {
-        format!("{label} usage")
-    }
+/// The popover's title (A102): "{agent} usage". A host-level row (A116, A120) has the same title as an account.
+fn usage_title(label: &str) -> String {
+    format!("{label} usage")
 }
 
 /// The header, one row of 20 px: the agent's mark at 16 px, the title, and, when the provider reports one, the plan at the
 /// trailing edge (A102).
-fn popover_header(
-    kind: AgentKind,
-    plan: Option<&str>,
-    host_row: bool,
-    theme: &Theme,
-) -> impl IntoElement {
+fn popover_header(kind: AgentKind, plan: Option<&str>, theme: &Theme) -> impl IntoElement {
     div()
         .h(px(20.))
         .flex()
@@ -594,7 +579,7 @@ fn popover_header(
                 .truncate()
                 .text_style(TYPE_BODY_STRONG)
                 .text_color(theme.palette.text.primary)
-                .child(usage_title(kind.label(), host_row)),
+                .child(usage_title(kind.label())),
         )
         .children(plan.map(|plan| {
             div()
@@ -1101,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn a_host_row_of_any_kind_is_titled_on_this_computer_and_draws_its_own_mark() {
+    fn a_host_row_of_any_kind_is_titled_as_an_account_and_draws_its_own_mark() {
         use crate::model::usage::rings;
         use massorca_protocol::methods::usage::{
             AccountUsage, HOST_ACCOUNT, UsageList, UsageState, UsageWindow, WindowKind,
@@ -1115,16 +1100,17 @@ mod tests {
         }];
         let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), 1_000_000)[0];
         let kind = super::super::rail::agent_kind(ring.agent);
-        assert_eq!(
-            usage_title(kind.label(), ring.is_host_row()),
-            "Gentle Shell usage on This computer"
+        assert!(
+            ring.is_host_row(),
+            "the reserved account id makes a host row"
         );
+        assert_eq!(usage_title(kind.label()), "Gentle Shell usage");
         assert!(
             matches!(kind, AgentKind::GentleShell),
             "the host row draws the agent's own mark"
         );
         assert!(kind.asset().is_some(), "Gentle Shell has its own asset");
-        assert_eq!(usage_title("Claude", false), "Claude usage");
+        assert_eq!(usage_title("Claude"), "Claude usage");
     }
 
     #[test]
@@ -1158,6 +1144,12 @@ mod tests {
             refresh_button_state(Some(&host), UsageStatus::KeyRefused, false),
             RefreshButtonState::Enabled
         );
+    }
+
+    #[test]
+    fn a_host_row_names_its_agent_with_no_host_suffix() {
+        assert_eq!(usage_title("Gentle Shell"), "Gentle Shell usage");
+        assert_eq!(usage_title("Antigravity"), "Antigravity usage");
     }
 }
 
