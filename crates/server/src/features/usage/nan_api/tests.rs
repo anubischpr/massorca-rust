@@ -89,6 +89,7 @@ fn metered_models_read_as_monthly_windows_most_used_first_and_unclamped() {
     }));
     let reading = reading(read_from(&fake));
     assert_eq!(reading.source, UsageSource::OfficialApi);
+    assert_eq!(reading.plan.as_deref(), Some("Nan"));
     let [large, small] = &reading.windows[..] else {
         panic!("two windows: {:?}", reading.windows);
     };
