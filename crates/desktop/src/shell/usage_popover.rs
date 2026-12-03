@@ -1159,6 +1159,12 @@ mod tests {
             RefreshButtonState::Enabled
         );
     }
+
+    #[test]
+    fn a_host_row_names_its_agent_with_no_host_suffix() {
+        assert_eq!(usage_title("Gentle Shell", true), "Gentle Shell usage");
+        assert_eq!(usage_title("Antigravity", true), "Antigravity usage");
+    }
 }
 
 #[cfg(test)]

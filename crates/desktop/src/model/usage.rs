@@ -1069,6 +1069,15 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_of_any_agent_reads_as_its_plan_and_no_plan_reads_as_none() {
+        let mut claude = account("claude", "a-1", UsageState::Ok);
+        claude.plan = Some("max".into());
+        assert_eq!(ring(&claude, 0, NOW).plan.as_deref(), Some("Max"));
+        let bare = account("claude", "a-2", UsageState::Ok);
+        assert_eq!(ring(&bare, 1, NOW).plan, None);
+    }
+
+    #[test]
     fn money_reads_in_its_currency_with_the_decimals_the_service_gives() {
         assert_eq!(money_text(1240, 2, "USD"), "$12.40");
         assert_eq!(money_text(5000, 2, "USD"), "$50");
