@@ -86,3 +86,14 @@ A kind that uses the mode declares its subcommand in `args` (for Hermes, `chat`,
 
 Not verified against a real Hermes binary. The fake agent accepts `--query=<text>` as its prompt, which
 covers the argument shape and the launch path only. No built-in kind uses the mode yet.
+
+## Amendment 2026-12-03: automatic resume after a service restart
+
+When a service starts, a session whose last run the previous service stopped (`service_stopped`) starts again once,
+through the resume `agent resume` uses: the same session id and ref, the mode the run had (a bypass falls back to the
+kind's default, as before), and the model and effort the session keeps (decision 0168). Nothing else starts by itself:
+a session the user stopped, one that exited on its own, an archived or released one, and one whose resume is refused
+stay exited with their reason, and a resume that fails is not tried again at that start. The automatic run gets no
+vault variables, as an automation run does, because no caller is there to grant them; its notes say it was resumed
+after the restart. A kind with a resume form but no `session_ref` cannot record the ref, so its sessions never resume;
+the reason says so. Keeping a terminal run alive across a restart stays out of scope for the first version.

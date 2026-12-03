@@ -63,6 +63,7 @@ mod delegation;
 mod fork;
 mod mode_ready;
 mod queue;
+mod restart;
 mod settings;
 
 pub use chat::ChatOpened;

@@ -714,6 +714,14 @@ Every session view carries `resume: { available, code?, reason? }`, set by the s
 
 `agent.resume` refuses a session whose state is `agent.resume_not_found` before it starts a run.
 
+Automatic resume after a service restart (decision 0054, amended; `crates/core-agents/src/sessions/restart.rs`): when a
+service starts, each session whose last run the previous service stopped (`service_stopped`), that is neither archived
+nor released, and that can resume now, starts once through the same resume. Its run's notes say it was resumed
+automatically after the restart, and `agent status` prints them. A session that the user stopped, one that exited on its
+own, or one whose resume is refused stays exited with its reason; a resume that fails is not tried again at that start.
+Known gap: a terminal run does not survive a service restart (keeping it alive in a separate terminal process is out of
+scope for the first version); the restart ends it and the automatic resume starts it again.
+
 ### Crash-safe start
 
 A start or resume is recorded before its program starts and settled after: the service writes an

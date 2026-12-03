@@ -140,6 +140,10 @@ pub fn session_details(session: &AgentSession) -> Vec<String> {
             resume.code.as_deref().unwrap_or("unknown")
         ));
     }
+    // The run's notes, in plain words (decision 0168): what a resume left out, and that the service started it again.
+    for note in &session.notes {
+        lines.push(format!("note: {note}"));
+    }
     if let Some(mode) = &session.permission_mode {
         // A mode no launch argument carried is only requested until something confirms it (decision 0083).
         let state = if session.mode_confirmed {
