@@ -388,6 +388,7 @@ fn the_debug_line_holds_counts_and_plain_key_names_only() {
         ],
     }));
     let captured = Captured::default();
+    let _log_lock = crate::features::usage::fake_endpoint::log_capture_lock();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
         .with_writer(captured.clone())

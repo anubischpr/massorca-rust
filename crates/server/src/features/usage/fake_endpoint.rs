@@ -65,6 +65,25 @@ pub(super) fn reply(status: &str, extra: &str, body: &[u8]) -> Vec<u8> {
 #[derive(Clone, Default)]
 pub(super) struct Captured(Arc<Mutex<Vec<u8>>>);
 
+/// Held by every test that captures log lines: tracing caches whether a call site is enabled for all threads, and two
+/// capture subscribers coming and going at once can leave a call site cached as disabled for one of them.
+///
+/// It also installs, once, a global subscriber at trace that writes nowhere: with it every call site is cached as enabled,
+/// so a thread that logs before any capture subscriber exists can no longer cache one as disabled for the others.
+pub(super) fn log_capture_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    static GLOBAL: std::sync::Once = std::sync::Once::new();
+    GLOBAL.call_once(|| {
+        let sink = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish();
+        // Another test may have set one already; any global subscriber at trace serves.
+        let _ = tracing::subscriber::set_global_default(sink);
+    });
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Captured {
     /// What was logged so far.
     pub(super) fn text(&self) -> String {
