@@ -1016,12 +1016,25 @@ impl KindDecl {
 
     /// Whether a new run of an exited session can be started: a resume form, and a way to know the ref.
     pub fn resumable(&self) -> bool {
-        self.resume.is_some()
-            && self.session_ref.as_ref().is_some_and(|session_ref| {
-                session_ref.assign.is_some()
-                    || session_ref.learn.is_some()
-                    || session_ref.history.is_some()
-            })
+        self.resume_gap().is_none()
+    }
+
+    /// Why a new run of an exited session cannot start from this declaration, in plain words; `None` when it can. A
+    /// resume form alone is not enough: with no ref assigned, learned or read from a history file, nothing records the
+    /// ref a resume names (0160, 0054 amended).
+    pub fn resume_gap(&self) -> Option<String> {
+        if self.resume.is_none() {
+            return Some(format!("kind {} declares no resume form", self.id));
+        }
+        let knows_ref = self.session_ref.as_ref().is_some_and(|session_ref| {
+            session_ref.assign.is_some() || session_ref.learn.is_some() || session_ref.history.is_some()
+        });
+        (!knows_ref).then(|| {
+            format!(
+                "kind {} declares no way to learn or assign its agent ref (session_ref), so a run cannot be resumed",
+                self.id
+            )
+        })
     }
 
     /// Whether the kind can report `idle`, the state a first prompt waits for (0054): it has a status mechanism and maps
@@ -2514,8 +2527,24 @@ mod tests {
         let mut value = minimal();
         value["resume"] = serde_json::json!(["--resume", "{ref}"]);
         assert!(!parse(value.clone()).resumable());
+        // The resume form is declared, so the gap is the missing ref source, not the form.
+        let gap = parse(value.clone())
+            .resume_gap()
+            .expect("a resume form with no ref source");
+        assert!(
+            gap.contains("declares no way to learn or assign its agent ref"),
+            "{gap}"
+        );
+        assert!(!gap.contains("no resume form"), "{gap}");
         value["session_ref"] = serde_json::json!({ "learn": "session_id" });
-        assert!(parse(value).resumable());
+        assert!(parse(value.clone()).resumable());
+        assert_eq!(parse(value).resume_gap(), None);
+    }
+
+    #[test]
+    fn a_kind_without_a_resume_form_says_so() {
+        let gap = parse(minimal()).resume_gap().expect("no resume form");
+        assert!(gap.contains("declares no resume form"), "{gap}");
     }
 
     /// A fork form needs `{ref}`, and a ref learned from the run, since the fork's own id is never assigned (decision 0168).

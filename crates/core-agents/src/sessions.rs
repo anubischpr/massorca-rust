@@ -64,6 +64,7 @@ mod fork;
 mod history_ref;
 mod mode_ready;
 mod queue;
+mod restart;
 mod settings;
 
 pub use chat::ChatOpened;
@@ -1521,11 +1522,8 @@ impl Agents {
         let decl = entry
             .valid()
             .ok_or_else(|| resume_unavailable(&row.id, &format!("kind {} is invalid", row.kind)))?;
-        if !decl.resumable() {
-            return Err(resume_unavailable(
-                &row.id,
-                &format!("kind {} declares no resume form", row.kind),
-            ));
+        if let Some(gap) = decl.resume_gap() {
+            return Err(resume_unavailable(&row.id, &gap));
         }
         let settings = self.standing_settings(&row.kind)?;
         let program = self.program_for(decl, &settings)?;
