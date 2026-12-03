@@ -1435,7 +1435,8 @@ impl KindDecl {
     }
 
     /// The variant id a grouped model's launch passes for `effort` (`<model>-<effort>`), when the kind's listing groups
-    /// levels and both are named. `None` for any other start.
+    /// levels and both are named. `None` for any other start, and for a variant with a planner: that variant is launched
+    /// by its listed id as it is, and its level goes to the planner setting (decision 0211).
     fn grouped_variant(
         &self,
         model: Option<&str>,
@@ -1445,7 +1446,8 @@ impl KindDecl {
             .model
             .as_ref()
             .and_then(|model| model.discover.as_ref())
-            .is_some_and(|discover| discover.group_levels);
+            .is_some_and(|discover| discover.group_levels)
+            && self.planner_of(model).is_none();
         match (grouped, model, effort) {
             (true, Some(base), Some(level)) => {
                 let variant = format!("{base}-{level}");
@@ -3675,6 +3677,34 @@ mod tests {
                 .expect("an ungrouped kind keeps its effort flag"),
             ["--model", "opus", "--effort", "high"]
         );
+    }
+
+    #[test]
+    fn an_orchestrator_variant_launches_by_its_listed_id_whatever_level_is_picked() {
+        // agy lists the Orchestrator variants with no level suffix: `gemini-pro-orchestrator-neon-high` does not exist and
+        // agy falls back to its default model. The picked level goes to the planner setting only (decision 0211).
+        let antigravity = KindDecl::from_json(include_str!("../kinds/antigravity.json"))
+            .expect("antigravity parses");
+        for variant in [
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-argon",
+        ] {
+            assert_eq!(
+                antigravity
+                    .option_args(Some(variant), Some("high"))
+                    .expect("an Orchestrator variant with a level passes"),
+                ["--model", variant],
+                "{variant}"
+            );
+            assert_eq!(
+                antigravity
+                    .option_args(Some(variant), None)
+                    .expect("an Orchestrator variant without a level passes"),
+                ["--model", variant],
+                "{variant}"
+            );
+        }
     }
 
     #[test]
