@@ -311,3 +311,37 @@ fn a_run_the_service_never_saw_end_learns_its_conversation_and_resumes_with_it_a
     wait_for_line(&sandbox, &terminal, &format!("fake-agent: resumed {FIRST}"));
     sandbox.json_ok("default", &["agent", "stop", &id, "--force"]);
 }
+
+#[test]
+fn a_run_the_service_stopped_gracefully_resumes_with_its_conversation_at_the_next_start() {
+    let sandbox = Sandbox::new();
+    declare_agy(&sandbox, "agy");
+    let user_home = fake_user_home(&sandbox);
+    let _service = spawn_service(&sandbox, &user_home);
+    let folder = add_workspace(&sandbox);
+    let started = start(&sandbox, "agy");
+    let id = id_of(&started);
+
+    // The run is live when the service stops on purpose: its end is recorded as the service stops.
+    write_history(&user_home, &[record(now_ms(), &folder, FIRST)]);
+    sandbox.run("default", &["service", "stop"]).success();
+    sandbox.wait_for_running("default", false);
+
+    let _service = spawn_service(&sandbox, &user_home);
+    let resumed = eventually("the run to start again", || {
+        let shown = status(&sandbox, &id);
+        (shown["execution"]["state"] == "live" && shown["terminal_id"] != started["terminal_id"])
+            .then_some(shown)
+    });
+    assert_eq!(resumed["agent_ref"], FIRST, "{resumed}");
+    assert!(
+        notes_of(&resumed).contains(&AUTO_NOTE.to_owned()),
+        "{resumed}"
+    );
+    let terminal = resumed["terminal_id"]
+        .as_str()
+        .expect("a terminal")
+        .to_owned();
+    wait_for_line(&sandbox, &terminal, &format!("fake-agent: resumed {FIRST}"));
+    sandbox.json_ok("default", &["agent", "stop", &id, "--force"]);
+}
