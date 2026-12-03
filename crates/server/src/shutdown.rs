@@ -54,6 +54,11 @@ impl ShutdownSignal {
         let _ = self.receiver.wait_for(|requested| *requested).await;
     }
 
+    /// Whether shutdown has been requested, for a blocking task that checks between its steps.
+    pub(crate) fn requested(&self) -> bool {
+        *self.receiver.borrow()
+    }
+
     /// Records that the listener is closed, so no connection can be accepted from now on.
     pub(crate) fn mark_listener_closed(&self) {
         let _ = self.listener_closed.send_replace(true);
