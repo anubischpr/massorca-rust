@@ -31,8 +31,10 @@ D3 What is accepted. A field must be one the kind declares. A value must be a mo
 gives a row's id, its variants' ids, and each level of a grouped row as `<row id>-<level>`. A kind that was never listed
 accepts no model field until it is listed. A refused change stores nothing.
 
-D4 What is not done. MassOrca never writes the vendor's own settings file. A resumed session is started without the
-argument; a session started before a change keeps the models it started with.
+D4 What is not done. MassOrca never writes the vendor's own settings file. A session started before a change keeps the
+models it started with. (Amendment of 2026-12-03: a resumed session, automatic or asked for, now passes the argument
+too, built from its kept model and effort and the current settings, since the vendor keeps `--settings` for one run
+only.)
 
 D5 Unconfirmed format. The vendor's parser accepts the full id with its level suffix (see Context), but no real
 Orchestrator turn has yet shown that the planner and executor models are used as chosen. The owner will confirm this in

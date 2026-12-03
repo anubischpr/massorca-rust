@@ -1282,7 +1282,14 @@ impl Agents {
             .get(&row.id)
             .copied()
             .unwrap_or(false);
-        let mode_args = [mode.args.clone(), kept.args.clone()].concat();
+        // The kind's launch settings go with the kept model and effort as at a start (decision 0211): the vendor keeps
+        // them for one run only, so a resume that left them out would run the vendor's defaults.
+        let mode_args = [
+            mode.args.clone(),
+            kept.args.clone(),
+            decl.launch_settings_args(kept.model.as_deref(), kept.effort.as_deref(), &standing),
+        ]
+        .concat();
         let fast = decl.fast_for(kept.model.as_deref(), chosen_fast)?;
         let plan = launch::plan(&LaunchInput {
             decl: &decl,
