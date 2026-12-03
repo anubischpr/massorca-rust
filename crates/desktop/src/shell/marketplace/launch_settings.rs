@@ -8,7 +8,10 @@ use std::fmt;
 use gpui::{AnyElement, App, Context, Entity, Subscription, div, prelude::*, px};
 use massorca_protocol::methods::agents::{AgentKind, KindSettings, KindSettingsSetParams};
 use massorca_ui::components::button::ButtonVariant;
-use massorca_ui::components::model_picker::{Choice, ModelPicker, ModelPickerEvent, PickerState};
+use massorca_ui::components::model_picker::{
+    AgentOption, Choice, ModelPicker, ModelPickerAction, ModelPickerEvent, PickerState, PickerView,
+};
+use massorca_ui::components::popover::TriggerBounds;
 use massorca_ui::tokens::{SPACE_1, SPACE_2, SPACE_4, TYPE_BODY_SM, TYPE_BODY_STRONG};
 use massorca_ui::{ActiveTheme, TextStyled};
 
@@ -18,7 +21,8 @@ use crate::model::agent_kinds::KindChoice;
 use crate::model::agent_models::{featured_rows, listing_reasons};
 use crate::model::canvas::Canvas;
 use crate::model::marketplace::{
-    MarketplaceItem, SECTION_TITLE, choice_of_option, clear_params, option_id, set_params,
+    MarketplaceItem, SECTION_TITLE, choice_of_option, clear_params, offered_for_field, option_id,
+    set_params,
 };
 use crate::model::navigation::{MarketplacePage, Page};
 use crate::service::Refusal;
@@ -32,6 +36,8 @@ pub(in crate::shell) struct LaunchView {
     pub(in crate::shell) pickers: BTreeMap<(String, String), Entity<ModelPicker>>,
     /// The refused change: its kind, its field and the sentence the service's refusal gives.
     pub(in crate::shell) refused: Option<(String, String, String)>,
+    /// The section's body as it was last drawn: the content each picker's popover stays inside.
+    pub(in crate::shell) area: TriggerBounds,
 }
 
 /// The shell's copy of the launch settings: the view the page draws, and the bookkeeping that keeps a kind asked once and
@@ -40,7 +46,7 @@ pub(in crate::shell) struct LaunchView {
 pub(in crate::shell) struct LaunchSettings {
     pub(in crate::shell) view: LaunchView,
     asked: BTreeSet<String>,
-    subscriptions: BTreeMap<(String, String), Subscription>,
+    subscriptions: BTreeMap<(String, String), Vec<Subscription>>,
 }
 
 impl fmt::Debug for LaunchSettings {
@@ -177,7 +183,38 @@ impl Shell {
             .cloned()
     }
 
-    /// One picker per declared field of the kind, each showing the field's stored model. A picker's change is a pick.
+    /// The agent a field's picker offers: the kind with the models its listing has, and only the rows the field takes
+    /// (decision 0211).
+    fn launch_field_agent(&self, kind: &str, field: &str, cx: &App) -> Option<AgentOption> {
+        let agent = self.store_kind(kind, cx)?;
+        let state = self.store.read(cx).state();
+        let choices = [KindChoice {
+            id: agent.id.clone(),
+            name: agent.name.clone(),
+            unavailable: None,
+        }];
+        let brands = {
+            let (installed, catalogue) = state.extension_lists();
+            agent_brands(installed, catalogue)
+        };
+        let reasons = listing_reasons(&state.agent_model_listings);
+        let featured = featured_rows(&state.agent_model_listings);
+        let option = picker_agents(
+            std::slice::from_ref(&agent),
+            &choices,
+            &brands,
+            false,
+            &reasons,
+            &state.agent_model_reading,
+            &featured,
+        )
+        .into_iter()
+        .next()?;
+        Some(offered_for_field(option, &agent, field))
+    }
+
+    /// One picker per declared field of the kind, each showing the field's stored model. It opens on its kind, so opening
+    /// it asks for the kind's listing, and a pick is sent under its field.
     fn rebuild_launch_pickers(&mut self, kind: &str, cx: &mut Context<Self>) {
         let Some(settings) = self.marketplace_launch.view.settings.get(kind).cloned() else {
             return;
@@ -185,30 +222,10 @@ impl Shell {
         let Some(agent) = self.store_kind(kind, cx) else {
             return;
         };
-        let agents = {
-            let state = self.store.read(cx).state();
-            let choices = [KindChoice {
-                id: agent.id.clone(),
-                name: agent.name.clone(),
-                unavailable: None,
-            }];
-            let brands = {
-                let (installed, catalogue) = state.extension_lists();
-                agent_brands(installed, catalogue)
-            };
-            let reasons = listing_reasons(&state.agent_model_listings);
-            let featured = featured_rows(&state.agent_model_listings);
-            picker_agents(
-                std::slice::from_ref(&agent),
-                &choices,
-                &brands,
-                false,
-                &reasons,
-                &state.agent_model_reading,
-                &featured,
-            )
-        };
         for field in &settings.launch_fields {
+            let Some(option) = self.launch_field_agent(kind, &field.id, cx) else {
+                continue;
+            };
             let shown = settings
                 .options
                 .get(&field.id)
@@ -218,18 +235,72 @@ impl Shell {
                     effort: None,
                     fast: false,
                 });
-            let picker = cx.new(|cx| ModelPicker::new(PickerState::new(agents.clone(), shown), cx));
+            let mut state = PickerState::new(vec![option], shown);
+            state.select_view(PickerView::Agent(0));
+            if !takes_fast(&agent) {
+                state = state.without_fast();
+            }
+            let area = self.marketplace_launch.view.area.clone();
+            let picker = cx.new(|cx| ModelPicker::new(state, cx).bounded_by(area));
             let key = (kind.to_owned(), field.id.clone());
             let (owner, id) = key.clone();
-            let subscription =
+            let subscriptions = vec![
                 cx.subscribe(&picker, move |shell, _, event: &ModelPickerEvent, cx| {
                     let ModelPickerEvent::Changed(choice) = event;
                     shell.pick_launch_setting(&owner, &id, choice, cx);
-                });
+                }),
+                cx.subscribe(
+                    &picker,
+                    |shell, _, action: &ModelPickerAction, cx| match action {
+                        ModelPickerAction::ListingOpened(listed) => {
+                            shell.open_agent_listing(*listed, cx);
+                        }
+                        ModelPickerAction::RefreshModels(listed) => {
+                            shell.refresh_agent_models(*listed, cx);
+                        }
+                        ModelPickerAction::OpenMarketplace => {}
+                    },
+                ),
+            ];
             self.marketplace_launch
                 .subscriptions
-                .insert(key.clone(), subscription);
+                .insert(key.clone(), subscriptions);
             self.marketplace_launch.view.pickers.insert(key, picker);
+        }
+    }
+
+    /// Brings the item page's pickers up to the store: a listing that arrives reaches its open picker, and a stored value
+    /// the listing now names shows while the picker has no choice yet.
+    pub(in crate::shell) fn sync_launch_pickers(&mut self, cx: &mut Context<Self>) {
+        let pickers: Vec<(String, String, Entity<ModelPicker>)> = self
+            .marketplace_launch
+            .view
+            .pickers
+            .iter()
+            .map(|((kind, field), picker)| (kind.clone(), field.clone(), picker.clone()))
+            .collect();
+        for (kind, field, picker) in pickers {
+            let Some(agent) = self.store_kind(&kind, cx) else {
+                continue;
+            };
+            let Some(option) = self.launch_field_agent(&kind, &field, cx) else {
+                continue;
+            };
+            let shown = self
+                .marketplace_launch
+                .view
+                .settings
+                .get(&kind)
+                .and_then(|settings| settings.options.get(&field))
+                .and_then(|value| choice_of_option(&agent, value));
+            picker.update(cx, |picker, cx| {
+                picker.set_agents(vec![option], cx);
+                if let Some(choice) = shown
+                    && picker.state().choice().model.is_empty()
+                {
+                    picker.set_choice(choice, cx);
+                }
+            });
         }
     }
 }
@@ -307,5 +378,17 @@ pub(super) fn launch_section(
         }
         body = body.child(row);
     }
-    Some(body.into_any_element())
+    Some(
+        frame
+            .launch
+            .area
+            .track(div())
+            .child(body)
+            .into_any_element(),
+    )
+}
+
+/// Whether a kind takes Fast speed at start; a kind that does not draws no speed switch in its picker.
+fn takes_fast(kind: &AgentKind) -> bool {
+    kind.fast.as_ref().is_some_and(|fast| fast.supported)
 }

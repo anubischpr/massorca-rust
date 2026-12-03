@@ -990,6 +990,7 @@ impl Render for Shell {
         self.drive_debug_page(window, cx);
         self.ensure_automations_loaded(cx);
         self.ensure_launch_settings(cx);
+        self.sync_launch_pickers(cx);
         self.ensure_calendar_loaded(cx);
         self.focus_started_terminal(window, cx);
         self.focus_started_chat(window, cx);

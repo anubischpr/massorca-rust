@@ -682,6 +682,7 @@ impl ModelPicker {
         }
         let picker = cx.entity();
         div()
+            .debug_selector(|| "model-picker-footer".to_owned())
             .flex()
             .items_center()
             .flex_none()
