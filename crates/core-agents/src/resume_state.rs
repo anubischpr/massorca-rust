@@ -18,7 +18,7 @@ use massorca_protocol::methods::agents::ResumeState;
 use massorca_protocol::methods::usage::HOST_ACCOUNT;
 
 use crate::credentials::is_link;
-use crate::kind::{KindDecl, REF_PLACEHOLDER, ResumeTranscriptDecl};
+use crate::kind::{HistoryRefDecl, KindDecl, REF_PLACEHOLDER, ResumeTranscriptDecl};
 use crate::paths;
 use crate::sources::{self, Platform, expand};
 
@@ -295,6 +295,29 @@ fn transcript_folder(
     }
     let home = sources::user_home(Platform::current(), &lookup);
     expand(&transcript.dir, home.as_deref())
+}
+
+/// The file a run names its conversation in (decision 0054, amended): `history.dir` under the home its account has, else
+/// the user's home as the vendor CLIs read it. `None` when the home cannot be told.
+pub(crate) fn history_path(
+    history: &HistoryRefDecl,
+    kind: &str,
+    run_dir: &Path,
+    profile_dir: &Path,
+    vendor_env: Option<&VendorEnv>,
+) -> Option<PathBuf> {
+    let home = match read_mark(&run_dir.join(ACCOUNT_FILE)) {
+        Some(account) if account != HOST_ACCOUNT => {
+            paths::valid_account_home(profile_dir, kind, &account)?
+        }
+        _ => {
+            let env = vendor_env?;
+            let lookup = |name: &str| env.get(name);
+            sources::user_home(Platform::current(), &lookup)?
+        }
+    };
+    let folder = expand(&history.dir, Some(home.as_path()))?;
+    Some(folder.join(&history.file))
 }
 
 /// Looks for `glob` under `folder`, with `agent_ref` in place of `{ref}`, from metadata alone; links and junctions are

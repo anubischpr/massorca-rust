@@ -86,3 +86,17 @@ A kind that uses the mode declares its subcommand in `args` (for Hermes, `chat`,
 
 Not verified against a real Hermes binary. The fake agent accepts `--query=<text>` as its prompt, which
 covers the argument shape and the launch path only. No built-in kind uses the mode yet.
+
+## Amendment 2026-12-03: the conversation of an Antigravity terminal run
+
+Antigravity reports no hook, so its terminal runs never named their conversation, and their sessions could not resume.
+A kind may now declare `session_ref.history`: a JSON-lines file under the user's home, with the keys that hold a
+record's folder, its time in milliseconds and its conversation id. When a terminal run of such a kind ends with no ref,
+the service reads the file (read-only, bounded to its newest 4 MiB, never through a link) and stores the first record of
+the run's folder at or after the session's creation, through the set-once ref write that chat runs use (decision 0173).
+Two different conversations for that folder name none while another live session of the kind shares the folder; a read
+that does not reach back to the creation names none; a malformed line and a conversation id that is not a UUID are
+skipped. The Antigravity kind declares `{home}/.gemini/antigravity-cli/history.jsonl` with the keys `workspace`,
+`timestamp` and `conversationId`, so its terminal runs record the conversation they made and resume with
+`--conversation <id>`. The file is read when the run ends, not while it runs: a run the service did not see end learns
+nothing, and a session that ended before this amendment keeps no ref.

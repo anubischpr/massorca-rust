@@ -61,6 +61,7 @@ mod archive;
 mod chat;
 mod delegation;
 mod fork;
+mod history_ref;
 mod mode_ready;
 mod queue;
 mod settings;
@@ -2963,6 +2964,13 @@ impl Agents {
             // The exit rule reads the activity and result as they are now, under the status lock.
             if let Some(fresh) = self.store().get_agent_session(&row.id)? {
                 *row = fresh;
+            }
+            // A terminal run of a kind that names its conversation in a history file learns its ref as the run ends
+            // (decision 0054, amended), so a resume that follows names the conversation the run made.
+            if matches!(run, RunRef::Terminal(_))
+                && let Some(decl) = catalog.find(&row.kind).and_then(|entry| entry.valid())
+            {
+                self.learn_ref_from_history(live, row, decl);
             }
             // A resumed run that failed early because its CLI found no conversation leaves the session unable to
             // resume (decision 0160). A resume clears the activity, so one here means the run reported.

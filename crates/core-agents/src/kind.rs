@@ -809,6 +809,27 @@ pub struct SessionRefDecl {
     /// The hook payload field that carries the agent's id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learn: Option<String>,
+    /// The history file a run names its conversation in, read as a terminal run ends, for a CLI that reports no hook
+    /// (decision 0054, amended).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<HistoryRefDecl>,
+}
+
+/// A JSON-lines history file: one record per line, each naming the folder a run started in, the time (milliseconds)
+/// and the run's conversation, under the keys below (decision 0054, amended).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryRefDecl {
+    /// The folder the file is in, as `resume_transcript.dir` writes it: `{home}/.gemini/antigravity-cli`.
+    pub dir: String,
+    /// The file's name in that folder.
+    pub file: String,
+    /// The key that holds the folder a run started in.
+    pub folder: String,
+    /// The key that holds the record's time in milliseconds since the epoch.
+    pub time: String,
+    /// The key that holds the conversation id, a UUID.
+    pub conversation: String,
 }
 
 /// How a kind's status hooks are installed (0053).
@@ -997,7 +1018,9 @@ impl KindDecl {
     pub fn resumable(&self) -> bool {
         self.resume.is_some()
             && self.session_ref.as_ref().is_some_and(|session_ref| {
-                session_ref.assign.is_some() || session_ref.learn.is_some()
+                session_ref.assign.is_some()
+                    || session_ref.learn.is_some()
+                    || session_ref.history.is_some()
             })
     }
 
@@ -1077,6 +1100,29 @@ impl KindDecl {
             }
             if session_ref.learn.as_deref().is_some_and(str::is_empty) {
                 problems.push("session_ref.learn must not be empty".to_owned());
+            }
+            if let Some(history) = &session_ref.history {
+                if !valid_transcript_dir(&history.dir) {
+                    problems.push(format!(
+                        "session_ref.history.dir {:?} must be {{home}} or an absolute local folder, without ..",
+                        history.dir
+                    ));
+                }
+                if !valid_file_name(&history.file) {
+                    problems.push(format!(
+                        "session_ref.history.file {:?} must be a plain file name",
+                        history.file
+                    ));
+                }
+                if [&history.folder, &history.time, &history.conversation]
+                    .iter()
+                    .any(|key| key.is_empty())
+                {
+                    problems.push(
+                        "session_ref.history needs its folder, time and conversation keys"
+                            .to_owned(),
+                    );
+                }
             }
         }
         if let Some(resume) = &self.resume {
