@@ -44,6 +44,8 @@ const PATH: &str = "/api/usage/quota";
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// Nan's billing period, as a window length: 30 days.
 const MONTH_MINUTES: u32 = 43_200;
+/// The row's plan word: the gateway the usage is read from, shown in the popover's corner in place of a vendor plan.
+const PLAN: &str = "Nan";
 /// The most windows a read keeps: the most used.
 const MAX_WINDOWS: usize = 24;
 /// The longest model name a window shows.
@@ -204,6 +206,7 @@ fn parse(body: &[u8]) -> (Result<Option<Reading>, &'static str>, Shape) {
     let reading = Reading {
         source: UsageSource::OfficialApi,
         windows,
+        plan: Some(PLAN.to_owned()),
         ..Reading::default()
     };
     (Ok(Some(reading)), shape)

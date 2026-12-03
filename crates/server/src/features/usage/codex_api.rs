@@ -244,13 +244,17 @@ mod tests {
     /// Runs `answer` through [`parse`] with a capture subscriber at trace: the result, and every log line.
     fn parse_logged(answer: &Value) -> (Result<Reading, String>, String) {
         let captured = Captured::default();
+        let _log_lock = crate::features::usage::fake_endpoint::log_capture_lock();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::TRACE)
             .with_writer(captured.clone())
             .with_ansi(false)
             .finish();
-        let result =
-            tracing::subscriber::with_default(subscriber, || parse(answer.to_string().as_bytes()));
+        let result = tracing::subscriber::with_default(subscriber, || {
+            // Another test thread may have cached this call site as disabled while no subscriber was set.
+            tracing::callsite::rebuild_interest_cache();
+            parse(answer.to_string().as_bytes())
+        });
         (result, captured.text())
     }
 
