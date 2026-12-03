@@ -1,13 +1,18 @@
 //! The request to a fake loopback vendor endpoint: each test points its own fake kind at its own port, so tests never
 //! share an override and never reach a real vendor host.
 
+use std::fs;
 use std::net::TcpListener;
 
+use massorca_core_agents::paths::valid_account_home;
 use massorca_core_agents::vendor_endpoint::{check_url, test_hooks};
+use massorca_core_store::{AgentAccountRow, now_ms};
 use zeroize::Zeroizing;
 
+use super::super::Reading;
 use super::super::fake_endpoint::{Captured, Fake, reply};
-use super::{Header, UNAUTHORIZED, epoch_ms, get};
+use super::super::host;
+use super::{Header, UNAUTHORIZED, epoch_ms, get, read};
 
 const TOKEN: &str = "fake-token-official-7c1e";
 
@@ -127,12 +132,14 @@ fn a_kind_without_a_fake_origin_refuses_before_any_network() {
 #[test]
 fn the_token_is_in_no_error_and_no_log_line() {
     let captured = Captured::default();
+    let _log_lock = crate::features::usage::fake_endpoint::log_capture_lock();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
         .with_writer(captured.clone())
         .with_ansi(false)
         .finish();
     let errors = tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
         tracing::info!("log-capture-is-wired");
         let mut errors = Vec::new();
         for (index, status) in ["302 Found", "429 Too Many Requests", "401 Unauthorized"]
@@ -161,4 +168,94 @@ fn an_epoch_number_above_1e10_is_milliseconds_and_below_is_seconds() {
     assert_eq!(epoch_ms(1_795_964_400_500.0), Some(1_795_964_400_500));
     assert_eq!(epoch_ms(f64::NAN), None);
     assert_eq!(epoch_ms(-1.0), None);
+}
+
+const CLAUDE_ACCOUNT: &str = "0195c0de-0000-7000-8000-0000000000b1";
+const PLAN_MARKER: &str = "zqxplan-marker-7f3a";
+const CLAUDE_TOKEN: &str = "fake-claude-token-plan";
+const CLAUDE_ANSWER: &[u8] = br#"{"five_hour":{"utilization":3.0}}"#;
+
+/// The credential file of a claude account whose subscription type is `subscription` (a JSON value), and no other
+/// subscription key.
+fn claude_file(subscription: Option<&str>) -> String {
+    let plan = subscription.map_or_else(String::new, |value| {
+        format!(r#","subscriptionType":{value}"#)
+    });
+    format!(
+        r#"{{"claudeAiOauth":{{"accessToken":"{CLAUDE_TOKEN}","refreshToken":"fake-refresh","scopes":["user:inference"]{plan}}}}}"#
+    )
+}
+
+/// Reads the one claude account of a fresh profile whose credential file is `file`, through the fake endpoint `fake`.
+fn read_claude(file: &str, fake: &Fake) -> Option<Result<Reading, super::Failure>> {
+    let profile = tempfile::tempdir().expect("a temporary folder");
+    let store = massorca_core_store::Store::open_in_memory().expect("an in-memory store");
+    store
+        .insert_agent_account(&AgentAccountRow {
+            id: CLAUDE_ACCOUNT.to_owned(),
+            kind: "claude".to_owned(),
+            label: "account".to_owned(),
+            created_at: now_ms(),
+            identity: None,
+            state: "signed_in".to_owned(),
+            origin: "import".to_owned(),
+        })
+        .expect("the account is stored");
+    let home = valid_account_home(profile.path(), "claude", CLAUDE_ACCOUNT).expect("a valid home");
+    fs::create_dir_all(&home).expect("the account home");
+    fs::write(home.join(".credentials.json"), file).expect("the credential file");
+    let agents = host::test_agents_with_store(profile.path(), store);
+    let _override = test_hooks::override_origin("claude", &fake.origin);
+    read(&agents, "claude", CLAUDE_ACCOUNT, None, 0)
+}
+
+#[test]
+fn the_subscription_type_of_the_claude_file_is_the_plan_shown() {
+    let fake = Fake::serve(reply("200 OK", "", CLAUDE_ANSWER));
+    let reading = read_claude(&claude_file(Some(r#""max""#)), &fake)
+        .expect("a claude read")
+        .expect("a reading");
+    assert_eq!(reading.plan.as_deref(), Some("max"));
+}
+
+#[test]
+fn a_claude_file_with_no_or_empty_subscription_type_shows_no_plan() {
+    for subscription in [None, Some(r#""""#), Some("null")] {
+        let fake = Fake::serve(reply("200 OK", "", CLAUDE_ANSWER));
+        let reading = read_claude(&claude_file(subscription), &fake)
+            .expect("a claude read")
+            .expect("a reading");
+        assert_eq!(reading.plan, None, "{subscription:?}");
+    }
+}
+
+#[test]
+fn the_subscription_type_is_in_no_log_line() {
+    let captured = Captured::default();
+    let _log_lock = crate::features::usage::fake_endpoint::log_capture_lock();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .finish();
+    let fake = Fake::serve(reply("200 OK", "", CLAUDE_ANSWER));
+    let file = claude_file(Some(&format!(r#""{PLAN_MARKER}""#)));
+    let reading = tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        tracing::info!("log-capture-is-wired");
+        read_claude(&file, &fake)
+    });
+    let logs = captured.text();
+    assert!(
+        logs.contains("log-capture-is-wired"),
+        "the capture is wired"
+    );
+    let reading = reading.expect("a claude read").expect("a reading");
+    assert_eq!(
+        reading.plan.as_deref(),
+        Some(PLAN_MARKER),
+        "the value reached the reading"
+    );
+    assert!(!logs.contains(PLAN_MARKER), "{logs}");
+    assert!(!logs.contains(CLAUDE_TOKEN), "{logs}");
 }
