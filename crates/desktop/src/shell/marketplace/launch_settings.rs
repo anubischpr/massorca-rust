@@ -9,6 +9,7 @@ use gpui::{AnyElement, App, Context, Entity, Subscription, div, prelude::*, px};
 use massorca_protocol::methods::agents::{AgentKind, KindSettings, KindSettingsSetParams};
 use massorca_ui::components::button::ButtonVariant;
 use massorca_ui::components::model_picker::{Choice, ModelPicker, ModelPickerEvent, PickerState};
+use massorca_ui::components::popover::TriggerBounds;
 use massorca_ui::tokens::{SPACE_1, SPACE_2, SPACE_4, TYPE_BODY_SM, TYPE_BODY_STRONG};
 use massorca_ui::{ActiveTheme, TextStyled};
 
@@ -32,6 +33,8 @@ pub(in crate::shell) struct LaunchView {
     pub(in crate::shell) pickers: BTreeMap<(String, String), Entity<ModelPicker>>,
     /// The refused change: its kind, its field and the sentence the service's refusal gives.
     pub(in crate::shell) refused: Option<(String, String, String)>,
+    /// The section's body as it was last drawn: the content each picker's popover stays inside.
+    pub(in crate::shell) area: TriggerBounds,
 }
 
 /// The shell's copy of the launch settings: the view the page draws, and the bookkeeping that keeps a kind asked once and

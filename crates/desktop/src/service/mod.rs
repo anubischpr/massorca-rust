@@ -21,6 +21,7 @@ mod hosts;
 mod launch;
 mod live_hosts;
 mod model_listings;
+pub(crate) use model_listings::ModelListingCommand;
 mod quit;
 mod refusal;
 mod secrets;

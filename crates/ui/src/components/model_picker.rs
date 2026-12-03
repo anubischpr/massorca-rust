@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Anchor, App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
+    Anchor, App, AppContext, Bounds, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
     FontWeight, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels, Point,
     Render, Role, StatefulInteractiveElement, Styled, Subscription, Window, actions, anchored,
     deferred, div, point, px,
@@ -56,6 +56,41 @@ actions!(
 pub(crate) const KEY_CONTEXT: &str = "ModelPicker";
 /// Shown in the chip and the popover while no agent is installed.
 const NO_AGENTS: &str = "No agents installed";
+/// The gap between the trigger and the popover, the same as a popover's.
+const POPOVER_GAP: f32 = SPACE_2;
+
+/// Where the popover's top-left corner goes, and the corner of the popover that sits there. It opens below the trigger
+/// when the window has more room below it than above, else above. Its left edge starts at the trigger and is pulled back
+/// inside `area` when the panel would pass either of its edges.
+fn popover_place(
+    trigger: Bounds<Pixels>,
+    area: Bounds<Pixels>,
+    window_height: Pixels,
+    width: Pixels,
+) -> (Point<Pixels>, Anchor) {
+    let below = window_height - trigger.bottom() >= trigger.top();
+    let top = if below {
+        trigger.bottom() + px(POPOVER_GAP)
+    } else {
+        trigger.top() - px(POPOVER_GAP)
+    };
+    let (least, most) = (area.left() + px(SPACE_2), area.right() - width - px(SPACE_2));
+    let left = if most < least {
+        least
+    } else if trigger.left() > most {
+        most
+    } else if trigger.left() < least {
+        least
+    } else {
+        trigger.left()
+    };
+    let anchor = if below {
+        Anchor::TopLeft
+    } else {
+        Anchor::BottomLeft
+    };
+    (point(left, top), anchor)
+}
 
 /// Binds the picker's keys under its key context; apps call this once at startup.
 pub fn bind_keys(cx: &mut App) {
@@ -108,6 +143,8 @@ pub struct ModelPicker {
     /// When the top level was first shown with the popover open; the top effects fade in from it.
     top_since: Option<Instant>,
     trigger_bounds: TriggerBounds,
+    /// The content the popover opens within, tracked by its owner; the window when none.
+    area: Option<TriggerBounds>,
     search: Entity<TextField>,
     _search_events: Subscription,
 }
@@ -156,8 +193,32 @@ impl ModelPicker {
             effort_move: None,
             top_since: None,
             trigger_bounds: TriggerBounds::default(),
+            area: None,
             search,
             _search_events: search_events,
+        }
+    }
+
+    /// Keeps the popover inside `area`, the content its owner tracks: it starts at the trigger and stays within the area's
+    /// left and right edges.
+    pub fn bounded_by(mut self, area: TriggerBounds) -> Self {
+        self.area = Some(area);
+        self
+    }
+
+    /// Replaces the agents and their models, keeping the choice and an open popover.
+    pub fn set_agents(&mut self, agents: Vec<AgentOption>, cx: &mut Context<Self>) {
+        if self.state.agents() != agents.as_slice() {
+            self.state.set_agents(agents);
+            cx.notify();
+        }
+    }
+
+    /// Shows `choice` as the value, without telling the owner.
+    pub fn set_choice(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        if *self.state.choice() != choice {
+            self.state.set_choice(choice);
+            cx.notify();
         }
     }
 
@@ -422,15 +483,29 @@ impl Render for ModelPicker {
 }
 
 impl ModelPicker {
-    /// The popover, anchored above the trigger and right-aligned to it. It is deferred so it
-    /// paints over the composer and the transcript.
+    /// The popover, placed by `popover_place` from the trigger and its area. It is deferred so it paints over the
+    /// composer and the transcript.
     fn overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let panel = self.panel(cx);
         let layer = match self.trigger_bounds.get() {
-            Some(target) => anchored()
-                .attach(target, Anchor::TopRight)
-                .anchor(Anchor::BottomRight)
-                .offset(point(px(0.), px(-SPACE_2))),
+            Some(trigger) => {
+                let window_bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+                let area = self
+                    .area
+                    .as_ref()
+                    .and_then(TriggerBounds::get)
+                    .unwrap_or(window_bounds);
+                let (origin, anchor) = popover_place(
+                    trigger,
+                    area,
+                    window.viewport_size().height,
+                    px(self.panel_width()),
+                );
+                anchored()
+                    .position(origin)
+                    .anchor(anchor)
+                    .snap_to_window_with_margin(px(SPACE_2))
+            }
             None => {
                 window.request_animation_frame();
                 anchored().anchor(Anchor::BottomRight)
@@ -439,6 +514,7 @@ impl ModelPicker {
         // The dialog role sits on a stateful wrapper; the animated panel is its child.
         let dialog = div()
             .id("model-picker-dialog")
+            .debug_selector(|| "model-picker-dialog".to_owned())
             .role(Role::Dialog)
             .aria_label("Choose model")
             .child(fade_in("model-picker-enter", panel, cx));
@@ -452,6 +528,15 @@ impl ModelPicker {
         {
             Some(sub_menu) => div().child(popover).child(sub_menu).into_any_element(),
             None => popover,
+        }
+    }
+
+    /// The width the panel draws at: the model column alone while no agent is installed.
+    fn panel_width(&self) -> f32 {
+        if self.state.no_agents_installed() {
+            LAYOUT_MODEL_PICKER_MODEL_COLUMN
+        } else {
+            LAYOUT_MODEL_PICKER_WIDTH
         }
     }
 
@@ -470,13 +555,9 @@ impl ModelPicker {
                 .child(self.model_column(cx))
                 .child(self.reasoning_column(cx))
         };
-        let footer = (!none).then(|| self.footer(cx));
+        let footer = (!none && self.state.fast_offered()).then(|| self.footer(cx));
         let trigger = self.trigger_bounds.clone();
-        let width = if none {
-            LAYOUT_MODEL_PICKER_MODEL_COLUMN
-        } else {
-            LAYOUT_MODEL_PICKER_WIDTH
-        };
+        let width = self.panel_width();
         overlay_surface(&theme, RADIUS_XL, theme.shadows.e2)
             .key_context(KEY_CONTEXT)
             .occlude()
@@ -561,6 +642,85 @@ mod tests {
     fn open_and_draw(picker: &Entity<ModelPicker>, cx: &mut VisualTestContext) {
         picker.update_in(cx, |picker, window, cx| picker.open(window, cx));
         cx.run_until_parked();
+    }
+
+    /// Holds the picker at the right edge of a content area that is tracked, so a popover that opens to the right of its
+    /// trigger has to be pulled back inside it.
+    struct AreaView {
+        area: TriggerBounds,
+        picker: Entity<ModelPicker>,
+    }
+
+    impl Render for AreaView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                self.area.track(div().flex_none()).child(
+                    div()
+                        .w(px(AREA_WIDTH))
+                        .flex()
+                        .justify_end()
+                        .child(self.picker.clone()),
+                ),
+            )
+        }
+    }
+
+    const AREA_WIDTH: f32 = 700.;
+
+    /// A picker bounded by a tracked content area, with its first frame drawn.
+    fn picker_in_area(
+        cx: &mut TestAppContext,
+    ) -> (Entity<ModelPicker>, TriggerBounds, &mut VisualTestContext) {
+        cx.update(|cx| {
+            crate::components::text_field::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let area = TriggerBounds::default();
+        let (view, cx) = cx.add_window_view({
+            let area = area.clone();
+            move |_, cx| {
+                let picker = cx.new(|cx| ModelPicker::new(sample(), cx).bounded_by(area.clone()));
+                AreaView { area, picker }
+            }
+        });
+        let picker = view.read_with(cx, |view, _| view.picker.clone());
+        let area = view.read_with(cx, |view, _| view.area.clone());
+        (picker, area, cx)
+    }
+
+    #[gpui::test]
+    fn the_popover_starts_at_its_trigger_and_stays_inside_its_area(cx: &mut TestAppContext) {
+        let (picker, area, cx) = picker_in_area(cx);
+        open_and_draw(&picker, cx);
+        draw(cx);
+        let trigger = cx
+            .debug_bounds("model-picker-trigger")
+            .expect("the chip is drawn");
+        let dialog = cx
+            .debug_bounds("model-picker-dialog")
+            .expect("the popover is drawn");
+        let area = area.get().expect("the area is tracked");
+        assert_eq!(
+            dialog.origin.y,
+            trigger.bottom() + px(POPOVER_GAP),
+            "the popover opens below its trigger"
+        );
+        assert!(
+            dialog.left() >= area.left() && dialog.right() <= area.right(),
+            "the popover {dialog:?} stays inside the area {area:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_picker_without_fast_mode_draws_no_speed_switch(cx: &mut TestAppContext) {
+        let (picker, cx) = cx.add_window_view(|_, cx| ModelPicker::new(sample().without_fast(), cx));
+        open_and_draw(&picker, cx);
+        draw(cx);
+        assert!(cx.debug_bounds("model-picker-dialog").is_some());
+        assert!(
+            cx.debug_bounds("model-picker-footer").is_none(),
+            "no Standard or Fast switch for a kind without fast mode"
+        );
     }
 
     #[gpui::test]
