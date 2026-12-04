@@ -13,6 +13,8 @@ mod attachments;
 pub mod catalog;
 pub mod chat;
 mod check_retry;
+#[cfg(all(test, windows))]
+mod console_window;
 pub mod credentials;
 pub mod electron_import;
 pub mod event;

@@ -425,6 +425,8 @@ fn wait_with_deadline(child: &mut Child, timeout: Duration) -> Waited {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::console_window;
 
     fn check(expired: Option<&str>, identity: Option<&str>) -> CheckDecl {
         CheckDecl {
@@ -507,6 +509,34 @@ mod tests {
         assert_eq!(
             outcome(&check(None, None), &run, None),
             CheckOutcome::Decided(unknown())
+        );
+    }
+
+    /// The version probe runs its program without a console window: the child reports none.
+    #[cfg(windows)]
+    #[test]
+    fn the_version_probe_runner_starts_its_program_without_a_console_window() {
+        let args: Vec<String> = console_window::CHILD_ARGS
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect();
+        let check = run_probe_timed(
+            &console_window::test_binary(),
+            &args,
+            &[],
+            Duration::from_secs(60),
+        );
+        assert!(!check.timed_out, "the child was stopped at its time limit");
+        assert_eq!(
+            check.run.exit,
+            Some(0),
+            "the child did not pass: {}",
+            check.run.output
+        );
+        assert!(
+            console_window::reports_no_window(&check.run.output),
+            "the probe's child has a console window: {}",
+            check.run.output
         );
     }
 

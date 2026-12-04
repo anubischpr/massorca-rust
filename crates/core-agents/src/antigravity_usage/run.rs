@@ -66,6 +66,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    #[cfg(windows)]
+    use crate::console_window;
 
     #[test]
     fn gated_bodies_never_overlap() {
@@ -98,5 +100,24 @@ mod tests {
         assert!(!run(Some(1), false).succeeded());
         assert!(!run(None, true).succeeded());
         assert!(!run(None, false).succeeded());
+    }
+
+    /// The usage runner starts agy with no console window of its own. This test binary stands in for agy, and its child
+    /// reports no window.
+    #[cfg(windows)]
+    #[test]
+    fn the_usage_runner_starts_agy_without_a_console_window() {
+        let run = SystemRunner
+            .run(
+                &console_window::test_binary(),
+                &console_window::CHILD_ARGS,
+                Duration::from_secs(60),
+            )
+            .expect("the test binary starts");
+        assert!(run.succeeded(), "the child did not pass: {run:?}");
+        assert!(
+            console_window::reports_no_window(&run.stdout),
+            "the usage runner's child has a console window: {run:?}"
+        );
     }
 }
