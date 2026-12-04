@@ -436,6 +436,11 @@ pub struct Shell {
     collapsed_projects: BTreeSet<String>,
     /// The last refused write of a live Settings row, as `(key, the service's sentence)` (SET-01).
     setting_notice: Option<(String, String)>,
+    /// Custom `#rrggbb` accent input state in Settings -> Appearance (SET-01).
+    accent_field: Entity<TextField>,
+    _accent_field_changes: Subscription,
+    accent_custom_open: bool,
+    accent_input_error: Option<String>,
 }
 
 impl Shell {
@@ -652,6 +657,17 @@ impl Shell {
             });
         let settings_folder =
             cx.new(|cx| TextField::new(cx).placeholder("Full folder path").mono());
+        let accent_field = cx.new(|cx| TextField::new(cx).placeholder("#rrggbb").mono());
+        let accent_field_changes = cx.subscribe(
+            &accent_field,
+            |shell, _, event: &TextFieldEvent, cx| match event {
+                TextFieldEvent::Changed => {
+                    shell.accent_input_error = None;
+                    cx.notify();
+                }
+                TextFieldEvent::Submitted => shell.save_custom_accent(cx),
+            },
+        );
         let pairing_offer = cx.new(|cx| TextField::new(cx).placeholder("Paste the offer").mono());
         let pairing_name = cx.new(|cx| TextField::new(cx).placeholder("Name"));
         let pairing_address = cx.new(|cx| {
@@ -828,6 +844,10 @@ impl Shell {
             _appearance_changes: appearance_changes,
             collapsed_projects: BTreeSet::new(),
             setting_notice: None,
+            accent_field,
+            _accent_field_changes: accent_field_changes,
+            accent_custom_open: false,
+            accent_input_error: None,
         }
     }
 
@@ -1100,6 +1120,10 @@ impl Render for Shell {
             request_notice: self.request_notice.clone(),
             config: self.store.read(cx).state().config.clone(),
             setting_notice: self.setting_notice.clone(),
+            accent_field: &self.accent_field,
+            accent_custom_open: self.accent_custom_open,
+            accent_custom_text: self.accent_field.read(cx).text().to_owned(),
+            accent_error: self.accent_input_error.clone(),
         };
         let pairing = pairing::PairingFrame {
             state: self.pairing.clone(),

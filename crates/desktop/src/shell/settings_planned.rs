@@ -9,13 +9,11 @@ use massorca_ui::components::checkbox::Checkbox;
 use massorca_ui::components::segmented_control::{Segment, SegmentedControl};
 use massorca_ui::components::settings_row::{self, RowStatus, SettingsRow};
 use massorca_ui::components::switch::Switch;
-use massorca_ui::tokens::{SPACE_2, SPACE_3, TYPE_CAPTION};
-use massorca_ui::{IconName, TextStyled, Theme};
+use massorca_ui::tokens::{SPACE_2, SPACE_3};
+use massorca_ui::{IconName, Theme};
 
 use crate::model::settings_sections::{NOT_AVAILABLE, Planned};
 
-/// The six accent presets: lavender (the default), blue, teal, rose, orange and graphite.
-const ACCENT_PRESETS: usize = 6;
 /// The width of a sound dropdown beside a notification switch.
 const SOUND_SELECT_WIDTH: f32 = 120.0;
 
@@ -75,7 +73,6 @@ pub(super) fn planned_row(
             value,
             f32::from(percent) / 100.0,
         )),
-        Planned::Swatches => Some(swatches(id, theme)),
         Planned::Checkboxes(options) => Some(checkboxes(id, options)),
         Planned::SwitchSelect => Some(switch_select(id, label, theme)),
         Planned::Table(columns) => Some(settings_row::unavailable_table_header(theme, columns)),
@@ -126,32 +123,6 @@ fn beside(control: AnyElement, action: Button) -> AnyElement {
         .w_full()
         .child(control)
         .child(action)
-        .into_any_element()
-}
-
-/// The six accent presets that cannot be picked yet, a custom colour button, and the contrast
-/// line that appears once a colour is chosen.
-fn swatches(id: &SharedString, theme: &Theme) -> AnyElement {
-    let presets = settings_row::unavailable_swatches(theme, ACCENT_PRESETS);
-    div()
-        .flex()
-        .flex_col()
-        .items_end()
-        .gap(px(SPACE_2))
-        .child(beside(
-            presets,
-            action_button(
-                &SharedString::from(format!("{id}-custom")),
-                "Custom colour",
-                ButtonVariant::Ghost,
-            ),
-        ))
-        .child(
-            div()
-                .text_style(TYPE_CAPTION)
-                .text_color(theme.palette.text.tertiary)
-                .child("Contrast check appears when you choose a colour."),
-        )
         .into_any_element()
 }
 

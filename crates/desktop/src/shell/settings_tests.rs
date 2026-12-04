@@ -1312,3 +1312,126 @@ fn an_unlink_refusal_keeps_the_row_and_says_why(cx: &mut TestAppContext) {
         "the refusal is said on the page"
     );
 }
+
+#[gpui::test]
+fn the_accent_row_writes_presets_custom_hex_and_reset(cx: &mut TestAppContext) {
+    let (mut rig, cx) = settings_rig(cx);
+    click(cx, "settings-nav-Appearance");
+    draw(cx);
+
+    // Before appearance.accent is listed, swatches are disabled and send nothing.
+    click(cx, "settings-Appearance-3-teal");
+    cx.run_until_parked();
+    assert!(rig.script.next().is_none(), "nothing listed yet");
+
+    let default_accent = ConfigValue {
+        owner: "core".into(),
+        key: "appearance.accent".into(),
+        value: serde_json::json!("lavender"),
+        default: serde_json::json!("lavender"),
+        is_default: true,
+        ..Default::default()
+    };
+    rig._updates
+        .send(StoreUpdate::ConfigResync(vec![default_accent.clone()]))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("settings-Appearance-3-contrast").is_some(),
+        "contrast-checked status line appears when enabled"
+    );
+
+    // Pick a preset swatch -> config.set with "teal".
+    click(cx, "settings-Appearance-3-teal");
+    cx.run_until_parked();
+    let reply = match rig.script.next() {
+        Some(Command::SetConfig { params, reply }) => {
+            assert_eq!(params.key, "appearance.accent");
+            assert_eq!(params.value, serde_json::json!("teal"));
+            reply
+        }
+        _ => panic!("expected config.set for teal"),
+    };
+    let teal_stored = ConfigValue {
+        value: serde_json::json!("teal"),
+        is_default: false,
+        ..default_accent.clone()
+    };
+    reply.send(Ok(teal_stored.clone())).expect("page listens");
+    rig._updates
+        .send(StoreUpdate::ConfigChanged(teal_stored))
+        .expect("store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    // Invalid custom hex stays local and does not call config.set.
+    click(cx, "button:settings-Appearance-3-custom");
+    draw(cx);
+    click(cx, "settings-Appearance-3-hex");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("not-hex");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(rig.script.next().is_none(), "invalid hex is not sent");
+    assert!(
+        rig.shell
+            .read_with(cx, |shell, _| shell.accent_input_error.is_some()),
+        "error shown for invalid hex"
+    );
+
+    // Valid custom hex writes #2c63dc and renders custom swatch + reset button.
+    click(cx, "settings-Appearance-3-hex");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("#2C63DC");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let reply = match rig.script.next() {
+        Some(Command::SetConfig { params, reply }) => {
+            assert_eq!(params.key, "appearance.accent");
+            assert_eq!(params.value, serde_json::json!("#2c63dc"));
+            reply
+        }
+        _ => panic!("expected config.set for #2c63dc"),
+    };
+    let custom_stored = ConfigValue {
+        value: serde_json::json!("#2c63dc"),
+        is_default: false,
+        ..default_accent.clone()
+    };
+    reply.send(Ok(custom_stored.clone())).expect("page listens");
+    rig._updates
+        .send(StoreUpdate::ConfigChanged(custom_stored))
+        .expect("store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("settings-Appearance-3-custom-swatch")
+            .is_some(),
+        "custom swatch is rendered when a custom #rrggbb is active"
+    );
+
+    // Reset button sends config.reset for appearance.accent.
+    click(cx, "icon-button:settings-Appearance-3-reset");
+    cx.run_until_parked();
+    let reply = match rig.script.next() {
+        Some(Command::ResetConfig { params, reply }) => {
+            assert_eq!(params.key, "appearance.accent");
+            reply
+        }
+        _ => panic!("expected config.reset for appearance.accent"),
+    };
+    reply
+        .send(Ok(default_accent.clone()))
+        .expect("page listens");
+    rig._updates
+        .send(StoreUpdate::ConfigChanged(default_accent))
+        .expect("store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("icon-button:settings-Appearance-3-reset")
+            .is_none(),
+        "reset button disappears once back at default lavender"
+    );
+}

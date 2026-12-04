@@ -108,8 +108,6 @@ pub enum Planned {
     },
     /// A slider that shows `value`, with its knob at `percent` of the way along.
     Slider { value: &'static str, percent: u8 },
-    /// The six accent presets and a custom colour.
-    Swatches,
     /// One checkbox per option, each shown.
     Checkboxes(&'static [&'static str]),
     /// A switch and a sound dropdown, for one notification source.
@@ -270,8 +268,8 @@ const APPEARANCE: &[RowSpec] = &[
     },
     RowSpec {
         label: "Accent colour",
-        helper: "Lavender is the default accent.",
-        body: RowBody::Planned(Planned::Swatches),
+        helper: "Used for focus, selection and primary buttons. Status colours never change with it.",
+        body: RowBody::Setting(Live::Colour("appearance.accent")),
     },
     RowSpec {
         label: "Density",
@@ -752,7 +750,7 @@ mod tests {
     #[test]
     fn the_appearance_section_lists_the_spec_control_types() {
         let appearance = bodies(SettingsSection::Appearance);
-        assert!(appearance.contains(&RowBody::Planned(Planned::Swatches)));
+        assert!(appearance.contains(&RowBody::Setting(Live::Colour("appearance.accent"))));
         assert!(appearance.contains(&RowBody::Planned(Planned::SelectAction(
             None,
             "Save as preset"
@@ -786,6 +784,7 @@ mod tests {
             "agents.keep_awake",
             "sessions.search",
             "agents.delegation_depth",
+            "appearance.accent",
             "appearance.density",
             "appearance.text_size",
             "appearance.session_summary",
