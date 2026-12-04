@@ -3,10 +3,14 @@
 //! test without a window.
 
 use massorca_protocol::methods::config::ConfigValue;
+use massorca_ui::accent::{AccentPreset, AccentSeed, derive_accent};
 use massorca_ui::{Appearance, Theme};
 
 /// The service setting the rail toggle and the Settings theme row write.
 pub const APPEARANCE_THEME_KEY: &str = "appearance.theme";
+
+/// The service setting that picks the user's accent colour (`lavender` or `#rrggbb`).
+pub const APPEARANCE_ACCENT_KEY: &str = "appearance.accent";
 
 /// The service setting that picks the terminal colours; `system` follows the app's appearance.
 pub const TERMINAL_THEME_KEY: &str = "terminal.theme";
@@ -77,12 +81,31 @@ impl ThemeChoice {
     }
 }
 
+/// The accent seed the service stores, or `Lavender` when unset or unknown.
+pub fn accent_seed_from_setting(setting: Option<&ConfigValue>) -> AccentSeed {
+    setting
+        .and_then(|value| value.value.as_str())
+        .and_then(AccentSeed::parse)
+        .unwrap_or(AccentSeed::Preset(AccentPreset::Lavender))
+}
+
 /// The app theme `appearance` shows with the terminal colours `terminal` names. Only `palette.terminal`
 /// differs from the appearance's own theme; `system` names that appearance's terminal colours.
 pub fn theme_with_terminal(appearance: Appearance, terminal: ThemeChoice) -> Theme {
     let mut theme = Theme::new(appearance);
     theme.palette.terminal = Theme::new(terminal.resolve(appearance)).palette.terminal;
     theme
+}
+
+/// The app theme `appearance` shows with both `terminal.theme` and `appearance.accent` applied.
+pub fn theme_with_preferences(
+    appearance: Appearance,
+    terminal: ThemeChoice,
+    accent: AccentSeed,
+) -> Theme {
+    let theme = theme_with_terminal(appearance, terminal);
+    let derived = derive_accent(accent, &theme.palette, appearance);
+    theme.with_accent(&derived)
 }
 
 #[cfg(test)]
@@ -202,6 +225,52 @@ mod tests {
                 assert_eq!(themed.appearance, appearance);
                 assert_eq!(themed.shadows, base.shadows);
             }
+        }
+    }
+
+    #[test]
+    fn accent_setting_parses_presets_and_hex_and_defaults_to_lavender() {
+        assert_eq!(
+            accent_seed_from_setting(None),
+            AccentSeed::Preset(AccentPreset::Lavender)
+        );
+        assert_eq!(
+            accent_seed_from_setting(Some(&stored("teal"))),
+            AccentSeed::Preset(AccentPreset::Teal)
+        );
+        assert_eq!(
+            accent_seed_from_setting(Some(&stored("#2C63DC"))),
+            AccentSeed::Custom(massorca_ui::tokens::Color::rgba8(0x2c, 0x63, 0xdc, 1.0))
+        );
+        assert_eq!(
+            accent_seed_from_setting(Some(&stored("not-a-colour"))),
+            AccentSeed::Preset(AccentPreset::Lavender)
+        );
+    }
+
+    #[test]
+    fn accent_changes_only_accent_on_accent_and_focus_border() {
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let base = theme_with_terminal(appearance, ThemeChoice::Dark);
+            assert_eq!(
+                theme_with_preferences(
+                    appearance,
+                    ThemeChoice::Dark,
+                    AccentSeed::Preset(AccentPreset::Lavender)
+                ),
+                base
+            );
+            let teal = theme_with_preferences(
+                appearance,
+                ThemeChoice::Dark,
+                AccentSeed::Preset(AccentPreset::Teal),
+            );
+            assert_ne!(teal.palette.accent, base.palette.accent);
+            assert_eq!(teal.palette.status, base.palette.status);
+            assert_eq!(teal.palette.agent, base.palette.agent);
+            assert_eq!(teal.palette.diff, base.palette.diff);
+            assert_eq!(teal.palette.terminal, base.palette.terminal);
+            assert_eq!(teal.palette.surface, base.palette.surface);
         }
     }
 }

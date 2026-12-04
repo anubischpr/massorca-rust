@@ -106,6 +106,16 @@ fn stored_terminal(word: &str) -> ConfigValue {
     }
 }
 
+/// The `appearance.accent` value the service reports, as a change event's read carries it.
+fn stored_accent(value: &str) -> ConfigValue {
+    ConfigValue {
+        owner: "core".into(),
+        key: "appearance.accent".into(),
+        value: value.into(),
+        ..Default::default()
+    }
+}
+
 /// The terminal colours the window paints with now.
 fn terminal_colours(cx: &mut VisualTestContext) -> TerminalColors {
     cx.update(|_, cx| cx.theme().palette.terminal)
@@ -281,4 +291,86 @@ fn the_toggle_without_a_service_keeps_the_chosen_terminal_colours(cx: &mut TestA
         Palette::DARK.terminal,
         "the toggle keeps the dark terminal"
     );
+}
+
+#[gpui::test]
+fn an_accent_setting_applies_live_in_both_themes_without_changing_other_colours(
+    cx: &mut TestAppContext,
+) {
+    let (rig, cx) = rig(cx);
+    send(&rig.updates, cx, stored_accent("teal"));
+    let dark = cx.update(|_, cx| *cx.theme());
+    assert_ne!(dark.palette.accent, Palette::DARK.accent);
+    assert_eq!(dark.palette.status, Palette::DARK.status);
+    assert_eq!(dark.palette.agent, Palette::DARK.agent);
+    assert_eq!(dark.palette.diff, Palette::DARK.diff);
+    assert_eq!(dark.palette.terminal, Palette::DARK.terminal);
+    assert!(
+        dark.palette
+            .accent
+            .r#default
+            .contrast(dark.palette.text.on_accent)
+            >= 4.5
+    );
+    assert!(
+        dark.palette
+            .border
+            .focus
+            .contrast(dark.palette.surface.canvas)
+            >= 3.0
+    );
+
+    send(&rig.updates, cx, stored_theme("light"));
+    let light = cx.update(|_, cx| *cx.theme());
+    assert_eq!(light.appearance, Appearance::Light);
+    assert_ne!(light.palette.accent, Palette::LIGHT.accent);
+    assert_eq!(light.palette.status, Palette::LIGHT.status);
+    assert_eq!(light.palette.terminal, Palette::LIGHT.terminal);
+    assert!(
+        light
+            .palette
+            .accent
+            .fg
+            .contrast(light.palette.surface.frame)
+            >= 4.5
+    );
+    assert!(
+        light
+            .palette
+            .border
+            .focus
+            .contrast(light.palette.surface.overlay)
+            >= 3.0
+    );
+
+    send(&rig.updates, cx, stored_accent("#ffff00"));
+    let custom = cx.update(|_, cx| *cx.theme());
+    assert!(
+        custom
+            .palette
+            .accent
+            .r#default
+            .contrast(custom.palette.text.on_accent)
+            >= 4.5
+    );
+    assert!(
+        custom
+            .palette
+            .accent
+            .fg
+            .contrast(custom.palette.surface.frame)
+            >= 4.5
+    );
+    assert!(
+        custom
+            .palette
+            .border
+            .focus
+            .contrast(custom.palette.surface.canvas)
+            >= 3.0
+    );
+
+    send(&rig.updates, cx, stored_accent("not-a-colour"));
+    let fallback = cx.update(|_, cx| cx.theme().palette);
+    assert_eq!(fallback, Palette::LIGHT);
 }
