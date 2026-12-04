@@ -1,6 +1,7 @@
 //! The run-time theme: a palette and shadows per appearance, read by every
 //! component through [`ActiveTheme::theme`] (decision 0022).
 
+use crate::accent::DerivedAccent;
 use crate::text_preferences;
 use crate::tokens::{Appearance, Color, Palette, ShadowToken, Shadows, TextStyleToken};
 use crate::tokens::{FontFamily, TYPE_BODY};
@@ -50,6 +51,15 @@ impl Theme {
 
     pub fn is_dark(&self) -> bool {
         self.appearance == Appearance::Dark
+    }
+
+    /// Returns a copy of `self` with `accent.*`, `text.on-accent`, and `border.focus` replaced
+    /// by `derived`. Status, agent, diff, and terminal colours are unchanged.
+    pub fn with_accent(mut self, derived: &DerivedAccent) -> Self {
+        self.palette.accent = derived.accent;
+        self.palette.text.on_accent = derived.text_on_accent;
+        self.palette.border.focus = derived.border_focus;
+        self
     }
 }
 
