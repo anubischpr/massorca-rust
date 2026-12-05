@@ -34,6 +34,7 @@ mod team_room;
 mod team_room_routes;
 mod team_routines;
 mod teams;
+mod terminal_refs;
 mod workspaces;
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -72,6 +73,7 @@ pub use team_room::TeamRoomMessageRow;
 pub use team_room_routes::TeamRoomRouteRow;
 pub use team_routines::{TeamRoutineRow, TeamRoutineRunRow};
 pub use teams::TeamRow;
+pub use terminal_refs::TerminalReferenceRow;
 pub use workspaces::{
     TASK_START_REQUEST_PREFIX, TASK_WORKTREE_REQUEST_PREFIX, WorkspaceFlags, WorkspaceKind,
     WorkspaceParentLink, WorkspaceParentOrigin, WorkspaceRow, WorkspaceState,
