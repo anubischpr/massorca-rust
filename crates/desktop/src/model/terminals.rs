@@ -133,6 +133,7 @@ pub fn new_terminal_params(
         rows: Some(rows),
         title: None,
         request_id: None,
+        include_secrets: false,
     }
 }
 

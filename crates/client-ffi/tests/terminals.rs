@@ -417,6 +417,7 @@ async fn terminal_in_folder(home: &Path) -> String {
             rows: Some(40),
             title: None,
             request_id: None,
+            include_secrets: false,
         })
         .await
         .expect("the terminal is created")

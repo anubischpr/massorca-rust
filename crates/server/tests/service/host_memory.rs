@@ -80,6 +80,7 @@ async fn host_memory_counts_the_service_and_a_created_terminal() {
                 rows: None,
                 title: None,
                 request_id: None,
+                include_secrets: false,
             },
         )
         .await

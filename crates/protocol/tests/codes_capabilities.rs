@@ -247,6 +247,8 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::EVENTS, "events/1");
     assert_eq!(capabilities::CONFIG, "config/1");
     assert_eq!(capabilities::TERMINALS, "terminals/1");
+    assert_eq!(capabilities::TERMINAL_WAIT, "terminal-wait/1");
+    assert_eq!(capabilities::TERMINAL_SECRETS_ENV, "terminal-secrets-env/1");
     assert_eq!(capabilities::BINARY_FRAMES, "binary-frames/1");
     assert_eq!(capabilities::AGENTS, "agents/1");
     assert_eq!(capabilities::AGENT_MODES, "agent-modes/1");

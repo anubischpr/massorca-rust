@@ -348,6 +348,13 @@ impl Client {
         &self,
         params: &TerminalCreateParams,
     ) -> Result<Terminal, ClientError> {
+        if params.include_secrets {
+            require_offered(
+                self.has_capability(capabilities::TERMINAL_SECRETS_ENV),
+                capabilities::TERMINAL_SECRETS_ENV,
+                "starting a terminal with vault secrets",
+            )?;
+        }
         self.call(terminals::CREATE, params).await
     }
 
@@ -1147,5 +1154,23 @@ mod require_offered_tests {
             }
             other => panic!("unexpected refusal: {other}"),
         }
+    }
+
+    #[test]
+    fn terminal_create_with_secrets_needs_terminal_secrets_env() {
+        let what = "starting a terminal with vault secrets";
+        let refused = require_offered(false, capabilities::TERMINAL_SECRETS_ENV, what)
+            .expect_err("refused without the capability");
+        match refused {
+            ClientError::CapabilityMissing {
+                what: named,
+                capability,
+            } => {
+                assert_eq!(named, what);
+                assert_eq!(capability, "terminal-secrets-env/1");
+            }
+            other => panic!("unexpected refusal: {other}"),
+        }
+        assert!(require_offered(true, capabilities::TERMINAL_SECRETS_ENV, what).is_ok());
     }
 }

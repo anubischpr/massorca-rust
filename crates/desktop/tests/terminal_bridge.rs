@@ -580,5 +580,6 @@ fn base_terminal_create_params() -> massorca_protocol::methods::terminals::Termi
         rows: None,
         title: None,
         request_id: None,
+        include_secrets: false,
     }
 }

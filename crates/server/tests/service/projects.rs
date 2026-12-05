@@ -554,6 +554,7 @@ async fn forgetting_a_project_is_refused_while_a_terminal_runs_in_it_and_publish
                 rows: None,
                 title: None,
                 request_id: None,
+                include_secrets: false,
             },
         )
         .await

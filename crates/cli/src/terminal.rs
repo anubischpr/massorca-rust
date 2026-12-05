@@ -266,6 +266,7 @@ fn create_params(args: TerminalCreateArgs) -> Result<TerminalCreateParams, CliEr
         rows: args.rows,
         title: args.title,
         request_id: None,
+        include_secrets: false,
     })
 }
 

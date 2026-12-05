@@ -159,6 +159,7 @@ fn create_params(workspace: &str) -> TerminalCreateParams {
         rows: None,
         title: None,
         request_id: None,
+        include_secrets: false,
     }
 }
 
