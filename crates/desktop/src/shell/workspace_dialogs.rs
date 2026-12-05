@@ -186,8 +186,12 @@ fn session_item(id: SessionMenuId) -> MenuItem {
         SessionMenuId::OpenFolder => ("Open folder", IconName::Folder),
         SessionMenuId::RevealInWorkPanel => ("Reveal in Work panel", IconName::PanelRight),
         SessionMenuId::Rename => ("Rename", IconName::Pencil),
-        SessionMenuId::Archive => ("Archive", IconName::EyeOff),
-        SessionMenuId::Unarchive => ("Unarchive", IconName::Eye),
+        SessionMenuId::Archive => ("Archive session", IconName::EyeOff),
+        SessionMenuId::Unarchive => ("Unarchive session", IconName::Eye),
+        SessionMenuId::PinWorkspace => ("Pin workspace", IconName::Star),
+        SessionMenuId::UnpinWorkspace => ("Unpin workspace", IconName::Star),
+        SessionMenuId::ArchiveWorkspace => ("Archive workspace", IconName::EyeOff),
+        SessionMenuId::UnarchiveWorkspace => ("Unarchive workspace", IconName::Eye),
         SessionMenuId::Delete => ("Delete session…", IconName::Trash2),
     };
     let item = MenuItem::new(label).icon(icon);
@@ -261,9 +265,9 @@ impl Shell {
         }
         let rows = {
             let state = self.store.read(cx).state();
-            if state.workspace(&workspace).is_none() {
+            let Some(ws) = state.workspace(&workspace) else {
                 return;
-            }
+            };
             let facts = match session.as_deref() {
                 Some(id) => {
                     let Some(agent) = state.agents.iter().find(|agent| agent.id == id) else {
@@ -282,6 +286,10 @@ impl Shell {
                 local,
                 delete_offered: state.agent_archive,
                 archive_offered: state.agent_archive,
+                workspace_pin_offered: state.workspace_pin,
+                workspace_archive_offered: state.workspace_archive,
+                workspace_pinned: ws.pinned,
+                workspace_archived: ws.archived,
             })
         };
         self.open_menu(
@@ -333,6 +341,10 @@ impl Shell {
                 local: false,
                 delete_offered: false,
                 archive_offered: false,
+                workspace_pin_offered: false,
+                workspace_archive_offered: false,
+                workspace_pinned: false,
+                workspace_archived: false,
             });
             (rows, path)
         };
@@ -383,6 +395,10 @@ impl Shell {
             | SessionMenuId::Rename
             | SessionMenuId::Archive
             | SessionMenuId::Unarchive
+            | SessionMenuId::PinWorkspace
+            | SessionMenuId::UnpinWorkspace
+            | SessionMenuId::ArchiveWorkspace
+            | SessionMenuId::UnarchiveWorkspace
             | SessionMenuId::Delete => {}
         }
     }
@@ -484,6 +500,32 @@ impl Shell {
                 cx.spawn(async move |_, _| {
                     // The store follows the service's own answer; a refusal leaves the session as it was.
                     let _ = service.agent_archive(&session, archived).await;
+                })
+                .detach();
+            }
+            SessionMenuId::PinWorkspace | SessionMenuId::UnpinWorkspace => {
+                let Some(service) = self.service.clone() else {
+                    return;
+                };
+                let (workspace, pinned) =
+                    (workspace.to_owned(), action == SessionMenuId::PinWorkspace);
+                cx.spawn(async move |_, _| {
+                    // The store follows the service's own answer; a refusal leaves the workspace as it was.
+                    let _ = service.workspace_pin(&workspace, pinned).await;
+                })
+                .detach();
+            }
+            SessionMenuId::ArchiveWorkspace | SessionMenuId::UnarchiveWorkspace => {
+                let Some(service) = self.service.clone() else {
+                    return;
+                };
+                let (workspace, archived) = (
+                    workspace.to_owned(),
+                    action == SessionMenuId::ArchiveWorkspace,
+                );
+                cx.spawn(async move |_, _| {
+                    // The store follows the service's own answer; a refusal leaves the workspace as it was.
+                    let _ = service.workspace_archive(&workspace, archived).await;
                 })
                 .detach();
             }
