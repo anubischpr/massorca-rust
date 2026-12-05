@@ -32,7 +32,8 @@ use massorca_protocol::methods::service::{self, ServiceInfo, ToolList, ToolsPara
 use massorca_protocol::methods::terminals::{
     self, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalDetails,
     TerminalInputParams, TerminalKillParams, TerminalList, TerminalListParams, TerminalRef,
-    TerminalResizeParams, TerminalWait, TerminalWaitParams,
+    TerminalRefRemoved, TerminalRefTargetParams, TerminalReference, TerminalResizeParams,
+    TerminalWait, TerminalWaitParams,
 };
 use massorca_protocol::methods::usage::{self, UsageList, UsageParams};
 use massorca_protocol::methods::workspaces::{
@@ -454,6 +455,34 @@ impl Client {
         params: &TerminalWaitParams,
     ) -> Result<TerminalWait, ClientError> {
         self.call(terminals::WAIT, params).await
+    }
+
+    /// `terminal.ref_add`: links an existing terminal from another workspace into `workspace` by reference
+    /// (capability `terminal-reference/1`, decision 0231).
+    pub async fn terminal_ref_add(
+        &self,
+        params: &TerminalRefTargetParams,
+    ) -> Result<TerminalReference, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::TERMINAL_REFERENCE),
+            capabilities::TERMINAL_REFERENCE,
+            "referencing a terminal across workspaces",
+        )?;
+        self.call(terminals::REF_ADD, params).await
+    }
+
+    /// `terminal.ref_remove`: removes a cross-workspace terminal reference without stopping the terminal
+    /// (capability `terminal-reference/1`, decision 0231).
+    pub async fn terminal_ref_remove(
+        &self,
+        params: &TerminalRefTargetParams,
+    ) -> Result<TerminalRefRemoved, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::TERMINAL_REFERENCE),
+            capabilities::TERMINAL_REFERENCE,
+            "removing a terminal reference",
+        )?;
+        self.call(terminals::REF_REMOVE, params).await
     }
 
     /// `agent.kinds`: every declared agent kind, its package state, whether a program is detected, and its problems.
@@ -1194,5 +1223,27 @@ mod require_offered_tests {
             other => panic!("unexpected refusal: {other}"),
         }
         assert!(require_offered(true, capabilities::TERMINAL_SECRETS_ENV, what).is_ok());
+    }
+
+    #[test]
+    fn terminal_references_need_terminal_reference_capability() {
+        for what in [
+            "referencing a terminal across workspaces",
+            "removing a terminal reference",
+        ] {
+            let refused = require_offered(false, capabilities::TERMINAL_REFERENCE, what)
+                .expect_err("refused without the capability");
+            match refused {
+                ClientError::CapabilityMissing {
+                    what: named,
+                    capability,
+                } => {
+                    assert_eq!(named, what);
+                    assert_eq!(capability, "terminal-reference/1");
+                }
+                other => panic!("unexpected refusal: {other}"),
+            }
+            assert!(require_offered(true, capabilities::TERMINAL_REFERENCE, what).is_ok());
+        }
     }
 }
