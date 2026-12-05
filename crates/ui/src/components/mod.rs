@@ -49,6 +49,7 @@ pub mod select;
 pub mod session_summary_card;
 pub mod settings_row;
 pub mod sheet;
+pub mod shortcut_list;
 pub mod sidebar_row;
 pub mod skeleton;
 pub mod splitter;
