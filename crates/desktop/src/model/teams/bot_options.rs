@@ -165,6 +165,8 @@ mod tests {
 
     fn choice(id: &str, label: &str, efforts: Option<&[&str]>) -> KindModelChoice {
         KindModelChoice {
+            default_effort: None,
+            variants: Vec::new(),
             id: id.into(),
             label: label.into(),
             efforts: efforts.map(|ids| ids.iter().map(|id| (*id).to_owned()).collect()),
@@ -183,6 +185,7 @@ mod tests {
     fn claude() -> KindOptions {
         let kind = AgentKind {
             model: Some(KindModel {
+                listing: None,
                 choices: vec![
                     choice("opus", "Opus", None),
                     choice("sonnet", "Sonnet", None),
@@ -274,6 +277,7 @@ mod tests {
         let mut opus = choice("opus", "Opus", None);
         opus.default = true;
         kind.model = Some(KindModel {
+            listing: None,
             choices: vec![opus],
         });
         let options = kind_options(&[kind]);

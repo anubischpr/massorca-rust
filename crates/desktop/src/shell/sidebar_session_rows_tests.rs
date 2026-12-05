@@ -418,3 +418,130 @@ fn an_archived_session_is_hidden_until_show_archived_is_clicked(cx: &mut TestApp
         "Show archived lists it under its workspace"
     );
 }
+
+#[gpui::test]
+fn the_show_archived_toggle_is_offered_for_workspace_archive_too(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    assert!(cx.debug_bounds("sidebar-show-archived").is_none());
+    rig.updates
+        .send(StoreUpdate::WorkspaceArchiveOffered(true))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("sidebar-show-archived").is_some());
+}
+
+#[gpui::test]
+fn an_archived_workspace_is_hidden_until_show_archived_is_clicked_and_dims_when_shown(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::workspaces::{Workspace, WorkspaceKind};
+
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    rig.updates
+        .send(StoreUpdate::WorkspaceArchiveOffered(true))
+        .expect("the store listens");
+    let mut archived_worktree = workspace("w1", "p1", "fix-login", 1);
+    archived_worktree.archived = true;
+    let folder = Workspace {
+        kind: WorkspaceKind::Folder,
+        branch: None,
+        archived: true,
+        ..workspace("w2", "p1", "notes", 2)
+    };
+    rig.updates
+        .send(StoreUpdate::WorkspaceChanged(archived_worktree))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::WorkspaceKindChosen {
+            workspace: "w2".into(),
+            kind: "claude".into(),
+        })
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::WorkspaceChanged(folder))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::AgentChanged(Box::new(agent("a1", "w1", 3))))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("sidebar-session-a1").is_none(),
+        "an archived worktree's session is hidden by default"
+    );
+    assert!(
+        cx.debug_bounds("sidebar-placeholder-w2").is_none(),
+        "an archived folder placeholder is hidden by default"
+    );
+
+    click(cx, "sidebar-show-archived");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("sidebar-session-a1").is_some());
+    assert!(cx.debug_bounds("sidebar-placeholder-w2").is_some());
+    assert!(cx.debug_bounds("sidebar-archived-w1").is_some());
+    assert!(cx.debug_bounds("sidebar-archived-w2").is_some());
+
+    rig.shell.read_with(cx, |shell, _| {
+        let SidebarContent::Workspaces { tree, .. } = shell.model.sidebar() else {
+            panic!("workspaces sidebar expected");
+        };
+        assert!(tree.iter().any(|row| matches!(
+            row,
+            TreeRow::Session { id, archived: true, .. } if id == "a1"
+        )));
+        assert!(tree.iter().any(|row| matches!(
+            row,
+            TreeRow::Placeholder { workspace_id, archived: true, .. } if workspace_id == "w2"
+        )));
+    });
+}
+
+#[gpui::test]
+fn a_pinned_workspace_shows_its_badge_without_reordering_rows(cx: &mut TestAppContext) {
+    use massorca_protocol::methods::workspaces::{Workspace, WorkspaceKind};
+
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let folder = Workspace {
+        kind: WorkspaceKind::Folder,
+        branch: None,
+        pinned: true,
+        ..workspace("w2", "p1", "notes", 2)
+    };
+    let mut worktree = workspace("w3", "p1", "feat-c", 3);
+    worktree.pinned = true;
+    rig.updates
+        .send(StoreUpdate::WorkspaceChanged(folder))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::WorkspaceChanged(worktree))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![
+            agent("a1", "w1", 1),
+            agent("a2", "w2", 2),
+            agent("a3", "w3", 3),
+        ]))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("sidebar-pinned-w1").is_none());
+    assert!(cx.debug_bounds("sidebar-pinned-w2").is_some());
+    assert!(cx.debug_bounds("sidebar-pinned-w3").is_some());
+
+    rig.shell.read_with(cx, |shell, _| {
+        let SidebarContent::Workspaces { tree, .. } = shell.model.sidebar() else {
+            panic!("workspaces sidebar expected");
+        };
+        let order: Vec<&str> = tree
+            .iter()
+            .filter_map(|row| match row {
+                TreeRow::Session { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, vec!["a1", "a2", "a3"]);
+    });
+}

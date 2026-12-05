@@ -161,3 +161,130 @@ async fn a_borrower_learns_that_a_stopped_link_is_gone() {
     let gone = live.client("a").await.expect_err("a has no link");
     assert!(matches!(*gone, ClientError::HostNotFound(_)), "{gone:?}");
 }
+
+struct ScriptedGit(Mutex<Result<Option<ServiceGitStatus>, ClientError>>);
+
+impl ScriptedGit {
+    fn of(result: Result<Option<ServiceGitStatus>, ClientError>) -> Self {
+        Self(Mutex::new(result))
+    }
+}
+
+impl GitProbe for ScriptedGit {
+    async fn service_git(&self) -> Result<Option<ServiceGitStatus>, ClientError> {
+        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*guard {
+            Ok(git) => Ok(git.clone()),
+            Err(ClientError::Remote(body)) => Err(ClientError::Remote(body.clone())),
+            Err(ClientError::Protocol(msg)) => Err(ClientError::Protocol(msg.clone())),
+            Err(_) => Err(ClientError::Disconnected),
+        }
+    }
+}
+
+#[tokio::test]
+async fn report_git_forwards_every_service_info_git_outcome() {
+    use massorca_protocol::ErrorBody;
+
+    let (live, _counts, _updates) = counted(&["vps"]);
+    live.follow(["vps".to_owned()]);
+    let mut watch = live.watch("vps").expect("vps has a link");
+
+    let cases = [
+        (
+            Ok(Some(ServiceGitStatus::Present {
+                version: "2.49.0".into(),
+            })),
+            Some(Ok(Some(ServiceGitStatus::Present {
+                version: "2.49.0".into(),
+            }))),
+        ),
+        (
+            Ok(Some(ServiceGitStatus::Missing)),
+            Some(Ok(Some(ServiceGitStatus::Missing))),
+        ),
+        (
+            Ok(Some(ServiceGitStatus::TooOld {
+                version: "2.20.1".into(),
+                required: "2.25.0".into(),
+            })),
+            Some(Ok(Some(ServiceGitStatus::TooOld {
+                version: "2.20.1".into(),
+                required: "2.25.0".into(),
+            }))),
+        ),
+        (
+            Ok(Some(ServiceGitStatus::Unknown {
+                reason: "timed out".into(),
+            })),
+            Some(Ok(Some(ServiceGitStatus::Unknown {
+                reason: "timed out".into(),
+            }))),
+        ),
+        (Ok(None), Some(Ok(None))),
+    ];
+
+    for (response, expected) in cases {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let probe = ScriptedGit::of(response);
+        let outcome = report_git("vps", &probe, &mut watch, &tx).await;
+        assert_eq!(outcome, None);
+        let update = rx.try_recv().expect("git update sent");
+        match update {
+            StoreUpdate::HostGit { name, result } => {
+                assert_eq!(name, "vps");
+                assert_eq!(Some(result), expected);
+            }
+            other => panic!("expected HostGit, got {other:?}"),
+        }
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let refused = ScriptedGit::of(Err(ClientError::Remote(ErrorBody::new(
+        "permission.denied",
+        "not allowed",
+    ))));
+    assert_eq!(report_git("vps", &refused, &mut watch, &tx).await, None);
+    assert!(matches!(
+        rx.try_recv().expect("refusal update sent"),
+        StoreUpdate::HostGit { name, result: Err(_) } if name == "vps"
+    ));
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let disconnected = ScriptedGit::of(Err(ClientError::Disconnected));
+    assert_eq!(
+        report_git("vps", &disconnected, &mut watch, &tx).await,
+        None
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "transient disconnect does not emit a bogus HostGit refusal"
+    );
+}
+
+struct PendingGit;
+
+impl GitProbe for PendingGit {
+    async fn service_git(&self) -> Result<Option<ServiceGitStatus>, ClientError> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn report_git_stops_without_sending_when_the_link_stops() {
+    let (live, _counts, _updates) = counted(&["vps"]);
+    live.follow(["vps".to_owned()]);
+    let mut watch = live.watch("vps").expect("vps has a link");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    let probe = tokio::spawn(async move { report_git("vps", &PendingGit, &mut watch, &tx).await });
+    tokio::task::yield_now().await;
+    live.stop("vps");
+
+    let result = tokio::time::timeout(Duration::from_secs(10), probe)
+        .await
+        .expect("probe finishes when link stops")
+        .expect("task succeeds");
+    assert_eq!(result, Some(false));
+    assert!(rx.try_recv().is_err());
+}

@@ -85,7 +85,7 @@ fn identity_missing(error: &GitError) -> bool {
     clippy::permissions_set_readonly_false,
     reason = "Windows only: the flag is the only thing that blocks deleting git's object files; the Unix mode concern does not apply"
 )]
-fn clear_read_only(path: &Path) {
+pub(crate) fn clear_read_only(path: &Path) {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return;
     };
@@ -104,7 +104,7 @@ fn clear_read_only(path: &Path) {
 }
 
 #[cfg(not(windows))]
-fn clear_read_only(_path: &Path) {}
+pub(crate) fn clear_read_only(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {

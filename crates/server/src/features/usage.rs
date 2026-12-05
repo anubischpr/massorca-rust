@@ -665,6 +665,7 @@ async fn fetch_for(state: &Arc<AppState>, row: &AgentAccountRow, gap: i64, asked
             first,
             marks,
             Recovery {
+                kind: &kind,
                 live: &|| agents.account_in_live_session(&account),
                 refresh: &mut || refresh_sign_in(&agents, &kind, &account),
                 read_again: &mut |refused| {
@@ -1103,6 +1104,7 @@ mod tests {
                 expired(),
                 marks,
                 Recovery {
+                    kind: "fake-kind",
                     live: &|| false,
                     refresh: &mut || {
                         refreshes.set(refreshes.get() + 1);

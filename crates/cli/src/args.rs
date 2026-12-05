@@ -326,6 +326,8 @@ pub enum ConfigCommand {
 pub enum ProjectCommand {
     /// Registers a git repository, or a folder with --folder. Without a kind, a directory inside a repository is a git project.
     Add(ProjectAddArgs),
+    /// Clones a git URL into a new folder on the service's host, then registers it as a git project.
+    Clone(ProjectCloneArgs),
     /// Lists every project, ordered by name.
     List,
     /// Shows one project, selected by id, name or path.
@@ -425,12 +427,31 @@ pub struct ProjectAddArgs {
     pub icon: Option<String>,
 }
 
+#[derive(Debug, Args)]
+pub struct ProjectCloneArgs {
+    /// The repository: an https, http, ssh, git or file URL, an scp-like `user@host:path`, or a local path.
+    pub url: String,
+    /// Folder to clone into, missing or empty. Defaults to the URL's last path segment without `.git`, under the
+    /// current directory. On a remote host it must be absolute.
+    pub dir: Option<PathBuf>,
+    /// Name of the project. Defaults to the folder's name.
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+    /// Directory that holds this project's workspaces, as for `project add`.
+    #[arg(long, value_name = "DIR")]
+    pub workspaces_root: Option<PathBuf>,
+    /// The icon the project shows, as for `project add`.
+    #[arg(long, value_name = "ICON")]
+    pub icon: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum WorkspaceCommand {
     /// Creates a worktree on a new branch (git project), or registers a folder (folder project). With `--in-place`,
     /// registers the project's own checkout instead (decision 0112).
     Create(Box<WorkspaceCreateArgs>),
-    /// Lists every workspace that is not archived, or only those of one project; `--archived` adds the archived ones.
+    /// Lists every workspace that is not archived, or only those of one project; `--archived` adds the archived ones,
+    /// and `--parent` only the children of one workspace.
     List(WorkspaceListArgs),
     /// Shows one workspace, selected by id, name or path.
     Show {
@@ -457,6 +478,11 @@ pub enum WorkspaceCommand {
         /// Workspace id, name or path.
         workspace: String,
     },
+    /// Sets or clears the parent of a workspace (decision 0202).
+    Parent {
+        #[command(subcommand)]
+        command: WorkspaceParentCommand,
+    },
     /// Shows the workspace that contains the current directory, or the one that contains --path.
     Current(WorkspaceCurrentArgs),
     /// Removes a workspace. A worktree is deleted with its directory; a folder and an in-place workspace (the project's
@@ -480,7 +506,7 @@ pub enum WorkspaceCommand {
         #[arg(long)]
         allow_failed_archive: bool,
     },
-    /// Renames a workspace or sets its comment. A worktree's directory and branch keep their names.
+    /// Renames a workspace or sets its comment or one-line row name. A worktree's directory and branch keep their names.
     Update {
         /// Workspace id, name or path.
         workspace: String,
@@ -490,6 +516,9 @@ pub enum WorkspaceCommand {
         /// The comment shown on the workspace; an empty one clears it.
         #[arg(long)]
         comment: Option<String>,
+        /// A manual one-line label for the workspace row; an empty one clears it.
+        #[arg(long, value_name = "ROW_NAME")]
+        row_name: Option<String>,
     },
     /// Renames a workspace whose name the service chose, and its unpublished branch. The folder keeps its name.
     Rename {
@@ -512,6 +541,23 @@ pub enum WorkspaceCommand {
     /// Lists a workspace's agent sessions and terminals, or with --stop ends every live run and terminal in it; the
     /// workspace itself stays.
     Sessions(WorkspaceSessionsArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceParentCommand {
+    /// Makes PARENT the parent of WORKSPACE, which `workspace list --parent PARENT` then lists. A workspace cannot be its
+    /// own parent, and no loop of parents is allowed.
+    Set {
+        /// Workspace id, name or path of the child.
+        workspace: String,
+        /// Workspace id, name or path of the parent.
+        parent: String,
+    },
+    /// Clears the parent of a workspace.
+    Clear {
+        /// Workspace id, name or path.
+        workspace: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -601,6 +647,9 @@ pub struct WorkspaceListArgs {
     /// Lists the archived workspaces too, among the others (decision 0187).
     #[arg(long)]
     pub archived: bool,
+    /// Only the children of this workspace, those whose parent it is (id, name or path, decision 0202).
+    #[arg(long, value_name = "WORKSPACE")]
+    pub parent: Option<String>,
 }
 
 #[derive(Debug, Args)]

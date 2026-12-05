@@ -61,8 +61,10 @@ mod archive;
 mod chat;
 mod delegation;
 mod fork;
+mod history_ref;
 mod mode_ready;
 mod queue;
+mod restart;
 mod settings;
 
 pub use chat::ChatOpened;
@@ -367,6 +369,8 @@ struct Inner {
     started: Mutex<HashMap<String, ChosenOptions>>,
     /// How long a model listing may run before it is stopped (decision 0166).
     listing_timeout: Duration,
+    /// How long an on-demand model listing (a `pi-table` one) may run before it is stopped (decision 0166, amendment).
+    on_demand_listing_timeout: Duration,
     /// The chat runs whose end has not been recorded, by session (decision 0101). Taken after the status lock when both
     /// are held.
     chat_runs: Mutex<HashMap<String, Arc<ChatRun>>>,
@@ -480,11 +484,19 @@ impl Agents {
     pub(crate) fn listing_timeout(&self) -> Duration {
         self.inner.listing_timeout
     }
+
+    /// How long an on-demand model listing (a `pi-table` one) may run (decision 0166, amendment).
+    pub(crate) fn on_demand_listing_timeout(&self) -> Duration {
+        self.inner.on_demand_listing_timeout
+    }
 }
 
 impl Agents {
     /// The service, with its exit sweep running every [`SWEEP_INTERVAL`] for as long as the service exists.
     pub fn new(config: AgentsConfig) -> Self {
+        let models = Arc::new(crate::model_catalog::ModelCache::in_profile(
+            config.profile_dir.clone(),
+        ));
         let agents = Self {
             inner: Arc::new(Inner {
                 config,
@@ -496,11 +508,16 @@ impl Agents {
                 bring_back_gate: Mutex::new(()),
                 merging: Mutex::new(HashSet::new()),
                 found_transcripts: resume_state::FoundTranscripts::default(),
-                models: Arc::default(),
+                models,
                 chosen_fast: Mutex::new(HashMap::new()),
                 started: Mutex::new(HashMap::new()),
                 listing_timeout: crate::model_catalog::listing_timeout_from(
                     std::env::var(crate::model_catalog::LISTING_TIMEOUT_ENV)
+                        .ok()
+                        .as_deref(),
+                ),
+                on_demand_listing_timeout: crate::model_catalog::on_demand_listing_timeout_from(
+                    std::env::var(crate::model_catalog::ON_DEMAND_LISTING_TIMEOUT_ENV)
                         .ok()
                         .as_deref(),
                 ),
@@ -793,6 +810,7 @@ impl Agents {
         let mode_args = [
             mode.args.clone(),
             decl.option_args(params.model.as_deref(), params.effort.as_deref())?,
+            decl.launch_settings_args(params.model.as_deref(), params.effort.as_deref(), &standing),
         ]
         .concat();
         // Fast mode, refused before anything starts when the kind or its model does not take it (decision 0165).
@@ -861,6 +879,13 @@ impl Agents {
         // amendment of 2026-11-30).
         let (gate, access) =
             self.resolve_home_waiting(&decl, &workspace.project_id, params.account.as_deref())?;
+        self.check_grouped_effort(
+            &decl,
+            &params.kind,
+            access.account.as_deref(),
+            params.model.as_deref(),
+            params.effort.as_deref(),
+        )?;
         // Only at a session's start, under the homes gate: its exact folder is trusted in the account home's vendor
         // store (decision 0099, amended 2026-11-28). A store that cannot take it only loses the trust, with a note.
         let trust_note = crate::folder_trust::trust_folder(
@@ -1257,7 +1282,14 @@ impl Agents {
             .get(&row.id)
             .copied()
             .unwrap_or(false);
-        let mode_args = [mode.args.clone(), kept.args.clone()].concat();
+        // The kind's launch settings go with the kept model and effort as at a start (decision 0211): the vendor keeps
+        // them for one run only, so a resume that left them out would run the vendor's defaults.
+        let mode_args = [
+            mode.args.clone(),
+            kept.args.clone(),
+            decl.launch_settings_args(kept.model.as_deref(), kept.effort.as_deref(), &standing),
+        ]
+        .concat();
         let fast = decl.fast_for(kept.model.as_deref(), chosen_fast)?;
         let plan = launch::plan(&LaunchInput {
             decl: &decl,
@@ -1497,11 +1529,8 @@ impl Agents {
         let decl = entry
             .valid()
             .ok_or_else(|| resume_unavailable(&row.id, &format!("kind {} is invalid", row.kind)))?;
-        if !decl.resumable() {
-            return Err(resume_unavailable(
-                &row.id,
-                &format!("kind {} declares no resume form", row.kind),
-            ));
+        if let Some(gap) = decl.resume_gap() {
+            return Err(resume_unavailable(&row.id, &gap));
         }
         let settings = self.standing_settings(&row.kind)?;
         let program = self.program_for(decl, &settings)?;
@@ -2482,10 +2511,17 @@ impl Agents {
     pub fn mark_stale_on_startup(&self) -> Result<u64, AgentError> {
         self.settle_interrupted_starts()?;
         let at = now_ms();
-        for row in self.store().list_agent_sessions(None)? {
-            if row.exit.is_none()
-                && let Some(activity) = status::on_exit(row.activity.as_ref(), at)
-            {
+        let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
+        for mut row in self.store().list_agent_sessions(None)? {
+            if row.exit.is_some() {
+                continue;
+            }
+            // A run the previous service never saw end: its ref comes from its history, up to now, before its exit is
+            // recorded and before an automatic resume reads the session (decision 0054, amended).
+            if let Some(decl) = catalog.find(&row.kind).and_then(|entry| entry.valid()) {
+                self.learn_ref_from_history(&mut row, decl, at);
+            }
+            if let Some(activity) = status::on_exit(row.activity.as_ref(), at) {
                 self.store().set_agent_session_status(
                     &row.id,
                     Some(&activity),
@@ -2940,6 +2976,13 @@ impl Agents {
             // The exit rule reads the activity and result as they are now, under the status lock.
             if let Some(fresh) = self.store().get_agent_session(&row.id)? {
                 *row = fresh;
+            }
+            // A terminal run of a kind that names its conversation in a history file learns its ref as the run ends
+            // (decision 0054, amended), so a resume that follows names the conversation the run made.
+            if matches!(run, RunRef::Terminal(_))
+                && let Some(decl) = catalog.find(&row.kind).and_then(|entry| entry.valid())
+            {
+                self.learn_ref_from_history(row, decl, exit.at);
             }
             // A resumed run that failed early because its CLI found no conversation leaves the session unable to
             // resume (decision 0160). A resume clears the activity, so one here means the run reported.

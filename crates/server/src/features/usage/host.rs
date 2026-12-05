@@ -276,16 +276,23 @@ fn read_with(
 /// An agent service over an in-memory store and `profile`, that starts nothing, for the readers' tests.
 #[cfg(test)]
 pub(super) fn test_agents(profile: &Path) -> Agents {
+    test_agents_with_store(
+        profile,
+        massorca_core_store::Store::open_in_memory().expect("an in-memory store"),
+    )
+}
+
+/// The same agent service over `store`, so a test can register accounts in it.
+#[cfg(test)]
+pub(super) fn test_agents_with_store(profile: &Path, store: massorca_core_store::Store) -> Agents {
     use std::sync::Arc;
 
     use massorca_core_agents::{AgentsConfig, BuiltInPackages};
     use massorca_core_git::Git;
-    use massorca_core_store::Store;
     use massorca_core_terminal::shell::EnvSnapshot;
     use massorca_core_terminal::{ManagerConfig, TerminalManager};
     use massorca_core_workspace::Workspaces;
 
-    let store = Store::open_in_memory().expect("an in-memory store");
     Agents::new(AgentsConfig {
         store: store.clone(),
         terminals: TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test")),

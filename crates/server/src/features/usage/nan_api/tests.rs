@@ -89,6 +89,7 @@ fn metered_models_read_as_monthly_windows_most_used_first_and_unclamped() {
     }));
     let reading = reading(read_from(&fake));
     assert_eq!(reading.source, UsageSource::OfficialApi);
+    assert_eq!(reading.plan.as_deref(), Some("Nan"));
     let [large, small] = &reading.windows[..] else {
         panic!("two windows: {:?}", reading.windows);
     };
@@ -387,6 +388,7 @@ fn the_debug_line_holds_counts_and_plain_key_names_only() {
         ],
     }));
     let captured = Captured::default();
+    let _log_lock = crate::features::usage::fake_endpoint::log_capture_lock();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
         .with_writer(captured.clone())

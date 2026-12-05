@@ -42,6 +42,8 @@ pub const PROJECT_NOT_GIT: &str = "project.not_git";
 /// The folder is already a git repository, or inside one, or already a git project (decision 0115).
 pub const PROJECT_ALREADY_GIT: &str = "project.already_git";
 pub const PROJECT_HAS_WORKSPACES: &str = "project.has_workspaces";
+/// The destination of `project.clone` exists and is not an empty folder (decision 0201).
+pub const PROJECT_CLONE_TARGET_EXISTS: &str = "project.clone_target_exists";
 pub const WORKSPACE_NOT_FOUND: &str = "workspace.not_found";
 pub const WORKSPACE_NAME_TAKEN: &str = "workspace.name_taken";
 pub const WORKSPACE_NAME_INVALID: &str = "workspace.name_invalid";
@@ -57,6 +59,8 @@ pub const WORKSPACE_MAIN_WORKTREE: &str = "workspace.main_worktree";
 /// Delegated children run in workspaces of their own under this one; removal needs `with_children` (decision 0110).
 /// `data.children` names them.
 pub const WORKSPACE_HAS_CHILDREN: &str = "workspace.has_children";
+/// `workspace.set_parent` would make a workspace its own parent, or close a loop of parents (decision 0202).
+pub const WORKSPACE_PARENT_CYCLE: &str = "workspace.parent_cycle";
 /// `workspace.create` names a request id under a prefix the service keeps for itself, such as `task.worktree:`.
 pub const WORKSPACE_REQUEST_ID_RESERVED: &str = "workspace.request_id_reserved";
 /// Skill placement (SKL-02): a folder for the skill already holds one MassOrca did not place.

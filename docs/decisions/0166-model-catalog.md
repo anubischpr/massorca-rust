@@ -127,3 +127,44 @@ The first version left `codex` out, because its list comes from the app-server's
 - **Accepted for now.** Featured rows are conveyed by order only: the wire carries no `featured` flag, and the CLI prints the rows in that order without marking the featured ones. A resumed or forked session checks its stored model against the declared choices only (decision 0168). A session started on a listed model that the declaration does not name is dropped on resume, with a note that the model is not among the declared models; Claude's listed models already behave so. The planned resume and fork follow-up stays in place whether or not a session's model came from a listing.
 - **Not in this version.** A `featured` flag on the wire, and a per-model default level, each of which would need a protocol change.
 - **Unconfirmed.** The capture is one run of codex-cli 0.172.0 on one account. Other versions, other accounts, hidden models and the use of `isDefault` are untested. The reply's fields beyond those listed here, and MassOrca's own listing run against the real CLI, have not been checked. The tests use the fake agent and the recorded fixture (`crates/cli/tests/fixtures/codex-model-list.json`).
+
+## Amendment: the Gentle Shell listing (2026-12-01)
+
+The first version left `gentle-shell` out, since it declared no model option and no table was parsed. Its pi model table
+supports a listing, so `gentle-shell` declares `model.discover` with `args` `["--list-models"]` and the format `pi-table`.
+This amendment supersedes the exclusion of Gentle Shell and of the Pi table in the decision above.
+
+- **Format.** `pi-table` reads the table `--list-models` prints after a preamble of the CLI's own messages. The header is
+  the first line whose first two words are `provider` and `model` (in any case), and it needs a `thinking` column. Rows
+  follow until the first blank line after a row, or the end. Columns are read by header name and whitespace runs, never by
+  fixed widths. A row needs as many cells as the header, a `thinking` cell of `yes` or `no`, and an id that is a valid
+  option value: `provider/model`, the value `--model` takes. Any other row is skipped. The label is the model name. `yes`
+  leaves `efforts` absent, so the model takes every level of the kind; `no` gives `[]`. At most 200 rows are kept, and a
+  line longer than 512 bytes is skipped.
+- **No table is a failure.** Output with no header, or with a header and no `thinking` column, fails the listing as
+  `failed`. A header with no rows is an empty table, which fails as `no_models` as an empty listing does for the other
+  formats. A failed run is never shown as "no models".
+- **The command may provision.** `--list-models` can run Gentle Shell's own self-update and provisioning in the account
+  home, and it can print a failure before its table. So a `pi-table` listing is never started by the background listing
+  `agent.kinds` begins, nor by a timer. It runs only when an `agent.models` call asks for it: `agent models`, or the
+  desktop's read of a kind's models, which it makes when it connects and when a kind's account changes.
+- **Once per installed program version.** The version is the resolved program file's path, size and modified time, read
+  from its metadata; `--version` is not run, since it may provision too. The listing runs once per version. Its outcome, a
+  table or a failure, is kept for that version, so a failure is not retried until the program file changes, and `refresh`
+  does not run the program again for the version. An account change drops the answer as it does for the other kinds, so
+  the next on-demand call runs the program once more.
+- **Exit status.** A run that printed a table lists it even when it exits non-zero, as a setup that failed before its table
+  does. The table is read from standard output.
+- **Memory only.** The answer and its version stamp are cached in the service, as the other listings are. Nothing is
+  written to the profile, so a restart runs the program once more for the current version.
+- **Unconfirmed.** The format rests on one captured run of Gentle Shell 5.0.0 on pi 1.6.0. The fixture
+  (`crates/core-agents/tests/fixtures/pi-model-table.txt`, copied to `crates/cli/tests/fixtures/`) carries the eleven
+  captured model names and the `glm5.3` row. Its preamble lines and its other cells are approximations, and it has one
+  synthetic row without thinking. The capture does not show which stream carries the table; standard output is assumed.
+  What a run provisions was not observed.
+
+- **When a client may list (amendment of 2026-12-01).** `agent.kinds` shows each model block's `listing`: `background`
+  for a listing a client may read at any time, `on_demand` for one that runs a program that may change the vendor's own
+  files (Gentle Shell's `pi-table`). A client reads an `on_demand` listing only when the person asks for the models, such
+  as when a picker opens, never on connect or in the background. Absent means the kind lists no models or the service is
+  older; an unknown value is treated like `on_demand`.

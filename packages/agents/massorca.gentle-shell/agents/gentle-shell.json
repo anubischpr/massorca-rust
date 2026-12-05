@@ -50,7 +50,10 @@
     }
   ],
   "default_permission_mode": "normal",
-  "model": { "flag": "--model" },
+  "model": {
+    "flag": "--model",
+    "discover": { "args": ["--list-models"], "format": "pi-table" }
+  },
   "effort": {
     "flag": "--thinking",
     "levels": [

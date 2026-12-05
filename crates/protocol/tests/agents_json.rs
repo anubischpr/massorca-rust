@@ -11,8 +11,8 @@ use massorca_protocol::methods::agents::{
     AgentModeSet, AgentQueueEditParams, AgentQueueItemRef, AgentQueueList, AgentQueueParams,
     AgentResumeParams, AgentSession, AgentSetModeParams, AgentStartParams, AgentWatchEvent,
     Execution, KindCredentials, KindEffort, KindEffortLevel, KindModel, KindModelChoice,
-    KindPackage, ModeApplied, ModeSource, Outcome, PackageState, PermissionMode, PromptReceipt,
-    ReceiptKind, StatusMechanism,
+    KindPackage, ModeApplied, ModeSource, ModelListing, Outcome, PackageState, PermissionMode,
+    PromptReceipt, ReceiptKind, StatusMechanism,
 };
 use massorca_protocol::methods::agents::{
     AgentArchiveSessionParams, AgentForgetParams, AgentForgetPreview, AgentForgotten,
@@ -291,8 +291,11 @@ fn a_kind_lists_its_model_choices_and_effort_levels_and_an_older_one_has_neither
         default_permission_mode: None,
         chat: None,
         model: Some(KindModel {
+            listing: None,
             choices: vec![
                 KindModelChoice {
+                    default_effort: None,
+                    variants: Vec::new(),
                     id: "sonnet".to_owned(),
                     label: "Sonnet".to_owned(),
                     default: true,
@@ -300,6 +303,8 @@ fn a_kind_lists_its_model_choices_and_effort_levels_and_an_older_one_has_neither
                     efforts: None,
                 },
                 KindModelChoice {
+                    default_effort: None,
+                    variants: Vec::new(),
                     id: "haiku".to_owned(),
                     label: "Haiku".to_owned(),
                     default: false,
@@ -1143,6 +1148,8 @@ fn a_session_says_which_children_it_could_delegate_and_an_older_one_says_nothing
 #[test]
 fn a_models_listing_names_each_models_source_and_omits_an_absent_time_and_error() {
     let declared = AgentModel {
+        default_effort: None,
+        variants: Vec::new(),
         id: "sonnet".to_owned(),
         label: "Sonnet".to_owned(),
         default: true,
@@ -1150,6 +1157,8 @@ fn a_models_listing_names_each_models_source_and_omits_an_absent_time_and_error(
         source: ModelSource::Declared,
     };
     let discovered = AgentModel {
+        default_effort: None,
+        variants: Vec::new(),
         id: "opus[1m]".to_owned(),
         label: "Opus (1M context)".to_owned(),
         default: false,
@@ -1161,6 +1170,7 @@ fn a_models_listing_names_each_models_source_and_omits_an_absent_time_and_error(
             models: vec![declared, discovered],
             fetched_at_ms: Some(1_700_000_000_000),
             error: None,
+            featured: None,
         },
         &json!({
             "models": [
@@ -1184,6 +1194,7 @@ fn a_models_listing_names_each_models_source_and_omits_an_absent_time_and_error(
                 code: ModelListingFailure::CliMissing,
                 message: "the program was not found".to_owned(),
             }),
+            featured: None,
         },
         &json!({
             "models": [],
@@ -1442,8 +1453,11 @@ fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_sess
     );
 
     let choices = KindModel {
+        listing: None,
         choices: vec![
             KindModelChoice {
+                default_effort: None,
+                variants: Vec::new(),
                 id: "opus".to_owned(),
                 label: "Opus".to_owned(),
                 default: false,
@@ -1451,6 +1465,8 @@ fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_sess
                 fast: true,
             },
             KindModelChoice {
+                default_effort: None,
+                variants: Vec::new(),
                 id: "haiku".to_owned(),
                 label: "Haiku".to_owned(),
                 default: false,
@@ -1636,6 +1652,20 @@ fn session_metadata_is_flat_on_the_wire() {
         expected[key] = json!(value);
     }
     assert_wire(&session, &expected);
+}
+
+#[test]
+fn a_model_listing_says_when_it_may_run_and_a_newer_value_decodes_as_unknown() {
+    let on_demand = KindModel {
+        listing: Some(ModelListing::OnDemand),
+        choices: Vec::new(),
+    };
+    assert_wire(&on_demand, &json!({ "listing": "on_demand" }));
+    let absent: KindModel = serde_json::from_value(json!({})).expect("an older service's model");
+    assert_eq!(absent.listing, None);
+    let newer: KindModel =
+        serde_json::from_value(json!({ "listing": "hourly" })).expect("a newer service's model");
+    assert_eq!(newer.listing, Some(ModelListing::Unknown));
 }
 
 #[test]
