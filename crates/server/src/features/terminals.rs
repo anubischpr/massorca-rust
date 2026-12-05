@@ -3,7 +3,9 @@
 
 pub(super) mod commands;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use massorca_core_agents::sign_in::SIGN_IN_SCOPE;
@@ -11,9 +13,10 @@ use massorca_core_store::Store;
 use massorca_core_terminal::pty::PtySize;
 use massorca_core_terminal::terminal_path::PathSource;
 use massorca_core_terminal::{
-    CreateSpec, ExitReason as CoreExitReason, ExitRecord, ExitWait, ShellChoice, TerminalError,
-    TerminalInfo, TerminalState as CoreTerminalState,
+    CreateSpec, EnvValue, ExitReason as CoreExitReason, ExitRecord, ExitWait, ShellChoice,
+    TerminalError, TerminalInfo, TerminalState as CoreTerminalState,
 };
+use massorca_core_vault::{SecretValue, VaultError, is_dangerous_env_name};
 use massorca_protocol::methods::terminals::{
     self, DEFAULT_COLS, DEFAULT_ROWS, ExitReason, Terminal, TerminalCreateParams, TerminalDetails,
     TerminalExit, TerminalInputParams, TerminalKillParams, TerminalList, TerminalListParams,
@@ -25,6 +28,7 @@ use massorca_protocol::{ErrorBody, capabilities, codes};
 
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
+use crate::features::secret_refusals::refusal;
 use crate::features::sees_account_details;
 use crate::features::workspace_domain::{blocking, shared};
 use crate::owner::Owner;
@@ -88,6 +92,9 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::TERMINAL_WAIT, Owner::Core)?,
+        registries
+            .capabilities
+            .register(capabilities::TERMINAL_SECRETS_ENV, Owner::Core)?,
         registries.methods.register(
             Owner::Core,
             terminals::WAIT,
@@ -105,6 +112,9 @@ fn terminal_scope(principal: &Principal, workspace: &str, project: &str) -> Resu
 }
 
 async fn create(ctx: RequestCtx, params: TerminalCreateParams) -> Result<Terminal, ErrorBody> {
+    if params.include_secrets {
+        authorize_secrets_terminal(&ctx.principal)?;
+    }
     let domain = shared(&ctx);
     let selector = params.workspace;
     let workspace = blocking(move || domain.show_workspace(&selector)).await?;
@@ -122,6 +132,13 @@ async fn create(ctx: RequestCtx, params: TerminalCreateParams) -> Result<Termina
             format!("the workspace directory is missing: {}", workspace.path),
         ));
     }
+    let (env, holds_secrets) = build_terminal_env(
+        &ctx,
+        &workspace.project_id,
+        params.env,
+        params.include_secrets,
+    )
+    .await?;
     let spec = CreateSpec {
         cwd: resolve_cwd(&workspace.path, params.cwd.as_deref()),
         workspace_id: workspace.id,
@@ -129,22 +146,110 @@ async fn create(ctx: RequestCtx, params: TerminalCreateParams) -> Result<Termina
             program: shell.program,
             args: shell.args,
         }),
-        env: params
-            .env
-            .into_iter()
-            .map(|(name, value)| (name, massorca_core_terminal::EnvValue::new(value)))
-            .collect(),
+        env,
         size: PtySize {
             cols: params.cols.unwrap_or(DEFAULT_COLS),
             rows: params.rows.unwrap_or(DEFAULT_ROWS),
         },
         title: params.title,
         request_id: params.request_id,
-        holds_secrets: false,
+        holds_secrets,
     };
     let manager = ctx.state.terminals.clone();
     let info = on_manager(move || manager.create(spec)).await?;
     Ok(terminal_of(info))
+}
+
+/// Only the owner or a host-admin device may create a terminal with vault secrets (decision 0232); agent runs hold
+/// host-admin in `Principal::holds` for other calls (decision 0191) and are refused here.
+fn authorize_secrets_terminal(principal: &Principal) -> Result<(), ErrorBody> {
+    if let Some(run) = principal.run() {
+        return Err(ErrorBody::new(
+            codes::PERMISSION_DENIED,
+            format!(
+                "agent run {} may not open a terminal with vault secrets; only the owner or a host-admin device may",
+                run.session
+            ),
+        ));
+    }
+    authorize(principal, Permission::HostAdmin)
+}
+
+async fn build_terminal_env(
+    ctx: &RequestCtx,
+    project_id: &str,
+    caller_env: BTreeMap<String, String>,
+    include_secrets: bool,
+) -> Result<(BTreeMap<String, EnvValue>, bool), ErrorBody> {
+    if !include_secrets {
+        let env = caller_env
+            .into_iter()
+            .map(|(name, value)| (name, EnvValue::new(value)))
+            .collect();
+        return Ok((env, false));
+    }
+    if let Some(name) = caller_env.keys().find(|name| is_dangerous_env_name(name)) {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            format!(
+                "environment variable `{name}` cannot be set when creating a terminal with vault secrets"
+            ),
+        ));
+    }
+    let vault_vars = read_vault_environment(ctx, project_id.to_owned()).await?;
+    if let Some((name, _)) = vault_vars
+        .iter()
+        .find(|(name, _)| is_reserved_vault_name(name))
+    {
+        return Err(refusal(VaultError::ReservedName { name: name.clone() }));
+    }
+    let holds_secrets = !vault_vars.is_empty();
+    let mut env = BTreeMap::new();
+    for (name, value) in vault_vars {
+        insert_env(&mut env, name, EnvValue::new(value.expose().to_owned()));
+    }
+    for (name, value) in caller_env {
+        insert_env(&mut env, name, EnvValue::new(value));
+    }
+    Ok((env, holds_secrets))
+}
+
+async fn read_vault_environment(
+    ctx: &RequestCtx,
+    project_id: String,
+) -> Result<Vec<(String, SecretValue)>, ErrorBody> {
+    let vault = Arc::clone(&ctx.state.vault);
+    let work = ctx.state.activity.enter();
+    match tokio::task::spawn_blocking(move || {
+        let _work = work;
+        vault.environment_for(&project_id)
+    })
+    .await
+    {
+        Ok(Ok(variables)) => Ok(variables),
+        Ok(Err(error)) => Err(refusal(error)),
+        Err(error) => Err(ErrorBody::new(
+            codes::INTERNAL,
+            format!("the vault task failed: {error}"),
+        )),
+    }
+}
+
+fn is_reserved_vault_name(name: &str) -> bool {
+    name.to_ascii_uppercase().starts_with("MASSORCA_") || is_dangerous_env_name(name)
+}
+
+fn insert_env(env: &mut BTreeMap<String, EnvValue>, name: String, value: EnvValue) {
+    env.retain(|existing, _| !env_names_match(existing, &name));
+    env.insert(name, value);
+}
+
+fn env_names_match(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
 }
 
 async fn list(ctx: RequestCtx, params: TerminalListParams) -> Result<TerminalList, ErrorBody> {
@@ -482,9 +587,39 @@ mod tests {
 
     use massorca_protocol::methods::terminals::MAX_WAIT_MS;
 
-    use super::{terminal_scope, wait_timeout};
-    use crate::permission::Principal;
+    use super::{authorize_secrets_terminal, is_reserved_vault_name, terminal_scope, wait_timeout};
     use crate::permission::tests::{contained_run_principal, run_principal};
+    use crate::permission::{Principal, Scopes};
+
+    #[test]
+    fn only_the_owner_and_host_admin_devices_may_create_a_secrets_terminal() {
+        use std::sync::Arc;
+
+        assert!(authorize_secrets_terminal(&Principal::Owner).is_ok());
+        let admin = Principal::Device {
+            id: Arc::from("admin-dev"),
+            scopes: Scopes::ADMIN,
+        };
+        assert!(authorize_secrets_terminal(&admin).is_ok());
+
+        let standard = Principal::Device {
+            id: Arc::from("phone"),
+            scopes: Scopes::STANDARD,
+        };
+        assert_eq!(
+            authorize_secrets_terminal(&standard).unwrap_err().code,
+            massorca_protocol::codes::PERMISSION_DENIED
+        );
+        assert_eq!(
+            authorize_secrets_terminal(&run_principal())
+                .unwrap_err()
+                .code,
+            massorca_protocol::codes::PERMISSION_DENIED
+        );
+        assert!(is_reserved_vault_name("MASSORCA_HOME"));
+        assert!(is_reserved_vault_name("LD_PRELOAD"));
+        assert!(!is_reserved_vault_name("DEMO_VAR"));
+    }
 
     #[test]
     fn a_run_opens_terminals_only_in_its_scope() {
