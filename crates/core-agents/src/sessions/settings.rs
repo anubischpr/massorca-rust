@@ -4,12 +4,13 @@ use std::path::PathBuf;
 
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
-    KindSettings, KindSettingsCleared, KindSettingsSetParams,
+    KindLaunchField, KindSettings, KindSettingsCleared, KindSettingsSetParams,
 };
 
 use super::{AgentError, Agents};
 use crate::kind::{KindDecl, valid_id};
-use crate::kind_settings::{KindSettingsStore, SettingsError, StandingSettings};
+use crate::kind_settings::{KindSettingsStore, SettingsError, StandingSettings, listed_option_ids};
+use crate::model_catalog::ListingKey;
 use crate::provided_env::{PROVIDER_TIMEOUT, ProviderError};
 use crate::resolve::{resolve, resolve_first};
 
@@ -61,10 +62,61 @@ impl Agents {
     /// `agent.kind_not_found` for an id no kind can have; `agent.secrets_unavailable` when the vault cannot read them.
     pub fn kind_settings(&self, kind: &str) -> Result<KindSettings, AgentError> {
         checked_id(kind)?;
-        let Some(store) = &self.inner.config.kind_settings else {
-            return Ok(StandingSettings::default().view(kind));
+        let view = match &self.inner.config.kind_settings {
+            Some(store) => store.load(kind)?.view(kind),
+            None => StandingSettings::default().view(kind),
         };
-        Ok(store.load(kind)?.view(kind))
+        Ok(self.with_launch_fields(kind, view))
+    }
+
+    /// `view` with the launch fields the kind declares (decision 0211), so a reader can show them.
+    fn with_launch_fields(&self, kind: &str, mut view: KindSettings) -> KindSettings {
+        view.launch_fields = self
+            .declared_kind(kind)
+            .ok()
+            .and_then(|decl| decl.launch_settings)
+            .map(|launch| {
+                launch
+                    .fields
+                    .into_iter()
+                    .map(|field| KindLaunchField {
+                        id: field.id,
+                        label: field.label,
+                        help: field.help,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        view
+    }
+
+    /// Refuses a launch option whose value is not a model id the kind declares or its last listing gives (decision 0211).
+    /// The listing is the usual home's; a kind never listed takes no model option yet.
+    fn check_launch_models(
+        &self,
+        decl: &KindDecl,
+        options: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), AgentError> {
+        if options.is_empty() {
+            return Ok(());
+        }
+        let key = ListingKey {
+            kind: decl.id.clone(),
+            account: None,
+        };
+        let rows = self.model_cache().last_listing(&key).unwrap_or_default();
+        let ids = listed_option_ids(decl, &rows);
+        for (field, value) in options {
+            if !ids.contains(value) {
+                return Err(AgentError::new(
+                    codes::REQUEST_INVALID_PARAMS,
+                    format!(
+                        "{field} takes a model the kind lists: list the kind's models, then pick one of them"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// `agent.settings.set`: changes a declared kind's standing settings, and returns them as a reader sees them.
@@ -79,6 +131,7 @@ impl Agents {
     ) -> Result<KindSettings, AgentError> {
         checked_id(&change.kind)?;
         let decl = self.declared_kind(&change.kind)?;
+        self.check_launch_models(&decl, &change.options)?;
         let store = self.settings_store()?;
         let settings = store.update::<AgentError>(&change.kind, |settings| {
             settings.apply(change, &decl)?;
@@ -92,7 +145,7 @@ impl Agents {
             }
             Ok(())
         })?;
-        Ok(settings.view(&change.kind))
+        Ok(self.with_launch_fields(&change.kind, settings.view(&change.kind)))
     }
 
     /// `agent.settings.clear`: removes `kind`'s standing settings, declared or not.
@@ -193,6 +246,8 @@ mod tests {
                 args: Some(vec!["--verbose".to_owned()]),
                 env: BTreeMap::from([("API_TOKEN".to_owned(), SECRET.to_owned())]),
                 remove_env: Vec::new(),
+                options: BTreeMap::new(),
+                remove_options: Vec::new(),
             })
             .unwrap();
         assert_eq!(set.program.as_deref(), Some(this_binary().as_str()));

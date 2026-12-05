@@ -61,9 +61,76 @@ fn archive_pin_and_the_archived_listing_option_are_absent_until_set() {
         &workspaces::WorkspaceListParams {
             project: None,
             include_archived: true,
+            parent: None,
         },
         &json!({ "include_archived": true }),
     );
+}
+
+#[test]
+fn workspace_parent_and_the_parent_filter_are_absent_until_set() {
+    let plain = serde_json::to_value(sample_workspace()).expect("serializes");
+    assert!(plain.get("parent").is_none());
+
+    let child = workspaces::Workspace {
+        parent: Some(workspaces::WorkspaceParent {
+            id: "w-0".to_owned(),
+            origin: workspaces::LinkOrigin::Manual,
+        }),
+        ..sample_workspace()
+    };
+    let mut expected = sample_workspace_json();
+    expected["parent"] = json!({ "id": "w-0", "origin": "manual" });
+    assert_wire(&child, &expected);
+
+    assert_wire(
+        &workspaces::WorkspaceListParams {
+            project: None,
+            include_archived: false,
+            parent: Some("w-0".to_owned()),
+        },
+        &json!({ "parent": "w-0" }),
+    );
+}
+
+#[test]
+fn a_parent_origin_from_a_newer_peer_decodes_as_unknown() {
+    let decoded: workspaces::WorkspaceParent =
+        serde_json::from_value(json!({ "id": "w-0", "origin": "from_a_newer_peer" }))
+            .expect("decodes");
+    assert_eq!(decoded.origin, workspaces::LinkOrigin::Unknown);
+    assert_wire(
+        &workspaces::LinkOrigin::Orchestration,
+        &json!("orchestration"),
+    );
+    assert_wire(&workspaces::LinkOrigin::Cli, &json!("cli"));
+}
+
+#[test]
+fn workspace_set_parent_params_name_a_parent_or_clear_it() {
+    assert_wire(
+        &workspaces::WorkspaceSetParentParams {
+            workspace: "child".to_owned(),
+            parent: Some("parent".to_owned()),
+            no_parent: false,
+        },
+        &json!({ "workspace": "child", "parent": "parent" }),
+    );
+    assert_wire(
+        &workspaces::WorkspaceSetParentParams {
+            workspace: "child".to_owned(),
+            parent: None,
+            no_parent: true,
+        },
+        &json!({ "workspace": "child", "no_parent": true }),
+    );
+}
+
+#[test]
+fn workspace_list_from_an_older_client_has_no_parent_filter() {
+    let params: workspaces::WorkspaceListParams =
+        serde_json::from_value(json!({ "project": "app" })).expect("decodes");
+    assert_eq!(params.parent, None);
 }
 
 fn sample_workspace() -> workspaces::Workspace {
@@ -72,6 +139,7 @@ fn sample_workspace() -> workspaces::Workspace {
         in_place: false,
         archived: false,
         pinned: false,
+        parent: None,
         id: "w-1".to_owned(),
         project_id: "p-1".to_owned(),
         kind: workspaces::WorkspaceKind::Worktree,
@@ -87,6 +155,7 @@ fn sample_workspace() -> workspaces::Workspace {
         prunable: None,
         base_refresh: None,
         comment: None,
+        row_name: None,
         setup: None,
         name_generated: false,
     }
@@ -133,6 +202,7 @@ fn method_names_follow_the_contract() {
     assert_eq!(projects::REMOVE, "project.remove");
     assert_eq!(projects::SET_BASE, "project.set_base");
     assert_eq!(projects::INIT_GIT, "project.init_git");
+    assert_eq!(projects::CLONE, "project.clone");
     assert_eq!(capabilities::PROJECT_INIT_GIT, "project-init-git/1");
     assert_eq!(capabilities::PROJECT_ICON_COLOR, "project-icon-color/1");
     assert_eq!(workspaces::CREATE, "workspace.create");
@@ -474,6 +544,7 @@ fn workspace_list_params_project_is_optional() {
         &workspaces::WorkspaceListParams {
             project: None,
             include_archived: false,
+            parent: None,
         },
         &json!({}),
     );
@@ -481,6 +552,7 @@ fn workspace_list_params_project_is_optional() {
         &workspaces::WorkspaceListParams {
             project: Some("app".to_owned()),
             include_archived: false,
+            parent: None,
         },
         &json!({ "project": "app" }),
     );
@@ -532,8 +604,18 @@ fn workspace_update_params_send_only_the_fields_they_change() {
             workspace: "feat-x".to_owned(),
             name: None,
             comment: Some(String::new()),
+            row_name: None,
         },
         &json!({ "workspace": "feat-x", "comment": "" }),
+    );
+    assert_wire(
+        &workspaces::WorkspaceUpdateParams {
+            workspace: "feat-x".to_owned(),
+            name: None,
+            comment: None,
+            row_name: Some("Billing fix".to_owned()),
+        },
+        &json!({ "workspace": "feat-x", "row_name": "Billing fix" }),
     );
 }
 
@@ -551,6 +633,30 @@ fn workspace_carries_its_comment_only_when_one_is_set() {
         serde_json::to_value(&workspace).unwrap()["comment"],
         "waiting on review"
     );
+}
+
+#[test]
+fn workspace_carries_its_row_name_only_when_one_is_set() {
+    let mut workspace = sample_workspace();
+    assert!(
+        serde_json::to_value(&workspace)
+            .unwrap()
+            .get("row_name")
+            .is_none()
+    );
+    workspace.row_name = Some("Billing fix".to_owned());
+    assert_eq!(
+        serde_json::to_value(&workspace).unwrap()["row_name"],
+        "Billing fix"
+    );
+
+    let from_older: workspaces::Workspace =
+        serde_json::from_value(sample_workspace_json()).expect("decodes without row_name");
+    assert_eq!(from_older.row_name, None);
+    let params_from_older: workspaces::WorkspaceUpdateParams =
+        serde_json::from_value(json!({ "workspace": "feat-x", "comment": "note" }))
+            .expect("decodes without row_name");
+    assert_eq!(params_from_older.row_name, None);
 }
 
 #[test]
@@ -1056,4 +1162,27 @@ fn script_trust_shapes_are_optional_on_the_wire_and_unknown_outcomes_decode() {
     .expect("an older reply decodes");
     assert_eq!(old_reply.archive, None);
     assert_eq!(capabilities::SCRIPT_TRUST, "script-trust/1");
+}
+
+#[test]
+fn project_clone_params_carry_the_url_and_destination_and_omit_unset_options() {
+    assert_wire(
+        &projects::ProjectCloneParams {
+            url: "https://git.example.invalid/acme/app.git".to_owned(),
+            path: "/repos/app".to_owned(),
+            name: None,
+            workspaces_root: None,
+            icon: None,
+        },
+        &json!({ "url": "https://git.example.invalid/acme/app.git", "path": "/repos/app" }),
+    );
+    let named: projects::ProjectCloneParams = serde_json::from_value(json!({
+        "url": "/srv/app.git",
+        "path": "/repos/app",
+        "name": "app",
+        "workspaces_root": "/ws"
+    }))
+    .expect("clone params decode");
+    assert_eq!(named.name.as_deref(), Some("app"));
+    assert_eq!(named.workspaces_root.as_deref(), Some("/ws"));
 }

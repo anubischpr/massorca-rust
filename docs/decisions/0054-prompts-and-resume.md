@@ -86,3 +86,32 @@ A kind that uses the mode declares its subcommand in `args` (for Hermes, `chat`,
 
 Not verified against a real Hermes binary. The fake agent accepts `--query=<text>` as its prompt, which
 covers the argument shape and the launch path only. No built-in kind uses the mode yet.
+
+## Amendment 2026-12-03: the conversation of an Antigravity terminal run
+
+Antigravity reports no hook, so its terminal runs never named their conversation, and their sessions could not resume.
+A kind may now declare `session_ref.history`: a JSON-lines file under the user's home, with the keys that hold a
+record's folder, its time in milliseconds and its conversation id. When a terminal run of such a kind ends with no ref,
+the service reads the file (read-only, bounded to its newest 4 MiB, never through a link) and stores the first record of
+the run's folder from the session's creation to the run's end, through the set-once ref write that chat runs use
+(decision 0173). The same read runs at a service start for each run the previous service never saw end (no exit
+recorded): its window ends at that start, and it runs in `mark_stale_on_startup`, before an automatic resume reads the
+sessions. Two different conversations for that folder name none when another session of the kind ran in the folder
+during the same window, whether it is still running or ended inside the window. A read that does not reach back to the
+creation names none; records after the window's end are not read; a malformed line and a conversation id that is not a
+UUID are skipped. The Antigravity kind declares `{home}/.gemini/antigravity-cli/history.jsonl` with the keys
+`workspace`, `timestamp` and `conversationId`, so its terminal runs record the conversation they made and resume with
+`--conversation <id>`. An installed copy of the kind that predates this declaration gets it at the package refresh, which
+runs after the start pass, so a run left live at that one start is not learned. Sessions that ended before this amendment
+keep no ref (no backfill).
+
+## Amendment 2026-12-03: automatic resume after a service restart
+
+When a service starts, a session whose last run the previous service stopped (`service_stopped`) starts again once,
+through the resume `agent resume` uses: the same session id and ref, the mode the run had (a bypass falls back to the
+kind's default, as before), and the model and effort the session keeps (decision 0168). Nothing else starts by itself:
+a session the user stopped, one that exited on its own, an archived or released one, and one whose resume is refused
+stay exited with their reason, and a resume that fails is not tried again at that start. The automatic run gets no
+vault variables, as an automation run does, because no caller is there to grant them; its notes say it was resumed
+after the restart. A kind with a resume form but no `session_ref` cannot record the ref, so its sessions never resume;
+the reason says so. Keeping a terminal run alive across a restart stays out of scope for the first version.

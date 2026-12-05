@@ -29,34 +29,34 @@ struct Survey {
     files: Vec<(PathBuf, PathBuf)>,
 }
 
-/// Copies `source` to `target`, which must not exist. The copy is staged beside `target`, under the name `staging` that the
-/// journal recorded before the copy, and renamed into place.
-pub(super) fn place_copy(
-    source: &Path,
-    target: &Path,
-    staging: &str,
-) -> Result<Option<Identity>, PlacementError> {
-    let parent = target.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).map_err(io_at("cannot create", parent))?;
-    let staging = parent.join(staging);
-    if let Err(error) = copy_tree(source, &staging) {
-        let _ = fs::remove_dir_all(&staging);
+/// Copies `source` to `staged`, a name beside the target that the journal recorded before the copy. Returns the copy's
+/// identity, which the move into place keeps, so the journal can hold it before the move.
+pub(super) fn stage_copy(source: &Path, staged: &Path) -> Result<Option<Identity>, PlacementError> {
+    if let Some(parent) = staged.parent() {
+        fs::create_dir_all(parent).map_err(io_at("cannot create", parent))?;
+    }
+    if let Err(error) = copy_tree(source, staged) {
+        let _ = fs::remove_dir_all(staged);
         return Err(error);
     }
     checkpoint("copy");
+    Ok(identity_of(staged))
+}
+
+/// Moves the staged copy to `target`, which must not exist. A failed move removes the staged copy.
+pub(super) fn move_into_place(staged: &Path, target: &Path) -> Result<(), PlacementError> {
     if fs::symlink_metadata(target).is_ok() {
-        let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_dir_all(staged);
         return Err(PlacementError::Io {
             message: "a folder is already there",
             path: target.to_path_buf(),
             source: io::Error::from(io::ErrorKind::AlreadyExists),
         });
     }
-    fs::rename(&staging, target).map_err(|source| {
-        let _ = fs::remove_dir_all(&staging);
+    fs::rename(staged, target).map_err(|source| {
+        let _ = fs::remove_dir_all(staged);
         io_at("cannot move into place", target)(source)
-    })?;
-    Ok(identity_of(target))
+    })
 }
 
 /// What tells the object at `path` apart from any other: device and inode on Unix; on Windows the creation time, which a

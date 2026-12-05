@@ -5,6 +5,7 @@ use super::MarketplaceFrame;
 use super::catalogue::{item_mark, kind_icon};
 use super::host_pick::host_picker_row;
 use super::item_images;
+use super::launch_settings::launch_section;
 use crate::model::home_start::HOME_START;
 use crate::model::marketplace::{
     AccountActivity, AccountState, AccountView, ItemState, MarketplaceItem, MarketplaceItemId,
@@ -90,7 +91,7 @@ pub(super) fn item_page(
 }
 
 /// A button whose press runs one action on the shell.
-fn shell_button(
+pub(super) fn shell_button(
     shell: &WeakEntity<Shell>,
     id: impl Into<ElementId>,
     label: &'static str,
@@ -438,7 +439,7 @@ fn absent_note(reason: &'static str, cx: &App) -> AnyElement {
 }
 
 /// A refusal that is not about one row, announced as an alert.
-fn alert(message: &str, cx: &App) -> AnyElement {
+pub(super) fn alert(message: &str, cx: &App) -> AnyElement {
     let theme = *cx.theme();
     div()
         .id("marketplace-connection-alert")
@@ -534,6 +535,7 @@ fn settings_section(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &App) 
     let theme = *cx.theme();
     let p = &theme.palette;
     let rows = settings_rows(item);
+    let launch = launch_section(frame, item, cx);
     let mut body = div().flex().flex_col().gap(px(SPACE_2));
     let switch = match (&item.extension, &item.state) {
         (Some(_), ItemState::Installed { enabled, .. }) => Some(*enabled),
@@ -542,7 +544,7 @@ fn settings_section(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &App) 
     if let Some(enabled) = switch {
         body = body.child(enabled_row(frame, item, enabled, cx));
     }
-    if rows.is_empty() && switch.is_none() {
+    if rows.is_empty() && switch.is_none() && launch.is_none() {
         let text = if item.state.is_installed() {
             "This item has no settings."
         } else {
@@ -584,6 +586,9 @@ fn settings_section(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &App) 
                 )
                 .child(Badge::text(NOT_AVAILABLE).tone(BadgeTone::Neutral)),
         );
+    }
+    if let Some(section) = launch {
+        body = body.child(section);
     }
     if let Some((_, text)) = frame.item_error.as_ref().filter(|(id, _)| *id == item.id) {
         body = body.child(alert(text, cx));

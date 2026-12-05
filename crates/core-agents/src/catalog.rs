@@ -10,7 +10,9 @@ use massorca_protocol::methods::agents::{self as wire, AgentKind, KindCredential
 
 use crate::check_retry::CheckRunner;
 use crate::credentials;
-use crate::kind::{EffortDecl, KindDecl, ModelDecl, PermissionModeDecl, StatusMechanism};
+use crate::kind::{
+    EffortDecl, KindDecl, ListingFormat, ModelDecl, PermissionModeDecl, StatusMechanism,
+};
 use crate::packages::{BuiltInPackages, FIRST_PARTY_PREFIX, KindPackages, PackageKind};
 use crate::paths;
 use crate::provided_env::run_env_problems;
@@ -356,10 +358,19 @@ fn fast_view(decl: &KindDecl) -> wire::KindFast {
 /// A declared `model` as `agent.kinds` lists it: its choices, and never its flag.
 fn model_view(model: &ModelDecl) -> wire::KindModel {
     wire::KindModel {
+        listing: model.discover.as_ref().map(|discover| {
+            if discover.format == ListingFormat::PiTable {
+                wire::ModelListing::OnDemand
+            } else {
+                wire::ModelListing::Background
+            }
+        }),
         choices: model
             .choices
             .iter()
             .map(|choice| wire::KindModelChoice {
+                default_effort: None,
+                variants: Vec::new(),
                 id: choice.id.clone(),
                 label: choice.label.clone(),
                 default: choice.default,
@@ -597,7 +608,17 @@ mod tests {
         );
         assert_eq!(antigravity.status.mechanism, StatusMechanism::None);
         assert!(antigravity.credentials.is_none());
-        assert!(!antigravity.resumable(), "its ref is never learned yet");
+        // Its ref is learned from the history file its runs write (decision 0054, amended), so it can resume.
+        assert!(
+            antigravity.resumable(),
+            "its ref comes from its history file"
+        );
+        assert!(
+            antigravity
+                .session_ref
+                .as_ref()
+                .is_some_and(|session_ref| session_ref.history.is_some())
+        );
 
         let gentle = &kinds[3];
         assert_eq!(

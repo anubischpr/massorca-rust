@@ -109,14 +109,25 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 
 async fn list(ctx: RequestCtx, params: TeamRef) -> Result<RoutineList, ErrorBody> {
     let host = HostZone::read();
-    blocking(&ctx, move |store, _agents| {
-        let team = selectors::team(store, &params.team)?;
-        let rows = store.list_routines(&team.id).map_err(store_error)?;
-        Ok(RoutineList {
-            routines: rows.iter().map(|row| routine_view(row, &host)).collect(),
-        })
+    blocking(&ctx, move |store, agents| {
+        list_routines(store, agents, &params, &host)
     })
     .await
+}
+
+/// `team.routine_list` for the caller of `agents`: a run reads only a team with a place in its scope (decision 0191,
+/// G-d).
+pub(super) fn list_routines(
+    store: &Store,
+    agents: &Agents,
+    params: &TeamRef,
+    host: &HostZone,
+) -> Result<RoutineList, ErrorBody> {
+    let team = super::run_lists::visible_team(store, agents, teams::ROUTINE_LIST, &params.team)?;
+    let rows = store.list_routines(&team.id).map_err(store_error)?;
+    Ok(RoutineList {
+        routines: rows.iter().map(|row| routine_view(row, host)).collect(),
+    })
 }
 
 async fn add(ctx: RequestCtx, params: RoutineAddParams) -> Result<Routine, ErrorBody> {
@@ -174,18 +185,28 @@ async fn resume(ctx: RequestCtx, params: RoutineRef) -> Result<Routine, ErrorBod
 }
 
 async fn runs(ctx: RequestCtx, params: RoutineRunsParams) -> Result<RoutineRunList, ErrorBody> {
-    blocking(&ctx, move |store, _agents| {
-        let team = selectors::team(store, &params.team)?;
-        let routine = selectors::routine(store, &team, &params.routine)?;
-        let limit = params.limit.unwrap_or(DEFAULT_RUN_LIMIT).min(MAX_RUN_LIMIT);
-        let rows = store
-            .list_routine_runs(&routine.id, limit)
-            .map_err(store_error)?;
-        Ok(RoutineRunList {
-            runs: rows.iter().map(run_view).collect(),
-        })
+    blocking(&ctx, move |store, agents| {
+        list_routine_runs(store, agents, &params)
     })
     .await
+}
+
+/// `team.routine_runs` for the caller of `agents`: a run reads only a team with a place in its scope (decision 0191,
+/// G-d).
+pub(super) fn list_routine_runs(
+    store: &Store,
+    agents: &Agents,
+    params: &RoutineRunsParams,
+) -> Result<RoutineRunList, ErrorBody> {
+    let team = super::run_lists::visible_team(store, agents, teams::ROUTINE_RUNS, &params.team)?;
+    let routine = selectors::routine(store, &team, &params.routine)?;
+    let limit = params.limit.unwrap_or(DEFAULT_RUN_LIMIT).min(MAX_RUN_LIMIT);
+    let rows = store
+        .list_routine_runs(&routine.id, limit)
+        .map_err(store_error)?;
+    Ok(RoutineRunList {
+        runs: rows.iter().map(run_view).collect(),
+    })
 }
 
 /// `team.routine_run`: one run now. It does not move the schedule.

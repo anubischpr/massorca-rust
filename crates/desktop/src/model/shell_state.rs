@@ -952,6 +952,7 @@ mod tests {
                 word: "Connected",
                 tone: HostTone::Connected,
                 detail: Some("vps-server 0.1.0".to_owned()),
+                git: None,
             },
         )]);
         let SidebarContent::Workspaces { tree, .. } = model.sidebar() else {
@@ -988,6 +989,7 @@ mod tests {
                 word: "Connected",
                 tone: HostTone::Connected,
                 detail: None,
+                git: None,
             },
         )]);
         model.set_remote_sessions(remote_sessions(&store));

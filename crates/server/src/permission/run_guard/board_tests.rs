@@ -120,9 +120,14 @@ fn read(
     method: &str,
     params: Value,
 ) -> Result<(), ErrorBody> {
-    guard_with(principal, method, Permission::Read, &params, |place| {
-        board_located(store, place)
-    })
+    guard_with_member(
+        principal,
+        method,
+        Permission::Read,
+        &params,
+        |place| board_located(store, place),
+        |place| own_team_place(store, principal, place),
+    )
 }
 
 /// `task.show` of a task that never started reads where its team runs it: its linked project, else its team's folder.
@@ -211,5 +216,100 @@ fn a_run_lists_a_team_projects_tasks_where_that_project_runs() {
             serde_json::json!({ "team": "b" })
         )
         .is_ok()
+    );
+}
+
+/// S1: a coordinator in team a's folder, itself the session of a task of team a, reads team a's task and project linked
+/// to proj-1 (outside its scope) through every Board read; team b's task and project in that same proj-1 stay refused,
+/// and a run in the same folder that is no task's session keeps place-only reads.
+#[test]
+fn a_coordinator_reads_its_own_teams_board_wherever_it_runs_and_no_other_teams() {
+    let store = board();
+    store
+        .insert_team_project(&TeamProjectRow {
+            id: "near".to_owned(),
+            team_id: "b".to_owned(),
+            name: "near-name".to_owned(),
+            goal: String::new(),
+            brief: String::new(),
+            created_at: now_ms(),
+            source_project_id: Some("proj-1".to_owned()),
+            code_source: None,
+        })
+        .unwrap();
+    let own = TaskRow {
+        id: new_id(),
+        team_id: "a".to_owned(),
+        project_id: None,
+        bot_id: None,
+        title: "lead".to_owned(),
+        body: String::new(),
+        origin: TaskOrigin::Cli,
+        session_id: Some("lead".to_owned()),
+        outcome: None,
+        error: None,
+        error_code: None,
+        workspace_id: None,
+        branch: None,
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    };
+    store.insert_task(&own).unwrap();
+    let in_project = unstarted(&store, "a", Some("mine"));
+    let other_team = unstarted(&store, "b", Some("near"));
+    let coordinator = folder_run();
+    let stranger = Principal::Run(Arc::new(RunIdentity {
+        session: "stranger".to_owned(),
+        workspace: "folder-a".to_owned(),
+        project: "bot-teams".to_owned(),
+        workspace_only: true,
+    }));
+    let show = |principal: &Principal, task: &str| {
+        read(
+            &store,
+            principal,
+            "task.show",
+            serde_json::json!({ "task": task }),
+        )
+    };
+    let by_project = |principal: &Principal, method: &str, team: &str, project: &str| {
+        read(
+            &store,
+            principal,
+            method,
+            serde_json::json!({ "team": team, "project": project }),
+        )
+    };
+
+    assert!(show(&coordinator, &in_project).is_ok());
+    for method in ["task.list", "team.board", "team.project_show"] {
+        assert!(
+            by_project(&coordinator, method, "a", "mine").is_ok(),
+            "{method}"
+        );
+        assert!(
+            by_project(&coordinator, method, "team-a", "mine-name").is_ok(),
+            "{method}"
+        );
+        assert_eq!(
+            by_project(&coordinator, method, "b", "near")
+                .unwrap_err()
+                .code,
+            codes::PERMISSION_RUN_SCOPE,
+            "{method}"
+        );
+        assert_eq!(
+            by_project(&stranger, method, "a", "mine").unwrap_err().code,
+            codes::PERMISSION_RUN_SCOPE,
+            "{method}"
+        );
+    }
+    assert_eq!(
+        show(&coordinator, &other_team).unwrap_err().code,
+        codes::PERMISSION_RUN_SCOPE
+    );
+    assert_eq!(
+        show(&stranger, &in_project).unwrap_err().code,
+        codes::PERMISSION_RUN_SCOPE
     );
 }

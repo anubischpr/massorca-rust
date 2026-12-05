@@ -154,6 +154,7 @@ fn main() -> ExitCode {
         Some("gentle-shell") => return gentle_shell(),
         Some("app-server") => return codex_app_server(),
         Some("models") => return models(),
+        Some("--list-models") => return pi_models(),
         // Print mode is the title one-shot (it asks for text output), a chat run (it asks for partial messages) or the
         // model listing (decision 0166).
         Some("-p") if prints_text() => return oneshot(),
@@ -251,7 +252,8 @@ impl Arguments {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--session-id" if words.is_empty() => parsed.session_id = args.next(),
-                "--resume" if words.is_empty() => parsed.resume = args.next(),
+                // Antigravity resumes a conversation with `--conversation <ID>` (alias -r), as the vendor CLI spells it.
+                "--resume" | "--conversation" if words.is_empty() => parsed.resume = args.next(),
                 "--fork" if words.is_empty() => parsed.fork = args.next(),
                 // The `flag` prompt mode of a test kind (0054): the next argument is the whole prompt.
                 "--prompt" if words.is_empty() => query = args.next(),
@@ -345,6 +347,10 @@ impl Agent {
         }
         if arguments.settings.as_deref().is_some_and(fast_mode_on) {
             say("fast mode on");
+        }
+        // The launch settings the start passed, as the vendor received them (decision 0211).
+        if let Some(text) = &arguments.settings {
+            say(&format!("settings {text}"));
         }
         if let Some(text) = &arguments.instructions {
             say(if text.contains(DELEGATE_COMMAND) {
@@ -711,6 +717,33 @@ fn models() -> ExitCode {
         None => {
             let _ = writeln!(out, "nothing a listing can read");
         }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Set to a file, each `--list-models` run appends a line to it, so a test can count the runs (decision 0166, amendment).
+const PI_RUNS_ENV: &str = "FAKE_AGENT_PI_RUNS";
+/// Set to a file, `--list-models` prints the file's text: the preamble and the table a Gentle Shell CLI prints.
+const PI_OUTPUT_ENV: &str = "FAKE_AGENT_PI_OUTPUT";
+/// Set to any value, `--list-models` exits 1 after its output: a setup that failed.
+const PI_EXIT_FAIL_ENV: &str = "FAKE_AGENT_PI_EXIT_FAIL";
+/// Set to a number of milliseconds, `--list-models` waits that long before it prints, as a run that provisions first does.
+const PI_DELAY_ENV: &str = "FAKE_AGENT_PI_DELAY_MS";
+
+/// `--list-models`: prints the output file's text and counts the run (decision 0166, amendment).
+fn pi_models() -> ExitCode {
+    append_to(PI_RUNS_ENV, "run");
+    if let Some(millis) = env::var(PI_DELAY_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        thread::sleep(Duration::from_millis(millis));
+    }
+    if let Some(text) = env::var_os(PI_OUTPUT_ENV).and_then(|path| fs::read_to_string(path).ok()) {
+        let _ = io::stdout().lock().write_all(text.as_bytes());
+    }
+    if env::var_os(PI_EXIT_FAIL_ENV).is_some() {
+        return ExitCode::from(1);
     }
     ExitCode::SUCCESS
 }

@@ -23,7 +23,7 @@ use massorca_desktop::service::{ConnectionState, ServiceHandle};
 use massorca_desktop::shell::{self, Shell};
 use massorca_desktop::store::ClientDataSource;
 use massorca_protocol::methods::usage::{
-    AccountUsage, ExtraUsage, UsageList, UsageState, UsageWindow, WindowKind,
+    AccountUsage, ExtraUsage, HOST_ACCOUNT, UsageList, UsageState, UsageWindow, WindowKind,
 };
 use massorca_protocol::methods::workspaces::Workspace;
 use massorca_ui::{Appearance, Assets, Theme};
@@ -127,6 +127,12 @@ enum FixtureState {
     Extra,
     TokenOnly,
     AllTokenOnly,
+    RefreshingKept,
+    RefreshingDropped,
+    UpdateRequired,
+    HostRow,
+    KeyRefused,
+    MonthlyPerModel,
 }
 
 impl Data {
@@ -540,6 +546,53 @@ fn fixture_account(state: FixtureState) -> AccountUsage {
                 weekly(41.0, 3 * DAY_MS),
             ];
         }
+        FixtureState::RefreshingKept => {
+            account.state = UsageState::Refreshing;
+            account.windows = vec![
+                session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
+                weekly(41.0, 3 * DAY_MS),
+            ];
+            account.windows_read_at_ms = Some(FIXTURE_NOW_MS - 12 * MINUTE_MS);
+        }
+        FixtureState::RefreshingDropped => {
+            account.state = UsageState::Refreshing;
+            account.windows_read_at_ms = None;
+        }
+        FixtureState::UpdateRequired => {
+            account.kind = "antigravity".into();
+            account.account = HOST_ACCOUNT.into();
+            account.state = UsageState::UpdateRequired;
+            account.windows_read_at_ms = None;
+        }
+        FixtureState::HostRow => {
+            account.kind = "gentle-shell".into();
+            account.account = HOST_ACCOUNT.into();
+            account.windows = vec![
+                named_monthly("GLM-4.6", 82.0, 9 * DAY_MS),
+                named_monthly("GPT-5", 40.0, 9 * DAY_MS),
+            ];
+        }
+        FixtureState::KeyRefused => {
+            account.kind = "gentle-shell".into();
+            account.account = HOST_ACCOUNT.into();
+            account.label = "Gentle Shell".into();
+            account.state = UsageState::KeyRefused;
+        }
+        FixtureState::MonthlyPerModel => {
+            account.kind = "gentle-shell".into();
+            account.account = HOST_ACCOUNT.into();
+            account.label = "Gentle Shell".into();
+            // Resets Dec 1, 2027 12:00 UTC, so the popover reads "Resets Dec 1" and the ring "resets December 1" (A116).
+            let reset = 320 * DAY_MS + 4 * HOUR_MS;
+            account.windows = vec![
+                named_monthly("GLM-4.6", 82.0, reset),
+                named_monthly("Kimi K2", 36.0, reset),
+                named_monthly("Qwen3 Coder", 19.0, reset),
+                named_monthly("DeepSeek V3.2", 7.0, reset),
+                named_monthly("Mistral Large", 3.0, reset),
+                named_monthly("Gemma 3", 1.0, reset),
+            ];
+        }
         FixtureState::Unavailable => account.state = UsageState::Unknown,
         FixtureState::NotReported => {
             account.state = UsageState::NoData;
@@ -608,6 +661,16 @@ fn named_weekly(name: &str, percent: f64, resets_in_ms: i64) -> UsageWindow {
     UsageWindow {
         name: Some(name.to_owned()),
         ..weekly(percent, resets_in_ms)
+    }
+}
+
+/// A monthly window of one model, such as "GLM-4.6": the gateway's allowance per model (A116).
+fn named_monthly(name: &str, percent: f64, resets_in_ms: i64) -> UsageWindow {
+    UsageWindow {
+        name: Some(name.to_owned()),
+        used_percent: Some(percent),
+        resets_at_ms: Some(FIXTURE_NOW_MS + resets_in_ms),
+        ..UsageWindow::new(WindowKind::Monthly)
     }
 }
 
@@ -749,6 +812,42 @@ const USAGE_FIXTURE_SHOTS: &[Shot] = &[
         name: "usage-popover-all-token-only",
         width: WIDTH,
         data: Data::UsageFixture(FixtureState::AllTokenOnly),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-refreshing-kept",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::RefreshingKept),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-refreshing-dropped",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::RefreshingDropped),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-update-required",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::UpdateRequired),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-host-row",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::HostRow),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-key-refused",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::KeyRefused),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-monthly-per-model",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::MonthlyPerModel),
         reach: usage_popover,
     },
     Shot {

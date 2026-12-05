@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use predicates::str::contains;
 use serde_json::{Value, json};
 
-/// Declares kind `fake`: the fake agent binary, reporting through `massorca agent hook` (`env-command`).
-fn declare_fake(sandbox: &Sandbox) {
-    let kind = json!({
+/// The declaration of kind `fake`: the fake agent binary, reporting through `massorca agent hook` (`env-command`).
+fn fake_kind() -> Value {
+    json!({
         "id": "fake",
         "name": "Fake agent",
         "program": [env!("CARGO_BIN_EXE_massorca-fake-agent")],
@@ -25,8 +25,12 @@ fn declare_fake(sandbox: &Sandbox) {
             "result_field": "result"
         },
         "credentials": { "home_env": "FAKE_AGENT_HOME", "files": ["token.json"] }
-    });
-    write_kind(sandbox, "fake.json", &kind);
+    })
+}
+
+/// Declares kind `fake` (see [`fake_kind`]).
+fn declare_fake(sandbox: &Sandbox) {
+    write_kind(sandbox, "fake.json", &fake_kind());
 }
 
 fn write_kind(sandbox: &Sandbox, file: &str, kind: &Value) {
@@ -223,7 +227,11 @@ fn kinds_that_cannot_start_are_refused() {
 #[test]
 fn a_service_restart_leaves_the_session_exited_by_the_service_stopping() {
     let sandbox = Sandbox::new();
-    declare_fake(&sandbox);
+    // Without a resume form the session cannot start again at the restart; one that can is resumed at that start
+    // instead (agent_auto_resume.rs), which would leave the exit this test reads.
+    let mut kind = fake_kind();
+    kind.as_object_mut().expect("an object").remove("resume");
+    write_kind(&sandbox, "fake.json", &kind);
     folder_workspace(&sandbox);
     let started = sandbox.json_ok(
         "default",

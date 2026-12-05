@@ -2,6 +2,7 @@
 
 mod agent_chat;
 mod agent_redaction;
+mod agent_restart;
 pub(crate) mod agent_settings;
 mod agents;
 mod automations;
@@ -48,6 +49,7 @@ mod workspace_setup;
 mod workspace_startup_agent;
 mod workspaces;
 
+pub(crate) use agent_restart::resume_after_restart;
 pub(crate) use automations::follow_automations;
 pub(crate) use config::{default_workspace_root, stored_terminal_theme};
 pub(crate) use hosted_review::follow_review_refresh;

@@ -2,6 +2,7 @@
 //! while the call is in flight, and what it says about the session's state. A scripted handle stands in for the
 //! service, and each test answers its calls by hand.
 
+use super::service_tests::connected;
 use super::*;
 use crate::model::agent_queue::row_id;
 use crate::model::marketplace::UnavailableMarketplace;
@@ -9,6 +10,7 @@ use crate::model::teams::{TeamsSource, UnavailableTeams};
 use crate::service::fixtures::{agent, agent_kind, project, queued, workspace};
 use crate::service::{
     Command, ConnectionState, QueueCommand, Refusal, Script, ServiceHandle, StoreUpdate,
+    TerminalCommand, TerminalStreamItem,
 };
 use crate::store::ServiceStore;
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
@@ -16,16 +18,16 @@ use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
     Activity, ActivityState, AgentKind, AgentModeSet, AgentPromptParams, AgentQueueList,
     AgentSession, AgentSetModeParams, AgentStartParams, ModeSource, PackageState, PromptReceipt,
-    QUEUE_REASON_PAUSED_STOPPED, QueuedPrompt, ReceiptKind,
+    QUEUE_REASON_PAUSED_STOPPED, QueuedPrompt, ReceiptKind, ResumeState,
 };
-use massorca_protocol::methods::terminals::TerminalState;
+use massorca_protocol::methods::terminals::{ExitReason, TerminalExit, TerminalState};
 use massorca_ui::components::composer::Composer;
 use massorca_ui::components::composer::ComposerEvent;
 use massorca_ui::components::queued_message::{QueuedMessages, QueuedMessagesEvent};
 use massorca_ui::components::select::{SelectEvent, SelectView};
 use massorca_ui::components::terminal_surface::feed::FeedEvent;
 use massorca_ui::{Appearance, Theme};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
 /// A shell on a connected scripted service, with project p1 and workspace w1, these kinds and sessions, and s1 open.
@@ -64,6 +66,7 @@ pub(super) fn queue_rig(
     setup(cx);
     let (updates, rx) = unbounded_channel();
     let (handle, script) = ServiceHandle::scripted();
+    script.set_connection(connected());
     let (shell, cx) = cx.add_window_view(|window, cx| {
         let store = cx.new(|cx| ServiceStore::following(rx, cx));
         Shell::with_store(
@@ -166,12 +169,12 @@ fn type_and_queue(rig: &Rig, cx: &mut VisualTestContext, text: &str) {
 
 /// The ended session's bar as the shell offers it: its reason, whether Resume is offered, whether Start a new session
 /// here is offered.
-fn ended_of(rig: &Rig, cx: &mut VisualTestContext) -> Option<(&'static str, bool, bool)> {
+fn ended_of(rig: &Rig, cx: &mut VisualTestContext) -> Option<(String, bool, bool)> {
     rig.shell.update(cx, |shell, cx| {
         shell
             .session_frame(cx)
             .and_then(|frame| frame.ended)
-            .map(|ended| (ended.reason, ended.resume, ended.start_new))
+            .map(|ended| (ended.reason.to_owned(), ended.resume, ended.start_new))
     })
 }
 
@@ -351,7 +354,7 @@ fn an_ended_resumable_session_offers_resume_and_sends_agent_resume(cx: &mut Test
     );
     assert_eq!(
         ended_of(&rig, cx),
-        Some(("This session has ended.", true, false)),
+        Some(("This session has ended.".to_owned(), true, false)),
         "the ended terminal offers Resume and nothing else"
     );
     click(cx, "button:session-resume");
@@ -462,7 +465,11 @@ fn an_ended_session_that_cannot_resume_says_so_and_offers_a_new_start_only(
     let (rig, cx) = session_rig(cx, vec![kind(false)], vec![s1(true, None)]);
     assert_eq!(
         ended_of(&rig, cx),
-        Some(("This session has ended and cannot be resumed.", false, true))
+        Some((
+            "This session has ended and cannot be resumed.".to_owned(),
+            false,
+            true
+        ))
     );
     assert!(cx.debug_bounds("button:session-resume").is_none());
     assert!(cx.debug_bounds("button:session-start-new").is_some());
@@ -494,6 +501,175 @@ fn after_a_resume_the_session_view_attaches_the_terminal_of_the_new_run(cx: &mut
             .read_with(cx, |shell, _| shell.terminal_views.contains_key("t2")),
         "the canvas follows the session to its new terminal"
     );
+}
+
+/// The reply that answers a `terminal.attach` the view sent.
+type AttachReply = oneshot::Sender<Result<UnboundedReceiver<TerminalStreamItem>, Refusal>>;
+
+/// The next `terminal.attach` the view sends for `terminal`, with its reply; other attaches are passed over.
+fn attach_for(script: &mut Script, terminal: &str) -> Option<AttachReply> {
+    while let Some(command) = script.next() {
+        if let Command::Terminal(TerminalCommand::Attach { params, reply }) = command
+            && params.terminal == terminal
+        {
+            return Some(reply);
+        }
+    }
+    None
+}
+
+/// Refuses the view's attach of `terminal`, as the service refuses a terminal it no longer has.
+fn refuse_attach(script: &mut Script, terminal: &str) -> bool {
+    attach_for(script, terminal).is_some_and(|reply| {
+        reply
+            .send(Err(refused(
+                "terminal.not_found",
+                "There is no such terminal.",
+            )))
+            .is_ok()
+    })
+}
+
+/// Session s1 ended because the service restarted, on terminal t1, with `resume` as the service answers it.
+fn stopped_by_service(resume: Option<ResumeState>) -> AgentSession {
+    let mut session = s1(true, Some(ActivityState::Done));
+    session.terminal_id = Some("t1".to_owned());
+    session.execution.exit = Some(TerminalExit {
+        reason: ExitReason::ServiceStopped,
+        ..crate::service::fixtures::base_terminal_exit()
+    });
+    session.resume = resume;
+    session
+}
+
+#[gpui::test]
+fn an_ended_run_whose_terminal_is_gone_shows_its_reason_and_no_banner_or_retry(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = session_rig(
+        cx,
+        vec![kind(true)],
+        vec![stopped_by_service(Some(ResumeState::available()))],
+    );
+    cx.run_until_parked();
+    assert!(
+        refuse_attach(&mut rig.script, "t1"),
+        "the view asks the service for the terminal"
+    );
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("session-attach-failed").is_none(),
+        "an ended run shows no error banner"
+    );
+    assert!(
+        cx.debug_bounds("button:session-retry-attach").is_none(),
+        "and offers no Retry"
+    );
+    assert!(
+        cx.debug_bounds("session-ended").is_some(),
+        "the reason is the ended row"
+    );
+    assert_eq!(
+        ended_of(&rig, cx),
+        Some((
+            "The session ended because MassOrca's service restarted.".to_owned(),
+            true,
+            false
+        ))
+    );
+}
+
+#[gpui::test]
+fn an_ended_run_the_service_stopped_offers_resume_only_when_it_can_resume(cx: &mut TestAppContext) {
+    let (rig, cx) = session_rig(
+        cx,
+        vec![kind(true)],
+        vec![stopped_by_service(Some(ResumeState::available()))],
+    );
+    assert_eq!(
+        ended_of(&rig, cx),
+        Some((
+            "The session ended because MassOrca's service restarted.".to_owned(),
+            true,
+            false
+        ))
+    );
+    assert!(cx.debug_bounds("button:session-resume").is_some());
+    assert!(cx.debug_bounds("button:session-start-new").is_none());
+}
+
+#[gpui::test]
+fn an_ended_run_that_cannot_resume_shows_the_services_reason_and_a_new_start_only(
+    cx: &mut TestAppContext,
+) {
+    let refusal = ResumeState::refused(
+        codes::AGENT_RESUME_UNAVAILABLE,
+        "its agent ref is not known",
+    );
+    let (rig, cx) = session_rig(
+        cx,
+        vec![kind(true)],
+        vec![stopped_by_service(Some(refusal))],
+    );
+    assert_eq!(
+        ended_of(&rig, cx),
+        Some(("its agent ref is not known".to_owned(), false, true))
+    );
+    assert!(cx.debug_bounds("button:session-resume").is_none());
+    assert!(cx.debug_bounds("button:session-start-new").is_some());
+}
+
+#[gpui::test]
+fn a_new_run_of_the_same_session_is_followed_without_a_click(cx: &mut TestAppContext) {
+    let (mut rig, cx) = session_rig(
+        cx,
+        vec![kind(true)],
+        vec![stopped_by_service(Some(ResumeState::available()))],
+    );
+    // The service starts the run again under the same session id, on a terminal of its own.
+    let mut resumed = s1(false, None);
+    resumed.terminal_id = Some("t2".to_owned());
+    rig.updates
+        .send(StoreUpdate::AgentChanged(Box::new(resumed)))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    let attach = attach_for(&mut rig.script, "t2");
+    assert!(
+        attach.is_some(),
+        "the view asks the service for the new run's terminal"
+    );
+    assert!(
+        rig.shell
+            .read_with(cx, |shell, _| shell.terminal_views.contains_key("t2")),
+        "the view attaches the terminal of the new run"
+    );
+    assert!(ended_of(&rig, cx).is_none(), "a live run has no ended row");
+}
+
+#[gpui::test]
+fn a_live_terminal_whose_attach_is_refused_keeps_the_banner_and_its_retry(cx: &mut TestAppContext) {
+    let mut live = s1(false, None);
+    live.terminal_id = Some("t1".to_owned());
+    let (mut rig, cx) = session_rig(cx, vec![kind(true)], vec![live]);
+    cx.run_until_parked();
+    assert!(
+        refuse_attach(&mut rig.script, "t1"),
+        "the view asks the service for the terminal"
+    );
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("session-attach-failed").is_some(),
+        "a live terminal that failed to attach says so"
+    );
+    assert!(
+        cx.debug_bounds("button:session-retry-attach").is_some(),
+        "and offers Retry"
+    );
+    assert!(cx.debug_bounds("session-ended").is_none());
 }
 
 /// s1's queue as the service lists it.
@@ -861,7 +1037,11 @@ fn a_resume_refused_for_a_missing_conversation_says_so_and_offers_a_new_start(
     draw(cx);
     assert_eq!(
         ended_of(&rig, cx),
-        Some(("The saved conversation could not be found.", false, true))
+        Some((
+            "The saved conversation could not be found.".to_owned(),
+            false,
+            true
+        ))
     );
     assert!(
         cx.debug_bounds("session-notice").is_none(),

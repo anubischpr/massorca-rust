@@ -32,7 +32,8 @@ pub(super) struct StoreLock {
 }
 
 /// Runs `run` under the store's lock, after recovering an interrupted write for `caller`. A read passes `create` as false: a
-/// profile without a placement folder has no record or journal to protect, so nothing is created for it.
+/// profile without a placement folder has no record or journal to protect, so nothing is created for it, and a read leaves a
+/// journal of another scope to that scope's next write (see `recover_locked`).
 pub(super) fn with_lock<T>(
     store: &PlacementStore,
     caller: Caller<'_>,
@@ -41,7 +42,7 @@ pub(super) fn with_lock<T>(
 ) -> Result<T, PlacementError> {
     let held = lock(store, create)?;
     if held.is_some() {
-        recover_locked(store, &caller)?;
+        recover_locked(store, &caller, create)?;
     }
     run()
 }

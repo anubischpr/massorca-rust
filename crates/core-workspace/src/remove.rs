@@ -240,6 +240,17 @@ impl Workspaces {
         id: &str,
         waivers: RemovalWaivers,
     ) -> Result<WorkspaceRemoved, DomainError> {
+        Ok(self.finish_remove_releasing(id, waivers)?.0)
+    }
+
+    /// [`Workspaces::finish_remove`], which also returns the ids of the child workspaces whose parent link the removal
+    /// released (decision 0202). The children are read under the mutation lock before the row goes, and the row's
+    /// deletion clears each of their links, so the list is exactly those children.
+    pub fn finish_remove_releasing(
+        &self,
+        id: &str,
+        waivers: RemovalWaivers,
+    ) -> Result<(WorkspaceRemoved, Vec<String>), DomainError> {
         let _guard = self.lock_mutations();
         let row = self.store.get_workspace(id)?.ok_or_else(|| {
             DomainError::new(
@@ -247,10 +258,12 @@ impl Workspaces {
                 format!("no workspace with id {id:?}"),
             )
         })?;
+        let children = self.store.workspace_child_ids(&row.id)?;
         let row = self.mark_removing(row)?;
-        self.settle(&row, |git_acted| {
+        let removed = self.settle(&row, |git_acted| {
             self.remove_marked(&row, waivers, git_acted)
-        })
+        })?;
+        Ok((removed, children))
     }
 
     /// The second half after `mark_removing`: the checks, then git, then the row, then the branch.

@@ -22,6 +22,9 @@ pub const LIMIT_LEFT: f32 = 5.0;
 /// Degrees of arc per percent of usage.
 const DEGREES_PER_PERCENT: f32 = 360.0 / 100.0;
 
+/// The inner ring's radius as a share of the outer one: the Electron rail draws 12 inside 16.
+pub const INNER_RADIUS_SHARE: f32 = 12.0 / 16.0;
+
 /// Length of the loading arc, in degrees.
 const LOADING_SWEEP: f32 = 90.0;
 
@@ -142,6 +145,13 @@ pub enum UsageReading {
     SignedOut,
     /// The reading failed: the last percentage left keeps its arc while the service keeps it (A103), with a danger dot.
     Failed { last: Option<f32> },
+    /// The sign-in is refreshing (A114): the last percentage left keeps its arc in the colour it was read with, with its
+    /// warning or limit dot, and no danger dot. Nothing kept draws the track only.
+    Refreshing { last: Option<f32> },
+    /// The agent is too old to report usage: track only, with no dot. The name says to update the agent (A118).
+    UpdateRequired,
+    /// The gateway refused the API key the host reads with (A116): track only, with no dot.
+    KeyRefused,
 }
 
 /// The accessible name and tooltip (UsageRing.md copy), such as "Claude usage 62 percent,
@@ -173,6 +183,26 @@ pub fn usage_name(
             whole_percent(last)
         ),
         UsageReading::Failed { last: None } => "Usage could not be read".to_owned(),
+        UsageReading::Refreshing { last: Some(last) } => format!(
+            "{agent} usage {} percent left, refreshing sign-in",
+            whole_percent(last)
+        ),
+        UsageReading::Refreshing { last: None } => format!("{agent} refreshing sign-in"),
+        UsageReading::UpdateRequired => format!("{agent} usage: update {agent} to read usage"),
+        UsageReading::KeyRefused => format!("{agent} usage: key refused"),
+    }
+}
+
+/// The name of a Gentle Shell ring, which names the headline model it reads: "Gentle Shell usage, GLM-4.6: 18 percent left,
+/// resets December 1" (A116).
+pub fn gateway_usage_name(agent: &str, model: &str, percent: f32, reset: Option<&str>) -> String {
+    let name = format!(
+        "{agent} usage, {model}: {} percent left",
+        whole_percent(percent)
+    );
+    match reset {
+        Some(reset) => format!("{name}, {reset}"),
+        None => name,
     }
 }
 
@@ -200,9 +230,9 @@ pub fn arc_for(
     spin_start: f32,
 ) -> Option<UsageArc> {
     match reading {
-        UsageReading::Percent(left) | UsageReading::Failed { last: Some(left) } => {
-            percent_arc(left, dimmed, slot, palette)
-        }
+        UsageReading::Percent(left)
+        | UsageReading::Failed { last: Some(left) }
+        | UsageReading::Refreshing { last: Some(left) } => percent_arc(left, dimmed, slot, palette),
         UsageReading::Loading => Some(UsageArc {
             start: spin_start,
             sweep: LOADING_SWEEP,
@@ -212,7 +242,10 @@ pub fn arc_for(
         | UsageReading::TokensOnly
         | UsageReading::Unavailable
         | UsageReading::SignedOut
-        | UsageReading::Failed { last: None } => None,
+        | UsageReading::Failed { last: None }
+        | UsageReading::Refreshing { last: None }
+        | UsageReading::UpdateRequired
+        | UsageReading::KeyRefused => None,
     }
 }
 
@@ -252,17 +285,22 @@ pub fn corner_dot(reading: UsageReading, dimmed: bool) -> Option<CornerDot> {
         return None;
     }
     match reading {
-        UsageReading::Percent(left) => match usage_level(left) {
-            UsageLevel::Normal => None,
-            UsageLevel::Warn => Some(CornerDot::Warn),
-            UsageLevel::Limit => Some(CornerDot::Limit),
-        },
+        UsageReading::Percent(left) | UsageReading::Refreshing { last: Some(left) } => {
+            match usage_level(left) {
+                UsageLevel::Normal => None,
+                UsageLevel::Warn => Some(CornerDot::Warn),
+                UsageLevel::Limit => Some(CornerDot::Limit),
+            }
+        }
         UsageReading::Failed { .. } => Some(CornerDot::Danger),
         UsageReading::Loading
         | UsageReading::NotReported
         | UsageReading::TokensOnly
         | UsageReading::Unavailable
-        | UsageReading::SignedOut => None,
+        | UsageReading::SignedOut
+        | UsageReading::Refreshing { last: None }
+        | UsageReading::UpdateRequired
+        | UsageReading::KeyRefused => None,
     }
 }
 
@@ -275,31 +313,57 @@ fn dot_origin() -> (f32, f32) {
     )
 }
 
-fn paint_ring(window: &mut Window, bounds: Bounds<Pixels>, track: Hsla, arc: Option<UsageArc>) {
-    let (centre, radius) = ring_in(bounds, BORDER_WIDTH_THICK);
-    stroke_polyline(
-        window,
-        &arc_points(centre, radius, 0.0, 360.0),
-        BORDER_WIDTH_THICK,
-        track,
-        true,
-    );
-    if let Some(arc) = arc {
-        let points = arc_points(centre, radius, arc.start, arc.sweep);
-        let colour = Hsla::from(arc.color);
+/// Paints each ring's track and arc, outer first; each ring's radius is its share of the outer one.
+fn paint_ring(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    track: Hsla,
+    rings: &[(f32, Option<UsageArc>)],
+) {
+    let (centre, outer) = ring_in(bounds, BORDER_WIDTH_THICK);
+    for &(share, arc) in rings {
+        let radius = outer * share;
         stroke_polyline(
             window,
-            &points,
+            &arc_points(centre, radius, 0.0, 360.0),
             BORDER_WIDTH_THICK,
-            colour,
-            arc.sweep >= 360.0,
+            track,
+            true,
         );
-        if arc.sweep < 360.0 {
-            for end in [points.first(), points.last()].into_iter().flatten() {
-                round_end(window, *end, colour);
+        if let Some(arc) = arc {
+            let points = arc_points(centre, radius, arc.start, arc.sweep);
+            let colour = Hsla::from(arc.color);
+            stroke_polyline(
+                window,
+                &points,
+                BORDER_WIDTH_THICK,
+                colour,
+                arc.sweep >= 360.0,
+            );
+            if arc.sweep < 360.0 {
+                for end in [points.first(), points.last()].into_iter().flatten() {
+                    round_end(window, *end, colour);
+                }
             }
         }
     }
+}
+
+/// The rings a usage ring draws, outer first, each with its radius as a share of the outer one: the outer arc, then the
+/// inner arc of a double ring, which takes the same colour rule.
+fn ring_layers(
+    reading: UsageReading,
+    dimmed: bool,
+    slot: UsageSlot,
+    palette: &Palette,
+    spin_start: f32,
+    inner_left: Option<f32>,
+) -> Vec<(f32, Option<UsageArc>)> {
+    let mut layers = vec![(1.0, arc_for(reading, dimmed, slot, palette, spin_start))];
+    if let Some(left) = inner_left {
+        layers.push((INNER_RADIUS_SHARE, percent_arc(left, dimmed, slot, palette)));
+    }
+    layers
 }
 
 /// A dot the width of the stroke, centred on an arc's end, so the arc ends round as the artboard draws them.
@@ -312,15 +376,19 @@ fn round_end(window: &mut Window, (x, y): (f32, f32), colour: Hsla) {
     window.paint_quad(fill(at, colour).corner_radii(Corners::all(px(radius))));
 }
 
-/// A 32 px ring around a provider's mark, showing one provider's usage. It is a read-only meter.
+/// A 32 px ring around a provider's mark, showing one provider's usage. It is a read-only meter; a double ring adds an
+/// inner arc for the account's 5-hour window.
 #[derive(Debug, IntoElement)]
 pub struct UsageRing {
     agent: AgentKind,
     reading: UsageReading,
     slot: UsageSlot,
+    inner_left: Option<f32>,
     resets_in: Option<SharedString>,
     host_age: Option<SharedString>,
     tokens: Option<SharedString>,
+    headline_model: Option<SharedString>,
+    headline_reset: Option<SharedString>,
 }
 
 impl UsageRing {
@@ -329,10 +397,19 @@ impl UsageRing {
             agent,
             reading,
             slot: UsageSlot::default(),
+            inner_left: None,
             resets_in: None,
             host_age: None,
             tokens: None,
+            headline_model: None,
+            headline_reset: None,
         }
+    }
+
+    /// Adds the inner arc: the percentage left of the account's 5-hour window, drawn inside the outer arc.
+    pub fn inner(mut self, left: f32) -> Self {
+        self.inner_left = Some(left);
+        self
     }
 
     /// Sets the provider slot that picks the arc colour.
@@ -358,6 +435,17 @@ impl UsageRing {
         self.tokens = Some(tokens.into());
         self
     }
+
+    /// Sets the headline model a Gentle Shell ring reads, and when its window resets (A116).
+    pub fn headline(
+        mut self,
+        model: impl Into<SharedString>,
+        reset: Option<impl Into<SharedString>>,
+    ) -> Self {
+        self.headline_model = Some(model.into());
+        self.headline_reset = reset.map(|reset| reset.into());
+        self
+    }
 }
 
 impl RenderOnce for UsageRing {
@@ -369,19 +457,38 @@ impl RenderOnce for UsageRing {
             window.request_animation_frame();
         }
         let spin_start = if loading { spin_angle_now() } else { 0.0 };
-        let arc = arc_for(self.reading, dimmed, self.slot, &palette, spin_start);
+        let rings = ring_layers(
+            self.reading,
+            dimmed,
+            self.slot,
+            &palette,
+            spin_start,
+            self.inner_left,
+        );
         let track = Hsla::from(palette.usage.ring_track);
-        let name = SharedString::from(match (self.reading, self.tokens.as_deref()) {
-            (UsageReading::TokensOnly, Some(tokens)) => {
-                tokens_only_name(self.agent.label(), tokens)
-            }
-            _ => usage_name(
-                self.agent.label(),
+        let name = SharedString::from(
+            match (
                 self.reading,
-                self.resets_in.as_deref(),
-                self.host_age.as_deref(),
-            ),
-        });
+                self.tokens.as_deref(),
+                self.headline_model.as_deref(),
+            ) {
+                (UsageReading::TokensOnly, Some(tokens), _) => {
+                    tokens_only_name(self.agent.label(), tokens)
+                }
+                (UsageReading::Percent(percent), _, Some(model)) => gateway_usage_name(
+                    self.agent.label(),
+                    model,
+                    percent,
+                    self.headline_reset.as_deref(),
+                ),
+                _ => usage_name(
+                    self.agent.label(),
+                    self.reading,
+                    self.resets_in.as_deref(),
+                    self.host_age.as_deref(),
+                ),
+            },
+        );
         let value = match self.reading {
             UsageReading::Percent(percent) => Some(f64::from(clamp_percent(percent))),
             _ => None,
@@ -402,7 +509,7 @@ impl RenderOnce for UsageRing {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, (), window, _| paint_ring(window, bounds, track, arc),
+                    move |bounds, (), window, _| paint_ring(window, bounds, track, &rings),
                 )
                 .absolute()
                 .size_full(),
@@ -645,6 +752,73 @@ mod tests {
     }
 
     #[test]
+    fn a_double_ring_draws_its_inner_arc_inside_the_outer_arc() {
+        let palette = Palette::DARK;
+        let slot = UsageSlot::default();
+        let layers = ring_layers(
+            UsageReading::Percent(68.0),
+            false,
+            slot,
+            &palette,
+            0.0,
+            Some(79.0),
+        );
+        assert_eq!(layers.len(), 2, "a double ring draws two arcs");
+        assert_close(layers[0].0, 1.0);
+        assert_close(layers[1].0, 0.75);
+        assert_close(layers[0].1.expect("68 percent left").sweep, 244.8);
+        assert_close(layers[1].1.expect("79 percent left").sweep, 284.4);
+    }
+
+    #[test]
+    fn a_single_ring_draws_one_arc_when_there_is_no_inner_window() {
+        let palette = Palette::DARK;
+        let slot = UsageSlot::default();
+        let single = ring_layers(
+            UsageReading::Percent(65.0),
+            false,
+            slot,
+            &palette,
+            0.0,
+            None,
+        );
+        assert_eq!(single.len(), 1, "one window draws one arc");
+        assert_close(single[0].1.expect("65 percent left").sweep, 234.0);
+    }
+
+    #[test]
+    fn the_inner_arc_takes_the_warn_limit_and_dimmed_colours_of_its_own_reading() {
+        let palette = Palette::DARK;
+        let slot = UsageSlot::default();
+        let inner_colour = |outer: f32, inner: f32, dimmed: bool| {
+            ring_layers(
+                UsageReading::Percent(outer),
+                dimmed,
+                slot,
+                &palette,
+                0.0,
+                Some(inner),
+            )[1]
+            .1
+            .expect("an inner reading draws an arc")
+            .color
+        };
+        assert_eq!(inner_colour(90.0, 15.0, false), palette.usage.ring_warn);
+        assert_eq!(inner_colour(90.0, 3.0, false), palette.usage.ring_limit);
+        assert_eq!(inner_colour(90.0, 50.0, false), slot.color(&palette));
+        assert_eq!(inner_colour(90.0, 50.0, true), palette.text.tertiary);
+        let empty = ring_layers(
+            UsageReading::Percent(68.0),
+            false,
+            slot,
+            &palette,
+            0.0,
+            Some(0.0),
+        );
+        assert_eq!(empty[1].1, None, "an empty inner track draws no arc");
+    }
+
+    #[test]
     fn a_dimmed_ring_draws_its_arc_in_tertiary_text() {
         let palette = Palette::LIGHT;
         let arc = arc_for(
@@ -684,6 +858,7 @@ mod tests {
             UsageReading::TokensOnly,
             UsageReading::SignedOut,
             UsageReading::Failed { last: None },
+            UsageReading::Refreshing { last: None },
         ] {
             assert_eq!(
                 arc_for(reading, false, slot, &palette, 0.0),
@@ -725,6 +900,142 @@ mod tests {
         let (left, top) = dot_origin();
         assert_close(left, 21.0);
         assert_close(top, 5.0);
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_names_its_last_value_until_the_value_is_dropped() {
+        assert_eq!(
+            usage_name(
+                "Claude",
+                UsageReading::Refreshing { last: Some(38.0) },
+                None,
+                None
+            ),
+            "Claude usage 38 percent left, refreshing sign-in"
+        );
+        assert_eq!(
+            usage_name(
+                "Claude",
+                UsageReading::Refreshing { last: None },
+                None,
+                None
+            ),
+            "Claude refreshing sign-in"
+        );
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_keeps_its_last_arc_in_the_colour_it_was_read_with() {
+        let palette = Palette::DARK;
+        let slot = UsageSlot::default();
+        let kept = arc_for(
+            UsageReading::Refreshing { last: Some(38.0) },
+            false,
+            slot,
+            &palette,
+            0.0,
+        )
+        .expect("the last value keeps its arc");
+        assert_close(kept.sweep, 136.8);
+        assert_eq!(kept.color, slot.color(&palette));
+        let warn = arc_for(
+            UsageReading::Refreshing { last: Some(15.0) },
+            false,
+            slot,
+            &palette,
+            0.0,
+        )
+        .expect("a warning value keeps its arc");
+        assert_eq!(warn.color, palette.usage.ring_warn);
+        let limit = arc_for(
+            UsageReading::Refreshing { last: Some(3.0) },
+            false,
+            slot,
+            &palette,
+            0.0,
+        )
+        .expect("a limit value keeps its arc");
+        assert_eq!(limit.color, palette.usage.ring_limit);
+        assert_eq!(
+            arc_for(
+                UsageReading::Refreshing { last: None },
+                false,
+                slot,
+                &palette,
+                0.0
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_shows_the_dot_of_its_last_value_and_never_a_danger_dot() {
+        assert_eq!(
+            corner_dot(UsageReading::Refreshing { last: Some(38.0) }, false),
+            None
+        );
+        assert_eq!(
+            corner_dot(UsageReading::Refreshing { last: Some(15.0) }, false),
+            Some(CornerDot::Warn)
+        );
+        assert_eq!(
+            corner_dot(UsageReading::Refreshing { last: Some(3.0) }, false),
+            Some(CornerDot::Limit)
+        );
+        assert_eq!(
+            corner_dot(UsageReading::Refreshing { last: None }, false),
+            None
+        );
+    }
+
+    #[test]
+    fn an_agent_that_cannot_report_usage_is_named_for_its_update_and_draws_only_the_track() {
+        assert_eq!(
+            usage_name("Antigravity", UsageReading::UpdateRequired, None, None),
+            "Antigravity usage: update Antigravity to read usage"
+        );
+        assert_eq!(
+            arc_for(
+                UsageReading::UpdateRequired,
+                false,
+                UsageSlot::default(),
+                &Palette::DARK,
+                0.0
+            ),
+            None
+        );
+        assert_eq!(corner_dot(UsageReading::UpdateRequired, false), None);
+    }
+
+    #[test]
+    fn gateway_ring_name_carries_the_headline_model_and_its_reset() {
+        assert_eq!(
+            gateway_usage_name("Gentle Shell", "GLM-4.6", 18.0, Some("resets December 1")),
+            "Gentle Shell usage, GLM-4.6: 18 percent left, resets December 1"
+        );
+        assert_eq!(
+            gateway_usage_name("Gentle Shell", "GLM-4.6", 0.0, None),
+            "Gentle Shell usage, GLM-4.6: 0 percent left"
+        );
+    }
+
+    #[test]
+    fn gateway_key_refused_is_track_only_and_named_for_the_key() {
+        assert_eq!(
+            usage_name("Gentle Shell", UsageReading::KeyRefused, None, None),
+            "Gentle Shell usage: key refused"
+        );
+        assert_eq!(
+            arc_for(
+                UsageReading::KeyRefused,
+                false,
+                UsageSlot::default(),
+                &Palette::DARK,
+                0.0
+            ),
+            None
+        );
+        assert_eq!(corner_dot(UsageReading::KeyRefused, false), None);
     }
 
     #[test]

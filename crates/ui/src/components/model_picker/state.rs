@@ -23,19 +23,59 @@ pub enum ModelList {
     Failed,
 }
 
+/// One variant of a grouped model, such as Carbon of the Orchestrator (decision 0211): the whole id a start sends, the
+/// name its sub-menu shows, and the reasoning levels of its planner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariantOption {
+    pub id: SharedString,
+    pub name: SharedString,
+    /// The planner's levels in order, low to high.
+    pub efforts: Vec<SharedString>,
+    /// The level taken when the variant is chosen: High when the planner takes it, else its highest.
+    pub default_effort: usize,
+}
+
 /// One model the picker offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelOption {
     pub id: SharedString,
     pub name: SharedString,
-    /// Reasoning levels in order ("Low" to "Max"); empty when the model has none.
+    /// Reasoning levels in order ("Low" to "Max"); empty when the model has none, or when it groups variants.
     pub efforts: Vec<SharedString>,
     /// The level taken when the model is chosen and the previous level is not offered.
     pub default_effort: usize,
+    /// The variants a grouped model offers from its sub-menu; empty for a model that is not grouped.
+    pub variants: Vec<VariantOption>,
     /// Whether the model offers Fast speed.
     pub fast: bool,
     /// Why the model takes no Fast speed when its agent says why; the Fast segment names it on hover.
     pub fast_reason: Option<SharedString>,
+}
+
+impl ModelOption {
+    /// Whether the row answers to `id`: its own id, or the id of one of its variants.
+    pub fn holds(&self, id: &str) -> bool {
+        self.id.as_ref() == id
+            || self
+                .variants
+                .iter()
+                .any(|variant| variant.id.as_ref() == id)
+    }
+
+    /// The variant `id` names, when the row groups variants.
+    pub fn variant(&self, id: &str) -> Option<&VariantOption> {
+        self.variants
+            .iter()
+            .find(|variant| variant.id.as_ref() == id)
+    }
+
+    /// The levels and the preselected level the choice of `id` takes: the variant's when `id` names one.
+    pub fn levels_for(&self, id: &str) -> (&[SharedString], usize) {
+        match self.variant(id) {
+            Some(variant) => (&variant.efforts, variant.default_effort),
+            None => (&self.efforts, self.default_effort),
+        }
+    }
 }
 
 /// One agent or provider and its models.
@@ -49,6 +89,9 @@ pub struct AgentOption {
     pub brand: Option<AgentBrand>,
     /// Why the agent's model listing failed, when it did; the picker shows it under the agent's rows.
     pub listing_reason: Option<SharedString>,
+    /// How many leading rows the agent's listing features (its vendor's own models), when it gives a count; the picker
+    /// shows that many before "More models". Absent: `PickerState::FEATURED_ROWS`.
+    pub featured_rows: Option<usize>,
 }
 
 /// The chosen model, reasoning level and speed; what the trigger shows.
@@ -87,6 +130,7 @@ pub struct PickerState {
     highlight: usize,
     no_agents_installed: bool,
     fast_reason: Option<SharedString>,
+    fast_offered: bool,
 }
 
 impl PickerState {
@@ -97,7 +141,12 @@ impl PickerState {
     pub fn new(agents: Vec<AgentOption>, choice: Choice) -> Self {
         let view = agents
             .iter()
-            .position(|agent| agent.models.iter().any(|model| model.id == choice.model))
+            .position(|agent| {
+                agent
+                    .models
+                    .iter()
+                    .any(|model| model.holds(choice.model.as_ref()))
+            })
             .map_or(PickerView::Favourites, PickerView::Agent);
         Self {
             agents,
@@ -109,6 +158,7 @@ impl PickerState {
             highlight: 0,
             no_agents_installed: false,
             fast_reason: None,
+            fast_offered: true,
         }
     }
 
@@ -119,6 +169,32 @@ impl PickerState {
 
     pub fn set_fast_reason(&mut self, reason: Option<SharedString>) {
         self.fast_reason = reason;
+    }
+
+    /// Draws no Standard or Fast speed switch: for a choice that takes no speed at all.
+    pub fn without_fast(mut self) -> Self {
+        self.fast_offered = false;
+        self
+    }
+
+    /// Whether the Standard or Fast speed switch is drawn under the picker.
+    pub fn fast_offered(&self) -> bool {
+        self.fast_offered
+    }
+
+    /// Replaces the agents and their models; the choice, the view and the favourites stay.
+    pub fn set_agents(&mut self, agents: Vec<AgentOption>) {
+        self.agents = agents;
+        if let PickerView::Agent(agent) = self.view
+            && agent >= self.agents.len()
+        {
+            self.view = PickerView::Favourites;
+        }
+    }
+
+    /// Shows `choice` as the value, without choosing a row.
+    pub fn set_choice(&mut self, choice: Choice) {
+        self.choice = choice;
     }
 
     /// Starred models, in the order the user starred them.
@@ -185,7 +261,7 @@ impl PickerState {
             option
                 .models
                 .iter()
-                .position(|model| model.id.as_ref() == id)
+                .position(|model| model.holds(id))
                 .map(|model| RowRef { agent, model })
         })
     }
@@ -219,11 +295,16 @@ impl PickerState {
         let Some(model) = self.current_model() else {
             return (SharedString::default(), None);
         };
+        let (levels, _) = model.levels_for(&self.choice.model);
         let effort = self
             .choice
             .effort
-            .and_then(|index| model.efforts.get(index).cloned());
-        (model.name.clone(), effort)
+            .and_then(|index| levels.get(index).cloned());
+        let name = match model.variant(&self.choice.model) {
+            Some(variant) => format!("{} {}", model.name, variant.name).into(),
+            None => model.name.clone(),
+        };
+        (name, effort)
     }
 
     /// The rows the list shows, in order. A search reads every agent; favourites read in
@@ -256,11 +337,19 @@ impl PickerState {
                 let shown = if self.expanded {
                     count
                 } else {
-                    count.min(Self::FEATURED_ROWS)
+                    count.min(self.featured_count(agent))
                 };
                 (0..shown).map(|model| RowRef { agent, model }).collect()
             }
         }
+    }
+
+    /// How many rows of an agent's view show before "More models": its featured rows when its listing gives a count.
+    pub fn featured_count(&self, agent: usize) -> usize {
+        self.agents
+            .get(agent)
+            .and_then(|option| option.featured_rows)
+            .unwrap_or(Self::FEATURED_ROWS)
     }
 
     /// The row a `Mod+number` shortcut selects: the nth of the first four rows of the view.
@@ -299,39 +388,69 @@ impl PickerState {
     /// Folds an agent's list back to its featured rows, keeping the highlight on a shown row.
     pub fn collapse(&mut self) {
         self.expanded = false;
-        self.highlight = self.highlight.min(Self::FEATURED_ROWS - 1);
+        let shown = self.rows().len();
+        self.highlight = self.highlight.min(shown.saturating_sub(1));
     }
 
     /// Chooses a model. The reasoning level carries over when the model offers a level with
     /// the same name; otherwise the model's default. Fast stays only when the model offers it.
     pub fn select_model(&mut self, row: RowRef) -> bool {
-        let Some(model) = self.model(row) else {
+        let Some(model) = self.model(row).cloned() else {
             return false;
         };
+        // A grouped row takes the variant already chosen on it, else its first.
+        let id = match model.variant(&self.choice.model).or(model.variants.first()) {
+            Some(variant) => variant.id.clone(),
+            None => model.id.clone(),
+        };
+        let (levels, default) = model.levels_for(&id);
+        let (levels, default) = (levels.to_vec(), default);
         let kept = self
             .choice
             .effort
-            .and_then(|index| self.current_model()?.efforts.get(index).cloned());
-        let effort = if model.efforts.is_empty() {
+            .and_then(|index| self.levels_of_choice().get(index).cloned());
+        let effort = if levels.is_empty() {
             None
         } else {
-            let carried =
-                kept.and_then(|name| model.efforts.iter().position(|level| *level == name));
-            Some(carried.unwrap_or(model.default_effort.min(model.efforts.len() - 1)))
+            let carried = kept.and_then(|name| levels.iter().position(|level| *level == name));
+            Some(carried.unwrap_or(default.min(levels.len() - 1)))
         };
         self.choice = Choice {
-            model: model.id.clone(),
+            model: id,
             effort,
             fast: self.choice.fast && model.fast,
         };
         true
     }
 
+    /// Chooses a variant of the grouped row `row` from its sub-menu, taking the variant's preselected level; `false`
+    /// when the row names no such variant.
+    pub fn select_variant(&mut self, row: RowRef, index: usize) -> bool {
+        let Some(model) = self.model(row).cloned() else {
+            return false;
+        };
+        let Some(variant) = model.variants.get(index).cloned() else {
+            return false;
+        };
+        let last = variant.efforts.len().saturating_sub(1);
+        self.choice = Choice {
+            model: variant.id.clone(),
+            effort: (!variant.efforts.is_empty()).then_some(variant.default_effort.min(last)),
+            fast: self.choice.fast && model.fast,
+        };
+        true
+    }
+
+    /// The levels the chosen model or variant takes, in order.
+    pub fn levels_of_choice(&self) -> Vec<SharedString> {
+        self.current_model()
+            .map(|model| model.levels_for(&self.choice.model).0.to_vec())
+            .unwrap_or_default()
+    }
+
     /// Chooses a reasoning level of the chosen model; `false` when there is no such level.
     pub fn select_effort(&mut self, index: usize) -> bool {
-        let offered = self
-            .current_model()
-            .is_some_and(|model| index < model.efforts.len());
+        let offered = index < self.levels_of_choice().len();
         if offered {
             self.choice.effort = Some(index);
         }
@@ -384,6 +503,7 @@ pub(crate) mod fixtures {
                 .map(|level| (*level).to_owned().into())
                 .collect(),
             default_effort: default,
+            variants: Vec::new(),
             fast,
             fast_reason: None,
         }
@@ -396,6 +516,7 @@ pub(crate) mod fixtures {
             list: ModelList::Loaded,
             brand: None,
             listing_reason: None,
+            featured_rows: None,
             models,
         }
     }
@@ -405,6 +526,13 @@ pub(crate) mod fixtures {
         let mut state = sample();
         state.agents[0].listing_reason =
             Some("Could not list models: the account is not signed in".into());
+        state
+    }
+
+    /// The sample picker, with the first agent's on-demand listing in progress: a row says so above its models.
+    pub(crate) fn sample_with_listing_progress() -> PickerState {
+        let mut state = sample();
+        state.agents[0].list = ModelList::Loading;
         state
     }
 
@@ -438,7 +566,7 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::sample;
+    use super::fixtures::{agent, model, sample};
     use super::*;
 
     fn names(state: &PickerState) -> Vec<String> {
@@ -454,6 +582,32 @@ mod tests {
         let mut state = sample();
         assert_eq!(names(&state).len(), PickerState::FEATURED_ROWS);
         state.expand();
+        assert_eq!(names(&state).len(), 6);
+    }
+
+    #[test]
+    fn a_listing_that_features_six_rows_shows_all_six_before_more_models() {
+        let models = (0..8)
+            .map(|index| model(&format!("gemini-{index}"), "Gemini", &[], 0, false))
+            .collect();
+        let mut state = PickerState::new(
+            vec![agent(AgentKind::Antigravity, models)],
+            Choice {
+                model: "gemini-0".into(),
+                effort: None,
+                fast: false,
+            },
+        );
+        state.agents[0].featured_rows = Some(6);
+        assert_eq!(state.featured_count(0), 6);
+        assert_eq!(
+            names(&state).len(),
+            6,
+            "six featured rows before More models"
+        );
+        state.expand();
+        assert_eq!(names(&state).len(), 8);
+        state.collapse();
         assert_eq!(names(&state).len(), 6);
     }
 
@@ -500,6 +654,44 @@ mod tests {
         assert_eq!(state.shortcut_row(4), state.locate("opus-old"));
         assert_eq!(state.shortcut_row(5), None);
         assert_eq!(state.shortcut_row(0), None);
+    }
+
+    #[test]
+    fn a_model_with_no_levels_after_a_leveled_one_at_high_sends_no_effort() {
+        let grouped = agent(
+            AgentKind::Antigravity,
+            vec![
+                model(
+                    "gemini-4-neon",
+                    "Gemini 4 Neon",
+                    &["High", "Extra high", "Medium", "Low"],
+                    0,
+                    false,
+                ),
+                model(
+                    "gemini-pro-orchestrator-neon",
+                    "Orchestrator (Neon)",
+                    &[],
+                    0,
+                    false,
+                ),
+            ],
+        );
+        let mut state = PickerState::new(
+            vec![grouped],
+            Choice {
+                model: "gemini-4-neon".into(),
+                effort: Some(0),
+                fast: false,
+            },
+        );
+        let orchestrator = state.locate("gemini-pro-orchestrator-neon").unwrap();
+        assert!(state.select_model(orchestrator));
+        assert_eq!(
+            state.choice().effort,
+            None,
+            "the previous model's High is not carried to a model with no levels"
+        );
     }
 
     #[test]
@@ -584,6 +776,109 @@ mod tests {
         state.set_query("zzz");
         assert!(state.rows().is_empty());
         assert_eq!(state.highlighted_row(), None);
+    }
+
+    /// The Orchestrator row: three variants, each with its planner's name and levels.
+    fn orchestrator_row() -> ModelOption {
+        let variant = |id: &str, name: &str, efforts: &[&str], default: usize| VariantOption {
+            id: id.into(),
+            name: name.into(),
+            efforts: efforts.iter().map(|level| (*level).into()).collect(),
+            default_effort: default,
+        };
+        ModelOption {
+            id: "gemini-pro-orchestrator-neon".into(),
+            name: "Orchestrator".into(),
+            efforts: Vec::new(),
+            default_effort: 0,
+            variants: vec![
+                variant(
+                    "gemini-pro-orchestrator-neon",
+                    "Gemini 4 Neon",
+                    &["Low", "High"],
+                    1,
+                ),
+                variant(
+                    "gemini-pro-orchestrator",
+                    "Gemini 4 Carbon",
+                    &["Low", "Medium", "High"],
+                    2,
+                ),
+                variant(
+                    "gemini-pro-orchestrator-argon",
+                    "Claude Opus 5.5",
+                    &["Low", "High"],
+                    1,
+                ),
+            ],
+            fast: false,
+            fast_reason: None,
+        }
+    }
+
+    #[test]
+    fn a_grouped_row_lists_its_variants_by_their_planners_names_and_shows_the_picked_one() {
+        let kind = AgentKind::Claude;
+        let mut state = PickerState::new(
+            vec![agent(kind, vec![orchestrator_row()])],
+            Choice {
+                model: "gemini-pro-orchestrator-neon".into(),
+                effort: None,
+                fast: false,
+            },
+        );
+        let row = RowRef { agent: 0, model: 0 };
+        let names: Vec<String> = state
+            .model(row)
+            .expect("the row")
+            .variants
+            .iter()
+            .map(|v| v.name.to_string())
+            .collect();
+        assert_eq!(
+            names,
+            ["Gemini 4 Neon", "Gemini 4 Carbon", "Claude Opus 5.5"]
+        );
+        assert!(names.iter().all(|name| !name.contains("Argon")));
+
+        assert!(state.select_variant(row, 1));
+        assert_eq!(state.choice().model.as_ref(), "gemini-pro-orchestrator");
+        assert_eq!(state.choice().effort, Some(2), "Carbon preselects its High");
+        assert_eq!(
+            state.levels_of_choice(),
+            ["Low", "Medium", "High"].map(SharedString::from).to_vec(),
+            "the bar is the planner's levels, low to high"
+        );
+        assert!(state.select_effort(1));
+        let (name, level) = state.chip_labels();
+        assert_eq!(name.as_ref(), "Orchestrator Gemini 4 Carbon");
+        assert_eq!(level.as_deref(), Some("Medium"));
+    }
+
+    #[test]
+    fn a_variant_row_without_a_chosen_variant_takes_its_first_and_keeps_a_level_name_it_offers() {
+        let mut state = PickerState::new(
+            vec![agent(AgentKind::Claude, vec![orchestrator_row()])],
+            Choice {
+                model: "gemini-pro-orchestrator-neon".into(),
+                effort: None,
+                fast: false,
+            },
+        );
+        let row = RowRef { agent: 0, model: 0 };
+        assert!(state.select_variant(row, 1));
+        assert!(state.select_effort(1));
+        assert!(
+            state.select_model(row),
+            "the grouped row keeps the chosen variant"
+        );
+        assert_eq!(state.choice().model.as_ref(), "gemini-pro-orchestrator");
+        assert_eq!(
+            state.choice().effort,
+            Some(1),
+            "Medium is kept when offered"
+        );
+        assert!(!state.select_variant(row, 7), "no such variant");
     }
 
     #[test]

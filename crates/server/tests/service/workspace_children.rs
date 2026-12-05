@@ -328,11 +328,13 @@ fn main_worktree_row(store: &Store, project_id: &str, repo: &Path) -> Workspace 
         prunable: None,
         base_refresh: None,
         comment: None,
+        row_name: None,
         name_generated: false,
         in_place: false,
         archived: false,
         pinned: false,
         setup: None,
+        parent: None,
     }
 }
 

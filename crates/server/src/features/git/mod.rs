@@ -13,6 +13,8 @@ mod remotes;
 mod status;
 mod watch;
 
+pub(crate) use remote::remote_error;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, Weak};

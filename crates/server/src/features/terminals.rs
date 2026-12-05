@@ -3,31 +3,37 @@
 
 pub(super) mod commands;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use massorca_core_agents::sign_in::SIGN_IN_SCOPE;
+use massorca_core_store::{Store, StoreError};
 use massorca_core_terminal::pty::PtySize;
 use massorca_core_terminal::terminal_path::PathSource;
 use massorca_core_terminal::{
-    CreateSpec, ExitReason as CoreExitReason, ExitRecord, ExitWait, ShellChoice, TerminalError,
-    TerminalInfo, TerminalState as CoreTerminalState,
+    CreateSpec, EnvValue, ExitReason as CoreExitReason, ExitRecord, ExitWait, ShellChoice,
+    TerminalError, TerminalInfo, TerminalState as CoreTerminalState,
 };
+use massorca_core_vault::{SecretValue, VaultError, is_dangerous_env_name};
 use massorca_protocol::methods::terminals::{
     self, DEFAULT_COLS, DEFAULT_ROWS, ExitReason, Terminal, TerminalCreateParams, TerminalDetails,
     TerminalExit, TerminalInputParams, TerminalKillParams, TerminalList, TerminalListParams,
-    TerminalPathSource, TerminalRef, TerminalResizeParams, TerminalState, TerminalWait,
-    TerminalWaitCondition, TerminalWaitParams,
+    TerminalPathSource, TerminalRef, TerminalRefRemoved, TerminalRefTargetParams,
+    TerminalReference, TerminalResizeParams, TerminalState, TerminalWait, TerminalWaitCondition,
+    TerminalWaitParams,
 };
 use massorca_protocol::methods::workspaces::WorkspaceState;
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
 use crate::context::{Registries, RequestCtx};
 use crate::error::ServiceError;
+use crate::features::secret_refusals::refusal;
 use crate::features::sees_account_details;
 use crate::features::workspace_domain::{blocking, shared};
 use crate::owner::Owner;
-use crate::permission::{Permission, Principal, authorize, require_run_scope};
+use crate::permission::{Permission, Principal, authorize, require_run_scope, scope_terminal_list};
 use crate::registry::RegistrationHandle;
 
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
@@ -87,12 +93,32 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::TERMINAL_WAIT, Owner::Core)?,
+        registries
+            .capabilities
+            .register(capabilities::TERMINAL_SECRETS_ENV, Owner::Core)?,
         registries.methods.register(
             Owner::Core,
             terminals::WAIT,
             capabilities::TERMINAL_WAIT,
             Permission::Read,
             wait,
+        )?,
+        registries
+            .capabilities
+            .register(capabilities::TERMINAL_REFERENCE, Owner::Core)?,
+        registries.methods.register(
+            Owner::Core,
+            terminals::REF_ADD,
+            capabilities::TERMINAL_REFERENCE,
+            Permission::Workspace,
+            ref_add,
+        )?,
+        registries.methods.register(
+            Owner::Core,
+            terminals::REF_REMOVE,
+            capabilities::TERMINAL_REFERENCE,
+            Permission::Workspace,
+            ref_remove,
         )?,
     ])
 }
@@ -104,6 +130,9 @@ fn terminal_scope(principal: &Principal, workspace: &str, project: &str) -> Resu
 }
 
 async fn create(ctx: RequestCtx, params: TerminalCreateParams) -> Result<Terminal, ErrorBody> {
+    if params.include_secrets {
+        authorize_secrets_terminal(&ctx.principal)?;
+    }
     let domain = shared(&ctx);
     let selector = params.workspace;
     let workspace = blocking(move || domain.show_workspace(&selector)).await?;
@@ -121,6 +150,13 @@ async fn create(ctx: RequestCtx, params: TerminalCreateParams) -> Result<Termina
             format!("the workspace directory is missing: {}", workspace.path),
         ));
     }
+    let (env, holds_secrets) = build_terminal_env(
+        &ctx,
+        &workspace.project_id,
+        params.env,
+        params.include_secrets,
+    )
+    .await?;
     let spec = CreateSpec {
         cwd: resolve_cwd(&workspace.path, params.cwd.as_deref()),
         workspace_id: workspace.id,
@@ -128,22 +164,110 @@ async fn create(ctx: RequestCtx, params: TerminalCreateParams) -> Result<Termina
             program: shell.program,
             args: shell.args,
         }),
-        env: params
-            .env
-            .into_iter()
-            .map(|(name, value)| (name, massorca_core_terminal::EnvValue::new(value)))
-            .collect(),
+        env,
         size: PtySize {
             cols: params.cols.unwrap_or(DEFAULT_COLS),
             rows: params.rows.unwrap_or(DEFAULT_ROWS),
         },
         title: params.title,
         request_id: params.request_id,
-        holds_secrets: false,
+        holds_secrets,
     };
     let manager = ctx.state.terminals.clone();
     let info = on_manager(move || manager.create(spec)).await?;
     Ok(terminal_of(info))
+}
+
+/// Only the owner or a host-admin device may create a terminal with vault secrets (decision 0232); agent runs hold
+/// host-admin in `Principal::holds` for other calls (decision 0191) and are refused here.
+fn authorize_secrets_terminal(principal: &Principal) -> Result<(), ErrorBody> {
+    if let Some(run) = principal.run() {
+        return Err(ErrorBody::new(
+            codes::PERMISSION_DENIED,
+            format!(
+                "agent run {} may not open a terminal with vault secrets; only the owner or a host-admin device may",
+                run.session
+            ),
+        ));
+    }
+    authorize(principal, Permission::HostAdmin)
+}
+
+async fn build_terminal_env(
+    ctx: &RequestCtx,
+    project_id: &str,
+    caller_env: BTreeMap<String, String>,
+    include_secrets: bool,
+) -> Result<(BTreeMap<String, EnvValue>, bool), ErrorBody> {
+    if !include_secrets {
+        let env = caller_env
+            .into_iter()
+            .map(|(name, value)| (name, EnvValue::new(value)))
+            .collect();
+        return Ok((env, false));
+    }
+    if let Some(name) = caller_env.keys().find(|name| is_dangerous_env_name(name)) {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            format!(
+                "environment variable `{name}` cannot be set when creating a terminal with vault secrets"
+            ),
+        ));
+    }
+    let vault_vars = read_vault_environment(ctx, project_id.to_owned()).await?;
+    if let Some((name, _)) = vault_vars
+        .iter()
+        .find(|(name, _)| is_reserved_vault_name(name))
+    {
+        return Err(refusal(VaultError::ReservedName { name: name.clone() }));
+    }
+    let holds_secrets = !vault_vars.is_empty();
+    let mut env = BTreeMap::new();
+    for (name, value) in vault_vars {
+        insert_env(&mut env, name, EnvValue::new(value.expose().to_owned()));
+    }
+    for (name, value) in caller_env {
+        insert_env(&mut env, name, EnvValue::new(value));
+    }
+    Ok((env, holds_secrets))
+}
+
+async fn read_vault_environment(
+    ctx: &RequestCtx,
+    project_id: String,
+) -> Result<Vec<(String, SecretValue)>, ErrorBody> {
+    let vault = Arc::clone(&ctx.state.vault);
+    let work = ctx.state.activity.enter();
+    match tokio::task::spawn_blocking(move || {
+        let _work = work;
+        vault.environment_for(&project_id)
+    })
+    .await
+    {
+        Ok(Ok(variables)) => Ok(variables),
+        Ok(Err(error)) => Err(refusal(error)),
+        Err(error) => Err(ErrorBody::new(
+            codes::INTERNAL,
+            format!("the vault task failed: {error}"),
+        )),
+    }
+}
+
+fn is_reserved_vault_name(name: &str) -> bool {
+    name.to_ascii_uppercase().starts_with("MASSORCA_") || is_dangerous_env_name(name)
+}
+
+fn insert_env(env: &mut BTreeMap<String, EnvValue>, name: String, value: EnvValue) {
+    env.retain(|existing, _| !env_names_match(existing, &name));
+    env.insert(name, value);
+}
+
+fn env_names_match(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
 }
 
 async fn list(ctx: RequestCtx, params: TerminalListParams) -> Result<TerminalList, ErrorBody> {
@@ -154,14 +278,204 @@ async fn list(ctx: RequestCtx, params: TerminalListParams) -> Result<TerminalLis
         }
         None => None,
     };
-    let terminals = ctx
+    let infos = ctx.state.terminals.list(workspace_id.as_deref());
+    let (principal, store, manager) = (
+        ctx.principal.clone(),
+        ctx.state.store.clone(),
+        ctx.state.terminals.clone(),
+    );
+    on_store(move || {
+        let references = match workspace_id.as_deref() {
+            Some(ws_id) => {
+                let rows = store
+                    .list_terminal_references(ws_id)
+                    .map_err(store_error_of)?;
+                rows.into_iter()
+                    .filter_map(|row| {
+                        let info = manager.get(&row.terminal_id).ok()?;
+                        Some(TerminalReference {
+                            terminal: terminal_for(&principal, info),
+                            referenced_from: row.source_workspace_id,
+                        })
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        Ok(terminal_list(&principal, &store, infos, references))
+    })
+    .await
+}
+
+/// `terminal.list` for `principal`: an agent run sees only its scope's terminals and references (decision 0191, G-d;
+/// decision 0231), and non-HostAdmin callers never see referenced `holds_secrets` terminals.
+fn terminal_list(
+    principal: &Principal,
+    store: &Store,
+    infos: Vec<TerminalInfo>,
+    references: Vec<TerminalReference>,
+) -> TerminalList {
+    let terminals = infos
+        .into_iter()
+        .map(|info| terminal_for(principal, info))
+        .collect();
+    scope_terminal_list(
+        principal,
+        store,
+        TerminalList {
+            terminals,
+            references,
+        },
+    )
+}
+
+fn store_error_of(error: StoreError) -> ErrorBody {
+    match error {
+        StoreError::Constraint { .. } => {
+            ErrorBody::new(codes::WORKSPACE_NOT_FOUND, error.to_string())
+        }
+        other => ErrorBody::new(codes::INTERNAL, other.to_string()),
+    }
+}
+
+fn check_ref_scope(
+    principal: &Principal,
+    store: &Store,
+    method: &str,
+    target_ws_id: &str,
+    target_project_id: &str,
+    source_ws_id: &str,
+) -> Result<(), ErrorBody> {
+    require_run_scope(
+        principal,
+        method,
+        Some(target_ws_id),
+        Some(target_project_id),
+    )?;
+    if principal.run().is_some() {
+        let source_project_id = store
+            .get_workspace(source_ws_id)
+            .map_err(store_error_of)?
+            .map(|row| row.project_id);
+        require_run_scope(
+            principal,
+            method,
+            Some(source_ws_id),
+            source_project_id.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+async fn ref_add(
+    ctx: RequestCtx,
+    params: TerminalRefTargetParams,
+) -> Result<TerminalReference, ErrorBody> {
+    let domain = shared(&ctx);
+    let selector = params.workspace;
+    let target_ws = blocking(move || domain.show_workspace(&selector)).await?;
+    if target_ws.state == WorkspaceState::Removing {
+        return Err(ErrorBody::new(
+            codes::WORKSPACE_NOT_FOUND,
+            format!("workspace `{}` is being removed", target_ws.name),
+        ));
+    }
+    let info = ctx
         .state
         .terminals
-        .list(workspace_id.as_deref())
-        .into_iter()
-        .map(|info| terminal_for(&ctx.principal, info))
-        .collect();
-    Ok(TerminalList { terminals })
+        .get(&params.terminal)
+        .map_err(error_of)?;
+    if info.holds_secrets {
+        authorize(&ctx.principal, Permission::HostAdmin)?;
+    }
+    if info.workspace_id == target_ws.id {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            format!(
+                "terminal {} already belongs to workspace `{}`",
+                info.id, target_ws.name
+            ),
+        ));
+    }
+    let principal = ctx.principal.clone();
+    let store = ctx.state.store.clone();
+    let target_ws_id = target_ws.id.clone();
+    let target_project_id = target_ws.project_id.clone();
+    let terminal_id = info.id.clone();
+    let source_ws_id = info.workspace_id.clone();
+    let row = on_store(move || {
+        check_ref_scope(
+            &principal,
+            &store,
+            terminals::REF_ADD,
+            &target_ws_id,
+            &target_project_id,
+            &source_ws_id,
+        )?;
+        store
+            .add_terminal_reference(&target_ws_id, &terminal_id, &source_ws_id)
+            .map_err(store_error_of)
+    })
+    .await?;
+    Ok(TerminalReference {
+        terminal: terminal_for(&ctx.principal, info),
+        referenced_from: row.source_workspace_id,
+    })
+}
+
+async fn ref_remove(
+    ctx: RequestCtx,
+    params: TerminalRefTargetParams,
+) -> Result<TerminalRefRemoved, ErrorBody> {
+    let domain = shared(&ctx);
+    let selector = params.workspace;
+    let target_ws = blocking(move || domain.show_workspace(&selector)).await?;
+    let live_info = ctx.state.terminals.get(&params.terminal).ok();
+    if let Some(info) = &live_info
+        && info.holds_secrets
+    {
+        authorize(&ctx.principal, Permission::HostAdmin)?;
+    }
+    let principal = ctx.principal.clone();
+    let store = ctx.state.store.clone();
+    let target_ws_id = target_ws.id.clone();
+    let target_project_id = target_ws.project_id.clone();
+    let terminal_id = params.terminal.clone();
+    let live_source_ws = live_info.map(|info| info.workspace_id);
+    let removed = on_store(move || {
+        let source_ws = match live_source_ws {
+            Some(source) => Some(source),
+            None => store
+                .get_terminal_reference(&target_ws_id, &terminal_id)
+                .map_err(store_error_of)?
+                .map(|row| row.source_workspace_id),
+        };
+        match source_ws.as_deref() {
+            Some(source_ws_id) => check_ref_scope(
+                &principal,
+                &store,
+                terminals::REF_REMOVE,
+                &target_ws_id,
+                &target_project_id,
+                source_ws_id,
+            )?,
+            None => require_run_scope(
+                &principal,
+                terminals::REF_REMOVE,
+                Some(&target_ws_id),
+                Some(&target_project_id),
+            )?,
+        }
+        store
+            .remove_terminal_reference(&target_ws_id, &terminal_id)
+            .map_err(store_error_of)
+    })
+    .await?;
+    Ok(TerminalRefRemoved {
+        workspace_id: target_ws.id,
+        terminal_id: params.terminal,
+        removed,
+    })
 }
 
 async fn show(ctx: RequestCtx, params: TerminalRef) -> Result<TerminalDetails, ErrorBody> {
@@ -234,6 +548,13 @@ async fn close(ctx: RequestCtx, params: TerminalRef) -> Result<Terminal, ErrorBo
     let id = params.terminal;
     let manager = ctx.state.terminals.clone();
     let info = on_manager(move || manager.close(&id)).await?;
+    let store = ctx.state.store.clone();
+    let closed_id = info.id.clone();
+    let _ = on_store(move || {
+        let _ = store.delete_terminal_references_by_terminal(&closed_id);
+        Ok(())
+    })
+    .await;
     Ok(terminal_of(info))
 }
 
@@ -278,6 +599,21 @@ fn resolve_cwd(workspace_path: &str, cwd: Option<&str>) -> PathBuf {
     match cwd {
         Some(cwd) => root.join(cwd),
         None => root.to_path_buf(),
+    }
+}
+
+/// Runs one blocking store/scope check and preserves its [`ErrorBody`].
+async fn on_store<T, F>(call: F) -> Result<T, ErrorBody>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ErrorBody> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(call).await {
+        Ok(result) => result,
+        Err(error) => Err(ErrorBody::new(
+            codes::INTERNAL,
+            format!("the terminal store task failed: {error}"),
+        )),
     }
 }
 
@@ -378,13 +714,138 @@ fn wait_timeout(requested_ms: Option<u64>) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    /// `terminal.list` keeps a run's terminals in its scope, by the workspace's project in the store; a workspace the
+    /// store no longer has is in no scope (decision 0191, G-d).
+    #[test]
+    fn a_run_lists_only_its_scopes_terminals_through_the_handler_function() {
+        use std::sync::Arc;
+
+        use massorca_core_agents::RunIdentity;
+        use massorca_core_store::{
+            ProjectKind, ProjectRow, Store, WorkspaceKind, WorkspaceRow, WorkspaceState,
+        };
+        use massorca_core_terminal::terminal_path::PathSource;
+        use massorca_core_terminal::{TerminalInfo, TerminalState};
+
+        use super::terminal_list;
+        use crate::permission::Principal;
+
+        let store = Store::open_in_memory().unwrap();
+        for project in ["proj-1", "proj-2"] {
+            store
+                .insert_project(&ProjectRow {
+                    id: project.to_owned(),
+                    kind: ProjectKind::Folder,
+                    path: format!("/p/{project}"),
+                    path_key: format!("/p/{project}"),
+                    name: project.to_owned(),
+                    workspaces_root: format!("/p/{project}-ws"),
+                    added_at: 0,
+                    base_ref: None,
+                    icon: None,
+                })
+                .unwrap();
+        }
+        for (id, project) in [("ws-1", "proj-1"), ("ws-2", "proj-1"), ("ws-3", "proj-2")] {
+            store
+                .insert_workspace(&WorkspaceRow {
+                    in_place: false,
+                    id: id.to_owned(),
+                    project_id: project.to_owned(),
+                    kind: WorkspaceKind::Folder,
+                    name: id.to_owned(),
+                    path: format!("/w/{id}"),
+                    path_key: format!("/w/{id}"),
+                    branch: None,
+                    base_ref: None,
+                    created_branch: false,
+                    state: WorkspaceState::Ready,
+                    request_id: None,
+                    created_at: 0,
+                    comment: None,
+                    name_generated: false,
+                })
+                .unwrap();
+        }
+        let info = |id: &str, workspace: &str| TerminalInfo {
+            id: id.to_owned(),
+            workspace_id: workspace.to_owned(),
+            state: TerminalState::Live,
+            title: None,
+            cols: 80,
+            rows: 24,
+            pid: None,
+            shell: "sh".to_owned(),
+            cwd: String::new(),
+            created_at_ms: 0,
+            exit: None,
+            holds_secrets: false,
+            git_credential_guard: false,
+            path_source: PathSource::Inherited,
+        };
+        let run = |workspace_only: bool| {
+            Principal::Run(Arc::new(RunIdentity {
+                session: "run-1".to_owned(),
+                workspace: "ws-1".to_owned(),
+                project: "proj-1".to_owned(),
+                workspace_only,
+            }))
+        };
+        let listed = |principal: &Principal, workspace_gone: &str| {
+            let infos = vec![
+                info("t-1", "ws-1"),
+                info("t-2", "ws-2"),
+                info("t-3", "ws-3"),
+                info("t-gone", workspace_gone),
+            ];
+            terminal_list(principal, &store, infos, Vec::new())
+                .terminals
+                .into_iter()
+                .map(|terminal| terminal.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&run(false), "ws-removed"), vec!["t-1", "t-2"]);
+        assert_eq!(listed(&run(true), "ws-removed"), vec!["t-1"]);
+        assert_eq!(listed(&Principal::Owner, "ws-removed").len(), 4);
+    }
+
     use std::time::Duration;
 
     use massorca_protocol::methods::terminals::MAX_WAIT_MS;
 
-    use super::{terminal_scope, wait_timeout};
-    use crate::permission::Principal;
+    use super::{authorize_secrets_terminal, is_reserved_vault_name, terminal_scope, wait_timeout};
     use crate::permission::tests::{contained_run_principal, run_principal};
+    use crate::permission::{Principal, Scopes};
+
+    #[test]
+    fn only_the_owner_and_host_admin_devices_may_create_a_secrets_terminal() {
+        use std::sync::Arc;
+
+        assert!(authorize_secrets_terminal(&Principal::Owner).is_ok());
+        let admin = Principal::Device {
+            id: Arc::from("admin-dev"),
+            scopes: Scopes::ADMIN,
+        };
+        assert!(authorize_secrets_terminal(&admin).is_ok());
+
+        let standard = Principal::Device {
+            id: Arc::from("phone"),
+            scopes: Scopes::STANDARD,
+        };
+        assert_eq!(
+            authorize_secrets_terminal(&standard).unwrap_err().code,
+            massorca_protocol::codes::PERMISSION_DENIED
+        );
+        assert_eq!(
+            authorize_secrets_terminal(&run_principal())
+                .unwrap_err()
+                .code,
+            massorca_protocol::codes::PERMISSION_DENIED
+        );
+        assert!(is_reserved_vault_name("MASSORCA_HOME"));
+        assert!(is_reserved_vault_name("LD_PRELOAD"));
+        assert!(!is_reserved_vault_name("DEMO_VAR"));
+    }
 
     #[test]
     fn a_run_opens_terminals_only_in_its_scope() {

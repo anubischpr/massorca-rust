@@ -5,17 +5,19 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use massorca_core_agents::Agents;
 use massorca_core_store::{BotRow, Store, TeamProjectRow, TeamRow};
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::methods::team_room::{
-    RoomMention, RoomMentionKind, RoomMentions, TeamRoomMentionsParams, TeamRoomResolveParams,
+    self, RoomMention, RoomMentionKind, RoomMentions, TeamRoomMentionsParams, TeamRoomResolveParams,
 };
 use massorca_protocol::{ErrorBody, codes};
 
 use crate::context::RequestCtx;
 use crate::features::workspace_domain::shared;
 
-use super::{blocking, selectors, store_error};
+use super::run_lists::visible_team;
+use super::{blocking, store_error};
 
 const TEAM_PREFIX: &str = "team:";
 const PROJECT_PREFIX: &str = "project:";
@@ -30,18 +32,29 @@ pub(super) async fn mentions(
     params: TeamRoomMentionsParams,
 ) -> Result<RoomMentions, ErrorBody> {
     let workspaces = shared(&ctx);
-    blocking(&ctx, move |store, _agents| {
-        let team = selectors::team(store, &params.team)?;
-        let bots = store.list_bots(&team.id).map_err(store_error)?;
-        let projects = Projects::of(store, &workspaces, &team)?;
-        let limit = params.limit.map_or(DEFAULT_SUGGESTIONS, |limit| {
-            usize::try_from(limit).map_or(MAX_SUGGESTIONS, |limit| limit.min(MAX_SUGGESTIONS))
-        });
-        Ok(RoomMentions {
-            mentions: suggest(store, &team, &bots, &projects, &params.query, limit)?,
-        })
+    blocking(&ctx, move |store, agents| {
+        mentions_of(store, agents, &workspaces, &params)
     })
     .await
+}
+
+/// `team.room_mentions` for the caller of `agents`: a run reads only a team with a place in its scope (decision 0191,
+/// G-d).
+pub(super) fn mentions_of(
+    store: &Store,
+    agents: &Agents,
+    workspaces: &Workspaces,
+    params: &TeamRoomMentionsParams,
+) -> Result<RoomMentions, ErrorBody> {
+    let team = visible_team(store, agents, team_room::ROOM_MENTIONS, &params.team)?;
+    let bots = store.list_bots(&team.id).map_err(store_error)?;
+    let projects = Projects::of(store, workspaces, &team)?;
+    let limit = params.limit.map_or(DEFAULT_SUGGESTIONS, |limit| {
+        usize::try_from(limit).map_or(MAX_SUGGESTIONS, |limit| limit.min(MAX_SUGGESTIONS))
+    });
+    Ok(RoomMentions {
+        mentions: suggest(store, &team, &bots, &projects, &params.query, limit)?,
+    })
 }
 
 /// `team.room_resolve`.
@@ -50,15 +63,26 @@ pub(super) async fn resolve_line(
     params: TeamRoomResolveParams,
 ) -> Result<RoomMentions, ErrorBody> {
     let workspaces = shared(&ctx);
-    blocking(&ctx, move |store, _agents| {
-        let team = selectors::team(store, &params.team)?;
-        let bots = store.list_bots(&team.id).map_err(store_error)?;
-        let projects = Projects::of(store, &workspaces, &team)?;
-        Ok(RoomMentions {
-            mentions: resolve(store, &team, &bots, &projects, &params.text)?.list,
-        })
+    blocking(&ctx, move |store, agents| {
+        resolved_line(store, agents, &workspaces, &params)
     })
     .await
+}
+
+/// `team.room_resolve` for the caller of `agents`: a run reads only a team with a place in its scope (decision 0191,
+/// G-d).
+pub(super) fn resolved_line(
+    store: &Store,
+    agents: &Agents,
+    workspaces: &Workspaces,
+    params: &TeamRoomResolveParams,
+) -> Result<RoomMentions, ErrorBody> {
+    let team = visible_team(store, agents, team_room::ROOM_RESOLVE, &params.team)?;
+    let bots = store.list_bots(&team.id).map_err(store_error)?;
+    let projects = Projects::of(store, workspaces, &team)?;
+    Ok(RoomMentions {
+        mentions: resolve(store, &team, &bots, &projects, &params.text)?.list,
+    })
 }
 
 /// What a line's mentions name: each in the order written, and the first team and project, which steer the line.

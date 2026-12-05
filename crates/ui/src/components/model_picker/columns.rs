@@ -16,7 +16,7 @@ use super::reasoning_slider::effects::{
 use super::reasoning_slider::{
     ReasoningSlider, brand_colours, has_slider, is_top_level, name_colour,
 };
-use super::state::{AgentAvailability, PickerState, PickerView, RowRef};
+use super::state::{AgentAvailability, ModelList, PickerState, PickerView, RowRef};
 use super::{ModelPicker, ModelPickerAction};
 use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind, NameTooltip};
 use crate::components::button::ButtonSize;
@@ -183,11 +183,16 @@ impl ModelPicker {
     }
 
     /// The reason the open agent's model listing failed, under the search: the declared rows are still listed below it.
+    /// A listing that runs again shows its progress instead, not the reason of its last failure.
     fn listing_reason_line(&self, p: &Palette) -> Option<Stateful<Div>> {
         let PickerView::Agent(agent) = self.state.view() else {
             return None;
         };
-        let reason = self.state.agents().get(agent)?.listing_reason.clone()?;
+        let option = self.state.agents().get(agent)?;
+        if option.list == ModelList::Loading {
+            return None;
+        }
+        let reason = option.listing_reason.clone()?;
         Some(
             div()
                 .id("model-picker-listing-reason")
@@ -198,6 +203,27 @@ impl ModelPicker {
                 .text_style(TYPE_BODY)
                 .text_color(p.text.secondary)
                 .child(reason),
+        )
+    }
+
+    /// "Listing models..." under the search while the open agent's on-demand listing runs; the declared rows are below.
+    fn listing_progress_line(&self, p: &Palette) -> Option<Stateful<Div>> {
+        let PickerView::Agent(agent) = self.state.view() else {
+            return None;
+        };
+        if self.state.agents().get(agent)?.list != ModelList::Loading {
+            return None;
+        }
+        Some(
+            div()
+                .id("model-picker-listing-progress")
+                .debug_selector(|| "model-picker-listing-progress".to_owned())
+                .mx(px(SPACE_2))
+                .mb(px(SPACE_1))
+                .px(px(SPACE_2))
+                .text_style(TYPE_BODY)
+                .text_color(p.text.secondary)
+                .child("Listing models..."),
         )
     }
 
@@ -225,13 +251,18 @@ impl ModelPicker {
             let Some(model) = self.state.model(row) else {
                 continue;
             };
+            // A grouped row shows the variant chosen on it beside its name.
+            let name = match model.variant(choice.as_ref()) {
+                Some(variant) => format!("{} {}", model.name, variant.name).into(),
+                None => model.name.clone(),
+            };
             let item = ModelRow {
                 row,
                 position,
                 kind: self.state.agents()[row.agent].kind,
                 id: model.id.clone(),
-                name: model.name.clone(),
-                current: model.id == choice,
+                name,
+                current: model.holds(choice.as_ref()),
                 favourite: self.state.is_favourite(&model.id),
                 highlighted: position == highlight,
                 shortcut: (position < PickerState::FEATURED_ROWS)
@@ -242,7 +273,7 @@ impl ModelPicker {
         // A search reads every agent, so "More models" waits until the search is cleared.
         let more_available = self.state.query().is_empty()
             && matches!(self.state.view(), PickerView::Agent(agent)
-                if self.state.agents().get(agent).is_some_and(|option| option.models.len() > PickerState::FEATURED_ROWS));
+                if self.state.agents().get(agent).is_some_and(|option| option.models.len() > self.state.featured_count(agent)));
         let mut column = div()
             .flex()
             .flex_col()
@@ -253,6 +284,7 @@ impl ModelPicker {
             .border_color(p.border.subtle)
             .child(self.search_row(&p))
             .children(self.listing_reason_line(&p))
+            .children(self.listing_progress_line(&p))
             .child(list);
         if more_available {
             let expanded = self.state.expanded();
@@ -460,7 +492,9 @@ impl ModelPicker {
                         .bg(p.accent.fg),
                 )
             })
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_row(row, cx)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.activate_row(row, window, cx)
+            }))
             .child(AgentIcon::new(kind).size(AgentIconSize::Small))
             .child(div().flex_1().min_w_0().truncate().child(name))
             .child(star)
@@ -472,12 +506,13 @@ impl ModelPicker {
         let Some(model) = self.state.current_model() else {
             return false;
         };
-        let count = model.efforts.len();
+        let (levels, default_effort) = model.levels_for(&self.state.choice().model);
+        let count = levels.len();
         let selected = self
             .state
             .choice()
             .effort
-            .unwrap_or(model.default_effort)
+            .unwrap_or(default_effort)
             .min(count.saturating_sub(1));
         is_top_level(selected, count)
     }
@@ -488,6 +523,13 @@ impl ModelPicker {
         let theme = *cx.theme();
         let p = theme.palette;
         let model = self.state.current_model().cloned();
+        let (levels, default_effort) = match &model {
+            Some(model) => {
+                let (levels, default) = model.levels_for(&self.state.choice().model);
+                (levels.to_vec(), default)
+            }
+            None => (Vec::new(), 0),
+        };
         let model_name = model
             .as_ref()
             .map(|model| model.name.clone())
@@ -526,10 +568,10 @@ impl ModelPicker {
                             .child(model_name.clone()),
                     ),
             );
-        let Some(model) = model else {
+        if model.is_none() {
             return column;
-        };
-        if !has_slider(model.efforts.len()) {
+        }
+        if !has_slider(levels.len()) {
             return column.child(
                 div()
                     .pt(px(SPACE_2))
@@ -538,12 +580,12 @@ impl ModelPicker {
                     .child("This model has no reasoning levels"),
             );
         }
-        let count = model.efforts.len();
+        let count = levels.len();
         let selected = self
             .state
             .choice()
             .effort
-            .unwrap_or(model.default_effort)
+            .unwrap_or(default_effort)
             .min(count - 1);
         // The agent's listing colours fill the bar; an agent that lists none fills with the accent.
         let brand = brand_colours(self.state.current_brand(), (p.accent.default, p.accent.fg));
@@ -558,7 +600,7 @@ impl ModelPicker {
         let picker = cx.entity();
         let slider = ReasoningSlider {
             id: "model-picker-reasoning-slider".into(),
-            levels: model.efforts.clone(),
+            levels: levels.clone(),
             selected,
             brand,
             label: format!("Reasoning for {model_name}").into(),
@@ -585,7 +627,7 @@ impl ModelPicker {
                 div()
                     .text_style(TYPE_TITLE)
                     .text_color(name)
-                    .child(model.efforts[selected].clone()),
+                    .child(levels[selected].clone()),
             )
             .when(is_top_level(selected, count), |row| {
                 row.child(
@@ -640,6 +682,7 @@ impl ModelPicker {
         }
         let picker = cx.entity();
         div()
+            .debug_selector(|| "model-picker-footer".to_owned())
             .flex()
             .items_center()
             .flex_none()

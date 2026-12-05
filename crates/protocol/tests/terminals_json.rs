@@ -86,6 +86,8 @@ fn method_names_follow_the_contract() {
     assert_eq!(terminals::RESIZE, "terminal.resize");
     assert_eq!(terminals::KILL, "terminal.kill");
     assert_eq!(terminals::CLOSE, "terminal.close");
+    assert_eq!(terminals::REF_ADD, "terminal.ref_add");
+    assert_eq!(terminals::REF_REMOVE, "terminal.ref_remove");
 }
 
 #[test]
@@ -112,6 +114,7 @@ fn create_params_omit_unset_options() {
             rows: None,
             title: None,
             request_id: None,
+            include_secrets: false,
         },
         &json!({ "workspace": "w-1" }),
     );
@@ -132,6 +135,7 @@ fn create_params_carry_every_option() {
             rows: Some(30),
             title: Some("build".to_owned()),
             request_id: Some("r-1".to_owned()),
+            include_secrets: true,
         },
         &json!({
             "workspace": "w-1",
@@ -141,9 +145,17 @@ fn create_params_carry_every_option() {
             "cols": 100,
             "rows": 30,
             "title": "build",
-            "request_id": "r-1"
+            "request_id": "r-1",
+            "include_secrets": true
         }),
     );
+}
+
+#[test]
+fn create_params_from_older_clients_decode_without_include_secrets() {
+    let params: terminals::TerminalCreateParams =
+        serde_json::from_value(json!({ "workspace": "w-1" })).expect("decodes");
+    assert!(!params.include_secrets);
 }
 
 #[test]
@@ -176,8 +188,49 @@ fn terminal_list_has_the_documented_shape() {
     assert_wire(
         &terminals::TerminalList {
             terminals: vec![sample_terminal(), exited_terminal()],
+            references: Vec::new(),
         },
         &json!({ "terminals": [sample_terminal_json(), exited_terminal_json()] }),
+    );
+}
+
+#[test]
+fn terminal_list_carries_references_when_present_and_older_peers_decode_without_them() {
+    let referenced = terminals::TerminalReference {
+        terminal: sample_terminal(),
+        referenced_from: "w-source".to_owned(),
+    };
+    assert_wire(
+        &terminals::TerminalList {
+            terminals: vec![],
+            references: vec![referenced],
+        },
+        &json!({
+            "terminals": [],
+            "references": [{
+                "terminal": sample_terminal_json(),
+                "referenced_from": "w-source"
+            }]
+        }),
+    );
+    let legacy: terminals::TerminalList =
+        serde_json::from_value(json!({ "terminals": [sample_terminal_json()] })).expect("decodes");
+    assert!(legacy.references.is_empty());
+
+    assert_wire(
+        &terminals::TerminalRefTargetParams {
+            workspace: "w-target".to_owned(),
+            terminal: "t-1".to_owned(),
+        },
+        &json!({ "workspace": "w-target", "terminal": "t-1" }),
+    );
+    assert_wire(
+        &terminals::TerminalRefRemoved {
+            workspace_id: "w-target".to_owned(),
+            terminal_id: "t-1".to_owned(),
+            removed: true,
+        },
+        &json!({ "workspace_id": "w-target", "terminal_id": "t-1", "removed": true }),
     );
 }
 

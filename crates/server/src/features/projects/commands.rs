@@ -22,6 +22,22 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 }
             }),
         ),
+        command(
+            "project.clone",
+            "Clone a repository and register it",
+            "project.clone",
+            json!({
+                "type": "object",
+                "required": ["url", "path"],
+                "properties": {
+                    "url": { "type": "string", "description": "An https, http, ssh, git or file URL, an scp-like address or a local path" },
+                    "path": { "type": "string", "description": "The absolute folder to clone into: missing or empty" },
+                    "name": { "type": "string" },
+                    "workspaces_root": { "type": "string" },
+                    "icon": { "type": "object", "description": "A Lucide icon, an emoji or an image; unset takes the icon the repository's files hold" }
+                }
+            }),
+        ),
         command("project.list", "List projects", "project.list", no_args()),
         command(
             "project.show",
