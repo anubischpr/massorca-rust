@@ -284,7 +284,7 @@ impl ModelPicker {
                 name,
                 current: model.holds(choice.as_ref()),
                 favourite: self.state.is_favourite(&model.id),
-                highlighted: position == highlight,
+                highlighted: !self.state.unset_highlighted() && position == highlight,
                 shortcut: (position < PickerState::FEATURED_ROWS)
                     .then(|| format!("Mod+{}", position + 1)),
             };

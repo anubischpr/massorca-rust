@@ -549,6 +549,9 @@ impl PickerState {
             effort: (!variant.efforts.is_empty()).then_some(variant.default_effort.min(last)),
             fast: self.choice.fast && model.fast,
         };
+        if self.unset.is_some() {
+            self.agent = Some(row.agent);
+        }
         true
     }
 
