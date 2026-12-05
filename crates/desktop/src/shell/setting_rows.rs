@@ -3,27 +3,34 @@
 //! The control follows only what the store reports back; a refusal shows the service's sentence on the row.
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, SharedString, WeakEntity, div, px};
+use gpui::{AnyElement, Context, Entity, Role, SharedString, Toggled, WeakEntity, Window, div, px};
 use massorca_protocol::methods::config::{ConfigKey, ConfigSet, ConfigValue, DEFAULT_OWNER};
+use massorca_ui::a11y;
+use massorca_ui::accent::{AccentPreset, AccentSeed, derive_accent, format_hex, parse_hex};
 use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::checkbox::Checkbox;
 use massorca_ui::components::icon_button::{IconButton, IconButtonVariant};
 use massorca_ui::components::segmented_control::{Segment, SegmentedControl};
 use massorca_ui::components::settings_row::{self, RowStatus, SettingsRow};
 use massorca_ui::components::switch::Switch;
-use massorca_ui::tokens::{SPACE_1, SPACE_2, SPACE_3, TYPE_CAPTION};
-use massorca_ui::{IconName, TextStyled, Theme};
+use massorca_ui::components::text_field::TextField;
+use massorca_ui::tokens::{RADIUS_FULL, SIZE_ICON_MD, SPACE_1, SPACE_2, SPACE_3, TYPE_CAPTION};
+use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled, Theme};
 use serde_json::Value;
 
 use super::Shell;
 use super::settings::value_box;
+use crate::model::app_theme::APPEARANCE_ACCENT_KEY;
 use crate::model::setting_rows::{
-    Live, checked, choice_index, number, stepped, switch_on, with_option,
+    Live, checked, choice_index, colour_seed, normalise_custom_hex, number, stepped, switch_on,
+    with_option,
 };
 use crate::model::settings::{LOADING, NOT_CONNECTED};
 
 /// The width of a sound dropdown beside a notification switch.
 const SOUND_SELECT_WIDTH: f32 = 120.0;
+/// The width of the custom `#rrggbb` hex field in the Accent row.
+const ACCENT_HEX_WIDTH: f32 = 112.0;
 
 /// What a live row needs from the page: the store's values, the connection and the last refusal.
 pub(super) struct LiveFrame<'a> {
@@ -32,6 +39,10 @@ pub(super) struct LiveFrame<'a> {
     /// The last refused write, as `(key, sentence)`.
     pub notice: Option<&'a (String, String)>,
     pub shell: &'a WeakEntity<Shell>,
+    pub accent_field: &'a Entity<TextField>,
+    pub accent_custom_open: bool,
+    pub accent_custom_text: &'a str,
+    pub accent_error: Option<&'a str>,
 }
 
 /// Adds the state of a live setting to its row and returns its control: off with the reason until the service is
@@ -60,6 +71,10 @@ pub(super) fn live_row(
     }
     if let Some((_, sentence)) = frame.notice.filter(|(refused, _)| refused == key) {
         row = row.status(RowStatus::Error(sentence.clone().into()));
+    } else if matches!(live, Live::Colour(_))
+        && let Some(err) = frame.accent_error
+    {
+        row = row.status(RowStatus::Error(err.to_owned().into()));
     }
     if held.is_some_and(|value| !value.is_default) && reason.is_none() {
         let shell = frame.shell.clone();
@@ -121,6 +136,7 @@ pub(super) fn live_row(
             row = row.stacked(true);
             checkboxes(id, key, options, held, enabled, frame.shell)
         }
+        Live::Colour(_) => accent_control(id, held, enabled, frame, theme),
     };
     (row, Some(control))
 }
@@ -219,6 +235,195 @@ fn checkboxes(
             found(mark.to_string(), checkbox)
         }))
         .into_any_element()
+}
+
+/// Six accent preset swatches, an optional custom `#rrggbb` swatch and input, and the
+/// contrast-checked status line.
+fn accent_control(
+    id: &SharedString,
+    held: Option<&ConfigValue>,
+    enabled: bool,
+    frame: &LiveFrame<'_>,
+    theme: &Theme,
+) -> AnyElement {
+    let active_seed = held.and_then(colour_seed);
+    let mut swatches = div()
+        .id(SharedString::from(format!("{id}-swatches")))
+        .role(Role::RadioGroup)
+        .aria_label("Accent")
+        .flex()
+        .items_center()
+        .gap(px(SPACE_1));
+
+    for preset in AccentPreset::ALL {
+        let derived = derive_accent(AccentSeed::Preset(preset), &theme.palette, theme.appearance);
+        let selected = active_seed == Some(AccentSeed::Preset(preset));
+        let swatch_id = SharedString::from(format!("{id}-{}", preset.word()));
+        let selector = swatch_id.to_string();
+        let mut swatch = div()
+            .id(swatch_id)
+            .role(Role::RadioButton)
+            .aria_label(preset.label())
+            .aria_toggled(Toggled::from(selected))
+            .size(px(SIZE_ICON_MD))
+            .rounded(px(RADIUS_FULL))
+            .bg(if enabled {
+                derived.accent.r#default
+            } else {
+                theme.palette.fill.disabled
+            })
+            .border_2()
+            .border_color(if selected && enabled {
+                theme.palette.text.primary
+            } else {
+                theme.palette.border.strong
+            });
+        if enabled {
+            let shell = frame.shell.clone();
+            swatch = swatch.cursor_pointer().on_click(move |_, _, cx| {
+                let _ = shell.update(cx, |shell, cx| shell.select_accent_preset(preset, cx));
+            });
+        }
+        swatches = swatches.child(
+            div()
+                .debug_selector(move || selector)
+                .child(a11y::disabled(swatch, !enabled)),
+        );
+    }
+
+    if let Some(AccentSeed::Custom(custom_color)) = active_seed {
+        let derived = derive_accent(
+            AccentSeed::Custom(custom_color),
+            &theme.palette,
+            theme.appearance,
+        );
+        let swatch_id = SharedString::from(format!("{id}-custom-swatch"));
+        let selector = swatch_id.to_string();
+        let mut swatch = div()
+            .id(swatch_id)
+            .role(Role::RadioButton)
+            .aria_label(format!("Custom {}", format_hex(custom_color)))
+            .aria_toggled(Toggled::from(true))
+            .size(px(SIZE_ICON_MD))
+            .rounded(px(RADIUS_FULL))
+            .bg(if enabled {
+                derived.accent.r#default
+            } else {
+                theme.palette.fill.disabled
+            })
+            .border_2()
+            .border_color(if enabled {
+                theme.palette.text.primary
+            } else {
+                theme.palette.border.strong
+            });
+        if enabled {
+            let shell = frame.shell.clone();
+            swatch = swatch.cursor_pointer().on_click(move |_, window, cx| {
+                let _ = shell.update(cx, |shell, cx| shell.toggle_custom_accent(window, cx));
+            });
+        }
+        swatches = swatches.child(
+            div()
+                .debug_selector(move || selector)
+                .child(a11y::disabled(swatch, !enabled)),
+        );
+    }
+
+    let custom_button = {
+        let shell = frame.shell.clone();
+        Button::new(SharedString::from(format!("{id}-custom")), "Custom colour")
+            .variant(ButtonVariant::Ghost)
+            .disabled(!enabled)
+            .on_click(move |window, cx| {
+                let _ = shell.update(cx, |shell, cx| shell.toggle_custom_accent(window, cx));
+            })
+    };
+
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .min_w_0()
+        .gap(px(SPACE_2))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(SPACE_2))
+                .child(swatches)
+                .child(custom_button),
+        );
+
+    if frame.accent_custom_open {
+        let preview_color = parse_hex(frame.accent_custom_text.trim())
+            .map(|c| {
+                derive_accent(AccentSeed::Custom(c), &theme.palette, theme.appearance)
+                    .accent
+                    .r#default
+            })
+            .unwrap_or(theme.palette.fill.disabled);
+        let apply_shell = frame.shell.clone();
+        let hex_selector = format!("{id}-hex");
+        column = column.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(SPACE_2))
+                .child(
+                    div()
+                        .size(px(SIZE_ICON_MD))
+                        .rounded(px(RADIUS_FULL))
+                        .bg(preview_color)
+                        .border_1()
+                        .border_color(theme.palette.border.strong),
+                )
+                .child(
+                    div()
+                        .w(px(ACCENT_HEX_WIDTH))
+                        .debug_selector(move || hex_selector)
+                        .child(frame.accent_field.clone()),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("{id}-apply")), "Apply")
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(!enabled)
+                        .on_click(move |_, cx| {
+                            let _ =
+                                apply_shell.update(cx, |shell, cx| shell.save_custom_accent(cx));
+                        }),
+                ),
+        );
+    }
+
+    let status_line = if enabled {
+        let contrast_selector = format!("{id}-contrast");
+        div()
+            .debug_selector(move || contrast_selector)
+            .flex()
+            .items_center()
+            .gap(px(SPACE_1))
+            .child(
+                Icon::new(IconName::CircleCheck)
+                    .size(IconSize::XSmall)
+                    .color(theme.palette.status.success_fg),
+            )
+            .child(
+                div()
+                    .text_style(TYPE_CAPTION)
+                    .text_color(theme.palette.text.secondary)
+                    .child("Contrast checked for text on accent, focus ring and links"),
+            )
+    } else {
+        div()
+            .text_style(TYPE_CAPTION)
+            .text_color(theme.palette.text.tertiary)
+            .child("Contrast check appears when you choose a colour.")
+    };
+
+    column.child(status_line).into_any_element()
 }
 
 /// A number setting: its value with a decrease and an increase button, and its unit.
@@ -325,6 +530,10 @@ impl Shell {
 
     /// Puts the core setting `key` back to its default through `config.reset`.
     pub(super) fn reset_setting(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        if key == APPEARANCE_ACCENT_KEY {
+            self.accent_custom_open = false;
+            self.accent_input_error = None;
+        }
         let Some(service) = self.service.clone() else {
             return;
         };
@@ -341,6 +550,47 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// Picks one of the six documented accent presets and writes `appearance.accent`.
+    pub(super) fn select_accent_preset(&mut self, preset: AccentPreset, cx: &mut Context<Self>) {
+        self.accent_custom_open = false;
+        self.accent_input_error = None;
+        self.write_setting(APPEARANCE_ACCENT_KEY, Value::from(preset.word()), cx);
+    }
+
+    /// Toggles the custom `#rrggbb` input open or closed, seeding and focusing it when opened.
+    pub(super) fn toggle_custom_accent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.accent_custom_open = !self.accent_custom_open;
+        self.accent_input_error = None;
+        if self.accent_custom_open {
+            let initial = match self.stored_app_accent(cx) {
+                AccentSeed::Custom(color) => format_hex(color),
+                AccentSeed::Preset(_) => format_hex(cx.theme().palette.accent.r#default),
+            };
+            let field = self.accent_field.clone();
+            field.update(cx, |field, cx| {
+                field.set_text(&initial, window, cx);
+                field.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Validates the custom `#rrggbb` input and writes `appearance.accent` when valid.
+    pub(super) fn save_custom_accent(&mut self, cx: &mut Context<Self>) {
+        let text = self.accent_field.read(cx).text().to_owned();
+        match normalise_custom_hex(&text) {
+            Ok(hex) => {
+                self.accent_input_error = None;
+                self.accent_custom_open = false;
+                self.write_setting(APPEARANCE_ACCENT_KEY, Value::from(hex), cx);
+            }
+            Err(message) => {
+                self.accent_input_error = Some(message.to_owned());
+                cx.notify();
+            }
+        }
     }
 
     /// Keeps the refusal of the last write to `key`, or clears it once a write to `key` is stored.
