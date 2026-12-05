@@ -58,6 +58,9 @@ pub const TERMINAL_WAIT: &str = "terminal-wait/1";
 /// `include_secrets` on `terminal.create`: injects global and project vault secrets into a host-admin terminal
 /// (decision 0232). A service without it would ignore the field, so the client refuses before sending.
 pub const TERMINAL_SECRETS_ENV: &str = "terminal-secrets-env/1";
+/// `terminal.ref_add`, `terminal.ref_remove` and `references` on `terminal.list`: cross-workspace terminal references
+/// (decision 0231).
+pub const TERMINAL_REFERENCE: &str = "terminal-reference/1";
 /// Binary frame kinds beyond JSON; terminal output rides on frame kind `0x02`.
 pub const BINARY_FRAMES: &str = "binary-frames/1";
 /// Agent methods (`agent.*`) and the agent watch stream (decision 0057).

@@ -116,6 +116,8 @@ const SCOPED: &[&str] = &[
     "terminal.create",
     "terminal.input",
     "terminal.kill",
+    "terminal.ref_add",
+    "terminal.ref_remove",
     "terminal.resize",
     // Workspaces, by `workspace` or `project`.
     "workspace.archive",
@@ -896,6 +898,51 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_run_references_terminals_only_when_both_workspaces_are_in_scope() {
+        for method in ["terminal.ref_add", "terminal.ref_remove"] {
+            // Both ws-9 (target) and shell/ws-1 (source) are in proj-1 -> allowed.
+            assert!(
+                guard(
+                    method,
+                    serde_json::json!({ "workspace": "ws-9", "terminal": "shell" })
+                )
+                .is_ok(),
+                "{method}"
+            );
+            // Target workspace in proj-2 -> refused.
+            assert_eq!(
+                refused(
+                    method,
+                    serde_json::json!({ "workspace": "ws-2", "terminal": "shell" })
+                )
+                .code,
+                codes::PERMISSION_RUN_SCOPE,
+                "{method}"
+            );
+            // Source terminal in proj-2 -> refused even when target workspace is in proj-1.
+            assert_eq!(
+                refused(
+                    method,
+                    serde_json::json!({ "workspace": "ws-1", "terminal": "far-shell" })
+                )
+                .code,
+                codes::PERMISSION_RUN_SCOPE,
+                "{method}"
+            );
+            // Missing terminal -> fails closed.
+            assert_eq!(
+                refused(
+                    method,
+                    serde_json::json!({ "workspace": "ws-1", "terminal": "missing" })
+                )
+                .code,
+                codes::PERMISSION_RUN_SCOPE,
+                "{method}"
+            );
+        }
     }
 
     #[test]
