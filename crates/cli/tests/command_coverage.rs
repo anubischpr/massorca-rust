@@ -244,6 +244,8 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "workspace.create",
             "workspace.current",
             "workspace.list",
+            "workspace.parent.clear",
+            "workspace.parent.set",
             "workspace.pin",
             "workspace.rename",
             "workspace.rm",

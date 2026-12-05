@@ -130,6 +130,7 @@ mod tests {
             in_place: false,
             archived: false,
             pinned: false,
+            parent: None,
             startup_agent: None,
         }
     }

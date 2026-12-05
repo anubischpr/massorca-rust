@@ -39,6 +39,8 @@ pub const WORKSPACE_STOP_RUNS: &str = "workspace-stop-runs/1";
 pub const WORKSPACE_ARCHIVE: &str = "workspace-archive/1";
 /// `workspace.pin` and `workspace.unpin` (decision 0187): a pin is stored, and no listing is ordered by it.
 pub const WORKSPACE_PIN: &str = "workspace-pin/1";
+/// `workspace.set_parent`, the `parent` field of a workspace and the `parent` filter of `workspace.list` (decision 0202).
+pub const WORKSPACE_LINEAGE: &str = "workspace-lineage/1";
 pub const EVENTS: &str = "events/1";
 pub const CONFIG: &str = "config/1";
 /// Paired devices and pairing offers (decision 0041).
@@ -53,6 +55,9 @@ pub const PAIRING_CANCEL: &str = "pairing-cancel/1";
 pub const TERMINALS: &str = "terminals/1";
 /// `terminal.wait`: a bounded wait for a terminal's exit (decision 0087).
 pub const TERMINAL_WAIT: &str = "terminal-wait/1";
+/// `include_secrets` on `terminal.create`: injects global and project vault secrets into a host-admin terminal
+/// (decision 0232). A service without it would ignore the field, so the client refuses before sending.
+pub const TERMINAL_SECRETS_ENV: &str = "terminal-secrets-env/1";
 /// Binary frame kinds beyond JSON; terminal output rides on frame kind `0x02`.
 pub const BINARY_FRAMES: &str = "binary-frames/1";
 /// Agent methods (`agent.*`) and the agent watch stream (decision 0057).

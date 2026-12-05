@@ -67,6 +67,10 @@ pub struct TerminalCreateParams {
     /// A retry with the same id returns the first result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Injects global and project vault secrets into the terminal environment (decision 0232).
+    /// Requires host-admin scope and capability `terminal-secrets-env/1`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_secrets: bool,
 }
 
 /// Params of `terminal.list`.

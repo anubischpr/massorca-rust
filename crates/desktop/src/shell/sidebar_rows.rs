@@ -18,7 +18,7 @@ use massorca_ui::components::icon_button::IconButton;
 use massorca_ui::components::list_row::TREE_INDENT;
 use massorca_ui::components::project_mark::{emoji_mark, image_mark, lucide_icon};
 use massorca_ui::components::sidebar_row::{HostConnection, SidebarRow};
-use massorca_ui::tokens::SPACE_2;
+use massorca_ui::tokens::{SPACE_1, SPACE_2};
 
 /// The tree level of each kind, for assistive tech: host 1, session 2, child sessions one deeper.
 const HOST_LEVEL: usize = 1;
@@ -79,6 +79,42 @@ fn in_place_marker(workspace_id: &str) -> impl IntoElement {
         .child(Badge::text("In place").tone(BadgeTone::Neutral))
 }
 
+/// The Pinned marker of a pinned workspace row (decision 0187), found by its selector.
+fn pinned_marker(workspace_id: &str) -> impl IntoElement {
+    let selector = format!("sidebar-pinned-{workspace_id}");
+    div()
+        .debug_selector(move || selector)
+        .child(Badge::text("Pinned").tone(BadgeTone::Neutral))
+}
+
+/// The Archived marker of an archived workspace row shown under Show archived (decision 0187).
+fn archived_marker(workspace_id: &str) -> impl IntoElement {
+    let selector = format!("sidebar-archived-{workspace_id}");
+    div()
+        .debug_selector(move || selector)
+        .child(Badge::text("Archived").tone(BadgeTone::Neutral))
+}
+
+/// Combines trailing markers without letting one overwrite another.
+fn trailing_items(items: Vec<AnyElement>) -> Option<AnyElement> {
+    let mut iter = items.into_iter();
+    let first = iter.next()?;
+    let Some(second) = iter.next() else {
+        return Some(first);
+    };
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(SPACE_1))
+        .child(first)
+        .child(second);
+    for item in iter {
+        row = row.child(item);
+    }
+    Some(row.into_any_element())
+}
+
 /// One row of the project tree, identified by its position in the list.
 pub(super) fn tree_row(
     row: &TreeRow,
@@ -134,21 +170,31 @@ pub(super) fn tree_row(
             tooltip,
             workspace_id,
             dimmed,
+            archived,
+            pinned,
             local,
             host,
         } => {
             let mut row = session_row(id, title, *agent, *state, *depth, *selected);
             row = row.tooltip_lines(row_tooltip_lines(tooltip));
-            if *dimmed {
+            if *dimmed || *archived {
                 row = row.dimmed(true);
             }
+            let mut trailing = Vec::new();
+            if *pinned {
+                trailing.push(pinned_marker(workspace_id).into_any_element());
+            }
+            if *archived {
+                trailing.push(archived_marker(workspace_id).into_any_element());
+            }
             // An unread session shows an accent dot, and its title in body-strong (WS-33).
-            let row = if *unread {
-                row.title_strong(true)
-                    .trailing(Badge::dot().tone(BadgeTone::Accent))
-            } else {
-                row
-            };
+            if *unread {
+                row = row.title_strong(true);
+                trailing.push(Badge::dot().tone(BadgeTone::Accent).into_any_element());
+            }
+            if let Some(trailing) = trailing_items(trailing) {
+                row = row.trailing(trailing);
+            }
             // A click opens the session, and tells the service it was seen when it was unread (WS-33).
             let (open_shell, open_id) = (shell.clone(), session_id.clone());
             let row = row.on_click(move |_, _, cx| {
@@ -184,6 +230,8 @@ pub(super) fn tree_row(
             agent,
             tooltip,
             dimmed,
+            archived,
+            pinned,
             local,
         } => {
             let mut row =
@@ -192,11 +240,21 @@ pub(super) fn tree_row(
             if let Some(tooltip) = tooltip {
                 row = row.tooltip(tooltip.clone());
             }
-            if *dimmed {
+            if *dimmed || *archived {
                 row = row.dimmed(true);
             }
+            let mut trailing = Vec::new();
             if *in_place {
-                row = row.trailing(in_place_marker(workspace_id));
+                trailing.push(in_place_marker(workspace_id).into_any_element());
+            }
+            if *pinned {
+                trailing.push(pinned_marker(workspace_id).into_any_element());
+            }
+            if *archived {
+                trailing.push(archived_marker(workspace_id).into_any_element());
+            }
+            if let Some(trailing) = trailing_items(trailing) {
+                row = row.trailing(trailing);
             }
             // Right click opens the workspace's menu while it has no session, as a session row does (A97).
             let (menu_shell, menu_workspace) = (shell.clone(), workspace_id.clone());

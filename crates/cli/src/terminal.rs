@@ -91,6 +91,9 @@ pub struct TerminalCreateArgs {
     /// Title of the terminal.
     #[arg(long, value_name = "TITLE")]
     pub title: Option<String>,
+    /// Inject global and project vault secrets into the terminal environment (host-admin only).
+    #[arg(long)]
+    pub with_secrets: bool,
 }
 
 #[derive(Debug, Args)]
@@ -266,6 +269,7 @@ fn create_params(args: TerminalCreateArgs) -> Result<TerminalCreateParams, CliEr
         rows: args.rows,
         title: args.title,
         request_id: None,
+        include_secrets: args.with_secrets,
     })
 }
 
@@ -408,6 +412,9 @@ pub fn terminal_details(terminal: &Terminal) -> Vec<String> {
     }
     if let Some(title) = &terminal.title {
         lines.push(format!("title: {title}"));
+    }
+    if terminal.holds_secrets {
+        lines.push("holds secrets: yes".to_owned());
     }
     if terminal.git_credential_guard {
         lines.push("git credential guard: on".to_owned());

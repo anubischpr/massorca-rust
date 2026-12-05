@@ -27,6 +27,7 @@ async fn listed(
             &WorkspaceListParams {
                 project: Some(project.to_owned()),
                 include_archived,
+                parent: None,
             },
         )
         .await
@@ -193,6 +194,7 @@ async fn a_plain_workspace_keeps_its_wire_shape_in_the_listing() {
             &WorkspaceListParams {
                 project: None,
                 include_archived: false,
+                parent: None,
             },
         )
         .await

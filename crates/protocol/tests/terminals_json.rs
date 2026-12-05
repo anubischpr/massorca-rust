@@ -112,6 +112,7 @@ fn create_params_omit_unset_options() {
             rows: None,
             title: None,
             request_id: None,
+            include_secrets: false,
         },
         &json!({ "workspace": "w-1" }),
     );
@@ -132,6 +133,7 @@ fn create_params_carry_every_option() {
             rows: Some(30),
             title: Some("build".to_owned()),
             request_id: Some("r-1".to_owned()),
+            include_secrets: true,
         },
         &json!({
             "workspace": "w-1",
@@ -141,9 +143,17 @@ fn create_params_carry_every_option() {
             "cols": 100,
             "rows": 30,
             "title": "build",
-            "request_id": "r-1"
+            "request_id": "r-1",
+            "include_secrets": true
         }),
     );
+}
+
+#[test]
+fn create_params_from_older_clients_decode_without_include_secrets() {
+    let params: terminals::TerminalCreateParams =
+        serde_json::from_value(json!({ "workspace": "w-1" })).expect("decodes");
+    assert!(!params.include_secrets);
 }
 
 #[test]

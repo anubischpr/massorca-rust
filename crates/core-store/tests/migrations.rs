@@ -379,3 +379,34 @@ fn a_workspace_from_before_the_archive_and_pin_step_is_neither_archived_nor_pinn
         Some(WorkspaceFlags::default())
     );
 }
+
+#[test]
+fn a_workspace_from_before_the_parent_step_has_no_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store_path(&dir);
+    {
+        // Every frozen step, as an older build left the file: the file steps are still pending.
+        let connection = Connection::open(&path).unwrap();
+        for step in MIGRATIONS.iter() {
+            connection.execute_batch(step.sql).unwrap();
+        }
+        connection
+            .execute_batch(&format!(
+                "PRAGMA user_version = {};
+                 INSERT INTO projects (id, kind, path, path_key, name, workspaces_root, added_at)
+                 VALUES ('p1', 'git', '/repos/app', '/repos/app', 'app', '/ws', 1);
+                 INSERT INTO workspaces (id, project_id, kind, name, path, path_key, branch, base_ref, created_branch, state, request_id, created_at)
+                 VALUES ('w1', 'p1', 'worktree', 'otter', '/ws/otter', '/ws/otter', 'otter', 'main', 1, 'ready', NULL, 1),
+                        ('w2', 'p1', 'worktree', 'heron', '/ws/heron', '/ws/heron', 'heron', 'main', 1, 'ready', NULL, 2);",
+                latest()
+            ))
+            .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+
+    assert_eq!(user_version(&path), latest());
+    assert_eq!(store.workspace_parent("w1").unwrap(), None);
+    assert_eq!(store.workspace_parent("w2").unwrap(), None);
+    assert!(store.get_workspace("w2").unwrap().is_some());
+}

@@ -86,6 +86,11 @@ pub(super) struct SettingsFrame<'a> {
     pub config: Vec<ConfigValue>,
     /// The last refused write of such a row, as `(key, sentence)`.
     pub setting_notice: Option<(String, String)>,
+    /// Custom `#rrggbb` accent input state (SET-01).
+    pub accent_field: &'a Entity<TextField>,
+    pub accent_custom_open: bool,
+    pub accent_custom_text: String,
+    pub accent_error: Option<String>,
 }
 
 /// The Settings page: navigation, search and the rows of the chosen section.
@@ -394,6 +399,10 @@ fn row(
                 connected: frame.connection.is_connected(),
                 notice: frame.setting_notice.as_ref(),
                 shell: &frame.shell,
+                accent_field: frame.accent_field,
+                accent_custom_open: frame.accent_custom_open,
+                accent_custom_text: &frame.accent_custom_text,
+                accent_error: frame.accent_error.as_deref(),
             };
             live_row(row, live, &id, spec.label, &live_frame, &theme)
         }
