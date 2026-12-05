@@ -132,6 +132,18 @@ pub(crate) enum Command {
         params: WorkspaceRemoveParams,
         reply: oneshot::Sender<Result<WorkspaceRemoved, Refusal>>,
     },
+    /// `workspace.archive` or `workspace.unarchive` (`workspace-archive/1`), answered with the workspace.
+    WorkspaceArchive {
+        workspace: String,
+        archived: bool,
+        reply: oneshot::Sender<Result<Workspace, Refusal>>,
+    },
+    /// `workspace.pin` or `workspace.unpin` (`workspace-pin/1`), answered with the workspace.
+    WorkspacePin {
+        workspace: String,
+        pinned: bool,
+        reply: oneshot::Sender<Result<Workspace, Refusal>>,
+    },
     AddProject {
         params: ProjectAddParams,
         reply: oneshot::Sender<Result<Project, Refusal>>,
@@ -473,6 +485,32 @@ impl ServiceHandle {
         params: WorkspaceCreateParams,
     ) -> Result<Workspace, Refusal> {
         self.ask(|reply| Command::Create { params, reply }).await
+    }
+
+    /// `workspace.archive` or `workspace.unarchive` (`workspace-archive/1`, decision 0187).
+    /// The store takes the workspace from the answer.
+    pub async fn workspace_archive(
+        &self,
+        workspace: &str,
+        archived: bool,
+    ) -> Result<Workspace, Refusal> {
+        self.ask(|reply| Command::WorkspaceArchive {
+            workspace: workspace.to_owned(),
+            archived,
+            reply,
+        })
+        .await
+    }
+
+    /// `workspace.pin` or `workspace.unpin` (`workspace-pin/1`, decision 0187).
+    /// The store takes the workspace from the answer.
+    pub async fn workspace_pin(&self, workspace: &str, pinned: bool) -> Result<Workspace, Refusal> {
+        self.ask(|reply| Command::WorkspacePin {
+            workspace: workspace.to_owned(),
+            pinned,
+            reply,
+        })
+        .await
     }
 
     /// `git.branches` for a workspace: the repository's local branch names, the current one first. Branches belong to the
@@ -1058,10 +1096,13 @@ impl Link {
     async fn subscribe_and_list(&self, client: &Client) -> Result<Subscription, ClientError> {
         let events = client.subscribe_events().await?;
         let projects = client.project_list().await?.projects;
+        let workspace_archive =
+            client.has_capability(massorca_protocol::capabilities::WORKSPACE_ARCHIVE);
+        let workspace_pin = client.has_capability(massorca_protocol::capabilities::WORKSPACE_PIN);
         let workspaces = client
             .workspace_list(&WorkspaceListParams {
                 project: None,
-                include_archived: false,
+                include_archived: workspace_archive,
             })
             .await?
             .workspaces;
@@ -1134,6 +1175,8 @@ impl Link {
         self.emit(StoreUpdate::AgentArchiveOffered(
             client.has_capability(agent_forget::AGENT_ARCHIVE),
         ));
+        self.emit(StoreUpdate::WorkspaceArchiveOffered(workspace_archive));
+        self.emit(StoreUpdate::WorkspacePinOffered(workspace_pin));
         self.emit(StoreUpdate::ProgramUpdateOffered(client.has_capability(
             massorca_protocol::capabilities::EXTENSIONS_PROGRAMS,
         )));
@@ -1611,6 +1654,46 @@ fn spawn_call(
                 let _ = reply.send(result);
             });
         }
+        Command::WorkspaceArchive {
+            workspace,
+            archived,
+            reply,
+        } => {
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                let params = WorkspaceRef { workspace };
+                let result = if archived {
+                    client.workspace_archive(&params).await
+                } else {
+                    client.workspace_unarchive(&params).await
+                }
+                .map_err(|error| Refusal::from(&error));
+                if let Ok(workspace) = &result {
+                    let _ = updates.send(StoreUpdate::WorkspaceChanged(workspace.clone()));
+                }
+                let _ = reply.send(result);
+            });
+        }
+        Command::WorkspacePin {
+            workspace,
+            pinned,
+            reply,
+        } => {
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                let params = WorkspaceRef { workspace };
+                let result = if pinned {
+                    client.workspace_pin(&params).await
+                } else {
+                    client.workspace_unpin(&params).await
+                }
+                .map_err(|error| Refusal::from(&error));
+                if let Ok(workspace) = &result {
+                    let _ = updates.send(StoreUpdate::WorkspaceChanged(workspace.clone()));
+                }
+                let _ = reply.send(result);
+            });
+        }
         Command::UpdateProject { params, reply } => {
             tokio::spawn(async move {
                 let result = client
@@ -1846,6 +1929,9 @@ fn refuse_while_down(command: Command) {
             let _ = reply.send(Err(refusal));
         }
         Command::Remove { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        Command::WorkspaceArchive { reply, .. } | Command::WorkspacePin { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         Command::AddProject { reply, .. } => {

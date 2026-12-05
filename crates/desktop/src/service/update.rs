@@ -125,6 +125,10 @@ pub enum StoreUpdate {
     ProjectEditsOffered(bool),
     /// Whether the service offers `agent-archive/1` on `agent.forget`, read on each connect.
     AgentArchiveOffered(bool),
+    /// Whether the service offers `workspace-archive/1` (decision 0187), read on each connect.
+    WorkspaceArchiveOffered(bool),
+    /// Whether the service offers `workspace-pin/1` (decision 0187), read on each connect.
+    WorkspacePinOffered(bool),
     /// Whether the service offers host program updates (`extensions-programs/1`, decision 0151).
     ProgramUpdateOffered(bool),
     /// Whether the service offers host program reinstalls (`extensions-reinstall/1`, decision 0155).
@@ -408,6 +412,10 @@ pub struct StoreState {
     pub project_edits: bool,
     /// Whether the service offers `agent-archive/1` on `agent.forget`; without it no session can be deleted.
     pub agent_archive: bool,
+    /// Whether the service offers `workspace-archive/1`; without it archived workspaces are not fetched or toggled.
+    pub workspace_archive: bool,
+    /// Whether the service offers `workspace-pin/1`; without it workspaces cannot be pinned or unpinned.
+    pub workspace_pin: bool,
     /// Whether the service offers `extensions-programs/1`; without it no tool shows Update.
     pub program_update: bool,
     /// Whether the service offers `extensions-reinstall/1`; without it no installed program shows Reinstall.
@@ -484,6 +492,8 @@ impl Default for StoreState {
             git_sync: false,
             project_edits: false,
             agent_archive: false,
+            workspace_archive: false,
+            workspace_pin: false,
             program_update: false,
             program_reinstall: false,
             agent_kind_chat: BTreeMap::new(),
@@ -539,16 +549,10 @@ impl StoreState {
                 self.projects.sort_by(project_order);
             }
             StoreUpdate::ProjectGone(id) => self.projects.retain(|p| p.id != id),
-            // An archived workspace leaves the store, as the resync leaves it out (WS-44). A read after
-            // workspace.updated must not put it back.
-            StoreUpdate::WorkspaceChanged(workspace) if workspace.archived => {
-                self.workspaces.retain(|w| w.id != workspace.id);
-                self.git.remove(&workspace.id);
-                self.awaiting_session.remove(&workspace.id);
-            }
             StoreUpdate::WorkspaceChanged(workspace) => {
                 // Only a workspace that appears after the first list was created while this app runs (A97).
                 if self.loaded
+                    && !workspace.archived
                     && self.workspace(&workspace.id).is_none()
                     && !self.workspace_has_session(&workspace.id)
                 {
@@ -648,6 +652,8 @@ impl StoreState {
             StoreUpdate::GitSyncOffered(offered) => self.git_sync = offered,
             StoreUpdate::ProjectEditsOffered(offered) => self.project_edits = offered,
             StoreUpdate::AgentArchiveOffered(offered) => self.agent_archive = offered,
+            StoreUpdate::WorkspaceArchiveOffered(offered) => self.workspace_archive = offered,
+            StoreUpdate::WorkspacePinOffered(offered) => self.workspace_pin = offered,
             StoreUpdate::ProgramUpdateOffered(offered) => self.program_update = offered,
             StoreUpdate::ProgramReinstallOffered(offered) => self.program_reinstall = offered,
             StoreUpdate::AgentKindChatResync(chats) => self.agent_kind_chat = chats,
@@ -2412,13 +2418,39 @@ mod tests {
     }
 
     #[test]
-    fn an_archived_workspace_update_does_not_bring_the_workspace_back() {
+    fn an_archived_workspace_update_keeps_the_workspace_with_its_archived_flag() {
         let mut state = resynced();
         let mut archived = workspace("w1", "p1", "first", 10);
         archived.archived = true;
+        archived.pinned = true;
         state.apply(StoreUpdate::WorkspaceChanged(archived), Instant::now());
-        assert!(state.workspace("w1").is_none());
-        assert_eq!(state.workspaces.len(), 1);
+        assert!(
+            state
+                .workspace("w1")
+                .is_some_and(|w| w.archived && w.pinned)
+        );
+        assert_eq!(state.workspaces.len(), 2);
+
+        let mut unarchived = workspace("w1", "p1", "first", 10);
+        unarchived.archived = false;
+        unarchived.pinned = false;
+        state.apply(StoreUpdate::WorkspaceChanged(unarchived), Instant::now());
+        assert!(
+            state
+                .workspace("w1")
+                .is_some_and(|w| !w.archived && !w.pinned)
+        );
+    }
+
+    #[test]
+    fn workspace_archive_and_pin_capabilities_are_recorded_in_state() {
+        let mut state = StoreState::default();
+        assert!(!state.workspace_archive);
+        assert!(!state.workspace_pin);
+        state.apply(StoreUpdate::WorkspaceArchiveOffered(true), Instant::now());
+        state.apply(StoreUpdate::WorkspacePinOffered(true), Instant::now());
+        assert!(state.workspace_archive);
+        assert!(state.workspace_pin);
     }
 
     #[test]

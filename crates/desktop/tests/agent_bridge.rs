@@ -1461,3 +1461,105 @@ async fn a_writing_child_in_the_parent_worktree_reaches_the_store_with_its_paren
     drop(bridge);
     stop_service(service).await;
 }
+
+#[tokio::test]
+async fn a_workspace_archives_pins_and_survives_resync_through_the_bridge() {
+    let home = temp_home();
+    let repo_dir = home.path().with_file_name("repo");
+    repo(&repo_dir);
+    let folder_dir = home.path().with_file_name("notes");
+    std::fs::create_dir_all(&folder_dir).expect("folder dir");
+    let service = start_service(home.path()).await;
+
+    let mut bridge = ServiceBridge::start(profile(home.path()), connect_options(None))
+        .expect("the bridge starts");
+    let mut updates = bridge.take_updates().expect("the updates are there");
+    let mut state = StoreState::default();
+    fold_until(
+        &mut updates,
+        &mut state,
+        "workspace archive and pin capabilities",
+        |s| s.loaded && s.workspace_archive && s.workspace_pin,
+    )
+    .await;
+
+    let handle = bridge.handle();
+    let worktree = add_workspace(&handle, &repo_dir).await;
+    let folder_project = handle
+        .add_project(massorca_protocol::methods::projects::ProjectAddParams {
+            path: folder_dir.to_string_lossy().into_owned(),
+            kind: Some(massorca_protocol::methods::projects::ProjectKind::Folder),
+            ..base_project_add_params()
+        })
+        .await
+        .expect("folder project added");
+    let folder_ws = handle
+        .create_workspace(WorkspaceCreateParams {
+            project: folder_project.id.clone(),
+            name: "scratch".to_owned(),
+            ..base_workspace_create_params()
+        })
+        .await
+        .expect("folder workspace created");
+
+    for ws_id in [&worktree.id, &folder_ws.id] {
+        let pinned = handle
+            .workspace_pin(ws_id, true)
+            .await
+            .expect("pin workspace");
+        assert!(pinned.pinned);
+        fold_until(&mut updates, &mut state, "pinned workspace", |s| {
+            s.workspace(ws_id).is_some_and(|w| w.pinned)
+        })
+        .await;
+
+        let archived = handle
+            .workspace_archive(ws_id, true)
+            .await
+            .expect("archive workspace");
+        assert!(archived.archived);
+        fold_until(&mut updates, &mut state, "archived workspace", |s| {
+            s.workspace(ws_id).is_some_and(|w| w.archived)
+        })
+        .await;
+    }
+
+    // Reconnecting fetches archived workspaces too when the service offers workspace-archive/1.
+    drop(bridge);
+    let mut second = ServiceBridge::start(profile(home.path()), connect_options(None))
+        .expect("second bridge starts");
+    let mut second_updates = second.take_updates().expect("second updates");
+    let mut second_state = StoreState::default();
+    fold_until(
+        &mut second_updates,
+        &mut second_state,
+        "resync with archived workspaces",
+        |s| s.loaded && s.workspaces.len() >= 2,
+    )
+    .await;
+    assert!(
+        second_state
+            .workspace(&worktree.id)
+            .is_some_and(|w| w.archived && w.pinned)
+    );
+    assert!(
+        second_state
+            .workspace(&folder_ws.id)
+            .is_some_and(|w| w.archived && w.pinned)
+    );
+
+    let second_handle = second.handle();
+    let unarchived = second_handle
+        .workspace_archive(&worktree.id, false)
+        .await
+        .expect("unarchive workspace");
+    assert!(!unarchived.archived);
+    let unpinned = second_handle
+        .workspace_pin(&worktree.id, false)
+        .await
+        .expect("unpin workspace");
+    assert!(!unpinned.pinned);
+
+    drop(second);
+    stop_service(service).await;
+}
