@@ -570,6 +570,7 @@ async fn removing_a_workspace_stops_its_terminals_first() {
                 rows: None,
                 title: None,
                 request_id: None,
+                include_secrets: false,
             },
         )
         .await
