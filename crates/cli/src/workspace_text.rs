@@ -185,6 +185,11 @@ pub fn workspace_details(workspace: &Workspace) -> Vec<String> {
     let mut lines = vec![
         format!("id: {}", workspace.id),
         format!("name: {}", workspace.name),
+    ];
+    if let Some(row_name) = &workspace.row_name {
+        lines.push(format!("row name: {row_name}"));
+    }
+    lines.extend([
         format!(
             "name generated: {}",
             if workspace.name_generated {
@@ -195,7 +200,7 @@ pub fn workspace_details(workspace: &Workspace) -> Vec<String> {
         ),
         format!("project: {}", workspace.project_id),
         format!("kind: {}", workspace_kind(workspace.kind)),
-    ];
+    ]);
     if let Some(branch) = &workspace.branch {
         lines.push(format!("branch: {branch}"));
     }
@@ -230,6 +235,7 @@ pub fn workspace_table(workspaces: &[Workspace]) -> Vec<String> {
             vec![
                 workspace.id.clone(),
                 workspace.name.clone(),
+                workspace.row_name.clone().unwrap_or_else(|| "-".to_owned()),
                 workspace_kind(workspace.kind).to_owned(),
                 workspace.branch.clone().unwrap_or_else(|| "-".to_owned()),
                 workspace.path.clone(),
@@ -237,7 +243,10 @@ pub fn workspace_table(workspaces: &[Workspace]) -> Vec<String> {
             ]
         })
         .collect();
-    table(&["ID", "NAME", "KIND", "BRANCH", "PATH", "STATE"], rows)
+    table(
+        &["ID", "NAME", "ROW NAME", "KIND", "BRANCH", "PATH", "STATE"],
+        rows,
+    )
 }
 
 /// What a removal did: the workspace, the branch when it was deleted or kept, and a directory left in place.

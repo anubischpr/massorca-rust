@@ -506,7 +506,7 @@ pub enum WorkspaceCommand {
         #[arg(long)]
         allow_failed_archive: bool,
     },
-    /// Renames a workspace or sets its comment. A worktree's directory and branch keep their names.
+    /// Renames a workspace or sets its comment or one-line row name. A worktree's directory and branch keep their names.
     Update {
         /// Workspace id, name or path.
         workspace: String,
@@ -516,6 +516,9 @@ pub enum WorkspaceCommand {
         /// The comment shown on the workspace; an empty one clears it.
         #[arg(long)]
         comment: Option<String>,
+        /// A manual one-line label for the workspace row; an empty one clears it.
+        #[arg(long, value_name = "ROW_NAME")]
+        row_name: Option<String>,
     },
     /// Renames a workspace whose name the service chose, and its unpublished branch. The folder keeps its name.
     Rename {

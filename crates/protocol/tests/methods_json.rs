@@ -155,6 +155,7 @@ fn sample_workspace() -> workspaces::Workspace {
         prunable: None,
         base_refresh: None,
         comment: None,
+        row_name: None,
         setup: None,
         name_generated: false,
     }
@@ -603,8 +604,18 @@ fn workspace_update_params_send_only_the_fields_they_change() {
             workspace: "feat-x".to_owned(),
             name: None,
             comment: Some(String::new()),
+            row_name: None,
         },
         &json!({ "workspace": "feat-x", "comment": "" }),
+    );
+    assert_wire(
+        &workspaces::WorkspaceUpdateParams {
+            workspace: "feat-x".to_owned(),
+            name: None,
+            comment: None,
+            row_name: Some("Billing fix".to_owned()),
+        },
+        &json!({ "workspace": "feat-x", "row_name": "Billing fix" }),
     );
 }
 
@@ -622,6 +633,30 @@ fn workspace_carries_its_comment_only_when_one_is_set() {
         serde_json::to_value(&workspace).unwrap()["comment"],
         "waiting on review"
     );
+}
+
+#[test]
+fn workspace_carries_its_row_name_only_when_one_is_set() {
+    let mut workspace = sample_workspace();
+    assert!(
+        serde_json::to_value(&workspace)
+            .unwrap()
+            .get("row_name")
+            .is_none()
+    );
+    workspace.row_name = Some("Billing fix".to_owned());
+    assert_eq!(
+        serde_json::to_value(&workspace).unwrap()["row_name"],
+        "Billing fix"
+    );
+
+    let from_older: workspaces::Workspace =
+        serde_json::from_value(sample_workspace_json()).expect("decodes without row_name");
+    assert_eq!(from_older.row_name, None);
+    let params_from_older: workspaces::WorkspaceUpdateParams =
+        serde_json::from_value(json!({ "workspace": "feat-x", "comment": "note" }))
+            .expect("decodes without row_name");
+    assert_eq!(params_from_older.row_name, None);
 }
 
 #[test]

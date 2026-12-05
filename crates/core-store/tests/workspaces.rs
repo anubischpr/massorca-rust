@@ -621,3 +621,41 @@ fn origin_column(path: &std::path::Path, id: &str) -> Option<String> {
         )
         .unwrap()
 }
+
+#[test]
+fn row_name_defaults_to_none_persists_and_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite3");
+    let store = Store::open(&path).unwrap();
+    let project = project_row("alpha", "key-alpha");
+    store.insert_project(&project).unwrap();
+    let row = workspace_row(&project.id, "feature", "ws-feature");
+    store.insert_workspace(&row).unwrap();
+    let other = workspace_row(&project.id, "other", "ws-other");
+    store.insert_workspace(&other).unwrap();
+
+    assert_eq!(store.workspace_row_name(&row.id).unwrap(), None);
+    assert_eq!(store.workspace_row_name("missing").unwrap(), None);
+    assert!(!store.set_workspace_row_name("missing", Some("x")).unwrap());
+
+    assert!(
+        store
+            .set_workspace_row_name(&row.id, Some("Billing fix"))
+            .unwrap()
+    );
+    assert_eq!(
+        store.workspace_row_name(&row.id).unwrap().as_deref(),
+        Some("Billing fix")
+    );
+    assert_eq!(store.workspace_row_name(&other.id).unwrap(), None);
+
+    drop(store);
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(
+        reopened.workspace_row_name(&row.id).unwrap().as_deref(),
+        Some("Billing fix")
+    );
+
+    assert!(reopened.set_workspace_row_name(&row.id, None).unwrap());
+    assert_eq!(reopened.workspace_row_name(&row.id).unwrap(), None);
+}

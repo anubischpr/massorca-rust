@@ -449,6 +449,31 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// The manual one-line row name of workspace `id`; `None` when unset or there is no such workspace (decision 0230).
+    pub fn workspace_row_name(&self, id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .query_optional(
+                "SELECT row_name FROM workspaces WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<String>>("row_name"),
+            )?
+            .flatten())
+    }
+
+    /// Sets (`Some`) or clears (`None`) the manual one-line row name of workspace `id`. Returns whether a row was
+    /// found (decision 0230).
+    pub fn set_workspace_row_name(
+        &self,
+        id: &str,
+        row_name: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let changed = self.lock().execute(
+            "UPDATE workspaces SET row_name = ?2 WHERE id = ?1",
+            params![id, row_name],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Sets a workspace's name, branch and generated-name flag in one write; the path is kept. Returns whether a row
     /// changed. A name another workspace of the project holds is `StoreError::Conflict`.
     pub fn rename_workspace(

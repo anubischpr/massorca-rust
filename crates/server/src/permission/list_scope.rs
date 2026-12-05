@@ -146,6 +146,7 @@ mod tests {
             prunable: None,
             base_refresh: None,
             comment: None,
+            row_name: None,
             setup: None,
             name_generated: false,
             in_place: false,

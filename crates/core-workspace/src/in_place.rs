@@ -44,6 +44,7 @@ impl Workspaces {
                 id: link.parent_id,
                 origin: views::link_origin(link.origin),
             });
+        workspace.row_name = self.store.workspace_row_name(&row.id).ok().flatten();
         workspace
     }
 

@@ -171,16 +171,21 @@ pub async fn execute(
             workspace,
             name,
             comment,
+            row_name,
         } => {
             let updated = client
                 .workspace_update(&WorkspaceUpdateParams {
                     workspace: paths.selector(&workspace)?,
                     name,
                     comment,
+                    row_name,
                 })
                 .await?;
-            let line = workspace_text::workspace_line(&updated, "updated");
-            output.success(&updated, &[line]);
+            let mut lines = vec![workspace_text::workspace_line(&updated, "updated")];
+            if let Some(row_name) = &updated.row_name {
+                lines.push(format!("row name: {row_name}"));
+            }
+            output.success(&updated, &lines);
         }
         WorkspaceCommand::Rename {
             workspace,
