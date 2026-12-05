@@ -15,6 +15,7 @@ use massorca_protocol::methods::projects::{
 use massorca_protocol::methods::workspaces::{
     self, Workspace, WorkspaceCreateParams, WorkspaceKind, WorkspaceList, WorkspaceListParams,
     WorkspaceRef, WorkspaceRemoveParams, WorkspaceRemoved, WorkspaceRenameParams, WorkspaceState,
+    WorkspaceUpdateParams,
 };
 use massorca_protocol::{capabilities, codes};
 use tokio::time::timeout;
@@ -793,5 +794,89 @@ async fn an_in_place_workspace_is_the_project_checkout_and_removing_it_only_forg
         TOPIC_WORKSPACE_REMOVING
     );
     assert_eq!(next_event(&mut events).await.topic, TOPIC_WORKSPACE_REMOVED);
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn workspace_update_sets_publishes_persists_and_clears_row_name() {
+    let home = temp_home();
+    let repo = home.path().join("repo");
+    git_repo(&repo);
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    assert!(client.has_capability(capabilities::WORKSPACE_ROW_NAME));
+    let project = add_repo_project(&client, home.path(), &repo).await;
+    let created: Workspace = client
+        .call(workspaces::CREATE, &create_params(&project.name, "feature"))
+        .await
+        .expect("create");
+    let mut events = client.subscribe_events().await.expect("subscribe");
+
+    let updated = client
+        .workspace_update(&WorkspaceUpdateParams {
+            workspace: created.id.clone(),
+            name: None,
+            comment: None,
+            row_name: Some("  Billing fix  ".to_owned()),
+        })
+        .await
+        .expect("set row_name");
+    assert_eq!(updated.row_name.as_deref(), Some("Billing fix"));
+    assert_eq!(updated.name, "feature");
+    assert_eq!(
+        next_event(&mut events).await,
+        ChangeEvent {
+            topic: TOPIC_WORKSPACE_UPDATED.to_owned(),
+            id: created.id.clone(),
+        }
+    );
+
+    let bad = client
+        .workspace_update(&WorkspaceUpdateParams {
+            workspace: created.id.clone(),
+            name: None,
+            comment: None,
+            row_name: Some("line1\nline2".to_owned()),
+        })
+        .await
+        .expect_err("newline rejected");
+    assert_eq!(remote_code(&bad), codes::REQUEST_INVALID_PARAMS);
+
+    drop(events);
+    drop(client);
+    stop(running).await;
+
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let shown = client
+        .workspace_show(&WorkspaceRef {
+            workspace: created.id.clone(),
+        })
+        .await
+        .expect("show after restart");
+    assert_eq!(shown.row_name.as_deref(), Some("Billing fix"));
+    let listed = client
+        .workspace_list(&WorkspaceListParams {
+            project: Some(project.id.clone()),
+            include_archived: false,
+            parent: None,
+        })
+        .await
+        .expect("list after restart");
+    assert_eq!(
+        listed.workspaces[0].row_name.as_deref(),
+        Some("Billing fix")
+    );
+
+    let cleared = client
+        .workspace_update(&WorkspaceUpdateParams {
+            workspace: created.id.clone(),
+            name: None,
+            comment: None,
+            row_name: Some(String::new()),
+        })
+        .await
+        .expect("clear row_name");
+    assert_eq!(cleared.row_name, None);
     stop(running).await;
 }

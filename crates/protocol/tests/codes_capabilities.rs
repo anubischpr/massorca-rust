@@ -237,6 +237,7 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::WORKSPACE_ARCHIVE, "workspace-archive/1");
     assert_eq!(capabilities::WORKSPACE_PIN, "workspace-pin/1");
     assert_eq!(capabilities::WORKSPACE_LINEAGE, "workspace-lineage/1");
+    assert_eq!(capabilities::WORKSPACE_ROW_NAME, "workspace-row-name/1");
     assert_eq!(capabilities::GIT, "git/1");
     assert_eq!(capabilities::GIT_REBASE_BASE, "git-rebase-base/1");
     assert_eq!(capabilities::HOSTED_REVIEW, "hosted-review/1");

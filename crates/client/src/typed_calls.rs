@@ -278,11 +278,18 @@ impl Client {
         self.call(workspaces::REMOVE, params).await
     }
 
-    /// `workspace.update`: renames a workspace or sets its comment.
+    /// `workspace.update`: renames a workspace or sets its comment or row name.
     pub async fn workspace_update(
         &self,
         params: &WorkspaceUpdateParams,
     ) -> Result<Workspace, ClientError> {
+        if params.row_name.is_some() {
+            require_offered(
+                self.has_capability(capabilities::WORKSPACE_ROW_NAME),
+                capabilities::WORKSPACE_ROW_NAME,
+                "setting a workspace's row name",
+            )?;
+        }
         self.call(workspaces::UPDATE, params).await
     }
 

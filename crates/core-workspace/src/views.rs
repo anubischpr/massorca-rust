@@ -52,10 +52,11 @@ pub(crate) fn workspace(row: &WorkspaceRow) -> Workspace {
         prunable: None,
         base_refresh: None,
         comment: row.comment.clone(),
+        row_name: None,
         setup: None,
         name_generated: row.name_generated,
         in_place: row.in_place,
-        // Set by `Workspaces::view`, which reads them from the store (decisions 0187 and 0202).
+        // Set by `Workspaces::view`, which reads them from the store (decisions 0187, 0202 and 0230).
         archived: false,
         pinned: false,
         parent: None,

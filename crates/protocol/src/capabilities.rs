@@ -41,6 +41,8 @@ pub const WORKSPACE_ARCHIVE: &str = "workspace-archive/1";
 pub const WORKSPACE_PIN: &str = "workspace-pin/1";
 /// `workspace.set_parent`, the `parent` field of a workspace and the `parent` filter of `workspace.list` (decision 0202).
 pub const WORKSPACE_LINEAGE: &str = "workspace-lineage/1";
+/// Manual one-line row name (`row_name`) on `Workspace` and `WorkspaceUpdateParams` (decision 0230).
+pub const WORKSPACE_ROW_NAME: &str = "workspace-row-name/1";
 pub const EVENTS: &str = "events/1";
 pub const CONFIG: &str = "config/1";
 /// Paired devices and pairing offers (decision 0041).
