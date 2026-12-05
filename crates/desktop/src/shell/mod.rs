@@ -1191,12 +1191,10 @@ impl Render for Shell {
             .map(|notice| host_remove::removal_banner(notice, &shell));
         // Inline Sidebar, canvas, then an overlay Sidebar on top. A click on the body outside
         // an overlay closes it; the overlays stop their own clicks from reaching the body.
-        let archive = self
-            .store
-            .read(cx)
-            .state()
-            .agent_archive
-            .then(|| self.model.show_archived());
+        let archive = {
+            let state = self.store.read(cx).state();
+            (state.agent_archive || state.workspace_archive).then(|| self.model.show_archived())
+        };
         let body = div()
             .relative()
             .flex_1()

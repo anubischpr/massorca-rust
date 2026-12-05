@@ -26,7 +26,8 @@ use massorca_ui::tokens::{
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 
 /// What the Sidebar shows beyond its tree: the collapsed projects, the session title being edited, and the Show archived
-/// toggle, drawn only while the service offers `agent-archive/1` (`archive` is its state then; decision 0163).
+/// toggle, drawn while the service offers `agent-archive/1` or `workspace-archive/1` (`archive` is its state then;
+/// decisions 0163, 0187).
 pub(super) struct SidebarView<'a> {
     pub(super) collapsed: &'a BTreeSet<String>,
     pub(super) renaming: Option<&'a SessionRename>,

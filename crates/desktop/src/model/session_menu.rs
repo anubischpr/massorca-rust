@@ -11,6 +11,10 @@ pub enum SessionMenuId {
     Rename,
     Archive,
     Unarchive,
+    PinWorkspace,
+    UnpinWorkspace,
+    ArchiveWorkspace,
+    UnarchiveWorkspace,
     Delete,
 }
 
@@ -43,6 +47,14 @@ pub struct SessionMenuFacts {
     pub delete_offered: bool,
     /// Whether the service offers `agent-archive/1`, which renames a session and archives it (decision 0163).
     pub archive_offered: bool,
+    /// Whether the service offers `workspace-pin/1` (decision 0187).
+    pub workspace_pin_offered: bool,
+    /// Whether the service offers `workspace-archive/1` (decision 0187).
+    pub workspace_archive_offered: bool,
+    /// Whether the row's workspace is currently pinned (decision 0187).
+    pub workspace_pinned: bool,
+    /// Whether the row's workspace is currently archived (decision 0187).
+    pub workspace_archived: bool,
 }
 
 /// The rows of a session's menu for `facts`, top to bottom.
@@ -68,6 +80,20 @@ pub fn session_menu(facts: SessionMenuFacts) -> Vec<SessionMenuRow> {
             rows.push(SessionMenuRow::Item(SessionMenuId::Archive));
         }
     }
+    if facts.workspace_pin_offered {
+        rows.push(SessionMenuRow::Item(if facts.workspace_pinned {
+            SessionMenuId::UnpinWorkspace
+        } else {
+            SessionMenuId::PinWorkspace
+        }));
+    }
+    if facts.workspace_archive_offered {
+        rows.push(SessionMenuRow::Item(if facts.workspace_archived {
+            SessionMenuId::UnarchiveWorkspace
+        } else {
+            SessionMenuId::ArchiveWorkspace
+        }));
+    }
     // The service forgets only a session whose run has ended, so Delete waits for that.
     if facts.delete_offered && session.is_some_and(|session| !session.running) {
         rows.push(SessionMenuRow::Divider);
@@ -79,7 +105,8 @@ pub fn session_menu(facts: SessionMenuFacts) -> Vec<SessionMenuRow> {
 #[cfg(test)]
 mod tests {
     use super::SessionMenuId::{
-        Archive, CopyPath, Delete, OpenFolder, Rename, RevealInWorkPanel, Stop, Unarchive,
+        Archive, ArchiveWorkspace, CopyPath, Delete, OpenFolder, PinWorkspace, Rename,
+        RevealInWorkPanel, Stop, Unarchive, UnarchiveWorkspace, UnpinWorkspace,
     };
     use super::*;
 
@@ -105,6 +132,10 @@ mod tests {
             local,
             delete_offered,
             archive_offered: false,
+            workspace_pin_offered: false,
+            workspace_archive_offered: false,
+            workspace_pinned: false,
+            workspace_archived: false,
         }
     }
 
@@ -115,6 +146,10 @@ mod tests {
             local: true,
             delete_offered: true,
             archive_offered: true,
+            workspace_pin_offered: false,
+            workspace_archive_offered: false,
+            workspace_pinned: false,
+            workspace_archived: false,
         }
     }
 
@@ -248,6 +283,10 @@ mod tests {
             local: false,
             delete_offered: false,
             archive_offered: false,
+            workspace_pin_offered: false,
+            workspace_archive_offered: false,
+            workspace_pinned: false,
+            workspace_archived: false,
         };
         assert_eq!(session_menu(running), vec![item(Stop), item(CopyPath)]);
         let ended = SessionMenuFacts {
@@ -259,7 +298,50 @@ mod tests {
             local: false,
             delete_offered: false,
             archive_offered: false,
+            workspace_pin_offered: false,
+            workspace_archive_offered: false,
+            workspace_pinned: false,
+            workspace_archived: false,
         };
         assert_eq!(session_menu(ended), vec![item(CopyPath)]);
+    }
+
+    #[test]
+    fn workspace_pin_and_archive_actions_respect_capabilities_and_state() {
+        let placeholder_offered = SessionMenuFacts {
+            workspace_pin_offered: true,
+            workspace_archive_offered: true,
+            ..facts(None, true, false)
+        };
+        assert_eq!(
+            session_menu(placeholder_offered),
+            [
+                item(CopyPath),
+                item(OpenFolder),
+                item(PinWorkspace),
+                item(ArchiveWorkspace),
+            ]
+        );
+
+        let pinned_and_archived = SessionMenuFacts {
+            workspace_pin_offered: true,
+            workspace_archive_offered: true,
+            workspace_pinned: true,
+            workspace_archived: true,
+            ..offered(ENDED)
+        };
+        assert_eq!(
+            session_menu(pinned_and_archived),
+            [
+                item(CopyPath),
+                item(OpenFolder),
+                item(Rename),
+                item(Archive),
+                item(UnpinWorkspace),
+                item(UnarchiveWorkspace),
+                SessionMenuRow::Divider,
+                item(Delete),
+            ]
+        );
     }
 }

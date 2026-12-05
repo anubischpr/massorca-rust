@@ -408,3 +408,129 @@ fn archive_and_unarchive_send_agent_archive_with_the_flag(cx: &mut TestAppContex
         Some(("s1".to_owned(), false))
     );
 }
+
+fn offer_workspace_actions(rig: &Rig, cx: &mut VisualTestContext) {
+    rig.updates
+        .send(StoreUpdate::WorkspacePinOffered(true))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::WorkspaceArchiveOffered(true))
+        .expect("the store listens");
+    cx.run_until_parked();
+}
+
+fn workspace_pin_call(script: &mut Script) -> Option<(String, bool)> {
+    while let Some(command) = script.next() {
+        if let Command::WorkspacePin {
+            workspace, pinned, ..
+        } = command
+        {
+            return Some((workspace, pinned));
+        }
+    }
+    None
+}
+
+fn workspace_archive_call(script: &mut Script) -> Option<(String, bool)> {
+    while let Some(command) = script.next() {
+        if let Command::WorkspaceArchive {
+            workspace,
+            archived,
+            ..
+        } = command
+        {
+            return Some((workspace, archived));
+        }
+    }
+    None
+}
+
+#[gpui::test]
+fn workspace_pin_and_archive_menu_items_follow_capabilities_and_workspace_state(
+    cx: &mut TestAppContext,
+) {
+    setup(cx);
+    let (rig, cx) = session_rig(cx, kinds(), vec![ended_s1()]);
+    offer_workspace_actions(&rig, cx);
+    assert_eq!(
+        open_menu(&rig, cx, None, true),
+        [
+            item(SessionMenuId::CopyPath),
+            item(SessionMenuId::OpenFolder),
+            item(SessionMenuId::PinWorkspace),
+            item(SessionMenuId::ArchiveWorkspace),
+        ]
+    );
+    assert_eq!(
+        open_menu(&rig, cx, Some("s1"), true),
+        [
+            item(SessionMenuId::CopyPath),
+            item(SessionMenuId::OpenFolder),
+            item(SessionMenuId::RevealInWorkPanel),
+            item(SessionMenuId::PinWorkspace),
+            item(SessionMenuId::ArchiveWorkspace),
+        ]
+    );
+
+    let mut updated = crate::service::fixtures::workspace("w1", "p1", "fix-login", 1);
+    updated.pinned = true;
+    updated.archived = true;
+    rig.updates
+        .send(StoreUpdate::WorkspaceChanged(updated))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    assert_eq!(
+        open_menu(&rig, cx, Some("s1"), true),
+        [
+            item(SessionMenuId::CopyPath),
+            item(SessionMenuId::OpenFolder),
+            item(SessionMenuId::RevealInWorkPanel),
+            item(SessionMenuId::UnpinWorkspace),
+            item(SessionMenuId::UnarchiveWorkspace),
+        ]
+    );
+}
+
+#[gpui::test]
+fn workspace_pin_and_archive_actions_send_workspace_commands(cx: &mut TestAppContext) {
+    setup(cx);
+    let (mut rig, cx) = session_rig(cx, kinds(), vec![]);
+    offer_workspace_actions(&rig, cx);
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.run_session_action(None, "w1", SessionMenuId::PinWorkspace, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        workspace_pin_call(&mut rig.script),
+        Some(("w1".to_owned(), true))
+    );
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.run_session_action(None, "w1", SessionMenuId::UnpinWorkspace, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        workspace_pin_call(&mut rig.script),
+        Some(("w1".to_owned(), false))
+    );
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.run_session_action(None, "w1", SessionMenuId::ArchiveWorkspace, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        workspace_archive_call(&mut rig.script),
+        Some(("w1".to_owned(), true))
+    );
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.run_session_action(None, "w1", SessionMenuId::UnarchiveWorkspace, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        workspace_archive_call(&mut rig.script),
+        Some(("w1".to_owned(), false))
+    );
+}
