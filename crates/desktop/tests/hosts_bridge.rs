@@ -702,6 +702,7 @@ fn readdress(home: &Path, name: &str, addresses: Vec<String>) {
 fn concerns_host(update: &StoreUpdate, name: &str) -> bool {
     match update {
         StoreUpdate::HostLinkChanged { name: host, .. } => host == name,
+        StoreUpdate::HostGit { name: host, .. } => host == name,
         StoreUpdate::HostSessions(read) => read.host == name,
         _ => false,
     }
@@ -865,5 +866,70 @@ async fn retry_now_reconnects_the_host_it_names_and_no_other() {
 
     drop(bridge);
     drop(server_bridge);
+    stop_service(server).await;
+}
+
+#[tokio::test]
+async fn a_paired_host_reports_its_git_status_on_connect_and_clears_it_on_disconnect() {
+    let server_home = temp_home();
+    let server = start_listening(server_home.path()).await;
+    let (server_bridge, server_handle, mut server_updates) = bridge_for(server_home.path());
+    let mut server_state = StoreState::default();
+    ready_to_offer(&server_handle, &mut server_updates, &mut server_state).await;
+
+    let (client_home, client_bridge, client_handle, mut client_updates, mut state) =
+        paired_with(&server_handle).await;
+    let address = paired_address(client_home.path(), "vps");
+
+    until(&mut client_updates, &mut state, "paired host git", |s| {
+        s.hosts
+            .iter()
+            .any(|entry| entry.record.name == "vps" && entry.git.is_some())
+    })
+    .await;
+    let reported = state
+        .hosts
+        .iter()
+        .find(|entry| entry.record.name == "vps")
+        .and_then(|entry| entry.git.as_ref())
+        .expect("git status recorded on connect");
+    assert!(
+        matches!(reported, Ok(Some(_))),
+        "paired host should report its ServiceInfo.git: {reported:?}"
+    );
+
+    drop(server_bridge);
+    stop_service(server).await;
+    until(
+        &mut client_updates,
+        &mut state,
+        "git cleared on disconnect",
+        |s| {
+            s.hosts.iter().any(|entry| {
+                entry.record.name == "vps"
+                    && matches!(entry.link, HostLink::Reconnecting { .. })
+                    && entry.git.is_none()
+            })
+        },
+    )
+    .await;
+
+    let server = start_listening_at(server_home.path(), address).await;
+    client_handle.reconnect_host("vps".to_owned());
+    until(
+        &mut client_updates,
+        &mut state,
+        "git refreshed on reconnect",
+        |s| {
+            s.hosts.iter().any(|entry| {
+                entry.record.name == "vps"
+                    && matches!(entry.link, HostLink::Connected { .. })
+                    && matches!(entry.git, Some(Ok(Some(_))))
+            })
+        },
+    )
+    .await;
+
+    drop(client_bridge);
     stop_service(server).await;
 }

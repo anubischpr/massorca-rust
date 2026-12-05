@@ -161,6 +161,11 @@ pub enum StoreUpdate {
         name: String,
         link: HostLink,
     },
+    /// What one paired host reported about its Git on connect (`service.info`).
+    HostGit {
+        name: String,
+        result: Result<Option<ServiceGitStatus>, Refusal>,
+    },
     /// The devices paired with this computer's service, after a list or a revoke.
     Devices(Result<Vec<DeviceInfo>, Refusal>),
     /// The listeners and counts of this computer's service, after a read.
@@ -232,12 +237,13 @@ impl HostLink {
     }
 }
 
-/// One paired host: its record, how its connection stands, and when it last answered in this run.
+/// One paired host: its record, how its connection stands, when it last answered in this run, and its reported Git.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostEntry {
     pub record: HostRecord,
     pub link: HostLink,
     pub last_connected: Option<Instant>,
+    pub git: Option<Result<Option<ServiceGitStatus>, Refusal>>,
 }
 
 /// One answer of the vault reads. Names and times only: no answer carries a secret's value.
@@ -708,8 +714,19 @@ impl StoreState {
                 {
                     if matches!(link, HostLink::Connected { .. }) {
                         entry.last_connected = Some(now);
+                    } else {
+                        entry.git = None;
                     }
                     entry.link = link;
+                }
+            }
+            StoreUpdate::HostGit { name, result } => {
+                if let Some(entry) = self
+                    .hosts
+                    .iter_mut()
+                    .find(|entry| entry.record.name == name)
+                {
+                    entry.git = Some(result);
                 }
             }
             StoreUpdate::Devices(result) => self.devices = Some(result),
@@ -848,6 +865,7 @@ impl StoreState {
                 HostEntry {
                     link: previous.map_or(HostLink::Checking, |entry| entry.link.clone()),
                     last_connected: previous.and_then(|entry| entry.last_connected),
+                    git: previous.and_then(|entry| entry.git.clone()),
                     record,
                 }
             })
@@ -2746,6 +2764,50 @@ mod tests {
             Some(t0),
             "the last time it answered is kept"
         );
+    }
+
+    #[test]
+    fn a_paired_hosts_git_is_preserved_across_resync_and_cleared_on_disconnect() {
+        let mut state = StoreState::default();
+        let t0 = Instant::now();
+        state.apply(StoreUpdate::HostsResync(vec![host("vps")]), t0);
+        let present = ServiceGitStatus::Present {
+            version: "2.49.0".to_owned(),
+        };
+        state.apply(
+            StoreUpdate::HostGit {
+                name: "vps".into(),
+                result: Ok(Some(present.clone())),
+            },
+            t0,
+        );
+        state.apply(
+            StoreUpdate::HostLinkChanged {
+                name: "vps".into(),
+                link: HostLink::Connected {
+                    server: "vps-server".into(),
+                    version: "0.1.0".into(),
+                },
+            },
+            t0,
+        );
+        assert_eq!(entry(&state, "vps").git, Some(Ok(Some(present.clone()))));
+
+        state.apply(StoreUpdate::HostsResync(vec![host("vps")]), t0);
+        assert_eq!(entry(&state, "vps").git, Some(Ok(Some(present))));
+
+        state.apply(
+            StoreUpdate::HostLinkChanged {
+                name: "vps".into(),
+                link: HostLink::Reconnecting {
+                    reason: "The host is unreachable: timed out".into(),
+                    attempt: 1,
+                    retry_at: t0 + std::time::Duration::from_secs(5),
+                },
+            },
+            t0,
+        );
+        assert_eq!(entry(&state, "vps").git, None);
     }
 
     #[test]

@@ -841,6 +841,7 @@ mod tests {
             },
             link,
             last_connected: None,
+            git: None,
         }
     }
 
