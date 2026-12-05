@@ -2,19 +2,27 @@
 //! item's kind. A scripted service answers the logo requests; the card's kind icon has no selector, so a card that draws
 //! neither a logo nor a mark is checked by the two absences.
 
+use super::catalogue::listing_for;
 use super::extension_tests::{
     agent_package, catalogue_package, installed_agent, installed_package,
 };
-use super::installed::listing_of_app;
 use super::item_images_tests::{asset, catalogue, discover, open_notes_page, package, png};
-use crate::model::marketplace::{AppRow, ItemKind};
+use crate::model::marketplace::ItemKind;
 use crate::model::navigation::MarketplacePage;
-use crate::service::{Command, ExtensionCommand, ExtensionsRead, StoreUpdate};
+use crate::service::{
+    Command, ExtensionCommand, ExtensionsRead, PlacementAnswer, PlacementCall, PlacementOutcome,
+    ServicesCommand, SkillsListing, SkillsRead, StoreUpdate,
+};
 use crate::shell::service_tests::{Rig, draw, rig};
 use gpui::{TestAppContext, VisualTestContext};
 use massorca_protocol::methods::extensions::{
     Banner, BannerExample, ExtensionItem, ExtensionState,
 };
+use massorca_protocol::methods::hosted_services::{
+    ServiceList, ServiceSource, ServiceState, ServiceStatus,
+};
+use massorca_protocol::methods::skill_bundled::BundledSkill;
+use massorca_protocol::methods::skills::SkillDiscovery;
 
 /// An agent's package, listing its logo at `logo` when one is given.
 fn agent_item(logo: Option<&str>) -> ExtensionItem {
@@ -313,23 +321,191 @@ fn an_app_joins_the_listing_whose_package_id_is_its_own_id(cx: &mut TestAppConte
     let items = rig
         .shell
         .read_with(cx, |shell, _| shell.model().marketplace().items.clone());
-    let app = |key: &str| AppRow {
-        kind: ItemKind::Service,
-        key: key.to_owned(),
-        name: "Notes".to_owned(),
-        detail: String::new(),
-        status: "Connected",
-        action: None,
-    };
-    let joined = listing_of_app(&items, &app("service:acme.notes"))
-        .expect("the service's package is listed");
+    let joined = listing_for(&items, "acme.notes").expect("the package is listed");
     assert_eq!(joined.name, "Notes", "the app joins its package's listing");
     assert!(
-        listing_of_app(&items, &app("service:acme.other")).is_none(),
+        listing_for(&items, "acme.other").is_none(),
         "an app whose package is not listed joins nothing"
     );
+}
+
+/// A connected service as the host reports it, stored by MassOrca and named by its id.
+fn connected(id: &str) -> ServiceStatus {
+    ServiceStatus {
+        service: id.to_owned(),
+        name: id.to_owned(),
+        state: ServiceState::Connected,
+        source: ServiceSource::Stored,
+        cli_installed: Some(true),
+        ..crate::service::fixtures::base_service_status()
+    }
+}
+
+/// Draws the page, then answers the reads it starts as the service would: the Services status from `services`, the
+/// bundled skill list from `skills`, and each listed image with a one-pixel PNG. Then draws the answers.
+fn settle(
+    rig: &mut Rig,
+    cx: &mut VisualTestContext,
+    services: &[ServiceStatus],
+    skills: &[BundledSkill],
+) {
+    draw(cx);
+    cx.run_until_parked();
+    while let Some(command) = rig.script.next() {
+        match command {
+            Command::HostedServices {
+                host: None,
+                command: ServicesCommand::Status { reply },
+            } => {
+                let _ = reply.send(Ok(ServiceList {
+                    services: services.to_vec(),
+                }));
+            }
+            Command::SkillPlacement {
+                request,
+                call: PlacementCall::BundledList,
+            } => {
+                rig.updates
+                    .send(StoreUpdate::SkillPlacement(PlacementAnswer {
+                        request,
+                        outcome: PlacementOutcome::Bundled(skills.to_vec()),
+                    }))
+                    .expect("the store listens");
+            }
+            Command::Skills { request, .. } => {
+                rig.updates
+                    .send(StoreUpdate::Skills(SkillsRead {
+                        host: None,
+                        request,
+                        listing: SkillsListing::Found(SkillDiscovery {
+                            skills: Vec::new(),
+                            sources: Vec::new(),
+                            ..crate::service::fixtures::base_skill_discovery()
+                        }),
+                    }))
+                    .expect("the store listens");
+            }
+            Command::Extension(ExtensionCommand::Asset { params, reply }) => {
+                let _ = reply.send(Ok(asset(&params.path, &png())));
+            }
+            _ => {}
+        }
+    }
+    cx.run_until_parked();
+    draw(cx);
+}
+
+/// Lists `packages` in the catalogue and `services` on this computer, then opens the Installed page, where Your apps
+/// draws the connected services beside the installed packages.
+fn open_your_apps(
+    rig: &mut Rig,
+    cx: &mut VisualTestContext,
+    packages: Vec<ExtensionItem>,
+    services: Vec<ServiceStatus>,
+) {
+    catalogue(rig, cx, 1, packages);
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_marketplace(MarketplacePage::Category(ItemKind::Service), cx)
+    });
+    settle(rig, cx, &services, &[]);
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_marketplace(MarketplacePage::Installed, cx)
+    });
+    settle(rig, cx, &services, &[]);
+}
+
+/// The debug selector of one part of the Your apps row of the service `service`, such as `row-logo:<row>`.
+fn app_part(part: &str, service: &str) -> &'static str {
+    // The test API takes selectors that live for the whole program.
+    Box::leak(format!("{part}:marketplace-app-service:{service}").into_boxed_str())
+}
+
+#[gpui::test]
+fn a_provider_service_without_a_listed_logo_draws_no_icon_in_your_apps(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[]);
+    open_your_apps(&mut rig, cx, Vec::new(), vec![connected("github")]);
+    let (empty, icon) = (
+        app_part("row-empty", "github"),
+        app_part("row-icon", "github"),
+    );
     assert!(
-        listing_of_app(&items, &app("skill:acme.notes-draft")).is_none(),
-        "a skill is not joined to a package with a longer id"
+        cx.debug_bounds(empty).is_some(),
+        "the plate is drawn empty until the provider lists its logo"
+    );
+    assert!(
+        cx.debug_bounds(icon).is_none(),
+        "no generic server icon is drawn for a provider"
+    );
+}
+
+#[gpui::test]
+fn a_custom_service_without_a_logo_draws_the_server_icon_in_your_apps(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[]);
+    open_your_apps(&mut rig, cx, Vec::new(), vec![connected("acme-cloud")]);
+    assert!(
+        cx.debug_bounds(app_part("row-icon", "acme-cloud"))
+            .is_some(),
+        "a custom service keeps the server icon"
+    );
+    assert!(
+        cx.debug_bounds(app_part("row-empty", "acme-cloud"))
+            .is_none(),
+        "a custom service is not left empty"
+    );
+}
+
+#[gpui::test]
+fn a_provider_service_draws_its_listed_logo_in_your_apps(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[]);
+    let mut provider = package("1.0.0", Some("github.svg"), None);
+    provider.id = "github".to_owned();
+    open_your_apps(&mut rig, cx, vec![provider], vec![connected("github")]);
+    assert!(
+        cx.debug_bounds(app_part("row-logo", "github")).is_some(),
+        "the provider's listed logo is drawn in its row"
+    );
+    assert!(
+        cx.debug_bounds(app_part("row-empty", "github")).is_none(),
+        "a listed logo leaves no empty plate"
+    );
+}
+
+/// The MassOrca skill's icon as the host sends it: SVG markup in one ink.
+const SKILL_MARK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z"/></svg>"##;
+
+/// A bundled skill as the host ships it, with the icon the test gives it.
+fn bundled_skill(icon: Option<&str>) -> BundledSkill {
+    BundledSkill {
+        name: "massorca".to_owned(),
+        icon: icon.map(str::to_owned),
+        ..crate::service::fixtures::base_bundled_skill()
+    }
+}
+
+/// Opens the Skills category, which lists the skills the host ships once the placement read answers them.
+fn open_skills(rig: &mut Rig, cx: &mut VisualTestContext, skills: Vec<BundledSkill>) {
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_marketplace(MarketplacePage::Category(ItemKind::Skill), cx)
+    });
+    settle(rig, cx, &[], &skills);
+}
+
+#[gpui::test]
+fn a_bundled_skill_draws_its_own_icon_in_its_row(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[]);
+    open_skills(&mut rig, cx, vec![bundled_skill(Some(SKILL_MARK))]);
+    assert!(
+        cx.debug_bounds("marketplace-row-logo").is_some(),
+        "the skill's own icon is drawn in its row, decoded from the host's markup"
+    );
+}
+
+#[gpui::test]
+fn a_bundled_skill_without_an_icon_draws_no_logo(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[]);
+    open_skills(&mut rig, cx, vec![bundled_skill(None)]);
+    assert!(
+        cx.debug_bounds("marketplace-row-logo").is_none(),
+        "a skill the host sends no icon for draws the skill icon, not a logo"
     );
 }

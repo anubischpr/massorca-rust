@@ -18,9 +18,9 @@ use crate::shell::Shell;
 use crate::shell::rail;
 use gpui::{
     AnyElement, App, ImageSource, IntoElement, ParentElement, Role, SharedString, Styled,
-    WeakEntity, Window, div, prelude::*, px,
+    WeakEntity, Window, div, img, prelude::*, px,
 };
-use massorca_ui::components::agent_icon::AgentKind;
+use massorca_ui::components::agent_icon::{AgentIconSize, AgentKind};
 use massorca_ui::components::badge::Badge;
 use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::empty_state::EmptyState;
@@ -451,7 +451,7 @@ pub(super) fn item_mark(item: &MarketplaceItem) -> Option<AgentKind> {
     agent_mark(item.agent_kind.as_deref())
 }
 
-/// The icon an item draws in a card, a plate, a row or a chip: exactly one of the three.
+/// The icon an item draws in a card, a plate, a row or a chip: exactly one of these four.
 pub(super) enum ItemIcon {
     /// The logo the listing sends, once the service has answered for it.
     Logo(ImageSource),
@@ -459,19 +459,62 @@ pub(super) enum ItemIcon {
     Agent(AgentKind),
     /// The Lucide icon of the item's kind.
     Kind(IconName),
+    /// No icon: a provider service whose logo is not listed yet (A111). The generic server icon is never drawn for it.
+    Unmarked,
 }
 
-/// The one resolver of an item's icon: its listed logo, else its agent's own mark, else the icon of its kind. The caller
-/// looks the logo up, because only the caller holds the service that sends it.
+/// The one resolver of an item's icon: its listed logo, else its agent's own mark, else the icon of its kind, else none.
+/// `kind` is None only for a provider service (A111). The caller looks the logo up, because only the caller holds the
+/// service that sends it.
 pub(super) fn identity_mark(
     logo: Option<ImageSource>,
     mark: Option<AgentKind>,
-    kind: ItemKind,
+    kind: Option<ItemKind>,
 ) -> ItemIcon {
-    match (logo, mark) {
-        (Some(logo), _) => ItemIcon::Logo(logo),
-        (None, Some(mark)) => ItemIcon::Agent(mark),
-        (None, None) => ItemIcon::Kind(kind_icon(kind)),
+    match (logo, mark, kind) {
+        (Some(logo), _, _) => ItemIcon::Logo(logo),
+        (None, Some(mark), _) => ItemIcon::Agent(mark),
+        (None, None, Some(kind)) => ItemIcon::Kind(kind_icon(kind)),
+        (None, None, None) => ItemIcon::Unmarked,
+    }
+}
+
+/// The services whose own logo the Marketplace draws from their provider package (A111).
+const PROVIDER_SERVICES: &[&str] = &["github", "gitlab", "linear", "jira"];
+
+/// The kind a service row falls back to: the server icon for a custom or self-hosted service, and none for a provider,
+/// whose mark is never the generic server icon (A111).
+pub(super) fn service_kind(service_id: &str) -> Option<ItemKind> {
+    (!PROVIDER_SERVICES.contains(&service_id)).then_some(ItemKind::Service)
+}
+
+/// The listing whose package id is `package_id`: the one a service or an installed skill joins to.
+pub(super) fn listing_for<'a>(
+    items: &'a [MarketplaceItem],
+    package_id: &str,
+) -> Option<&'a MarketplaceItem> {
+    items.iter().find(|item| {
+        item.extension
+            .as_deref()
+            .is_some_and(|entry| entry.id.as_str() == package_id)
+    })
+}
+
+/// The side of a mark drawn in a list row, in pixels: provider and bundled marks are 16 px (A111).
+const ROW_MARK_PX: f32 = 16.0;
+
+/// The leading mark of a list row for an item's icon; none when the item draws no icon.
+pub(super) fn row_leading(icon: ItemIcon) -> Option<RowLeading> {
+    match icon {
+        ItemIcon::Logo(logo) => Some(RowLeading::Element(
+            div()
+                .debug_selector(|| "marketplace-row-logo".to_owned())
+                .child(img(logo).size(px(ROW_MARK_PX)))
+                .into_any_element(),
+        )),
+        ItemIcon::Agent(mark) => Some(RowLeading::Agent(mark, AgentIconSize::Small)),
+        ItemIcon::Kind(icon) => Some(RowLeading::Icon(icon)),
+        ItemIcon::Unmarked => None,
     }
 }
 
@@ -493,11 +536,12 @@ fn card(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &mut App) -> Exten
     card = match identity_mark(
         item_images::logo(frame, item, cx),
         item_mark(item),
-        item.kind,
+        Some(item.kind),
     ) {
         ItemIcon::Logo(logo) => card.logo(logo),
         ItemIcon::Agent(mark) => card.agent(mark),
         ItemIcon::Kind(icon) => card.icon(icon),
+        ItemIcon::Unmarked => card,
     };
     for add in &item.adds {
         card = card.add(IconName::Plus, add.clone());
@@ -550,7 +594,7 @@ mod tests {
     #[test]
     fn a_plain_tool_with_a_logo_draws_the_logo() {
         assert!(matches!(
-            identity_mark(Some(logo()), None, ItemKind::Tool),
+            identity_mark(Some(logo()), None, Some(ItemKind::Tool)),
             ItemIcon::Logo(_)
         ));
     }
@@ -558,7 +602,7 @@ mod tests {
     #[test]
     fn an_agent_with_a_logo_draws_the_logo_before_its_mark() {
         assert!(matches!(
-            identity_mark(Some(logo()), Some(AgentKind::Claude), ItemKind::Agent),
+            identity_mark(Some(logo()), Some(AgentKind::Claude), Some(ItemKind::Agent)),
             ItemIcon::Logo(_)
         ));
     }
@@ -566,7 +610,7 @@ mod tests {
     #[test]
     fn an_agent_without_a_logo_draws_its_own_mark() {
         assert!(matches!(
-            identity_mark(None, Some(AgentKind::Claude), ItemKind::Agent),
+            identity_mark(None, Some(AgentKind::Claude), Some(ItemKind::Agent)),
             ItemIcon::Agent(AgentKind::Claude)
         ));
     }
@@ -574,7 +618,7 @@ mod tests {
     #[test]
     fn a_plain_tool_without_a_logo_draws_the_icon_of_its_kind() {
         assert!(matches!(
-            identity_mark(None, None, ItemKind::Tool),
+            identity_mark(None, None, Some(ItemKind::Tool)),
             ItemIcon::Kind(IconName::Terminal)
         ));
     }
@@ -582,8 +626,45 @@ mod tests {
     #[test]
     fn an_app_with_nothing_listed_draws_the_icon_of_its_kind() {
         assert!(matches!(
-            identity_mark(None, None, ItemKind::Service),
+            identity_mark(None, None, Some(ItemKind::Service)),
             ItemIcon::Kind(IconName::Server)
+        ));
+    }
+
+    #[test]
+    fn a_provider_service_without_a_listed_logo_draws_no_icon() {
+        for provider in ["github", "gitlab", "linear", "jira"] {
+            assert!(
+                matches!(
+                    identity_mark(None, None, service_kind(provider)),
+                    ItemIcon::Unmarked
+                ),
+                "{provider} must not fall back to the generic server icon"
+            );
+        }
+    }
+
+    #[test]
+    fn a_provider_service_with_a_listed_logo_draws_the_logo() {
+        assert!(matches!(
+            identity_mark(Some(logo()), None, service_kind("github")),
+            ItemIcon::Logo(_)
+        ));
+    }
+
+    #[test]
+    fn a_custom_service_without_a_logo_draws_the_server_icon() {
+        assert!(matches!(
+            identity_mark(None, None, service_kind("acme-cloud")),
+            ItemIcon::Kind(IconName::Server)
+        ));
+    }
+
+    #[test]
+    fn a_bundled_skill_without_an_icon_draws_the_skill_icon() {
+        assert!(matches!(
+            identity_mark(None, None, Some(ItemKind::Skill)),
+            ItemIcon::Kind(IconName::WandSparkles)
         ));
     }
 }
