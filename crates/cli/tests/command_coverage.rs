@@ -259,6 +259,8 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "terminal.create",
             "terminal.kill",
             "terminal.list",
+            "terminal.ref.add",
+            "terminal.ref.rm",
             "terminal.resize",
             "terminal.screen",
             "terminal.send",
