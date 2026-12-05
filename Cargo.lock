@@ -3989,6 +3989,7 @@ dependencies = [
  "dunce",
  "interprocess",
  "jiff",
+ "libc",
  "massorca-client",
  "massorca-core-agents",
  "massorca-core-extensions",
