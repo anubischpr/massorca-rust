@@ -413,9 +413,12 @@ impl Render for ModelPicker {
         if self.effort_move.is_some() && !moving {
             self.effort_move = None;
         }
-        if reasoning_slider::effects::effect_frames(open, self.top_level_shown(), reduced)
-            || (open && moving)
-        {
+        // The top effects' shimmer and particles are sprites the window moves, so only the fade-in and
+        // the move need the picker to draw.
+        let fading = self.top_since.is_some_and(|since| {
+            reasoning_slider::effects::fade_running(since.elapsed().as_secs_f32(), reduced)
+        });
+        if fading || (open && moving) {
             reasoning_slider::effects::request_frame(window);
         }
         let aria = match &effort {
@@ -1160,6 +1163,23 @@ mod tests {
     }
 
     #[gpui::test]
+    fn only_the_top_level_draws_the_shimmer_and_particles(cx: &mut TestAppContext) {
+        let (picker, cx) = picker_in(cx);
+        open_and_draw(&picker, cx);
+        assert!(
+            cx.debug_bounds("reasoning-effects").is_none(),
+            "Medium is not the top level, so nothing shimmers"
+        );
+        click(cx, "reasoning-level-3");
+        assert!(
+            cx.debug_bounds("reasoning-effects").is_some(),
+            "Max draws its band and particles"
+        );
+        click(cx, "reasoning-level-0");
+        assert!(cx.debug_bounds("reasoning-effects").is_none());
+    }
+
+    #[gpui::test]
     fn the_top_effects_start_their_fade_when_the_top_level_is_shown(cx: &mut TestAppContext) {
         let (picker, cx) = picker_in(cx);
         open_and_draw(&picker, cx);
@@ -1200,6 +1220,36 @@ mod tests {
         picker.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         assert_eq!(frames(), 0, "reduced motion holds the frame still");
+    }
+
+    #[gpui::test]
+    fn the_top_level_at_rest_requests_no_animation_frames(cx: &mut TestAppContext) {
+        use super::reasoning_slider::effects::FRAME_REQUESTS;
+        let frames = || FRAME_REQUESTS.with(|count| count.get());
+        let (picker, cx) = picker_in(cx);
+        open_and_draw(&picker, cx);
+        click(cx, "reasoning-level-3");
+        // The move and the fade-in are over: the top level is at rest.
+        picker.update(cx, |picker, _| {
+            picker.effort_move = None;
+            picker.top_since = Some(Instant::now() - std::time::Duration::from_secs(1));
+        });
+        FRAME_REQUESTS.with(|count| count.set(0));
+        picker.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            frames(),
+            0,
+            "a settled top level asks for no frames: its shimmer and particles advance in the scene"
+        );
+        picker.update(cx, |picker, _| picker.top_since = Some(Instant::now()));
+        FRAME_REQUESTS.with(|count| count.set(0));
+        picker.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(
+            frames() > 0,
+            "the fade-in still asks for frames until it ends"
+        );
     }
 
     #[gpui::test]
