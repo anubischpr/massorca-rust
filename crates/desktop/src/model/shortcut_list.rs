@@ -1,9 +1,9 @@
 //! The rows of the Keyboard shortcuts popover (A108). The list holds no keys of its own: it reads the
 //! shortcut table, groups its rows as the spec orders them and filters them by the search.
 
-pub use massorca_ui::components::shortcut_list::{ShortcutGroup, ShortcutRow};
 #[cfg(test)]
 use massorca_ui::components::shortcut_list::{HEADER_HEIGHT, ROW_HEIGHT, content_height};
+pub use massorca_ui::components::shortcut_list::{ShortcutGroup, ShortcutRow};
 use massorca_ui::key_table::{KeyEntry, KeyGroup};
 
 /// The note under Agent commands while no session is focused (A108).
