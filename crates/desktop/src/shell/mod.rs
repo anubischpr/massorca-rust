@@ -90,7 +90,7 @@ use crate::store::{ClientDataSource, ServiceStore};
 use crate::ui_state;
 use actions::{
     CloseOverlay, CycleRegionBackward, CycleRegionForward, OpenQuickOpen, OpenSettings,
-    ToggleCommandPalette,
+    ToggleCommandPalette, ToggleShortcutList,
 };
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton,
@@ -179,6 +179,8 @@ mod settings_tests;
 #[cfg(test)]
 mod shared_folder_tests;
 #[cfg(test)]
+mod shortcut_list_tests;
+#[cfg(test)]
 mod sidebar_session_rows_tests;
 #[cfg(test)]
 mod source_control_sync_tests;
@@ -217,6 +219,10 @@ pub struct Shell {
     /// The vault page's search over names; the text it settles on becomes `settings.vault_query`.
     vault_search: Entity<SearchField>,
     _vault_search_changes: Subscription,
+    /// The Keyboard shortcuts search field and the text it holds (A108).
+    shortcut_search: Entity<SearchField>,
+    shortcut_query: String,
+    _shortcut_search_changes: Subscription,
     /// The workspace folder's text field, shown on the Settings page.
     settings_folder: Entity<TextField>,
     /// The disabled state the field was last set to, so a frame does not notify it again.
@@ -655,6 +661,16 @@ impl Shell {
                     shell.set_vault_query(query.as_ref(), cx);
                 }
             });
+        let shortcut_search = cx.new(|cx| SearchField::new("Search shortcuts", cx));
+        let shortcut_search_changes = cx.subscribe(
+            &shortcut_search,
+            |shell, _, event: &SearchFieldEvent, cx| {
+                if let SearchFieldEvent::Search(query) = event {
+                    shell.shortcut_query = query.to_string();
+                    cx.notify();
+                }
+            },
+        );
         let settings_folder =
             cx.new(|cx| TextField::new(cx).placeholder("Full folder path").mono());
         let accent_field = cx.new(|cx| TextField::new(cx).placeholder("#rrggbb").mono());
@@ -723,6 +739,9 @@ impl Shell {
             _settings_search_changes: settings_search_changes,
             vault_search,
             _vault_search_changes: vault_search_changes,
+            shortcut_search,
+            shortcut_query: String::new(),
+            _shortcut_search_changes: shortcut_search_changes,
             settings_folder,
             settings_folder_disabled: false,
             settings_hosts_asked: false,
@@ -1193,6 +1212,11 @@ impl Render for Shell {
             self.model.navigation().mode,
             &shell,
             &theme,
+            &status_bar::ShortcutListState {
+                open: self.model.shortcut_list_open(),
+                search: &self.shortcut_search,
+                query: &self.shortcut_query,
+            },
         )
         .track_focus(self.zones.get(Zone::StatusBar));
         let banner = self
@@ -1428,6 +1452,9 @@ impl Render for Shell {
             .on_action(cx.listener(|shell, _: &CloseOverlay, window, cx| {
                 if shell.model.palette().is_some() {
                     shell.close_palette(window, cx);
+                } else if shell.model.shortcut_list_open() {
+                    shell.model.close_shortcut_list();
+                    cx.notify();
                 } else if shell.model.usage_popover().is_some() {
                     shell.model.close_usage_popover();
                     cx.notify();
@@ -1454,6 +1481,10 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|shell, _: &OpenSettings, _, cx| {
                 shell.model.open_page(Page::Settings);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|shell, _: &ToggleShortcutList, _, cx| {
+                shell.model.toggle_shortcut_list();
                 cx.notify();
             }))
             .child(rail)

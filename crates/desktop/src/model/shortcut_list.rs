@@ -1,16 +1,13 @@
 //! The rows of the Keyboard shortcuts popover (A108). The list holds no keys of its own: it reads the
 //! shortcut table, groups its rows as the spec orders them and filters them by the search.
 
+pub use massorca_ui::components::shortcut_list::{ShortcutGroup, ShortcutRow};
+#[cfg(test)]
+use massorca_ui::components::shortcut_list::{HEADER_HEIGHT, ROW_HEIGHT, content_height};
 use massorca_ui::key_table::{KeyEntry, KeyGroup};
 
 /// The note under Agent commands while no session is focused (A108).
 pub const NO_SESSION_NOTE: &str = "Type / in a session's composer to see its agent's commands.";
-
-/// The height of one row: `size.control.default`.
-pub const ROW_HEIGHT: f32 = 28.0;
-
-/// The height of a group header.
-pub const HEADER_HEIGHT: f32 = 24.0;
 
 /// The group headers, in the order the list shows them.
 const TITLES: [&str; 6] = [
@@ -24,22 +21,6 @@ const TITLES: [&str; 6] = [
 
 /// The index of the Agent commands group in `TITLES`.
 const AGENT_COMMANDS: usize = 1;
-
-/// One row: the action, and its keys spelled as Kbd reads them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShortcutRow {
-    pub label: &'static str,
-    /// The keys as Kbd spells them, such as `Mod+Shift+M`; `Mod` is Command on macOS and Ctrl elsewhere.
-    pub keys: String,
-}
-
-/// A group under one header. A note takes the place of rows in a group that has none to show.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShortcutGroup {
-    pub title: &'static str,
-    pub rows: Vec<ShortcutRow>,
-    pub note: Option<&'static str>,
-}
 
 /// The groups the list shows on a platform for `query`, in the order the list gives them. A row
 /// shows when its label or its keys contain `query`, ignoring case; a group with no row left hides.
@@ -72,17 +53,6 @@ pub fn groups(entries: &[KeyEntry], mac: bool, query: &str) -> Vec<ShortcutGroup
             (!rows.is_empty() || note.is_some()).then_some(ShortcutGroup { title, rows, note })
         })
         .collect()
-}
-
-/// The height the groups take: a header per group and a row height per row or note.
-pub fn content_height(groups: &[ShortcutGroup]) -> f32 {
-    groups
-        .iter()
-        .map(|group| {
-            let lines = group.rows.len() + usize::from(group.note.is_some());
-            HEADER_HEIGHT + lines as f32 * ROW_HEIGHT
-        })
-        .sum()
 }
 
 /// The group index a table group lists under: the composer's rows first, then General, then the rest.
