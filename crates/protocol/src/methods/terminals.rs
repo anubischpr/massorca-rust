@@ -22,6 +22,10 @@ pub const KILL: &str = "terminal.kill";
 pub const CLOSE: &str = "terminal.close";
 /// Params: [`TerminalWaitParams`]. Result: [`TerminalWait`]. Capability `terminal-wait/1` (decision 0087).
 pub const WAIT: &str = "terminal.wait";
+/// Params: [`TerminalRefTargetParams`]. Result: [`TerminalReference`]. Capability `terminal-reference/1` (decision 0231).
+pub const REF_ADD: &str = "terminal.ref_add";
+/// Params: [`TerminalRefTargetParams`]. Result: [`TerminalRefRemoved`]. Capability `terminal-reference/1` (decision 0231).
+pub const REF_REMOVE: &str = "terminal.ref_remove";
 /// Most time one `terminal.wait` call holds its connection; a client that waits longer sends the wait again.
 pub const MAX_WAIT_MS: u64 = 60_000;
 
@@ -80,10 +84,36 @@ pub struct TerminalListParams {
     pub workspace: Option<String>,
 }
 
-/// Result of `terminal.list`: live and exited terminals.
+/// A terminal from another workspace referenced into the listed workspace (decision 0231).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalReference {
+    pub terminal: Terminal,
+    pub referenced_from: String,
+}
+
+/// Params of `terminal.ref_add` and `terminal.ref_remove` (decision 0231).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalRefTargetParams {
+    pub workspace: String,
+    pub terminal: String,
+}
+
+/// Result of `terminal.ref_remove` (decision 0231).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalRefRemoved {
+    pub workspace_id: String,
+    pub terminal_id: String,
+    pub removed: bool,
+}
+
+/// Result of `terminal.list`: live and exited terminals, and any referenced terminals when listing one workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalList {
     pub terminals: Vec<Terminal>,
+    /// Live or exited terminals from other workspaces referenced into the listed workspace (capability
+    /// `terminal-reference/1`, decision 0231). Absent when empty or when listing all workspaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<TerminalReference>,
 }
 
 /// Selects one terminal by id.

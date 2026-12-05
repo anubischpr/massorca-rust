@@ -11,11 +11,13 @@ use massorca_client::{AttachUpdate, Client, ClientError, TerminalAttachment};
 use massorca_core_terminal::screen::SCROLLBACK_ROWS;
 use massorca_protocol::methods::terminals::{
     ExitReason, ShellSpec, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalDetails,
-    TerminalExit, TerminalPathSource, TerminalResizeParams, TerminalState,
+    TerminalExit, TerminalPathSource, TerminalRefTargetParams, TerminalReference,
+    TerminalResizeParams, TerminalState,
 };
 use serde::Serialize;
 
 use crate::connect::connect;
+use crate::cwd_path::PathRules;
 use crate::error::{CliError, exit};
 use crate::output::Output;
 use crate::target::Target;
@@ -59,6 +61,29 @@ pub enum TerminalCommand {
     },
     /// Waits until the terminal's process exits, up to --timeout seconds, and prints its exit code.
     Wait(TerminalWaitArgs),
+    /// Adds or removes cross-workspace terminal references without stopping the terminal.
+    Ref {
+        #[command(subcommand)]
+        command: TerminalRefCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TerminalRefCommand {
+    /// References an existing terminal from another workspace into WORKSPACE.
+    Add {
+        /// Target workspace id, name or path.
+        workspace: String,
+        /// Terminal id from another workspace.
+        terminal: String,
+    },
+    /// Removes a terminal reference from WORKSPACE without stopping the terminal.
+    Rm {
+        /// Target workspace id, name or path.
+        workspace: String,
+        /// Terminal id.
+        terminal: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -199,6 +224,7 @@ pub async fn execute(
     }
 
     let client = connect(target, autostart).await?;
+    let paths = PathRules::for_target(target);
     match command {
         TerminalCommand::Create(args) => {
             let params = create_params(args)?;
@@ -206,12 +232,26 @@ pub async fn execute(
             output.success(&created, &terminal_details(&created));
         }
         TerminalCommand::List(args) => {
-            let list = client.terminal_list(args.workspace.as_deref()).await?;
-            let lines = if list.terminals.is_empty() {
-                vec!["no terminals".to_owned()]
-            } else {
-                terminal_table(&list.terminals)
-            };
+            let workspace = args
+                .workspace
+                .as_deref()
+                .map(|ws| paths.selector(ws))
+                .transpose()?;
+            let list = client.terminal_list(workspace.as_deref()).await?;
+            let mut lines = Vec::new();
+            if !list.terminals.is_empty() {
+                lines.extend(terminal_table(&list.terminals));
+            }
+            if !list.references.is_empty() {
+                if !lines.is_empty() {
+                    lines.push(String::new());
+                }
+                lines.push("referenced terminals:".to_owned());
+                lines.extend(reference_table(&list.references));
+            }
+            if lines.is_empty() {
+                lines.push("no terminals".to_owned());
+            }
             output.success(&list, &lines);
         }
         TerminalCommand::Show { terminal } => {
@@ -249,6 +289,45 @@ pub async fn execute(
             let answer = terminal_wait::run(&client, &args).await?;
             output.success(&answer, &terminal_wait::lines(&answer));
         }
+        TerminalCommand::Ref { command } => match command {
+            TerminalRefCommand::Add {
+                workspace,
+                terminal,
+            } => {
+                let added = client
+                    .terminal_ref_add(&TerminalRefTargetParams {
+                        workspace: paths.selector(&workspace)?,
+                        terminal,
+                    })
+                    .await?;
+                let mut lines = terminal_details(&added.terminal);
+                lines.push(format!("referenced from: {}", added.referenced_from));
+                output.success(&added, &lines);
+            }
+            TerminalRefCommand::Rm {
+                workspace,
+                terminal,
+            } => {
+                let removed = client
+                    .terminal_ref_remove(&TerminalRefTargetParams {
+                        workspace: paths.selector(&workspace)?,
+                        terminal,
+                    })
+                    .await?;
+                let line = if removed.removed {
+                    format!(
+                        "removed terminal reference {} from workspace {}",
+                        removed.terminal_id, removed.workspace_id
+                    )
+                } else {
+                    format!(
+                        "no reference for terminal {} in workspace {}",
+                        removed.terminal_id, removed.workspace_id
+                    )
+                };
+                output.success(&removed, &[line]);
+            }
+        },
         TerminalCommand::Attach { .. } => unreachable!("attach returned above"),
     }
     Ok(())
@@ -452,6 +531,22 @@ pub fn terminal_table(terminals: &[Terminal]) -> Vec<String> {
         })
         .collect();
     workspace_text::table(&["ID", "STATE", "SHELL", "CWD"], rows)
+}
+
+pub fn reference_table(references: &[TerminalReference]) -> Vec<String> {
+    let rows = references
+        .iter()
+        .map(|reference| {
+            vec![
+                reference.terminal.id.clone(),
+                state_text(reference.terminal.state).to_owned(),
+                reference.terminal.shell.clone(),
+                reference.terminal.cwd.clone(),
+                reference.referenced_from.clone(),
+            ]
+        })
+        .collect();
+    workspace_text::table(&["ID", "STATE", "SHELL", "CWD", "REFERENCED FROM"], rows)
 }
 
 pub fn state_text(state: TerminalState) -> &'static str {

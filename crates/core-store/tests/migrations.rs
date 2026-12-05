@@ -50,7 +50,13 @@ fn empty_file_migrates_to_the_latest_schema_without_a_backup() {
     drop(Store::open(&path).unwrap());
 
     assert_eq!(user_version(&path), latest());
-    for table in ["projects", "workspaces", "settings", "agent_sessions"] {
+    for table in [
+        "projects",
+        "workspaces",
+        "settings",
+        "agent_sessions",
+        "terminal_references",
+    ] {
         assert!(table_exists(&path, table), "missing table {table}");
     }
     assert!(backups_of(&path).is_empty());
