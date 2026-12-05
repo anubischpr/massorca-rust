@@ -47,7 +47,8 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
-                    "include_archived": { "type": "boolean" }
+                    "include_archived": { "type": "boolean" },
+                    "parent": { "type": "string" }
                 }
             }),
         ),
@@ -151,6 +152,32 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             "Unpin a workspace",
             "workspace.unpin",
             selector("workspace"),
+        ),
+        command(
+            "workspace.parent.set",
+            "Make a workspace the parent of another; workspace list --parent shows its children",
+            "workspace.set_parent",
+            json!({
+                "type": "object",
+                "required": ["workspace", "parent"],
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "parent": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "workspace.parent.clear",
+            "Clear the parent of a workspace",
+            "workspace.set_parent",
+            json!({
+                "type": "object",
+                "required": ["workspace", "no_parent"],
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "no_parent": { "type": "boolean", "const": true }
+                }
+            }),
         ),
     ]
 }

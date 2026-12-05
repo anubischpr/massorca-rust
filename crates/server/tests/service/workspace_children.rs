@@ -333,6 +333,7 @@ fn main_worktree_row(store: &Store, project_id: &str, repo: &Path) -> Workspace 
         archived: false,
         pinned: false,
         setup: None,
+        parent: None,
     }
 }
 

@@ -142,6 +142,7 @@ async fn a_worktree_is_created_listed_shown_and_removed_with_its_events_in_order
             &WorkspaceListParams {
                 project: Some(project.id.clone()),
                 include_archived: false,
+                parent: None,
             },
         )
         .await
@@ -377,6 +378,7 @@ async fn a_locked_worktree_reports_its_lock_reason_in_list_and_show() {
             &WorkspaceListParams {
                 project: Some(project.id.clone()),
                 include_archived: false,
+                parent: None,
             },
         )
         .await

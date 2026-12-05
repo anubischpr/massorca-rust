@@ -4,7 +4,7 @@ use massorca_protocol::methods::projects::{
     IconOrigin, Project, ProjectIcon, ProjectIconSource, ProjectInspection, ProjectKind,
 };
 use massorca_protocol::methods::workspaces::{
-    UnregisteredWorktree, Workspace, WorkspaceArchive, WorkspaceCheck, WorkspaceKind,
+    LinkOrigin, UnregisteredWorktree, Workspace, WorkspaceArchive, WorkspaceCheck, WorkspaceKind,
     WorkspaceRemoved, WorkspaceState,
 };
 
@@ -21,6 +21,16 @@ pub fn workspace_kind(kind: WorkspaceKind) -> &'static str {
         WorkspaceKind::Worktree => "worktree",
         WorkspaceKind::Folder => "folder",
         WorkspaceKind::Unknown => "unknown",
+    }
+}
+
+/// How a parent link was made, as `workspace show` names it (decision 0202).
+fn link_origin_word(origin: LinkOrigin) -> &'static str {
+    match origin {
+        LinkOrigin::Manual => "manual",
+        LinkOrigin::Orchestration => "orchestration",
+        LinkOrigin::Cli => "cli",
+        LinkOrigin::Unknown => "unknown",
     }
 }
 
@@ -194,6 +204,13 @@ pub fn workspace_details(workspace: &Workspace) -> Vec<String> {
     }
     lines.push(format!("path: {}", workspace.path));
     lines.push(format!("state: {}", state_word(workspace)));
+    if let Some(parent) = &workspace.parent {
+        lines.push(format!(
+            "parent: {} ({})",
+            parent.id,
+            link_origin_word(parent.origin)
+        ));
+    }
     if let Some(comment) = &workspace.comment {
         lines.push(format!("comment: {comment}"));
     }

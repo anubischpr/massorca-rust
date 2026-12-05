@@ -8,7 +8,7 @@ use massorca_core_store::{
     WorkspaceState as StoreWorkspaceState, new_id, now_ms,
 };
 use massorca_protocol::codes;
-use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams};
+use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams, WorkspaceParent};
 
 use crate::create::{Created, invalid, refused_write};
 use crate::error::DomainError;
@@ -25,7 +25,8 @@ impl Workspaces {
         if row.in_place {
             workspace.branch = self.git.current_branch(Path::new(&row.path)).ok().flatten();
         }
-        // A failed flag read shows them off; the listing reads them with its own errors (decision 0187).
+        // A failed flag read shows them off; the listing reads them with its own errors (decision 0187). A failed link
+        // read shows no parent the same way (decision 0202).
         let flags = self
             .store
             .workspace_flags(&row.id)
@@ -34,6 +35,15 @@ impl Workspaces {
             .unwrap_or_default();
         workspace.archived = flags.archived;
         workspace.pinned = flags.pinned;
+        workspace.parent = self
+            .store
+            .workspace_parent(&row.id)
+            .ok()
+            .flatten()
+            .map(|link| WorkspaceParent {
+                id: link.parent_id,
+                origin: views::link_origin(link.origin),
+            });
         workspace
     }
 

@@ -85,6 +85,50 @@ pub struct WorkspaceFlags {
     pub pinned: bool,
 }
 
+/// How a parent link was made (decision 0202). A value a newer build wrote reads as `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceParentOrigin {
+    Manual,
+    Orchestration,
+    Cli,
+    Unknown,
+}
+
+impl WorkspaceParentOrigin {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Orchestration => "orchestration",
+            Self::Cli => "cli",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl ToSql for WorkspaceParentOrigin {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(self.as_str().into())
+    }
+}
+
+impl FromSql for WorkspaceParentOrigin {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        Ok(match value.as_str()? {
+            "manual" => Self::Manual,
+            "orchestration" => Self::Orchestration,
+            "cli" => Self::Cli,
+            _ => Self::Unknown,
+        })
+    }
+}
+
+/// The parent of a workspace: the parent's id and how the link was made (decision 0202).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceParentLink {
+    pub parent_id: String,
+    pub origin: WorkspaceParentOrigin,
+}
+
 /// One row of `workspaces`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRow {
@@ -134,6 +178,15 @@ fn flags_from_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceFlags> {
     Ok(WorkspaceFlags {
         archived: row.get("archived")?,
         pinned: row.get("pinned")?,
+    })
+}
+
+fn parent_link_from_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceParentLink> {
+    Ok(WorkspaceParentLink {
+        parent_id: row.get("parent_workspace_id")?,
+        origin: row
+            .get::<_, Option<WorkspaceParentOrigin>>("parent_origin")?
+            .unwrap_or(WorkspaceParentOrigin::Unknown),
     })
 }
 
@@ -315,6 +368,71 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// The parent link of workspace `id`; `None` when it has no parent or there is no such workspace.
+    pub fn workspace_parent(&self, id: &str) -> Result<Option<WorkspaceParentLink>, StoreError> {
+        self.query_optional(
+            "SELECT parent_workspace_id, parent_origin FROM workspaces WHERE id = ?1 AND parent_workspace_id IS NOT NULL",
+            [id],
+            parent_link_from_row,
+        )
+    }
+
+    /// Sets (`Some`) or clears (`None`) the parent link of workspace `id`. Returns whether a row was found. A parent
+    /// that is not a stored workspace is `StoreError`, since the id must name a row.
+    pub fn set_workspace_parent(
+        &self,
+        id: &str,
+        link: Option<&WorkspaceParentLink>,
+    ) -> Result<bool, StoreError> {
+        let (parent_id, origin) = match link {
+            Some(link) => (Some(link.parent_id.as_str()), Some(link.origin)),
+            None => (None, None),
+        };
+        let changed = self.lock().execute(
+            "UPDATE workspaces SET parent_workspace_id = ?2, parent_origin = ?3 WHERE id = ?1",
+            params![id, parent_id, origin],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The ids of the workspaces whose parent is `parent`, oldest first (decision 0202).
+    pub fn workspace_child_ids(&self, parent: &str) -> Result<Vec<String>, StoreError> {
+        self.query_all(
+            "SELECT id FROM workspaces WHERE parent_workspace_id = ?1 ORDER BY created_at, id",
+            [parent],
+            |row| row.get::<_, String>("id"),
+        )
+    }
+
+    /// The workspaces whose parent is `parent`, oldest first: only those of project `project` when one is given, and
+    /// the archived ones only when `include_archived` asks (decision 0202). One query.
+    pub fn list_child_workspaces(
+        &self,
+        parent: &str,
+        project: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<WorkspaceRow>, StoreError> {
+        self.query_all(
+            &format!(
+                "{SELECT_WORKSPACES} WHERE parent_workspace_id = ?1 AND (?2 IS NULL OR project_id = ?2) \
+                 AND (?3 OR archived = 0) ORDER BY created_at, id"
+            ),
+            params![parent, project, include_archived],
+            workspace_from_row,
+        )
+    }
+
+    /// The ids of the workspaces of other projects whose parent is a workspace of project `project`, oldest first: the
+    /// children that forgetting that project releases (decision 0202).
+    pub fn child_ids_outside_project(&self, project: &str) -> Result<Vec<String>, StoreError> {
+        self.query_all(
+            "SELECT id FROM workspaces WHERE project_id <> ?1 AND parent_workspace_id IN \
+             (SELECT id FROM workspaces WHERE project_id = ?1) ORDER BY created_at, id",
+            [project],
+            |row| row.get::<_, String>("id"),
+        )
+    }
+
     /// Sets a workspace's name, comment and generated-name flag in one write; a `None` comment clears it. Returns
     /// whether a row changed. A name another workspace of the project holds is `StoreError::Conflict`.
     pub fn update_workspace(
@@ -368,11 +486,17 @@ impl Store {
             .unwrap_or(false))
     }
 
-    /// Returns whether a row was removed.
+    /// Returns whether a row was removed. The workspaces linked to it lose their link, and its origin with it, in the
+    /// same transaction (decision 0202).
     pub fn delete_workspace(&self, id: &str) -> Result<bool, StoreError> {
-        let removed = self
-            .lock()
-            .execute("DELETE FROM workspaces WHERE id = ?1", [id])?;
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "UPDATE workspaces SET parent_origin = NULL WHERE parent_workspace_id = ?1",
+            [id],
+        )?;
+        let removed = transaction.execute("DELETE FROM workspaces WHERE id = ?1", [id])?;
+        transaction.commit()?;
         Ok(removed > 0)
     }
 
