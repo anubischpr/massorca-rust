@@ -76,6 +76,9 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::WORKSPACE_UPDATE, Owner::Core)?,
+        registries
+            .capabilities
+            .register(capabilities::WORKSPACE_ROW_NAME, Owner::Core)?,
         registries.methods.register(
             Owner::Core,
             workspaces::UPDATE,

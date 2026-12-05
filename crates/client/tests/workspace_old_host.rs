@@ -10,7 +10,7 @@ use interprocess::local_socket::traits::tokio::Listener as _;
 use massorca_client::{Client, ClientError, ConnectOptions};
 use massorca_profile::{Profile, ensure_dir, local_socket_name};
 use massorca_protocol::methods::workspaces::{
-    WorkspaceListParams, WorkspaceRef, WorkspaceSetParentParams,
+    WorkspaceListParams, WorkspaceRef, WorkspaceSetParentParams, WorkspaceUpdateParams,
 };
 use massorca_protocol::{
     Frame, MAX_FRAME_LEN_LOCAL, Message, PROTOCOL_VERSION, PeerInfo, capabilities, read_frame,
@@ -147,6 +147,18 @@ async fn a_host_without_archive_or_pin_refuses_those_calls_before_sending() {
     assert_eq!(
         missing(children.expect_err("refused")),
         capabilities::WORKSPACE_LINEAGE
+    );
+    let row_name = client
+        .workspace_update(&WorkspaceUpdateParams {
+            workspace: "feature".to_owned(),
+            name: None,
+            comment: None,
+            row_name: Some("Billing fix".to_owned()),
+        })
+        .await;
+    assert_eq!(
+        missing(row_name.expect_err("refused")),
+        capabilities::WORKSPACE_ROW_NAME
     );
 
     let _: serde_json::Value = client
