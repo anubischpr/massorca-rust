@@ -292,12 +292,12 @@ fn group(
     group.into_any_element()
 }
 
-/// One paired host: its name, the line its state leaves under it, the state word and Remove (D-HO-03).
+/// One paired host: its name, the line its state and Git status leave under it, the state word and Remove (D-HO-03).
 fn host_row(name: &str, state: &HostState, theme: &Theme, frame: &SettingsFrame<'_>) -> AnyElement {
     let selector = format!("settings-host-{name}");
     let row = SettingsRow::new(SharedString::from(selector.clone()), name.to_owned());
-    let row = match &state.detail {
-        Some(detail) => row.helper(detail.clone()),
+    let row = match state.settings_helper() {
+        Some(detail) => row.helper(detail),
         None => row,
     };
     let mut control = div()
@@ -308,9 +308,20 @@ fn host_row(name: &str, state: &HostState, theme: &Theme, frame: &SettingsFrame<
     if state.offers_retry() {
         control = control.child(retry_button(name, &frame.shell));
     }
+    let row = row.control(control.child(super::host_remove::remove_button(name, &frame.shell)));
+    let body = match &state.git {
+        Some(git) => {
+            let git_selector = format!("settings-host-git-{name}-{}", git.state.key());
+            div()
+                .debug_selector(move || git_selector.clone())
+                .child(row)
+                .into_any_element()
+        }
+        None => row.into_any_element(),
+    };
     div()
         .debug_selector(move || selector.clone())
-        .child(row.control(control.child(super::host_remove::remove_button(name, &frame.shell))))
+        .child(body)
         .into_any_element()
 }
 
