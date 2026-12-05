@@ -163,6 +163,8 @@ fn workspace_rows<'a>(workspaces: impl Iterator<Item = &'a Workspace>) -> Vec<Wo
             name: workspace.name.clone(),
             branch: workspace.branch.clone(),
             usage_slot: u8::try_from(index % USAGE_SLOTS + 1).unwrap_or(1),
+            archived: workspace.archived,
+            pinned: workspace.pinned,
         })
         .collect()
 }
@@ -191,6 +193,8 @@ fn placeholder_rows(state: &StoreState, keep: impl Fn(&Workspace) -> bool) -> Ve
                 branch: workspace.branch.clone(),
                 path: Some(workspace.path.clone()),
                 in_place: workspace.in_place,
+                archived: workspace.archived,
+                pinned: workspace.pinned,
             })
         })
         .collect()
@@ -434,6 +438,8 @@ mod tests {
                 branch: Some("feat/four".into()),
                 path: Some("/repos/four".into()),
                 in_place: false,
+                archived: false,
+                pinned: false,
             }]
         );
     }
@@ -550,6 +556,33 @@ mod tests {
             now,
         );
         assert!(placeholders_of(&state, now).is_empty());
+    }
+
+    #[test]
+    fn workspace_rows_and_placeholders_carry_archived_and_pinned_flags() {
+        let now = Instant::now();
+        let mut state = loaded(now);
+        state.apply(
+            StoreUpdate::WorkspaceChanged(workspace("w4", "p1", "four", 4)),
+            now,
+        );
+        let mut pinned = workspace("w4", "p1", "four", 4);
+        pinned.pinned = true;
+        pinned.archived = true;
+        state.apply(StoreUpdate::WorkspaceChanged(pinned), now);
+
+        let snapshot = service_snapshot(&state, now);
+        let host = &snapshot.projects[0].hosts[0];
+        let w4 = host
+            .workspaces
+            .iter()
+            .find(|w| w.id == "w4")
+            .expect("w4 listed");
+        assert!(w4.archived);
+        assert!(w4.pinned);
+        assert_eq!(host.placeholders.len(), 1);
+        assert!(host.placeholders[0].archived);
+        assert!(host.placeholders[0].pinned);
     }
 
     #[test]

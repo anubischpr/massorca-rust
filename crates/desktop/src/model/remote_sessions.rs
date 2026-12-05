@@ -150,6 +150,8 @@ fn push_tree_row(
         tooltip: session_tooltip(row),
         workspace_id: row.workspace_id.clone(),
         dimmed,
+        archived: false,
+        pinned: false,
         local: false,
         host: Some(host.to_owned()),
     });

@@ -91,6 +91,10 @@ pub struct PlaceholderRow {
     pub path: Option<String>,
     /// The project's own checkout, registered in place (`workspace-in-place/1`), which the row marks.
     pub in_place: bool,
+    /// Whether the workspace is archived (decision 0187): hidden until Show archived is on, then dimmed.
+    pub archived: bool,
+    /// Whether the workspace is pinned (decision 0187): shown with a badge, without reordering rows.
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +104,10 @@ pub struct WorkspaceRow {
     pub branch: Option<String>,
     /// Label colour, one of the six usage colours (1 to 6), never a status colour (P29).
     pub usage_slot: u8,
+    /// Whether the workspace is archived (decision 0187): hidden in the Sidebar until Show archived is on.
+    pub archived: bool,
+    /// Whether the workspace is pinned (decision 0187): shown with a badge, without reordering rows.
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

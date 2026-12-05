@@ -2,13 +2,15 @@
 //! the host's sessions; it has no workspace row (A97). The Bot Teams rows come from the teams sidebar (D-WS-29);
 //! here Bot Teams is only the marker (A9, A10, A83).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use super::navigation::{Mode, Page};
 use super::project_icon::ProjectGlyph;
 use super::service_view::LOCAL_HOST;
 use super::session_tooltip::{SessionTooltip, session_tooltip};
-use super::shell::{Agent, AgentState, HostReach, ProjectGroup, SessionRow, ShellSnapshot};
+use super::shell::{
+    Agent, AgentState, HostReach, ProjectGroup, SessionRow, ShellSnapshot, WorkspaceRow,
+};
 use super::workspace_flow::NO_PROJECT_LABEL;
 
 /// The icon of a navigation row. The view maps each kind to a Lucide icon.
@@ -77,6 +79,10 @@ pub enum TreeRow {
         workspace_id: String,
         /// Its host is unreachable, so the row dims (A10).
         dimmed: bool,
+        /// Its workspace is archived (decision 0187): dimmed and marked Archived under Show archived.
+        archived: bool,
+        /// Its workspace is pinned (decision 0187): shown with a Pinned badge without reordering.
+        pinned: bool,
         /// Its host is This PC, so the row's folder can be opened here (Open folder).
         local: bool,
         /// The paired host the session runs on; None for a session of This PC (STAT-16).
@@ -95,6 +101,10 @@ pub enum TreeRow {
         tooltip: Option<String>,
         /// Its host is unreachable, so the row dims (A10).
         dimmed: bool,
+        /// Its workspace is archived (decision 0187): dimmed and marked Archived under Show archived.
+        archived: bool,
+        /// Its workspace is pinned (decision 0187): shown with a Pinned badge without reordering.
+        pinned: bool,
         /// Its host is This PC, so the row's folder can be opened here (Open folder).
         local: bool,
     },
@@ -166,24 +176,34 @@ pub fn sidebar_content(snapshot: &ShellSnapshot, mode: Mode) -> SidebarContent {
     }
 }
 
-/// The snapshot without its archived sessions and the children under them: what the Sidebar lists while Show archived
-/// is off (decision 0163).
+/// The snapshot without its archived sessions and archived workspaces: what the Sidebar lists while
+/// Show archived is off (decisions 0163, 0187).
 pub fn without_archived(snapshot: &ShellSnapshot) -> ShellSnapshot {
     let mut visible = snapshot.clone();
     for project in &mut visible.projects {
         for host in &mut project.hosts {
-            host.sessions = unarchived(&host.sessions);
+            let archived_workspaces: HashSet<String> = host
+                .workspaces
+                .iter()
+                .filter(|workspace| workspace.archived)
+                .map(|workspace| workspace.id.clone())
+                .collect();
+            host.sessions = unarchived(&host.sessions, &archived_workspaces);
+            host.placeholders.retain(|placeholder| {
+                !placeholder.archived && !archived_workspaces.contains(&placeholder.workspace_id)
+            });
+            host.workspaces.retain(|workspace| !workspace.archived);
         }
     }
     visible
 }
 
-fn unarchived(sessions: &[SessionRow]) -> Vec<SessionRow> {
+fn unarchived(sessions: &[SessionRow], archived_workspaces: &HashSet<String>) -> Vec<SessionRow> {
     sessions
         .iter()
-        .filter(|session| !session.archived)
+        .filter(|session| !session.archived && !archived_workspaces.contains(&session.workspace_id))
         .map(|session| SessionRow {
-            children: unarchived(&session.children),
+            children: unarchived(&session.children, archived_workspaces),
             ..session.clone()
         })
         .collect()
@@ -226,9 +246,19 @@ fn flatten(projects: &[ProjectGroup], active: Option<&str>) -> Vec<TreeRow> {
             let dimmed = matches!(host.reach, HostReach::Unreachable { .. });
             let local = host.name == LOCAL_HOST;
             for session in &host.sessions {
-                push_session(&mut rows, session, 0, active, dimmed, local);
+                push_session(
+                    &mut rows,
+                    session,
+                    &host.workspaces,
+                    0,
+                    active,
+                    dimmed,
+                    local,
+                );
             }
             for placeholder in &host.placeholders {
+                let (ws_archived, ws_pinned) =
+                    workspace_flags(&host.workspaces, &placeholder.workspace_id);
                 rows.push(TreeRow::Placeholder {
                     workspace_id: placeholder.workspace_id.clone(),
                     in_place: placeholder.in_place,
@@ -239,6 +269,8 @@ fn flatten(projects: &[ProjectGroup], active: Option<&str>) -> Vec<TreeRow> {
                         placeholder.path.as_deref(),
                     ),
                     dimmed,
+                    archived: placeholder.archived || ws_archived,
+                    pinned: placeholder.pinned || ws_pinned,
                     local,
                 });
             }
@@ -280,14 +312,25 @@ pub fn collapse_projects(tree: Vec<TreeRow>, collapsed: &BTreeSet<String>) -> Ve
     out
 }
 
+fn workspace_flags(workspaces: &[WorkspaceRow], workspace_id: &str) -> (bool, bool) {
+    workspaces
+        .iter()
+        .find(|workspace| workspace.id == workspace_id)
+        .map_or((false, false), |workspace| {
+            (workspace.archived, workspace.pinned)
+        })
+}
+
 fn push_session(
     rows: &mut Vec<TreeRow>,
     session: &SessionRow,
+    workspaces: &[WorkspaceRow],
     depth: usize,
     active: Option<&str>,
     dimmed: bool,
     local: bool,
 ) {
+    let (archived, pinned) = workspace_flags(workspaces, &session.workspace_id);
     rows.push(TreeRow::Session {
         id: session.id.clone(),
         title: session.title.clone(),
@@ -300,11 +343,13 @@ fn push_session(
         tooltip: session_tooltip(session),
         workspace_id: session.workspace_id.clone(),
         dimmed,
+        archived,
+        pinned,
         local,
         host: None,
     });
     for child in &session.children {
-        push_session(rows, child, depth + 1, active, dimmed, local);
+        push_session(rows, child, workspaces, depth + 1, active, dimmed, local);
     }
 }
 
@@ -372,6 +417,8 @@ mod tests {
             branch: Some("feat/new".into()),
             path: Some("D:/new".into()),
             in_place: false,
+            archived: false,
+            pinned: false,
         }
     }
 
@@ -628,6 +675,8 @@ mod tests {
                 agent: Agent::Codex,
                 tooltip: Some("feat/new · D:/new".into()),
                 dimmed: false,
+                archived: false,
+                pinned: false,
                 local: true,
             }
         );
@@ -780,5 +829,103 @@ mod tests {
             &rows[1],
             TreeRow::Project { id, expanded: true, .. } if id == "datalake"
         ));
+    }
+
+    #[test]
+    fn without_archived_hides_archived_workspaces_and_tree_preserves_order_for_pinned() {
+        let mut s1 = sample_session("s1");
+        s1.workspace_id = "w1".into();
+        let mut s2 = sample_session("s2");
+        s2.workspace_id = "w2".into();
+        let mut ph3 = placeholder("w3");
+        ph3.archived = true;
+        let mut ph4 = placeholder("w4");
+        ph4.pinned = true;
+
+        let mut host = host_with(vec![s1, s2], HostReach::Connected);
+        host.workspaces = vec![
+            WorkspaceRow {
+                id: "w1".into(),
+                name: "one".into(),
+                branch: None,
+                usage_slot: 1,
+                archived: false,
+                pinned: false,
+            },
+            WorkspaceRow {
+                id: "w2".into(),
+                name: "two".into(),
+                branch: Some("feat/two".into()),
+                usage_slot: 2,
+                archived: true,
+                pinned: true,
+            },
+            WorkspaceRow {
+                id: "w3".into(),
+                name: "three".into(),
+                branch: None,
+                usage_slot: 3,
+                archived: true,
+                pinned: false,
+            },
+            WorkspaceRow {
+                id: "w4".into(),
+                name: "four".into(),
+                branch: None,
+                usage_slot: 4,
+                archived: false,
+                pinned: true,
+            },
+        ];
+        host.placeholders = vec![ph3, ph4];
+        let snapshot = snapshot_of(vec![ProjectGroup {
+            id: "p".into(),
+            name: "p".into(),
+            icon: ProjectGlyph::Folder,
+            owner: None,
+            plain_folder: true,
+            hosts: vec![host],
+        }]);
+
+        let hidden = tree_of(&without_archived(&snapshot));
+        let visible_ids: Vec<&str> = hidden
+            .iter()
+            .filter_map(|row| match row {
+                TreeRow::Session { id, .. } => Some(id.as_str()),
+                TreeRow::Placeholder { workspace_id, .. } => Some(workspace_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(visible_ids, vec!["s1", "w4"]);
+
+        let shown = tree_of(&snapshot);
+        let all_flags: Vec<(&str, bool, bool)> = shown
+            .iter()
+            .filter_map(|row| match row {
+                TreeRow::Session {
+                    id,
+                    archived,
+                    pinned,
+                    ..
+                } => Some((id.as_str(), *archived, *pinned)),
+                TreeRow::Placeholder {
+                    workspace_id,
+                    archived,
+                    pinned,
+                    ..
+                } => Some((workspace_id.as_str(), *archived, *pinned)),
+                _ => None,
+            })
+            .collect();
+        // Order stays oldest-first even when w2 and w4 are pinned.
+        assert_eq!(
+            all_flags,
+            vec![
+                ("s1", false, false),
+                ("s2", true, true),
+                ("w3", true, false),
+                ("w4", false, true),
+            ]
+        );
     }
 }

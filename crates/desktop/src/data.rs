@@ -52,6 +52,8 @@ fn workspace(ws: Ws, name: &str, usage_slot: u8) -> WorkspaceRow {
         name: name.into(),
         branch: ws.1.map(Into::into),
         usage_slot,
+        archived: false,
+        pinned: false,
     }
 }
 
