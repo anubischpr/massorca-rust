@@ -6,8 +6,10 @@ use std::collections::HashSet;
 use serde::Deserialize;
 
 use super::Manifest;
-use super::agent::{AgentAdapter, HostProgram, McpServer};
-use super::data::{Command, DocumentFile, Keybinding, Skill, ThemeFile};
+use super::agent::{AgentAdapter, AgentHook, HostProgram, McpServer};
+use super::data::{
+    Command, DocumentFile, Instruction, Keybinding, OutputStyle, Skill, Subagent, ThemeFile,
+};
 use super::logic::{Event, Importer, ItemSource, Job, Tool};
 use super::settings::Setting;
 use super::views::View;
@@ -24,6 +26,9 @@ pub struct Contributes {
     pub icon_themes: Vec<ThemeFile>,
     pub locales: Vec<DocumentFile>,
     pub skills: Vec<Skill>,
+    pub instructions: Vec<Instruction>,
+    pub output_styles: Vec<OutputStyle>,
+    pub subagents: Vec<Subagent>,
     pub recipes: Vec<DocumentFile>,
     pub agent_rules: Vec<DocumentFile>,
     pub settings: Vec<Setting>,
@@ -34,6 +39,7 @@ pub struct Contributes {
     pub item_sources: Vec<ItemSource>,
     pub jobs: Vec<Job>,
     pub agent_adapters: Vec<AgentAdapter>,
+    pub agent_hooks: Vec<AgentHook>,
     pub mcp_servers: Vec<McpServer>,
     pub host_programs: Vec<HostProgram>,
 }
@@ -101,6 +107,9 @@ pub(crate) fn has_non_theme_contributions(contributes: &Contributes) -> bool {
         && contributes.importers.is_empty()
         && contributes.locales.is_empty()
         && contributes.skills.is_empty()
+        && contributes.instructions.is_empty()
+        && contributes.output_styles.is_empty()
+        && contributes.subagents.is_empty()
         && contributes.recipes.is_empty()
         && contributes.agent_rules.is_empty()
         && contributes.settings.is_empty()
@@ -110,6 +119,7 @@ pub(crate) fn has_non_theme_contributions(contributes: &Contributes) -> bool {
         && contributes.item_sources.is_empty()
         && contributes.jobs.is_empty()
         && contributes.agent_adapters.is_empty()
+        && contributes.agent_hooks.is_empty()
         && contributes.mcp_servers.is_empty()
         && contributes.host_programs.is_empty())
 }

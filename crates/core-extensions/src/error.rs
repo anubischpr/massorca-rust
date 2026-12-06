@@ -32,6 +32,8 @@ pub mod codes {
     pub const PROGRAM_UPDATE_REFUSED: &str = "extension.program_update_refused";
     pub const PROGRAM_REINSTALL_REFUSED: &str = "extension.program_reinstall_refused";
     pub const PROGRAM_REINSTALL_FAILED: &str = "extension.program_reinstall_failed";
+    pub const SETTING_UNKNOWN: &str = "extension.setting_unknown";
+    pub const SETTING_INVALID: &str = "extension.setting_invalid";
 }
 
 /// What a remove guard or cleanup returns when it refuses or fails, such as `agent.busy`.
@@ -162,6 +164,16 @@ pub enum Error {
     ReservedIdentity { id: String, reference: String },
     #[error("the installed files of {0} differ from what was reviewed; reinstall it")]
     Tampered(String),
+    #[error("extension {id} has no setting `{key}`")]
+    SettingUnknown { id: String, key: String },
+    #[error("invalid value for setting `{key}` of extension {id}: {reason}")]
+    SettingInvalid {
+        id: String,
+        key: String,
+        reason: String,
+    },
+    #[error("extension settings storage error: {0}")]
+    Store(#[from] massorca_core_store::StoreError),
     #[error("{context} {}: {source}", .path.display())]
     Io {
         context: &'static str,
@@ -200,6 +212,9 @@ impl Error {
             Self::AssetTooLarge { .. } => codes::ASSET_TOO_LARGE,
             Self::InvalidLockfile(_) => codes::INVALID_LOCKFILE,
             Self::Tampered(_) => codes::TAMPERED,
+            Self::SettingUnknown { .. } => codes::SETTING_UNKNOWN,
+            Self::SettingInvalid { .. } => codes::SETTING_INVALID,
+            Self::Store(_) => codes::IO,
             Self::ReservedIdentity { .. } => codes::RESERVED_PUBLISHER,
             Self::UninstallConsentRequired { .. } => codes::CONSENT_REQUIRED,
             Self::Io { .. } => codes::IO,

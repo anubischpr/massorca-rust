@@ -223,3 +223,65 @@ fn control_characters_are_refused_in_every_cli_argv() {
         );
     }
 }
+
+#[test]
+fn agent_hooks_validate_events_commands_args_and_boolean_toggles() {
+    let mut value = agent_package("acme", "acme-agent");
+    value["permissions"] = json!([]);
+    value["contributes"] = json!({
+        "settings": [
+            { "key": "hooks.guard", "title": "Enable guard", "type": "boolean", "default": true },
+            { "key": "hooks.mode", "title": "Mode", "type": "string", "default": "strict" }
+        ],
+        "agentHooks": [
+            {
+                "id": "guard-prompt",
+                "event": "prompt_submit",
+                "matcher": "Bash|Write",
+                "command": "poteto-guard",
+                "args": ["--check"],
+                "settingToggle": "hooks.guard"
+            },
+            {
+                "id": "stop-check",
+                "event": "stop",
+                "command": "guard-stop",
+                "setting_toggle": "hooks.guard"
+            }
+        ]
+    });
+    let manifest = load(&bytes(&value)).expect("valid agentHooks");
+    assert_eq!(manifest.contributes.agent_hooks.len(), 2);
+    assert_eq!(
+        manifest.contributes.agent_hooks[1]
+            .setting_toggle
+            .as_deref(),
+        Some("hooks.guard")
+    );
+
+    // Invalid toggle references and blank commands are rejected.
+    value["contributes"]["agentHooks"][0]["settingToggle"] = json!("hooks.mode");
+    value["contributes"]["agentHooks"][1]["command"] = json!("   ");
+    let found = problems(&value);
+    assert!(has_problem(
+        &found,
+        "/contributes/agentHooks/0/settingToggle",
+        "must be a boolean setting"
+    ));
+    assert!(has_problem(
+        &found,
+        "/contributes/agentHooks/1/command",
+        "is required"
+    ));
+
+    value["contributes"]["agentHooks"][0]["settingToggle"] = json!("hooks.missing");
+    let found = problems(&value);
+    assert!(has_problem(
+        &found,
+        "/contributes/agentHooks/0/settingToggle",
+        "is not declared"
+    ));
+
+    value["contributes"]["agentHooks"][0]["event"] = json!("unknown_event");
+    assert!(shape_message(&value).contains("unknown variant"));
+}

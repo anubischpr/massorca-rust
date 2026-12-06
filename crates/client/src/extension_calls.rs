@@ -1,18 +1,21 @@
 //! Typed helpers over the `extensions/1` methods (decision 0062).
 
+use massorca_protocol::capabilities;
 use massorca_protocol::methods::extensions::{
     self, ExtensionAsset, ExtensionAssetParams, ExtensionEnabled, ExtensionInspectParams,
     ExtensionInstallParams, ExtensionInstalled, ExtensionItem, ExtensionList, ExtensionLog,
     ExtensionRef, ExtensionRemoveParams, ExtensionRemoved, ExtensionReview,
-    ExtensionRollbackParams, ExtensionSetEnabledParams, ExtensionUpdateParams,
-    ProgramReinstallParams, ProgramReinstallReview, ProgramReinstalled, ProgramUpdateParams,
-    ProgramUpdateReview, ProgramUpdated,
+    ExtensionRollbackParams, ExtensionSetEnabledParams, ExtensionSettingValue, ExtensionSettings,
+    ExtensionSettingsSetParams, ExtensionUpdateParams, ProgramReinstallParams,
+    ProgramReinstallReview, ProgramReinstalled, ProgramUpdateParams, ProgramUpdateReview,
+    ProgramUpdated,
 };
 
 use massorca_protocol::methods::extension_points::{self, ExtensionPointsList};
 
 use crate::client::Client;
 use crate::error::ClientError;
+use crate::typed_calls::require_offered;
 
 impl Client {
     /// `extensions.list`: the installed packages, in install order.
@@ -143,5 +146,29 @@ impl Client {
         params: &ExtensionRemoveParams,
     ) -> Result<ExtensionRemoved, ClientError> {
         self.call(extensions::REMOVE, params).await
+    }
+
+    /// `extensions.settings.get`: declared settings and current values for an installed package.
+    pub async fn extension_settings_get(&self, id: &str) -> Result<ExtensionSettings, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::EXTENSION_SETTINGS),
+            capabilities::EXTENSION_SETTINGS,
+            extensions::SETTINGS_GET,
+        )?;
+        let params = ExtensionRef { id: id.to_owned() };
+        self.call(extensions::SETTINGS_GET, &params).await
+    }
+
+    /// `extensions.settings.set`: validates and persists one setting value for an installed package.
+    pub async fn extension_settings_set(
+        &self,
+        params: &ExtensionSettingsSetParams,
+    ) -> Result<ExtensionSettingValue, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::EXTENSION_SETTINGS),
+            capabilities::EXTENSION_SETTINGS,
+            extensions::SETTINGS_SET,
+        )?;
+        self.call(extensions::SETTINGS_SET, params).await
     }
 }
