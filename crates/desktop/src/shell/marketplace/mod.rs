@@ -29,6 +29,7 @@ mod launch_settings_tests;
 mod log_view;
 mod more_menu;
 mod package;
+pub(in crate::shell) mod package_settings;
 mod program_reinstall;
 mod program_update;
 mod review;
@@ -151,6 +152,10 @@ pub(super) struct MarketplaceFrame {
     offers: BTreeMap<MarketplaceItemId, RowOffers>,
     /// The launch settings of agent kinds, which the item page's settings part shows when a kind declares any.
     launch: launch_settings::LaunchView,
+    /// Whether the service offers per-package settings (`extension-settings/1`).
+    extension_settings_offered: bool,
+    /// Per-package settings controls and stored values for installed extensions.
+    package_settings: package_settings::PackageSettingsView,
     /// Whether the item page shows Update: a host program MassOrca installed, and the service offers updates.
     updatable: bool,
     shell: WeakEntity<Shell>,
@@ -192,6 +197,8 @@ pub(super) fn frame(
         apps,
         offers,
         launch: shell.marketplace_launch.view.clone(),
+        extension_settings_offered: shell.store.read(cx).state().extension_settings,
+        package_settings: shell.marketplace_package_settings.view.clone(),
         updatable: match page {
             MarketplacePage::Item(id) => shell.updatable_program(id, cx).is_some(),
             _ => false,

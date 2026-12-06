@@ -375,6 +375,9 @@ pub struct Shell {
     marketplace_item_error: Option<(crate::model::marketplace::MarketplaceItemId, String)>,
     /// The launch settings of agent kinds, for the Marketplace item page (decision 0211).
     pub(in crate::shell) marketplace_launch: marketplace::launch_settings::LaunchSettings,
+    /// Per-package extension settings controls and values, for the Marketplace item page (`extension-settings/1`).
+    pub(in crate::shell) marketplace_package_settings:
+        marketplace::package_settings::PackageSettings,
     /// The update checks of the installed packages, and the review each checked package returned (decision 0062).
     marketplace_updates: marketplace::UpdateChecks,
     /// What the Connection part knows beyond the service's account lists.
@@ -588,6 +591,7 @@ impl Shell {
                     });
                 shell.follow_service_accounts(state);
                 shell.show_marketplace(cx);
+                shell.follow_store_package_settings(cx);
                 if let Some((read, checks)) = checks {
                     shell.start_update_checks(read, checks, cx);
                 }
@@ -822,6 +826,7 @@ impl Shell {
             marketplace_add: None,
             marketplace_item_error: None,
             marketplace_launch: Default::default(),
+            marketplace_package_settings: Default::default(),
             marketplace_updates: marketplace::UpdateChecks::default(),
             marketplace_accounts: marketplace::AccountsUi::default(),
             marketplace_pick: marketplace::HostPick::restored(
@@ -1030,6 +1035,8 @@ impl Render for Shell {
         self.ensure_automations_loaded(cx);
         self.ensure_launch_settings(cx);
         self.sync_launch_pickers(cx);
+        self.ensure_package_settings(cx);
+        self.sync_package_settings(window, cx);
         self.ensure_calendar_loaded(cx);
         self.focus_started_terminal(window, cx);
         self.focus_started_chat(window, cx);
