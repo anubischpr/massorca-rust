@@ -160,12 +160,17 @@ pub fn move_progress(since: f32, reduced: bool) -> f32 {
     if reduced {
         return 1.0;
     }
-    ease_standard((since / move_seconds()).clamp(0.0, 1.0))
+    ease_move((since / move_seconds()).clamp(0.0, 1.0))
 }
 
-/// `ease.standard`, cubic-bezier(0.2, 0, 0, 1), at progress `t` in 0 to 1.
-pub fn ease_standard(t: f32) -> f32 {
-    cubic_bezier(0.2, 0.0, 0.0, 1.0, t)
+/// The artboard's move curve, `cubic-bezier(.2,.8,.2,1)` on the fill and the thumb, at progress `t` in 0 to 1.
+pub fn ease_move(t: f32) -> f32 {
+    cubic_bezier(0.2, 0.8, 0.2, 1.0, t)
+}
+
+/// CSS `ease`, `cubic-bezier(.25,.1,.25,1)`, which the artboard's halo and sparkle fades use, at progress `t`.
+pub fn ease_fade(t: f32) -> f32 {
+    cubic_bezier(0.25, 0.1, 0.25, 1.0, t)
 }
 
 /// The output of a cubic bezier with control points (`x1`, `y1`) and (`x2`, `y2`) at input `x`.
@@ -261,7 +266,7 @@ pub fn fade_progress(since: f32, seconds: f32, reduced: bool) -> f32 {
     if reduced {
         return 1.0;
     }
-    (since / seconds).clamp(0.0, 1.0)
+    ease_fade((since / seconds).clamp(0.0, 1.0))
 }
 
 /// The top effects' fade-in, `duration.moderate`, in seconds.
@@ -314,47 +319,61 @@ impl Pill {
     }
 }
 
-/// One device pixel row of the shimmer band, from `top` to `bottom` px down the track, between `left`
-/// and `right`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Stripe {
-    pub top: f32,
-    pub bottom: f32,
-    pub left: f32,
-    pub right: f32,
-    pub alpha: f32,
-}
-
-/// The band's rows at `scale` device pixels per px. Each row is one device pixel tall and spans only the
-/// outline at its height, so the band never paints past the rounded ends.
-pub fn shimmer_stripes(pill: Pill, elapsed: f64, reduced: bool, scale: f32) -> Vec<Stripe> {
-    let band_bottom = if reduced {
+/// The band's top edge in px from the top of the track at `elapsed` seconds, or where it rests under reduced
+/// motion.
+pub fn band_top(pill: Pill, elapsed: f64, reduced: bool) -> f32 {
+    let bottom = if reduced {
         held_shimmer_offset(pill.height)
     } else {
         shimmer_offset(elapsed, pill.height)
     };
-    let band_top = pill.height - band_bottom - SHIMMER_BAND;
-    let first = (band_top.max(0.0) * scale).floor() as i32;
-    let last = ((band_top + SHIMMER_BAND).min(pill.height) * scale).ceil() as i32;
-    (first..last)
-        .filter_map(|row| {
-            let top = row as f32 / scale;
-            let bottom = ((row + 1) as f32 / scale).min(pill.height);
-            let centre = (top + bottom) / 2.0;
-            let alpha = band_alpha(centre, band_top);
-            if alpha <= 0.0 || bottom <= top {
-                return None;
-            }
-            let (left, right) = pill.span_at(centre);
-            Some(Stripe {
-                top,
-                bottom,
-                left,
-                right,
-                alpha,
-            })
-        })
-        .collect()
+    pill.height - bottom - SHIMMER_BAND
+}
+
+/// The band's marks at `scale` device px per px, one device-pixel row at a time. Its alpha follows the band's
+/// continuous place, so the band glides in alpha rather than hopping by rows. A row's edge pixels carry the
+/// share of the pixel the rounded outline covers, so the ends are antialiased along the curve.
+pub fn shimmer_marks(pill: Pill, elapsed: f64, reduced: bool, scale: f32) -> Vec<Mark> {
+    let top = band_top(pill, elapsed, reduced);
+    let first = (top.max(0.0) * scale).floor() as i32;
+    let last = ((top + SHIMMER_BAND).min(pill.height) * scale).ceil() as i32;
+    let mut marks = Vec::new();
+    for row in first..last {
+        let centre = (row as f32 + 0.5) / scale;
+        let alpha = band_alpha(centre, top);
+        if alpha <= 0.0 {
+            continue;
+        }
+        let (left, right) = pill.span_at(centre);
+        push_row_marks(&mut marks, row, left * scale, right * scale, alpha);
+    }
+    marks
+}
+
+/// One device-pixel row's marks between `left` and `right` device px: the edge pixels carry their coverage,
+/// and the pixels between them are one full run.
+fn push_row_marks(marks: &mut Vec<Mark>, row: i32, left: f32, right: f32, alpha: f32) {
+    let start = left.floor() as i32;
+    let end = right.ceil() as i32;
+    if end <= start {
+        return;
+    }
+    let cover = |pixel: i32| ((pixel + 1) as f32).min(right) - (pixel as f32).max(left);
+    let mut push = |x: i32, width: i32, share: f32| {
+        if width > 0 && share > 0.0 {
+            marks.push(Mark {
+                x,
+                y: row,
+                width,
+                alpha: alpha * share.min(1.0),
+            });
+        }
+    };
+    push(start, 1, cover(start));
+    if end - start > 1 {
+        push(start + 1, end - start - 2, 1.0);
+        push(end - 1, 1, cover(end - 1));
+    }
 }
 
 /// The band's alpha at `y`: nothing at its top and bottom edges, `SHIMMER_ALPHA` at its middle.
@@ -466,17 +485,11 @@ pub fn paint_top(
         height: f32::from(track.size.height),
     };
     let origin = track.origin;
-    for stripe in shimmer_stripes(pill, elapsed, reduced, window.scale_factor()) {
-        let at = Bounds::new(
-            point(origin.x + px(stripe.left), origin.y + px(stripe.top)),
-            size(
-                px(stripe.right - stripe.left),
-                px(stripe.bottom - stripe.top),
-            ),
-        );
-        window.paint_quad(fill(at, hsla(0.0, 0.0, 1.0, stripe.alpha * fade)));
-    }
     let scale = window.scale_factor();
+    for mark in shimmer_marks(pill, elapsed, reduced, scale) {
+        let at = mark_bounds(origin, mark, scale);
+        window.paint_quad(fill(at, hsla(0.0, 0.0, 1.0, mark.alpha * fade)));
+    }
     for mark in all_particle_marks(pill, elapsed, scale) {
         let at = mark_bounds(origin, mark, scale);
         window.paint_quad(fill(at, hsla(0.0, 0.0, 1.0, mark.alpha * fade)));
@@ -507,21 +520,24 @@ mod tests {
         );
     }
 
+    /// Whether a mark's two end pixels lie inside the outline, to half a device pixel.
+    fn mark_inside(pill: Pill, mark: Mark, scale: f32) -> bool {
+        let y = (mark.y as f32 + 0.5) / scale;
+        [mark.x as f32 + 0.5, (mark.x + mark.width) as f32 - 0.5]
+            .into_iter()
+            .all(|x| pill.inside_distance(x / scale, y) >= -0.5 / scale)
+    }
+
     #[test]
-    fn no_band_row_in_a_rounded_end_reaches_the_track_edge() {
+    fn no_band_mark_in_a_rounded_end_paints_outside_the_track() {
         let pill = outline();
         for scale in [1.0, 1.25, 1.5] {
             for elapsed in [0.0, 0.4, 0.8, 1.2, 1.4316, 1.5999] {
-                for stripe in shimmer_stripes(pill, elapsed, false, scale) {
-                    let centre = (stripe.top + stripe.bottom) / 2.0;
-                    if centre < pill.radius() || centre > pill.height - pill.radius() {
-                        assert!(
-                            stripe.left > 0.0 && stripe.right < pill.width,
-                            "the row at {centre} px spans {}..{} at {scale}x: a square corner",
-                            stripe.left,
-                            stripe.right
-                        );
-                    }
+                for mark in shimmer_marks(pill, elapsed, false, scale) {
+                    assert!(
+                        mark_inside(pill, mark, scale),
+                        "{mark:?} paints past the rounded end at {scale}x"
+                    );
                 }
             }
         }
@@ -529,39 +545,46 @@ mod tests {
 
     #[test]
     fn the_held_frame_paints_no_square_corner() {
-        let stripes = shimmer_stripes(outline(), 0.0, true, 1.0);
-        assert!(
-            !stripes.is_empty(),
-            "the band rests at the top of the track"
-        );
-        for stripe in stripes.iter().filter(|stripe| stripe.top < 14.0) {
-            assert!(
-                stripe.left > 0.0 && stripe.right < 28.0,
-                "the held band's top rows are rounded"
-            );
+        let marks = shimmer_marks(outline(), 0.0, true, 1.0);
+        assert!(!marks.is_empty(), "the band rests at the top of the track");
+        for mark in marks {
+            assert!(mark_inside(outline(), mark, 1.0), "{mark:?} is square");
         }
     }
 
     #[test]
-    fn the_band_crossing_the_top_end_paints_no_square_corner() {
-        let stripes = shimmer_stripes(outline(), 1.4316, false, 1.0);
+    fn the_band_crossing_the_top_end_is_antialiased_along_the_curve() {
+        let marks = shimmer_marks(outline(), 1.4316, false, 1.0);
         assert!(
-            stripes.iter().any(|stripe| stripe.top < 14.0),
+            marks.iter().any(|mark| mark.y < 14),
             "the band reaches the rounded top"
         );
-        for stripe in stripes.iter().filter(|stripe| stripe.top < 14.0) {
-            assert!(stripe.left > 0.0 && stripe.right < 28.0);
+        let partial = marks.iter().any(|mark| {
+            marks
+                .iter()
+                .any(|other| other.y == mark.y && other.alpha > mark.alpha + 1e-3)
+        });
+        assert!(partial, "a row's edge pixels carry partial coverage");
+        for mark in marks.iter().filter(|mark| mark.y < 14) {
+            assert!(mark_inside(outline(), *mark, 1.0), "{mark:?}");
         }
     }
 
     #[test]
-    fn band_rows_are_whole_device_pixels_so_neighbouring_rows_meet_without_seams() {
+    fn the_band_moves_the_same_distance_every_frame_at_60_fps() {
+        let pill = outline();
+        let per_frame = (pill.height + SHIMMER_BAND) / shimmer_period() as f32 / 60.0;
         for scale in [1.0, 1.25, 1.5] {
-            for stripe in shimmer_stripes(outline(), 0.7, false, scale) {
-                for edge in [stripe.top * scale, stripe.bottom * scale] {
+            for frame in 0..240 {
+                let before = band_top(pill, frame as f64 / 60.0, false);
+                let after = band_top(pill, (frame + 1) as f64 / 60.0, false);
+                let step = before - after;
+                if step >= 0.0 {
                     assert!(
-                        (edge - edge.round()).abs() < 1e-3,
-                        "the edge at {edge} device px is not whole at {scale}x"
+                        (step - per_frame).abs() < 1e-3,
+                        "frame {frame} moves {} device px at {scale}x, expected {}",
+                        step * scale,
+                        per_frame * scale
                     );
                 }
             }
@@ -819,8 +842,14 @@ mod tests {
         assert!((effects_fade_seconds() - 0.2).abs() < 1e-6);
         assert!((halo_fade_seconds() - 0.3).abs() < 1e-6);
         assert_eq!(fade_progress(0.0, effects_fade_seconds(), false), 0.0);
-        assert!((fade_progress(0.1, effects_fade_seconds(), false) - 0.5).abs() < 1e-6);
-        assert!((fade_progress(0.15, halo_fade_seconds(), false) - 0.5).abs() < 1e-6);
+        assert!(
+            fade_progress(0.1, effects_fade_seconds(), false) > 0.5,
+            "the CSS ease starts fast"
+        );
+        assert!(
+            fade_progress(0.15, halo_fade_seconds(), false) > 0.5,
+            "the CSS ease starts fast"
+        );
         assert_eq!(
             fade_progress(1.0, halo_fade_seconds(), false),
             1.0,
