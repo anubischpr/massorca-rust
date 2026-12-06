@@ -52,6 +52,7 @@ fn ctx(agents: &Agents, profile: &Path, keys: KeySource) -> Ctx {
 fn read_from(fake: &Fake) -> HostRead {
     let profile = tempfile::tempdir().expect("a temporary folder");
     let agents = host::test_agents(profile.path());
+    let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
     let _gateway = test_hooks::override_origin("gentle-shell", &fake.origin);
     read(&ctx(&agents, profile.path(), keys(Some(KEY))))
 }
@@ -264,6 +265,7 @@ fn a_refused_key_is_sent_once_and_not_again_until_it_changes() {
         let fake = Fake::serve(reply(status, "", KEY.as_bytes()));
         let profile = tempfile::tempdir().unwrap();
         let agents = host::test_agents(profile.path());
+        let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
         let _gateway = test_hooks::override_origin("gentle-shell", &fake.origin);
         let mut ctx = ctx(&agents, profile.path(), keys(Some(KEY)));
         let HostRead::Refused(fingerprint) = read(&ctx) else {
@@ -338,6 +340,7 @@ fn with_no_key_nothing_is_sent_and_the_row_is_not_reported() {
     let fake = fake_json(&json!({ "models": [] }));
     let profile = tempfile::tempdir().unwrap();
     let agents = host::test_agents(profile.path());
+    let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
     let _gateway = test_hooks::override_origin("gentle-shell", &fake.origin);
     let read = read(&ctx(&agents, profile.path(), keys(None)));
     assert!(matches!(read, HostRead::NotConfigured), "{}", name(&read));
