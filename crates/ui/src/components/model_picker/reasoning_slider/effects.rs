@@ -3,9 +3,10 @@
 //! the fill to a new stop. Nothing loops below the top level, and nothing loops while the popover is
 //! closed.
 
-#[cfg(test)]
 use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::TAU;
+use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -22,6 +23,10 @@ thread_local! {
     /// Frames the picker has asked for, counted in tests so they can check that a closed picker asks for none.
     #[cfg(test)]
     pub static FRAME_REQUESTS: Cell<usize> = const { Cell::new(0) };
+    /// Whether the frame diagnostic is on, so a top-level paint keeps a record of what it put on the scene.
+    static RECORDING: Cell<bool> = const { Cell::new(false) };
+    /// The record of the last top-level paint, which the diagnostic takes at the end of its frame.
+    static LAST_RECORD: Cell<Option<FrameRecord>> = const { Cell::new(None) };
 }
 
 /// How many particles rise inside the fill at the top level.
@@ -198,7 +203,7 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
-/// The diagnostic that scales the effects clock. Unset, or unreadable, it is 1.
+/// A diagnostic that scales the effects clock, so the effect can be watched fast. Unset, or unreadable, it is 1.
 pub const SPEED_ENV: &str = "MASSORCA_DEBUG_EFFECT_SPEED";
 
 /// The clock factor a `MASSORCA_DEBUG_EFFECT_SPEED` value sets: 1 when it is unset, unreadable or not
@@ -470,14 +475,91 @@ pub fn mark_bounds(origin: Point<Pixels>, mark: Mark, scale: f32) -> Bounds<Pixe
     )
 }
 
+/// Turns the frame diagnostic's record of the top effect on or off. A picker sets it when it is created.
+pub fn set_frame_recording(on: bool) {
+    RECORDING.with(|cell| cell.set(on));
+}
+
+/// Whether the frame diagnostic is recording the top effect's paints.
+pub fn recording() -> bool {
+    RECORDING.with(Cell::get)
+}
+
+/// What a top-level paint put on the scene, for the frame diagnostic: a hash of its quads at device-pixel precision
+/// and 8-bit alpha, and where the band's top edge was, in device px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameRecord {
+    pub key: u64,
+    pub band_top_px: f32,
+}
+
+/// The record the last top-level paint left, which the frame diagnostic takes once per frame.
+pub fn take_frame_record() -> Option<FrameRecord> {
+    LAST_RECORD.with(Cell::take)
+}
+
+/// Hashes the quads a top-level paint emits. It hashes only while the diagnostic records, so an ordinary frame
+/// does no work for it.
+#[derive(Debug)]
+pub struct PaintKey(Option<DefaultHasher>);
+
+impl PaintKey {
+    /// A key that hashes when `hashing` is set.
+    pub fn new(hashing: bool) -> Self {
+        Self(hashing.then(DefaultHasher::new))
+    }
+
+    /// Notes a quad by its device-pixel edges (left, top, right, bottom) and its alpha.
+    pub fn quad(&mut self, edges: [i32; 4], alpha: f32) {
+        if let Some(hasher) = &mut self.0 {
+            edges.hash(hasher);
+            alpha_bits(alpha).hash(hasher);
+        }
+    }
+
+    /// Notes a quad by its bounds, rounded to whole device pixels as the scene rounds them.
+    pub fn bounds(&mut self, at: Bounds<Pixels>, alpha: f32, scale: f32) {
+        let edge = |value: Pixels| (f32::from(value) * scale).round() as i32;
+        let edges = [
+            edge(at.left()),
+            edge(at.top()),
+            edge(at.right()),
+            edge(at.bottom()),
+        ];
+        self.quad(edges, alpha);
+    }
+
+    /// Notes a band or particle mark, with the top effect's fade.
+    fn mark(&mut self, mark: Mark, fade: f32) {
+        let edges = [mark.x, mark.y, mark.x + mark.width, mark.y + 1];
+        self.quad(edges, mark.alpha * fade);
+    }
+
+    /// Leaves the paint's record for the frame diagnostic, when it is recording. `band_top_px` is the band's top
+    /// edge in device px.
+    pub fn finish(self, band_top_px: f32) {
+        if let Some(hasher) = self.0 {
+            let key = hasher.finish();
+            LAST_RECORD.with(|cell| cell.set(Some(FrameRecord { key, band_top_px })));
+        }
+    }
+}
+
+/// An alpha at the 8-bit precision a colour channel carries.
+fn alpha_bits(alpha: f32) -> u8 {
+    (alpha.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 /// Paints the top level's shimmer band and particles inside the rounded track `track`. Every row and
 /// particle stays inside the outline, so no square corner shows at any frame. Under reduced motion the
-/// clock is frozen at 0 and the band rests at the top of the track, so the frame holds still.
+/// clock is frozen at 0 and the band rests at the top of the track, so the frame holds still. `key` already
+/// holds the halo's quads, and leaves the frame's record behind.
 pub fn paint_top(
     track: Bounds<Pixels>,
     elapsed: f64,
     reduced: bool,
     fade: f32,
+    mut key: PaintKey,
     window: &mut Window,
 ) {
     let pill = Pill {
@@ -486,25 +568,43 @@ pub fn paint_top(
     };
     let origin = track.origin;
     let scale = window.scale_factor();
-    for mark in shimmer_marks(pill, elapsed, reduced, scale) {
+    let marks = top_marks(pill, elapsed, reduced, scale);
+    for mark in &marks {
+        key.mark(*mark, fade);
+    }
+    key.finish(band_top(pill, elapsed, reduced) * scale);
+    for mark in marks {
         let at = mark_bounds(origin, mark, scale);
         window.paint_quad(fill(at, hsla(0.0, 0.0, 1.0, mark.alpha * fade)));
     }
-    for mark in all_particle_marks(pill, elapsed, scale) {
-        let at = mark_bounds(origin, mark, scale);
-        window.paint_quad(fill(at, hsla(0.0, 0.0, 1.0, mark.alpha * fade)));
+}
+
+/// The band's marks followed by the particles', in the order they paint.
+fn top_marks(pill: Pill, elapsed: f64, reduced: bool, scale: f32) -> Vec<Mark> {
+    let mut marks = shimmer_marks(pill, elapsed, reduced, scale);
+    marks.extend(all_particle_marks(pill, elapsed, scale));
+    marks
+}
+
+/// Records the top level's paint at `elapsed` without a window, for the diagnostic's tests.
+#[cfg(test)]
+pub fn record_top(pill: Pill, elapsed: f64, reduced: bool, fade: f32, scale: f32) {
+    let mut key = PaintKey::new(true);
+    for mark in top_marks(pill, elapsed, reduced, scale) {
+        key.mark(mark, fade);
     }
+    key.finish(band_top(pill, elapsed, reduced) * scale);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The track's outline at the reasoning column's size: 28 px wide and 220 px tall.
+    /// The track's outline as the picker lays it out in its tests: 28 px wide and 196 px tall.
     fn outline() -> Pill {
         Pill {
             width: 28.0,
-            height: 220.0,
+            height: 196.0,
         }
     }
 
@@ -601,15 +701,15 @@ mod tests {
                 let elapsed = frame as f64 / 60.0;
                 let (lap, _) = particle_lap(&particle, pill.height, elapsed);
                 let (_, y) = particle_centre(pill, &particle, elapsed);
-                if let Some((previous_lap, before)) = previous {
-                    if previous_lap == lap {
-                        let step = before - y;
-                        let expected = particle.rise / 60.0;
-                        assert!(
-                            (step - expected).abs() < 1e-3,
-                            "a frame moves {step} px, expected {expected} px"
-                        );
-                    }
+                if let Some((previous_lap, before)) = previous
+                    && previous_lap == lap
+                {
+                    let step = before - y;
+                    let expected = particle.rise / 60.0;
+                    assert!(
+                        (step - expected).abs() < 1e-3,
+                        "a frame moves {step} px, expected {expected} px"
+                    );
                 }
                 previous = Some((lap, y));
             }
@@ -660,15 +760,15 @@ mod tests {
                         .map(|mark| (mark.y as f32 + 0.5) * mark.alpha)
                         .sum::<f32>()
                         / total;
-                    if let Some((previous_lap, before)) = previous {
-                        if previous_lap == lap {
-                            let step = (centroid - before).abs();
-                            assert!(
-                                (step - expected).abs() <= 0.25,
-                                "at {scale}x a frame moves {step} device px, expected {expected}: no whole-pixel hop"
-                            );
-                            run.push(step);
-                        }
+                    if let Some((previous_lap, before)) = previous
+                        && previous_lap == lap
+                    {
+                        let step = (centroid - before).abs();
+                        assert!(
+                            (step - expected).abs() <= 0.25,
+                            "at {scale}x a frame moves {step} device px, expected {expected}: no whole-pixel hop"
+                        );
+                        run.push(step);
                     }
                     previous = Some((lap, centroid));
                     samples.push((lap, centroid));
@@ -926,5 +1026,31 @@ mod tests {
             "the outermost ring reaches 6 px out"
         );
         assert!(rings.iter().all(|(_, alpha)| (0.0..=1.0).contains(alpha)));
+    }
+
+    #[test]
+    fn the_record_is_the_same_for_the_same_frame_and_new_for_the_next() {
+        let pill = outline();
+        record_top(pill, 5.0, false, 1.0, 1.0);
+        let first = take_frame_record();
+        assert!(first.is_some(), "a top-level paint records itself");
+        record_top(pill, 5.0, false, 1.0, 1.0);
+        assert_eq!(
+            take_frame_record(),
+            first,
+            "the same frame records the same key"
+        );
+        record_top(pill, 5.0 + 1.0 / 60.0, false, 1.0, 1.0);
+        assert_ne!(
+            take_frame_record(),
+            first,
+            "the next frame records a new key"
+        );
+    }
+
+    #[test]
+    fn a_paint_keeps_no_record_unless_the_diagnostic_records() {
+        PaintKey::new(false).finish(1.0);
+        assert_eq!(take_frame_record(), None);
     }
 }

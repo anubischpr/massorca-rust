@@ -314,4 +314,8 @@ fn the_diagnostic_reports_each_sixty_animation_frames_through_the_sink(cx: &mut 
         report.other_renders < report.animation_frames,
         "most renders are animation renders: {report}"
     );
+    assert!(
+        (1..=report.animation_frames + 1).contains(&report.distinct_frames),
+        "the bar's paints reach the diagnostic: {report}"
+    );
 }
