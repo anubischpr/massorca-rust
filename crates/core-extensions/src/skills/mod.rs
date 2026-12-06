@@ -3,6 +3,7 @@
 
 mod bundled;
 mod claude_plugins;
+mod delete;
 mod discover;
 mod frontmatter;
 mod placement;
@@ -17,12 +18,18 @@ mod placement_model;
 mod placement_record;
 mod placement_tree;
 mod roots;
+mod trash;
+mod trash_journal;
 mod walk;
 
 pub use bundled::{
     BundledSkill, BundledState, BundledStatus, COMMANDS_MARKER, bundled_skills, bundled_staging,
     bundled_status, bundled_statuses, find_bundled, install_bundled, refresh_bundled, render_skill,
     set_command_reference,
+};
+pub use delete::{
+    DeleteBlockReason, DeleteEntryReport, DeletePlan, DeletePlanEntry, DeleteStatus,
+    MAX_DELETE_BATCH, allowed_delete_roots, execute_delete, preview_delete,
 };
 pub use placement::{
     managed_placements, place_skill, place_skill_in, place_skill_with, place_skill_with_in,
@@ -42,4 +49,6 @@ pub use discover::{
 };
 pub use frontmatter::{SkillSummary, read_skill_summary};
 pub use roots::{SkillProvider, SkillRootEnv, SkillSourceKind};
+pub use trash::{SkillDeleteError, TrashEntry, list_trash, purge_trash, restore_trash};
+pub use trash_journal::{TrashStore, recover_skill_trash};
 pub use walk::{Walk, find_skill_files};
