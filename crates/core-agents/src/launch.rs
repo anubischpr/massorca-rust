@@ -1025,7 +1025,9 @@ mod tests {
     fn codex_gets_the_text_as_developer_instructions_beside_the_callers_own_settings() {
         let mut fixture = Fixture::new(built_in("codex"));
         fixture.instructions = Some("be brief".to_owned());
-        fixture.caller_args = ["-c", "model_reasoning_effort=high"].map(str::to_owned).to_vec();
+        fixture.caller_args = ["-c", "model_reasoning_effort=high"]
+            .map(str::to_owned)
+            .to_vec();
         let plan = fixture.first(Some("go"));
         let settings: Vec<&str> = plan
             .args

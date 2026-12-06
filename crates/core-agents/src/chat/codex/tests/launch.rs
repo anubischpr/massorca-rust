@@ -7,6 +7,31 @@ use super::{feed, lines, sent};
 use crate::chat::adapter::{ChatAdapter, JournalOp};
 
 #[test]
+fn the_instructions_override_reaches_app_server_beside_the_effort() {
+    let mut adapter = CodexAdapter::new();
+    let args = adapter.launch_args(
+        [
+            "-c",
+            "developer_instructions=\"be brief\"",
+            "-c",
+            "model_reasoning_effort=high",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    );
+    assert_eq!(
+        args,
+        [
+            "app-server",
+            "-c",
+            "developer_instructions=\"be brief\"",
+            "-c",
+            "model_reasoning_effort=high",
+        ]
+    );
+}
+
+#[test]
 fn the_launch_plan_becomes_app_server_with_its_overrides_and_the_threads_settings() {
     let mut adapter = CodexAdapter::new();
     let args = adapter.launch_args(

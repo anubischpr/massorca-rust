@@ -114,7 +114,8 @@ pub(crate) fn withheld(run_dir: &Path) -> Option<String> {
 }
 
 /// The instruction text. One line, without quotes, `\`, `<`, `>`, `|`, `&`, `%` or `^`, so a Windows `.cmd` shim passes
-/// it as one argument unchanged and Codex's quoted TOML string (`developer_instructions="..."`) holds it as is. It names the commands the CLI takes, and leaves the agent's own subagents allowed.
+/// it as one argument unchanged, and Codex's quoted TOML string (`developer_instructions="..."`) holds it as is. It names
+/// the commands the CLI takes, and leaves the agent's own subagents allowed.
 pub const DELEGATION_INSTRUCTIONS: &str = "MassOrca. The massorca command is on your PATH: massorca agent-context \
 lists every command it takes, and the massorca skill says how to use them. When the person asks for a child session, \
 a delegated session, or work in its own session or worktree, use massorca agent delegate \
@@ -162,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn gentle_shell_takes_the_text_like_claude_and_codex_and_antigravity_take_none() {
+    fn built_in_channels_follow_decision_0192() {
         let built_ins = crate::catalog::built_ins();
         let channel = |id: &str| {
             built_ins
@@ -173,8 +174,13 @@ mod tests {
                 .clone()
         };
         assert_eq!(channel("gentle-shell"), channel("claude"));
-        // No terminal flag of theirs is known: Codex's is an app-server parameter, Antigravity's a file (decision 0161).
-        assert_eq!(channel("codex"), None);
+        // Codex's channel is a `-c` config override, which its app-server takes too (decision 0192, amendment).
+        let codex = channel("codex").expect("codex declares the channel");
+        assert_eq!(
+            codex.args_with("be brief"),
+            ["-c", "developer_instructions=\"be brief\""]
+        );
+        // No terminal flag of Antigravity's is known: its channel is a file (decision 0161).
         assert_eq!(channel("antigravity"), None);
         let gentle = built_ins
             .into_iter()
