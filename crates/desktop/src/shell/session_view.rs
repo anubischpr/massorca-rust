@@ -4,6 +4,8 @@
 //! keeps a prompt queue (decision 0084), Send while the agent is busy queues the text, and the dock above the
 //! composer draws the session's queue from the store.
 
+use std::rc::Rc;
+
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, SharedString, Subscription, WeakEntity, div, px};
 use massorca_protocol::methods::agents::{
@@ -20,6 +22,9 @@ use massorca_ui::components::agent_status::{
 };
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::composer::{Composer, ComposerEvent};
+use massorca_ui::components::model_picker::frame_interval::{
+    FrameIntervalSink, FrameIntervalSummary,
+};
 use massorca_ui::components::model_picker::{Choice, PickerState};
 use massorca_ui::components::queued_message::{QueuedMessages, QueuedMessagesEvent};
 use massorca_ui::components::select::{SelectEvent, SelectView};
@@ -231,9 +236,27 @@ fn transcript_body(
     div().flex_1().min_h_0().child(view).into_any_element()
 }
 
+/// Writes the effort bar's frame intervals to the desktop log while `MASSORCA_DEBUG_FRAME_INTERVAL=1` is set.
+fn install_frame_interval_log(cx: &mut App) {
+    if cx.has_global::<FrameIntervalSink>() {
+        return;
+    }
+    let log = |summary: FrameIntervalSummary| {
+        tracing::info!(
+            gaps = summary.gaps,
+            min_ms = summary.min_ms,
+            avg_ms = summary.avg_ms,
+            max_ms = summary.max_ms,
+            "effort bar frame interval"
+        );
+    };
+    cx.set_global(FrameIntervalSink(Rc::new(log)));
+}
+
 /// The session view: its header, then the terminal's pane, or the refusal of its attach with Retry, then the notice of
 /// a refused stop or resume, and the composer.
 pub(super) fn session_page(frame: SessionFrame, cx: &mut App) -> AnyElement {
+    install_frame_interval_log(cx);
     let theme = *cx.theme();
     let p = theme.palette;
     let wait_shell = frame.shell.clone();
