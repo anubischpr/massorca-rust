@@ -724,6 +724,11 @@ automatically after the restart, and `agent status` prints them. A session that 
 own, or one whose resume is refused stays exited with its reason; a resume that fails is not tried again at that start.
 Known gap: a terminal run does not survive a service restart (keeping it alive in a separate terminal process is out of
 scope for the first version); the restart ends it and the automatic resume starts it again.
+Known gap: `read_only` is not enforced as non-writing in core. A read-only session or child gets the requested mode or the
+kind's default at start, and can switch into a writing mode through `agent mode`, at resume, or in a fork; the Teams path
+falls back to a writing default when a kind declares no plan mode (decision 0195). Closing it needs one rule applied at
+start, delegate, mode switch (including the ready-gated switch), resume and fork, and a way for a kind to mark its
+non-writing modes.
 
 ### Crash-safe start
 
