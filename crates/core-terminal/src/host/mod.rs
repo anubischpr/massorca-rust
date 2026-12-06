@@ -7,6 +7,7 @@ pub mod proxy;
 pub mod server;
 #[cfg(windows)]
 pub mod spawn_windows;
+mod unix_socket_policy;
 #[cfg(windows)]
 pub mod windows_relocate;
 pub mod wire;
@@ -58,14 +59,8 @@ pub fn local_socket_name(p: &Profile) -> io::Result<Name<'static>> {
 
 #[cfg(unix)]
 pub fn local_socket_name(p: &Profile) -> io::Result<Name<'static>> {
-    use std::os::unix::ffi::OsStrExt;
     let path = socket_path(p);
-    if path.as_os_str().as_bytes().len() >= 104 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "socket path > 103 bytes",
-        ));
-    }
+    unix_socket_policy::validate_sun_path_len(&path)?;
     path.into_os_string().to_fs_name::<GenericFilePath>()
 }
 
