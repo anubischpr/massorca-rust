@@ -488,6 +488,15 @@ impl Service {
             .await
             .map_err(io::Error::other)?;
         timings.mark("extension points");
+        agents.set_extension_runtime(Arc::new(
+            features::extension_runtime::ServerExtensionRuntime::new(
+                Arc::clone(&extensions),
+                store.clone(),
+                Arc::clone(&extension_points),
+                Arc::clone(&vault),
+                Arc::clone(&host_programs),
+            ),
+        ));
         let events = EventBus::new();
         let (agent_changes, _) = broadcast::channel(AGENT_CHANGES_CAPACITY);
         let (chat_changes, _) = broadcast::channel(CHAT_CHANGES_CAPACITY);

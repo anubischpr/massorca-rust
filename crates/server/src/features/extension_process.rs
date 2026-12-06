@@ -60,6 +60,17 @@ pub(crate) struct HostPrograms {
     service_env: Option<HashMap<String, OsString>>,
 }
 
+/// Parameters for [`HostPrograms::run_extension_hook`].
+pub(crate) struct ExtensionHookRun<'a> {
+    pub package_root: &'a Path,
+    pub workspace_dir: Option<&'a Path>,
+    pub command_name: &'a str,
+    pub args: &'a [String],
+    pub env: &'a [(String, String)],
+    pub input: &'a [u8],
+    pub timeout: Duration,
+}
+
 impl HostPrograms {
     #[cfg(test)]
     pub(crate) fn searching(env: SearchEnv) -> Self {
@@ -114,6 +125,48 @@ impl HostPrograms {
 }
 
 /// The absolute entries of a search path, in order.
+fn resolve_hook_program(
+    package_root: &Path,
+    program: &str,
+    search: &SearchEnv,
+) -> io::Result<PathBuf> {
+    if program.trim().is_empty() || program.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "hook command is invalid",
+        ));
+    }
+    if program.contains(['/', '\\']) || Path::new(program).is_absolute() {
+        let candidate = Path::new(program);
+        if candidate.is_absolute()
+            || candidate
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "hook command path must stay inside the package root",
+            ));
+        }
+        let canon_root = dunce::canonicalize(package_root)?;
+        let joined = package_root.join(candidate);
+        let canon_prog = dunce::canonicalize(&joined)?;
+        if !canon_prog.starts_with(&canon_root) || !canon_prog.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "hook command escaped package root or is not a file",
+            ));
+        }
+        return Ok(canon_prog);
+    }
+    resolve(program, search).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("`{program}` was not found on PATH"),
+        )
+    })
+}
+
 fn absolute_entries(path: &OsStr) -> OsString {
     std::env::join_paths(std::env::split_paths(path).filter(|entry| entry.is_absolute()))
         .unwrap_or_default()
@@ -182,6 +235,43 @@ impl HostPrograms {
             let _ = stdin.write_all(input);
         }
         wait_until(&mut child, tree, Instant::now() + timeout)
+    }
+
+    /// Runs an extension lifecycle hook with bounded stdin JSON, clean `env_clear()`, and process-tree timeout.
+    pub(crate) fn run_extension_hook(&self, run: ExtensionHookRun<'_>) -> io::Result<Exit> {
+        let (search, _) = self.search_path();
+        let resolved = resolve_hook_program(run.package_root, run.command_name, &search)?;
+        let fallback_work =
+            if run.workspace_dir.is_some_and(Path::is_dir) || run.package_root.is_dir() {
+                None
+            } else {
+                Some(WorkDir::create()?)
+            };
+        let cwd = run
+            .workspace_dir
+            .filter(|dir| dir.is_dir())
+            .or_else(|| run.package_root.is_dir().then_some(run.package_root))
+            .or_else(|| fallback_work.as_ref().map(WorkDir::path))
+            .unwrap_or_else(|| Path::new("."));
+
+        let mut command = massorca_process::command(&resolved);
+        command
+            .args(run.args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(self.passed_env(&search))
+            .envs(run.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut child, tree) = ProcessTree::spawn(&mut command)?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let payload = run.input.to_vec();
+            thread::spawn(move || {
+                let _ = stdin.write_all(&payload);
+            });
+        }
+        wait_until(&mut child, tree, Instant::now() + run.timeout)
     }
 
     /// One run. The log gets the argv line and the exit status (or the timeout) whatever happens, and up to

@@ -162,6 +162,25 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 }),
             ),
         ),
+        command(
+            "extension.settings.get",
+            "Show settings of an installed extension",
+            "extensions.settings.get",
+            args(&["id"], json!({ "id": { "type": "string" } })),
+        ),
+        command(
+            "extension.settings.set",
+            "Set one setting of an installed extension",
+            "extensions.settings.set",
+            args(
+                &["id", "key", "value"],
+                json!({
+                    "id": { "type": "string" },
+                    "key": { "type": "string" },
+                    "value": {}
+                }),
+            ),
+        ),
         // No CLI command: the desktop's item page shows listed images.
         command(
             "extension.asset",

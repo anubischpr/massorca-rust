@@ -3707,6 +3707,7 @@ name = "massorca-core-extensions"
 version = "0.1.0"
 dependencies = [
  "junction",
+ "massorca-core-store",
  "massorca-ext-package",
  "massorca-process",
  "massorca-profile",
