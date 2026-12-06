@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use gpui::{Context, Entity, Focusable, Subscription, Window};
+use gpui::{AppContext, Context, Entity, Focusable, Subscription, Window};
 use massorca_protocol::codes;
 use massorca_protocol::methods::extensions::{
     ExtensionSettingValue, ExtensionSettings, ExtensionSettingsSetParams,
