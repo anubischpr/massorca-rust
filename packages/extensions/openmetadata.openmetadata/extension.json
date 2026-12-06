@@ -1,0 +1,213 @@
+{
+  "id": "openmetadata.openmetadata",
+  "name": "OpenMetadata",
+  "version": "0.1.0",
+  "publisher": "openmetadata",
+  "description": "OpenMetadata data catalog, lineage, and metadata governance extension.",
+  "api": "1.0",
+  "requires": {
+    "massorca": ">=0.1.0"
+  },
+  "surfaces": [
+    "desktop"
+  ],
+  "modes": [
+    "workspaces"
+  ],
+  "readme": "README.md",
+  "permissions": [
+    {
+      "kind": "process",
+      "scope": {
+        "programs": [
+          "uvx",
+          "sh"
+        ]
+      },
+      "reason": "Runs the optional OpenMetadata MCP server and opt-in lifecycle policy hooks."
+    },
+    {
+      "kind": "secrets",
+      "reason": "Resolves Vault secret references configured for OpenMetadata read and write tokens."
+    }
+  ],
+  "contributes": {
+    "instructions": [
+      {
+        "id": "openmetadata-guidance",
+        "title": "OpenMetadata Governance Guidance",
+        "path": "instructions/openmetadata.md"
+      }
+    ],
+    "skills": [
+      {
+        "id": "data-governance",
+        "title": "OpenMetadata Data Governance",
+        "path": "skills/data-governance"
+      }
+    ],
+    "mcpServers": [
+      {
+        "id": "openmetadata",
+        "command": [
+          "uvx",
+          "mcp-server-openmetadata"
+        ]
+      }
+    ],
+    "agentHooks": [
+      {
+        "id": "session-start",
+        "event": "session_start",
+        "command": "sh",
+        "args": [
+          "-c",
+          "exec sh \"$MASSORCA_EXTENSION_ROOT/hooks/policy-hook.sh\" session_start"
+        ],
+        "settingToggle": "hook_session_start_enabled"
+      },
+      {
+        "id": "pre-tool-use",
+        "event": "pre_tool_use",
+        "matcher": "mcp__openmetadata*",
+        "command": "sh",
+        "args": [
+          "-c",
+          "exec sh \"$MASSORCA_EXTENSION_ROOT/hooks/policy-hook.sh\" pre_tool_use"
+        ],
+        "settingToggle": "hook_pre_tool_use_enabled"
+      },
+      {
+        "id": "post-tool-use",
+        "event": "post_tool_use",
+        "matcher": "mcp__openmetadata*",
+        "command": "sh",
+        "args": [
+          "-c",
+          "exec sh \"$MASSORCA_EXTENSION_ROOT/hooks/policy-hook.sh\" post_tool_use"
+        ],
+        "settingToggle": "hook_post_tool_use_enabled"
+      },
+      {
+        "id": "stop",
+        "event": "stop",
+        "command": "sh",
+        "args": [
+          "-c",
+          "exec sh \"$MASSORCA_EXTENSION_ROOT/hooks/policy-hook.sh\" stop"
+        ],
+        "settingToggle": "hook_stop_enabled"
+      }
+    ],
+    "settings": [
+      {
+        "key": "server_url",
+        "title": "Server URL",
+        "type": "string",
+        "section": "basic",
+        "default": "",
+        "placeholder": "https://openmetadata.example.com/api",
+        "help": "OpenMetadata server base API URL."
+      },
+      {
+        "key": "read_profile",
+        "title": "Read profile",
+        "type": "string",
+        "section": "basic",
+        "default": "reader",
+        "help": "Read-only service/bot profile name."
+      },
+      {
+        "key": "write_profile",
+        "title": "Write profile",
+        "type": "string",
+        "section": "basic",
+        "default": "",
+        "help": "Optional write-enabled bot profile name."
+      },
+      {
+        "key": "read_token_ref",
+        "title": "Read token secret",
+        "type": "secret_ref",
+        "section": "basic",
+        "default": "",
+        "placeholder": "OPENMETADATA_READ_TOKEN",
+        "help": "Vault secret name for read-only token (never paste a raw JWT)."
+      },
+      {
+        "key": "write_token_ref",
+        "title": "Write token secret",
+        "type": "secret_ref",
+        "section": "basic",
+        "default": "",
+        "placeholder": "OPENMETADATA_WRITE_TOKEN",
+        "help": "Vault secret name for optional write token (never paste a raw JWT)."
+      },
+      {
+        "key": "instructions_enabled",
+        "title": "Enable instructions",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Include OpenMetadata metadata and governance instructions in agent runs."
+      },
+      {
+        "key": "skills_enabled",
+        "title": "Enable skills",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Expose the OpenMetadata data-governance skill to agents."
+      },
+      {
+        "key": "mcp_enabled",
+        "title": "Enable MCP server",
+        "type": "boolean",
+        "section": "basic",
+        "default": false,
+        "help": "Launch the optional OpenMetadata MCP server for agent sessions."
+      },
+      {
+        "key": "hook_session_start_enabled",
+        "title": "Session start hook",
+        "type": "boolean",
+        "section": "advanced",
+        "default": false,
+        "help": "Run policy-hook.sh on session_start."
+      },
+      {
+        "key": "hook_pre_tool_use_enabled",
+        "title": "Pre-tool-use hook",
+        "type": "boolean",
+        "section": "advanced",
+        "default": false,
+        "help": "Run policy-hook.sh before matching OpenMetadata MCP tool calls."
+      },
+      {
+        "key": "hook_post_tool_use_enabled",
+        "title": "Post-tool-use hook",
+        "type": "boolean",
+        "section": "advanced",
+        "default": false,
+        "help": "Run policy-hook.sh after matching OpenMetadata MCP tool calls."
+      },
+      {
+        "key": "hook_stop_enabled",
+        "title": "Stop hook",
+        "type": "boolean",
+        "section": "advanced",
+        "default": false,
+        "help": "Run policy-hook.sh when an agent session stops."
+      }
+    ]
+  },
+  "listing": {
+    "logo": "media/icon.svg",
+    "category": "extensions",
+    "developer": {
+      "name": "OpenMetadata",
+      "url": "https://open-metadata.org"
+    },
+    "website": "https://github.com/open-metadata/OpenMetadata"
+  }
+}

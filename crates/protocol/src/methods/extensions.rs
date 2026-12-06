@@ -29,6 +29,10 @@ pub const UPDATE: &str = "extensions.update";
 pub const ROLLBACK: &str = "extensions.rollback";
 /// Params: [`ExtensionRef`]. Result: [`ExtensionLog`], the package's recent runs. Capability `extensions-log/1`.
 pub const LOG: &str = "extensions.log";
+/// Params: [`ExtensionRef`]. Result: [`ExtensionSettings`]. Capability `extension-settings/1`.
+pub const SETTINGS_GET: &str = "extensions.settings.get";
+/// Params: [`ExtensionSettingsSetParams`]. Result: [`ExtensionSettingValue`]. Capability `extension-settings/1`.
+pub const SETTINGS_SET: &str = "extensions.settings.set";
 
 /// Params: [`ProgramUpdateParams`] without consent. Result: [`ProgramUpdateReview`]. Changes nothing. Refused with
 /// `extension.program_update_refused` when the package did not install the program. Capability `extensions-programs/1`.
@@ -540,6 +544,47 @@ pub struct SettingItem {
     /// `basic` or `advanced`.
     pub section: String,
     pub default: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+}
+
+/// Params of `extensions.settings.set`. Capability `extension-settings/1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionSettingsSetParams {
+    pub id: String,
+    pub key: String,
+    pub value: serde_json::Value,
+}
+
+/// One declared setting of an installed extension and its current value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionSettingValue {
+    pub key: String,
+    pub title: String,
+    #[serde(rename = "type")]
+    pub value_type: String,
+    pub section: String,
+    pub value: serde_json::Value,
+    pub default: serde_json::Value,
+    pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+}
+
+/// Result of `extensions.settings.get`. Capability `extension-settings/1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionSettings {
+    pub id: String,
+    #[serde(default)]
+    pub settings: Vec<ExtensionSettingValue>,
 }
 
 /// What removing the package affects: the Danger Zone.
