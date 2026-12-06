@@ -21,6 +21,7 @@ Decisions taken while the owner was away (night of 2026-11-12). Each follows the
 | 13 | **Keep running keeps the tab in the strip**: it hides the terminal's pane, and the process goes on in the service. The spec says the pane closes (D-TM-04, A9, app-flow J5 step 4). No screen lists terminals that run in no pane (app-flow G6), and this design does not invent one, so the tab is the only way back to a kept process. | The pane closes and the tab leaves the strip. | A kept process has no way back in the UI until the owner names a screen that lists kept terminals. |
 | 14 | **Remote files stay inside the workspace root** (REM-13, decision 0136, 2026-11-29). `file.list` and `file.read` serve only the files of a workspace: an absolute, drive, UNC or `~` path, a `..` part, a `.git` part, a git directory of any name, and a link or junction that resolves outside the root are refused. This departs from pv96, which serves any path the SSH user can reach. | Follow pv96: any path the host's user can read. | The file explorer and agents on a paired device could read the host user's home, other repositories and system files; containment and its typed refusals go. |
 | 15 | **Local conversation history is host-admin only** (HIST-03, decision 0157, 2026-11-30). `history.list` and `history.show` return the host user's own Claude Code and Codex conversations, which can hold pasted keys and are not redacted, so only the local owner and a paired device with host administration may call them, as for agent text under decision 0071. No setting keeps history on the host alone. | Read permission, as first built: every paired device. Or a setting that keeps history local. | With read permission, any paired device or `--host` caller reads every local conversation. A setting would add a switch to Settings and a refusal code. |
+| 16 | **MassOrca does not delete skill folders it did not place** (SKL-14, 2026-12-01). Removing a skill deletes only the copies MassOrca itself placed, under the crash-safe placement journal (SKL-12). Skills the user created or another tool installed are listed but never deleted, so SKL-14 stays unbuilt until the owner decides. | Build SKL-14: the owner deletes discovered local skills in a batch, from a plan the service builds itself, with staging and recovery at start. | MassOrca gains a path that deletes user files outside its own placements: a stale or wrong plan could remove skills the user wrote by hand. |
 
 ## Folder trust outside MassOrca account homes (2026-11-29)
 
@@ -50,6 +51,14 @@ What A leaves open, which only B closes:
 
 - A process of the same OS user reaches the pipe and the profile. A run that unsets `MASSORCA_AGENT_SESSION`, `MASSORCA_AGENT_TOKEN` or `MASSORCA_PROFILE` connects as the owner, and it can read and change the profile's files directly.
 - The vault's secrets are reachable by a process that drops its token: as the owner it may start a run that receives them, and the vault key sits in the same user's profile.
+
+## Conference room sends (2026-11-30)
+
+The owner's rule "the app starts nothing by itself on send" covers a mention inside a chat with one agent: the receiving agent reads it and starts any child session itself.
+
+| # | Decision taken | Alternative | What changes with the alternative |
+|---|---|---|---|
+| R1 | **A line sent in a team's Conference room still starts the addressed bot's session.** The room is addressed to the team's bots, so sending there is the request to run. | The room only posts the line, and a bot runs only when a person or an agent starts it. | Room lines stop starting work; every bot run needs a second action. |
 
 ## Smaller decisions (confirm in one pass)
 

@@ -5,16 +5,18 @@
 
 use std::time::{Duration, Instant};
 
+use crate::model::git_availability::{GitRow, GitState, git_row};
 use crate::model::marketplace::{Host, HostState as MarketHostState, HostTarget};
 use crate::model::service_view::LOCAL_HOST;
 use crate::service::{HostEntry, HostLink, StoreState};
 
-/// A host's state as its row shows it: a word, its colour family and an optional line under the name.
+/// A host's state as its row shows it: a word, its colour family, an optional line under the name, and its Git row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostState {
     pub word: &'static str,
     pub tone: HostTone,
     pub detail: Option<String>,
+    pub git: Option<GitRow>,
 }
 
 /// The colour family of a host's state. An unreachable host is drawn dimmed, not as a failure.
@@ -73,13 +75,60 @@ pub fn host_state(entry: &HostEntry, now: Instant) -> HostState {
         }
         HostLink::Failed(reason) => ("Failed", HostTone::Failed, Some(reason.clone())),
     };
-    HostState { word, tone, detail }
+    let git = match (&entry.link, &entry.git) {
+        (_, Some(answer)) => Some(git_row(Some(answer))),
+        (HostLink::Connected { .. }, None) => Some(git_row(None)),
+        (_, None) => None,
+    };
+    HostState {
+        word,
+        tone,
+        detail,
+        git,
+    }
 }
 
 impl HostState {
     /// Whether the row offers "Retry now": the host is out of reach, or failed in a way a later try may fix.
     pub fn offers_retry(&self) -> bool {
         matches!(self.tone, HostTone::Unreachable | HostTone::Failed)
+    }
+
+    /// Concise Git status for this paired host, formatted from [`GitRow`].
+    pub fn git_detail(&self) -> Option<String> {
+        self.git.as_ref().map(git_summary)
+    }
+
+    /// Helper line shown in Settings > Hosts: connection detail alongside the host's Git status.
+    pub fn settings_helper(&self) -> Option<String> {
+        match (self.detail.as_deref(), self.git_detail()) {
+            (Some(detail), Some(git)) => Some(format!("{detail} · {git}")),
+            (Some(detail), None) => Some(detail.to_owned()),
+            (None, Some(git)) => Some(git),
+            (None, None) => None,
+        }
+    }
+}
+
+fn git_summary(row: &GitRow) -> String {
+    match &row.state {
+        GitState::NotChecked => format!("Git: {}", row.word),
+        GitState::Present { version } if version.is_empty() => format!("Git: {}", row.word),
+        GitState::Present { version } => format!("Git {version} {}", row.word.to_lowercase()),
+        GitState::Missing => format!("Git: {}", row.word),
+        GitState::TooOld { version, required } => {
+            let mut text = if version.is_empty() {
+                format!("Git: {}", row.word)
+            } else {
+                format!("Git {version}: {}", row.word)
+            };
+            if !required.is_empty() {
+                text.push_str(&format!(" (needs {required})"));
+            }
+            text
+        }
+        GitState::Unknown { reason } => format!("Git: {} ({reason})", row.word),
+        GitState::Unreported => "Git: Not reported (update host)".to_owned(),
     }
 }
 
@@ -155,6 +204,7 @@ mod tests {
             },
             link,
             last_connected,
+            git: None,
         }
     }
 
@@ -394,5 +444,101 @@ mod tests {
             offered_targets(&state),
             vec![HostTarget::Local, HostTarget::Paired("vps".to_owned())]
         );
+    }
+
+    #[test]
+    fn a_connected_host_formats_each_git_state_concisely_alongside_connection_detail() {
+        use crate::service::Refusal;
+        use massorca_protocol::methods::service::GitStatus as ServiceGitStatus;
+
+        let link = || HostLink::Connected {
+            server: "vps-server".into(),
+            version: "0.1.0".into(),
+        };
+        let with_git = |git| {
+            let mut host = entry(link(), None);
+            host.git = git;
+            host_state(&host, Instant::now())
+        };
+
+        let pending = with_git(None);
+        assert_eq!(
+            pending.git.as_ref().map(|g| g.state.key()),
+            Some("not-checked")
+        );
+        assert_eq!(
+            pending.settings_helper().as_deref(),
+            Some("vps-server 0.1.0 · Git: Not checked")
+        );
+
+        let present = with_git(Some(Ok(Some(ServiceGitStatus::Present {
+            version: "2.49.0".into(),
+        }))));
+        assert_eq!(present.git.as_ref().map(|g| g.state.key()), Some("present"));
+        assert_eq!(
+            present.settings_helper().as_deref(),
+            Some("vps-server 0.1.0 · Git 2.49.0 installed")
+        );
+
+        let missing = with_git(Some(Ok(Some(ServiceGitStatus::Missing))));
+        assert_eq!(missing.git.as_ref().map(|g| g.state.key()), Some("missing"));
+        assert_eq!(
+            missing.settings_helper().as_deref(),
+            Some("vps-server 0.1.0 · Git: Not installed")
+        );
+
+        let too_old = with_git(Some(Ok(Some(ServiceGitStatus::TooOld {
+            version: "2.20.1".into(),
+            required: "2.25.0".into(),
+        }))));
+        assert_eq!(too_old.git.as_ref().map(|g| g.state.key()), Some("too-old"));
+        assert_eq!(
+            too_old.settings_helper().as_deref(),
+            Some("vps-server 0.1.0 · Git 2.20.1: Too old (needs 2.25.0)")
+        );
+
+        let unknown = with_git(Some(Ok(Some(ServiceGitStatus::Unknown {
+            reason: "git --version timed out.".into(),
+        }))));
+        assert_eq!(unknown.git.as_ref().map(|g| g.state.key()), Some("unknown"));
+        assert_eq!(
+            unknown.settings_helper().as_deref(),
+            Some("vps-server 0.1.0 · Git: Unknown (git --version timed out)")
+        );
+
+        let older_host = with_git(Some(Ok(None)));
+        assert_eq!(
+            older_host.git.as_ref().map(|g| g.state.key()),
+            Some("unknown")
+        );
+        assert_eq!(
+            older_host.settings_helper().as_deref(),
+            Some("vps-server 0.1.0 · Git: Not reported (update host)")
+        );
+
+        let refused = with_git(Some(Err(Refusal::unavailable("the host refused"))));
+        assert_eq!(refused.git.as_ref().map(|g| g.state.key()), Some("unknown"));
+        assert!(
+            refused
+                .settings_helper()
+                .as_deref()
+                .is_some_and(|text| text.starts_with("vps-server 0.1.0 · Git: Unknown (")),
+            "{:?}",
+            refused.settings_helper()
+        );
+    }
+
+    #[test]
+    fn a_disconnected_host_with_no_git_answer_omits_git_from_its_helper() {
+        let state = host_state(&entry(HostLink::Checking, None), Instant::now());
+        assert_eq!(state.git, None);
+        assert_eq!(state.settings_helper(), None);
+
+        let unreachable = host_state(
+            &entry(HostLink::Unreachable("timed out".into()), None),
+            Instant::now(),
+        );
+        assert_eq!(unreachable.git, None);
+        assert_eq!(unreachable.settings_helper().as_deref(), Some("timed out"));
     }
 }

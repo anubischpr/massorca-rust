@@ -257,3 +257,38 @@ fn refreshing_has_its_wire_name_and_an_older_client_reads_it_as_unknown() {
     let older: OlderUsageState = serde_json::from_value(json!("refreshing")).unwrap();
     assert_eq!(older, OlderUsageState::Unknown);
 }
+
+#[test]
+fn key_refused_has_its_wire_name_and_an_older_client_reads_it_as_unknown() {
+    assert_wire(&UsageState::KeyRefused, &json!("key_refused"));
+    let usage = AccountUsage {
+        state: UsageState::KeyRefused,
+        ..AccountUsage::pending("gentle-shell", "host", "Gentle Shell")
+    };
+    assert_wire(
+        &usage,
+        &json!({
+            "kind": "gentle-shell", "account": "host", "label": "Gentle Shell", "state": "key_refused",
+            "windows": [], "source": "local_logs"
+        }),
+    );
+    /// The state as a client built before `key_refused` existed declares it.
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum OlderUsageState {
+        Pending,
+        Ok,
+        NoData,
+        Error,
+        SignedOut,
+        Refreshing,
+        UpdateRequired,
+        #[serde(other)]
+        Unknown,
+    }
+    let older: OlderUsageState = serde_json::from_value(json!("key_refused")).unwrap();
+    assert_eq!(older, OlderUsageState::Unknown);
+    // And this client reads a state newer than itself as unknown, as before.
+    let newer: UsageState = serde_json::from_value(json!("key_refused_later")).unwrap();
+    assert_eq!(newer, UsageState::Unknown);
+}

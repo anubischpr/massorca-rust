@@ -20,9 +20,6 @@ use crate::owner::Owner;
 use crate::permission::Permission;
 use crate::registry::RegistrationHandle;
 
-/// The folder a bundled skill is written to before it is placed: beside the placement record in the profile.
-const STAGING: [&str; 2] = ["skills", "bundled"];
-
 pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle>, ServiceError> {
     let cap = capabilities::SKILLS_BUNDLED;
     Ok(vec![
@@ -51,8 +48,9 @@ async fn list(
     ctx: RequestCtx,
     _params: wire::SkillsBundledListParams,
 ) -> Result<wire::SkillsBundledListResult, ErrorBody> {
+    let home = ctx.state.skills.home()?;
     let store = record(&ctx);
-    let statuses = run(move || core::bundled_statuses(&store)).await?;
+    let statuses = run(move || core::bundled_statuses(&home, &store)).await?;
     Ok(wire::SkillsBundledListResult {
         skills: statuses.iter().map(bundled_to_wire).collect(),
     })
@@ -120,8 +118,9 @@ async fn enabled_agents(ctx: &RequestCtx) -> Result<Vec<CoreAgent>, ErrorBody> {
     Ok(core::detected_agents(&scan.sources))
 }
 
+/// The folder a bundled skill is written to before it is placed, beside the placement record (decision 0152).
 fn staging(ctx: &RequestCtx) -> PathBuf {
-    ctx.state.profile.dir().join(STAGING[0]).join(STAGING[1])
+    core::bundled_staging(&record(ctx))
 }
 
 fn bundled_to_wire(status: &BundledStatus) -> wire::BundledSkill {

@@ -71,6 +71,14 @@ pub enum StoreUpdate {
         kind: String,
         listing: AgentModels,
     },
+    /// A kind's model listing is being read: a kind that lists on demand shows it as in progress until it answers.
+    AgentModelsReading {
+        kind: String,
+    },
+    /// A kind's model listing could not be read. Its last listing stays as it was.
+    AgentModelsReadFailed {
+        kind: String,
+    },
     /// Every session's prompt queue after a connect, or `None` when the service offers no queue. Replaces what was held.
     AgentQueuesResync(Option<Vec<AgentQueueList>>),
     /// One session's prompt queue as the service lists it now.
@@ -91,6 +99,8 @@ pub enum StoreUpdate {
     AgentFastOffered(bool),
     /// Whether the service changes a session's model, effort and fast mode while it runs (`agent-options-live/1`).
     AgentOptionsLiveOffered(bool),
+    /// Whether the service keeps an agent kind's launch settings (`agent-settings/1`), read on each connect.
+    AgentSettingsOffered(bool),
     /// Whether the service makes a taken workspace name unique itself (`workspace-unique-name/1`), read on each connect.
     WorkspaceUniqueNameOffered(bool),
     /// Whether the service renames a name it chose (`workspace-rename/1`), read on each connect.
@@ -105,6 +115,8 @@ pub enum StoreUpdate {
     UsageOffered(bool),
     /// The usage readings the service holds for this computer, read again after a change; replaces what was held.
     UsageResync(massorca_protocol::methods::usage::UsageList),
+    /// The readings a `usage.refresh` answered: only the rows it selected, merged into the list held, never replacing it (A104).
+    UsageRefreshed(massorca_protocol::methods::usage::UsageList),
     /// The developer tools the service reports for this computer, read on connect and after a refresh (`service.tools`).
     ToolsResync(massorca_protocol::methods::service::ToolList),
     /// Whether the service offers git sync (`git/1`): the Source control panel's Fetch, Pull and Push.
@@ -113,6 +125,10 @@ pub enum StoreUpdate {
     ProjectEditsOffered(bool),
     /// Whether the service offers `agent-archive/1` on `agent.forget`, read on each connect.
     AgentArchiveOffered(bool),
+    /// Whether the service offers `workspace-archive/1` (decision 0187), read on each connect.
+    WorkspaceArchiveOffered(bool),
+    /// Whether the service offers `workspace-pin/1` (decision 0187), read on each connect.
+    WorkspacePinOffered(bool),
     /// Whether the service offers host program updates (`extensions-programs/1`, decision 0151).
     ProgramUpdateOffered(bool),
     /// Whether the service offers host program reinstalls (`extensions-reinstall/1`, decision 0155).
@@ -144,6 +160,11 @@ pub enum StoreUpdate {
     HostLinkChanged {
         name: String,
         link: HostLink,
+    },
+    /// What one paired host reported about its Git on connect (`service.info`).
+    HostGit {
+        name: String,
+        result: Result<Option<ServiceGitStatus>, Refusal>,
     },
     /// The devices paired with this computer's service, after a list or a revoke.
     Devices(Result<Vec<DeviceInfo>, Refusal>),
@@ -216,12 +237,13 @@ impl HostLink {
     }
 }
 
-/// One paired host: its record, how its connection stands, and when it last answered in this run.
+/// One paired host: its record, how its connection stands, when it last answered in this run, and its reported Git.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostEntry {
     pub record: HostRecord,
     pub link: HostLink,
     pub last_connected: Option<Instant>,
+    pub git: Option<Result<Option<ServiceGitStatus>, Refusal>>,
 }
 
 /// One answer of the vault reads. Names and times only: no answer carries a secret's value.
@@ -300,6 +322,8 @@ pub struct StoreState {
     pub declared_agent_kinds: Vec<AgentKind>,
     /// Each kind's model listing by kind id, as the last `agent.models` read answered it (decision 0166).
     pub agent_model_listings: BTreeMap<String, AgentModels>,
+    /// The kinds whose model listing is being read now (decision 0166, amendment).
+    pub agent_model_reading: BTreeSet<String>,
     /// True once the first full list arrived, so an empty tree can tell "none" from "not yet".
     pub loaded: bool,
     /// True once the agent session list arrived, so a debug page for sessions waits for it.
@@ -367,6 +391,8 @@ pub struct StoreState {
     pub agent_fast: bool,
     /// Whether the service offers `agent.set_options` (`agent-options-live/1`); without it a session has no picker.
     pub agent_options_live: bool,
+    /// Whether the service offers `agent.settings.get` and `set` (`agent-settings/1`); without it no item shows launch settings.
+    pub agent_settings: bool,
     /// Whether the service makes a taken workspace name unique itself (`workspace-unique-name/1`); without it a derived
     /// name is retried with a suffix on the client.
     pub workspace_unique_name: bool,
@@ -392,6 +418,10 @@ pub struct StoreState {
     pub project_edits: bool,
     /// Whether the service offers `agent-archive/1` on `agent.forget`; without it no session can be deleted.
     pub agent_archive: bool,
+    /// Whether the service offers `workspace-archive/1`; without it archived workspaces are not fetched or toggled.
+    pub workspace_archive: bool,
+    /// Whether the service offers `workspace-pin/1`; without it workspaces cannot be pinned or unpinned.
+    pub workspace_pin: bool,
     /// Whether the service offers `extensions-programs/1`; without it no tool shows Update.
     pub program_update: bool,
     /// Whether the service offers `extensions-reinstall/1`; without it no installed program shows Reinstall.
@@ -422,6 +452,7 @@ impl Default for StoreState {
             agent_kinds: Vec::new(),
             declared_agent_kinds: Vec::new(),
             agent_model_listings: BTreeMap::new(),
+            agent_model_reading: BTreeSet::new(),
             loaded: false,
             agents_answered: false,
             down_since: None,
@@ -455,6 +486,7 @@ impl Default for StoreState {
             agent_chat: false,
             agent_fast: false,
             agent_options_live: false,
+            agent_settings: false,
             workspace_unique_name: false,
             workspace_rename: false,
             workspace_in_place: false,
@@ -466,6 +498,8 @@ impl Default for StoreState {
             git_sync: false,
             project_edits: false,
             agent_archive: false,
+            workspace_archive: false,
+            workspace_pin: false,
             program_update: false,
             program_reinstall: false,
             agent_kind_chat: BTreeMap::new(),
@@ -521,16 +555,10 @@ impl StoreState {
                 self.projects.sort_by(project_order);
             }
             StoreUpdate::ProjectGone(id) => self.projects.retain(|p| p.id != id),
-            // An archived workspace leaves the store, as the resync leaves it out (WS-44). A read after
-            // workspace.updated must not put it back.
-            StoreUpdate::WorkspaceChanged(workspace) if workspace.archived => {
-                self.workspaces.retain(|w| w.id != workspace.id);
-                self.git.remove(&workspace.id);
-                self.awaiting_session.remove(&workspace.id);
-            }
             StoreUpdate::WorkspaceChanged(workspace) => {
                 // Only a workspace that appears after the first list was created while this app runs (A97).
                 if self.loaded
+                    && !workspace.archived
                     && self.workspace(&workspace.id).is_none()
                     && !self.workspace_has_session(&workspace.id)
                 {
@@ -583,8 +611,15 @@ impl StoreState {
                 self.agent_kinds = self.listed_kinds();
             }
             StoreUpdate::AgentModelsRead { kind, listing } => {
+                self.agent_model_reading.remove(&kind);
                 self.agent_model_listings.insert(kind, listing);
                 self.agent_kinds = self.listed_kinds();
+            }
+            StoreUpdate::AgentModelsReading { kind } => {
+                self.agent_model_reading.insert(kind);
+            }
+            StoreUpdate::AgentModelsReadFailed { kind } => {
+                self.agent_model_reading.remove(&kind);
             }
             StoreUpdate::AgentQueuesResync(queues) => {
                 self.agent_queues = queues.map(|lists| {
@@ -606,6 +641,7 @@ impl StoreState {
             StoreUpdate::AgentChatOffered(offered) => self.agent_chat = offered,
             StoreUpdate::AgentFastOffered(offered) => self.agent_fast = offered,
             StoreUpdate::AgentOptionsLiveOffered(offered) => self.agent_options_live = offered,
+            StoreUpdate::AgentSettingsOffered(offered) => self.agent_settings = offered,
             StoreUpdate::WorkspaceUniqueNameOffered(offered) => {
                 self.workspace_unique_name = offered;
             }
@@ -615,10 +651,15 @@ impl StoreState {
             StoreUpdate::ProjectInitGitOffered(offered) => self.project_init_git = offered,
             StoreUpdate::UsageOffered(offered) => self.usage_offered = offered,
             StoreUpdate::UsageResync(list) => self.usage = Some(list),
+            StoreUpdate::UsageRefreshed(list) => {
+                self.usage = crate::model::usage::merge_refreshed(self.usage.take(), list);
+            }
             StoreUpdate::ToolsResync(list) => self.tools = Some(list),
             StoreUpdate::GitSyncOffered(offered) => self.git_sync = offered,
             StoreUpdate::ProjectEditsOffered(offered) => self.project_edits = offered,
             StoreUpdate::AgentArchiveOffered(offered) => self.agent_archive = offered,
+            StoreUpdate::WorkspaceArchiveOffered(offered) => self.workspace_archive = offered,
+            StoreUpdate::WorkspacePinOffered(offered) => self.workspace_pin = offered,
             StoreUpdate::ProgramUpdateOffered(offered) => self.program_update = offered,
             StoreUpdate::ProgramReinstallOffered(offered) => self.program_reinstall = offered,
             StoreUpdate::AgentKindChatResync(chats) => self.agent_kind_chat = chats,
@@ -673,8 +714,19 @@ impl StoreState {
                 {
                     if matches!(link, HostLink::Connected { .. }) {
                         entry.last_connected = Some(now);
+                    } else {
+                        entry.git = None;
                     }
                     entry.link = link;
+                }
+            }
+            StoreUpdate::HostGit { name, result } => {
+                if let Some(entry) = self
+                    .hosts
+                    .iter_mut()
+                    .find(|entry| entry.record.name == name)
+                {
+                    entry.git = Some(result);
                 }
             }
             StoreUpdate::Devices(result) => self.devices = Some(result),
@@ -813,6 +865,7 @@ impl StoreState {
                 HostEntry {
                     link: previous.map_or(HostLink::Checking, |entry| entry.link.clone()),
                     last_connected: previous.and_then(|entry| entry.last_connected),
+                    git: previous.and_then(|entry| entry.git.clone()),
                     record,
                 }
             })
@@ -943,6 +996,7 @@ pub(crate) mod fixtures {
             credentials: KindCredentials {
                 supported: false,
                 imported: false,
+                sign_in: None,
             },
             problems: Vec::new(),
             permission_modes: Vec::new(),
@@ -989,8 +1043,10 @@ pub(crate) mod fixtures {
             prunable: None,
             base_refresh: None,
             comment: None,
+            row_name: None,
             setup: None,
             name_generated: false,
+            parent: None,
         }
     }
 
@@ -1325,6 +1381,8 @@ pub(crate) mod fixtures {
     /// Every `KindModelChoice` field at its usual value; tests override the fields they vary.
     pub fn base_kind_model_choice() -> massorca_protocol::methods::agents::KindModelChoice {
         massorca_protocol::methods::agents::KindModelChoice {
+            default_effort: None,
+            variants: Vec::new(),
             id: String::new(),
             label: String::new(),
             default: false,
@@ -2068,6 +2126,106 @@ mod tests {
     use crate::service::extensions::HostListing;
 
     #[test]
+    fn a_usage_refresh_answer_names_only_its_rows_and_keeps_the_rest_of_the_list() {
+        use massorca_protocol::methods::usage::{
+            AccountUsage, HOST_ACCOUNT, UsageList, UsageState,
+        };
+        let row = |kind: &str, account: &str, state: UsageState| AccountUsage {
+            state,
+            ..AccountUsage::pending(kind, account, "")
+        };
+        let mut state = StoreState::default();
+        let now = Instant::now();
+        state.apply(
+            StoreUpdate::UsageResync(UsageList::on(vec![
+                row("claude", "a-1", UsageState::Ok),
+                row("codex", "a-2", UsageState::Ok),
+                row("antigravity", HOST_ACCOUNT, UsageState::UpdateRequired),
+            ])),
+            now,
+        );
+        // A refresh from the Antigravity ring answers with the one row it selected, by kind and account.
+        state.apply(
+            StoreUpdate::UsageRefreshed(UsageList::on(vec![row(
+                "antigravity",
+                HOST_ACCOUNT,
+                UsageState::UpdateRequired,
+            )])),
+            now,
+        );
+        let held: Vec<(&str, &str)> = state
+            .usage
+            .as_ref()
+            .expect("the list the connect read stays")
+            .accounts
+            .iter()
+            .map(|account| (account.kind.as_str(), account.account.as_str()))
+            .collect();
+        assert_eq!(
+            held,
+            [
+                ("claude", "a-1"),
+                ("codex", "a-2"),
+                ("antigravity", HOST_ACCOUNT)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_usage_refresh_of_one_host_row_keeps_the_host_row_of_another_kind() {
+        use massorca_protocol::methods::usage::{
+            AccountUsage, HOST_ACCOUNT, UsageList, UsageState,
+        };
+        let host = |kind: &str, state: UsageState| AccountUsage {
+            state,
+            ..AccountUsage::pending(kind, HOST_ACCOUNT, "")
+        };
+        let mut state = StoreState::default();
+        let now = Instant::now();
+        state.apply(
+            StoreUpdate::UsageResync(UsageList::on(vec![
+                host("antigravity", UsageState::UpdateRequired),
+                host("gentle-shell", UsageState::Pending),
+            ])),
+            now,
+        );
+        state.apply(
+            StoreUpdate::UsageRefreshed(UsageList::on(vec![host("gentle-shell", UsageState::Ok)])),
+            now,
+        );
+        let accounts = &state.usage.as_ref().expect("the list stays").accounts;
+        assert_eq!(
+            accounts.len(),
+            2,
+            "both host rows stay: they differ by kind"
+        );
+        assert_eq!(accounts[0].state, UsageState::UpdateRequired);
+        assert_eq!(
+            accounts[1].state,
+            UsageState::Ok,
+            "the refreshed row takes its new reading"
+        );
+    }
+
+    #[test]
+    fn a_usage_refresh_answer_waits_for_the_next_full_list_when_none_is_held() {
+        use massorca_protocol::methods::usage::{AccountUsage, UsageList, UsageState};
+        let mut state = StoreState::default();
+        let claude = AccountUsage {
+            state: UsageState::Ok,
+            ..AccountUsage::pending("claude", "a-1", "")
+        };
+        state.apply(
+            StoreUpdate::UsageRefreshed(UsageList::on(vec![claude])),
+            Instant::now(),
+        );
+        assert!(
+            state.usage.is_none(),
+            "a partial answer is not a list of this computer"
+        );
+    }
+
+    #[test]
     fn the_store_holds_whether_the_service_offers_agent_options() {
         let mut state = StoreState::default();
         assert!(
@@ -2280,13 +2438,39 @@ mod tests {
     }
 
     #[test]
-    fn an_archived_workspace_update_does_not_bring_the_workspace_back() {
+    fn an_archived_workspace_update_keeps_the_workspace_with_its_archived_flag() {
         let mut state = resynced();
         let mut archived = workspace("w1", "p1", "first", 10);
         archived.archived = true;
+        archived.pinned = true;
         state.apply(StoreUpdate::WorkspaceChanged(archived), Instant::now());
-        assert!(state.workspace("w1").is_none());
-        assert_eq!(state.workspaces.len(), 1);
+        assert!(
+            state
+                .workspace("w1")
+                .is_some_and(|w| w.archived && w.pinned)
+        );
+        assert_eq!(state.workspaces.len(), 2);
+
+        let mut unarchived = workspace("w1", "p1", "first", 10);
+        unarchived.archived = false;
+        unarchived.pinned = false;
+        state.apply(StoreUpdate::WorkspaceChanged(unarchived), Instant::now());
+        assert!(
+            state
+                .workspace("w1")
+                .is_some_and(|w| !w.archived && !w.pinned)
+        );
+    }
+
+    #[test]
+    fn workspace_archive_and_pin_capabilities_are_recorded_in_state() {
+        let mut state = StoreState::default();
+        assert!(!state.workspace_archive);
+        assert!(!state.workspace_pin);
+        state.apply(StoreUpdate::WorkspaceArchiveOffered(true), Instant::now());
+        state.apply(StoreUpdate::WorkspacePinOffered(true), Instant::now());
+        assert!(state.workspace_archive);
+        assert!(state.workspace_pin);
     }
 
     #[test]
@@ -2337,7 +2521,10 @@ mod tests {
         let now = Instant::now();
         let mut kind = agent_kind("claude", "Claude", PackageState::Enabled);
         kind.model = Some(KindModel {
+            listing: None,
             choices: vec![KindModelChoice {
+                default_effort: None,
+                variants: Vec::new(),
                 id: "opus".into(),
                 label: "Opus".into(),
                 ..crate::service::fixtures::base_kind_model_choice()
@@ -2346,6 +2533,8 @@ mod tests {
         let mut state = StoreState::default();
         state.apply(StoreUpdate::AgentKindsResync(vec![kind]), now);
         let listed = |id: &str, source: ModelSource| AgentModel {
+            default_effort: None,
+            variants: Vec::new(),
             id: id.into(),
             label: id.into(),
             default: false,
@@ -2362,6 +2551,7 @@ mod tests {
                     ],
                     fetched_at_ms: Some(1),
                     error: None,
+                    featured: None,
                 },
             },
             now,
@@ -2575,6 +2765,50 @@ mod tests {
             Some(t0),
             "the last time it answered is kept"
         );
+    }
+
+    #[test]
+    fn a_paired_hosts_git_is_preserved_across_resync_and_cleared_on_disconnect() {
+        let mut state = StoreState::default();
+        let t0 = Instant::now();
+        state.apply(StoreUpdate::HostsResync(vec![host("vps")]), t0);
+        let present = ServiceGitStatus::Present {
+            version: "2.49.0".to_owned(),
+        };
+        state.apply(
+            StoreUpdate::HostGit {
+                name: "vps".into(),
+                result: Ok(Some(present.clone())),
+            },
+            t0,
+        );
+        state.apply(
+            StoreUpdate::HostLinkChanged {
+                name: "vps".into(),
+                link: HostLink::Connected {
+                    server: "vps-server".into(),
+                    version: "0.1.0".into(),
+                },
+            },
+            t0,
+        );
+        assert_eq!(entry(&state, "vps").git, Some(Ok(Some(present.clone()))));
+
+        state.apply(StoreUpdate::HostsResync(vec![host("vps")]), t0);
+        assert_eq!(entry(&state, "vps").git, Some(Ok(Some(present))));
+
+        state.apply(
+            StoreUpdate::HostLinkChanged {
+                name: "vps".into(),
+                link: HostLink::Reconnecting {
+                    reason: "The host is unreachable: timed out".into(),
+                    attempt: 1,
+                    retry_at: t0 + std::time::Duration::from_secs(5),
+                },
+            },
+            t0,
+        );
+        assert_eq!(entry(&state, "vps").git, None);
     }
 
     #[test]
@@ -2825,5 +3059,54 @@ mod tests {
         assert_eq!(state.bundled.as_ref().map(|held| held.request), Some(4));
         assert_eq!(state.managed.as_ref().map(|held| held.request), Some(5));
         assert!(state.placement.is_none());
+    }
+
+    #[test]
+    fn a_model_listing_is_in_progress_until_it_answers_or_fails() {
+        use massorca_protocol::methods::agents::AgentModels;
+        let now = Instant::now();
+        let mut state = StoreState::default();
+        state.apply(
+            StoreUpdate::AgentModelsReading {
+                kind: "gentle-shell".to_owned(),
+            },
+            now,
+        );
+        assert!(
+            state.agent_model_reading.contains("gentle-shell"),
+            "a listing being read is in progress"
+        );
+        state.apply(
+            StoreUpdate::AgentModelsReadFailed {
+                kind: "gentle-shell".to_owned(),
+            },
+            now,
+        );
+        assert!(
+            !state.agent_model_reading.contains("gentle-shell"),
+            "a read that failed is no longer in progress"
+        );
+        state.apply(
+            StoreUpdate::AgentModelsReading {
+                kind: "gentle-shell".to_owned(),
+            },
+            now,
+        );
+        state.apply(
+            StoreUpdate::AgentModelsRead {
+                kind: "gentle-shell".to_owned(),
+                listing: AgentModels {
+                    models: Vec::new(),
+                    fetched_at_ms: Some(1),
+                    error: None,
+                    featured: None,
+                },
+            },
+            now,
+        );
+        assert!(
+            !state.agent_model_reading.contains("gentle-shell"),
+            "an answer ends the read"
+        );
     }
 }

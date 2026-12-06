@@ -4,9 +4,11 @@
 use std::path::Path;
 
 use massorca_core_git::WorktreeEntry;
-use massorca_core_store::{ProjectKind, ProjectRow, WorkspaceKind, WorkspaceRow, WorkspaceState};
+use massorca_core_store::{
+    ProjectKind, ProjectRow, WorkspaceKind, WorkspaceParentOrigin, WorkspaceRow, WorkspaceState,
+};
 use massorca_protocol::methods::projects::{self, Project, ProjectIcon};
-use massorca_protocol::methods::workspaces::{self, Workspace};
+use massorca_protocol::methods::workspaces::{self, LinkOrigin, Workspace};
 
 pub(crate) fn project(row: &ProjectRow) -> Project {
     Project {
@@ -50,12 +52,24 @@ pub(crate) fn workspace(row: &WorkspaceRow) -> Workspace {
         prunable: None,
         base_refresh: None,
         comment: row.comment.clone(),
+        row_name: None,
         setup: None,
         name_generated: row.name_generated,
         in_place: row.in_place,
-        // Set by `Workspaces::view`, which reads them from the store (decision 0187).
+        // Set by `Workspaces::view`, which reads them from the store (decisions 0187, 0202 and 0230).
         archived: false,
         pinned: false,
+        parent: None,
+    }
+}
+
+/// The protocol origin of a stored parent link (decision 0202).
+pub(crate) fn link_origin(origin: WorkspaceParentOrigin) -> LinkOrigin {
+    match origin {
+        WorkspaceParentOrigin::Manual => LinkOrigin::Manual,
+        WorkspaceParentOrigin::Orchestration => LinkOrigin::Orchestration,
+        WorkspaceParentOrigin::Cli => LinkOrigin::Cli,
+        WorkspaceParentOrigin::Unknown => LinkOrigin::Unknown,
     }
 }
 

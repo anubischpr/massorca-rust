@@ -25,6 +25,8 @@ use std::rc::Rc;
 
 /// Gap between the trigger edge and the panel (Popover.md: space.2).
 const ANCHOR_GAP: f32 = SPACE_2;
+/// Gap above a trigger at the trailing end of a bar: the status bar's popover sits 6 px above it (the artboard).
+const ABOVE_END_GAP: f32 = 6.0;
 /// Height after which long content scrolls inside the panel, header fixed (Popover.md).
 pub const BODY_MAX_HEIGHT: f32 = 360.0;
 /// The project icon popover's width (A41, decision 0091): 296 px, between the token caps.
@@ -91,6 +93,8 @@ pub enum PopoverPlacement {
     #[default]
     Below,
     Above,
+    /// Above the trigger, with the trailing edges aligned, for a trigger at the trailing end of a bar (A108).
+    AboveEnd,
     /// Beside the trigger, to its right, with the top edges aligned (A102).
     Right,
 }
@@ -102,6 +106,7 @@ impl PopoverPlacement {
         match self {
             Self::Below => (Anchor::BottomLeft, Anchor::TopLeft, ANCHOR_GAP),
             Self::Above => (Anchor::TopLeft, Anchor::BottomLeft, -ANCHOR_GAP),
+            Self::AboveEnd => (Anchor::TopRight, Anchor::BottomRight, -ABOVE_END_GAP),
             Self::Right => (Anchor::TopRight, Anchor::TopLeft, ANCHOR_GAP),
         }
     }
@@ -110,7 +115,7 @@ impl PopoverPlacement {
     pub(crate) fn offset(self, gap: f32, top_inset: f32) -> (f32, f32) {
         match self {
             Self::Right => (gap, top_inset),
-            Self::Below | Self::Above => (0., gap + top_inset),
+            Self::Below | Self::Above | Self::AboveEnd => (0., gap + top_inset),
         }
     }
 }
@@ -166,11 +171,11 @@ impl OpenTracker {
 /// Where a trigger was last painted, written by its wrapper and read by the overlay that
 /// attaches to it on the next frame.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct TriggerBounds(Rc<Cell<Option<Bounds<Pixels>>>>);
+pub struct TriggerBounds(Rc<Cell<Option<Bounds<Pixels>>>>);
 
 impl TriggerBounds {
     /// Records the first child's bounds (the trigger) each time `host` is painted.
-    pub(crate) fn track(&self, host: Div) -> Div {
+    pub fn track(&self, host: Div) -> Div {
         let cell = self.0.clone();
         host.on_children_prepainted(move |children, _, _| {
             if let Some(first) = children.first() {
@@ -180,7 +185,7 @@ impl TriggerBounds {
     }
 
     /// The trigger's bounds from the last paint, if it has been painted.
-    pub(crate) fn get(&self) -> Option<Bounds<Pixels>> {
+    pub fn get(&self) -> Option<Bounds<Pixels>> {
         self.0.get()
     }
 }
@@ -206,11 +211,14 @@ pub struct Popover {
     layer: OverlayLayer,
     title: Option<SharedString>,
     children: Vec<AnyElement>,
+    pinned: Option<AnyElement>,
+    max_height: Option<f32>,
     footer: Option<AnyElement>,
     trigger_focus: Option<FocusHandle>,
     initial_focus: Option<FocusHandle>,
     on_dismiss: Option<DismissHandler>,
     on_panel_hover: Option<PanelHoverHandler>,
+    flush_to_window_edge: bool,
 }
 
 impl fmt::Debug for Popover {
@@ -239,11 +247,14 @@ impl Popover {
             layer: OverlayLayer::default(),
             title: None,
             children: Vec::new(),
+            pinned: None,
+            max_height: None,
             footer: None,
             trigger_focus: None,
             initial_focus: None,
             on_dismiss: None,
             on_panel_hover: None,
+            flush_to_window_edge: false,
         }
     }
 
@@ -274,6 +285,13 @@ impl Popover {
         self
     }
 
+    /// Meets the window's trailing edge with the panel's, with no window margin, for a trigger held in from that
+    /// edge by a bar's padding (A108).
+    pub fn flush_to_window_edge(mut self) -> Self {
+        self.flush_to_window_edge = true;
+        self
+    }
+
     /// The layer the panel paints on; a popover inside a dialog takes [`OverlayLayer::Dialog`].
     pub fn layer(mut self, layer: OverlayLayer) -> Self {
         self.layer = layer;
@@ -289,6 +307,19 @@ impl Popover {
     /// One body element, in order. The body scrolls past [`BODY_MAX_HEIGHT`].
     pub fn child(mut self, child: impl IntoElement) -> Self {
         self.children.push(child.into_any_element());
+        self
+    }
+
+    /// Caps the whole panel at `height`. The body then takes what the pinned parts leave and scrolls, so the header,
+    /// the pinned content and the footer stay in view (A108).
+    pub fn max_height(mut self, height: f32) -> Self {
+        self.max_height = Some(height);
+        self
+    }
+
+    /// Content fixed between the header and the scrolling body, such as a search field.
+    pub fn pinned(mut self, pinned: impl IntoElement) -> Self {
+        self.pinned = Some(pinned.into_any_element());
         self
     }
 
@@ -397,28 +428,46 @@ impl RenderOnce for Popover {
                     ),
             );
         }
-        panel = panel.child(
-            div()
-                .id((self.id.clone(), "body"))
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_2))
-                .max_h(px(BODY_MAX_HEIGHT))
-                .overflow_y_scroll()
-                .children(self.children),
-        );
+        if let Some(max) = self.max_height {
+            panel = panel.max_h(px(max));
+        }
+        if let Some(pinned) = self.pinned {
+            panel = panel.child(pinned);
+        }
+        let body = div()
+            .id((self.id.clone(), "body"))
+            .debug_selector(|| "popover-body".into())
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_2))
+            .overflow_y_scroll();
+        // A capped panel gives the body what the pinned parts leave; any other body caps itself.
+        let body = match self.max_height {
+            Some(_) => body.flex_1().min_h_0(),
+            None => body.max_h(px(BODY_MAX_HEIGHT)),
+        };
+        panel = panel.child(body.children(self.children));
         if let Some(footer) = self.footer {
             panel = panel.child(div().flex().justify_end().gap(px(SPACE_2)).child(footer));
         }
 
         let (trigger_corner, panel_corner, gap) = self.placement.attachment();
         let (offset_x, offset_y) = self.placement.offset(gap, self.top_inset);
+        let flush = self.flush_to_window_edge;
         let layer = match bounds.get() {
-            Some(target) => anchored()
-                .attach(target, trigger_corner)
-                .anchor(panel_corner)
-                .offset(point(px(offset_x), px(offset_y)))
-                .snap_to_window_with_margin(px(SPACE_2)),
+            Some(target) => {
+                // Flush moves the panel so its trailing edge meets the window's, not the trigger's.
+                let shift = if flush {
+                    window.viewport_size().width - target.right()
+                } else {
+                    px(0.)
+                };
+                anchored()
+                    .attach(target, trigger_corner)
+                    .anchor(panel_corner)
+                    .offset(point(px(offset_x) + shift, px(offset_y)))
+                    .snap_to_window_with_margin(px(if flush { 0. } else { SPACE_2 }))
+            }
             // The trigger has not been painted yet: sit in place for this one frame.
             None => {
                 window.request_animation_frame();
@@ -550,6 +599,14 @@ mod tests {
         assert_eq!(
             PopoverPlacement::Below.offset(ANCHOR_GAP, 2.0),
             (0.0, ANCHOR_GAP + 2.0)
+        );
+    }
+
+    #[test]
+    fn above_end_attaches_the_trailing_edges_above_the_trigger() {
+        assert_eq!(
+            PopoverPlacement::AboveEnd.attachment(),
+            (Anchor::TopRight, Anchor::BottomRight, -ABOVE_END_GAP)
         );
     }
 

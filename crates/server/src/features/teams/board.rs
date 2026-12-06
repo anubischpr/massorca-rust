@@ -29,8 +29,13 @@ async fn board(ctx: RequestCtx, params: BoardParams) -> Result<Board, ErrorBody>
     blocking(&ctx, move |store, agents| board_of(store, agents, params)).await
 }
 
-/// The Board of one team, or of one of its projects: every column, in order, with its cards oldest first.
-fn board_of(store: &Store, agents: &Agents, params: BoardParams) -> Result<Board, ErrorBody> {
+/// The Board of one team, or of one of its projects: every column, in order, with its cards oldest first. An agent run,
+/// the caller of `agents`, sees its own team's cards and those whose place is in its scope (decision 0191, G-d).
+pub(super) fn board_of(
+    store: &Store,
+    agents: &Agents,
+    params: BoardParams,
+) -> Result<Board, ErrorBody> {
     let team = selectors::team(store, &params.team)?;
     let project = params
         .project
@@ -45,7 +50,8 @@ fn board_of(store: &Store, agents: &Agents, params: BoardParams) -> Result<Board
             cards: Vec::new(),
         })
         .collect();
-    for row in store.list_tasks(Some(&team.id)).map_err(store_error)? {
+    let rows = store.list_tasks(Some(&team.id)).map_err(store_error)?;
+    for row in super::run_lists::tasks_in_scope(store, agents, rows)? {
         if project
             .as_ref()
             .is_some_and(|project| row.project_id.as_deref() != Some(project.id.as_str()))
@@ -82,4 +88,54 @@ fn board_of(store: &Store, agents: &Agents, params: BoardParams) -> Result<Board
         project_id: project.map(|project| project.id),
         columns,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use massorca_protocol::methods::tasks::CardState;
+
+    use super::*;
+    use crate::features::teams::scope_tests;
+    use crate::features::teams::task_start::run_scope_tests::agents_over;
+
+    #[test]
+    fn a_failed_start_stays_not_started_in_the_first_column_with_its_error() {
+        let store = scope_tests::board();
+        let root = tempfile::tempdir().unwrap();
+        let agents = agents_over(&store, root.path());
+        let row = scope_tests::task(&store, "a", None, None);
+        store
+            .set_task_start_error(
+                &row.id,
+                "agent.not_installed",
+                "The agent is not installed.",
+                1,
+            )
+            .unwrap();
+
+        let shown = board_of(
+            &store,
+            &agents,
+            BoardParams {
+                team: "a".to_owned(),
+                project: None,
+            },
+        )
+        .unwrap();
+        let open = &shown.columns[0];
+        assert_eq!(open.column, Column::Open);
+        let card = open
+            .cards
+            .iter()
+            .find(|card| card.id == row.id)
+            .expect("the failed start is in the first column");
+        assert_eq!(card.state, CardState::NotStarted);
+        assert_eq!(card.error.as_deref(), Some("The agent is not installed."));
+        assert_eq!(card.error_code.as_deref(), Some("agent.not_installed"));
+        assert!(
+            shown.columns[1..]
+                .iter()
+                .all(|column| column.cards.iter().all(|card| card.id != row.id))
+        );
+    }
 }

@@ -48,8 +48,10 @@ fn sample_start_records() -> Vec<StoreUpdate> {
             prunable: None,
             base_refresh: None,
             comment: None,
+            row_name: None,
             setup: None,
             name_generated: false,
+            parent: None,
         }],
     }]
 }

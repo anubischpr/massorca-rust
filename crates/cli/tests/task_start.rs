@@ -1,11 +1,11 @@
 //! `massorca task start` end to end (decision 0072 amendment): the team's shared folder workspace, the bot's agent started there with the
-//! task as its prompt, the session link, and the refusals that keep a task Open with the reason.
+//! task as its prompt, the session link, and the refusals that keep a task in To do with the reason.
 
 mod harness;
 
 use std::path::{Path, PathBuf};
 
-use harness::{Sandbox, eventually, git_repo, single_document, with_json};
+use harness::{Sandbox, eventually, git_repo, single_document, stdout_text, with_json};
 use serde_json::{Value, json};
 
 /// Generous upper bound for `--until`; the wait ends as soon as the state is observed.
@@ -708,4 +708,28 @@ fn a_stopped_task_keeps_its_session_and_shows_stopped_until_reopened() {
     assert_eq!(again["code"], "task.not_running", "{again}");
     let reopened = sandbox.json_ok("default", &["task", "reopen", task.as_str()]);
     assert_eq!(reopened["column"], "open", "{reopened}");
+}
+
+#[test]
+fn the_task_help_names_the_first_board_column_to_do() {
+    let sandbox = Sandbox::new();
+    let create = stdout_text(
+        &sandbox
+            .run("default", &["task", "create", "--help"])
+            .success(),
+    );
+    assert!(create.contains("in the To do column"), "{create}");
+    assert!(!create.contains("in the Open column"), "{create}");
+
+    let start = stdout_text(
+        &sandbox
+            .run("default", &["task", "start", "--help"])
+            .success(),
+    );
+    let start = start.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        start.contains("keeps the task in To do with the reason"),
+        "{start}"
+    );
+    assert!(!start.contains("keeps the task Open"), "{start}");
 }

@@ -159,6 +159,7 @@ fn create_params(workspace: &str) -> TerminalCreateParams {
         rows: None,
         title: None,
         request_id: None,
+        include_secrets: false,
     }
 }
 
@@ -829,4 +830,70 @@ fn without_title(terminal: Terminal) -> Terminal {
         title: None,
         ..terminal
     }
+}
+
+#[tokio::test]
+async fn an_old_host_without_terminal_secrets_env_refuses_include_secrets_before_sending() {
+    use interprocess::local_socket::ListenerOptions;
+    use interprocess::local_socket::traits::tokio::Listener as _;
+    use massorca_protocol::{Frame, read_frame, write_frame};
+
+    let home = temp_home();
+    let prof = profile(home.path());
+    massorca_profile::ensure_dir(&prof).expect("profile dir");
+    let listener = ListenerOptions::new()
+        .name(local_socket_name(&prof).expect("socket name"))
+        .create_tokio()
+        .expect("old host listens");
+    let host_task = tokio::spawn(async move {
+        let mut stream = listener.accept().await.expect("client connects");
+        let _hello = read_frame(&mut stream, MAX_FRAME_LEN_LOCAL)
+            .await
+            .expect("hello");
+        let welcome = Message::Welcome {
+            protocol: PROTOCOL_VERSION,
+            server: PeerInfo {
+                name: "old-host".to_owned(),
+                version: "0.0.0-test".to_owned(),
+            },
+            capabilities: vec![
+                capabilities::SERVICE.to_owned(),
+                capabilities::WORKSPACES.to_owned(),
+                capabilities::TERMINALS.to_owned(),
+            ],
+            connection_id: "conn-1".to_owned(),
+            max_frame_len: None,
+        };
+        write_frame(&mut stream, &Frame::Message(welcome), MAX_FRAME_LEN_LOCAL)
+            .await
+            .expect("welcome");
+        let mut methods = Vec::new();
+        while let Ok(Some(frame)) = read_frame(&mut stream, MAX_FRAME_LEN_LOCAL).await {
+            if let Frame::Message(Message::Request { method, .. }) = frame {
+                methods.push(method);
+            }
+        }
+        methods
+    });
+
+    let client = connect(home.path()).await;
+    let refused = client
+        .terminal_create(&TerminalCreateParams {
+            include_secrets: true,
+            ..create_params("feature")
+        })
+        .await
+        .expect_err("refused before sending");
+    match refused {
+        ClientError::CapabilityMissing { capability, .. } => {
+            assert_eq!(capability, capabilities::TERMINAL_SECRETS_ENV);
+        }
+        other => panic!("expected CapabilityMissing, got {other:?}"),
+    }
+    drop(client);
+    let methods = host_task.await.expect("host task");
+    assert!(
+        methods.is_empty(),
+        "no request reached old host: {methods:?}"
+    );
 }

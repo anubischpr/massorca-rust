@@ -49,8 +49,8 @@ pub(crate) fn record(path: &Path, label: &str) -> io::Result<()> {
     write_atomically(path, &Value::Object(object).to_string())
 }
 
-/// Writes `text` to `path` through a temporary file beside it, so a reader never sees a half-written latch.
-fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
+/// Writes `text` to `path` through a temporary file beside it, so a reader never sees a half-written file.
+pub(crate) fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
     let name = path.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,

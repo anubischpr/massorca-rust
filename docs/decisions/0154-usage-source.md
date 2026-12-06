@@ -177,3 +177,7 @@ capability is added.
 ## Amendment 2026-11-30: host-level rows
 
 A kind with no account reads its usage on the host as one row under the reserved account id `host`; see 0158.
+
+## Amendment 2026-12-01: shape-only debug lines
+
+To find out why a window is missing from a real answer, each read logs at debug (`MASSORCA_LOG=massorca_server::features::usage=debug`) and never a value: whether `five_hour`/`seven_day` (Claude) or `primary_window`/`secondary_window` (Codex) is absent, null, an object or other; the names of the top-level keys the mapping did not use, matching `[A-Za-z0-9_]{1,40}`, at most 20 then a count; a Codex window left out by its length, by its minutes only; and the path that resolved the read (`valid`, `live_session_wait`, `delegated_refresh` with how its run ended, `endpoint_refused`, `other_failure`, `no_endpoint`). The key names are the filter the Gentle Shell read already used.

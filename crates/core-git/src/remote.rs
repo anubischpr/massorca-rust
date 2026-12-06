@@ -235,12 +235,12 @@ impl Git {
         let user_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
             || std::env::var_os("GIT_SSH").is_some()
             || self.config_value(dir, "core.sshCommand")?.is_some();
-        let env: &[(&str, &str)] = if user_ssh {
-            &[]
-        } else {
-            &[("GIT_SSH_COMMAND", BATCH_SSH)]
-        };
-        self.run_network(Some(dir), args.iter().map(AsRef::as_ref), timeout, env)
+        self.run_network(
+            Some(dir),
+            args.iter().map(AsRef::as_ref),
+            timeout,
+            ssh_env(user_ssh),
+        )
     }
 
     fn config_value(&self, dir: &Path, key: &str) -> Result<Option<String>, GitError> {
@@ -409,7 +409,16 @@ fn parse_push(stdout: &str) -> Option<PushOutcome> {
     })
 }
 
-fn refuse<T>(code: &'static str, message: impl Into<String>) -> Result<T, RemoteError> {
+/// The environment of a network run: SSH in batch mode, unless the user set an SSH command of their own.
+pub(crate) fn ssh_env(user_ssh: bool) -> &'static [(&'static str, &'static str)] {
+    if user_ssh {
+        &[]
+    } else {
+        &[("GIT_SSH_COMMAND", BATCH_SSH)]
+    }
+}
+
+pub(crate) fn refuse<T>(code: &'static str, message: impl Into<String>) -> Result<T, RemoteError> {
     Err(RemoteError::Refused {
         code,
         message: message.into(),

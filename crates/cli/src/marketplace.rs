@@ -1,9 +1,13 @@
 //! `massorca marketplace services ...` (SKL-35): the hosted services of a host. A token comes from stdin, a hidden
 //! prompt or the environment variable `--token-env` names, never an argument; nothing here prints one.
+//! `massorca marketplace audit` (SKL-43) lists every catalogue row of the host and writes nothing.
 
 use clap::{Args, Subcommand};
 use massorca_protocol::methods::hosted_services::{
     ServiceConnect, ServiceList, ServiceName, ServiceState, ServiceStatus, ServiceStatusParams,
+};
+use massorca_protocol::methods::marketplace_audit::{
+    CatalogAuditPage, CatalogAuditRow, CatalogAuditSource,
 };
 
 use crate::connect::connect;
@@ -19,6 +23,16 @@ pub enum MarketplaceCommand {
         #[command(subcommand)]
         command: ServicesCommand,
     },
+    /// Lists every catalogue row on the host: whether its page opens and why not, which page parts apply, and what it
+    /// depends on outside MassOrca. Reads only.
+    Audit(AuditArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AuditArgs {
+    /// Exits 1 when any row's page does not open.
+    #[arg(long)]
+    pub strict: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -56,7 +70,10 @@ pub async fn execute(
     command: MarketplaceCommand,
     output: Output,
 ) -> Result<(), CliError> {
-    let MarketplaceCommand::Services { command } = command;
+    let command = match command {
+        MarketplaceCommand::Services { command } => command,
+        MarketplaceCommand::Audit(args) => return audit(target, autostart, &args, output).await,
+    };
     // Read before connecting, so a missing token fails without starting the service.
     let token = match &command {
         ServicesCommand::Connect(args) => Some(read_token(args)?),
@@ -95,6 +112,68 @@ pub async fn execute(
         &lines,
     );
     Ok(())
+}
+
+/// Prints every row of the host. With `--strict`, a blocked row fails the command after the rows are shown.
+async fn audit(
+    target: &Target,
+    autostart: bool,
+    args: &AuditArgs,
+    output: Output,
+) -> Result<(), CliError> {
+    let client = connect(target, autostart).await?;
+    let report = client.marketplace_catalog_audit().await?;
+    let lines: Vec<String> = report.rows.iter().flat_map(audit_lines).collect();
+    let blocked = report.blocked();
+    if args.strict && blocked > 0 {
+        if !output.is_json() {
+            output.text_lines(&lines);
+        }
+        let mut error = CliError::new(
+            "marketplace.audit_blocked",
+            format!("{blocked} catalogue page(s) do not open"),
+            exit::ERROR,
+        );
+        error.data = serde_json::to_value(&report).ok().map(Box::new);
+        return Err(error);
+    }
+    output.success(&report, &lines);
+    Ok(())
+}
+
+/// The row's head line, then what the page leaves out and where the row's state is recorded.
+fn audit_lines(row: &CatalogAuditRow) -> Vec<String> {
+    let head = match &row.page {
+        CatalogAuditPage::Blocked { code, reason } => {
+            format!("{}  page blocked ({code}): {reason}", row.id)
+        }
+        CatalogAuditPage::Opens => {
+            let kind = row.kind.as_deref().unwrap_or("-");
+            let source = match row.source {
+                Some(CatalogAuditSource::Native) => "native".to_owned(),
+                Some(CatalogAuditSource::External) => {
+                    format!("external ({})", row.external_dependencies.join(", "))
+                }
+                None => "unknown".to_owned(),
+            };
+            format!("{}  {kind}  page opens  {source}", row.id)
+        }
+    };
+    let mut lines = vec![head];
+    let left_out: Vec<String> = row
+        .sections
+        .iter()
+        .filter(|section| !section.applies)
+        .map(|section| {
+            let reason = section.reason.as_deref().unwrap_or_default();
+            format!("{} ({reason})", section.part)
+        })
+        .collect();
+    if !left_out.is_empty() {
+        lines.push(format!("    left out: {}", left_out.join("; ")));
+    }
+    lines.push(format!("    from: {}", row.provenance));
+    lines
 }
 
 fn read_token(args: &ConnectArgs) -> Result<String, CliError> {

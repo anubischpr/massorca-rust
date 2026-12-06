@@ -78,8 +78,8 @@ pub struct AccountUsage {
     pub account: String,
     pub label: String,
     pub state: UsageState,
-    /// The subscription plan the vendor reports, under the vendor's own name for it, such as `plus`. Absent when none is
-    /// reported.
+    /// The subscription plan the vendor reports, under the vendor's own name for it, such as `plus`; for Gentle Shell, the
+    /// gateway's name `Nan`, which the key's gateway is. Absent when none is reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
     /// The windows the reading found. Empty unless `state` is `ok`, or `error` while the windows of an earlier `ok`
@@ -142,6 +142,10 @@ pub enum UsageState {
     /// The agent's version cannot report usage: update the agent. The service keeps the row and checks again later,
     /// without retrying the read (decision 0158).
     UpdateRequired,
+    /// The vendor's gateway refused the API key the agent uses on this host (HTTP 401 or 403), so usage cannot be read.
+    /// No figures; not an error with a retry: the same key is not sent again until it changes, and nothing refreshes it
+    /// (decision 0158, amendment for Gentle Shell). A client that does not know it reads it as `Unknown`.
+    KeyRefused,
     /// A state this client does not know.
     #[serde(other)]
     Unknown,

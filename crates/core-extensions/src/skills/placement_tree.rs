@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use super::placement_error::PlacementError;
+use super::placement_journal::checkpoint;
 
 /// The most files one placed skill may hold.
 const MAX_FILES: usize = 2_000;
@@ -28,27 +29,80 @@ struct Survey {
     files: Vec<(PathBuf, PathBuf)>,
 }
 
-/// Copies `source` to `target`, which must not exist. The copy is staged beside `target` and renamed into place.
-pub(super) fn place_copy(source: &Path, target: &Path) -> Result<(), PlacementError> {
-    let parent = target.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).map_err(io_at("cannot create", parent))?;
-    let staging = parent.join(staging_name(target));
-    if let Err(error) = copy_tree(source, &staging) {
-        let _ = fs::remove_dir_all(&staging);
+/// Copies `source` to `staged`, a name beside the target that the journal recorded before the copy. Returns the copy's
+/// identity, which the move into place keeps, so the journal can hold it before the move.
+pub(super) fn stage_copy(source: &Path, staged: &Path) -> Result<Option<Identity>, PlacementError> {
+    if let Some(parent) = staged.parent() {
+        fs::create_dir_all(parent).map_err(io_at("cannot create", parent))?;
+    }
+    if let Err(error) = copy_tree(source, staged) {
+        let _ = fs::remove_dir_all(staged);
         return Err(error);
     }
+    checkpoint("copy");
+    Ok(identity_of(staged))
+}
+
+/// Moves the staged copy to `target`, which must not exist. A failed move removes the staged copy.
+pub(super) fn move_into_place(staged: &Path, target: &Path) -> Result<(), PlacementError> {
     if fs::symlink_metadata(target).is_ok() {
-        let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_dir_all(staged);
         return Err(PlacementError::Io {
             message: "a folder is already there",
             path: target.to_path_buf(),
             source: io::Error::from(io::ErrorKind::AlreadyExists),
         });
     }
-    fs::rename(&staging, target).map_err(|source| {
-        let _ = fs::remove_dir_all(&staging);
+    fs::rename(staged, target).map_err(|source| {
+        let _ = fs::remove_dir_all(staged);
         io_at("cannot move into place", target)(source)
     })
+}
+
+/// What tells the object at `path` apart from any other: device and inode on Unix; on Windows the creation time, which a
+/// rename keeps and a folder made later does not share. `None` when the object cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Identity {
+    volume: u64,
+    object: u64,
+}
+
+pub(super) fn identity_of(path: &Path) -> Option<Identity> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(Identity {
+            volume: meta.dev(),
+            object: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Some(Identity {
+            volume: 0,
+            object: meta.creation_time(),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// A fresh name for a folder moved aside before its removal: `.<name>.removing-<pid>-<nanos>`.
+pub(super) fn tombstone_name(name: &str) -> String {
+    format!(".{name}.removing-{}-{}", process::id(), now_nanos())
+}
+
+/// Whether `tombstone` is a name a folder moved aside for the skill `name` could have taken.
+pub(super) fn tombstone_is_of(name: &str, tombstone: &str) -> bool {
+    tombstone
+        .strip_prefix(&format!(".{name}.removing-"))
+        .and_then(staging_stamp)
+        .is_some()
 }
 
 /// A digest of a skill folder: every directory and file, by its path and bytes. Two folders with the same digest hold the
@@ -181,12 +235,21 @@ fn relative(path: &Path) -> String {
         .join("/")
 }
 
-fn staging_name(target: &Path) -> String {
+/// A fresh staging name for a copy of `target`, `.<name>.placing-<pid>-<nanos>`.
+pub(super) fn staging_name(target: &Path) -> String {
     let name = target
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     format!(".{name}.placing-{}-{}", process::id(), now_nanos())
+}
+
+/// Whether `staging` is a staging folder name a copy of the skill `name` could have made.
+pub(super) fn staging_is_of(name: &str, staging: &str) -> bool {
+    staging
+        .strip_prefix(&format!(".{name}.placing-"))
+        .and_then(staging_stamp)
+        .is_some()
 }
 
 fn now_nanos() -> u128 {
@@ -227,18 +290,19 @@ fn io_at(message: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Placem
 /// `.<name>.placing-<pid>-<nanos>` go, and only once older than `STALE_STAGING`, so another process's copy in progress,
 /// a link and a folder the user made are never touched.
 pub(super) fn sweep_staging(folder: &Path, name: &str) {
-    let prefix = format!(".{name}.placing-");
+    let prefixes = [format!(".{name}.placing-"), format!(".{name}.removing-")];
     let now = now_nanos();
     let Ok(entries) = fs::read_dir(folder) else {
         return;
     };
     for entry in entries.flatten() {
         let file_name = entry.file_name();
-        let Some(stamp) = file_name
-            .to_str()
-            .and_then(|text| text.strip_prefix(&prefix))
-            .and_then(staging_stamp)
-        else {
+        let Some(stamp) = file_name.to_str().and_then(|text| {
+            prefixes
+                .iter()
+                .find_map(|prefix| text.strip_prefix(prefix.as_str()))
+                .and_then(staging_stamp)
+        }) else {
             continue;
         };
         // A stamp ahead of the clock counts as young.

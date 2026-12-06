@@ -3,8 +3,8 @@
 //! cannot report usage. Free of GPUI.
 
 use massorca_protocol::methods::usage::{
-    AccountUsage, Collection, ExtraUsage, UsageList, UsageParams, UsageState, UsageWindow,
-    WindowKind,
+    AccountUsage, Collection, ExtraUsage, HOST_ACCOUNT, UsageList, UsageParams, UsageState,
+    UsageWindow, WindowKind,
 };
 
 use super::agent_sessions::agent_of_kind;
@@ -39,9 +39,29 @@ pub fn rings(
             .accounts
             .iter()
             .enumerate()
-            .map(|(index, account)| ring(account, index, now_ms))
+            .map(|(index, account)| ring(&listed_account(account), index, now_ms))
+            .filter(|ring| !draws_no_ring(ring))
             .collect(),
     }
+}
+
+/// Merges the readings a `usage.refresh` answered into the list held. The answer names only the rows its params selected, so
+/// each row replaces the held row of the same kind and account, or is added at the end, and every other row keeps its place
+/// (A104): a refresh of one account never removes another account's ring. With no list held, the answer is not a list of
+/// this computer, so nothing is kept until the next full list arrives.
+pub fn merge_refreshed(held: Option<UsageList>, answer: UsageList) -> Option<UsageList> {
+    let mut held = held?;
+    for row in answer.accounts {
+        let position = held
+            .accounts
+            .iter()
+            .position(|account| account.kind == row.kind && account.account == row.account);
+        match position {
+            Some(index) => held.accounts[index] = row,
+            None => held.accounts.push(row),
+        }
+    }
+    Some(held)
 }
 
 /// The ring's reading for an account: the percentage left of the window that draws the ring, token counts only, or not
@@ -57,10 +77,15 @@ pub fn status_of(account: &AccountUsage) -> UsageStatus {
         },
         // A signed-out account is never read, so it shows as signed out, not as unavailable.
         UsageState::SignedOut => UsageStatus::SignedOut,
-        // Drawn as an older client would until the refreshing look (A114) and an update state land in the desktop.
-        UsageState::Refreshing | UsageState::UpdateRequired | UsageState::Unknown => {
-            UsageStatus::Unavailable
-        }
+        UsageState::Refreshing => UsageStatus::Refreshing {
+            last: ring_window(account).and_then(window_left),
+        },
+        // The agent is too old to report usage until it is updated: its row says so, and is not an error (A118).
+        UsageState::UpdateRequired => UsageStatus::UpdateRequired,
+        // The gateway refused the API key, so usage cannot be read: its own state, never an error (A116).
+        UsageState::KeyRefused => UsageStatus::KeyRefused,
+        // An unknown state is never an error: it reads as the neutral unavailable state (A103).
+        UsageState::Unknown => UsageStatus::Unavailable,
     }
 }
 
@@ -86,7 +111,7 @@ pub fn window_line(window: &UsageWindow, now_ms: i64) -> UsageWindowLine {
         (None, None) => super::shell::WINDOW_NOT_REPORTED.to_owned(),
     };
     let resets = match window.resets_at_ms {
-        Some(at) if at > now_ms => resets_text(at, now_ms),
+        Some(at) if at > now_ms => resets_text(window.window, at, now_ms),
         _ => String::new(),
     };
     UsageWindowLine {
@@ -103,6 +128,7 @@ fn window_title(window: &UsageWindow) -> String {
     let name = window.name.as_deref().filter(|name| !name.is_empty());
     match (window.window, name) {
         (WindowKind::Weekly, Some(name)) => format!("Weekly, {name}"),
+        (WindowKind::Monthly, Some(name)) => format!("Monthly, {name}"),
         (_, Some(name)) => name.to_owned(),
         (WindowKind::Session, None) if window.window_minutes == Some(300) => {
             "5-hour window".to_owned()
@@ -131,13 +157,17 @@ fn left_of(used: f64) -> u8 {
     (100.0 - used.clamp(0.0, 100.0)).floor() as u8
 }
 
-/// When a window resets: "Resets in 2 h 10 min", or "Resets Monday 09:00" when it is more than a day away.
-fn resets_text(at: i64, now_ms: i64) -> String {
+/// When a window resets: "Resets in 2 h 10 min", "Resets Monday 09:00" when it is more than a day away, or "Resets Dec 1"
+/// for a monthly window more than six days away (A116).
+fn resets_text(kind: WindowKind, at: i64, now_ms: i64) -> String {
     const DAY_MS: i64 = 24 * 60 * 60 * 1000;
     if at - now_ms > DAY_MS
         && let Ok(when) = jiff::Timestamp::from_millisecond(at)
     {
         let local = when.to_zoned_datetime(jiff::tz::TimeZone::system());
+        if kind == WindowKind::Monthly && at - now_ms > 6 * DAY_MS {
+            return format!("Resets {} {}", local.strftime("%b"), local.day());
+        }
         return format!("Resets {}", local.strftime("%A %H:%M"));
     }
     format!("Resets in {}", span_text(at - now_ms))
@@ -210,15 +240,54 @@ fn window_order(window: &UsageWindow) -> u8 {
     }
 }
 
-/// The window a ring reads: the account's own 5-hour, weekly or monthly window with a reading, in that order. A named window
-/// never sets the ring (A102).
+/// The windows a ring reads, all from one group: the account's own windows with a reading, else its first-listed named
+/// group with a reading, since a named window never sets the ring while an own window reads (A102, A116).
+fn ring_windows(account: &AccountUsage) -> Vec<&UsageWindow> {
+    let own: Vec<&UsageWindow> = own_windows(account)
+        .filter(|window| window_left(window).is_some())
+        .collect();
+    if !own.is_empty() {
+        return own;
+    }
+    let Some(group) = account.windows.iter().find_map(|window| {
+        window
+            .name
+            .as_deref()
+            .filter(|_| window_left(window).is_some())
+    }) else {
+        return Vec::new();
+    };
+    account
+        .windows
+        .iter()
+        .filter(|window| window.name.as_deref() == Some(group) && window_left(window).is_some())
+        .collect()
+}
+
+/// The window the outer arc reads: the group's longest window with a reading, weekly else monthly, else its 5-hour window.
 fn ring_window(account: &AccountUsage) -> Option<&UsageWindow> {
-    [WindowKind::Session, WindowKind::Weekly, WindowKind::Monthly]
+    let windows = ring_windows(account);
+    [WindowKind::Weekly, WindowKind::Monthly]
         .into_iter()
-        .find_map(|kind| {
-            own_windows(account)
-                .find(|window| window.window == kind && window_left(window).is_some())
+        .find_map(|kind| windows.iter().copied().find(|window| window.window == kind))
+        .or_else(|| {
+            windows
+                .iter()
+                .copied()
+                .find(|window| window.window == WindowKind::Session)
         })
+}
+
+/// The window the inner arc reads: the group's 5-hour window, beside a longer outer window; none when the outer is the
+/// 5-hour window itself (A116).
+fn inner_window(account: &AccountUsage) -> Option<&UsageWindow> {
+    let outer = ring_window(account)?;
+    if outer.window == WindowKind::Session {
+        return None;
+    }
+    ring_windows(account)
+        .into_iter()
+        .find(|window| window.window == WindowKind::Session)
 }
 
 /// The account's own windows: a named window (a model's or a pool's) never sets the ring.
@@ -261,6 +330,14 @@ fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
     ring.reset_credits = account.reset_credits_available;
     ring.extra = account.extra_usage.as_ref().and_then(extra_of);
     ring.ring_tokens = ring_token_counts(account);
+    ring.ring_inner = inner_window(account).and_then(window_left);
+    if let Some(window) = ring_window(account).filter(|window| window.name.is_some()) {
+        ring.ring_model = window.name.clone();
+        ring.ring_reset = window
+            .resets_at_ms
+            .filter(|at| *at > now_ms)
+            .map(|at| ring_reset_phrase(window.window, at, now_ms));
+    }
     ring.read_text = read_at(account)
         .map(|at| ago_text(now_ms - at))
         .unwrap_or_default();
@@ -271,11 +348,44 @@ fn ring(account: &AccountUsage, index: usize, now_ms: i64) -> UsageModel {
     ring
 }
 
+/// The account as the rail lists it: a Gentle Shell model with no allowance is neither listed nor counted (A116).
+fn listed_account(account: &AccountUsage) -> AccountUsage {
+    let mut listed = account.clone();
+    if matches!(agent_of_kind(&account.kind), Agent::GentleShell) {
+        listed
+            .windows
+            .retain(|window| window.used_percent.is_some());
+    }
+    listed
+}
+
+/// Gentle Shell draws no ring when it has nothing to read: no key, or no model with an allowance (A116).
+fn draws_no_ring(ring: &UsageModel) -> bool {
+    matches!(ring.agent, Agent::GentleShell) && ring.status == UsageStatus::NotReported
+}
+
+/// When a Gentle Shell ring's window resets, as its name says it: "resets December 1" when a monthly window is more than
+/// six days away, else "resets in 3 days" (A116).
+fn ring_reset_phrase(kind: WindowKind, at: i64, now_ms: i64) -> String {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    if kind == WindowKind::Monthly
+        && at - now_ms > 6 * DAY_MS
+        && let Ok(when) = jiff::Timestamp::from_millisecond(at)
+    {
+        let local = when.to_zoned_datetime(jiff::tz::TimeZone::system());
+        return format!("resets {} {}", local.strftime("%B"), local.day());
+    }
+    format!("resets in {}", span_text(at - now_ms))
+}
+
 /// When the shown values were read (A103): the windows' own read time, or a fresh reading's fetch time. A kept error never
 /// shows its last attempt.
 fn read_at(account: &AccountUsage) -> Option<i64> {
     account.windows_read_at_ms.or(match account.state {
-        UsageState::Ok | UsageState::NoData => account.fetched_at_ms,
+        UsageState::Ok
+        | UsageState::NoData
+        | UsageState::UpdateRequired
+        | UsageState::KeyRefused => account.fetched_at_ms,
         _ => None,
     })
 }
@@ -309,6 +419,14 @@ fn placeholder(status: UsageStatus) -> UsageModel {
 }
 
 impl UsageModel {
+    /// Whether this ring is a host-level row: the reserved account id `host`, which any kind may use, and which no MassOrca
+    /// account owns (A116, A118, A120).
+    pub fn is_host_row(&self) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|account| account.account == HOST_ACCOUNT)
+    }
+
     /// What a refresh of this ring names: its account. `None` for a ring that is not one, such as a placeholder, so a
     /// refresh never reads every account of a kind (A104).
     pub fn refresh_params(&self) -> Option<UsageParams> {
@@ -412,6 +530,7 @@ mod tests {
 
     const NOW: i64 = 10_000_000;
     const HOUR: i64 = 3_600_000;
+    const DAY_MS: i64 = 24 * HOUR;
 
     fn account(kind: &str, id: &str, state: UsageState) -> AccountUsage {
         AccountUsage {
@@ -467,12 +586,26 @@ mod tests {
     }
 
     #[test]
-    fn the_five_hour_window_draws_the_ring_and_the_weekly_one_is_the_fallback() {
+    fn the_longest_window_draws_the_outer_ring_and_the_five_hour_one_the_inner() {
         let mut codex = account("codex", "a-2", UsageState::Ok);
         codex.windows = vec![weekly(Some(35.0)), session(Some(62.4), None)];
-        assert_eq!(status_of(&codex), UsageStatus::Percent(37));
-        codex.windows.remove(1);
-        assert_eq!(status_of(&codex), UsageStatus::Percent(65));
+        let both = ring(&codex, 0, NOW);
+        assert_eq!(
+            (both.status, both.ring_inner),
+            (UsageStatus::Percent(65), Some(37))
+        );
+        codex.windows.remove(0);
+        let session_only = ring(&codex, 0, NOW);
+        assert_eq!(
+            (session_only.status, session_only.ring_inner),
+            (UsageStatus::Percent(37), None)
+        );
+        codex.windows = vec![weekly(Some(35.0))];
+        let weekly_only = ring(&codex, 0, NOW);
+        assert_eq!(
+            (weekly_only.status, weekly_only.ring_inner),
+            (UsageStatus::Percent(65), None)
+        );
         codex.windows.clear();
         assert_eq!(status_of(&codex), UsageStatus::NotReported);
     }
@@ -489,6 +622,247 @@ mod tests {
         assert_eq!(status_of(&unknown), UsageStatus::Unavailable);
         let signed_out = account("claude", "a-4", UsageState::SignedOut);
         assert_eq!(status_of(&signed_out), UsageStatus::SignedOut);
+    }
+
+    #[test]
+    fn gateway_ring_names_its_headline_model_and_when_it_resets() {
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        gentle.windows = vec![UsageWindow {
+            resets_at_ms: Some(NOW + 9 * DAY_MS),
+            ..gateway_monthly("GLM-4.6", 82.0)
+        }];
+        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), NOW)[0];
+        let when = jiff::Timestamp::from_millisecond(NOW + 9 * DAY_MS).expect("a valid time");
+        let local = when.to_zoned_datetime(jiff::tz::TimeZone::system());
+        assert_eq!(ring.ring_model.as_deref(), Some("GLM-4.6"));
+        assert_eq!(
+            ring.ring_reset,
+            Some(format!("resets {} {}", local.strftime("%B"), local.day()))
+        );
+    }
+
+    #[test]
+    fn gateway_ring_reset_within_six_days_reads_in_days() {
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        gentle.windows = vec![UsageWindow {
+            resets_at_ms: Some(NOW + 3 * DAY_MS),
+            ..gateway_monthly("GLM-4.6", 82.0)
+        }];
+        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), NOW)[0];
+        assert_eq!(ring.ring_reset.as_deref(), Some("resets in 3 days"));
+    }
+
+    #[test]
+    fn gateway_model_with_no_allowance_is_neither_listed_nor_counted() {
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        gentle.windows = vec![
+            gateway_monthly("GLM-4.6", 82.0),
+            UsageWindow {
+                name: Some("Idle".into()),
+                ..UsageWindow::new(WindowKind::Monthly)
+            },
+        ];
+        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), NOW)[0];
+        let titles: Vec<String> = ring.windows.iter().map(|line| line.title.clone()).collect();
+        assert_eq!(titles, ["Monthly, GLM-4.6"]);
+    }
+
+    #[test]
+    fn gateway_without_a_key_or_a_metered_model_draws_no_ring() {
+        let no_key = account("gentle-shell", HOST_ACCOUNT, UsageState::NoData);
+        assert!(rings(true, true, Some(&UsageList::on(vec![no_key])), NOW).is_empty());
+        let mut idle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        idle.windows = vec![UsageWindow {
+            name: Some("Idle".into()),
+            ..UsageWindow::new(WindowKind::Monthly)
+        }];
+        assert!(rings(true, true, Some(&UsageList::on(vec![idle])), NOW).is_empty());
+        let claude = account("claude", "a-1", UsageState::NoData);
+        let claude_rings = rings(true, true, Some(&UsageList::on(vec![claude])), NOW);
+        assert_eq!(claude_rings[0].status, UsageStatus::NotReported);
+    }
+
+    fn gateway_monthly(name: &str, used: f64) -> UsageWindow {
+        UsageWindow {
+            name: Some(name.into()),
+            used_percent: Some(used),
+            ..UsageWindow::new(WindowKind::Monthly)
+        }
+    }
+
+    #[test]
+    fn gateway_refused_key_is_its_own_state_and_not_an_error() {
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::KeyRefused);
+        gentle.fetched_at_ms = Some(NOW - 60_000);
+        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), NOW)[0];
+        assert_eq!(ring.status, UsageStatus::KeyRefused);
+        assert_eq!(ring.error, None, "a refused key is not a read error");
+        assert_eq!(
+            ring.read_text, "1 min ago",
+            "a refused key is a successful check"
+        );
+    }
+
+    #[test]
+    fn gateway_ring_shows_the_headline_model_window() {
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        gentle.windows = vec![
+            gateway_monthly("GLM-4.6", 82.0),
+            gateway_monthly("GPT-5", 40.0),
+        ];
+        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), NOW)[0];
+        assert_eq!(
+            ring.status,
+            UsageStatus::Percent(18),
+            "the arc follows the headline model"
+        );
+    }
+
+    #[test]
+    fn gateway_monthly_window_is_titled_by_its_model() {
+        let line = window_line(&gateway_monthly("GLM-4.6", 82.0), NOW);
+        assert_eq!(line.title, "Monthly, GLM-4.6");
+    }
+
+    #[test]
+    fn gateway_limited_monthly_window_reads_as_limit_reached() {
+        let window = UsageWindow {
+            limited: true,
+            ..gateway_monthly("GPT-5", 120.0)
+        };
+        let line = window_line(&window, NOW);
+        assert_eq!(line.value, "Limit reached");
+        assert!(line.reached);
+        assert_eq!(line.left, Some(0));
+    }
+
+    #[test]
+    fn gateway_monthly_reset_more_than_six_days_away_reads_as_a_date() {
+        let at = NOW + 9 * DAY_MS;
+        let window = UsageWindow {
+            resets_at_ms: Some(at),
+            ..gateway_monthly("GLM-4.6", 82.0)
+        };
+        let when = jiff::Timestamp::from_millisecond(at).expect("a valid time");
+        let local = when.to_zoned_datetime(jiff::tz::TimeZone::system());
+        assert_eq!(
+            window_line(&window, NOW).resets,
+            format!("Resets {} {}", local.strftime("%b"), local.day())
+        );
+    }
+
+    #[test]
+    fn gateway_keeps_its_models_most_used_first() {
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        gentle.windows = vec![
+            gateway_monthly("GPT-5", 120.0),
+            gateway_monthly("GLM-4.6", 82.0),
+            gateway_monthly("Mistral", 40.0),
+        ];
+        let titles: Vec<String> = ring(&gentle, 0, NOW)
+            .windows
+            .into_iter()
+            .map(|line| line.title)
+            .collect();
+        assert_eq!(
+            titles,
+            ["Monthly, GPT-5", "Monthly, GLM-4.6", "Monthly, Mistral"]
+        );
+    }
+
+    #[test]
+    fn a_refreshing_sign_in_keeps_its_last_value_only_while_the_service_keeps_the_windows() {
+        let mut claude = account("claude", "a-1", UsageState::Refreshing);
+        claude.windows = vec![session(Some(62.0), None)];
+        claude.windows_read_at_ms = Some(NOW - HOUR);
+        let kept = &rings(true, true, Some(&UsageList::on(vec![claude.clone()])), NOW)[0];
+        assert_eq!(kept.status, UsageStatus::Refreshing { last: Some(38) });
+        assert_eq!(
+            kept.read_text, "1 h ago",
+            "the footer shows the age of the last good read"
+        );
+        claude.windows.clear();
+        claude.windows_read_at_ms = None;
+        let dropped = &rings(true, true, Some(&UsageList::on(vec![claude])), NOW)[0];
+        assert_eq!(dropped.status, UsageStatus::Refreshing { last: None });
+        assert_eq!(
+            dropped.read_text, "",
+            "no Checked line once the values are dropped"
+        );
+    }
+
+    #[test]
+    fn an_agent_too_old_to_report_usage_shows_when_it_was_checked_and_no_values() {
+        let mut antigravity = account(
+            "antigravity",
+            massorca_protocol::methods::usage::HOST_ACCOUNT,
+            UsageState::UpdateRequired,
+        );
+        antigravity.error = Some("a reason that is not shown".into());
+        antigravity.fetched_at_ms = Some(NOW - 60_000);
+        let ring = &rings(true, true, Some(&UsageList::on(vec![antigravity])), NOW)[0];
+        assert_eq!(ring.status, UsageStatus::UpdateRequired);
+        assert_eq!(ring.error, None, "an update state is not an error");
+        assert_eq!(
+            ring.read_text, "1 min ago",
+            "the footer shows when the check succeeded"
+        );
+        assert!(ring.windows.is_empty());
+    }
+
+    #[test]
+    fn a_host_row_of_any_kind_is_keyed_on_the_host_account_and_reads_its_own_agent() {
+        fn monthly_named(name: &str, used: f64) -> UsageWindow {
+            UsageWindow {
+                name: Some(name.into()),
+                used_percent: Some(used),
+                ..UsageWindow::new(WindowKind::Monthly)
+            }
+        }
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        gentle.windows = vec![monthly_named("GLM-4.6", 82.0), monthly_named("GPT-5", 40.0)];
+        let ring = &rings(true, true, Some(&UsageList::on(vec![gentle])), NOW)[0];
+        assert!(
+            ring.is_host_row(),
+            "the reserved account id makes a host row"
+        );
+        assert_eq!(ring.agent, Agent::GentleShell);
+        assert_eq!(ring.windows.len(), 2, "the monthly named windows are kept");
+        let mut claude = account("claude", "a-1", UsageState::Ok);
+        claude.windows = vec![session(Some(62.0), None)];
+        assert!(!rings(true, true, Some(&UsageList::on(vec![claude])), NOW)[0].is_host_row());
+    }
+
+    #[test]
+    fn an_unknown_state_is_the_neutral_unavailable_ring_with_no_error_and_no_checked_line() {
+        let mut unknown = account("codex", "a-3", UsageState::Unknown);
+        unknown.error = Some("a reason from a newer service".into());
+        let ring = &rings(true, true, Some(&UsageList::on(vec![unknown])), NOW)[0];
+        assert_eq!(ring.status, UsageStatus::Unavailable);
+        assert_eq!(ring.error, None, "an unknown state is never an error");
+        assert_eq!(ring.read_text, "", "the footer shows no Checked line");
+    }
+
+    #[test]
+    fn a_refresh_answer_merges_by_kind_and_account_so_host_rows_of_two_kinds_stay_apart() {
+        let held = UsageList::on(vec![
+            account("antigravity", HOST_ACCOUNT, UsageState::UpdateRequired),
+            account("gentle-shell", HOST_ACCOUNT, UsageState::Pending),
+        ]);
+        let answer = UsageList::on(vec![account("gentle-shell", HOST_ACCOUNT, UsageState::Ok)]);
+        let merged = merge_refreshed(Some(held), answer).expect("the list is held");
+        let rows: Vec<(&str, UsageState)> = merged
+            .accounts
+            .iter()
+            .map(|account| (account.kind.as_str(), account.state))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("antigravity", UsageState::UpdateRequired),
+                ("gentle-shell", UsageState::Ok)
+            ]
+        );
     }
 
     #[test]
@@ -573,7 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn a_named_window_never_sets_the_ring_so_named_buckets_alone_leave_it_track_only() {
+    fn a_named_window_never_sets_the_ring_while_an_own_window_reads() {
         let mut claude = account("claude", "a-1", UsageState::Ok);
         claude.windows = vec![
             UsageWindow {
@@ -583,13 +957,53 @@ mod tests {
             session(Some(62.0), None),
         ];
         assert_eq!(status_of(&claude), UsageStatus::Percent(38));
+        assert_eq!(ring(&claude, 0, NOW).ring_model, None);
+    }
+
+    #[test]
+    fn named_windows_with_no_reading_leave_the_ring_track_only() {
         let mut gemini = account("gemini", "a-5", UsageState::Ok);
         gemini.windows = vec![UsageWindow {
             name: Some("Gemini 2.5 Pro".into()),
-            ..weekly(Some(40.0))
+            tokens: Some(297_000),
+            ..UsageWindow::new(WindowKind::Weekly)
         }];
         assert_eq!(status_of(&gemini), UsageStatus::TokensOnly);
         assert_eq!(ring(&gemini, 0, NOW).windows.len(), 1);
+    }
+
+    #[test]
+    fn antigravity_ring_reads_its_first_listed_named_group_weekly_outside_and_session_inside() {
+        let named = |name: &str, window: UsageWindow| UsageWindow {
+            name: Some(name.into()),
+            ..window
+        };
+        let mut antigravity = account("antigravity", HOST_ACCOUNT, UsageState::Ok);
+        antigravity.windows = vec![
+            named("Gemini Models", weekly(Some(32.0))),
+            named("Gemini Models", session(Some(21.0), None)),
+            named("Claude and GPT models", weekly(Some(0.0))),
+            named("Claude and GPT models", session(Some(0.0), None)),
+        ];
+        let model = ring(&antigravity, 0, NOW);
+        assert_eq!(model.status, UsageStatus::Percent(68));
+        assert_eq!(model.ring_inner, Some(79));
+        assert_eq!(model.ring_model.as_deref(), Some("Gemini Models"));
+    }
+
+    #[test]
+    fn gateway_ring_skips_a_first_model_with_no_reading_for_the_next_one() {
+        let mut gentle = account("gentle-shell", HOST_ACCOUNT, UsageState::Ok);
+        gentle.windows = vec![
+            UsageWindow {
+                name: Some("GLM-4.6".into()),
+                ..UsageWindow::new(WindowKind::Monthly)
+            },
+            gateway_monthly("GPT-5", 40.0),
+        ];
+        let model = ring(&gentle, 0, NOW);
+        assert_eq!(model.status, UsageStatus::Percent(60));
+        assert_eq!(model.ring_model.as_deref(), Some("GPT-5"));
     }
 
     #[test]
@@ -652,6 +1066,30 @@ mod tests {
                 .fraction
                 .is_some_and(|fraction| (fraction - 0.248).abs() < 1e-4)
         );
+    }
+
+    #[test]
+    fn a_plan_of_any_agent_reads_as_its_plan_and_no_plan_reads_as_none() {
+        let mut claude = account("claude", "a-1", UsageState::Ok);
+        claude.plan = Some("max".into());
+        assert_eq!(ring(&claude, 0, NOW).plan.as_deref(), Some("Max"));
+        let bare = account("claude", "a-2", UsageState::Ok);
+        assert_eq!(ring(&bare, 1, NOW).plan, None);
+    }
+
+    #[test]
+    fn a_plan_gets_a_capital_first_letter_and_an_absent_or_empty_plan_shows_nothing() {
+        let plan_of = |plan: &str| {
+            let mut reported = account("claude", "a-1", UsageState::Ok);
+            reported.plan = Some(plan.into());
+            ring(&reported, 0, NOW).plan
+        };
+        assert_eq!(plan_of("pro").as_deref(), Some("Pro"));
+        assert_eq!(plan_of("max").as_deref(), Some("Max"));
+        assert_eq!(plan_of("Nan").as_deref(), Some("Nan"));
+        assert_eq!(plan_of("").as_deref(), None);
+        let antigravity = account("antigravity", "a-2", UsageState::Ok);
+        assert_eq!(ring(&antigravity, 1, NOW).plan, None);
     }
 
     #[test]

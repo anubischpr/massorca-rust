@@ -19,6 +19,9 @@ pub const SET_BASE: &str = "project.set_base";
 pub const UPDATE: &str = "project.update";
 /// Params: [`ProjectRef`]. Result: [`Project`]. Capability `project-init-git/1`: a folder project becomes a git project.
 pub const INIT_GIT: &str = "project.init_git";
+/// Params: [`ProjectCloneParams`]. Result: [`Project`]. Capability `project-clone/1` (decision 0201): clones a git URL
+/// into a new folder on the host, then registers it as `project.add` does.
+pub const CLONE: &str = "project.clone";
 /// Params: [`ProjectScriptsParams`]. Result: [`ProjectScripts`]. Capability `script-trust/1` (decision 0095).
 pub const SCRIPTS: &str = "project.scripts";
 /// Params: [`ProjectTrustScriptParams`]. Result: [`ProjectScript`]. Capability `script-trust/1` (decision 0095).
@@ -45,6 +48,21 @@ pub struct ProjectAddParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspaces_root: Option<String>,
     /// The icon to show. Unset, the service takes one from the repository's files when it has one (decision 0091).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<ProjectIcon>,
+}
+
+/// Params of `project.clone`. Unset options take the defaults `project.add` takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCloneParams {
+    /// An https, http, ssh, git or file URL, an scp-like `user@host:path`, or a local path.
+    pub url: String,
+    /// The absolute folder to clone into: missing, or an empty folder.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspaces_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<ProjectIcon>,
 }

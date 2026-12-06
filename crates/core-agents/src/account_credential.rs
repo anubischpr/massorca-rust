@@ -43,6 +43,11 @@ use crate::vendor_endpoint::{self, CheckedUrl, EndpointRefused};
 pub struct Secret(Zeroizing<String>);
 
 impl Secret {
+    /// A secret holding `value`, for the lenders in this crate.
+    pub(crate) fn new(value: Zeroizing<String>) -> Self {
+        Self(value)
+    }
+
     /// The access token. Use it only in the request to the [`CheckedUrl`] it was lent with.
     pub fn expose(&self) -> &str {
         &self.0
@@ -67,6 +72,7 @@ pub struct Credential {
     token: Secret,
     account_id: Option<Secret>,
     expires_at_ms: Option<i64>,
+    plan: Option<String>,
     fingerprint: Fingerprint,
 }
 
@@ -126,6 +132,13 @@ impl Credential {
     /// The access token. Use it only in the request to the [`CheckedUrl`] it was lent with.
     pub fn token(&self) -> &Secret {
         &self.token
+    }
+
+    /// The plan the vendor reports for the account, as the vendor writes it (`claudeAiOauth.subscriptionType` in Claude
+    /// Code's file). Not a secret, but it is lent for the usage reading only and never logged. `None` when the kind keeps
+    /// none, or the file names none, empty, or over 64 characters.
+    pub fn plan(&self) -> Option<&str> {
+        self.plan.as_deref()
     }
 
     /// The account id (`tokens.account_id` in Codex's `auth.json`), for the `ChatGPT-Account-Id` header of that same
@@ -226,6 +239,7 @@ impl Agents {
             token: Secret(Zeroizing::new(token.to_owned())),
             account_id: account_id.map(|id| Secret(Zeroizing::new(id.to_owned()))),
             expires_at_ms: access_token::expiry_ms(kind, text, token),
+            plan: access_token::plan_of(kind, text).map(str::to_owned),
             fingerprint: Fingerprint::of(token.as_bytes()),
         };
         drop(bytes);
@@ -275,6 +289,34 @@ mod tests {
 
     fn codex_file(profile: &tempfile::TempDir) -> std::path::PathBuf {
         paths::account_home(profile.path(), "codex", CODEX_ACCOUNT).join("auth.json")
+    }
+
+    #[test]
+    fn the_subscription_type_is_lent_beside_the_token_in_the_same_read() {
+        let (agents, profile) = fixture();
+        let file = claude_file(&profile);
+        fs::write(
+            &file,
+            r#"{"claudeAiOauth":{"accessToken":"fake-access-token","refreshToken":"fake-refresh-token","expiresAt":1,"subscriptionType":"max"}}"#,
+        )
+        .unwrap();
+        let (token, plan) = agents
+            .with_account_credential("claude", ACCOUNT, URL, |_, credential| {
+                (
+                    credential.token().expose().to_owned(),
+                    credential.plan().map(str::to_owned),
+                )
+            })
+            .unwrap();
+        assert_eq!(token, "fake-access-token");
+        assert_eq!(plan.as_deref(), Some("max"));
+        fs::write(&file, FAKE_CLAUDE_FILE).unwrap();
+        let plan = agents
+            .with_account_credential("claude", ACCOUNT, URL, |_, credential| {
+                credential.plan().map(str::to_owned)
+            })
+            .unwrap();
+        assert_eq!(plan, None, "a file with no subscription type lends no plan");
     }
 
     /// The token and account id lent for the codex account, as plain strings for the assertions.
@@ -544,11 +586,29 @@ mod tests {
     #[test]
     fn a_kind_without_an_official_endpoint_is_refused_before_anything_is_read() {
         let (agents, _profile) = fixture();
-        // `gentle-shell` is a valid built-in kind with no vendor origin.
+        // `antigravity` is a valid built-in kind with no vendor origin.
         assert!(matches!(
-            agents.with_account_credential("gentle-shell", ACCOUNT, URL, |_, _| ()),
+            agents.with_account_credential("antigravity", ACCOUNT, URL, |_, _| ()),
             Err(CredentialAccessError::Endpoint(EndpointRefused::NoOfficialOrigin { kind }))
-                if kind == "gentle-shell"
+                if kind == "antigravity"
+        ));
+    }
+
+    /// `gentle-shell` has an official origin for its usual key only (0176, amendment for Gentle Shell): an account of
+    /// it has no access token path, so no account credential is ever lent for it, even to its own origin. Giving it a
+    /// token path would lend account files to the Nan gateway and needs a separate decision.
+    #[test]
+    fn gentle_shell_has_an_origin_but_no_account_token() {
+        let (agents, _profile) = fixture();
+        assert_eq!(access_token::token_path("gentle-shell"), None);
+        assert!(matches!(
+            agents.with_account_credential(
+                "gentle-shell",
+                ACCOUNT,
+                "https://cloud-api.nan.builders/api/usage/quota",
+                |_, _| ()
+            ),
+            Err(CredentialAccessError::TokenUnsupported { kind }) if kind == "gentle-shell"
         ));
     }
 

@@ -107,21 +107,27 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 }
 
 async fn list(ctx: RequestCtx, params: TeamRoomListParams) -> Result<TeamRoomList, ErrorBody> {
-    blocking(&ctx, move |store, agents| {
-        let team = selectors::team(store, &params.team)?;
-        let limit = params.limit.map_or(DEFAULT_LIMIT, |limit| {
-            usize::try_from(limit).unwrap_or(usize::MAX)
-        });
-        let rows = store
-            .list_team_room(&team.id, Some(limit))
-            .map_err(store_error)?;
-        let bots = store.list_bots(&team.id).map_err(store_error)?;
-        Ok(TeamRoomList {
-            messages: views(store, agents, &team, &rows)?,
-            typing: room_typing::typing(store, agents, &team, &bots)?,
-        })
+    blocking(&ctx, move |store, agents| room_list(store, agents, &params)).await
+}
+
+/// `team.room_list` for the caller of `agents`: a run reads only a team with a place in its scope (decision 0191, G-d).
+pub(super) fn room_list(
+    store: &Store,
+    agents: &Agents,
+    params: &TeamRoomListParams,
+) -> Result<TeamRoomList, ErrorBody> {
+    let team = super::run_lists::visible_team(store, agents, team_room::ROOM_LIST, &params.team)?;
+    let limit = params.limit.map_or(DEFAULT_LIMIT, |limit| {
+        usize::try_from(limit).unwrap_or(usize::MAX)
+    });
+    let rows = store
+        .list_team_room(&team.id, Some(limit))
+        .map_err(store_error)?;
+    let bots = store.list_bots(&team.id).map_err(store_error)?;
+    Ok(TeamRoomList {
+        messages: views(store, agents, &team, &rows)?,
+        typing: room_typing::typing(store, agents, &team, &bots)?,
     })
-    .await
 }
 
 /// What starting a person's task needs: the workspaces root, the caller's vault grant, and whether it starts at once.

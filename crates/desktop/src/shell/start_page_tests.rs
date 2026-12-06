@@ -161,24 +161,6 @@ fn the_start_page_microphone_is_disabled_and_says_why(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_key_hints_start_at_the_composer_left_edge_not_centred(cx: &mut TestAppContext) {
-    let (_rig, cx) = start_page_rig(cx, Vec::new());
-    draw(cx);
-    let column = cx
-        .debug_bounds("start-column")
-        .expect("the page column is drawn");
-    let enter = cx
-        .debug_bounds("start-key-hint-Enter")
-        .expect("the Enter hint is drawn");
-    let column_left = f32::from(column.origin.x);
-    let enter_left = f32::from(enter.origin.x);
-    assert!(
-        enter_left - column_left <= EDGE_TOLERANCE,
-        "the Enter hint starts at {enter_left} px, away from the column's left edge at {column_left} px"
-    );
-}
-
-#[gpui::test]
 fn the_start_page_places_its_host_project_and_branch_in_one_card(cx: &mut TestAppContext) {
     let (_rig, cx) = start_page_rig(cx, Vec::new());
     draw(cx);
@@ -190,6 +172,40 @@ fn the_start_page_places_its_host_project_and_branch_in_one_card(cx: &mut TestAp
     ] {
         assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
     }
+}
+
+#[gpui::test]
+fn the_start_page_branch_pill_is_read_only_without_git_later(cx: &mut TestAppContext) {
+    let (rig, cx) = start_page_rig(cx, Vec::new());
+    draw(cx);
+    assert!(
+        cx.debug_bounds("start-branch").is_some(),
+        "the read-only branch pill is drawn"
+    );
+    assert!(
+        cx.debug_bounds("start-branch-reason").is_none(),
+        "GIT_LATER tooltip wrapper is removed from start-branch"
+    );
+    click(cx, "start-branch");
+    draw(cx);
+    rig.shell
+        .read_with(cx, |shell, _| assert!(shell.dialogs.menu.is_none()));
+}
+
+#[gpui::test]
+fn the_start_page_composer_has_no_key_hint_row(cx: &mut TestAppContext) {
+    let (projects, workspaces) = two_projects();
+    let (rig, cx) = rig(cx, projects, workspaces);
+    let _composer = focused_start_composer(&rig, cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("start-key-hints").is_none(),
+        "no key hint row sits under the composer"
+    );
+    assert!(
+        cx.debug_bounds("start-key-hint-Enter").is_none(),
+        "no Enter hint either"
+    );
 }
 
 #[gpui::test]
@@ -1634,6 +1650,8 @@ fn claude_with_models() -> AgentKind {
         label: label.into(),
     };
     let choice = |id: &str, label: &str, default: bool, efforts: Option<&[&str]>| KindModelChoice {
+        default_effort: None,
+        variants: Vec::new(),
         id: id.into(),
         label: label.into(),
         default,
@@ -1642,6 +1660,7 @@ fn claude_with_models() -> AgentKind {
     };
     let mut kind = agent_kind("claude", "Claude", PackageState::Enabled);
     kind.model = Some(KindModel {
+        listing: None,
         choices: vec![
             choice("opus", "Opus", false, None),
             choice(
@@ -1681,6 +1700,8 @@ fn picker_of(
             &installed,
             &std::collections::BTreeMap::new(),
             false,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
             &std::collections::BTreeMap::new(),
         ),
         Choice {
@@ -1892,6 +1913,175 @@ fn with_the_capability_a_kind_with_no_models_still_sends_neither(cx: &mut TestAp
     assert_eq!((params.model, params.effort), (None, None));
 }
 
+/// Antigravity's Orchestrator: three variants whose planners are listed, with the planners' own levels.
+fn orchestrator_kind() -> AgentKind {
+    use massorca_protocol::methods::agents::{
+        KindEffort, KindEffortLevel, KindModel, KindModelChoice, ModelVariant,
+    };
+    // A variant's label is its planner's name, as the listing gives it (decision 0211).
+    let variant = |id: &str, planner: &str, label: &str| ModelVariant {
+        id: id.into(),
+        label: label.into(),
+        planner: Some(planner.into()),
+    };
+    let listed = |id: &str, label: &str, efforts: &[&str]| KindModelChoice {
+        id: id.into(),
+        label: label.into(),
+        efforts: Some(efforts.iter().map(|effort| (*effort).to_owned()).collect()),
+        ..crate::service::fixtures::base_kind_model_choice()
+    };
+    let mut kind = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
+    kind.effort = Some(KindEffort {
+        levels: ["low", "medium", "high"]
+            .into_iter()
+            .map(|id| KindEffortLevel {
+                id: id.into(),
+                label: id.into(),
+            })
+            .collect(),
+        default: Some("high".into()),
+    });
+    kind.model = Some(KindModel {
+        listing: None,
+        choices: vec![
+            KindModelChoice {
+                default_effort: None,
+                id: "gemini-pro-orchestrator-neon".into(),
+                label: "Orchestrator".into(),
+                variants: vec![
+                    variant(
+                        "gemini-pro-orchestrator-neon",
+                        "gemini-4-neon",
+                        "Gemini 4 Neon",
+                    ),
+                    variant(
+                        "gemini-pro-orchestrator",
+                        "gemini-4-carbon",
+                        "Gemini 4 Carbon",
+                    ),
+                    variant(
+                        "gemini-pro-orchestrator-argon",
+                        "claude-opus-5-5",
+                        "Claude Opus 5.5",
+                    ),
+                ],
+                ..crate::service::fixtures::base_kind_model_choice()
+            },
+            listed("gemini-4-neon", "Gemini 4 Neon", &["low", "high"]),
+            listed(
+                "gemini-4-carbon",
+                "Gemini 4 Carbon",
+                &["low", "medium", "high"],
+            ),
+            listed("claude-opus-5-5", "Claude Opus 5.5", &["low", "high"]),
+        ],
+    });
+    kind
+}
+
+#[test]
+fn a_picked_variant_sends_its_whole_id_and_its_planner_level_as_the_effort() {
+    let kinds = [orchestrator_kind()];
+    let picked = |model: &str, index: Option<usize>| {
+        let picker = picker_of(&kinds, model, index);
+        picked_options(&picker, true, &kinds)
+    };
+    // Carbon at its Medium: the whole variant id, and the level the kind sends as the planner.
+    let carbon = picked("gemini-pro-orchestrator", Some(1));
+    assert_eq!(carbon.model.as_deref(), Some("gemini-pro-orchestrator"));
+    assert_eq!(carbon.effort.as_deref(), Some("medium"));
+    // No picked level sends no planner level.
+    assert_eq!(picked("gemini-pro-orchestrator", None).effort, None);
+}
+
+#[test]
+fn the_orchestrator_row_names_its_variants_by_their_planners_and_never_argon() {
+    let kinds = [orchestrator_kind()];
+    let installed = crate::model::agent_kinds::session_kind_choices(&kinds);
+    let agents = picker_agents(
+        &kinds,
+        &installed,
+        &std::collections::BTreeMap::new(),
+        false,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeSet::new(),
+        &std::collections::BTreeMap::new(),
+    );
+    let row = agents
+        .iter()
+        .flat_map(|agent| agent.models.iter())
+        .find(|model| model.id.as_ref() == "gemini-pro-orchestrator-neon")
+        .expect("the Orchestrator row");
+    let names: Vec<&str> = row
+        .variants
+        .iter()
+        .map(|variant| variant.name.as_ref())
+        .collect();
+    assert_eq!(
+        names,
+        ["Gemini 4 Neon", "Gemini 4 Carbon", "Claude Opus 5.5"]
+    );
+    let shown: Vec<String> = agents
+        .iter()
+        .flat_map(|agent| agent.models.iter())
+        .flat_map(|model| {
+            std::iter::once(model.name.to_string()).chain(
+                model
+                    .variants
+                    .iter()
+                    .map(|variant| variant.name.to_string()),
+            )
+        })
+        .collect();
+    assert!(
+        shown.iter().all(|label| !label.contains("Argon")),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn picking_a_grouped_model_preselects_the_level_its_listing_names() {
+    use massorca_protocol::methods::agents::{
+        KindEffort, KindEffortLevel, KindModel, KindModelChoice,
+    };
+    let level = |id: &str| KindEffortLevel {
+        id: id.into(),
+        label: id.into(),
+    };
+    let mut kind = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
+    kind.effort = Some(KindEffort {
+        levels: ["low", "medium", "high", "xhigh"].map(level).to_vec(),
+        default: None,
+    });
+    kind.model = Some(KindModel {
+        listing: None,
+        choices: vec![
+            KindModelChoice {
+                id: "other".into(),
+                label: "Other".into(),
+                ..crate::service::fixtures::base_kind_model_choice()
+            },
+            KindModelChoice {
+                id: "gemini-4-neon".into(),
+                label: "Gemini 4 Neon".into(),
+                efforts: Some(
+                    ["low", "medium", "high", "xhigh"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                ),
+                default_effort: Some("high".into()),
+                ..crate::service::fixtures::base_kind_model_choice()
+            },
+        ],
+    });
+    let kinds = [kind];
+    let mut picker = picker_of(&kinds, "other", None);
+    let neon = massorca_ui::components::model_picker::RowRef { agent: 0, model: 1 };
+    assert!(picker.select_model(neon));
+    assert_eq!(picker.choice().model.as_ref(), "gemini-4-neon");
+    assert_eq!(picker.choice().effort, Some(2), "High is preselected");
+}
+
 #[test]
 fn the_picked_model_and_level_send_their_declared_ids_only_when_offered() {
     let kinds = [claude_with_models()];
@@ -1966,6 +2156,8 @@ fn the_picker_gets_each_kinds_declared_levels_and_its_listed_brand_colours() {
         &brands,
         false,
         &std::collections::BTreeMap::new(),
+        &std::collections::BTreeSet::new(),
+        &std::collections::BTreeMap::new(),
     );
     let row = &agents[0].models[0];
     assert_eq!(
@@ -2007,6 +2199,8 @@ fn a_kind_with_levels_but_no_model_sends_only_the_chosen_level() {
         &installed,
         &std::collections::BTreeMap::new(),
         false,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeSet::new(),
         &std::collections::BTreeMap::new(),
     );
     let picker = PickerState::new(
@@ -2148,10 +2342,66 @@ fn a_failed_listing_names_its_reason_on_its_agent() {
         "claude".to_owned(),
         "Could not list models: the account is not signed in".to_owned(),
     )]);
-    let agents = picker_agents(&kinds, &installed, &BTreeMap::new(), false, &reasons);
+    let agents = picker_agents(
+        &kinds,
+        &installed,
+        &BTreeMap::new(),
+        false,
+        &reasons,
+        &std::collections::BTreeSet::new(),
+        &std::collections::BTreeMap::new(),
+    );
     assert_eq!(
         agents[0].listing_reason.as_deref(),
         Some("Could not list models: the account is not signed in"),
         "the agent whose listing failed carries its reason"
+    );
+}
+
+#[test]
+fn an_on_demand_listing_being_read_is_loading_under_its_agent() {
+    use massorca_protocol::methods::agents::{KindModel, ModelListing, PackageState};
+    use massorca_ui::components::model_picker::ModelList;
+    let with_listing = |listing: ModelListing| {
+        let mut kind = agent_kind("claude", "Claude", PackageState::Enabled);
+        kind.model = Some(KindModel {
+            listing: Some(listing),
+            choices: Vec::new(),
+        });
+        kind
+    };
+    let list_of = |kind: massorca_protocol::methods::agents::AgentKind,
+                   reading: &std::collections::BTreeSet<String>| {
+        let kinds = [kind];
+        let installed = crate::model::agent_kinds::session_kind_choices(&kinds);
+        picker_agents(
+            &kinds,
+            &installed,
+            &BTreeMap::new(),
+            false,
+            &BTreeMap::new(),
+            reading,
+            &BTreeMap::new(),
+        )[0]
+        .list
+    };
+    let reading = std::collections::BTreeSet::from(["claude".to_owned()]);
+    assert_eq!(
+        list_of(with_listing(ModelListing::OnDemand), &reading),
+        ModelList::Loading,
+        "an on-demand listing that is being read is in progress"
+    );
+    assert_eq!(
+        list_of(
+            with_listing(ModelListing::OnDemand),
+            &std::collections::BTreeSet::new()
+        ),
+        ModelList::Loaded,
+        "an on-demand listing that is not being read is loaded"
+    );
+    assert_eq!(
+        list_of(with_listing(ModelListing::Background), &reading),
+        ModelList::Loaded,
+        "a listing that runs in the background shows no progress row"
     );
 }

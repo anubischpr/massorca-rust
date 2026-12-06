@@ -114,7 +114,8 @@ fn timeout(requested_ms: Option<u64>) -> Duration {
     )
 }
 
-fn remote_error(error: RemoteError) -> ErrorBody {
+/// A refusal or git failure of a network command as the protocol reports it.
+pub(crate) fn remote_error(error: RemoteError) -> ErrorBody {
     match error {
         RemoteError::Refused { code, message } => ErrorBody::new(code, message),
         // A remote that never answers looks the same as one that cannot be reached.

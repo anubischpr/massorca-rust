@@ -9,10 +9,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::placement::{managed_placements, place_skill, unplace_skill};
+use super::placement::{
+    canonical_path, place_locked, place_within, remove_steps, sweep_staging_of,
+};
 use super::placement_agents::PlacementAgent;
 use super::placement_error::PlacementError;
-use super::placement_model::{PlacementReport, PlacementStore};
+use super::placement_journal::{Journal, Operation, Transaction};
+use super::placement_lock::{Caller, with_lock};
+use super::placement_model::{LinkMode, PlacementReport, PlacementScope, PlacementStore};
+use super::placement_record::load;
 use super::placement_tree::{FolderDigest, is_plain_folder};
 
 /// The line of a bundled skill's checked-in part where the command reference goes.
@@ -202,12 +207,12 @@ pub struct BundledStatus {
     pub agents: Vec<PlacementAgent>,
 }
 
-/// The state of one bundled skill, from the placement record.
-pub fn bundled_status(
+/// The state of one bundled skill, from the placement record. The caller holds the store's lock.
+fn bundled_status_locked(
     store: &PlacementStore,
     skill: &'static BundledSkill,
 ) -> Result<BundledStatus, PlacementError> {
-    let placed = managed_placements(store)?
+    let placed = load(store)?
         .into_iter()
         .find(|managed| managed.name == skill.name);
     let (state, agents) = match placed {
@@ -228,12 +233,53 @@ pub fn bundled_status(
     })
 }
 
-/// The state of every bundled skill, in registry order.
-pub fn bundled_statuses(store: &PlacementStore) -> Result<Vec<BundledStatus>, PlacementError> {
-    bundled_skills()
-        .iter()
-        .map(|skill| bundled_status(store, skill))
-        .collect()
+/// The state of one bundled skill, from the placement record. Recovers an interrupted write first.
+pub fn bundled_status(
+    home: &Path,
+    store: &PlacementStore,
+    skill: &'static BundledSkill,
+) -> Result<BundledStatus, PlacementError> {
+    let global = PlacementScope::Global;
+    with_lock(
+        store,
+        Caller {
+            root: home,
+            scope: &global,
+        },
+        false,
+        || bundled_status_locked(store, skill),
+    )
+}
+
+/// The state of every bundled skill, in registry order. Recovers an interrupted write first.
+pub fn bundled_statuses(
+    home: &Path,
+    store: &PlacementStore,
+) -> Result<Vec<BundledStatus>, PlacementError> {
+    let global = PlacementScope::Global;
+    with_lock(
+        store,
+        Caller {
+            root: home,
+            scope: &global,
+        },
+        false,
+        || {
+            bundled_skills()
+                .iter()
+                .map(|skill| bundled_status_locked(store, skill))
+                .collect()
+        },
+    )
+}
+
+/// The folder a bundled skill is written to before it is placed: beside the placement record in the profile.
+pub fn bundled_staging(store: &PlacementStore) -> PathBuf {
+    store
+        .path()
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("bundled")
 }
 
 /// The refusal for a host whose command reference was never set: a skill placed without it would name no command.
@@ -256,8 +302,26 @@ pub fn install_bundled(
     agents: &[PlacementAgent],
 ) -> Result<PlacementReport, PlacementError> {
     require_command_reference(staging)?;
-    let source = skill.write_source(staging)?;
-    place_skill(home, store, &source, agents)
+    let global = PlacementScope::Global;
+    with_lock(
+        store,
+        Caller {
+            root: home,
+            scope: &global,
+        },
+        true,
+        || {
+            let source = skill.write_source(staging)?;
+            place_locked(
+                home,
+                &PlacementScope::Global,
+                store,
+                &source,
+                agents,
+                LinkMode::Prefer,
+            )
+        },
+    )
 }
 
 /// Brings a placed bundled skill to this build's text. An outdated skill is removed and placed again for the agents it had;
@@ -269,19 +333,79 @@ pub fn refresh_bundled(
     staging: &Path,
     skill: &'static BundledSkill,
 ) -> Result<PlacementReport, PlacementError> {
+    let global = PlacementScope::Global;
+    with_lock(
+        store,
+        Caller {
+            root: home,
+            scope: &global,
+        },
+        true,
+        || refresh_locked(home, store, staging, skill),
+    )
+}
+
+/// `refresh_bundled` under the store's lock. Its removal and its placement are one journaled write: an interrupted one is
+/// finished by recovery, since the removed copies cannot be restored.
+pub(super) fn refresh_locked(
+    home: &Path,
+    store: &PlacementStore,
+    staging: &Path,
+    skill: &'static BundledSkill,
+) -> Result<PlacementReport, PlacementError> {
     require_command_reference(staging)?;
-    let status = bundled_status(store, skill)?;
+    let status = bundled_status_locked(store, skill)?;
     if status.state == BundledState::NotPlaced {
         return Err(PlacementError::NotPlaced(skill.name.to_owned()));
     }
     if status.agents.is_empty() {
         return Err(PlacementError::NoAgents);
     }
+    let source = skill.write_source(staging)?;
+    let scope = PlacementScope::Global;
+    let removing = status
+        .agents
+        .iter()
+        .map(|agent| agent.id().to_owned())
+        .collect();
+    let journal = Journal::new(
+        Operation::Refresh,
+        home,
+        &scope,
+        skill.name,
+        &skill.digest(),
+        removing,
+    );
+    let mut tx = Transaction::begin(store, journal)?;
+    let mut skills = load(store)?;
     if status.state == BundledState::Outdated {
-        let removal = unplace_skill(home, store, skill.name, &[])?;
-        if bundled_status(store, skill)?.state != BundledState::NotPlaced {
-            return Ok(removal);
+        sweep_staging_of(home, skill.name);
+        let (rows, after) =
+            remove_steps(&mut tx, home, &scope, skills, skill.name, &status.agents)?;
+        if after
+            .iter()
+            .any(|managed| managed.name == skill.name && managed.scope == scope)
+        {
+            // Why: a copy the person changed keeps the old text, so nothing new is placed and the removal stands.
+            tx.commit(&after)?;
+            return Ok(PlacementReport {
+                name: skill.name.to_owned(),
+                canonical: canonical_path(home, skill.name),
+                agents: rows,
+            });
+        }
+        skills = after;
+    }
+    match place_within(&mut tx, home, &scope, &skills, &source, &status.agents) {
+        Ok((report, intended)) => {
+            tx.commit(&intended)?;
+            Ok(report)
+        }
+        Err(error) => {
+            // Why: the removal stands, since its copies are gone; only the new copies made so far are undone.
+            tx.undo_placing()?;
+            tx.commit(&skills)?;
+            Err(error)
         }
     }
-    install_bundled(home, store, staging, skill, &status.agents)
 }

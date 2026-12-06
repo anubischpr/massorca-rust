@@ -30,6 +30,8 @@ pub const UNARCHIVE: &str = "workspace.unarchive";
 pub const PIN: &str = "workspace.pin";
 /// Params: [`WorkspaceRef`]. Result: [`Workspace`]. Capability `workspace-pin/1` (decision 0187).
 pub const UNPIN: &str = "workspace.unpin";
+/// Params: [`WorkspaceSetParentParams`]. Result: [`Workspace`]. Capability `workspace-lineage/1` (decision 0202).
+pub const SET_PARENT: &str = "workspace.set_parent";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -145,6 +147,47 @@ pub struct WorkspaceListParams {
     /// Lists the archived workspaces too (capability `workspace-archive/1`, decision 0187). Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_archived: bool,
+    /// Lists only the children of this workspace: those whose parent it is (capability `workspace-lineage/1`, decision
+    /// 0202). Id, name or path. Absent when not filtering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+}
+
+/// How a parent link was made (decision 0202).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkOrigin {
+    /// Set by a client with `workspace.set_parent`.
+    Manual,
+    /// Recorded by an orchestration run. This build does not write it yet.
+    Orchestration,
+    /// Recorded by a CLI call made from a terminal in another workspace. This build does not write it yet.
+    Cli,
+    /// A value from a newer peer that this build does not know; never sent by this build.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The parent of a workspace and how its link was made (decision 0202). Absent on a workspace with no parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceParent {
+    /// The parent's id. A removed parent clears its children's links, so this id always names a workspace.
+    pub id: String,
+    pub origin: LinkOrigin,
+}
+
+/// Params of `workspace.set_parent` (decision 0202): makes `parent` the parent of `workspace`, or clears the link with
+/// `no_parent`. Send exactly one of `parent` and `no_parent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSetParentParams {
+    /// Id, name or path of the child workspace.
+    pub workspace: String,
+    /// Id, name or path of the parent workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Clears the link. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_parent: bool,
 }
 
 /// Result of `workspace.list`.
@@ -255,7 +298,7 @@ pub enum WorkspaceArchive {
     Unknown,
 }
 
-/// Params of `workspace.update`. A field left out keeps its value; an empty `comment` clears it.
+/// Params of `workspace.update`. A field left out keeps its value; an empty `comment` or `row_name` clears it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceUpdateParams {
     /// Id, name or path.
@@ -264,6 +307,10 @@ pub struct WorkspaceUpdateParams {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// Manual one-line row name (capability `workspace-row-name/1`, decision 0230).
+    /// `None` keeps it unchanged; `Some("")` or whitespace clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_name: Option<String>,
 }
 
 /// Params of `workspace.rename` (decision 0111): replaces a name the service chose, and its unpublished branch. The
@@ -331,6 +378,9 @@ pub struct Workspace {
     /// The owner's comment, set by `workspace.update`; absent when none is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// Manual one-line row name, set by `workspace.update` (capability `workspace-row-name/1`, decision 0230); absent when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_name: Option<String>,
     /// Only in the reply of a create whose new worktree has a setup script: what became of it (decision 0086).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<WorkspaceSetup>,
@@ -347,6 +397,9 @@ pub struct Workspace {
     /// Pinned by `workspace.pin` (decision 0187). Stored only: no listing is ordered by it. Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    /// The parent workspace and how its link was made (capability `workspace-lineage/1`, decision 0202). Absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<WorkspaceParent>,
     /// Only in the reply of a create that named a `startup_agent`: whether the agent started (decision 0175).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_agent: Option<StartupAgentOutcome>,

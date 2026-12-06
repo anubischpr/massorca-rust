@@ -42,6 +42,8 @@ pub const PROJECT_NOT_GIT: &str = "project.not_git";
 /// The folder is already a git repository, or inside one, or already a git project (decision 0115).
 pub const PROJECT_ALREADY_GIT: &str = "project.already_git";
 pub const PROJECT_HAS_WORKSPACES: &str = "project.has_workspaces";
+/// The destination of `project.clone` exists and is not an empty folder (decision 0201).
+pub const PROJECT_CLONE_TARGET_EXISTS: &str = "project.clone_target_exists";
 pub const WORKSPACE_NOT_FOUND: &str = "workspace.not_found";
 pub const WORKSPACE_NAME_TAKEN: &str = "workspace.name_taken";
 pub const WORKSPACE_NAME_INVALID: &str = "workspace.name_invalid";
@@ -57,6 +59,8 @@ pub const WORKSPACE_MAIN_WORKTREE: &str = "workspace.main_worktree";
 /// Delegated children run in workspaces of their own under this one; removal needs `with_children` (decision 0110).
 /// `data.children` names them.
 pub const WORKSPACE_HAS_CHILDREN: &str = "workspace.has_children";
+/// `workspace.set_parent` would make a workspace its own parent, or close a loop of parents (decision 0202).
+pub const WORKSPACE_PARENT_CYCLE: &str = "workspace.parent_cycle";
 /// `workspace.create` names a request id under a prefix the service keeps for itself, such as `task.worktree:`.
 pub const WORKSPACE_REQUEST_ID_RESERVED: &str = "workspace.request_id_reserved";
 /// Skill placement (SKL-02): a folder for the skill already holds one MassOrca did not place.
@@ -71,6 +75,8 @@ pub const SKILL_NOT_FOUND: &str = "skill.not_found";
 pub const SKILL_NOT_PLACEABLE: &str = "skill.not_placeable";
 /// Skill placement (SKL-02): the placement record on this host cannot be read, so nothing is removed.
 pub const SKILL_RECORD_INVALID: &str = "skill.record_invalid";
+/// Skill placement: another placement holds this host's placement lock past the wait; try again when it is done.
+pub const SKILL_PLACEMENT_BUSY: &str = "skill.placement_busy";
 /// A workspace has a live terminal or agent run, or is being removed: a removal whose runs did not stop stays
 /// `removing`, and a project with such a workspace cannot be forgotten.
 pub const WORKSPACE_BUSY: &str = "workspace.busy";
@@ -146,6 +152,19 @@ pub const GIT_CHECKOUT_WOULD_OVERWRITE: &str = "git.checkout_would_overwrite";
 pub const GIT_AUTH_REQUIRED: &str = "git.auth_required";
 /// SSH does not know the remote host's key; accept it once in a terminal, then retry.
 pub const GIT_HOST_KEY_UNKNOWN: &str = "git.host_key_unknown";
+/// The SSH host's key changed since known_hosts recorded it; its owner must confirm the new key (decision 0137).
+pub const SSH_HOST_KEY_CHANGED: &str = "ssh.host_key_changed";
+/// A batch ssh to an SSH host stopped at an unknown host key; `host add-ssh --interactive` lets ssh ask (decision 0137).
+pub const SSH_HOST_KEY_UNKNOWN: &str = "ssh.host_key_unknown";
+/// A batch ssh needed a FIDO2 security key touch or PIN it cannot ask for (decision 0137).
+pub const SSH_SECURITY_KEY_REQUIRED: &str = "ssh.security_key_required";
+/// The SSH host offered only GSSAPI, or GSSAPI failed: no Kerberos ticket, or a refused one (decision 0137).
+pub const SSH_KERBEROS_FAILED: &str = "ssh.kerberos_failed";
+/// The SSH host refused the login: no key was accepted and a batch ssh cannot ask for a password (decision 0137).
+pub const SSH_LOGIN_REFUSED: &str = "ssh.login_refused";
+/// `host add-ssh --interactive` needs OpenSSH 8.4 or later to answer ssh's prompts through SSH_ASKPASS_REQUIRE; this ssh
+/// is older, or its version could not be read. Nothing was installed (decision 0139).
+pub const SSH_ASKPASS_UNSUPPORTED: &str = "ssh.askpass_unsupported";
 /// The remote host could not be reached: name resolution, connection or timeout.
 pub const GIT_REMOTE_UNREACHABLE: &str = "git.remote_unreachable";
 /// The remote answered that the repository does not exist, or the remote is not configured.
@@ -522,6 +541,10 @@ pub const FILE_NOT_A_FILE: &str = "file.not_a_file";
 pub const FILE_NOT_A_DIRECTORY: &str = "file.not_a_directory";
 /// The host could not read a file or directory inside the workspace (decision 0136).
 pub const FILE_UNREADABLE: &str = "file.unreadable";
+/// `file.read_recorded` named a path the chat's journal does not record as written by one of its file-writing tools.
+pub const FILE_NOT_RECORDED: &str = "file.not_recorded";
+/// `file.read_recorded` named a path that is not an absolute local path: a relative, UNC or device spelling.
+pub const FILE_PATH_REFUSED: &str = "file.path_refused";
 /// No orchestration Run has the id given (decision 0190).
 pub const ORCHESTRATION_RUN_NOT_FOUND: &str = "orchestration.run_not_found";
 /// No task of an orchestration Run has the id given (decision 0190).

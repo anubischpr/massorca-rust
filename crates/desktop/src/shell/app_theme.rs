@@ -1,15 +1,20 @@
 //! The app theme in the shell. The rail toggle and the Settings row write `appearance.theme` through
 //! the service, and the theme follows what the store holds: the stored choice, with `system` taken
-//! from the operating system. A refused write keeps the theme and shows the service's sentence.
+//! from the operating system. The terminal colours follow `terminal.theme` on that theme. A refused
+//! write keeps the theme and shows the service's sentence.
 
 use gpui::{App, Context, IntoElement, WeakEntity, WindowAppearance, div, prelude::*, px};
 use massorca_protocol::methods::config::ConfigSet;
+use massorca_ui::accent::AccentSeed;
 use massorca_ui::components::banner::{Banner, BannerVariant};
 use massorca_ui::tokens::{SPACE_2, SPACE_3};
 use massorca_ui::{ActiveTheme, Appearance, Theme};
 
 use super::Shell;
-use crate::model::app_theme::{APPEARANCE_THEME_KEY, ThemeChoice};
+use crate::model::app_theme::{
+    APPEARANCE_ACCENT_KEY, APPEARANCE_THEME_KEY, TERMINAL_THEME_KEY, ThemeChoice,
+    accent_seed_from_setting, theme_with_preferences,
+};
 
 impl Shell {
     /// The choice the store holds for `appearance.theme`, or `None` until a read has listed it.
@@ -22,16 +27,34 @@ impl Shell {
         )
     }
 
-    /// Applies the stored choice to the app theme. It runs on every store change and when the
-    /// operating system's appearance changes, because `system` shows that appearance.
+    /// The choice the store holds for `terminal.theme`; `system` until a read lists it or for an unknown word.
+    pub(super) fn stored_terminal_theme(&self, cx: &App) -> ThemeChoice {
+        ThemeChoice::from_setting(self.store.read(cx).state().config_value(TERMINAL_THEME_KEY))
+            .unwrap_or(ThemeChoice::System)
+    }
+
+    /// The accent seed the store holds for `appearance.accent`; `Lavender` until a read lists it or for an unknown value.
+    pub(super) fn stored_app_accent(&self, cx: &App) -> AccentSeed {
+        accent_seed_from_setting(
+            self.store
+                .read(cx)
+                .state()
+                .config_value(APPEARANCE_ACCENT_KEY),
+        )
+    }
+
+    /// Applies the stored choices to the app theme: the appearance `appearance.theme` asks for, the terminal
+    /// colours `terminal.theme` names, and the accent `appearance.accent` derives. It runs on every store
+    /// change and when the operating system's appearance changes.
     pub(super) fn follow_app_theme(&self, cx: &mut Context<Self>) {
-        let Some(choice) = self.stored_app_theme(cx) else {
-            return;
+        let appearance = match self.stored_app_theme(cx) {
+            Some(choice) => choice.resolve(appearance_of(cx.window_appearance())),
+            // Until the store lists `appearance.theme`, the current appearance stays and the terminal colours follow.
+            None => cx.theme().appearance,
         };
-        let appearance = choice.resolve(appearance_of(cx.window_appearance()));
-        if cx.theme().appearance != appearance {
-            Theme::set(appearance, cx);
-        }
+        let terminal = self.stored_terminal_theme(cx);
+        let accent = self.stored_app_accent(cx);
+        install_theme(appearance, terminal, accent, cx);
     }
 
     /// The rail toggle and the palette's Toggle theme write the other appearance. A shell without
@@ -39,6 +62,8 @@ impl Shell {
     pub(super) fn toggle_app_theme(&mut self, cx: &mut Context<Self>) {
         if self.service.is_none() {
             Theme::toggle(cx);
+            // The toggle installs the other appearance's own colours; following the store puts the terminal ones back.
+            self.follow_app_theme(cx);
             return;
         }
         let choice = ThemeChoice::other_than(cx.theme().appearance);
@@ -65,6 +90,16 @@ impl Shell {
             });
         })
         .detach();
+    }
+}
+
+/// Installs the theme `appearance` shows with `terminal` and `accent`, when it differs from the
+/// installed theme. Every window is refreshed with it.
+fn install_theme(appearance: Appearance, terminal: ThemeChoice, accent: AccentSeed, cx: &mut App) {
+    let wanted = theme_with_preferences(appearance, terminal, accent);
+    if *cx.theme() != wanted {
+        cx.set_global(wanted);
+        cx.refresh_windows();
     }
 }
 

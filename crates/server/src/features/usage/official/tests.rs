@@ -1,68 +1,20 @@
 //! The request to a fake loopback vendor endpoint: each test points its own fake kind at its own port, so tests never
 //! share an override and never reach a real vendor host.
 
-use std::io::{Read, Write};
+use std::fs;
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
 
+use massorca_core_agents::paths::valid_account_home;
 use massorca_core_agents::vendor_endpoint::{check_url, test_hooks};
-use tracing_subscriber::fmt::MakeWriter;
+use massorca_core_store::{AgentAccountRow, now_ms};
 use zeroize::Zeroizing;
 
-use super::{Header, UNAUTHORIZED, epoch_ms, get};
+use super::super::Reading;
+use super::super::fake_endpoint::{Captured, Fake, reply};
+use super::super::host;
+use super::{Header, UNAUTHORIZED, epoch_ms, get, read};
 
 const TOKEN: &str = "fake-token-official-7c1e";
-
-/// A loopback port that answers every request with `reply` and keeps each request's head.
-struct Fake {
-    origin: String,
-    heads: Arc<Mutex<Vec<String>>>,
-}
-
-impl Fake {
-    fn serve(reply: Vec<u8>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
-        let origin = format!("http://{}", listener.local_addr().expect("its address"));
-        let heads = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&heads);
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let mut head = Vec::new();
-                let mut byte = [0_u8; 1];
-                while !head.ends_with(b"\r\n\r\n") && head.len() < 65_536 {
-                    match stream.read(&mut byte) {
-                        Ok(1) => head.push(byte[0]),
-                        _ => break,
-                    }
-                }
-                seen.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(String::from_utf8_lossy(&head).into_owned());
-                let _ = stream.write_all(&reply);
-            }
-        });
-        Self { origin, heads }
-    }
-
-    fn heads(&self) -> Vec<String> {
-        self.heads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-}
-
-fn reply(status: &str, extra: &str, body: &[u8]) -> Vec<u8> {
-    let mut reply = format!(
-        "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    reply.extend_from_slice(body);
-    reply
-}
 
 fn headers() -> Vec<Header> {
     vec![
@@ -76,6 +28,7 @@ fn headers() -> Vec<Header> {
 
 /// GETs `/usage` on `fake` as the fake kind `kind`.
 fn get_from(kind: &str, fake: &Fake) -> Result<Vec<u8>, String> {
+    let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
     let _override = test_hooks::override_origin(kind, &fake.origin);
     let url = check_url(kind, &format!("{}/usage", fake.origin)).expect("the fake origin passes");
     get(&url, &headers())
@@ -154,6 +107,7 @@ fn an_endpoint_that_does_not_answer_is_a_failure_without_the_client_error() {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
     let kind = "fake-usage-closed";
+    let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
     let _override = test_hooks::override_origin(kind, &origin);
     let url = check_url(kind, &format!("{origin}/usage")).unwrap();
     let error = get(&url, &headers()).unwrap_err();
@@ -164,6 +118,7 @@ fn an_endpoint_that_does_not_answer_is_a_failure_without_the_client_error() {
 /// the request refuses before any network.
 #[test]
 fn a_kind_without_a_fake_origin_refuses_before_any_network() {
+    let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
     for (kind, url) in [
         ("claude", "https://api.anthropic.com/api/oauth/usage"),
         ("codex", "https://chatgpt.com/backend-api/wham/usage"),
@@ -177,41 +132,17 @@ fn a_kind_without_a_fake_origin_refuses_before_any_network() {
     }
 }
 
-/// Every formatted log line, in memory.
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Captured {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Captured {
-    type Writer = Self;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
 #[test]
 fn the_token_is_in_no_error_and_no_log_line() {
     let captured = Captured::default();
+    let _log_lock = crate::features::usage::fake_endpoint::log_capture_lock();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
         .with_writer(captured.clone())
         .with_ansi(false)
         .finish();
     let errors = tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
         tracing::info!("log-capture-is-wired");
         let mut errors = Vec::new();
         for (index, status) in ["302 Found", "429 Too Many Requests", "401 Unauthorized"]
@@ -223,7 +154,7 @@ fn the_token_is_in_no_error_and_no_log_line() {
         }
         errors
     });
-    let logs = String::from_utf8_lossy(&captured.0.lock().unwrap()).into_owned();
+    let logs = captured.text();
     assert!(
         logs.contains("log-capture-is-wired"),
         "the capture is wired"
@@ -240,4 +171,95 @@ fn an_epoch_number_above_1e10_is_milliseconds_and_below_is_seconds() {
     assert_eq!(epoch_ms(1_795_964_400_500.0), Some(1_795_964_400_500));
     assert_eq!(epoch_ms(f64::NAN), None);
     assert_eq!(epoch_ms(-1.0), None);
+}
+
+const CLAUDE_ACCOUNT: &str = "0195c0de-0000-7000-8000-0000000000b1";
+const PLAN_MARKER: &str = "zqxplan-marker-7f3a";
+const CLAUDE_TOKEN: &str = "fake-claude-token-plan";
+const CLAUDE_ANSWER: &[u8] = br#"{"five_hour":{"utilization":3.0}}"#;
+
+/// The credential file of a claude account whose subscription type is `subscription` (a JSON value), and no other
+/// subscription key.
+fn claude_file(subscription: Option<&str>) -> String {
+    let plan = subscription.map_or_else(String::new, |value| {
+        format!(r#","subscriptionType":{value}"#)
+    });
+    format!(
+        r#"{{"claudeAiOauth":{{"accessToken":"{CLAUDE_TOKEN}","refreshToken":"fake-refresh","scopes":["user:inference"]{plan}}}}}"#
+    )
+}
+
+/// Reads the one claude account of a fresh profile whose credential file is `file`, through the fake endpoint `fake`.
+fn read_claude(file: &str, fake: &Fake) -> Option<Result<Reading, super::Failure>> {
+    let profile = tempfile::tempdir().expect("a temporary folder");
+    let store = massorca_core_store::Store::open_in_memory().expect("an in-memory store");
+    store
+        .insert_agent_account(&AgentAccountRow {
+            id: CLAUDE_ACCOUNT.to_owned(),
+            kind: "claude".to_owned(),
+            label: "account".to_owned(),
+            created_at: now_ms(),
+            identity: None,
+            state: "signed_in".to_owned(),
+            origin: "import".to_owned(),
+        })
+        .expect("the account is stored");
+    let home = valid_account_home(profile.path(), "claude", CLAUDE_ACCOUNT).expect("a valid home");
+    fs::create_dir_all(&home).expect("the account home");
+    fs::write(home.join(".credentials.json"), file).expect("the credential file");
+    let agents = host::test_agents_with_store(profile.path(), store);
+    let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
+    let _override = test_hooks::override_origin("claude", &fake.origin);
+    read(&agents, "claude", CLAUDE_ACCOUNT, None, 0)
+}
+
+#[test]
+fn the_subscription_type_of_the_claude_file_is_the_plan_shown() {
+    let fake = Fake::serve(reply("200 OK", "", CLAUDE_ANSWER));
+    let reading = read_claude(&claude_file(Some(r#""max""#)), &fake)
+        .expect("a claude read")
+        .expect("a reading");
+    assert_eq!(reading.plan.as_deref(), Some("max"));
+}
+
+#[test]
+fn a_claude_file_with_no_or_empty_subscription_type_shows_no_plan() {
+    for subscription in [None, Some(r#""""#), Some("null")] {
+        let fake = Fake::serve(reply("200 OK", "", CLAUDE_ANSWER));
+        let reading = read_claude(&claude_file(subscription), &fake)
+            .expect("a claude read")
+            .expect("a reading");
+        assert_eq!(reading.plan, None, "{subscription:?}");
+    }
+}
+
+#[test]
+fn the_subscription_type_is_in_no_log_line() {
+    let captured = Captured::default();
+    let _log_lock = crate::features::usage::fake_endpoint::log_capture_lock();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .finish();
+    let fake = Fake::serve(reply("200 OK", "", CLAUDE_ANSWER));
+    let file = claude_file(Some(&format!(r#""{PLAN_MARKER}""#)));
+    let reading = tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        tracing::info!("log-capture-is-wired");
+        read_claude(&file, &fake)
+    });
+    let logs = captured.text();
+    assert!(
+        logs.contains("log-capture-is-wired"),
+        "the capture is wired"
+    );
+    let reading = reading.expect("a claude read").expect("a reading");
+    assert_eq!(
+        reading.plan.as_deref(),
+        Some(PLAN_MARKER),
+        "the value reached the reading"
+    );
+    assert!(!logs.contains(PLAN_MARKER), "{logs}");
+    assert!(!logs.contains(CLAUDE_TOKEN), "{logs}");
 }

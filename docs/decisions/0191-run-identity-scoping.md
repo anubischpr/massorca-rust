@@ -139,24 +139,17 @@ This is a policy for cooperating runs. It stops an agent acting by mistake or un
 that strips its environment. A process in the run that unsets `MASSORCA_AGENT_SESSION` or `MASSORCA_AGENT_TOKEN`, or
 `MASSORCA_PROFILE`, connects as the owner, because the pipe accepts any process of the same OS user and there is no
 owner credential. The same process can read the profile's files and, by dropping its token, start runs that receive
-the vault. A real boundary needs an OS sandbox or another OS user for runs (option B).
+the vault. A real boundary needs an OS sandbox or another OS user for runs (option B); see Known gaps.
 
-Named gaps, each a follow-up row:
+Gaps, fixed and open. Every gap still open is listed once, with its risk and proposed fix, in Known gaps at the end:
 
-- G1 Chat runs. A chat run (decision 0101) is not started in a terminal, so its environment may lack
-  `MASSORCA_PROFILE`; its `massorca` then sends no run identity and acts as the owner.
-- G2 `whoami`. `device.whoami` reports a run's connection as `run`, but not yet its session and scope; that needs an
-  optional field in the protocol.
-- G3 Shell terminals a run made. A run may open a shell terminal in its scope, but may not type into it, since only an
-  agent run's terminal is recorded. Its own shell stays its own.
-- G4 Records. Bot Teams records (bots, memory, team projects) and orchestration Runs have no workspace; a run may
-  change those of any team or Run, except a bot or a team project, which since G-c a run changes only where the
-  change takes effect in its scope (D4). Nothing they hold starts work without passing the checks above.
+- G1 Chat runs (open, see Known gaps).
+- G2 `whoami` (open, see Known gaps).
+- G3 Shell terminals a run made (open, see Known gaps).
+- G4 Records with no workspace (open, see Known gaps).
 - G-a (fixed, 2026-11-30) The run guard failed open on a missing or unresolved place and read only the first place
   key, so a raw client could name its own session on another method. It now fails closed and checks every key.
-- G-e Accepted for now: a run in project P can update, stop or remove another team's tasks linked to P, which
-  follows "the project is the scope". Whether a team's Board should be closed to runs of other teams is an owner
-  decision in `docs/design/pending-owner-review.md`.
+- G-e Another team's tasks in the run's project (accepted for now, see Known gaps).
 - G-f (fixed, 2026-11-30) A bot could stop a teammate's run outside its scope through team membership. `task.stop`
   now checks the workspace the task's session runs in, else the task's place, never membership (D4); `task.done`,
   `reopen`, `rm` and `update` keep team membership.
@@ -164,7 +157,7 @@ Named gaps, each a follow-up row:
   run. The guard now reads an unstarted task where its team runs it, and the `project` of `task.list`, `team.board`
   and `team.project_show` as the named team's project (D4). Both stay scoped: another team's task or project, or one
   linked to a project outside the run's scope, is refused.
-- G-d (part 1 fixed, part 2 open) What a run's lists show. With no place named, these reads return the same as for the owner:
+- G-d (fixed, 2026-12-01) What a run's lists show. With no place named, these reads return the same as for the owner:
   `agent.list` every session of every project, `workspace.list` every workspace with the unregistered worktrees,
   `project.list` every listed project, `task.list` the tasks of the team named, any team, `team.board` and
   `team.project_list` without `--project` the Board and projects of the team named with `--team`, any team,
@@ -178,26 +171,72 @@ Named gaps, each a follow-up row:
   project read, so the list does not show what it cannot open. The owner and devices are unchanged. `agent.tree` (fixed): a run whose tree is rooted outside its scope is refused with
   `permission.run_scope`, rather than shown a root it may not see or a cut-down tree (fail closed). Its children outside
   its scope are omitted. An in-scope child's `parent_id` can name an out-of-scope parent's opaque id; the run learns that
-  id and nothing else of the parent. Part 2 (open):
-  `task.list`, `team.board`, `team.project_list` and `team.show` still show a run items outside its scope; they follow
-  the Board PR that edits the Teams files, and are left out of this change.
+  id and nothing else of the parent. Part 2 (fixed): the
+  Teams lists and the remaining list reads filter for a run by the same predicate, through the place the run guard
+  reads for each record (`board_place`). A task's place is the workspace its session runs in once started, else its
+  team's folder or the project its team project links; a team project's place is that linked project, else the folder.
+  A workspace the store no longer has is in no scope, a workspace-only run's own id included (fail closed).
+  `task.list` and `team.board` (any `--team`, with or without `--project`) keep the tasks whose place is in scope, and
+  `team.project_list` the team projects whose place is, as `task.show` and `team.project_show` are guarded. A run that
+  is itself the session of a task of team T may read T's tasks, Board and team projects, its own team only, so reads
+  match what it may already change (a run that can change a task must be able to list and show it). That covers
+  `task.list`, `task.show`, `team.board`, `team.project_list` and `team.project_show` for team T, in the handlers and in
+  the run guard, by the Board write rule's own membership lookup (`run_own_team`, the session's task's team, counted
+  only while that task has no outcome: a finished task grants no membership, for reads or writes). It grants
+  no file or terminal access to the linked project: Board rows only, with no paths beyond what a task row already
+  carries. On a task such a run sees `id`, `team_id`, `project_id`, `bot_id`, `title`, `body`, `origin`, `session_id`,
+  `outcome`, `error`, `error_code`, `workspace_id`, `branch`, `column`, `state`, `last_known`, `created_at_ms` and
+  `updated_at_ms` (a Board card carries the same subset with its bot's name); on a team project, `id`, `team_id`,
+  `name`, `goal`, `brief`, `created_at_ms`, `code_source` (the team project's own) and `source_project` (the linked
+  project's id), while `source_project_name` and `source_kind` describe the linked project and are left empty when that
+  project is outside the run's scope (`team.project_show`, `team.project_list` and the view `team.project_rm`
+  returns). A resumed session keeps its task's outcome (`agent.resume` clears the session's exit, not the task's
+  outcome; only `task.reopen` clears it, and unlinks the session), so the run of a finished task stays outside its
+  team's Board after a resume: intended, since a finished task's run does not manage the Board.
+  `team.list` keeps a team with *any* place in scope (its folder or a linked project), not every place: a bot in its
+  team's folder must see its own team even when the team also links a project it may not touch, and a run of a linked
+  project sees the team that works there. A team with no folder and no link has no place and is in no scope.
+  `team.show` refuses a run a team with no place in its scope with `permission.run_scope` (fail closed); a team's view
+  lists no bots, projects or tasks, so there is nothing to trim. The reads of a team's own content name only a team,
+  which is no place key, so the guard passes them; they hold the team's conversation and plans, so each handler refuses
+  them the same way as `team.show` (fail closed): `team.bot_list`, `team.memory_list`, `team.room_list`,
+  `team.room_mentions`, `team.room_resolve`, `team.routine_list`, `team.routine_runs` and `team.delegation_list`.
+  `team.delegation_tree` names a `task`, which the guard scopes. In both delegation reads each delegated child is
+  kept only when the run may read it, by the predicate `task.list` uses (its own team's, or its place in scope), since
+  the owner may delegate from one team's task into another team's: a run never reads another team's child title,
+  state or report through its own team's parent. `terminal.list` keeps a run's terminals by their
+  workspace and its project. `automation.list` keeps the automations of the run's project, as the automation writes
+  are checked, so a workspace-only run sees none, and its `orphan_count` counts only those; `automation.show` and
+  `automation.runs`, which name an automation, not a place, refuse one outside the run's project with
+  `permission.run_scope`. Each handler reads the caller from the request's own handle (the agents handle for Bot Teams,
+  the request's principal elsewhere), through one function its tests drive. There is no team watch: Teams changes reach
+  a run as `events.subscribe` ids only, and reading one goes through the reads above. The other reads of the run
+  guard's `READS` list that name no place are safe for these reasons, and stay as they are: `orchestration.run_list`,
+  `run_show`, `run_current`, `request_show` and `task_list` return Runs, records with no workspace (G4); `usage.list`
+  and `usage.refresh`, `secret.list` and `secret.status` (names, never values), `agent.accounts.*`, `agent.kinds`,
+  `skills.*`, `extensions.*`, `config.*`, `commands.describe`, `service.*`, `network.status`,
+  `marketplace.service.status` and `hosted_review.provider_status` and `rate_limit` are host-wide state with no
+  workspace or project.
+- G-d2 Host reads that show a run every scope (open, see Known gaps).
+- G-d3 First-match Board membership (open, see Known gaps).
+- G-d4 No live run read of the Teams reads (open, see Known gaps).
 - G-b (fixed, 2026-11-30) `agent.start --env` names were not checked for a run. The rule is in D6: no home,
   credential, vendor endpoint, config or `MASSORCA_*` name, derived from the vault's refused names, a fixed set of
   prefixes, suffixes and names, and every variable the declared kinds name. It is deliberately broad: a run asks the
-  owner for anything else. `terminal.create --env` is not checked: a shell
-  a run opens in its scope is not an agent run (G3).
+  owner for anything else. `terminal.create --env` stays unchecked (Known gaps, G3).
 - G-h (fixed, 2026-11-30) The refused env names of G-b grew one review finding at a time, which is the shape of a
   denylist: the next credential or config variable nobody listed passes. A run's `--env` is now an allowlist, the
-  kind's `run_env` (D6), with the G-b denylist kept as a floor that the catalog and the start both apply.
+  kind's `run_env` (D6), with the G-b denylist kept as a floor that the catalog and the start both apply. What the
+  floor still leaves is in Known gaps.
 - G-i (fixed, 2026-11-30) `team.update` checked only the `access` field and `team.create` was open, so a run could
   rename any team and create one under the old name; an owner's `@team:Name` line then filed its Todo task in the
   run's team, where the run read it. `team.create` is now refused for a run (`permission.run_scope`, the D5 shape),
   and a change to what the room router reads or where work runs (the name, the purpose, the workspaces flag) needs
   every place the team uses in the run's scope (`require_team_in_scope`), as a bot's rename does; the router puts every
   team's purpose in its routing prompt. Since the router matches team names without case, a create or a rename whose
-  name differs from another team's only in case is refused with `team.name_in_use`, for the owner too. A team's shape
-  (`character`) stays open to a run, and full access stays the owner's choice. No existing flow has a run make teams: the run instructions, `docs/cli.md`, room
-  routing and delegation all leave team creation to the owner.
+  name differs from another team's only in case is refused with `team.name_in_use`, for the owner too. Full access
+  stays the owner's choice. No existing flow has a run make teams: the run instructions, `docs/cli.md`, room routing
+  and delegation all leave team creation to the owner. What remains open is in Known gaps.
 - G-c (fixed, 2026-11-30) `team.bot_add`, `team.bot_rm`, `team.bot_update`, `team.project_add` and
   `team.project_update` were open to a run, so a run could add a bot of its choosing to any team, or repoint its team
   project's `source_project` to another project and then `team.delegate`, which made the child's worktree there
@@ -207,11 +246,9 @@ Named gaps, each a follow-up row:
   `data`. The refusal now has both: leave out `team`, post in the other team's room, or ask the owner to delegate it
   from their own client; `requested_project` is the project the other team's folder lives in. The live test
   `teams::a_bot_run_is_refused_into_another_team` runs unignored.
-- G-k Names inside a run's own scope. A run may rename the workspaces of its project, and the bots, routines and team
-  projects of a team whose every place is in its scope, and that team itself, so it can swap two names there and an
-  owner's later command or room line reaches the other one. Each such target runs in the run's scope, so nothing
-  starts outside it. A run may also remove a team project or a routine of any team (open, they start nothing), which
-  makes the owner's name unknown: the line is refused, never redirected.
+- G-k Names inside a run's own scope (open, see Known gaps). A run removes a team project only where it runs in the
+  run's scope (its linked project, else its team's folder), as `team.project_update` (D3: removal acts only inside
+  the run's scope; the coordinator's decision, listed for the owner).
 
 ### Entities the owner addresses by name
 
@@ -222,7 +259,7 @@ point at something outside its scope.
 |---|---|---|---|---|
 | Team | `@team:Name` in a room line, matched without case; `--team NAME` (id, then exact name) | No | Only a team whose every place is in its scope | `team.create` refused; the router-visible fields (name, purpose) and `workspaces` check `require_team_in_scope`; a name the router reads as another team's (`team_route_key`: ignoring ASCII case and the quotes, dots and stars it trims) is refused, owner included (G-i) |
 | Bot | `@Name` in a room line; `--bot NAME` within its team | Only in a team in its scope | Only in a team in its scope | `team.bot_add`, `team.bot_update` by every place the team uses (G-c) |
-| Team project | `@project:Name` in a room line; `--project NAME` within its team | Only where it runs in its scope | Only where it runs in its scope, before and after | `team.project_add`, `team.project_update` by where it runs (G-c); `team.project_rm` is open and makes the name unknown |
+| Team project | `@project:Name` in a room line; `--project NAME` within its team | Only where it runs in its scope | Only where it runs in its scope, before and after | `team.project_add`, `team.project_update` and `team.project_rm` by where it runs (G-c, D3) |
 | File | `@file:path` inside a team project's folder | Not a record | Not a record | Resolved inside its project's folder; leaving it is `team.room_file_outside` |
 | Routine | `team routine ... NAME` within its team (id, then the first exact name) | Only in a team in its scope | Only in a team in its scope | `team.routine_add`, `team.routine_update` by every place the team uses; `team.routine_rm` is open and starts nothing |
 | Project | `--project NAME` (id, name or path; names are unique) | No (`project.add` is host-wide) | Only its own project | `project.update` is scoped by its project |
@@ -259,8 +296,55 @@ fake agent as the run. Each run's session and token are read from its own termin
   in `run_env` and refuses an unlisted name (G-h). Unit tests: `a_run_handle_sets_only_the_env_names_its_kind_allows`
   and `a_kind_cannot_allow_a_run_to_set_a_floor_variable` (core-agents).
 - G-i: `record_scope_tests::a_run_creates_no_team_and_renames_only_a_team_in_its_scope` (server).
+- G-d part 2: `teams::run_list_tests` (`team.list`, `team.show`, `task.list`, `team.board`, `team.project_list`,
+  the team content reads, the own-team reads of S1, a removed workspace, the delegated children, a finished task's
+  membership and a linked project's details),
+  `board_tests::a_coordinator_reads_its_own_teams_board_wherever_it_runs_and_no_other_teams` (the run guard),
+  `terminals::tests::a_run_lists_only_its_scopes_terminals_through_the_handler_function`,
+  `list_scope::tests::a_run_lists_only_the_terminals_of_its_scope` and
+  `automations::calls::tests::a_run_lists_and_reads_only_its_own_projects_automations` (server).
 - D2: `agents::a_stale_run_token_fails_the_handshake_once_the_run_has_ended`.
 - The owner keeps access: `agents::the_owner_keeps_the_commands_a_run_is_refused`, and the owner halves of the automation,
   orchestration and team cases.
 - Child sessions from a mention: `mentions::a_mention_starts_nothing_and_the_parent_run_starts_the_child_with_massorca`. The
   sentence names `@fakeb`, a fake kind; the run then starts `fakeb` with `agent delegate`.
+
+## Known gaps
+
+Every gap still open, one line each: what it is, its risk, and the proposed fix. No PR is planned for any of them.
+
+- Option B (What this does not do): a process in a run that drops its run variables acts as the owner. Risk: every
+  check here is bypassed by a hostile process. Fix: run agents under an OS sandbox or a separate OS user.
+- G1 Chat runs: a chat run (decision 0101) has no terminal, so its environment may lack `MASSORCA_PROFILE` and its
+  `massorca` acts as the owner. Risk: a chat agent is not scoped at all. Fix: give chat runs the run's profile and
+  token in their environment, as terminal runs have.
+- G2 `whoami`: `device.whoami` says a run's connection is `run` but not its session or scope. Risk: an agent cannot
+  learn its own scope and retries blindly. Fix: an optional session and scope field in the reply.
+- G3 Shell terminals a run made: a run may open a shell in its scope but not type into it, and `terminal.create --env`
+  is not checked. Risk: low; the shell stays in the run's scope. Fix: record the run that opened a terminal, let it
+  type into its own shells, and check `--env` there as `agent.start` does.
+- G4 Records with no workspace: Bot Teams memory and routines, and orchestration Runs, may be changed by a run for any
+  team or Run (bots and team projects are checked since G-c). Risk: a run edits another team's notes or schedule;
+  nothing starts without the checks above. Fix: check them by every place the team uses, as bots are.
+- G-e Another team's tasks in the run's project: a run of project P can update, stop or remove another team's tasks
+  linked to P. Risk: a team's Board is changed by a run of another team. Fix: the owner decides whether a Board
+  closes to other teams' runs (`docs/design/pending-owner-review.md`).
+- G-d2 Host reads: `host.memory`, `host.ports` and `host.forwards`, `calendar.occurrences` and `events.subscribe` show
+  a run every scope's terminals, forwards, upcoming runs and change ids. Risk: a run learns other scopes exist and
+  their names, never their files. Fix: filter each by the run's scope with `RunIdentity::permits`, as the G-d lists.
+- G-d3 First-match membership: `find_task_by_session` takes the first task with a session and `tasks.session_id` has
+  no unique index. Risk: a session linked to two tasks would get the first one's team. Fix: a migration adding a
+  unique index on `tasks.session_id`.
+- G-d4 Live Teams reads: no test reads `team.list`, `team.show`, the team content reads, `team.delegation_list` or
+  `team.project_show` over a live run's connection. Risk: a handler that read the owner instead of the run would
+  pass. Fix: live cases in `run_scope_live` for those reads.
+- G-h Env floor: a run's `--env` is the kind's `run_env` allowlist over the G-b denylist floor. Risk: a kind that lists
+  a credential variable the floor does not name hands it to runs. Fix: add each newly found credential variable to the
+  floor, and review a kind's `run_env` in the change that adds the kind.
+- G-i leftover: a run may change a team's shape (`character`) for any team. Risk: cosmetic, the room router does not
+  read it. Fix: check it with `require_team_in_scope`, as the name is.
+- G-k Names in scope: a run may rename its project's workspaces, and the bots, routines and team projects of a team
+  whose every place is in its scope, and that team, so it can swap two names and send the owner's next line to the
+  other one; it may also remove a routine of any team, which makes the owner's name unknown (refused, never
+  redirected). Risk: an owner's command reaches a different target inside the run's scope. Fix: refuse a run's rename
+  to a name another target of the same team or project held, and check `team.routine_rm` by every place the team uses.

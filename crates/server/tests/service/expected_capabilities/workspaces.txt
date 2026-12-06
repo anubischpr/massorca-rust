@@ -1,5 +1,6 @@
 workspaces/1
 workspace-update/1
+workspace-row-name/1
 workspace-check/1
 workspace-current/1
 workspace-unique-name/1
@@ -9,3 +10,4 @@ workspace-stop-runs/1
 workspace-startup-agent/1
 workspace-archive/1
 workspace-pin/1
+workspace-lineage/1
