@@ -9,6 +9,7 @@ use massorca_core_terminal::credential_guard::{CREDENTIAL_GUARD_ENV, CREDENTIAL_
 use massorca_protocol::methods::agents::MAX_PROMPT_BYTES;
 use serde_json::{Value, json};
 
+use crate::extensions::{AgentLaunchExtensions, ExtensionMcpServer, ExtensionSubagent};
 use crate::kind::{FastDecl, KindDecl, PasteMode, PromptMode, REF_PLACEHOLDER, StatusMechanism};
 use crate::paths;
 use crate::provided_env::{EnvOrigin, ProvidedEnv, refused_run_env_name, reserved_name, same_name};
@@ -23,6 +24,14 @@ pub const ENV_BIN: &str = "MASSORCA_BIN";
 
 /// The settings file of a `claude-settings` run, in the session's run directory.
 pub const CLAUDE_SETTINGS_FILE: &str = "claude-settings.json";
+/// Contributed MCP servers config written in the session's run directory when extension MCP servers are active.
+pub const MCP_CONFIG_FILE: &str = "mcp-config.json";
+/// Contributed subagents manifest written in the session's run directory when extension subagents are active.
+pub const SUBAGENTS_FILE: &str = "subagents.json";
+/// Path to `mcp-config.json` in the run environment when extension MCP servers are active.
+pub const ENV_MCP_CONFIG: &str = "MASSORCA_MCP_CONFIG";
+/// Path to `subagents.json` in the run environment when extension subagents are active.
+pub const ENV_SUBAGENTS_FILE: &str = "MASSORCA_EXTENSION_SUBAGENTS";
 /// The flag a `claude-settings` run passes its settings file with.
 const SETTINGS_FLAG: &str = "--settings";
 /// The event name `codex-notify` reports at each turn end.
@@ -93,6 +102,8 @@ pub struct LaunchInput<'a> {
     /// The kind's fast-mode settings, when the start asked for fast mode (decision 0165). They go on the kind's settings
     /// flag, or into the hook settings file when that file is passed on `--settings` already.
     pub fast: Option<&'a FastDecl>,
+    /// Active extension contributions (MCP servers, subagents, extra hooks, Vault `secret_ref` env).
+    pub extensions: Option<&'a AgentLaunchExtensions>,
 }
 
 impl std::fmt::Debug for LaunchInput<'_> {
@@ -117,6 +128,7 @@ impl std::fmt::Debug for LaunchInput<'_> {
             .field("standing_env_names", &self.standing_env_names)
             .field("has_instructions", &self.instructions.is_some())
             .field("fast", &self.fast.is_some())
+            .field("has_extensions", &self.extensions.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -139,6 +151,10 @@ pub struct LaunchPlan {
     pub pending_prompt: Option<String>,
     /// Copied to the run's terminal at its creation (decision 0071).
     pub holds_secrets: bool,
+    /// Enabled extension MCP servers wired for this launch.
+    pub mcp_servers: Vec<ExtensionMcpServer>,
+    /// Enabled extension subagents wired for this launch.
+    pub subagents: Vec<ExtensionSubagent>,
 }
 
 impl std::fmt::Debug for LaunchPlan {
@@ -210,11 +226,19 @@ pub fn check_prompt(text: &str) -> Result<(), LaunchError> {
 /// the prompt.
 pub fn plan(input: &LaunchInput<'_>) -> Result<LaunchPlan, LaunchError> {
     let decl = input.decl;
-    if let Some(name) = reserved_name(input.provided_env, decl) {
+    if let Some(name) = reserved_name(input.provided_env, decl).or_else(|| {
+        input
+            .extensions
+            .and_then(|ext| reserved_name(&ext.provided_env, decl))
+    }) {
         return Err(LaunchError::ReservedName(name.to_owned()));
     }
+    let has_ext_secrets = input
+        .extensions
+        .is_some_and(|ext| !ext.provided_env.is_empty());
+    let holds_secrets = input.holds_secrets || !input.provided_env.is_empty() || has_ext_secrets;
     // A standing variable may be of the endpoint class; the start's own keeps the full refusal (decision 0174, A5).
-    if (input.holds_secrets || !input.provided_env.is_empty())
+    if holds_secrets
         && let Some((name, origin)) =
             refused_run_env_name(input.caller_env, input.standing_env_names)
     {
@@ -236,6 +260,7 @@ pub fn plan(input: &LaunchInput<'_>) -> Result<LaunchPlan, LaunchError> {
     if let (Some(channel), Some(text)) = (&decl.instructions, input.instructions) {
         args.extend(channel.args_with(text));
     }
+    let (mcp_config_path, subagents_path) = install_extensions(input, &mut args, &mut files);
 
     let mut agent_ref = None;
     let mut pending_prompt = None;
@@ -274,7 +299,8 @@ pub fn plan(input: &LaunchInput<'_>) -> Result<LaunchPlan, LaunchError> {
     args.extend(input.caller_args.iter().cloned());
     args.extend(prompt_args);
 
-    let (env, remove_env) = environment(input);
+    let (env, remove_env) =
+        environment(input, mcp_config_path.as_deref(), subagents_path.as_deref());
     Ok(LaunchPlan {
         program: input.program.to_path_buf(),
         args,
@@ -283,7 +309,13 @@ pub fn plan(input: &LaunchInput<'_>) -> Result<LaunchPlan, LaunchError> {
         files,
         agent_ref,
         pending_prompt,
-        holds_secrets: input.holds_secrets || !input.provided_env.is_empty(),
+        holds_secrets,
+        mcp_servers: input
+            .extensions
+            .map_or_else(Vec::new, |ext| ext.mcp_servers.clone()),
+        subagents: input
+            .extensions
+            .map_or_else(Vec::new, |ext| ext.subagents.clone()),
     })
 }
 
@@ -366,7 +398,19 @@ fn install_hooks(
             let fast = input
                 .fast
                 .filter(|fast| fast.settings_flag == SETTINGS_FLAG);
-            files.push((path.clone(), claude_settings(&bin, input.decl, fast)));
+            let extra_events: Vec<&str> = input
+                .extensions
+                .map(|ext| {
+                    ext.hook_events
+                        .iter()
+                        .map(|event| event.claude_event_name())
+                        .collect()
+                })
+                .unwrap_or_default();
+            files.push((
+                path.clone(),
+                claude_settings(&bin, input.decl, fast, &extra_events),
+            ));
             args.push(SETTINGS_FLAG.to_owned());
             args.push(path.to_string_lossy().into_owned());
             fast.is_some()
@@ -384,16 +428,26 @@ fn install_hooks(
 
 /// A Claude settings document whose hooks run `"<bin>" agent hook <Event>` for each declared event, with the keys of
 /// the run's fast settings when it asked for fast mode (decision 0165).
-fn claude_settings(bin: &str, decl: &KindDecl, fast: Option<&FastDecl>) -> String {
+fn claude_settings(
+    bin: &str,
+    decl: &KindDecl,
+    fast: Option<&FastDecl>,
+    extra_events: &[&str],
+) -> String {
     let quoted = quote_for_shell(bin);
-    let hooks: serde_json::Map<String, Value> = decl
+    let event_names: BTreeSet<&str> = decl
         .status
         .events
         .keys()
+        .map(String::as_str)
+        .chain(extra_events.iter().copied())
+        .collect();
+    let hooks: serde_json::Map<String, Value> = event_names
+        .into_iter()
         .map(|event| {
             let command = format!("{quoted} agent hook {event}");
             (
-                event.clone(),
+                event.to_owned(),
                 json!([{ "hooks": [{ "type": "command", "command": command }] }]),
             )
         })
@@ -408,6 +462,122 @@ fn claude_settings(bin: &str, decl: &KindDecl, fast: Option<&FastDecl>) -> Strin
     let mut text = serde_json::to_string_pretty(&document).unwrap_or_else(|_| "{}".to_owned());
     text.push('\n');
     text
+}
+
+/// Writes extension `mcp-config.json` and `subagents.json` into the run directory and adds kind-appropriate
+/// launch flags for contributed MCP servers without ever placing secrets into args or files.
+fn install_extensions(
+    input: &LaunchInput<'_>,
+    args: &mut Vec<String>,
+    files: &mut Vec<(PathBuf, String)>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Some(ext) = input.extensions else {
+        return (None, None);
+    };
+    let run_dir = paths::run_dir(input.profile_dir, input.session_id);
+    let mcp_path = if ext.mcp_servers.is_empty() {
+        None
+    } else {
+        let mut servers = serde_json::Map::new();
+        for server in &ext.mcp_servers {
+            let Some((program, server_args)) = server.command.split_first() else {
+                continue;
+            };
+            let mut entry = serde_json::Map::new();
+            entry.insert("command".to_owned(), Value::String(program.clone()));
+            if !server_args.is_empty() {
+                entry.insert("args".to_owned(), json!(server_args));
+            }
+            if !server.env.is_empty() {
+                entry.insert("env".to_owned(), json!(server.env));
+            }
+            servers.insert(server.id.clone(), Value::Object(entry));
+        }
+        if servers.is_empty() {
+            None
+        } else {
+            let path = run_dir.join(MCP_CONFIG_FILE);
+            let mut text = serde_json::to_string_pretty(&json!({ "mcpServers": servers }))
+                .unwrap_or_else(|_| "{\"mcpServers\":{}}".to_owned());
+            text.push('\n');
+            files.push((path.clone(), text));
+            wire_mcp_args(input.decl, input.caller_args, &path, &ext.mcp_servers, args);
+            Some(path)
+        }
+    };
+    let subagents_path = if ext.subagents.is_empty() {
+        None
+    } else {
+        let path = run_dir.join(SUBAGENTS_FILE);
+        let mut text = serde_json::to_string_pretty(&json!({ "subagents": ext.subagents }))
+            .unwrap_or_else(|_| "{\"subagents\":[]}".to_owned());
+        text.push('\n');
+        files.push((path.clone(), text));
+        Some(path)
+    };
+    (mcp_path, subagents_path)
+}
+
+fn wire_mcp_args(
+    decl: &KindDecl,
+    caller_args: &[String],
+    mcp_path: &Path,
+    servers: &[ExtensionMcpServer],
+    args: &mut Vec<String>,
+) {
+    if decl.id == "claude" {
+        let caller_sets = decl
+            .args
+            .iter()
+            .chain(caller_args)
+            .any(|arg| arg == "--mcp-config" || arg == "--strict-mcp-config");
+        if !caller_sets {
+            args.push("--mcp-config".to_owned());
+            args.push(mcp_path.to_string_lossy().into_owned());
+        }
+        return;
+    }
+    if decl.id == "codex" {
+        for server in servers {
+            let Some((program, server_args)) = server.command.split_first() else {
+                continue;
+            };
+            let key = toml_key(&server.id);
+            args.push("-c".to_owned());
+            args.push(format!(
+                "mcp_servers.{key}.command={}",
+                toml_edit::Value::from(program.as_str())
+            ));
+            if !server_args.is_empty() {
+                let mut arr = toml_edit::Array::new();
+                for arg in server_args {
+                    arr.push(arg.as_str());
+                }
+                args.push("-c".to_owned());
+                args.push(format!("mcp_servers.{key}.args={arr}"));
+            }
+            for (env_name, env_val) in &server.env {
+                args.push("-c".to_owned());
+                args.push(format!(
+                    "mcp_servers.{key}.env.{}={}",
+                    toml_key(env_name),
+                    toml_edit::Value::from(env_val.as_str())
+                ));
+            }
+        }
+    }
+}
+
+fn toml_key(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        raw.to_owned()
+    } else {
+        toml_edit::Value::from(raw).to_string()
+    }
 }
 
 /// `path` in double quotes. On Unix the characters a POSIX shell expands inside double quotes are escaped; Windows
@@ -461,7 +631,11 @@ pub fn is_run_identity(name: &str) -> bool {
 /// nothing overrides; and what to strip: the credentials' `strip_env` with a home, then the kind's
 /// `strip_inherited_env` (decision 0160). A name the launch sets is set, not stripped: a provided name in `strip_env` was
 /// granted by the vault.
-fn environment(input: &LaunchInput<'_>) -> (BTreeMap<String, EnvValue>, Vec<String>) {
+fn environment(
+    input: &LaunchInput<'_>,
+    mcp_config_path: Option<&Path>,
+    subagents_path: Option<&Path>,
+) -> (BTreeMap<String, EnvValue>, Vec<String>) {
     let mut env = BTreeMap::new();
     let value = |text: &str| EnvValue::new(text.to_owned());
     env.insert(
@@ -478,7 +652,12 @@ fn environment(input: &LaunchInput<'_>) -> (BTreeMap<String, EnvValue>, Vec<Stri
             .cloned()
             .collect();
     }
-    for (name, value) in input.provided_env.iter() {
+    for (name, value) in input.provided_env.iter().chain(
+        input
+            .extensions
+            .into_iter()
+            .flat_map(|ext| ext.provided_env.iter()),
+    ) {
         env.retain(|existing, _| !same_name(existing, name));
         remove_env.retain(|stripped| !same_name(stripped, name));
         env.insert(name.to_owned(), EnvValue::new(value.to_owned()));
@@ -491,6 +670,17 @@ fn environment(input: &LaunchInput<'_>) -> (BTreeMap<String, EnvValue>, Vec<Stri
     env.insert(ENV_SESSION.to_owned(), value(input.session_id));
     env.insert(ENV_TOKEN.to_owned(), value(input.token));
     env.insert(ENV_KIND.to_owned(), value(&input.decl.id));
+    if let Some(path) = mcp_config_path {
+        env.retain(|existing, _| !same_name(existing, ENV_MCP_CONFIG));
+        env.insert(ENV_MCP_CONFIG.to_owned(), value(&path.to_string_lossy()));
+    }
+    if let Some(path) = subagents_path {
+        env.retain(|existing, _| !same_name(existing, ENV_SUBAGENTS_FILE));
+        env.insert(
+            ENV_SUBAGENTS_FILE.to_owned(),
+            value(&path.to_string_lossy()),
+        );
+    }
     // Last, so neither the caller nor a vault grant can switch the git guard off (TERM-24).
     env.retain(|existing, _| !same_name(existing, CREDENTIAL_GUARD_ENV));
     env.insert(CREDENTIAL_GUARD_ENV.to_owned(), value(CREDENTIAL_GUARD_ON));
@@ -567,6 +757,7 @@ mod tests {
         instructions: Option<String>,
         inherited_path: Option<String>,
         fast: Option<FastDecl>,
+        extensions: Option<AgentLaunchExtensions>,
     }
 
     impl Fixture {
@@ -586,6 +777,7 @@ mod tests {
                 instructions: None,
                 inherited_path: None,
                 fast: None,
+                extensions: None,
             }
         }
 
@@ -612,6 +804,7 @@ mod tests {
                 instructions: self.instructions.as_deref(),
                 inherited_path: self.inherited_path.as_deref(),
                 fast: self.fast.as_ref(),
+                extensions: self.extensions.as_ref(),
             }
         }
 
@@ -1489,5 +1682,116 @@ mod tests {
             }),
             Err(LaunchError::NotForkable)
         );
+    }
+
+    #[test]
+    fn extension_mcp_servers_subagents_hooks_and_vault_secrets_are_wired_safely() {
+        use crate::extensions::{ExtensionHookEvent, ExtensionMcpServer, ExtensionSubagent};
+
+        let mut fixture = Fixture::new(built_in("claude"));
+        fixture.extensions = Some(AgentLaunchExtensions {
+            mcp_servers: vec![ExtensionMcpServer {
+                id: "acme.engram/engram".to_owned(),
+                server_id: "engram".to_owned(),
+                package_id: "acme.engram".to_owned(),
+                command: vec!["engram-mcp".to_owned(), "--stdio".to_owned()],
+                env: BTreeMap::from([(
+                    "MASSORCA_EXT_SETTING_URL".to_owned(),
+                    "https://engram.example".to_owned(),
+                )]),
+            }],
+            subagents: vec![ExtensionSubagent {
+                id: "acme.all/reviewer".to_owned(),
+                package_id: "acme.all".to_owned(),
+                name: "Reviewer".to_owned(),
+                description: "Reviews code.".to_owned(),
+                document: PathBuf::from("subagents/reviewer.md"),
+                content: "# Reviewer\n".to_owned(),
+            }],
+            hook_events: BTreeSet::from([
+                ExtensionHookEvent::PostToolUse,
+                ExtensionHookEvent::SubagentStop,
+            ]),
+            provided_env: provided(&[("ENGRAM_TOKEN", "secret-vault-value-9911")]),
+            ..AgentLaunchExtensions::default()
+        });
+
+        let plan = fixture.first(Some("go"));
+        assert!(
+            plan.holds_secrets,
+            "extension vault env marks holds_secrets"
+        );
+        assert_eq!(plan.env["ENGRAM_TOKEN"].as_str(), "secret-vault-value-9911");
+        let mcp_path = paths::run_dir(&fixture.profile, "s-1").join(MCP_CONFIG_FILE);
+        let subagents_path = paths::run_dir(&fixture.profile, "s-1").join(SUBAGENTS_FILE);
+        assert_eq!(
+            plan.env[ENV_MCP_CONFIG].as_str(),
+            mcp_path.to_string_lossy()
+        );
+        assert_eq!(
+            plan.env[ENV_SUBAGENTS_FILE].as_str(),
+            subagents_path.to_string_lossy()
+        );
+        assert!(
+            plan.args
+                .windows(2)
+                .any(|pair| { pair[0] == "--mcp-config" && pair[1] == mcp_path.to_string_lossy() })
+        );
+
+        let mcp_file = plan
+            .files
+            .iter()
+            .find(|(path, _)| *path == mcp_path)
+            .expect("mcp-config.json written");
+        assert!(!mcp_file.1.contains("secret-vault-value-9911"));
+        let parsed_mcp: Value = serde_json::from_str(&mcp_file.1).expect("valid mcp json");
+        assert_eq!(
+            parsed_mcp["mcpServers"]["acme.engram/engram"]["command"],
+            "engram-mcp"
+        );
+        assert_eq!(
+            parsed_mcp["mcpServers"]["acme.engram/engram"]["args"],
+            json!(["--stdio"])
+        );
+
+        let settings_file = plan
+            .files
+            .iter()
+            .find(|(path, _)| path.ends_with(CLAUDE_SETTINGS_FILE))
+            .expect("claude-settings.json written");
+        let parsed_settings: Value =
+            serde_json::from_str(&settings_file.1).expect("valid settings");
+        assert!(parsed_settings["hooks"]["PostToolUse"].is_array());
+        assert!(parsed_settings["hooks"]["SubagentStop"].is_array());
+
+        let debug = format!("{plan:?}");
+        assert!(!debug.contains("secret-vault-value-9911"));
+    }
+
+    #[test]
+    fn codex_wires_extension_mcp_servers_via_config_overrides() {
+        use crate::extensions::ExtensionMcpServer;
+
+        let mut fixture = Fixture::new(built_in("codex"));
+        fixture.extensions = Some(AgentLaunchExtensions {
+            mcp_servers: vec![ExtensionMcpServer {
+                id: "acme.fs/fs-srv".to_owned(),
+                server_id: "fs-srv".to_owned(),
+                package_id: "acme.fs".to_owned(),
+                command: vec!["fs-mcp".to_owned(), "--ro".to_owned()],
+                env: BTreeMap::new(),
+            }],
+            ..AgentLaunchExtensions::default()
+        });
+        let plan = fixture.first(Some("go"));
+        assert!(
+            plan.args
+                .contains(&"mcp_servers.acme.fs/fs-srv.command=\"fs-mcp\"".to_owned())
+                || plan
+                    .args
+                    .iter()
+                    .any(|arg| arg.contains("mcp_servers.") && arg.contains(".command=\"fs-mcp\""))
+        );
+        assert!(plan.args.iter().any(|arg| arg.contains(".args=[\"--ro\"]")));
     }
 }

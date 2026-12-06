@@ -921,6 +921,7 @@ impl Agents {
             instructions,
             inherited_path: inherited_path.as_deref(),
             fast,
+            extensions: None,
         })?;
 
         let run_dir = paths::run_dir(self.profile_dir(), &session_id);
@@ -1312,6 +1313,7 @@ impl Agents {
             inherited_path: inherited_path.as_deref(),
             // A resume takes the fast mode `agent.set_options` chose for the session, if any (decisions 0165, 0171).
             fast,
+            extensions: None,
         })?;
         // The record names what the run uses from now on (decision 0168); a plan that fails leaves it as it was.
         if kept.model != origin.model || kept.effort != origin.effort {
