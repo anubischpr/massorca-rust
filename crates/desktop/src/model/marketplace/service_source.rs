@@ -69,18 +69,30 @@ impl ServiceMarketplace {
             items,
             rollback_offered: self.history.rollback_offered,
             log_offered: self.history.log_offered,
+            points: self.history.points.clone(),
             ..base
         };
     }
 }
 
-/// Names the version a rollback of an installed item restores, from the run log of its package.
+/// Names the version a rollback of an installed item restores, from the run log of its package, and summarizes
+/// registered extension point counts when `adds` is empty.
 fn with_kept_version(mut item: MarketplaceItem, history: &ExtensionHistory) -> MarketplaceItem {
-    item.previous_version = item
-        .extension
-        .as_ref()
-        .and_then(|entry| history.runs.get(&entry.id))
-        .and_then(|runs| kept_version(runs));
+    if let Some(entry) = item.extension.as_deref() {
+        item.previous_version = history
+            .runs
+            .get(&entry.id)
+            .and_then(|runs| kept_version(runs));
+        if item.adds.is_empty()
+            && let Some(owner) = history
+                .points
+                .owners
+                .iter()
+                .find(|owner| owner.owner.strip_prefix("ext:") == Some(entry.id.as_str()))
+        {
+            item.adds = super::item_page::point_add_summaries(owner);
+        }
+    }
     item
 }
 
@@ -145,6 +157,7 @@ fn agent_snapshot_on(host: &HostTarget, kinds: &[AgentKind]) -> MarketplaceSnaps
         default_agent_available: false,
         rollback_offered: false,
         log_offered: false,
+        points: Default::default(),
     }
 }
 

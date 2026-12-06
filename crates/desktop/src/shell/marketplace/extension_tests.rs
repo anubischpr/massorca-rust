@@ -1799,3 +1799,66 @@ fn copy_details_puts_the_run_log_on_the_clipboard(cx: &mut TestAppContext) {
         "{copied:?}"
     );
 }
+
+#[gpui::test]
+fn part_information_renders_agent_contribution_badges_when_registered(cx: &mut TestAppContext) {
+    use massorca_protocol::methods::extension_points::{ExtensionPointOwner, ExtensionPointsList};
+
+    let (rig, cx, id) = open_listed(
+        cx,
+        vec![installed_package(true)],
+        vec![installed_package(true)],
+    );
+    assert!(cx.debug_bounds("marketplace-contributions").is_none());
+
+    rig.updates
+        .send(StoreUpdate::Extensions(ExtensionsRead {
+            number: 2,
+            installed: Ok(vec![installed_package(true)]),
+            catalogue: Ok(vec![installed_package(true)]),
+            history: ExtensionHistory {
+                points: ExtensionPointsList {
+                    owners: vec![ExtensionPointOwner {
+                        owner: "ext:acme.notes".to_owned(),
+                        tools: vec!["acme.notes/search".to_owned()],
+                        skills: vec!["acme.notes/review".to_owned()],
+                        views: vec!["acme.notes/wall".to_owned()],
+                        themes: vec!["acme.notes/dusk".to_owned()],
+                        status_rules: vec!["acme.notes/waiting".to_owned()],
+                        mcp_servers: vec!["acme.notes/fs".to_owned()],
+                        agent_hooks: vec!["acme.notes/guard".to_owned()],
+                        instructions: vec!["acme.notes/style".to_owned()],
+                        output_styles: vec!["acme.notes/terse".to_owned()],
+                        subagents: vec!["acme.notes/reviewer".to_owned()],
+                    }],
+                    problems: Vec::new(),
+                },
+                ..Default::default()
+            },
+        }))
+        .expect("the store listens");
+    cx.run_until_parked();
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_marketplace(MarketplacePage::Item(id), cx)
+    });
+    draw(cx);
+
+    assert!(cx.debug_bounds("marketplace-contributions").is_some());
+    for selector in [
+        "marketplace-contribution-tools",
+        "marketplace-contribution-skills",
+        "marketplace-contribution-views",
+        "marketplace-contribution-themes",
+        "marketplace-contribution-status-rules",
+        "marketplace-contribution-mcp-servers",
+        "marketplace-contribution-agent-hooks",
+        "marketplace-contribution-instructions",
+        "marketplace-contribution-output-styles",
+        "marketplace-contribution-subagents",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "{selector} should render in Part::Information"
+        );
+    }
+}

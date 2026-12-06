@@ -16,7 +16,7 @@ use crate::model::marketplace::{
     ServiceMarketplace,
 };
 use crate::model::navigation::{MarketplacePage, Page};
-use crate::service::{HostListing, HostLists, HostMarketplaceRead, StoreState};
+use crate::service::{ExtensionHistory, HostListing, HostLists, HostMarketplaceRead, StoreState};
 use crate::shell::Shell;
 use crate::ui_state;
 
@@ -164,6 +164,10 @@ fn paired_snapshot(name: &str, lists: &HostLists) -> MarketplaceSnapshot {
     let mut source = ServiceMarketplace::of_paired_host(name);
     source.follow_agent_kinds(&lists.kinds);
     source.follow_extensions(&lists.installed, &lists.catalogue);
+    source.follow_history(&ExtensionHistory {
+        points: lists.points.clone(),
+        ..Default::default()
+    });
     source.snapshot()
 }
 
