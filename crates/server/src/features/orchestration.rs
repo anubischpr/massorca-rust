@@ -94,7 +94,7 @@ fn capped(text: String, max: usize, what: &str) -> Result<String, ErrorBody> {
 
 /// A terminal the host knows, live or exited; a coordinator binds the terminal it runs in. An agent run binds only a
 /// terminal of its own project (decision 0191).
-fn known_terminal(
+async fn known_terminal(
     ctx: &RequestCtx,
     terminal: Option<String>,
     method: &str,
@@ -102,25 +102,24 @@ fn known_terminal(
     let Some(terminal) = optional_text(terminal) else {
         return Ok(None);
     };
-    let Ok(info) = ctx.state.terminals.get(&terminal) else {
+    let Ok(info) = ctx.state.terminals.get_async(&terminal).await else {
         return Err(ErrorBody::new(
             codes::ORCHESTRATION_TERMINAL_UNKNOWN,
             format!("no terminal `{terminal}` on this host"),
         ));
     };
     if ctx.principal.run().is_some() {
-        let project = ctx
-            .state
-            .store
-            .get_workspace(&info.workspace_id)
-            .map_err(store_error)?
-            .map(|workspace| workspace.project_id);
-        binding_scope(
-            &ctx.principal,
-            method,
-            &info.workspace_id,
-            project.as_deref(),
-        )?;
+        let workspace_id = info.workspace_id;
+        let method = method.to_owned();
+        let principal = ctx.principal.clone();
+        blocking(ctx, move |store, _agents| {
+            let project = store
+                .get_workspace(&workspace_id)
+                .map_err(store_error)?
+                .map(|workspace| workspace.project_id);
+            binding_scope(&principal, &method, &workspace_id, project.as_deref())
+        })
+        .await?;
     }
     Ok(Some(terminal))
 }
@@ -342,7 +341,7 @@ async fn run_create(ctx: RequestCtx, params: RunCreateParams) -> Result<RunMutat
     if let Some(repeated) = first {
         return Ok(repeated);
     }
-    let terminal = known_terminal(&ctx, params.terminal, method)?;
+    let terminal = known_terminal(&ctx, params.terminal, method).await?;
     blocking(&ctx, move |store, _agents| {
         let now = now_ms();
         let run = OrchestrationRunRow {
@@ -377,7 +376,9 @@ async fn run_use(ctx: RequestCtx, params: RunUseParams) -> Result<RunMutation, E
     if let Some(repeated) = first {
         return Ok(repeated);
     }
-    let terminal = known_terminal(&ctx, Some(terminal), method)?.unwrap_or_default();
+    let terminal = known_terminal(&ctx, Some(terminal), method)
+        .await?
+        .unwrap_or_default();
     blocking(&ctx, move |store, _agents| {
         let change = OrchestrationChange::UseRun {
             run_id: params.run,

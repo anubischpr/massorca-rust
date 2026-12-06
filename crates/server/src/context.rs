@@ -7,7 +7,6 @@ use massorca_core_agents::{Agents, Change};
 use massorca_core_extensions::Extensions;
 use massorca_core_git::Git;
 use massorca_core_store::Store;
-use massorca_core_terminal::TerminalManager;
 use massorca_core_vault::Vault;
 use massorca_core_workspace::Workspaces;
 use massorca_profile::Profile;
@@ -22,6 +21,7 @@ use crate::method::MethodRegistry;
 use crate::network::NetworkState;
 use crate::owner_avatar::AvatarTransport;
 use crate::permission::Principal;
+use crate::server_terminals::ServerTerminals;
 use crate::settings::SettingsRegistry;
 use crate::shutdown::ShutdownHandle;
 
@@ -50,8 +50,8 @@ pub struct AppState {
     pub vault: Arc<Vault>,
     /// Fetches a GitHub owner's avatar for a project icon (decision 0182): HTTP, or a fake in tests.
     pub avatar: Arc<dyn AvatarTransport>,
-    /// The service's terminals (decision 0033); they end with the service.
-    pub terminals: TerminalManager,
+    /// The service's terminals (`HostProxy` over `terminal-host/1` or `Embedded` for tests; decision 0240).
+    pub terminals: ServerTerminals,
     /// Agent sessions and their runs (decision 0051).
     pub agents: Agents,
     /// Installed extensions of the profile (decision 0062). Other features register remove guards and cleanups here.
