@@ -1,2 +1,3 @@
 files/1
 file-search/1
+files-recorded/1
