@@ -656,7 +656,14 @@ impl ShellModel {
     pub fn open_palette(&mut self, mode: PaletteMode) {
         let items = match mode {
             PaletteMode::Commands => {
-                let all = palette_items(&self.snapshot);
+                let mut all = palette_items(&self.snapshot);
+                if self.current_workspace().is_none() {
+                    for item in &mut all {
+                        if item.action == PaletteAction::Command(Command::ImportHistory) {
+                            item.disabled_reason = Some("Open a workspace first".to_owned());
+                        }
+                    }
+                }
                 let mut items = self.recent.rows(&all);
                 items.extend(all);
                 items
@@ -673,6 +680,12 @@ impl ShellModel {
     pub fn set_palette_query(&mut self, query: &str) {
         if let Some(palette) = &mut self.palette {
             palette.set_query(query);
+        }
+    }
+
+    pub fn disable_command_in_palette(&mut self, command: Command, reason: &str) {
+        if let Some(palette) = &mut self.palette {
+            palette.disable_command(command, reason);
         }
     }
 
@@ -711,7 +724,7 @@ impl ShellModel {
     /// the window layer, so it does nothing here.
     pub fn run_command(&mut self, command: Command) {
         match command {
-            Command::ToggleTheme => {}
+            Command::ToggleTheme | Command::ImportHistory => {}
             Command::Open(page) => self.open_page(page),
             Command::Toggle(region) => self.toggle_region(region),
         }
