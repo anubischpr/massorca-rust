@@ -924,6 +924,7 @@ mod tests {
                         effort: None,
                         fast: None,
                         account: None,
+                        trust_vendor_home: None,
                     },
                     SecretGrant::Withhold("test"),
                 )

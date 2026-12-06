@@ -616,6 +616,10 @@ pub struct AgentStartParams {
     /// `agent.account_not_found`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// Whether this start may write folder trust into the user's real vendor home when no MassOrca account home
+    /// is used (decision 0248); `None` follows the `agents.trust_vendor_homes` setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_vendor_home: Option<bool>,
 }
 
 /// Params of `agent.list`.
@@ -1043,6 +1047,7 @@ impl std::fmt::Debug for AgentStartParams {
             .field("model", &self.model)
             .field("effort", &self.effort)
             .field("fast", &self.fast)
+            .field("trust_vendor_home", &self.trust_vendor_home)
             .finish()
     }
 }

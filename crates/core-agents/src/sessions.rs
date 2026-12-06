@@ -3868,6 +3868,7 @@ pub(crate) mod tests {
             model: None,
             effort: None,
             fast: None,
+            trust_vendor_home: None,
         }
     }
 

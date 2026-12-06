@@ -259,6 +259,7 @@ impl Agents {
                 model: params.model,
                 effort: params.effort,
                 fast: params.fast,
+                trust_vendor_home: None,
             },
             Some(&parent),
             grant,
@@ -1369,6 +1370,7 @@ then report"
                     model: None,
                     effort: None,
                     fast: None,
+                    trust_vendor_home: None,
                 },
                 SecretGrant::Provide,
             )
@@ -1457,6 +1459,7 @@ then report"
                     model: None,
                     effort: None,
                     fast: None,
+                    trust_vendor_home: None,
                 },
                 SecretGrant::Provide,
             )
