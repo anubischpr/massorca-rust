@@ -17,7 +17,10 @@ const CONFIRM_QUESTION: &str =
 
 /// Asks ssh's prompts on this process's terminal. It refuses when stdin is not a terminal, since nothing can be asked.
 #[derive(Debug)]
-pub struct TerminalPrompts;
+pub struct TerminalPrompts {
+    /// The ssh destination the run targets, named before each prompt.
+    pub host: String,
+}
 
 impl PromptAnswerer for TerminalPrompts {
     fn answer(
@@ -31,7 +34,12 @@ impl PromptAnswerer for TerminalPrompts {
         if !io::stdin().is_terminal() {
             return Err(AnswerError::NoTerminal);
         }
-        writeln!(io::stderr(), "{}", escape_for_display(&prompt.text)).map_err(failed)?;
+        writeln!(
+            io::stderr(),
+            "{}",
+            labelled_prompt(&self.host, &prompt.text)
+        )
+        .map_err(failed)?;
         let cancelled = || cancel.is_cancelled();
         match prompt_line(question, echo, Some(&cancelled)) {
             Ok(typed) => Ok(Zeroizing::new(typed)),
@@ -43,8 +51,21 @@ impl PromptAnswerer for TerminalPrompts {
 
     /// The notice as ssh gave it, escaped, on one line; nothing is read, so the terminal is not held.
     fn notify(&self, prompt: &Prompt) {
-        let _ = writeln!(io::stderr(), "{}", escape_for_display(&prompt.text));
+        let _ = writeln!(
+            io::stderr(),
+            "{}",
+            labelled_prompt(&self.host, &prompt.text)
+        );
     }
+}
+
+/// ssh's prompt text under the host it is for, both escaped: `[host] text`.
+fn labelled_prompt(host: &str, text: &str) -> String {
+    format!(
+        "[{}] {}",
+        escape_for_display(host),
+        escape_for_display(text)
+    )
 }
 
 /// How a prompt of `kind` is asked: whether what is typed is shown, and the line that asks. A notice is never asked.
@@ -84,9 +105,21 @@ mod tests {
         assert_eq!(how_to_ask(PromptKind::Notice), None);
         let notice = Prompt::new("Confirm user presence for key ED25519-SK", Some("none"));
         let cancel = AnswerCancel::new(std::time::Duration::from_secs(60));
+        let prompts = TerminalPrompts {
+            host: "deploy@vps.example".to_owned(),
+        };
+        assert_eq!(prompts.answer(&notice, &cancel), Err(AnswerError::Declined));
+    }
+
+    #[test]
+    fn a_prompt_is_labelled_with_its_host_and_both_parts_are_escaped() {
         assert_eq!(
-            TerminalPrompts.answer(&notice, &cancel),
-            Err(AnswerError::Declined)
+            labelled_prompt("deploy@vps.example", "deploy@vps.example's password: "),
+            "[deploy@vps.example] deploy@vps.example's password: "
+        );
+        assert_eq!(
+            labelled_prompt("vps\u{1b}[2J", "first\nsecond"),
+            "[vps\\u{1b}[2J] first\\u{a}second"
         );
     }
 }

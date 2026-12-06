@@ -64,6 +64,8 @@ struct Shared {
     /// Held by the thread reading the user's answer, so a reader that outlived its prompt finishes before the next
     /// prompt is asked, and a late line never answers a later prompt.
     reader: Arc<Mutex<()>>,
+    /// The wait of the prompt being asked now, if any: dropping the broker cancels it, so the terminal is given back.
+    in_flight: Mutex<Option<AnswerCancel>>,
 }
 
 /// The outcome of one request, before it is written: an answer, zeroed once written, a notice to show once the
@@ -90,6 +92,7 @@ impl PromptBroker {
             answerer: Arc::clone(&setup.answerer),
             answer_wait,
             reader: Arc::new(Mutex::new(())),
+            in_flight: Mutex::new(None),
         });
         let worker = Arc::clone(&shared);
         let spawned = thread::Builder::new()
@@ -123,6 +126,12 @@ impl Drop for PromptBroker {
         if let Ok(mut nonce) = self.shared.nonce.lock() {
             // Replacing the value drops the old one, which zeroes it.
             *nonce = None;
+        }
+        // A prompt still waiting for the user ends now, so its terminal prompt goes away with the run.
+        if let Ok(in_flight) = self.shared.in_flight.lock()
+            && let Some(cancel) = in_flight.as_ref()
+        {
+            cancel.cancel();
         }
         ssh_endpoint::poke(&self.wiring.endpoint);
         ssh_endpoint::remove(&self.wiring.endpoint);
@@ -228,7 +237,18 @@ fn ask(shared: &Shared, prompt: Prompt) -> Result<Zeroizing<String>, AnswerError
     let reader = Arc::clone(&shared.reader);
     let cancel = AnswerCancel::new(shared.answer_wait);
     let reader_cancel = cancel.clone();
-    thread::Builder::new()
+    {
+        let mut in_flight = shared
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Checked under the lock Drop takes: a prompt started as the run ends is cancelled, never left waiting.
+        if shared.stop.load(Ordering::SeqCst) {
+            return Err(AnswerError::Failed("the ssh run has ended".to_owned()));
+        }
+        *in_flight = Some(cancel.clone());
+    }
+    let spawned = thread::Builder::new()
         .name("massorca-askpass-prompt".to_owned())
         .spawn(move || {
             let _turn = reader.lock().unwrap_or_else(PoisonError::into_inner);
@@ -238,16 +258,25 @@ fn ask(shared: &Shared, prompt: Prompt) -> Result<Zeroizing<String>, AnswerError
                 answerer.answer(&prompt, &reader_cancel)
             };
             let _ = sender.send(answer);
-        })
-        .map_err(|error| AnswerError::Failed(format!("the prompt could not be shown: {error}")))?;
-    match receiver.recv_timeout(shared.answer_wait) {
-        Ok(answer) => answer,
-        Err(_) => {
-            cancel.cancel();
-            let _ = receiver.recv_timeout(CANCEL_GRACE);
-            Err(AnswerError::TimedOut)
-        }
-    }
+        });
+    let answer = match spawned {
+        Err(error) => Err(AnswerError::Failed(format!(
+            "the prompt could not be shown: {error}"
+        ))),
+        Ok(_) => match receiver.recv_timeout(shared.answer_wait) {
+            Ok(answer) => answer,
+            Err(_) => {
+                cancel.cancel();
+                let _ = receiver.recv_timeout(CANCEL_GRACE);
+                Err(AnswerError::TimedOut)
+            }
+        },
+    };
+    *shared
+        .in_flight
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    answer
 }
 
 /// Writes the reply as one JSON line, then closes the exchange.
@@ -566,6 +595,69 @@ mod tests {
                 "second asked"
             ],
             "the cancelled reader finished before the next prompt was asked"
+        );
+    }
+
+    /// Waits for the user until its prompt is cancelled, then reports that it returned.
+    struct WaitsForCancel {
+        asked: Mutex<mpsc::Sender<()>>,
+        returned: Mutex<mpsc::Sender<()>>,
+    }
+
+    impl PromptAnswerer for WaitsForCancel {
+        fn answer(
+            &self,
+            _prompt: &Prompt,
+            cancel: &AnswerCancel,
+        ) -> Result<Zeroizing<String>, AnswerError> {
+            let _ = self.asked.lock().expect("the record").send(());
+            while !cancel.is_cancelled() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = self.returned.lock().expect("the record").send(());
+            Err(AnswerError::Declined)
+        }
+
+        fn notify(&self, _prompt: &Prompt) {}
+    }
+
+    #[test]
+    fn dropping_the_broker_cancels_a_prompt_still_waiting_for_the_user() {
+        let (asked_tx, asked_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::channel();
+        let answerer = Arc::new(WaitsForCancel {
+            asked: Mutex::new(asked_tx),
+            returned: Mutex::new(returned_tx),
+        });
+        let broker = PromptBroker::start_with_wait(
+            &setup(Arc::clone(&answerer) as Arc<dyn PromptAnswerer>),
+            Duration::from_secs(60),
+        )
+        .expect("a broker");
+        let endpoint = broker.wiring().endpoint.clone();
+        let nonce = broker.wiring().nonce.as_str().to_owned();
+        let (client_tx, client_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let refused = matches!(
+                ssh_askpass::answer(&endpoint, &nonce, PASSWORD, None),
+                Err(AskpassError::Refused(_))
+            );
+            let _ = client_tx.send(refused);
+        });
+        asked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the prompt is shown");
+        let started = Instant::now();
+        drop(broker);
+        returned_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the waiting prompt observes the cancel and returns");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(
+            client_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the helper is answered"),
+            "the helper is refused once the run has ended"
         );
     }
 

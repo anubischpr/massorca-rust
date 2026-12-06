@@ -2,6 +2,7 @@
 //! prompt broker of its run. The helper answers one prompt over the run's owner-only endpoint and prints only the
 //! answer for ssh; it never logs the prompt, the nonce or the answer.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
@@ -87,12 +88,20 @@ struct ReplyIn {
 }
 
 /// What the broker gave back for one prompt.
-#[derive(Debug)]
 pub enum Reply {
     /// The answer for ssh, zeroed when dropped.
     Answer(Zeroizing<String>),
     /// A notice was shown; there is nothing to print.
     Shown,
+}
+
+impl fmt::Debug for Reply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Answer(_) => f.write_str("Reply::Answer(<redacted>)"),
+            Self::Shown => f.write_str("Reply::Shown"),
+        }
+    }
 }
 
 /// Asks the broker at `endpoint` to answer `prompt`, of ssh's `prompt_type`, for the run that `nonce` names. The answer
@@ -175,6 +184,15 @@ mod tests {
             read_reply_line(&mut long.as_slice()),
             Err(AskpassError::BadReply)
         ));
+    }
+
+    #[test]
+    fn a_reply_debug_shows_its_kind_and_never_the_answer() {
+        let reply = Reply::Answer(Zeroizing::new("hunter2-secret".to_owned()));
+        let shown = format!("{reply:?}");
+        assert!(shown.contains("Answer"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert_eq!(format!("{:?}", Reply::Shown), "Reply::Shown");
     }
 
     #[test]

@@ -187,7 +187,7 @@ fn ssh_mode(args: &HostAddSshArgs) -> SshMode {
 /// The prompt setup of `host add-ssh --interactive` (decisions 0137 and 0139). OpenSSH's version is read before any
 /// install step runs: a version that cannot read SSH_ASKPASS_REQUIRE, or one that cannot be read, is refused with
 /// nothing changed on the host.
-fn interactive_prompts() -> Result<PromptSetup, CliError> {
+fn interactive_prompts(target: &str) -> Result<PromptSetup, CliError> {
     let program = find_system_ssh()?;
     let report = probe(&program)?;
     match report.brokering {
@@ -207,7 +207,9 @@ fn interactive_prompts() -> Result<PromptSetup, CliError> {
     }
     Ok(PromptSetup {
         helper: std::env::current_exe()?,
-        answerer: Arc::new(TerminalPrompts),
+        answerer: Arc::new(TerminalPrompts {
+            host: target.to_owned(),
+        }),
     })
 }
 
@@ -226,7 +228,7 @@ async fn run_bootstrap(
 ) -> Result<BootstrapReport, CliError> {
     tokio::task::spawn_blocking(move || {
         let prompts = if interactive {
-            Some(interactive_prompts()?)
+            Some(interactive_prompts(&target)?)
         } else {
             None
         };
