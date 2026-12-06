@@ -3,10 +3,14 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::methods::agents::AgentSession;
+
 /// Params: [`HistoryListParams`]. Result: [`HistoryList`].
 pub const LIST: &str = "history.list";
 /// Params: [`HistoryShowParams`]. Result: [`HistoryShow`].
 pub const SHOW: &str = "history.show";
+/// Params: [`HistoryImportParams`]. Result: [`HistoryImportResult`].
+pub const IMPORT: &str = "history.import";
 
 /// Selects the conversations of one agent kind, such as `claude`; every kind with a reader when absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,4 +99,30 @@ pub enum Role {
     /// A role this client does not know.
     #[serde(other)]
     Unknown,
+}
+
+/// Params of `history.import`: import a discovered conversation into a MassOrca workspace (decision 0246).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryImportParams {
+    /// `<kind>/<home>/<session>`, as `history.list` returns it.
+    pub id: String,
+    /// Target workspace selector (id, name or path).
+    pub workspace: String,
+    /// Optional title override for the imported session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Result of `history.import` (decision 0246).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryImportResult {
+    /// The imported (or already existing, when `already_imported` is true) MassOrca session.
+    pub session: AgentSession,
+    /// True when `(workspace_id, imported_from)` already existed and was returned without duplicating.
+    #[serde(default)]
+    pub already_imported: bool,
+    /// Number of conversation turns copied into MassOrca's journal during this call.
+    pub imported_messages: u64,
+    /// False when a read bound stopped the log scan before the end of the file.
+    pub complete: bool,
 }

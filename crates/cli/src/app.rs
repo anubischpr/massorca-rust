@@ -195,6 +195,9 @@ fn dispatch(cli: Cli, output: Output) -> Result<(), CliError> {
                 HistoryCommand::Show(args) => {
                     block_on(history::show(&target, autostart, args, output))
                 }
+                HistoryCommand::Import(args) => {
+                    block_on(history::import(&target, autostart, args, output))
+                }
             }
         }
         Commands::AgentContext => {

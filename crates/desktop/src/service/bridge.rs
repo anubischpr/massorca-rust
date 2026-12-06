@@ -63,6 +63,7 @@ use super::chat::{self, ChatCommand, ChatMirrors, ChatWatches};
 use super::connection::{Backoff, ConnectionState, after_failed_attempt, after_loss, backoff};
 use super::extensions::{self, ExtensionCommand};
 use super::git::{self, Freshness, Watches};
+use super::history::{self, HistoryCommand};
 use super::model_listings::{self, ModelListingCommand};
 use massorca_core_remote::bootstrap::RemoteMachine;
 
@@ -187,6 +188,8 @@ pub(crate) enum Command {
     Automation(AutomationCommand),
     /// A calendar call (decision 0124), answered on its oneshot.
     Calendar(CalendarCommand),
+    /// A local conversation history call (`history/1`, `history-import/1`), answered on its oneshot.
+    History(HistoryCommand),
     /// A paired host's Marketplace lists, read on the host's live connection; answered as a store update.
     HostRead {
         host: String,
@@ -1174,6 +1177,12 @@ impl Link {
         self.emit(StoreUpdate::ProjectInitGitOffered(client.has_capability(
             massorca_protocol::capabilities::PROJECT_INIT_GIT,
         )));
+        self.emit(StoreUpdate::HistoryOffered(
+            client.has_capability(massorca_protocol::capabilities::HISTORY),
+        ));
+        self.emit(StoreUpdate::HistoryImportOffered(
+            client.has_capability(massorca_protocol::capabilities::HISTORY_IMPORT),
+        ));
         self.emit(StoreUpdate::UsageOffered(
             client.has_capability(massorca_protocol::capabilities::USAGE),
         ));
@@ -1320,6 +1329,9 @@ impl Link {
                             }
                             Some(Command::Calendar(command)) => {
                                 calendar::spawn_call(client, command);
+                            }
+                            Some(Command::History(command)) => {
+                                history::spawn_call(client, command, &self.updates);
                             }
                             Some(Command::HostedServices { command, .. }) => {
                                 hosted_services::spawn_local(client, command);
@@ -1892,6 +1904,7 @@ fn spawn_call(
         | Command::Routine(_)
         | Command::Automation(_)
         | Command::Calendar(_)
+        | Command::History(_)
         | Command::Secret(_)
         | Command::HostedServices { .. }
         | Command::Account(_)
@@ -1968,6 +1981,7 @@ fn refuse_while_down(command: Command) {
         Command::Extension(command) => extensions::refuse_while_down(command, refusal),
         Command::Automation(command) => automations::refuse(command, refusal),
         Command::Calendar(command) => calendar::refuse(command, refusal),
+        Command::History(command) => history::refuse(command, refusal),
         Command::HostExtension { command, .. } => extensions::refuse_while_down(command, refusal),
         Command::HostRead { .. } => {}
         Command::HostAgentStop { reply, .. } => {

@@ -18,6 +18,7 @@ use super::common::{connect, profile, remote_code, start_with_discovery, stop, t
 const ACCOUNT: &str = "0195c0de-0000-7000-8000-0000000000d1";
 const CLAUDE_SESSION: &str = "0195c0de-0000-7000-8000-0000000000d2";
 const ACCOUNT_SESSION: &str = "0195c0de-0000-7000-8000-0000000000d4";
+const AGY_CONVERSATION: &str = "0195c0de-0000-7000-8000-0000000000d5";
 const ROLLOUT: &str = "rollout-2026-11-27T10-00-00-0195c0de-0000-7000-8000-0000000000d3";
 
 fn discovery(user_home: &Path) -> DiscoveryOptions {
@@ -84,6 +85,15 @@ fn write_fixtures(user_home: &Path, profile_dir: &Path) {
                   "message": { "role": "user", "content": "Summarize the logs" } }),
         ],
     );
+    write_lines(
+        &user_home.join(".gemini/antigravity-cli/history.jsonl"),
+        &[json!({
+            "conversationId": AGY_CONVERSATION,
+            "workspace": "/work/agy",
+            "timestamp": 1_764_244_800_000_i64,
+            "display": "Inspect build cache"
+        })],
+    );
 }
 
 #[tokio::test]
@@ -110,6 +120,7 @@ async fn history_lists_the_user_folders_and_the_account_folders_without_setup() 
     assert_eq!(
         ids,
         [
+            format!("antigravity/default/{AGY_CONVERSATION}"),
             format!("claude/{ACCOUNT}/{ACCOUNT_SESSION}"),
             format!("claude/default/{CLAUDE_SESSION}"),
             format!("codex/default/{ROLLOUT}"),
@@ -135,6 +146,19 @@ async fn history_lists_the_user_folders_and_the_account_folders_without_setup() 
         codex.conversations[0].title.as_deref(),
         Some("Fix the retry loop")
     );
+
+    let agy = client
+        .history_list(&HistoryListParams {
+            kind: Some("antigravity".to_owned()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(agy.conversations.len(), 1);
+    assert_eq!(
+        agy.conversations[0].title.as_deref(),
+        Some("Inspect build cache")
+    );
+    assert_eq!(agy.conversations[0].project.as_deref(), Some("/work/agy"));
 
     let shown = client
         .history_show(&HistoryShowParams {

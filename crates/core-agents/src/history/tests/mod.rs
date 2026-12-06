@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use super::HistoryHome;
 
+mod antigravity;
 mod bounds;
 mod claude;
 mod codex;

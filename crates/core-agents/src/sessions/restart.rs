@@ -14,8 +14,8 @@ use crate::run_notes;
 /// The note a run carries once the service started it again.
 pub(crate) const RESUMED_AFTER_RESTART: &str = "Resumed automatically after the service restarted.";
 
-/// Why the automatic resume gets no vault variables: no caller is there to grant them, as for an automation run.
-const WITHHELD_AFTER_RESTART: &str = "an automatic resume after a restart gets no vault variables";
+/// Why an automatic resume gets no vault variables when the session was not created by a host-admin caller.
+const WITHHELD_AFTER_RESTART: &str = "this session was not created by a host-admin caller, so its automatic resume gets no vault variables";
 
 impl Agents {
     /// The sessions a starting service resumes (decision 0054, amended), oldest first: the last run of each ended with
@@ -45,17 +45,294 @@ impl Agents {
     }
 
     /// Starts one of those sessions again, through the resume `agent resume` uses with no permission mode asked: the mode
-    /// the run had unless it was a bypass, else the kind's default (decision 0083). The run's notes say so. One attempt:
-    /// a refusal, or a run that fails, leaves the session exited with its reason.
+    /// the run had unless it was a bypass, else the kind's default (decision 0083). Grants vault variables when the session
+    /// was created by a host-admin caller (decision 0054, amended; decision 0071). The run's notes say it was resumed
+    /// after the restart. One attempt: a refusal, or a run that fails, leaves the session exited with its reason.
     ///
     /// # Errors
-    /// The resume is refused, as `agent resume` would refuse it.
+    /// The resume is refused, as `agent resume` would refuse it, or `agent.secrets_unavailable` when a host-admin session's
+    /// vault cannot be read.
     pub fn resume_after_restart(&self, id: &str) -> Result<AgentSession, AgentError> {
-        let session = self.resume(id, None, SecretGrant::Withhold(WITHHELD_AFTER_RESTART))?;
+        let starts_as_admin = self
+            .store()
+            .agent_session_starts_as_admin(id)?
+            .unwrap_or(false);
+        let grant = if starts_as_admin {
+            SecretGrant::Provide
+        } else {
+            SecretGrant::Withhold(WITHHELD_AFTER_RESTART)
+        };
+        let session = self.resume(id, None, grant)?;
         run_notes::append(
             &paths::run_dir(self.profile_dir(), id),
             RESUMED_AFTER_RESTART,
         );
         Ok(session)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use massorca_core_git::Git;
+    use massorca_core_store::{
+        ProjectKind, ProjectRow, Store, WorkspaceKind, WorkspaceRow, WorkspaceState, new_id, now_ms,
+    };
+    use massorca_core_terminal::shell::EnvSnapshot;
+    use massorca_core_terminal::{ManagerConfig, TerminalManager};
+    use massorca_core_workspace::Workspaces;
+    use massorca_protocol::codes;
+    use massorca_protocol::methods::agents::{AgentDelegateParams, AgentStartParams};
+    use serde_json::json;
+    use zeroize::Zeroizing;
+
+    use super::*;
+    use crate::packages::BuiltInPackages;
+    use crate::provided_env::{EnvProvider, ProvidedEnv, ProviderError};
+    use crate::resolve::{SearchEnv, VendorSearch};
+    use crate::sessions::AgentsConfig;
+
+    type VaultState = Arc<Mutex<Result<Vec<(String, String)>, String>>>;
+
+    fn write_probe_program(dir: &Path, log_path: &Path) -> PathBuf {
+        let log = log_path.to_string_lossy();
+        #[cfg(windows)]
+        let (name, body) = (
+            "probe-agent.cmd",
+            format!(
+                "@echo off\r\nif defined DEMO_TOKEN (\r\n  echo %* DEMO_TOKEN=set>> \"{log}\"\r\n) else (\r\n  echo %* DEMO_TOKEN=unset>> \"{log}\"\r\n)\r\nping -n 30 127.0.0.1 >nul\r\n"
+            ),
+        );
+        #[cfg(not(windows))]
+        let (name, body) = (
+            "probe-agent.sh",
+            format!(
+                "#!/bin/sh\nif [ -n \"${{DEMO_TOKEN:-}}\" ]; then\n  echo \"$* DEMO_TOKEN=set\" >> \"{log}\"\nelse\n  echo \"$* DEMO_TOKEN=unset\" >> \"{log}\"\nfi\nsleep 30\n"
+            ),
+        );
+        let script = dir.join(name);
+        fs::write(&script, body).unwrap();
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+        }
+        script
+    }
+
+    fn setup(
+        vault: VaultState,
+        provider_calls: Arc<Mutex<usize>>,
+    ) -> (Agents, TerminalManager, String, PathBuf, tempfile::TempDir) {
+        let profile = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let ws_dir = profile.path().join("work");
+        fs::create_dir_all(&ws_dir).unwrap();
+        let ws_path = ws_dir.to_string_lossy().into_owned();
+        let project_id = new_id();
+        store
+            .insert_project(&ProjectRow {
+                id: project_id.clone(),
+                kind: ProjectKind::Folder,
+                path: ws_path.clone(),
+                path_key: ws_path.clone(),
+                name: "app".to_owned(),
+                workspaces_root: profile
+                    .path()
+                    .join("workspaces")
+                    .to_string_lossy()
+                    .into_owned(),
+                added_at: now_ms(),
+                base_ref: None,
+                icon: None,
+            })
+            .unwrap();
+        let workspace_id = new_id();
+        store
+            .insert_workspace(&WorkspaceRow {
+                in_place: false,
+                id: workspace_id.clone(),
+                project_id,
+                kind: WorkspaceKind::Folder,
+                name: "main".to_owned(),
+                path: ws_path.clone(),
+                path_key: ws_path,
+                branch: None,
+                base_ref: None,
+                created_branch: false,
+                state: WorkspaceState::Ready,
+                request_id: None,
+                created_at: now_ms(),
+                comment: None,
+                name_generated: false,
+            })
+            .unwrap();
+
+        let log_path = profile.path().join("probe.log");
+        let program = write_probe_program(profile.path(), &log_path);
+        let kinds_dir = profile.path().join("agents").join("kinds");
+        fs::create_dir_all(&kinds_dir).unwrap();
+        let kind = json!({
+            "id": "fake",
+            "name": "Fake",
+            "program": [program.to_string_lossy()],
+            "prompt": { "mode": "argv" },
+            "session_ref": { "assign": ["--session-id", "{ref}"], "learn": "session_id" },
+            "resume": ["--resume", "{ref}"]
+        });
+        fs::write(kinds_dir.join("fake.json"), kind.to_string()).unwrap();
+
+        let env_provider = EnvProvider::new(move |_| {
+            *provider_calls.lock().unwrap() += 1;
+            match &*vault.lock().unwrap() {
+                Ok(vars) => Ok(ProvidedEnv::new(
+                    vars.iter()
+                        .map(|(k, v)| (k.clone(), Zeroizing::new(v.clone())))
+                        .collect(),
+                )),
+                Err(message) => Err(ProviderError(message.clone())),
+            }
+        });
+
+        let terminals = TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test"));
+        let agents = Agents::new(AgentsConfig {
+            store: store.clone(),
+            terminals: terminals.clone(),
+            workspaces: Arc::new(Workspaces::new(
+                store,
+                Git::with_binary("git"),
+                profile.path().join("workspaces"),
+            )),
+            profile_dir: profile.path().to_path_buf(),
+            massorca_bin: PathBuf::from("massorca"),
+            conversations_default: profile.path().join("conversations"),
+            env_provider: Some(env_provider),
+            kind_packages: Arc::new(BuiltInPackages),
+            vendor_env: None,
+            vendor_search: VendorSearch::fixed(SearchEnv::current()),
+            kind_settings: Some(crate::KindSettingsStore::in_memory()),
+        });
+        (agents, terminals, workspace_id, log_path, profile)
+    }
+
+    fn wait_for_log_line(log_path: &Path, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(log_path)
+                && text.lines().any(|line| line.contains(needle))
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("timed out waiting for `{needle}` in probe log");
+    }
+
+    #[test]
+    fn host_admin_session_receives_vault_env_on_auto_resume_while_non_admin_and_delegated_do_not() {
+        let vault: VaultState = Arc::new(Mutex::new(Ok(vec![(
+            "DEMO_TOKEN".to_owned(),
+            "placeholder-secret-1".to_owned(),
+        )])));
+        let calls = Arc::new(Mutex::new(0_usize));
+        let (agents, terminals, workspace, log_path, _profile) =
+            setup(vault.clone(), calls.clone());
+        let start_params: AgentStartParams = serde_json::from_value(json!({
+            "workspace": workspace,
+            "kind": "fake",
+            "read_only": true
+        }))
+        .unwrap();
+
+        let admin = agents
+            .start(start_params.clone(), SecretGrant::Provide)
+            .unwrap();
+        let admin_ref = admin.agent_ref.clone().expect("admin ref");
+        wait_for_log_line(
+            &log_path,
+            &format!("--session-id {admin_ref} DEMO_TOKEN=set"),
+        );
+        assert!(admin.holds_secrets && admin.secrets_withheld.is_none());
+
+        let non_admin = agents
+            .start(start_params, SecretGrant::Withhold("standard device"))
+            .unwrap();
+        let non_admin_ref = non_admin.agent_ref.clone().expect("non_admin ref");
+        wait_for_log_line(
+            &log_path,
+            &format!("--session-id {non_admin_ref} DEMO_TOKEN=unset"),
+        );
+        assert!(!non_admin.holds_secrets && non_admin.secrets_withheld.is_some());
+
+        let delegate_params: AgentDelegateParams = serde_json::from_value(json!({
+            "parent": admin.id,
+            "prompt": "child",
+            "read_only": true
+        }))
+        .unwrap();
+        let delegated = agents
+            .delegate(delegate_params, SecretGrant::Withhold("agent run"))
+            .unwrap()
+            .session;
+        let delegated_ref = delegated.agent_ref.clone().expect("delegated ref");
+        wait_for_log_line(
+            &log_path,
+            &format!("--session-id {delegated_ref} child DEMO_TOKEN=unset"),
+        );
+        assert!(delegated.holds_secrets, "inherits sticky mark from parent");
+
+        terminals.shutdown();
+        assert_eq!(agents.mark_stale_on_startup().unwrap(), 3);
+        assert_eq!(agents.sessions_to_resume_after_restart().unwrap().len(), 3);
+
+        // Lock the vault: only HostAdmin fails with agent.secrets_unavailable; others resume without vault access.
+        *vault.lock().unwrap() = Err("vault is locked".to_owned());
+        let before_calls = *calls.lock().unwrap();
+        assert_eq!(
+            agents.resume_after_restart(&admin.id).unwrap_err().code,
+            codes::AGENT_SECRETS_UNAVAILABLE
+        );
+        let after_admin_attempt = *calls.lock().unwrap();
+        assert_eq!(after_admin_attempt, before_calls + 1);
+
+        let resumed_non_admin = agents.resume_after_restart(&non_admin.id).unwrap();
+        wait_for_log_line(
+            &log_path,
+            &format!("--resume {non_admin_ref} DEMO_TOKEN=unset"),
+        );
+        assert!(!resumed_non_admin.holds_secrets && resumed_non_admin.secrets_withheld.is_some());
+        assert_eq!(*calls.lock().unwrap(), after_admin_attempt);
+
+        let resumed_delegated = agents.resume_after_restart(&delegated.id).unwrap();
+        wait_for_log_line(
+            &log_path,
+            &format!("--resume {delegated_ref} DEMO_TOKEN=unset"),
+        );
+        assert!(resumed_delegated.holds_secrets && resumed_delegated.secrets_withheld.is_some());
+        assert_eq!(*calls.lock().unwrap(), after_admin_attempt);
+
+        // Unlock the vault: HostAdmin resumes and receives vault env vars.
+        *vault.lock().unwrap() = Ok(vec![(
+            "DEMO_TOKEN".to_owned(),
+            "placeholder-secret-1".to_owned(),
+        )]);
+        let resumed_admin = agents.resume_after_restart(&admin.id).unwrap();
+        wait_for_log_line(&log_path, &format!("--resume {admin_ref} DEMO_TOKEN=set"));
+        assert!(resumed_admin.holds_secrets && resumed_admin.secrets_withheld.is_none());
+        let shown = agents.show(&admin.id).unwrap();
+        assert!(
+            shown.notes.iter().any(|note| note == RESUMED_AFTER_RESTART),
+            "{:?}",
+            shown.notes
+        );
+
+        terminals.shutdown();
     }
 }

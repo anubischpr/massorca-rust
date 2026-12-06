@@ -55,6 +55,7 @@ pub(super) async fn start(
         effort: agent.effort,
         fast: agent.fast,
         account: agent.account,
+        trust_vendor_home: None,
     };
     let grant = secret_grant(ctx);
     let started = on_agents(ctx, move |agents| {

@@ -243,6 +243,7 @@ pub fn start_params(
         model: options.model,
         fast: options.fast,
         effort: options.effort,
+        trust_vendor_home: None,
     }
 }
 

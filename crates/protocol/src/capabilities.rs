@@ -165,6 +165,8 @@ pub const USAGE: &str = "usage/1";
 /// Local conversation history of Claude Code and Codex, read from their session logs (`history.list`, `history.show`,
 /// decision 0157).
 pub const HISTORY: &str = "history/1";
+/// Importing a local Claude Code or Codex conversation into a workspace (`history.import`, decision 0246).
+pub const HISTORY_IMPORT: &str = "history-import/1";
 /// The run log of a package (`extensions.log`).
 pub const EXTENSIONS_LOG: &str = "extensions-log/1";
 /// Skill discovery (`skills.discover`, SKL-01): the skills agent tools and registered folders keep on this host.
