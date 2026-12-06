@@ -1,6 +1,7 @@
-//! `history.list` and `history.show` (capability `history/1`, decision 0157): the Claude Code and Codex conversations this host
-//! kept, read from their session logs where the service runs. Read-only; a read never reaches a folder the service does not
-//! look in (the user's home, its credential homes and the accounts of the store).
+//! `history.list`, `history.show`, and `history.import` (capabilities `history/1`, `history-import/1`, decisions 0157, 0246):
+//! the Claude Code, Codex, and Antigravity conversations this host kept, read from their session logs where the service
+//! runs. Read-only; a read never reaches a folder the service does not look in (the user's home, its credential homes
+//! and the accounts of the store).
 
 pub(super) mod commands;
 
@@ -57,7 +58,7 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 
 async fn list(state: &AppState, params: HistoryListParams) -> Result<HistoryList, ErrorBody> {
     if let Some(kind) = &params.kind
-        && history::reader(kind).is_none()
+        && !history::supports_kind(kind)
     {
         return Err(ErrorBody::new(
             codes::REQUEST_INVALID_PARAMS,
@@ -120,10 +121,7 @@ async fn homes(state: &AppState, kind: Option<&str>) -> Result<Vec<HistoryHome>,
     let rows = store_blocking::run(state, |store| store.list_all_agent_accounts()).await?;
     let kinds: Vec<&str> = match kind {
         Some(kind) => vec![kind],
-        None => history::readers()
-            .iter()
-            .map(|reader| reader.kind())
-            .collect(),
+        None => history::supported_kinds().to_vec(),
     };
     let mut homes = Vec::new();
     for kind in kinds {

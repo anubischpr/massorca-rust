@@ -8,7 +8,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
     vec![
         command(
             "history.list",
-            "List the Claude Code and Codex conversations this host kept",
+            "List the Claude Code, Codex, and Antigravity conversations this host kept",
             "history.list",
             history_list_args(),
         ),
@@ -20,7 +20,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
         ),
         command(
             "history.import",
-            "Import a local Claude Code or Codex conversation into a workspace",
+            "Import a local Claude Code, Codex, or Antigravity conversation into a workspace",
             "history.import",
             history_import_args(),
         ),

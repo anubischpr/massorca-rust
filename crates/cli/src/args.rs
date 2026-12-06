@@ -211,11 +211,11 @@ pub enum Commands {
 /// `massorca history`: the conversations the local agents kept (decisions 0157, 0246).
 #[derive(Debug, Subcommand)]
 pub enum HistoryCommand {
-    /// Lists the Claude Code and Codex conversations this host kept, newest first.
+    /// Lists the Claude Code, Codex, and Antigravity conversations this host kept, newest first.
     List(HistoryListArgs),
     /// Shows one page of a conversation's messages, by the id `history list` prints.
     Show(HistoryShowArgs),
-    /// Imports a local Claude Code or Codex conversation into a MassOrca workspace.
+    /// Imports a local Claude Code, Codex, or Antigravity conversation into a MassOrca workspace.
     Import(HistoryImportArgs),
 }
 
