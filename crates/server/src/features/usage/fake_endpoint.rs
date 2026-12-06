@@ -65,6 +65,14 @@ pub(super) fn reply(status: &str, extra: &str, body: &[u8]) -> Vec<u8> {
 #[derive(Clone, Default)]
 pub(super) struct Captured(Arc<Mutex<Vec<u8>>>);
 
+/// Held by every test that sets a vendor origin override, or relies on there being none: the overrides are one map for the
+/// whole test binary, so two such tests at once would read each other's origin (or none). A test that also captures log
+/// lines takes [`log_capture_lock`] first.
+pub(super) fn origin_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Held by every test that captures log lines: tracing caches whether a call site is enabled for all threads, and two
 /// capture subscribers coming and going at once can leave a call site cached as disabled for one of them.
 ///
