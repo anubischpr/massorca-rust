@@ -181,15 +181,44 @@ pub fn fingerprint(
             }
         })
         .collect();
-    let document = json!([
-        "massorca.consent/2",
-        manifest.id,
-        manifest.version.to_string(),
-        sha256.to_ascii_lowercase(),
-        permissions,
-        installers,
-        lifecycle
-    ]);
+    let mut agent_hooks: Vec<Value> = manifest
+        .contributes
+        .agent_hooks
+        .iter()
+        .map(|hook| {
+            json!([
+                hook.id,
+                hook.event.wire(),
+                hook.matcher,
+                hook.command,
+                hook.args,
+                hook.setting_toggle,
+            ])
+        })
+        .collect();
+    agent_hooks.sort_by_key(Value::to_string);
+    let document = if agent_hooks.is_empty() {
+        json!([
+            "massorca.consent/2",
+            manifest.id,
+            manifest.version.to_string(),
+            sha256.to_ascii_lowercase(),
+            permissions,
+            installers,
+            lifecycle
+        ])
+    } else {
+        json!([
+            "massorca.consent/2",
+            manifest.id,
+            manifest.version.to_string(),
+            sha256.to_ascii_lowercase(),
+            permissions,
+            installers,
+            lifecycle,
+            agent_hooks
+        ])
+    };
     sha256_hex(document.to_string().as_bytes())
 }
 
