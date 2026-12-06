@@ -6,7 +6,10 @@
 use massorca_protocol::methods::history::Role;
 use serde_json::Value;
 
-use super::{Found, HistoryHome, Limits, MAX_MESSAGE_BYTES, cut, find, one_line, parse_id, reader};
+use super::{
+    Found, HistoryHome, Limits, MAX_MESSAGE_BYTES, antigravity, cut, find, non_empty_str, one_line,
+    parse_id, reader,
+};
 use crate::log_files::{ScanEnd, scan_within};
 
 /// One message turn read from a vendor log for import into MassOrca's chat journal.
@@ -29,6 +32,8 @@ pub struct ImportedConversation {
     pub started_at_ms: Option<i64>,
     pub updated_at_ms: Option<i64>,
     pub turns: Vec<ImportedTurn>,
+    /// True for reference-only imports (such as Antigravity) that keep no copied chat journal.
+    pub reference_only: bool,
     pub complete: bool,
 }
 
@@ -44,6 +49,9 @@ pub(crate) fn read_for_import_within(
     limits: Limits,
 ) -> Option<ImportedConversation> {
     let (kind, label, session) = parse_id(id)?;
+    if kind == antigravity::KIND {
+        return antigravity::read_for_import_within(homes, label, session, limits);
+    }
     let (found, _) = find(homes, Some(kind), limits.files);
     let log = found
         .into_iter()
@@ -102,6 +110,7 @@ pub(crate) fn read_for_import_within(
         started_at_ms,
         updated_at_ms,
         turns,
+        reference_only: false,
         complete: end == ScanEnd::Complete,
     })
 }
@@ -114,14 +123,6 @@ fn extract_ref(kind: &str, value: &Value) -> Option<String> {
         }
         _ => None,
     }
-}
-
-fn non_empty_str(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
 }
 
 fn fallback_ref(log: &Found) -> String {
@@ -278,5 +279,57 @@ mod tests {
             None
         );
         assert_eq!(read_for_import(&homes, "claude/default/missing"), None);
+    }
+
+    #[test]
+    fn reads_antigravity_reference_without_copying_turns_or_touching_file() {
+        let root = tempfile::tempdir().unwrap();
+        let agy_dir = root.path().join(".gemini").join("antigravity-cli");
+        let path = agy_dir.join("history.jsonl");
+        let bare_conv = "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e";
+        write_lines(
+            &path,
+            &[
+                json!({
+                    "conversationId": SESSION,
+                    "workspace": "/work/agy",
+                    "timestamp": 1_700_000_000_000_i64,
+                    "display": "Initial prompt"
+                }),
+                json!({
+                    "conversationId": SESSION,
+                    "workspace": "/work/agy",
+                    "timestamp": 1_700_000_050_000_i64,
+                    "display": "Follow up"
+                }),
+                json!({
+                    "conversationId": bare_conv,
+                    "workspace": "/work/bare",
+                    "timestamp": 1_700_000_060_000_i64
+                }),
+            ],
+        );
+        let before = fs::read(&path).unwrap();
+        let homes = [home("antigravity", "default", &agy_dir)];
+
+        let imported = read_for_import(&homes, &format!("antigravity/default/{SESSION}")).unwrap();
+        assert_eq!(imported.kind, "antigravity");
+        assert_eq!(imported.agent_ref, SESSION);
+        assert_eq!(imported.title.as_deref(), Some("Initial prompt"));
+        assert_eq!(imported.project.as_deref(), Some("/work/agy"));
+        assert_eq!(imported.started_at_ms, Some(1_700_000_000_000));
+        assert_eq!(imported.updated_at_ms, Some(1_700_000_050_000));
+        assert!(imported.turns.is_empty());
+        assert!(imported.reference_only);
+        assert!(imported.complete);
+
+        let bare = read_for_import(&homes, &format!("antigravity/default/{bare_conv}")).unwrap();
+        assert_eq!(bare.agent_ref, bare_conv);
+        assert_eq!(bare.title, None);
+        assert_eq!(bare.project.as_deref(), Some("/work/bare"));
+        assert!(bare.turns.is_empty());
+        assert!(bare.reference_only);
+
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 }

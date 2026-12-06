@@ -1,8 +1,9 @@
-//! Conversations Claude Code and Codex kept on this machine, read from their session logs (decision 0157).
+//! Conversations Claude Code, Codex, and Antigravity kept on this machine, read from their session logs (decisions 0157, 0246).
 //!
 //! Read-only: the logs are read, never written, and only messages, titles and times are kept. A reader is one agent
 //! kind's log format; a kind without one has no history.
 
+mod antigravity;
 mod claude;
 mod codex;
 mod import;
@@ -33,7 +34,7 @@ pub(crate) const MAX_LISTED_FILES: usize = 1_000;
 /// Bytes of log read per call; a listing counts every conversation's messages within it.
 pub(crate) const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 /// Longest session part of a conversation id.
-const MAX_SESSION_BYTES: usize = 255;
+pub(super) const MAX_SESSION_BYTES: usize = 255;
 
 /// One folder that may hold a kind's conversation logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,14 +61,21 @@ pub struct UsualHomes {
 impl UsualHomes {
     /// The vendor folder `kind` keeps its logs in, when it has one.
     pub fn for_kind(&self, kind: &str) -> Option<PathBuf> {
-        let (override_dir, folder) = match kind {
-            claude::KIND => (&self.claude_config_dir, ".claude"),
-            codex::KIND => (&self.codex_home, ".codex"),
-            _ => return None,
-        };
-        override_dir
-            .clone()
-            .or_else(|| self.user_home.as_ref().map(|home| home.join(folder)))
+        match kind {
+            claude::KIND => self
+                .claude_config_dir
+                .clone()
+                .or_else(|| self.user_home.as_ref().map(|home| home.join(".claude"))),
+            codex::KIND => self
+                .codex_home
+                .clone()
+                .or_else(|| self.user_home.as_ref().map(|home| home.join(".codex"))),
+            antigravity::KIND => self
+                .user_home
+                .as_ref()
+                .map(|home| home.join(".gemini").join("antigravity-cli")),
+            _ => None,
+        }
     }
 }
 
@@ -113,6 +121,16 @@ pub fn reader(kind: &str) -> Option<&'static dyn HistoryReader> {
         .iter()
         .copied()
         .find(|reader| reader.kind() == kind)
+}
+
+/// Every agent kind whose local history can be listed, shown, and imported.
+pub fn supported_kinds() -> &'static [&'static str] {
+    &[claude::KIND, codex::KIND, antigravity::KIND]
+}
+
+/// Whether `kind` has local conversation history support.
+pub fn supports_kind(kind: &str) -> bool {
+    supported_kinds().contains(&kind)
 }
 
 /// The folders that may hold `kind`'s conversation logs, in the order they are listed: the usual folder, the kind's
@@ -175,6 +193,7 @@ pub(crate) fn list_within(
     let (found, mut truncated) = find(homes, kind, limits.files);
     let mut budget = limits.bytes;
     let mut conversations = Vec::new();
+    let mut out_of_budget = false;
     for log in &found {
         let Some(reader) = reader(&log.kind) else {
             continue;
@@ -184,6 +203,7 @@ pub(crate) fn list_within(
             ScanEnd::Complete => {}
             ScanEnd::OutOfBudget => {
                 truncated = true;
+                out_of_budget = true;
                 break;
             }
             ScanEnd::Unavailable => continue,
@@ -192,8 +212,21 @@ pub(crate) fn list_within(
             conversations.push(conversation(log, &read.summary));
         }
     }
+    if !out_of_budget && kind.is_none_or(|wanted| wanted == antigravity::KIND) {
+        antigravity::list_into(
+            homes,
+            limits,
+            &mut budget,
+            &mut conversations,
+            &mut truncated,
+        );
+    }
     // Stable, so conversations with the same last update keep the order of their files.
     conversations.sort_by_key(|conversation| Reverse(conversation.updated_at_ms));
+    if conversations.len() > limits.files {
+        truncated = true;
+        conversations.truncate(limits.files);
+    }
     HistoryList {
         conversations,
         truncated,
@@ -214,6 +247,9 @@ pub(crate) fn show_within(
     limits: Limits,
 ) -> Option<HistoryShow> {
     let (kind, label, session) = parse_id(id)?;
+    if kind == antigravity::KIND {
+        return antigravity::show_within(homes, label, session, offset, limit, limits);
+    }
     let (found, _) = find(homes, Some(kind), limits.files);
     let log = found
         .into_iter()
@@ -228,17 +264,13 @@ pub(crate) fn show_within(
     if read.end == ScanEnd::Unavailable {
         return None;
     }
-    let complete = read.end == ScanEnd::Complete;
-    let next = offset + u64::try_from(read.messages.len()).unwrap_or(u64::MAX);
-    let more = next < read.summary.count || !complete;
-    let next_offset = (!read.messages.is_empty() && more).then_some(next);
-    Some(HistoryShow {
-        conversation: conversation(&log, &read.summary),
-        messages: read.messages,
-        total_messages: read.summary.count,
-        next_offset,
-        complete,
-    })
+    Some(build_show(
+        conversation(&log, &read.summary),
+        &read.summary,
+        read.messages,
+        offset,
+        read.end,
+    ))
 }
 
 /// The bounds of one call. The service uses `DEFAULT`; tests use smaller ones.
@@ -307,13 +339,13 @@ pub(crate) fn find(
 
 /// The messages a read collects: `limit` of them from `offset`. `NONE` collects none, for a listing.
 #[derive(Clone, Copy)]
-struct Page {
-    offset: u64,
-    limit: usize,
+pub(super) struct Page {
+    pub(super) offset: u64,
+    pub(super) limit: usize,
 }
 
 impl Page {
-    const NONE: Self = Self {
+    pub(super) const NONE: Self = Self {
         offset: 0,
         limit: 0,
     };
@@ -328,13 +360,80 @@ struct Read {
 
 /// The facts a conversation's log sums up to.
 #[derive(Default)]
-struct Summary {
-    vendor_title: Option<String>,
-    prompt_title: Option<String>,
-    project: Option<String>,
-    started_at_ms: Option<i64>,
-    updated_at_ms: Option<i64>,
-    count: u64,
+pub(super) struct Summary {
+    pub(super) vendor_title: Option<String>,
+    pub(super) prompt_title: Option<String>,
+    pub(super) project: Option<String>,
+    pub(super) started_at_ms: Option<i64>,
+    pub(super) updated_at_ms: Option<i64>,
+    pub(super) count: u64,
+}
+
+impl Summary {
+    pub(super) fn title(&self) -> Option<String> {
+        self.vendor_title
+            .clone()
+            .or_else(|| self.prompt_title.clone())
+    }
+
+    pub(super) fn push_line(
+        &mut self,
+        line: Line,
+        page: Page,
+        messages: &mut Vec<Message>,
+        page_bytes: &mut usize,
+    ) {
+        if let Some(at) = line.at_ms {
+            self.started_at_ms = Some(self.started_at_ms.map_or(at, |first| first.min(at)));
+            self.updated_at_ms = Some(self.updated_at_ms.map_or(at, |last| last.max(at)));
+        }
+        if self.project.is_none() {
+            self.project = line.project;
+        }
+        if let Some(title) = line.title {
+            self.vendor_title = Some(one_line(&title));
+        }
+        let Some(turn) = line.turn else {
+            return;
+        };
+        let index = self.count;
+        self.count += 1;
+        if self.prompt_title.is_none() && turn.role == Role::User {
+            self.prompt_title = Some(one_line(&turn.text));
+        }
+        let wanted =
+            index >= page.offset && messages.len() < page.limit && *page_bytes < MAX_PAGE_BYTES;
+        if wanted {
+            let (text, truncated) = cut(&turn.text, MAX_MESSAGE_BYTES);
+            *page_bytes += text.len();
+            messages.push(Message {
+                role: turn.role,
+                text,
+                at_ms: line.at_ms,
+                truncated,
+            });
+        }
+    }
+}
+
+pub(super) fn build_show(
+    conversation: Conversation,
+    summary: &Summary,
+    messages: Vec<Message>,
+    offset: u64,
+    end: ScanEnd,
+) -> HistoryShow {
+    let complete = end == ScanEnd::Complete;
+    let next = offset + u64::try_from(messages.len()).unwrap_or(u64::MAX);
+    let more = next < summary.count || !complete;
+    let next_offset = (!messages.is_empty() && more).then_some(next);
+    HistoryShow {
+        conversation,
+        messages,
+        total_messages: summary.count,
+        next_offset,
+        complete,
+    }
 }
 
 /// Reads one conversation's log in one pass: its summary, and the messages of `page`.
@@ -344,36 +443,7 @@ fn read_log(reader: &dyn HistoryReader, path: &Path, page: Page, budget: &mut u6
     let mut page_bytes = 0;
     let end = scan_within(path, "", budget, |value| {
         let line = reader.read_line(&value);
-        if let Some(at) = line.at_ms {
-            summary.started_at_ms = Some(summary.started_at_ms.map_or(at, |first| first.min(at)));
-            summary.updated_at_ms = Some(summary.updated_at_ms.map_or(at, |last| last.max(at)));
-        }
-        if summary.project.is_none() {
-            summary.project = line.project;
-        }
-        if let Some(title) = line.title {
-            summary.vendor_title = Some(one_line(&title));
-        }
-        let Some(turn) = line.turn else {
-            return;
-        };
-        let index = summary.count;
-        summary.count += 1;
-        if summary.prompt_title.is_none() && turn.role == Role::User {
-            summary.prompt_title = Some(one_line(&turn.text));
-        }
-        let wanted =
-            index >= page.offset && messages.len() < page.limit && page_bytes < MAX_PAGE_BYTES;
-        if wanted {
-            let (text, truncated) = cut(&turn.text, MAX_MESSAGE_BYTES);
-            page_bytes += text.len();
-            messages.push(Message {
-                role: turn.role,
-                text,
-                at_ms: line.at_ms,
-                truncated,
-            });
-        }
+        summary.push_line(line, page, &mut messages, &mut page_bytes);
     });
     Read {
         summary,
@@ -387,15 +457,20 @@ fn conversation(log: &Found, summary: &Summary) -> Conversation {
         id: format!("{}/{}/{}", log.kind, log.label, log.session),
         kind: log.kind.clone(),
         home: log.label.clone(),
-        title: summary
-            .vendor_title
-            .clone()
-            .or_else(|| summary.prompt_title.clone()),
+        title: summary.title(),
         project: summary.project.clone(),
         started_at_ms: summary.started_at_ms,
         updated_at_ms: summary.updated_at_ms,
         message_count: summary.count,
     }
+}
+
+pub(super) fn non_empty_str(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 /// The first non-blank line of `text`, cut to `MAX_TITLE_CHARS` characters.

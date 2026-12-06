@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::fast_mode;
 use massorca_core_store::{
-    AgentSessionRow, RunExit, RunExitReason, RunMode, SessionDetails, SessionOrigin, Store,
-    StoreError, StoredActivity, new_id, now_ms,
+    AgentSessionRow, RunExit, RunExitReason, RunMode, SessionDetails, SessionOrigin,
+    SessionRunType, Store, StoreError, StoredActivity, new_id, now_ms,
 };
 use massorca_core_terminal::pty::PtySize;
 use massorca_core_terminal::{
@@ -2491,10 +2491,17 @@ impl Agents {
             released_at: None,
         };
         let starts_as_admin = matches!(grant, SecretGrant::Provide);
-        match self
-            .store()
-            .insert_imported_agent_session(&row, &imported.id, starts_as_admin)
-        {
+        let run_type = if imported.reference_only {
+            SessionRunType::Terminal
+        } else {
+            SessionRunType::Chat
+        };
+        match self.store().insert_imported_agent_session(
+            &row,
+            &imported.id,
+            run_type,
+            starts_as_admin,
+        ) {
             Ok(()) => {}
             Err(StoreError::Conflict { .. }) => {
                 if let Some(existing) = self
@@ -2519,16 +2526,20 @@ impl Agents {
             Err(error) => return Err(error.into()),
         }
 
-        let journal_result = (|| -> Result<u64, AgentError> {
-            let mut state = JournalState::open(self.store(), &session_id)?;
-            let mut writer = JournalWriter::new(self.store(), &session_id, &mut state);
-            Ok(writer.record_imported_turns(&imported.turns)?)
-        })();
-        let imported_messages = match journal_result {
-            Ok(count) => count,
-            Err(error) => {
-                let _ = self.store().delete_agent_session(&session_id);
-                return Err(error);
+        let imported_messages = if imported.reference_only {
+            0
+        } else {
+            let journal_result = (|| -> Result<u64, AgentError> {
+                let mut state = JournalState::open(self.store(), &session_id)?;
+                let mut writer = JournalWriter::new(self.store(), &session_id, &mut state);
+                Ok(writer.record_imported_turns(&imported.turns)?)
+            })();
+            match journal_result {
+                Ok(count) => count,
+                Err(error) => {
+                    let _ = self.store().delete_agent_session(&session_id);
+                    return Err(error);
+                }
             }
         };
 
