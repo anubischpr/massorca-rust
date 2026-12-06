@@ -337,7 +337,11 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   instead of riding the command line (decision 0168); for a `.cmd` or `.bat` program the limit is 2 KiB, since `cmd.exe`
   holds 8,191 characters on a line, and a longer prompt the kind cannot type is refused with `agent.prompt_invalid`.
   The text of `--prompt` follows the same
-  rules as `agent prompt`, control characters included.
+  rules as `agent prompt`, control characters included. When a session starts without a MassOrca account home (Claude,
+  Codex, or Antigravity), the service records the exact workspace folder as trusted in the vendor's own store
+  (`~/.claude.json`, `~/.codex/config.toml`, or `~/.gemini/antigravity-cli/settings.json`), keeping one
+  `<file>.massorca.bak` copy before the first write to an existing file; `agents.trust_vendor_homes` (`true` by
+  default) and `--no-trust-vendor-home` disable it without blocking the start (decision 0248).
 - `agent prompt SESSION TEXT` types TEXT into the session's terminal, then the kind's submit
   key (`\r` unless the kind declares another). A kind that declares bracketed paste gets the
   text between paste markers; a plain kind gets each line break as Enter. The text is at most
