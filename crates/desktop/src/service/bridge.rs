@@ -1469,8 +1469,16 @@ impl Link {
                             &self.accounts_order,
                         );
                     }
+                    let with_models: Vec<String> = kinds
+                        .iter()
+                        .filter(|kind| kind.model.is_some())
+                        .map(|kind| kind.id.clone())
+                        .collect();
                     self.emit(StoreUpdate::AgentKindChatResync(kind_chats(&kinds)));
                     self.emit(StoreUpdate::AgentKindsResync(kinds));
+                    for kind in &with_models {
+                        model_listings::refresh_in_background(client, kind, &self.updates);
+                    }
                     extensions::read(client, &self.extension_reads)
                         .await
                         .map(StoreUpdate::Extensions)

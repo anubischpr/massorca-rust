@@ -19,7 +19,7 @@ use gpui::{
 use crate::components::agent_icon::AgentKind;
 use crate::components::menu::MenuView;
 use crate::components::model_picker::{
-    AgentOption, Choice, ModelPicker, ModelPickerAction, ModelPickerEvent, PickerState, RowRef,
+    AgentOption, Choice, ModelPicker, ModelPickerAction, ModelPickerEvent, PickerState,
 };
 use crate::components::popover::TriggerBounds;
 use crate::components::text_editing::text_area::{TextArea, TextAreaEvent, TextAreaKey};
@@ -387,60 +387,23 @@ impl Composer {
         preselect: Option<SharedString>,
         cx: &mut Context<Self>,
     ) {
-        let (choice, favourites, none_installed, fast_reason) = {
-            let state = self.picker.read(cx).state();
-            if state.agents() == agents.as_slice() {
-                return;
-            }
-            (
-                state.choice().clone(),
-                state.favourites().to_vec(),
-                state.no_agents_installed(),
-                state.fast_reason().cloned(),
-            )
-        };
-        let mut state = PickerState::new(agents, choice.clone()).with_favourites(favourites);
-        state.set_no_agents_installed(none_installed);
-        state.set_fast_reason(fast_reason);
-        if state.locate(choice.model.as_ref()).is_none() {
-            let first = state
-                .agents()
-                .iter()
-                .position(|agent| !agent.models.is_empty())
-                .map(|agent| RowRef { agent, model: 0 });
-            let row = preselect
-                .as_deref()
-                .and_then(|id| state.locate(id))
-                .or(first);
-            if let Some(row) = row {
-                state.select_model(row);
-            }
+        if self.picker.read(cx).state().agents() == agents.as_slice() {
+            return;
         }
-        self.picker = cx.new(|cx| ModelPicker::new(state, cx));
-        self._picker_events = Self::subscribe_picker(&self.picker, cx);
+        self.picker.update(cx, |picker, cx| {
+            picker.replace_agents(agents, preselect, cx)
+        });
         cx.notify();
     }
 
     /// Shows `choice` on the picker without telling the owner, as a session's options change on the service. The
     /// choice stays while it already shows.
     pub fn set_picker_choice(&mut self, choice: Choice, cx: &mut Context<Self>) {
-        let (agents, favourites, none_installed, fast_reason) = {
-            let state = self.picker.read(cx).state();
-            if *state.choice() == choice {
-                return;
-            }
-            (
-                state.agents().to_vec(),
-                state.favourites().to_vec(),
-                state.no_agents_installed(),
-                state.fast_reason().cloned(),
-            )
-        };
-        let mut state = PickerState::new(agents, choice).with_favourites(favourites);
-        state.set_no_agents_installed(none_installed);
-        state.set_fast_reason(fast_reason);
-        self.picker = cx.new(|cx| ModelPicker::new(state, cx));
-        self._picker_events = Self::subscribe_picker(&self.picker, cx);
+        if *self.picker.read(cx).state().choice() == choice {
+            return;
+        }
+        self.picker
+            .update(cx, |picker, cx| picker.set_choice(choice, cx));
         cx.notify();
     }
 
@@ -1337,6 +1300,147 @@ mod tests {
             composer.read_with(cx, |composer, _| composer.access_detail(0).cloned()),
             None,
             "changed modes drop the details that named the old list"
+        );
+    }
+
+    #[gpui::test]
+    fn clicking_the_access_chip_again_closes_its_menu(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_in(cx);
+        cx.run_until_parked();
+        let chip = cx
+            .debug_bounds("composer-access")
+            .expect("the access chip is drawn")
+            .center();
+        cx.simulate_click(chip, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            composer.read_with(cx, |composer, _| composer.access_menu.is_some()),
+            "first click opens the access menu"
+        );
+        assert!(cx.debug_bounds("menu-item-0").is_some());
+
+        cx.simulate_click(chip, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            composer.read_with(cx, |composer, _| composer.access_menu.is_none()),
+            "second click on the access chip closes its menu"
+        );
+        assert!(cx.debug_bounds("menu-item-0").is_none());
+    }
+
+    #[gpui::test]
+    fn clicking_the_attach_button_again_closes_its_menu(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_in(cx);
+        cx.run_until_parked();
+        let attach = cx
+            .debug_bounds("composer-attach")
+            .expect("the attach button is drawn")
+            .center();
+        cx.simulate_click(attach, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            composer.read_with(cx, |composer, _| composer.attach_menu.is_some()),
+            "first click opens the attach menu"
+        );
+        assert!(cx.debug_bounds("menu-item-0").is_some());
+
+        cx.simulate_click(attach, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            composer.read_with(cx, |composer, _| composer.attach_menu.is_none()),
+            "second click on the attach button closes its menu"
+        );
+        assert!(cx.debug_bounds("menu-item-0").is_none());
+    }
+
+    #[gpui::test]
+    fn clicking_the_model_chip_while_the_access_menu_is_open_dismisses_the_menu_and_opens_the_picker(
+        cx: &mut TestAppContext,
+    ) {
+        let (composer, cx) = composer_in(cx);
+        cx.run_until_parked();
+        let chip = cx
+            .debug_bounds("composer-access")
+            .expect("the access chip is drawn")
+            .center();
+        cx.simulate_click(chip, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(composer.read_with(cx, |composer, _| composer.access_menu.is_some()));
+
+        let model_chip = cx
+            .debug_bounds("model-picker-trigger")
+            .expect("the model chip is drawn")
+            .center();
+        cx.simulate_click(model_chip, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            composer.read_with(cx, |composer, _| composer.access_menu.is_none()),
+            "clicking the model chip dismisses the access menu"
+        );
+        assert!(
+            composer.read_with(cx, |composer, cx| composer.picker().read(cx).is_open()),
+            "clicking the model chip opens the model picker in the same click"
+        );
+        assert!(cx.debug_bounds("model-picker-dialog").is_some());
+    }
+
+    #[gpui::test]
+    fn updating_agents_or_choice_keeps_an_open_model_picker_open(cx: &mut TestAppContext) {
+        use crate::components::model_picker::ModelList;
+
+        let (composer, cx) = composer_in(cx);
+        cx.run_until_parked();
+        let model_chip = cx
+            .debug_bounds("model-picker-trigger")
+            .expect("the model chip is drawn")
+            .center();
+        cx.simulate_click(model_chip, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(composer.read_with(cx, |composer, cx| composer.picker().read(cx).is_open()));
+
+        let mut loading = offered(AgentKind::Claude, "opus");
+        loading.list = ModelList::Loading;
+        composer.update(cx, |composer, cx| {
+            composer.set_picker_agents(vec![loading], None, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            composer.read_with(cx, |composer, cx| composer.picker().read(cx).is_open()),
+            "an on-demand Loading update must not close the open picker"
+        );
+        assert!(cx.debug_bounds("model-picker-listing-progress").is_some());
+
+        composer.update(cx, |composer, cx| {
+            composer.set_picker_agents(
+                vec![
+                    offered(AgentKind::Claude, "opus"),
+                    offered(AgentKind::Codex, "codex"),
+                ],
+                None,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(
+            composer.read_with(cx, |composer, cx| composer.picker().read(cx).is_open()),
+            "a finished Loaded update must keep the open picker open"
+        );
+        assert!(cx.debug_bounds("model-picker-listing-progress").is_none());
+
+        composer.update(cx, |composer, cx| {
+            composer.set_picker_choice(
+                Choice {
+                    model: "codex".into(),
+                    effort: None,
+                    fast: false,
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(
+            composer.read_with(cx, |composer, cx| composer.picker().read(cx).is_open()),
+            "updating the choice while open must keep the picker open"
         );
     }
 }

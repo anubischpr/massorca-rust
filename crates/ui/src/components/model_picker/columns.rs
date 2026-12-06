@@ -135,6 +135,11 @@ impl ModelPicker {
                 tip,
                 cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.state.select_view(PickerView::Agent(index));
+                    if let Some(option) = this.state.agents().get(index)
+                        && !this.state.no_agents_installed()
+                    {
+                        cx.emit(ModelPickerAction::ListingOpened(option.kind));
+                    }
                     cx.notify();
                 }),
             ));
