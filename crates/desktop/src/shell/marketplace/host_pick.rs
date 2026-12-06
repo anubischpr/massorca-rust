@@ -318,6 +318,7 @@ mod tests {
             kinds: Vec::new(),
             installed: Vec::new(),
             catalogue: Vec::new(),
+            points: Default::default(),
         }
     }
 

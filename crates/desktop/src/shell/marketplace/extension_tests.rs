@@ -1518,6 +1518,7 @@ fn kept_history() -> ExtensionHistory {
         runs: [("acme.notes".to_owned(), vec![update])]
             .into_iter()
             .collect(),
+        ..Default::default()
     }
 }
 
