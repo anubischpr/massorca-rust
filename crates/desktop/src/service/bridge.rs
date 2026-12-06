@@ -100,12 +100,16 @@ pub(crate) enum Command {
     /// `git.branches` for one workspace: the local branch names, the current one first.
     GitBranches {
         workspace: String,
-        reply: oneshot::Sender<Result<Vec<String>, Refusal>>,
+        reply: oneshot::Sender<
+            Result<Vec<massorca_protocol::methods::git::branch::GitBranch>, Refusal>,
+        >,
     },
     /// `git.branches` for a project's own checkout, with no workspace (`git-project-branches/1`).
     GitProjectBranches {
         project: String,
-        reply: oneshot::Sender<Result<Vec<String>, Refusal>>,
+        reply: oneshot::Sender<
+            Result<Vec<massorca_protocol::methods::git::branch::GitBranch>, Refusal>,
+        >,
     },
     /// `git.file_content`: one side of a file, as bytes when they fit the cap (GIT-06 image previews).
     GitFileContent {
@@ -513,15 +517,21 @@ impl ServiceHandle {
         .await
     }
 
-    /// `git.branches` for a workspace: the repository's local branch names, the current one first. Branches belong to the
+    /// `git.branches` for a workspace: the repository's local branches, the current one first. Branches belong to the
     /// repository, so any workspace of the project lists them all.
-    pub async fn git_branches(&self, workspace: String) -> Result<Vec<String>, Refusal> {
+    pub async fn git_branches(
+        &self,
+        workspace: String,
+    ) -> Result<Vec<massorca_protocol::methods::git::branch::GitBranch>, Refusal> {
         self.ask(|reply| Command::GitBranches { workspace, reply })
             .await
     }
 
     /// `git.branches` for a project's own checkout, with no workspace (`git-project-branches/1`).
-    pub async fn git_project_branches(&self, project: String) -> Result<Vec<String>, Refusal> {
+    pub async fn git_project_branches(
+        &self,
+        project: String,
+    ) -> Result<Vec<massorca_protocol::methods::git::branch::GitBranch>, Refusal> {
         self.ask(|reply| Command::GitProjectBranches { project, reply })
             .await
     }
@@ -1543,20 +1553,16 @@ fn gone_if_missing(
 fn spawn_branches(
     client: &Client,
     params: massorca_protocol::methods::git::branch::GitBranchesParams,
-    reply: oneshot::Sender<Result<Vec<String>, Refusal>>,
+    reply: oneshot::Sender<
+        Result<Vec<massorca_protocol::methods::git::branch::GitBranch>, Refusal>,
+    >,
 ) {
     let client = client.clone();
     tokio::spawn(async move {
         let result = client
             .git_branches(&params)
             .await
-            .map(|listed| {
-                listed
-                    .branches
-                    .into_iter()
-                    .map(|branch| branch.name)
-                    .collect()
-            })
+            .map(|listed| listed.branches)
             .map_err(|error| Refusal::from(&error));
         let _ = reply.send(result);
     });
@@ -1926,7 +1932,7 @@ fn refuse_while_down(command: Command) {
         Command::Create { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
-        Command::GitBranches { reply, .. } => {
+        Command::GitBranches { reply, .. } | Command::GitProjectBranches { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         Command::Remove { reply, .. } => {

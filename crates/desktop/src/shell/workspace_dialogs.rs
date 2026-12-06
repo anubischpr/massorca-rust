@@ -702,6 +702,7 @@ impl Shell {
             Ok(project) => {
                 self.dialogs.add_project = None;
                 self.home_project = Some(ProjectChoice::Project(project.id));
+                self.home_details.reset_for_project();
             }
             Err(refusal) => {
                 if let Some(dialog) = self.dialogs.add_project.as_mut() {
@@ -886,7 +887,10 @@ impl Shell {
                 None => {}
             },
             MenuTarget::HomeProject(choices) => match choices.get(row).cloned().flatten() {
-                Some(ProjectMenuChoice::Project(choice)) => self.home_project = Some(choice),
+                Some(ProjectMenuChoice::Project(choice)) => {
+                    self.home_project = Some(choice);
+                    self.home_details.reset_for_project();
+                }
                 Some(ProjectMenuChoice::AddProject) => self.open_add_project(window, cx),
                 // A row that is off, such as "No project" before the service offers it, stands for nothing.
                 None => {}

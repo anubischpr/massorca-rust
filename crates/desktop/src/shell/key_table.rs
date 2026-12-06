@@ -6,6 +6,7 @@ use massorca_ui::{cmd_or_ctrl, key_binding_route};
 use super::actions::{
     CloseOverlay, CycleRegionBackward, CycleRegionForward, OpenQuickOpen, OpenSettings,
     PaletteDown, PaletteUp, RailFirst, RailLast, RailNext, RailPrevious, ToggleCommandPalette,
+    ToggleShortcutList,
 };
 
 /// Every row the app binds or handles: the design system's rows, then the shell's.
@@ -26,6 +27,8 @@ pub fn shell_entries() -> Vec<KeyEntry> {
         KeyEntry::new(KeyGroup::Shell, "Open the command palette", cmd_or_ctrl!("k"), None, key_binding_route!(ToggleCommandPalette)),
         KeyEntry::new(KeyGroup::Shell, "Open quick open", cmd_or_ctrl!("p"), None, key_binding_route!(OpenQuickOpen)),
         KeyEntry::new(KeyGroup::Shell, "Open settings", cmd_or_ctrl!(","), None, key_binding_route!(OpenSettings)),
+        KeyEntry::new(KeyGroup::Shell, "Show keyboard shortcuts", cmd_or_ctrl!("/"), None, key_binding_route!(ToggleShortcutList)),
+        KeyEntry::new(KeyGroup::Shell, "Show keyboard shortcuts from a terminal", KeyForms::other_only("ctrl-shift-/"), None, key_binding_route!(ToggleShortcutList)),
         KeyEntry::new(KeyGroup::Rail, "Select the previous rail item", KeyForms::same("up"), Some("ActivityRail"), key_binding_route!(RailPrevious)),
         KeyEntry::new(KeyGroup::Rail, "Select the next rail item", KeyForms::same("down"), Some("ActivityRail"), key_binding_route!(RailNext)),
         KeyEntry::new(KeyGroup::Rail, "Select the first rail item", KeyForms::same("home"), Some("ActivityRail"), key_binding_route!(RailFirst)),
