@@ -25,6 +25,7 @@ mod owner_avatar_http;
 mod permission;
 mod readiness;
 mod registry;
+mod server_terminals;
 mod service;
 mod service_json;
 mod session;
@@ -51,6 +52,7 @@ pub use owner_avatar::{AvatarReply, AvatarTransport};
 pub use permission::{Permission, Principal, Scopes, authorize};
 pub use readiness::{Health, NetworkReadiness, PendingOffer, Readiness};
 pub use registry::{Entry, RegistrationError, RegistrationHandle, Registry};
+pub use server_terminals::{ServerTerminals, TERMINAL_HOST_ENV, TerminalHostOptions};
 pub use service::{
     DiscoveryOptions, RunningService, SKILL_HOME_ENV, SelfUpdateOptions, Service, ServiceConfig,
     VAULT_PROTECTION_ENV, VaultOptions,

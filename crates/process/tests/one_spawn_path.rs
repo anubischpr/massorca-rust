@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 
 /// The only file allowed to name the raw calls.
 const HELPER: &str = "crates/process/src/lib.rs";
-/// Calls that start a process or replace its creation flags without the helper. Split so this file does not match.
-const FORBIDDEN: [&str; 2] = [
+/// Calls that start a process, replace its creation flags, or hook `pre_exec` without the helper.
+/// Split so this file does not match.
+const FORBIDDEN: [&str; 3] = [
     concat!("Command", "::new("),
     concat!(".creation", "_flags("),
+    concat!(".pre", "_exec("),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

@@ -4,7 +4,9 @@
 pub(super) mod commands;
 
 use massorca_core_terminal::pty::PtySize;
-use massorca_core_terminal::{AttachItem, AttachMode as CoreAttachMode, Attachment, QueryAnswers};
+use massorca_core_terminal::{
+    AttachItem, AttachMode as CoreAttachMode, BackendAttachment, QueryAnswers,
+};
 use massorca_protocol::methods::terminals::{
     self, AttachEvent, AttachMode, ChunkKind, MAX_CHUNK_BYTES, TerminalAttachParams, encode_chunk,
 };
@@ -72,7 +74,7 @@ async fn attach(
 }
 
 /// Pushes the attachment's items until the client cancels, the terminal exits, or the connection goes away.
-async fn forward(mut attachment: Attachment, items: mpsc::Sender<StreamItem>) {
+async fn forward(mut attachment: BackendAttachment, items: mpsc::Sender<StreamItem>) {
     loop {
         let item = tokio::select! {
             () = items.closed() => return,

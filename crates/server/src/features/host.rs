@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use massorca_core_agents::sessions::Agents;
 use massorca_core_store::now_ms;
-use massorca_core_terminal::{TerminalManager, TerminalSample};
+use massorca_core_terminal::TerminalSample;
 use massorca_host_stats::{self as stats, Listening, ListeningSocket, Metric, ProcessTable};
 use massorca_protocol::methods::host::{
     self, HostMemory, HostPort, HostPorts, MemoryMetric, PortTerminal, ProcessMemory,
@@ -28,6 +28,7 @@ use crate::features::port_urls::{advertised_url, guessed_url};
 use crate::owner::Owner;
 use crate::permission::{Permission, authorize};
 use crate::registry::RegistrationHandle;
+use crate::server_terminals::ServerTerminals;
 
 /// How long one sample is shared: concurrent and repeated calls within it get the same figures (decision 0081).
 const SAMPLE_TTL: Duration = Duration::from_secs(1);
@@ -66,7 +67,7 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
                 async move {
                     let mut answer = ports(&samples, &ctx).await?;
                     mark_forwarded(&mut answer, &forwards.forwarded_ports());
-                    hide_unreadable_urls(&mut answer, &ctx);
+                    hide_unreadable_urls(&mut answer, &ctx).await;
                     Ok::<_, ErrorBody>(answer)
                 }
             },
@@ -78,7 +79,7 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 /// Replaces each printed URL whose terminal the caller may not read with the guessed one: a printed URL is terminal
 /// output, which needs `workspace`, and `host-admin` for a terminal that holds vault secrets (decisions 0071, 0131). The
 /// sample is shared by every caller, so this runs per call.
-fn hide_unreadable_urls(answer: &mut HostPorts, ctx: &RequestCtx) {
+async fn hide_unreadable_urls(answer: &mut HostPorts, ctx: &RequestCtx) {
     let workspace = authorize(&ctx.principal, Permission::Workspace).is_ok();
     let admin = authorize(&ctx.principal, Permission::HostAdmin).is_ok();
     for port in &mut answer.ports {
@@ -88,7 +89,8 @@ fn hide_unreadable_urls(answer: &mut HostPorts, ctx: &RequestCtx) {
         let holds_secrets = ctx
             .state
             .terminals
-            .get(&port.terminal_id)
+            .get_async(&port.terminal_id)
+            .await
             .map_or(true, |info| info.holds_secrets);
         if !workspace || (holds_secrets && !admin) {
             port.url = Some(guessed_url(&port.connect_host, port.port));
@@ -151,7 +153,7 @@ async fn ports(samples: &SampleCache<HostPorts>, ctx: &RequestCtx) -> Result<Hos
 
 /// Reads the listening sockets of the live terminals' members: the membership first, then the sockets, then each
 /// terminal's members again, so a pid reused meanwhile is not taken for a member (decision 0081).
-fn sample_ports(terminals: &TerminalManager, agents: &Agents) -> Result<HostPorts, ErrorBody> {
+fn sample_ports(terminals: &ServerTerminals, agents: &Agents) -> Result<HostPorts, ErrorBody> {
     let table = stats::processes();
     let listed = terminals.member_pids(&table);
     let asked: Vec<u32> = listed
@@ -402,7 +404,7 @@ fn listing_complete(table: &ProcessTable) -> bool {
     true
 }
 
-fn sample(terminals: &TerminalManager, agents: &Agents) -> Result<HostMemory, ErrorBody> {
+fn sample(terminals: &ServerTerminals, agents: &Agents) -> Result<HostMemory, ErrorBody> {
     let own_pid = std::process::id();
     // The service always reads its own process; failing to is a platform without a reader, not an empty figure.
     let own_bytes = stats::memory_of(own_pid).ok_or_else(|| {
