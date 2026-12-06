@@ -188,3 +188,34 @@ fn an_item_lists_only_the_links_its_package_names() {
         "a link the package does not name is not sent"
     );
 }
+
+#[test]
+fn setting_items_expose_enum_choices_secret_ref_and_field_metadata() {
+    let s = setup(FakeHost::new().with_program("kit"));
+    let mut manifest = agent_package("acme", "kit", "kit");
+    manifest["contributes"]["settings"] = json!([
+        {
+            "key": "mode",
+            "title": "Mode",
+            "type": "enum",
+            "choices": ["fast", "thorough"],
+            "default": "fast",
+            "help": "Pick execution speed"
+        },
+        {
+            "key": "api_key",
+            "title": "API key",
+            "type": "secret_ref",
+            "default": null,
+            "placeholder": "VAULT_SECRET_NAME"
+        }
+    ]);
+    let source = s.package_dir("kit", &manifest);
+    s.install(&source, false).expect("installs");
+    let value = serde_json::to_value(s.service.get("acme.kit").expect("item")).expect("serializes");
+    assert_eq!(value["settings"][0]["type"], "enum");
+    assert_eq!(value["settings"][0]["choices"], json!(["fast", "thorough"]));
+    assert_eq!(value["settings"][0]["help"], "Pick execution speed");
+    assert_eq!(value["settings"][1]["type"], "secret_ref");
+    assert_eq!(value["settings"][1]["placeholder"], "VAULT_SECRET_NAME");
+}

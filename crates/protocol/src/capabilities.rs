@@ -159,6 +159,11 @@ pub const EXTENSIONS_PROGRAMS: &str = "extensions-programs/1";
 pub const EXTENSIONS_REINSTALL: &str = "extensions-reinstall/1";
 /// What each owner registered on the tool, skill, view, theme and status-rule points (`extensions.points`, decision 0153).
 pub const EXTENSION_POINTS: &str = "extension-points/1";
+/// Additive `mcp_servers`, `agent_hooks`, `instructions`, `output_styles` and `subagents` fields on `extensions.points`.
+/// A host offering it also keeps `extension-points/1`.
+pub const EXTENSION_POINTS_V2: &str = "extension-points/2";
+/// Per-package extension settings (`extensions.settings.get`, `extensions.settings.set`).
+pub const EXTENSION_SETTINGS: &str = "extension-settings/1";
 /// Usage and limits of each agent account, read on the host that runs the agent (`usage.list`, `usage.refresh` and the
 /// `usage.changed` topic, decision 0154).
 pub const USAGE: &str = "usage/1";

@@ -1,0 +1,120 @@
+{
+  "id": "jev.jev-ai",
+  "name": "Jev AI",
+  "version": "1.0.0",
+  "publisher": "jev",
+  "description": "Fast-judgment routing, confidence-threshold verification, and evidence-gated completion guidance for agent sessions.",
+  "api": "1.0",
+  "requires": {
+    "massorca": ">=0.1.0"
+  },
+  "surfaces": ["desktop"],
+  "modes": ["workspaces"],
+  "readme": "README.md",
+  "contributes": {
+    "instructions": [
+      {
+        "id": "fast-judgment",
+        "title": "Jev Fast-Judgment Guidance",
+        "path": "instructions/fast-judgment.md"
+      }
+    ],
+    "skills": [
+      {
+        "id": "fast-judgment",
+        "title": "Fast-Judgment Verification",
+        "path": "skills/fast-judgment"
+      }
+    ],
+    "subagents": [
+      {
+        "id": "judgment-verifier",
+        "name": "Judgment Verifier",
+        "description": "Fast-judgment verifier that checks confidence thresholds and concrete evidence before accepting changes.",
+        "path": "subagents/judgment-verifier.md"
+      }
+    ],
+    "settings": [
+      {
+        "key": "routing_enabled",
+        "title": "Enable routing",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Enable confidence-based judgment routing for fast vs. deep verification."
+      },
+      {
+        "key": "confidence_threshold",
+        "title": "Confidence threshold",
+        "type": "number",
+        "section": "basic",
+        "default": 0.75,
+        "help": "Minimum confidence score (0.0 to 1.0) required before fast judgment passes without deeper verification."
+      },
+      {
+        "key": "routing_strategy",
+        "title": "Routing strategy",
+        "type": "enum",
+        "section": "basic",
+        "choices": ["balanced", "fast", "strict"],
+        "default": "balanced",
+        "help": "Select how judgment routing balances speed and verification depth."
+      },
+      {
+        "key": "instructions_enabled",
+        "title": "Enable instructions",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Include Jev AI fast-judgment instructions in launched agent sessions."
+      },
+      {
+        "key": "skills_enabled",
+        "title": "Enable skills",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Expose Jev AI fast-judgment skills to agent sessions."
+      },
+      {
+        "key": "subagents_enabled",
+        "title": "Enable subagents",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Register the Jev AI judgment-verifier subagent in agent sessions."
+      },
+      {
+        "key": "api_key_ref",
+        "title": "API key Vault reference",
+        "type": "secret_ref",
+        "section": "advanced",
+        "default": "",
+        "placeholder": "JEV_API_KEY",
+        "help": "Vault secret name holding the Jev judgment API key (never paste a raw token)."
+      }
+    ]
+  },
+  "listing": {
+    "logo": "media/icon.svg",
+    "category": "extensions",
+    "developer": {
+      "name": "shitianfang (Jev AI)",
+      "url": "https://github.com/shitianfang/jev-use"
+    },
+    "website": "https://github.com/shitianfang/jev-use",
+    "banner": {
+      "colors": ["#1E293B", "#0EA5E9"],
+      "examples": [
+        {
+          "kind": "usage",
+          "caption": "Route low-risk checks through fast judgment and escalate uncertain claims to strict verification"
+        },
+        {
+          "kind": "usage",
+          "caption": "Tune confidence_threshold and routing_strategy in extension settings"
+        }
+      ]
+    }
+  }
+}

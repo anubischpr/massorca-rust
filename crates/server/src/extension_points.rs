@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use massorca_core_extensions::Extensions;
-use massorca_core_extensions::contributions::{Contributes, EnabledPackage};
+use massorca_core_extensions::contributions::{
+    Contributes, EnabledPackage, SecretAccess, has_process_permission, is_valid_mcp_argv,
+    secret_access,
+};
 use massorca_protocol::codes::EXTENSION_POINT_REFUSED as POINT_REFUSED;
 
 use crate::owner::Owner;
@@ -53,6 +56,50 @@ pub struct StatusRulePoint {
     pub document: PathBuf,
 }
 
+/// An MCP server declared in `contributes.mcpServers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerPoint {
+    pub package_root: PathBuf,
+    pub command: Vec<String>,
+    pub process_permitted: bool,
+    pub allowed_secrets: SecretAccess,
+}
+
+/// A lifecycle hook contributed to agent runs (`contributes.agentHooks`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentHookPoint {
+    pub package_root: PathBuf,
+    pub event: String,
+    pub matcher: Option<String>,
+    pub command: String,
+    pub args: Vec<String>,
+    pub setting_toggle: Option<String>,
+    pub allowed_secrets: SecretAccess,
+}
+
+/// An agent instruction document (`contributes.instructions`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionPoint {
+    pub title: Option<String>,
+    pub document: PathBuf,
+}
+
+/// An agent output style document (`contributes.outputStyles`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputStylePoint {
+    pub name: String,
+    pub description: Option<String>,
+    pub document: PathBuf,
+}
+
+/// A subagent definition document (`contributes.subagents`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentPoint {
+    pub name: String,
+    pub description: String,
+    pub document: PathBuf,
+}
+
 /// The handles one package holds, and the folder they were read from, so an update re-registers.
 #[derive(Debug)]
 struct Owned {
@@ -76,6 +123,11 @@ pub struct OwnerPoints {
     pub views: Vec<String>,
     pub themes: Vec<String>,
     pub status_rules: Vec<String>,
+    pub mcp_servers: Vec<String>,
+    pub agent_hooks: Vec<String>,
+    pub instructions: Vec<String>,
+    pub output_styles: Vec<String>,
+    pub subagents: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -85,6 +137,11 @@ pub struct ExtensionPoints {
     pub views: Registry<ViewPoint>,
     pub themes: Registry<ThemePoint>,
     pub status_rules: Registry<StatusRulePoint>,
+    pub mcp_servers: Registry<McpServerPoint>,
+    pub agent_hooks: Registry<AgentHookPoint>,
+    pub instructions: Registry<InstructionPoint>,
+    pub output_styles: Registry<OutputStylePoint>,
+    pub subagents: Registry<SubagentPoint>,
     owners: Mutex<BTreeMap<String, Owned>>,
     problems: Mutex<Vec<PointProblem>>,
 }
@@ -138,6 +195,19 @@ impl ExtensionPoints {
         add(&mut out, &self.status_rules, |points| {
             &mut points.status_rules
         });
+        add(&mut out, &self.mcp_servers, |points| {
+            &mut points.mcp_servers
+        });
+        add(&mut out, &self.agent_hooks, |points| {
+            &mut points.agent_hooks
+        });
+        add(&mut out, &self.instructions, |points| {
+            &mut points.instructions
+        });
+        add(&mut out, &self.output_styles, |points| {
+            &mut points.output_styles
+        });
+        add(&mut out, &self.subagents, |points| &mut points.subagents);
         out
     }
 
@@ -161,15 +231,18 @@ impl ExtensionPoints {
                 format!("the files of {} cannot be trusted", package.id),
             )
         })?;
-        self.register_contributions(package, &manifest.contributes)
+        self.register_contributions(package, manifest)
             .map_err(|error| problem(POINT_REFUSED, error.to_string()))
     }
 
     fn register_contributions(
         &self,
         package: &EnabledPackage,
-        contributes: &Contributes,
+        manifest: &massorca_core_extensions::contributions::Manifest,
     ) -> Result<Vec<RegistrationHandle>, RegistrationError> {
+        let contributes: &Contributes = &manifest.contributes;
+        let process_ok = has_process_permission(manifest);
+        let secrets = secret_access(manifest);
         let owner = Owner::Extension(package.id.clone());
         let key = |id: &str| format!("{}/{id}", package.id);
         let file = |path: &str| {
@@ -235,6 +308,65 @@ impl ExtensionPoints {
                     .register(owner.clone(), key(&rule.id), value)?,
             );
         }
+        for server in &contributes.mcp_servers {
+            let value = McpServerPoint {
+                package_root: package.root.clone(),
+                command: server.command.clone(),
+                process_permitted: process_ok && is_valid_mcp_argv(&server.command),
+                allowed_secrets: secrets.clone(),
+            };
+            handles.push(
+                self.mcp_servers
+                    .register(owner.clone(), key(&server.id), value)?,
+            );
+        }
+        for hook in &contributes.agent_hooks {
+            let value = AgentHookPoint {
+                package_root: package.root.clone(),
+                event: hook.event.wire().to_owned(),
+                matcher: hook.matcher.clone(),
+                command: hook.command.clone(),
+                args: hook.args.clone(),
+                setting_toggle: hook.setting_toggle.clone(),
+                allowed_secrets: secrets.clone(),
+            };
+            handles.push(
+                self.agent_hooks
+                    .register(owner.clone(), key(&hook.id), value)?,
+            );
+        }
+        for instruction in &contributes.instructions {
+            let value = InstructionPoint {
+                title: instruction.title.clone(),
+                document: file(&instruction.path),
+            };
+            handles.push(
+                self.instructions
+                    .register(owner.clone(), key(&instruction.id), value)?,
+            );
+        }
+        for style in &contributes.output_styles {
+            let value = OutputStylePoint {
+                name: style.name.clone(),
+                description: style.description.clone(),
+                document: file(&style.path),
+            };
+            handles.push(
+                self.output_styles
+                    .register(owner.clone(), key(&style.id), value)?,
+            );
+        }
+        for subagent in &contributes.subagents {
+            let value = SubagentPoint {
+                name: subagent.name.clone(),
+                description: subagent.description.clone(),
+                document: file(&subagent.path),
+            };
+            handles.push(
+                self.subagents
+                    .register(owner.clone(), key(&subagent.id), value)?,
+            );
+        }
         Ok(handles)
     }
 }
@@ -293,7 +425,12 @@ mod tests {
                 "views": [{ "id": "wall", "slot": "status-item", "title": "Wall", "document": "views/wall.json" }],
                 "themes": [{ "id": "dusk", "title": "Dusk", "document": "themes/dusk.json" }],
                 "iconThemes": [{ "id": "glyphs", "title": "Glyphs", "document": "themes/glyphs.json" }],
-                "agentRules": [{ "id": "waiting", "document": "rules/waiting.json" }]
+                "agentRules": [{ "id": "waiting", "document": "rules/waiting.json" }],
+                "mcpServers": [{ "id": "fs", "command": ["fs-mcp"] }],
+                "agentHooks": [{ "id": "guard", "event": "pre_tool_use", "command": "hooks/guard.sh" }],
+                "instructions": [{ "id": "style", "path": "instructions/style.md" }],
+                "outputStyles": [{ "id": "terse", "name": "Terse", "path": "styles/terse.md" }],
+                "subagents": [{ "id": "reviewer", "name": "Reviewer", "description": "Reviews code.", "path": "subagents/reviewer.md" }]
             }
         });
         let manifest = massorca_ext_package::manifest::parse(manifest.to_string().as_bytes())
@@ -317,6 +454,11 @@ mod tests {
             views: keys(&["acme.all/wall"]),
             themes: keys(&["acme.all/dusk", "acme.all/glyphs"]),
             status_rules: keys(&["acme.all/waiting"]),
+            mcp_servers: keys(&["acme.all/fs"]),
+            agent_hooks: keys(&["acme.all/guard"]),
+            instructions: keys(&["acme.all/style"]),
+            output_styles: keys(&["acme.all/terse"]),
+            subagents: keys(&["acme.all/reviewer"]),
         }
     }
 
@@ -363,6 +505,11 @@ mod tests {
         assert!(points.views.list().is_empty());
         assert!(points.themes.list().is_empty());
         assert!(points.status_rules.list().is_empty());
+        assert!(points.mcp_servers.list().is_empty());
+        assert!(points.agent_hooks.list().is_empty());
+        assert!(points.instructions.list().is_empty());
+        assert!(points.output_styles.list().is_empty());
+        assert!(points.subagents.list().is_empty());
     }
 
     #[test]

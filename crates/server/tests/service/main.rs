@@ -20,6 +20,7 @@ mod core_methods;
 mod electron_import;
 mod events;
 mod extension_points;
+mod extension_runtime;
 mod extensions;
 mod file_search;
 mod files;
