@@ -32,6 +32,7 @@ pub fn extension_refusal_text(code: Option<&str>, service_sentence: &str) -> Str
         }
         Some("extension.already_installed") => "This package is already installed.",
         Some("extension.kind_conflict") => "Another package already provides this agent.",
+        Some("extension.setting_unknown") => "This package does not declare that setting.",
         _ => return service_sentence.to_owned(),
     };
     text.to_owned()

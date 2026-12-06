@@ -17,6 +17,7 @@ mod item_images;
 mod item_page;
 mod launch_settings;
 mod package_problem;
+mod package_settings;
 mod program_reinstall;
 mod program_update;
 mod remove_review;
@@ -63,6 +64,10 @@ pub use launch_settings::{
 };
 pub use package_problem::{
     PackageAction, ProblemAlert, ProblemTone, package_refusal, problem_alert,
+};
+pub use package_settings::{
+    is_valid_secret_ref_name, parse_setting_input, setting_refusal_text, setting_text,
+    split_settings, vault_secret_names,
 };
 pub use program_reinstall::{
     program_reinstall_details, program_reinstall_outcome, reinstallable_program,
