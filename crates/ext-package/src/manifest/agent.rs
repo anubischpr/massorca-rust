@@ -6,9 +6,10 @@
 
 use std::collections::HashSet;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use super::contributes::list;
+use super::contributes::{list, required};
+use super::settings::SettingType;
 use super::{Manifest, is_https_url};
 use crate::display_chars;
 use crate::error::{Problems, at};
@@ -150,6 +151,47 @@ pub struct McpServer {
     pub command: Vec<String>,
 }
 
+/// The agent lifecycle events a package hook may subscribe to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHookEvent {
+    SessionStart,
+    PromptSubmit,
+    PreToolUse,
+    PostToolUse,
+    Stop,
+    SubagentStop,
+}
+
+impl AgentHookEvent {
+    /// The wire/manifest name of this hook event.
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::SessionStart => "session_start",
+            Self::PromptSubmit => "prompt_submit",
+            Self::PreToolUse => "pre_tool_use",
+            Self::PostToolUse => "post_tool_use",
+            Self::Stop => "stop",
+            Self::SubagentStop => "subagent_stop",
+        }
+    }
+}
+
+/// A lifecycle hook contributed to agent runs, executed via `core-agents`'s gated hook path.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AgentHook {
+    pub id: String,
+    pub event: AgentHookEvent,
+    #[serde(default)]
+    pub matcher: Option<String>,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, alias = "setting_toggle")]
+    pub setting_toggle: Option<String>,
+}
+
 /// Checks the process-tier contributions: they need a `process` permission, and their ids and files must be sound.
 pub(crate) fn validate(manifest: &Manifest, problems: &mut Problems) {
     let adapters = &manifest.contributes.agent_adapters;
@@ -229,6 +271,54 @@ pub(crate) fn validate(manifest: &Manifest, problems: &mut Problems) {
             check_argv(&server.command, &at(here, "command"), problems);
         },
     );
+    list(
+        &manifest.contributes.agent_hooks,
+        "agentHooks",
+        "id",
+        ids::is_contribution_id,
+        |hook| hook.id.as_str(),
+        problems,
+        |hook, here, problems| {
+            if let Some(matcher) = &hook.matcher {
+                required(matcher, &at(here, "matcher"), problems);
+                check_no_hidden_text(matcher, &at(here, "matcher"), problems);
+            }
+            required(&hook.command, &at(here, "command"), problems);
+            check_no_hidden_text(&hook.command, &at(here, "command"), problems);
+            for (index, arg) in hook.args.iter().enumerate() {
+                check_no_hidden_text(arg, &at(&at(here, "args"), index), problems);
+            }
+            if let Some(toggle) = &hook.setting_toggle {
+                let pointer = at(here, "settingToggle");
+                if !ids::is_setting_key(toggle) {
+                    problems.add(pointer, format!("`{toggle}` is not a valid key"));
+                } else {
+                    let declared = manifest
+                        .contributes
+                        .settings
+                        .iter()
+                        .find(|setting| setting.key == *toggle);
+                    match declared {
+                        Some(setting) if setting.value_type == SettingType::Boolean => {}
+                        Some(_) => problems.add(
+                            pointer,
+                            format!("`{toggle}` must be a boolean setting in contributes.settings"),
+                        ),
+                        None => problems.add(
+                            pointer,
+                            format!("`{toggle}` is not declared in contributes.settings"),
+                        ),
+                    }
+                }
+            }
+        },
+    );
+}
+
+fn check_no_hidden_text(text: &str, pointer: &str, problems: &mut Problems) {
+    if display_chars::hidden_char(text).is_some() {
+        problems.add(pointer, crate::manifest::HIDDEN_TEXT);
+    }
 }
 
 fn validate_cli(cli: &AgentCli, base: &str, problems: &mut Problems) {

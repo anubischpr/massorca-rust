@@ -21,6 +21,9 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
     Ok(vec![
         registries.capabilities.register(cap, Owner::Core)?,
         registries
+            .capabilities
+            .register(capabilities::EXTENSION_POINTS_V2, Owner::Core)?,
+        registries
             .methods
             .register(Owner::Core, wire::POINTS, cap, Permission::Read, points)?,
     ])
@@ -53,6 +56,11 @@ async fn points(ctx: RequestCtx, _params: NoParams) -> Result<ExtensionPointsLis
                 views: held.views,
                 themes: held.themes,
                 status_rules: held.status_rules,
+                mcp_servers: held.mcp_servers,
+                agent_hooks: held.agent_hooks,
+                instructions: held.instructions,
+                output_styles: held.output_styles,
+                subagents: held.subagents,
             })
             .collect(),
         problems: points
