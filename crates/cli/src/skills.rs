@@ -9,6 +9,11 @@ use massorca_protocol::codes;
 use massorca_protocol::methods::skill_bundled::{
     BundledSkill, BundledSkillState, SkillsBundledInstallParams, SkillsBundledNameParams,
 };
+use massorca_protocol::methods::skill_delete::{
+    SkillDeleteBlockReason, SkillDeleteStatus, SkillsDeleteParams, SkillsDeletePreviewParams,
+    SkillsDeletePreviewResult, SkillsDeleteResult, SkillsTrashListResult, SkillsTrashPurgeParams,
+    SkillsTrashPurgeResult, SkillsTrashRestoreParams,
+};
 use massorca_protocol::methods::skill_placement::{
     PlacementAgent, PlacementScope, PlacementState, PlacementTarget, PlacementTopology,
     SkillAgentsParams, SkillPlaceParams, SkillPlacementResult, SkillUnplaceParams,
@@ -44,6 +49,42 @@ pub enum SkillCommand {
     /// The skills MassOrca ships: list them, install, refresh or remove one, or show its text (SKL-04).
     #[command(subcommand)]
     Bundled(BundledCommand),
+    /// Previews safe deletion of discovered local skills and prints a guard token. Changes nothing.
+    DeletePreview {
+        /// One or more skill ids from `skills installed`.
+        #[arg(required = true)]
+        skill_ids: Vec<String>,
+    },
+    /// Moves eligible local skills into profile trash using a guard token from `skills delete-preview`.
+    Delete {
+        /// One or more skill ids from `skills installed`.
+        #[arg(required = true)]
+        skill_ids: Vec<String>,
+        /// Guard token returned by `skills delete-preview`.
+        #[arg(long, value_name = "TOKEN")]
+        guard: Option<String>,
+        /// Confirm moving eligible skills to profile trash.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Manages deleted skills kept in profile trash: list, restore, or manually purge.
+    #[command(subcommand)]
+    Trash(TrashCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TrashCommand {
+    /// Lists deleted skills currently kept in profile trash.
+    List,
+    /// Restores a deleted skill from profile trash back to its original root.
+    Restore { trash_id: String },
+    /// Permanently deletes trashed skills manually.
+    Purge {
+        #[arg(conflicts_with = "all")]
+        trash_ids: Vec<String>,
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -223,6 +264,75 @@ async fn run_service_command(
             output.success(&managed, &managed_lines(&managed));
         }
         SkillCommand::Bundled(command) => run_bundled(client, command, output).await?,
+        SkillCommand::DeletePreview { skill_ids } => {
+            let res = client
+                .skills_delete_preview(&SkillsDeletePreviewParams { skill_ids })
+                .await?;
+            output.success(&res, &delete_preview_lines(&res));
+        }
+        SkillCommand::Delete {
+            skill_ids,
+            guard,
+            yes,
+        } => {
+            if !yes {
+                return Err(CliError::new(
+                    codes::REQUEST_INVALID_PARAMS,
+                    "pass --yes to move the previewed skills to trash",
+                    exit::USAGE,
+                ));
+            }
+            let Some(guard_token) = guard.filter(|g| !g.trim().is_empty()) else {
+                return Err(CliError::new(
+                    codes::SKILL_DELETE_GUARD_MISMATCH,
+                    "pass --guard <token> from `skills delete-preview`",
+                    exit::USAGE,
+                ));
+            };
+            let res = client
+                .skills_delete(&SkillsDeleteParams {
+                    skill_ids,
+                    guard_token,
+                })
+                .await?;
+            output.success(&res, &delete_result_lines(&res));
+        }
+        SkillCommand::Trash(cmd) => run_trash(client, cmd, output).await?,
+    }
+    Ok(())
+}
+
+async fn run_trash(client: &Client, cmd: TrashCommand, output: Output) -> Result<(), CliError> {
+    match cmd {
+        TrashCommand::List => {
+            let res = client.skills_trash_list().await?;
+            output.success(&res, &trash_list_lines(&res));
+        }
+        TrashCommand::Restore { trash_id } => {
+            let res = client
+                .skills_trash_restore(&SkillsTrashRestoreParams { trash_id })
+                .await?;
+            output.success(
+                &res,
+                &[format!(
+                    "restored {} ({}) to {}",
+                    res.name, res.trash_id, res.restored_path
+                )],
+            );
+        }
+        TrashCommand::Purge { trash_ids, all } => {
+            if !all && trash_ids.is_empty() {
+                return Err(CliError::new(
+                    codes::REQUEST_INVALID_PARAMS,
+                    "pass at least one trash id or --all",
+                    exit::USAGE,
+                ));
+            }
+            let res = client
+                .skills_trash_purge(&SkillsTrashPurgeParams { trash_ids, all })
+                .await?;
+            output.success(&res, &purge_lines(&res));
+        }
     }
     Ok(())
 }
@@ -463,6 +573,91 @@ fn state_text(state: PlacementState) -> &'static str {
         PlacementState::SkippedModified => "skipped: changed since MassOrca placed it",
         PlacementState::SkippedCopyFailed => "skipped: the copy failed",
         PlacementState::Unknown => "unknown state",
+    }
+}
+
+fn delete_preview_lines(res: &SkillsDeletePreviewResult) -> Vec<String> {
+    let mut lines: Vec<String> = res
+        .entries
+        .iter()
+        .map(|e| {
+            let status = if e.eligible {
+                "eligible".to_owned()
+            } else {
+                format!("blocked ({})", reason_str(e.block_reason))
+            };
+            format!("{}  {}  {status}", e.skill_id, e.name)
+        })
+        .collect();
+    if let Some(t) = &res.guard_token {
+        lines.push(format!("guard_token: {t}"));
+    }
+    lines
+}
+
+fn delete_result_lines(res: &SkillsDeleteResult) -> Vec<String> {
+    res.entries
+        .iter()
+        .map(|e| match e.status {
+            SkillDeleteStatus::Deleted => format!(
+                "{}  {}  deleted ({})",
+                e.skill_id,
+                e.name,
+                e.trash_id.as_deref().unwrap_or("")
+            ),
+            SkillDeleteStatus::Skipped => format!(
+                "{}  {}  skipped ({})",
+                e.skill_id,
+                e.name,
+                reason_str(e.block_reason)
+            ),
+            SkillDeleteStatus::Failed => format!(
+                "{}  {}  failed ({})",
+                e.skill_id,
+                e.name,
+                e.error.as_deref().unwrap_or("error")
+            ),
+            SkillDeleteStatus::Unknown => format!("{}  {}  unknown", e.skill_id, e.name),
+        })
+        .collect()
+}
+
+fn trash_list_lines(res: &SkillsTrashListResult) -> Vec<String> {
+    if res.entries.is_empty() {
+        return vec!["trash is empty".to_owned()];
+    }
+    res.entries
+        .iter()
+        .map(|e| format!("{}  {}  {}", e.trash_id, e.name, e.original_path))
+        .collect()
+}
+
+fn purge_lines(res: &SkillsTrashPurgeResult) -> Vec<String> {
+    if res.purged_ids.is_empty() && res.failed.is_empty() {
+        return vec!["nothing purged".to_owned()];
+    }
+    let mut lines: Vec<String> = res
+        .purged_ids
+        .iter()
+        .map(|id| format!("purged {id}"))
+        .collect();
+    lines.extend(
+        res.failed
+            .iter()
+            .map(|f| format!("failed {} ({})", f.trash_id, f.error)),
+    );
+    lines
+}
+
+fn reason_str(reason: Option<SkillDeleteBlockReason>) -> &'static str {
+    match reason {
+        Some(SkillDeleteBlockReason::NotFound) => "not_found",
+        Some(SkillDeleteBlockReason::Bundled) => "bundled",
+        Some(SkillDeleteBlockReason::Plugin) => "plugin",
+        Some(SkillDeleteBlockReason::Symlink) => "symlink",
+        Some(SkillDeleteBlockReason::OutsideRoots) => "outside_roots",
+        Some(SkillDeleteBlockReason::Unreadable) => "unreadable",
+        Some(SkillDeleteBlockReason::Unknown) | None => "unknown",
     }
 }
 
