@@ -1,13 +1,16 @@
 //! The Skills section of the Skills category: the skills agent tools keep on the host the Marketplace shows (SKL-01).
 //! It reads when the page opens, when the picked host changes and on Refresh, and shows pv96's states for each answer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
     AnyElement, App, Context, Global, IntoElement, ParentElement, Role, SharedString, Styled,
     WeakEntity, div, prelude::*, px,
 };
-use massorca_protocol::methods::skill_delete::{SkillTrashEntry, SkillsTrashRestoreResult};
+use massorca_protocol::methods::skill_delete::{
+    SkillTrashEntry, SkillsDeletePreviewResult, SkillsDeleteResult, SkillsTrashPurgeParams,
+    SkillsTrashPurgeResult, SkillsTrashRestoreResult,
+};
 use massorca_protocol::methods::skill_placement::{
     PlacementAgent, PlacementState, SkillPlacementResult,
 };
@@ -26,9 +29,10 @@ use super::host_pick::effective_target;
 use super::item_images;
 use crate::model::marketplace::{
     BundledAction, BundledRow, HostTarget, ItemKind, ManagedRow, RootRow, SkillRow,
-    bundled_review_sentence, bundled_rows, detected_agents, managed_rows, place_review_sentence,
-    plan_detail_lines, remove_review_sentence, result_sentence, root_rows, search_skills,
-    skill_count_line, skill_rows, trash_rows,
+    bundled_review_sentence, bundled_rows, deletable_skill_ids, delete_result_sentence,
+    detected_agents, managed_rows, place_review_sentence, plan_detail_lines, purge_result_sentence,
+    remove_review_sentence, result_sentence, root_rows, search_skills, skill_count_line,
+    skill_rows, trash_rows,
 };
 use crate::model::navigation::{MarketplacePage, Page};
 use crate::service::{
@@ -64,6 +68,8 @@ pub(super) struct SkillsSection {
     pub(super) roots_open: bool,
     /// Whether the shown host is This computer, the only host skills are placed on.
     pub(super) local: bool,
+    /// Skill IDs on the shown host eligible for local deletion (`Home` or `Repo`).
+    pub(super) deletable: BTreeSet<String>,
     /// The placement waiting for the owner's confirmation, if one is open.
     pub(super) review: Option<PlacementReview>,
     /// The newest placement answer: the preview under review, or the note of the last change.
@@ -91,6 +97,27 @@ pub(in crate::shell) enum PlacementReview {
         name: String,
         update: bool,
         agents: Vec<PlacementAgent>,
+    },
+    /// Safe deletion preview + confirmation dialog for an eligible local skill (SKL-14).
+    Delete {
+        host: Option<String>,
+        skill_id: String,
+        name: String,
+        request: u64,
+        preview: Option<SkillsDeletePreviewResult>,
+        loading: bool,
+        sending: bool,
+        error: Option<String>,
+    },
+    /// Explicit manual purge confirmation dialog for trashed skills (SKL-14).
+    TrashPurge {
+        host: Option<String>,
+        trash_ids: Vec<String>,
+        all: bool,
+        label: String,
+        count: usize,
+        sending: bool,
+        error: Option<String>,
     },
 }
 
@@ -210,6 +237,10 @@ pub(super) fn section_of(shell: &Shell, cx: &App) -> SkillsSection {
         }
         _ => Vec::new(),
     };
+    let deletable = match answer {
+        Some(SkillsListing::Found(found)) => deletable_skill_ids(found),
+        _ => BTreeSet::new(),
+    };
     SkillsSection {
         roots_open: shell.marketplace_roots_open,
         host: match &target {
@@ -220,6 +251,7 @@ pub(super) fn section_of(shell: &Shell, cx: &App) -> SkillsSection {
         skills_request: shell.marketplace_skills_request,
         panel: shown,
         local: host.is_none(),
+        deletable,
         review: shell.marketplace_placement_review.clone(),
         answer: state.placement.clone(),
         placed: match state.managed.as_ref().map(|held| &held.outcome) {
@@ -235,6 +267,7 @@ pub(super) fn skills_section(frame: &MarketplaceFrame, cx: &mut App) -> AnyEleme
     let theme = *cx.theme();
     let p = &theme.palette;
     let trash = ensure_trash_loaded(frame, cx);
+    let trash_offered = matches!(trash.listing, TrashListing::Found(_));
     let section = &frame.skills;
     let title = format!("Found on {}", section.host);
     let count = match &section.panel {
@@ -271,7 +304,7 @@ pub(super) fn skills_section(frame: &MarketplaceFrame, cx: &mut App) -> AnyEleme
                 .on_retry(move |_, cx| refresh_skills(&shell, cx))
                 .into_any_element()
         }
-        SkillsPanel::Found { rows, .. } => found_body(frame, rows, cx),
+        SkillsPanel::Found { rows, .. } => found_body(frame, rows, trash_offered, cx),
     };
     div()
         .flex()
@@ -316,7 +349,12 @@ pub(super) fn skills_section(frame: &MarketplaceFrame, cx: &mut App) -> AnyEleme
 }
 
 /// The skills of the host as list rows, or the state that says why there are none to list.
-fn found_body(frame: &MarketplaceFrame, rows: &[SkillRow], cx: &App) -> AnyElement {
+fn found_body(
+    frame: &MarketplaceFrame,
+    rows: &[SkillRow],
+    trash_offered: bool,
+    cx: &App,
+) -> AnyElement {
     if rows.is_empty() {
         return EmptyState::new("marketplace-skills-empty", "No skills found")
             .variant(EmptyStateVariant::Section)
@@ -333,13 +371,18 @@ fn found_body(frame: &MarketplaceFrame, rows: &[SkillRow], cx: &App) -> AnyEleme
     }
     let mut list = div().flex().flex_col();
     for row in matches {
-        list = list.child(skill_row(frame, row, cx));
+        list = list.child(skill_row(frame, row, trash_offered, cx));
     }
     list.into_any_element()
 }
 
-/// One skill as a list row: its icon, name, description, agents/root, and Place (home local).
-fn skill_row(frame: &MarketplaceFrame, row: &SkillRow, cx: &App) -> AnyElement {
+/// One skill as a list row: its icon, name, description, agents/root, Place (home local) and Delete (home/repo).
+fn skill_row(
+    frame: &MarketplaceFrame,
+    row: &SkillRow,
+    trash_offered: bool,
+    cx: &App,
+) -> AnyElement {
     let theme = *cx.theme();
     let mut item = ListRow::new(
         SharedString::from(format!("marketplace-skill-{}", row.id)),
@@ -358,7 +401,24 @@ fn skill_row(frame: &MarketplaceFrame, row: &SkillRow, cx: &App) -> AnyElement {
     if frame.skills.local && row.placeable {
         trailing = trailing.child(place_button(frame, row));
     }
+    if trash_offered && frame.skills.deletable.contains(&row.id) {
+        trailing = trailing.child(delete_button(frame, row));
+    }
     item.trailing(trailing).into_any_element()
+}
+
+fn delete_button(frame: &MarketplaceFrame, row: &SkillRow) -> Button {
+    let shell = frame.shell.clone();
+    let host = frame.skills.host_key.clone();
+    let (skill_id, name) = (row.id.clone(), row.name.clone());
+    Button::new(format!("marketplace-skill-delete-{}", row.id), "Delete")
+        .variant(ButtonVariant::Secondary)
+        .leading_icon(IconName::Trash2)
+        .on_click(move |_, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                shell.start_skill_delete(host.clone(), skill_id.clone(), name.clone(), cx);
+            });
+        })
 }
 
 fn place_button(frame: &MarketplaceFrame, row: &SkillRow) -> Button {
@@ -579,6 +639,9 @@ fn review_body(
             ))
             .child(actions.child(cancel_button("marketplace-bundled-cancel", &shell)))
             .into_any_element()
+        }
+        PlacementReview::Delete { .. } | PlacementReview::TrashPurge { .. } => {
+            body.into_any_element()
         }
     }
 }
@@ -959,6 +1022,28 @@ fn trash_section(frame: &MarketplaceFrame, trash: &HostTrashState, cx: &App) -> 
                 let restoring = trash.restoring_id.as_deref() == Some(row.trash_id.as_str());
                 section = section.child(trash_entry_row(frame, row, restoring, cx));
             }
+            if rows.len() > 1 {
+                let (purge_shell, purge_host, count) = (frame.shell.clone(), host_key, rows.len());
+                section = section.child(
+                    div().flex().justify_end().pt(px(SPACE_1)).child(
+                        Button::new("marketplace-skill-trash-purge-all", "Purge all")
+                            .variant(ButtonVariant::Secondary)
+                            .leading_icon(IconName::Trash2)
+                            .on_click(move |_, cx| {
+                                let _ = purge_shell.update(cx, |shell, cx| {
+                                    shell.start_trash_purge(
+                                        purge_host.clone(),
+                                        Vec::new(),
+                                        true,
+                                        "all trashed skills".to_owned(),
+                                        count,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    ),
+                );
+            }
         }
         TrashListing::UpdateNeeded => {}
     }
@@ -975,6 +1060,12 @@ fn trash_entry_row(
         frame.shell.clone(),
         frame.skills.host_key.clone(),
         row.trash_id.clone(),
+    );
+    let (p_shell, p_host, p_id, p_name) = (
+        frame.shell.clone(),
+        frame.skills.host_key.clone(),
+        row.trash_id.clone(),
+        row.name.clone(),
     );
     let info = match row.kind_label {
         Some(kind) => format!("{} · {kind}", row.source_label),
@@ -1003,6 +1094,26 @@ fn trash_entry_row(
                     shell.restore_trash_entry(r_host.clone(), r_id.clone(), cx)
                 });
             }),
+        )
+        .child(
+            Button::new(
+                format!("marketplace-skill-trash-purge-{}", row.trash_id),
+                "Purge",
+            )
+            .variant(ButtonVariant::Secondary)
+            .leading_icon(IconName::Trash2)
+            .on_click(move |_, cx| {
+                let _ = p_shell.update(cx, |shell, cx| {
+                    shell.start_trash_purge(
+                        p_host.clone(),
+                        vec![p_id.clone()],
+                        false,
+                        p_name.clone(),
+                        1,
+                        cx,
+                    );
+                });
+            }),
         );
     ListRow::new(
         SharedString::from(format!("marketplace-skill-trash-{}", row.trash_id)),
@@ -1015,6 +1126,136 @@ fn trash_entry_row(
 }
 
 impl Shell {
+    /// Starts `skills.delete_preview` for one local skill and opens the confirmation dialog.
+    pub(super) fn start_skill_delete(
+        &mut self,
+        host: Option<String>,
+        skill_id: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let request = self.next_placement_request();
+        self.marketplace_placement_review = Some(PlacementReview::Delete {
+            host: host.clone(),
+            skill_id: skill_id.clone(),
+            name,
+            request,
+            preview: None,
+            loading: true,
+            sending: false,
+            error: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let result = service.preview_skill_delete(host, vec![skill_id]).await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.finish_skill_delete_preview(request, result, cx)
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_skill_delete_preview(
+        &mut self,
+        request: u64,
+        result: Result<SkillsDeletePreviewResult, Refusal>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(PlacementReview::Delete {
+            request: held,
+            preview,
+            loading,
+            error,
+            ..
+        }) = self.marketplace_placement_review.as_mut()
+        else {
+            return;
+        };
+        if *held != request {
+            return;
+        }
+        *loading = false;
+        match result {
+            Ok(plan) => *preview = Some(plan),
+            Err(refusal) => *error = Some(refusal.sentence()),
+        }
+        cx.notify();
+    }
+
+    /// Sends `skills.delete` with the previewed `guard_token` after dialog confirmation.
+    pub(super) fn confirm_skill_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(PlacementReview::Delete {
+            host,
+            skill_id,
+            name,
+            preview,
+            loading,
+            sending,
+            ..
+        }) = self.marketplace_placement_review.clone()
+        else {
+            return;
+        };
+        if loading || sending {
+            return;
+        }
+        let Some(guard_token) = preview.and_then(|plan| plan.guard_token) else {
+            return;
+        };
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        if let Some(PlacementReview::Delete { sending, error, .. }) =
+            self.marketplace_placement_review.as_mut()
+        {
+            *sending = true;
+            *error = None;
+        }
+        cx.spawn(async move |this, cx| {
+            let result = service
+                .delete_skills(host.clone(), vec![skill_id], guard_token)
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.finish_skill_delete(host, &name, result, cx)
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_skill_delete(
+        &mut self,
+        host: Option<String>,
+        name: &str,
+        result: Result<SkillsDeleteResult, Refusal>,
+        cx: &mut Context<Self>,
+    ) {
+        match result.and_then(|res| {
+            delete_result_sentence(name, &res).map_err(|msg| Refusal::Failed {
+                code: "skill.delete_failed".to_owned(),
+                message: msg,
+            })
+        }) {
+            Ok(msg) => {
+                self.marketplace_placement_review = None;
+                self.set_trash_notice(&host, false, msg, cx);
+                self.refresh_skills_and_trash(host, true, cx);
+            }
+            Err(refusal) => {
+                if let Some(PlacementReview::Delete { sending, error, .. }) =
+                    self.marketplace_placement_review.as_mut()
+                {
+                    *sending = false;
+                    *error = Some(refusal.sentence());
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn restore_trash_entry(
         &mut self,
         host: Option<String>,
@@ -1050,6 +1291,97 @@ impl Shell {
             }
             Err(refusal) => self.set_trash_notice(&host, true, refusal.sentence(), cx),
         }
+        cx.notify();
+    }
+
+    fn start_trash_purge(
+        &mut self,
+        host: Option<String>,
+        trash_ids: Vec<String>,
+        all: bool,
+        label: String,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.marketplace_placement_review = Some(PlacementReview::TrashPurge {
+            host,
+            trash_ids,
+            all,
+            label,
+            count,
+            sending: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    /// Sends `skills.trash.purge` after explicit confirmation.
+    pub(super) fn confirm_trash_purge(&mut self, cx: &mut Context<Self>) {
+        let Some(PlacementReview::TrashPurge {
+            host,
+            trash_ids,
+            all,
+            sending,
+            ..
+        }) = self.marketplace_placement_review.clone()
+        else {
+            return;
+        };
+        if sending {
+            return;
+        }
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        if let Some(PlacementReview::TrashPurge { sending, error, .. }) =
+            self.marketplace_placement_review.as_mut()
+        {
+            *sending = true;
+            *error = None;
+        }
+        let params = SkillsTrashPurgeParams { trash_ids, all };
+        cx.spawn(async move |this, cx| {
+            let result = service.purge_skill_trash(host.clone(), params).await;
+            let _ = this.update(cx, |shell, cx| shell.finish_trash_purge(host, result, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_trash_purge(
+        &mut self,
+        host: Option<String>,
+        result: Result<SkillsTrashPurgeResult, Refusal>,
+        cx: &mut Context<Self>,
+    ) {
+        match result.and_then(|res| {
+            purge_result_sentence(res.purged_ids.len(), res.failed.len()).map_err(|msg| {
+                Refusal::Failed {
+                    code: "skill.trash_purge_failed".to_owned(),
+                    message: msg,
+                }
+            })
+        }) {
+            Ok(msg) => {
+                self.marketplace_placement_review = None;
+                self.set_trash_notice(&host, false, msg, cx);
+                self.refresh_skills_and_trash(host, false, cx);
+            }
+            Err(refusal) => {
+                if let Some(PlacementReview::TrashPurge { sending, error, .. }) =
+                    self.marketplace_placement_review.as_mut()
+                {
+                    *sending = false;
+                    *error = Some(refusal.sentence());
+                }
+                self.refresh_skills_and_trash(host, false, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn dismiss_skill_review(&mut self, cx: &mut Context<Self>) {
+        self.marketplace_placement_review = None;
         cx.notify();
     }
 

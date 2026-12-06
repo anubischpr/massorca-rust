@@ -1,17 +1,19 @@
 //! The dialogs the Marketplace draws over its page: the sign-in of an agent account (D-AC-02) and
 //! the confirm before an item is uninstalled (teams-extensions-settings.md 7.4, decision 0059).
 
+use super::skills::PlacementReview;
 use super::{InstallReview, RollbackConfirm, RunLogView, UninstallConfirm};
 use crate::model::marketplace::{
     CLI_REMOVAL_SENTENCE, MarketplaceSnapshot, ReviewOutcome, RunRow, SignInFlow, SignInStep,
-    offers_cli_removal, program_reinstall_details, program_reinstall_outcome,
-    program_update_details, program_update_outcome, remove_details, remove_outcome, review_details,
+    delete_guard_line, delete_plan_lines, delete_review_sentence, offers_cli_removal,
+    program_reinstall_details, program_reinstall_outcome, program_update_details,
+    program_update_outcome, purge_review_sentence, remove_details, remove_outcome, review_details,
     review_outcome, rollback_details, rollback_outcome, run_log_text, run_row,
 };
 use crate::shell::Shell;
 use gpui::{
-    AnyElement, App, ClipboardItem, InteractiveElement, IntoElement, ParentElement, Styled,
-    WeakEntity, div, px,
+    AnyElement, App, ClipboardItem, ElementId, InteractiveElement, IntoElement, ParentElement,
+    SharedString, Styled, WeakEntity, Window, div, px,
 };
 use massorca_ui::components::account_sign_in_dialog::{AccountSignInDialog, SignInStage};
 use massorca_ui::components::button::{Button, ButtonVariant};
@@ -51,6 +53,9 @@ pub(in crate::shell) fn dialog(
     }
     if let Some(confirm) = &shell.marketplace_rollback {
         return Some(rollback(confirm, weak, cx));
+    }
+    if let Some(dialog) = skill_review_dialog(shell, weak, cx) {
+        return Some(dialog);
     }
     let confirm = shell.marketplace_uninstall.as_ref()?;
     uninstall(confirm, snapshot, weak, cx)
@@ -474,6 +479,163 @@ fn rollback(confirm: &RollbackConfirm, weak: &WeakEntity<Shell>, cx: &App) -> An
     dialog.into_any_element()
 }
 
+/// Shared destructive confirmation dialog used by uninstall, local skill deletion, and manual trash purge.
+#[allow(clippy::too_many_arguments)]
+fn destructive_dialog(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    sentence: String,
+    action_label: impl Into<SharedString>,
+    busy: bool,
+    action_disabled: bool,
+    error: Option<&str>,
+    extra: Option<AnyElement>,
+    actions: (
+        impl Fn(&mut Window, &mut App) + 'static,
+        impl Fn(&mut Window, &mut App) + 'static,
+    ),
+    cx: &App,
+) -> AnyElement {
+    let theme = *cx.theme();
+    let (on_action, on_dismiss) = actions;
+    let mut dialog = Dialog::new(id, title)
+        .variant(DialogVariant::Destructive)
+        .open(true)
+        .busy(busy)
+        .action_disabled(action_disabled)
+        .child(
+            div()
+                .text_style(TYPE_BODY)
+                .text_color(theme.palette.text.primary)
+                .child(sentence),
+        );
+    if let Some(extra) = extra {
+        dialog = dialog.child(extra);
+    }
+    dialog = dialog
+        .action(action_label)
+        .cancel_label("Cancel")
+        .on_action(on_action)
+        .on_dismiss(on_dismiss);
+    if let Some(error) = error {
+        dialog = dialog.error(error.to_owned());
+    }
+    dialog.into_any_element()
+}
+
+/// Confirmation dialog for `skills.delete_preview` / `skills.delete` and `skills.trash.purge` (SKL-14).
+fn skill_review_dialog(shell: &Shell, weak: &WeakEntity<Shell>, cx: &App) -> Option<AnyElement> {
+    let theme = *cx.theme();
+    let (ok, dismiss) = (weak.clone(), weak.clone());
+    match shell.marketplace_placement_review.as_ref()? {
+        PlacementReview::Delete {
+            name,
+            preview,
+            loading,
+            sending,
+            error,
+            ..
+        } => {
+            let can_confirm = !*loading
+                && !*sending
+                && preview.as_ref().is_some_and(|plan| {
+                    plan.guard_token.is_some() && plan.entries.iter().any(|e| e.eligible)
+                });
+            let extra = preview.as_ref().map(|plan| {
+                let mut lines = div().flex().flex_col().gap(px(SPACE_1));
+                for line in delete_plan_lines(plan) {
+                    lines = lines.child(
+                        div()
+                            .text_style(TYPE_MONO_SM)
+                            .text_color(theme.palette.text.secondary)
+                            .child(line),
+                    );
+                }
+                if let Some(guard) = delete_guard_line(plan) {
+                    lines = lines.child(
+                        div()
+                            .text_style(TYPE_CAPTION)
+                            .text_color(theme.palette.text.tertiary)
+                            .child(guard),
+                    );
+                }
+                lines
+                    .debug_selector(|| "marketplace-skill-delete-body".to_owned())
+                    .into_any_element()
+            });
+            Some(destructive_dialog(
+                "marketplace-skill-delete-confirm",
+                format!("Delete {name}?"),
+                delete_review_sentence(name, preview.as_ref()),
+                "Move to trash",
+                *loading || *sending,
+                !can_confirm,
+                error.as_deref(),
+                extra,
+                (
+                    move |_, cx| {
+                        let _ = ok.update(cx, |shell, cx| shell.confirm_skill_delete(cx));
+                    },
+                    move |_, cx| {
+                        let _ = dismiss.update(cx, |shell, cx| shell.dismiss_skill_review(cx));
+                    },
+                ),
+                cx,
+            ))
+        }
+        PlacementReview::TrashPurge {
+            trash_ids,
+            all,
+            label,
+            count,
+            sending,
+            error,
+            ..
+        } => {
+            let title = if *all {
+                "Purge all trashed skills?".to_owned()
+            } else {
+                format!("Purge {label}?")
+            };
+            let detail = if *all {
+                format!("{count} trashed skill(s) will be permanently deleted.")
+            } else {
+                format!("Trash ID: {}", trash_ids.join(", "))
+            };
+            let extra = Some(
+                div()
+                    .debug_selector(|| "marketplace-skill-purge-body".to_owned())
+                    .text_style(TYPE_MONO_SM)
+                    .text_color(theme.palette.text.secondary)
+                    .child(detail)
+                    .into_any_element(),
+            );
+            Some(destructive_dialog(
+                "marketplace-skill-purge-confirm",
+                title,
+                purge_review_sentence(label, *count, *all),
+                "Purge permanently",
+                *sending,
+                *sending,
+                error.as_deref(),
+                extra,
+                (
+                    move |_, cx| {
+                        let _ = ok.update(cx, |shell, cx| shell.confirm_trash_purge(cx));
+                    },
+                    move |_, cx| {
+                        let _ = dismiss.update(cx, |shell, cx| shell.dismiss_skill_review(cx));
+                    },
+                ),
+                cx,
+            ))
+        }
+        PlacementReview::Place { .. }
+        | PlacementReview::Remove { .. }
+        | PlacementReview::Bundled { .. } => None,
+    }
+}
+
 /// The confirm before an uninstall: it names the item and what is removed, and keeps the refusal.
 fn uninstall(
     confirm: &UninstallConfirm,
@@ -486,24 +648,7 @@ fn uninstall(
     let (ok, dismiss, tick) = (weak.clone(), weak.clone(), weak.clone());
     let outcome = remove_outcome(item, confirm.remove_cli);
     let (toggle, open) = (weak.clone(), confirm.details_open);
-    let mut dialog = Dialog::new("marketplace-uninstall", outcome.title)
-        .variant(DialogVariant::Destructive)
-        .open(true)
-        .busy(confirm.sending)
-        .child(
-            div()
-                .text_style(TYPE_BODY)
-                .text_color(theme.palette.text.primary)
-                .child(outcome.sentence),
-        )
-        .action(outcome.button)
-        .cancel_label("Cancel")
-        .on_action(move |_, cx| {
-            let _ = ok.update(cx, |shell, cx| shell.confirm_marketplace_uninstall(cx));
-        })
-        .on_dismiss(move |_, cx| {
-            let _ = dismiss.update(cx, |shell, cx| shell.cancel_marketplace_uninstall(cx));
-        });
+    let mut extra = div().flex().flex_col().gap(px(SPACE_2));
     if offers_cli_removal(item) {
         let tick_box = Checkbox::new("marketplace-uninstall-cli-box", confirm.remove_cli)
             .label("Also remove the CLI it installed")
@@ -512,25 +657,20 @@ fn uninstall(
                     shell.set_marketplace_uninstall_cli(checked, cx)
                 });
             });
-        dialog = dialog.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_2))
-                .child(
-                    div()
-                        .debug_selector(|| "marketplace-uninstall-cli".to_owned())
-                        .child(tick_box),
-                )
-                .child(
-                    div()
-                        .text_style(TYPE_BODY_SM)
-                        .text_color(theme.palette.text.secondary)
-                        .child(CLI_REMOVAL_SENTENCE),
-                ),
-        );
+        extra = extra
+            .child(
+                div()
+                    .debug_selector(|| "marketplace-uninstall-cli".to_owned())
+                    .child(tick_box),
+            )
+            .child(
+                div()
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(theme.palette.text.secondary)
+                    .child(CLI_REMOVAL_SENTENCE),
+            );
     }
-    dialog = dialog.child(details(
+    extra = extra.child(details(
         "marketplace-uninstall-details",
         open,
         remove_details(item, confirm.remove_cli),
@@ -539,8 +679,23 @@ fn uninstall(
         },
         cx,
     ));
-    if let Some(error) = &confirm.error {
-        dialog = dialog.error(error.clone());
-    }
-    Some(dialog.into_any_element())
+    Some(destructive_dialog(
+        "marketplace-uninstall",
+        outcome.title,
+        outcome.sentence,
+        outcome.button,
+        confirm.sending,
+        false,
+        confirm.error.as_deref(),
+        Some(extra.into_any_element()),
+        (
+            move |_, cx| {
+                let _ = ok.update(cx, |shell, cx| shell.confirm_marketplace_uninstall(cx));
+            },
+            move |_, cx| {
+                let _ = dismiss.update(cx, |shell, cx| shell.cancel_marketplace_uninstall(cx));
+            },
+        ),
+        cx,
+    ))
 }
