@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use massorca_core_extensions::Extensions;
-use massorca_core_extensions::contributions::{Contributes, EnabledPackage};
+use massorca_core_extensions::contributions::{
+    Contributes, EnabledPackage, SecretAccess, has_process_permission, is_valid_mcp_argv,
+    secret_access,
+};
 use massorca_protocol::codes::EXTENSION_POINT_REFUSED as POINT_REFUSED;
 
 use crate::owner::Owner;
@@ -56,7 +59,10 @@ pub struct StatusRulePoint {
 /// An MCP server declared in `contributes.mcpServers`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerPoint {
+    pub package_root: PathBuf,
     pub command: Vec<String>,
+    pub process_permitted: bool,
+    pub allowed_secrets: SecretAccess,
 }
 
 /// A lifecycle hook contributed to agent runs (`contributes.agentHooks`).
@@ -68,6 +74,7 @@ pub struct AgentHookPoint {
     pub command: String,
     pub args: Vec<String>,
     pub setting_toggle: Option<String>,
+    pub allowed_secrets: SecretAccess,
 }
 
 /// An agent instruction document (`contributes.instructions`).
@@ -224,15 +231,18 @@ impl ExtensionPoints {
                 format!("the files of {} cannot be trusted", package.id),
             )
         })?;
-        self.register_contributions(package, &manifest.contributes)
+        self.register_contributions(package, manifest)
             .map_err(|error| problem(POINT_REFUSED, error.to_string()))
     }
 
     fn register_contributions(
         &self,
         package: &EnabledPackage,
-        contributes: &Contributes,
+        manifest: &massorca_core_extensions::contributions::Manifest,
     ) -> Result<Vec<RegistrationHandle>, RegistrationError> {
+        let contributes: &Contributes = &manifest.contributes;
+        let process_ok = has_process_permission(manifest);
+        let secrets = secret_access(manifest);
         let owner = Owner::Extension(package.id.clone());
         let key = |id: &str| format!("{}/{id}", package.id);
         let file = |path: &str| {
@@ -300,7 +310,10 @@ impl ExtensionPoints {
         }
         for server in &contributes.mcp_servers {
             let value = McpServerPoint {
+                package_root: package.root.clone(),
                 command: server.command.clone(),
+                process_permitted: process_ok && is_valid_mcp_argv(&server.command),
+                allowed_secrets: secrets.clone(),
             };
             handles.push(
                 self.mcp_servers
@@ -315,6 +328,7 @@ impl ExtensionPoints {
                 command: hook.command.clone(),
                 args: hook.args.clone(),
                 setting_toggle: hook.setting_toggle.clone(),
+                allowed_secrets: secrets.clone(),
             };
             handles.push(
                 self.agent_hooks
