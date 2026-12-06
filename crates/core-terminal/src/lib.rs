@@ -4,6 +4,7 @@
 
 pub mod attach;
 pub mod credential_guard;
+pub mod host;
 pub mod manager;
 pub mod process_tree;
 pub mod pty;

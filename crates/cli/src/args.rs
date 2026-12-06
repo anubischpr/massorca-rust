@@ -78,6 +78,12 @@ pub enum Commands {
         #[command(subcommand)]
         command: ServiceCommand,
     },
+    /// Internal standalone per-profile terminal host process.
+    #[command(hide = true)]
+    TerminalHost {
+        #[command(subcommand)]
+        command: TerminalHostCommand,
+    },
     /// Starts the MassOrca desktop app on this profile and returns at once.
     Open,
     /// Reads, changes and resets settings. `config` is an older name for it.
@@ -242,6 +248,12 @@ pub enum ServiceCommand {
         #[command(subcommand)]
         command: ServiceLogCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TerminalHostCommand {
+    /// Runs the standalone per-profile terminal host until stopped.
+    Serve,
 }
 
 #[derive(Debug, Subcommand)]
