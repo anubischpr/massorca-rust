@@ -209,7 +209,7 @@ impl Shell {
                 ModelPickerAction::OpenMarketplace => {
                     shell.open_marketplace(MarketplacePage::Category(ItemKind::Agent), cx)
                 }
-                ModelPickerAction::RefreshModels(_) => {}
+                ModelPickerAction::RefreshModels(_) | ModelPickerAction::ListingOpened(_) => {}
             },
         );
         let placement = cx.new(|cx| {
@@ -528,6 +528,7 @@ fn agent_picker(kinds: &[KindChoice], starting: Option<usize>) -> AgentPickerSta
             models: Vec::new(),
             brand: None,
             listing_reason: None,
+            featured_rows: None,
         })
         .collect();
     let mut state = AgentPickerState::new(
