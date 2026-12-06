@@ -16,6 +16,7 @@ mod diff_page;
 mod display_settings;
 mod git_install;
 mod history_import;
+mod history_import_views;
 mod home_start;
 mod host_remove;
 pub mod key_table;
@@ -1438,7 +1439,7 @@ impl Render for Shell {
         });
         let marketplace_dialog = marketplace::dialog(self, &shell, cx);
         let git_install_dialog = git_install::dialog(self, &shell, cx);
-        let history_import_dialog = history_import::dialog(self, &shell, cx);
+        let history_import_dialog = history_import_views::dialog(self, &shell, cx);
         let bring_back_dialog = bring_back::dialog(self, &shell, cx);
         let delegate_dialog = delegate::dialog(self, &shell, cx);
         let close_dialog = close_confirm::dialog(self, &shell, cx);

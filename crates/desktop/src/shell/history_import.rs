@@ -1,12 +1,11 @@
 //! State and actions behind the local conversation history import modal (HIST-18).
 
-use gpui::{App, Context, Entity, Subscription, WeakEntity};
+use gpui::{Context, Entity, Subscription};
 use massorca_protocol::methods::chat::RunType;
 use massorca_protocol::methods::history::{
     HistoryImportResult, HistoryList, HistoryListParams, HistoryShow, HistoryShowParams,
 };
 use massorca_ui::IconName;
-use massorca_ui::components::dialog::Dialog;
 use massorca_ui::components::text_field::{TextField, TextFieldEvent};
 
 use super::Shell;
@@ -20,14 +19,6 @@ pub(super) struct HistoryImportDialog {
     pub(super) search: Entity<TextField>,
     pub(super) title: Entity<TextField>,
     _subscriptions: Vec<Subscription>,
-}
-
-pub(in crate::shell) fn dialog(
-    _shell: &Shell,
-    _weak: &WeakEntity<Shell>,
-    _cx: &App,
-) -> Option<Dialog> {
-    None
 }
 
 impl Shell {
