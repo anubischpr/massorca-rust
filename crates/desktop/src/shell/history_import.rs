@@ -1,6 +1,6 @@
 //! State and actions behind the local conversation history import modal (HIST-18).
 
-use gpui::{Context, Entity, Subscription};
+use gpui::{AppContext, Context, Entity, Subscription};
 use massorca_protocol::methods::chat::RunType;
 use massorca_protocol::methods::history::{
     HistoryImportResult, HistoryList, HistoryListParams, HistoryShow, HistoryShowParams,
