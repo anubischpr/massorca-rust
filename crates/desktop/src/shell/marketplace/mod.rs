@@ -30,6 +30,8 @@ mod log_view;
 mod more_menu;
 mod package;
 pub(in crate::shell) mod package_settings;
+#[cfg(test)]
+mod package_settings_tests;
 mod package_settings_view;
 mod program_reinstall;
 mod program_update;
