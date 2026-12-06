@@ -171,9 +171,10 @@ directory that does not exist has no kinds.
   a child below its session. The built-in `claude` declares `["--append-system-prompt",
   "{text}"]` with the probe `--help` containing `--append-system-prompt`, and so does the built-in
   `gentle-shell` (decision 0192); on a resume its flag comes before the `--` its resume
-  arguments start with. `codex` and `antigravity` declare none and get no text: Codex takes
-  instructions only through its app-server, and Antigravity only from an `AGENTS.md` file, and
-  the channel carries launch arguments only.
+  arguments start with. The built-in `codex` declares `["-c", "developer_instructions=\"{text}\""]`
+  with the probe `--help` containing `--config` (decision 0192); a chat run gets it too, as an
+  app-server config override. `antigravity` declares none and gets no text: it takes instructions
+  only from an `AGENTS.md` file, and the channel carries launch arguments only.
   The text says `massorca` is on the run's `PATH`, names `massorca agent-context` and the
   massorca skill, and for a child session points at the skill's section "Starting a child
   session" instead of describing `agent delegate`'s options.

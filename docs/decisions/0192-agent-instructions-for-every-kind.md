@@ -38,3 +38,13 @@ agents a skill is placed for).
   handler, on the session's host, under the placement lock.
 - Follow-up: the command schema's list of placement agents (`skills.bundled.install` and `skills.place` arguments) does
   not yet name `antigravity`.
+
+## Amendment: codex takes the channel (2026-12-06)
+
+`codex` declares the channel as launch arguments, `-c developer_instructions="{text}"`, with the probe `--help` containing
+`--config`, so a Codex terminal run gets the text on its command line. A Codex chat gets it too: the chat adapter turns the
+launch plan's `-c` arguments into `app-server` config overrides, except the keys the thread carries. The text stays one line
+without `"` or `\`, so the quoted TOML string holds it as is. A caller's own `-c model_reasoning_effort=...` stays beside it.
+
+This supersedes the Decision bullet and the Consequence above for `codex`. `antigravity` still gets no text, and it waits for
+the owner's live check of `agy --add-dir`; this amendment declares no channel for it.

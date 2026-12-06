@@ -19,11 +19,33 @@ const FOLDER_NOTE: &str = "This workspace has no Git, so the child works in this
 
 /// Declares kind `fake`: the fake agent, reporting through `massorca agent hook`, with an instruction channel.
 fn declare_fake(sandbox: &Sandbox) {
+    declare_kind(
+        sandbox,
+        "fake",
+        json!(["--instructions", "{text}"]),
+        "--instructions",
+    );
+}
+
+/// Declares kind `fakecodex`: the fake agent with codex's channel, `-c developer_instructions="{text}"`, probed by a
+/// `--help` that lists `--config` (decision 0192).
+fn declare_fakecodex(sandbox: &Sandbox) {
+    declare_kind(
+        sandbox,
+        "fakecodex",
+        json!(["-c", "developer_instructions=\"{text}\""]),
+        "--config",
+    );
+}
+
+/// Declares kind `id` for the fake agent, with `channel` as its instruction arguments, probed by a `--help` that lists
+/// `probe`.
+fn declare_kind(sandbox: &Sandbox, id: &str, channel: Value, probe: &str) {
     let dir = sandbox.profile_dir("default").join("agents").join("kinds");
     sandbox.prepare_profile("default");
     fs::create_dir_all(&dir).expect("create the kinds directory");
     let kind = json!({
-        "id": "fake",
+        "id": id,
         "name": "Fake agent",
         "program": [env!("CARGO_BIN_EXE_massorca-fake-agent")],
         "prompt": { "mode": "argv" },
@@ -37,11 +59,11 @@ fn declare_fake(sandbox: &Sandbox) {
             "result_field": "result"
         },
         "instructions": {
-            "args": ["--instructions", "{text}"],
-            "supported_when": { "args": ["--help"], "contains": "--instructions" }
+            "args": channel,
+            "supported_when": { "args": ["--help"], "contains": probe }
         }
     });
-    fs::write(dir.join("fake.json"), kind.to_string()).expect("write the fake kind");
+    fs::write(dir.join(format!("{id}.json")), kind.to_string()).expect("write the fake kind");
 }
 
 /// Starts the service with a temporary user home and none of the vendors' variables, and the fake agent asked to say
@@ -356,6 +378,25 @@ fn a_cli_that_lists_the_channel_gets_the_text_and_is_probed_once() {
     assert!(first.get("notes").is_none(), "{first}");
     let runs = fs::read_to_string(&marker).expect("the probe ran");
     assert_eq!(runs.lines().count(), 1, "one probe per installed program");
+}
+
+#[test]
+fn a_codex_style_cli_gets_the_text_as_a_developer_instructions_override() {
+    let sandbox = Sandbox::new();
+    declare_fakecodex(&sandbox);
+    let _service = spawn_service(&sandbox, &[]);
+    folder_workspace(&sandbox);
+
+    let session = sandbox.json_ok(
+        "default",
+        &["agent", "start", "fakecodex", "--workspace", "main"],
+    );
+    wait_for_line(
+        &sandbox,
+        &terminal_of(&session),
+        "fake-agent: instructions delegate",
+    );
+    assert!(session.get("notes").is_none(), "{session}");
 }
 
 #[test]
