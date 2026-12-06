@@ -3,6 +3,7 @@
 mod agent_chat;
 mod agent_redaction;
 mod agent_restart;
+mod agent_routing;
 pub(crate) mod agent_settings;
 mod agents;
 mod automations;
