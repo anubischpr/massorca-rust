@@ -1,0 +1,108 @@
+{
+  "id": "upstash.context7",
+  "name": "Context7",
+  "version": "1.0.0",
+  "publisher": "upstash",
+  "description": "Up-to-date library and framework documentation lookup via Context7 MCP.",
+  "api": "1.0",
+  "requires": { "massorca": ">=0.1.0" },
+  "surfaces": ["desktop"],
+  "modes": ["workspaces"],
+  "readme": "README.md",
+  "permissions": [
+    {
+      "kind": "process",
+      "scope": { "programs": ["npx"] },
+      "reason": "Runs the Context7 MCP server via npx."
+    },
+    {
+      "kind": "secrets",
+      "scope": { "names": ["CONTEXT7_API_KEY"] },
+      "reason": "Optionally provides a Context7 API key from the Vault to the MCP server."
+    }
+  ],
+  "contributes": {
+    "instructions": [
+      {
+        "id": "context7-docs",
+        "title": "Context7 Documentation Lookup",
+        "path": "instructions/context7.md"
+      }
+    ],
+    "skills": [
+      {
+        "id": "context7-docs",
+        "title": "Context7 Documentation Lookup",
+        "path": "skills/context7-docs"
+      }
+    ],
+    "mcpServers": [
+      {
+        "id": "context7",
+        "command": ["npx", "-y", "@upstash/context7-mcp"]
+      }
+    ],
+    "settings": [
+      {
+        "key": "api_key_ref",
+        "title": "Context7 API Key",
+        "type": "secret_ref",
+        "section": "basic",
+        "default": "",
+        "placeholder": "CONTEXT7_API_KEY",
+        "help": "Optional Vault secret name holding a Context7 API key (never paste a raw key)."
+      },
+      {
+        "key": "server_url",
+        "title": "Context7 Server URL",
+        "type": "string",
+        "section": "advanced",
+        "default": "",
+        "placeholder": "https://mcp.context7.com/mcp",
+        "help": "Optional custom Context7 MCP endpoint URL; leave blank to use the default."
+      },
+      {
+        "key": "mcp_enabled",
+        "title": "Enable Context7 MCP Server",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Expose the Context7 MCP server to agent sessions."
+      },
+      {
+        "key": "instructions_enabled",
+        "title": "Enable Context7 Instructions",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Inject Context7 documentation lookup instructions into agent sessions."
+      },
+      {
+        "key": "skills_enabled",
+        "title": "Enable Context7 Skills",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Enable the Context7 documentation lookup skill."
+      }
+    ]
+  },
+  "listing": {
+    "logo": "media/icon.svg",
+    "category": "extensions",
+    "developer": {
+      "name": "Upstash",
+      "url": "https://upstash.com"
+    },
+    "website": "https://context7.com",
+    "banner": {
+      "examples": [
+        {
+          "kind": "usage",
+          "caption": "Look up current, version-accurate library and framework documentation via Context7."
+        }
+      ],
+      "colors": ["#0F766E", "#14B8A6"]
+    }
+  }
+}
