@@ -91,6 +91,10 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::AGENT_DELEGATE_OPTIONS, Owner::Core)?,
+        // Quota-headroom automatic routing on `agent.delegate` and opt-in `team.delegate` (decision 0247).
+        registries
+            .capabilities
+            .register(capabilities::AUTO_ROUTE, Owner::Core)?,
         // Import source detection, and an import without a folder (decision 0097).
         registries
             .capabilities
@@ -788,13 +792,49 @@ async fn hook(ctx: RequestCtx, params: AgentHookParams) -> Result<(), ErrorBody>
 /// Starts a child session of a parent session (0055). The prompt is never logged.
 async fn delegate(
     ctx: RequestCtx,
-    params: AgentDelegateParams,
+    mut params: AgentDelegateParams,
 ) -> Result<AgentDelegated, ErrorBody> {
+    if params.auto && params.kind.is_some() {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "cannot combine explicit kind with auto routing",
+        ));
+    }
     require_delegate_token(&ctx.principal, params.token.as_deref())?;
     require_run_worktree_pick(&ctx, &params).await?;
     require_admin_for_session(&ctx, params.parent.clone()).await?;
     let grant = secret_grant(&ctx);
-    let mut delegated = on_agents(&ctx, move |agents| agents.delegate(params, grant)).await?;
+    let mut delegated = if params.auto {
+        let now = massorca_core_store::now_ms();
+        let snapshots = ctx.state.usage.cached_snapshots(now);
+        let agents = agents_for(&ctx);
+        let store = ctx.state.store.clone();
+        tokio::task::spawn_blocking(move || -> Result<AgentDelegated, ErrorBody> {
+            if let Some(request_id) = &params.request_id
+                && let Some(repeated) = agents
+                    .find_repeated_delegation(&params.parent, request_id)
+                    .map_err(ErrorBody::from)?
+            {
+                return Ok(repeated);
+            }
+            let decision = super::agent_routing::route_agent_delegate(
+                &agents, &store, &params, &snapshots, now,
+            )?;
+            params.kind = Some(decision.chosen_kind.clone());
+            let mut delegated = agents.delegate(params, grant).map_err(ErrorBody::from)?;
+            let note = super::agent_routing::decision_note(&decision);
+            agents.record_run_note(&delegated.session.id, &note);
+            delegated.session.notes.push(note);
+            delegated.routing = Some(decision);
+            Ok(delegated)
+        })
+        .await
+        .map_err(|error| {
+            ErrorBody::new(codes::INTERNAL, format!("the agents task failed: {error}"))
+        })??
+    } else {
+        on_agents(&ctx, move |agents| agents.delegate(params, grant)).await?
+    };
     delegated.session = for_caller(&ctx, delegated.session);
     Ok(delegated)
 }
@@ -1590,6 +1630,7 @@ mod tests {
             model: None,
             effort: None,
             fast: None,
+            auto: false,
         }
     }
 

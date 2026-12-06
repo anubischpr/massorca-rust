@@ -147,6 +147,7 @@ const ERROR_CODES: &[(&str, &str)] = &[
     (codes::AGENT_FORK_UNAVAILABLE, "agent.fork_unavailable"),
     (codes::AGENT_HOOK_REFUSED, "agent.hook_refused"),
     (codes::AGENT_DELEGATE_NEEDS_GIT, "agent.delegate_needs_git"),
+    (codes::AGENT_NO_ELIGIBLE_AGENT, "agent.no_eligible_agent"),
     (codes::AGENT_DEPTH_EXCEEDED, "agent.depth_exceeded"),
     (codes::AGENT_PARENT_BUSY, "agent.parent_busy"),
     (codes::AGENT_PARENT_DIRTY, "agent.parent_dirty"),
@@ -284,6 +285,7 @@ fn capability_names_match_the_contract() {
         capabilities::AGENT_DELEGATE_OPTIONS,
         "agent-delegate-options/1"
     );
+    assert_eq!(capabilities::AUTO_ROUTE, "auto-route/1");
     assert_eq!(capabilities::AGENT_MODELS, "agent-models/1");
     assert_eq!(capabilities::AGENT_TITLE, "agent-title/1");
     assert_eq!(capabilities::TEAMS, "teams/1");

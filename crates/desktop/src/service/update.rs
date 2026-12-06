@@ -133,6 +133,8 @@ pub enum StoreUpdate {
     ProgramUpdateOffered(bool),
     /// Whether the service offers host program reinstalls (`extensions-reinstall/1`, decision 0155).
     ProgramReinstallOffered(bool),
+    /// Whether the service offers automatic quota-headroom routing on delegation (`auto-route/1`, decision 0247).
+    AutoRouteOffered(bool),
     /// Each agent kind's chat support as `agent.kinds` lists it, by kind id, after a connect. Replaces what was held.
     AgentKindChatResync(BTreeMap<String, KindChat>),
     /// What the git watch and the git calls learned about one workspace.
@@ -426,6 +428,8 @@ pub struct StoreState {
     pub program_update: bool,
     /// Whether the service offers `extensions-reinstall/1`; without it no installed program shows Reinstall.
     pub program_reinstall: bool,
+    /// Whether the service offers `auto-route/1` on `agent.delegate`; without it automatic routing stays hidden.
+    pub auto_route_offered: bool,
     /// Each agent kind's chat support by kind id (decision 0101, D10); a kind absent from it cannot chat.
     pub agent_kind_chat: BTreeMap<String, KindChat>,
     /// The transcript of each followed chat session, by session id (decision 0101).
@@ -502,6 +506,7 @@ impl Default for StoreState {
             workspace_pin: false,
             program_update: false,
             program_reinstall: false,
+            auto_route_offered: false,
             agent_kind_chat: BTreeMap::new(),
             chat: BTreeMap::new(),
             chat_refused: BTreeMap::new(),
@@ -662,6 +667,7 @@ impl StoreState {
             StoreUpdate::WorkspacePinOffered(offered) => self.workspace_pin = offered,
             StoreUpdate::ProgramUpdateOffered(offered) => self.program_update = offered,
             StoreUpdate::ProgramReinstallOffered(offered) => self.program_reinstall = offered,
+            StoreUpdate::AutoRouteOffered(offered) => self.auto_route_offered = offered,
             StoreUpdate::AgentKindChatResync(chats) => self.agent_kind_chat = chats,
             StoreUpdate::Chat { session, event } => {
                 self.chat_refused.remove(&session);
@@ -1328,6 +1334,7 @@ pub(crate) mod fixtures {
             model: None,
             effort: None,
             fast: None,
+            auto: false,
         }
     }
 
@@ -1336,6 +1343,7 @@ pub(crate) mod fixtures {
         massorca_protocol::methods::agents::AgentDelegated {
             session: crate::service::fixtures::base_agent_session(),
             note: None,
+            routing: None,
         }
     }
 
@@ -2286,6 +2294,17 @@ mod tests {
         assert!(!state.agent_fast, "no read yet: Fast stays off");
         state.apply(StoreUpdate::AgentFastOffered(true), Instant::now());
         assert!(state.agent_fast);
+    }
+
+    #[test]
+    fn the_store_holds_whether_the_service_offers_auto_route() {
+        let mut state = StoreState::default();
+        assert!(
+            !state.auto_route_offered,
+            "no read yet: automatic delegation routing stays hidden"
+        );
+        state.apply(StoreUpdate::AutoRouteOffered(true), Instant::now());
+        assert!(state.auto_route_offered);
     }
 
     fn resynced() -> StoreState {

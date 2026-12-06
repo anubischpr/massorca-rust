@@ -286,6 +286,9 @@ pub const AGENT_RESUME_NOT_FOUND: &str = "agent.resume_not_found";
 pub const AGENT_FORK_UNAVAILABLE: &str = "agent.fork_unavailable";
 pub const AGENT_HOOK_REFUSED: &str = "agent.hook_refused";
 pub const AGENT_DELEGATE_NEEDS_GIT: &str = "agent.delegate_needs_git";
+/// `agent.delegate` or `team.delegate` with `auto: true` found no eligible agent kind below the 90% utilization
+/// cutoff (decision 0247); `data.candidates` lists the evaluated candidates.
+pub const AGENT_NO_ELIGIBLE_AGENT: &str = "agent.no_eligible_agent";
 pub const AGENT_DEPTH_EXCEEDED: &str = "agent.depth_exceeded";
 pub const AGENT_PARENT_BUSY: &str = "agent.parent_busy";
 pub const AGENT_PARENT_DIRTY: &str = "agent.parent_dirty";
