@@ -96,6 +96,10 @@ impl FfiError {
                 message: sentence(&format!("{host} needs a newer MassOrca for {what}")),
                 capability,
             },
+            ClientError::HostTooOld { what } => Self::CapabilityMissing {
+                message: sentence(&format!("{host} needs a newer MassOrca for {what}")),
+                capability: massorca_protocol::capabilities::FILES_RECORDED.to_owned(),
+            },
             error @ ClientError::HostExists(_) => Self::HostExists {
                 message: sentence(&error.to_string()),
             },

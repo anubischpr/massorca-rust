@@ -1,5 +1,6 @@
 //! `file.list` and `file.read` (decision 0136): a workspace's files, read-only and held inside its root. Offered with
-//! [`crate::capabilities::FILES`]. `file.search` (decision 0185) is offered with [`crate::capabilities::FILE_SEARCH`].
+//! [`crate::capabilities::FILES`]. `file.read_recorded` (REM-27) reads a file a chat's journal records as written, offered
+//! with [`crate::capabilities::FILES_RECORDED`]. `file.search` (decision 0185) is offered with [`crate::capabilities::FILE_SEARCH`].
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,8 @@ use serde::{Deserialize, Serialize};
 pub const LIST: &str = "file.list";
 /// Params: [`FileReadParams`]. Result: [`FileRead`].
 pub const READ: &str = "file.read";
+/// Params: [`FileReadRecordedParams`]. Result: [`FileRead`].
+pub const READ_RECORDED: &str = "file.read_recorded";
 /// Params: [`FileSearchParams`]. Result: [`FileSearch`].
 pub const SEARCH: &str = "file.search";
 
@@ -92,6 +95,17 @@ impl FileReadParams {
     }
 }
 
+/// Params of `file.read_recorded`: a chat session's journal must record the absolute `path` as written by one of its
+/// file-writing tools (REM-27). The host opens only the path spelled exactly as the journal spells it. The rule is that
+/// the chat recorded the path as written at some point: it is not proof of the file's current content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReadRecordedParams {
+    /// The chat session whose journal is searched.
+    pub session: String,
+    /// An absolute path, spelled as the journal spells it. UNC and device paths are refused.
+    pub path: String,
+}
+
 /// One file's bytes, or its size alone when a whole read is over [`MAX_READ_BYTES`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRead {
@@ -170,7 +184,7 @@ mod tests {
 
     use super::{
         FileEntry, FileKind, FileList, FileListParams, FileMatch, FileRead, FileReadParams,
-        FileSearch, FileSearchParams,
+        FileReadRecordedParams, FileSearch, FileSearchParams, READ_RECORDED,
     };
 
     #[test]
@@ -217,6 +231,19 @@ mod tests {
             serde_json::to_value(&read).unwrap(),
             json!({ "workspace": "w", "path": "a.txt" })
         );
+    }
+
+    #[test]
+    fn recorded_read_params_keep_their_wire_shape() {
+        let params = FileReadRecordedParams {
+            session: "s".to_owned(),
+            path: "/work/out.html".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            json!({ "session": "s", "path": "/work/out.html" })
+        );
+        assert_eq!(READ_RECORDED, "file.read_recorded");
     }
 
     #[test]
