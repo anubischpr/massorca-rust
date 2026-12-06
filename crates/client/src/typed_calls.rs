@@ -49,7 +49,11 @@ use crate::terminal_attach::TerminalAttachment;
 
 /// Refuses a request the service cannot read: it offers no `capability`, so the request is never sent (decision 0094). A
 /// peer that predates the capability would misread the request, so the client does not send it at all.
-fn require_offered(offered: bool, capability: &str, what: &str) -> Result<(), ClientError> {
+pub(crate) fn require_offered(
+    offered: bool,
+    capability: &str,
+    what: &str,
+) -> Result<(), ClientError> {
     if offered {
         Ok(())
     } else {

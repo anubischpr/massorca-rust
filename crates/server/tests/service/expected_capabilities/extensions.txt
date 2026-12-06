@@ -3,3 +3,4 @@ extensions-rollback/1
 extensions-programs/1
 extensions-log/1
 extensions-reinstall/1
+extension-settings/1

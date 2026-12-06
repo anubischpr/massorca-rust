@@ -29,6 +29,16 @@ pub struct ExtensionPointOwner {
     pub themes: Vec<String>,
     #[serde(default)]
     pub status_rules: Vec<String>,
+    #[serde(default)]
+    pub mcp_servers: Vec<String>,
+    #[serde(default)]
+    pub agent_hooks: Vec<String>,
+    #[serde(default)]
+    pub instructions: Vec<String>,
+    #[serde(default)]
+    pub output_styles: Vec<String>,
+    #[serde(default)]
+    pub subagents: Vec<String>,
 }
 
 /// An enabled package whose contributions are not registered, such as `extension.tampered` or

@@ -10,11 +10,13 @@ use massorca_client::{Client, ClientError};
 use massorca_protocol::capabilities;
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{AgentKind, AgentKinds};
+use massorca_protocol::methods::extension_points::ExtensionPointsList;
 use massorca_protocol::methods::extensions::{
     ExtensionAsset, ExtensionAssetParams, ExtensionEnabled, ExtensionInstallParams,
     ExtensionInstalled, ExtensionItem, ExtensionList, ExtensionLog, ExtensionRemoveParams,
     ExtensionRemoved, ExtensionReview, ExtensionRollbackParams, ExtensionRun,
-    ExtensionSetEnabledParams, ExtensionUpdateParams, ProgramReinstallParams,
+    ExtensionSetEnabledParams, ExtensionSettingValue, ExtensionSettings,
+    ExtensionSettingsSetParams, ExtensionUpdateParams, ProgramReinstallParams,
     ProgramReinstallReview, ProgramReinstalled, ProgramUpdateParams, ProgramUpdateReview,
     ProgramUpdated,
 };
@@ -38,7 +40,7 @@ pub struct ExtensionsRead {
     pub history: ExtensionHistory,
 }
 
-/// What the service offers for rollback and the run log, read with the lists.
+/// What the service offers for rollback, the run log, and registered extension points, read with the lists.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtensionHistory {
     /// The service offers `extensions.rollback` (capability `extensions-rollback/1`).
@@ -47,6 +49,8 @@ pub struct ExtensionHistory {
     pub log_offered: bool,
     /// Each installed package's runs, oldest first, by package id. A package whose log is refused has none.
     pub runs: BTreeMap<String, Vec<ExtensionRun>>,
+    /// Registered extension points by owner (`extensions.points`, capability `extension-points/1` + `/2`).
+    pub points: ExtensionPointsList,
 }
 
 /// What `extensions.rollback` answered: the package as restored, or the consent its restored version needs first.
@@ -69,6 +73,8 @@ pub struct HostLists {
     pub installed: Vec<ExtensionItem>,
     /// Every built-in catalogue entry the host lists.
     pub catalogue: Vec<ExtensionItem>,
+    /// Registered extension points on the host, when `extension-points/1` is offered.
+    pub points: ExtensionPointsList,
 }
 
 /// What a paired host's Marketplace reads answered: its lists, or why it cannot show them.
@@ -114,11 +120,13 @@ fn lists_of(
     kinds: Result<AgentKinds, ClientError>,
     installed: Result<ExtensionList, ClientError>,
     catalogue: Result<ExtensionList, ClientError>,
+    points: ExtensionPointsList,
 ) -> Result<HostLists, ClientError> {
     Ok(HostLists {
         kinds: kinds?.kinds,
         installed: installed?.extensions,
         catalogue: catalogue?.extensions,
+        points,
     })
 }
 
@@ -132,7 +140,11 @@ async fn host_listing(client: &Client) -> HostListing {
         client.extension_list(),
         client.extension_catalogue()
     );
-    listing_of(lists_of(kinds, installed, catalogue))
+    let points = match points_of(client).await {
+        Ok(points) => points,
+        Err(error) => return HostListing::Refused(Refusal::from(&error)),
+    };
+    listing_of(lists_of(kinds, installed, catalogue, points))
 }
 
 /// What a host that cannot be connected to says about it: one that speaks another protocol version needs an update.
@@ -181,6 +193,9 @@ pub(super) fn spawn_host_call(
             | ExtensionCommand::ReviewProgramUpdate { .. }
             | ExtensionCommand::ReviewProgramReinstall { .. }
             | ExtensionCommand::Log { .. }
+            | ExtensionCommand::Points { .. }
+            | ExtensionCommand::SettingsGet { .. }
+            | ExtensionCommand::SettingsSet { .. }
     );
     tokio::spawn(async move {
         let listing = match live.client(&host).await {
@@ -265,6 +280,18 @@ async fn answer_host_call(client: &Client, command: ExtensionCommand) {
             let result = client.extension_log(&id).await;
             let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
         }
+        ExtensionCommand::Points { reply } => {
+            let result = client.extension_points().await;
+            let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
+        }
+        ExtensionCommand::SettingsGet { id, reply } => {
+            let result = client.extension_settings_get(&id).await;
+            let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
+        }
+        ExtensionCommand::SettingsSet { params, reply } => {
+            let result = client.extension_settings_set(&params).await;
+            let _ = reply.send(result.map_err(|error| Refusal::from(&error)));
+        }
     }
 }
 
@@ -327,6 +354,20 @@ pub(crate) enum ExtensionCommand {
         id: String,
         reply: oneshot::Sender<Result<ExtensionLog, Refusal>>,
     },
+    /// `extensions.points`: registered extension points per owner. Changes nothing.
+    Points {
+        reply: oneshot::Sender<Result<ExtensionPointsList, Refusal>>,
+    },
+    /// `extensions.settings.get`: declared settings and current values for an installed package.
+    SettingsGet {
+        id: String,
+        reply: oneshot::Sender<Result<ExtensionSettings, Refusal>>,
+    },
+    /// `extensions.settings.set`: validates and persists one setting value for an installed package.
+    SettingsSet {
+        params: ExtensionSettingsSetParams,
+        reply: oneshot::Sender<Result<ExtensionSettingValue, Refusal>>,
+    },
 }
 
 /// Reads both lists. A refusal from the service is the answer for its list; a lost link is passed on, so the
@@ -342,6 +383,7 @@ pub(super) async fn read(client: &Client, reads: &Sequence) -> Result<Extensions
         }
         _ => BTreeMap::new(),
     };
+    let points = points_of(client).await?;
     Ok(ExtensionsRead {
         number,
         installed,
@@ -350,8 +392,23 @@ pub(super) async fn read(client: &Client, reads: &Sequence) -> Result<Extensions
             rollback_offered: client.has_capability(capabilities::EXTENSIONS_ROLLBACK),
             log_offered: client.has_capability(capabilities::EXTENSIONS_LOG),
             runs,
+            points,
         },
     })
+}
+
+/// Reads registered extension points when `extension-points/1` is offered; a remote/protocol refusal yields empty.
+async fn points_of(client: &Client) -> Result<ExtensionPointsList, ClientError> {
+    if !client.has_capability(capabilities::EXTENSION_POINTS) {
+        return Ok(ExtensionPointsList::default());
+    }
+    match client.extension_points().await {
+        Ok(points) => Ok(points),
+        Err(ClientError::Remote(_) | ClientError::Protocol(_)) => {
+            Ok(ExtensionPointsList::default())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Each installed package's runs, read with each list read so a rollback target stays current. A package whose log is
@@ -521,6 +578,50 @@ impl ServiceHandle {
     pub async fn extension_log(&self, id: String) -> Result<ExtensionLog, Refusal> {
         self.ask(|reply| Command::Extension(ExtensionCommand::Log { id, reply }))
             .await
+    }
+
+    /// `extensions.points`: what each owner registered on extension points. Nothing changes on the service.
+    pub async fn extension_points(&self) -> Result<ExtensionPointsList, Refusal> {
+        self.ask(|reply| Command::Extension(ExtensionCommand::Points { reply }))
+            .await
+    }
+
+    /// `extensions.settings.get`: declared settings and current values for an installed package.
+    pub async fn extension_settings_get(&self, id: String) -> Result<ExtensionSettings, Refusal> {
+        self.ask(|reply| Command::Extension(ExtensionCommand::SettingsGet { id, reply }))
+            .await
+    }
+
+    /// `extensions.settings.set`: validates and persists one setting value for an installed package.
+    pub async fn extension_settings_set(
+        &self,
+        params: ExtensionSettingsSetParams,
+    ) -> Result<ExtensionSettingValue, Refusal> {
+        self.ask(|reply| Command::Extension(ExtensionCommand::SettingsSet { params, reply }))
+            .await
+    }
+
+    /// `extensions.settings.get` on a paired host.
+    pub async fn extension_host_settings_get(
+        &self,
+        host: String,
+        id: String,
+    ) -> Result<ExtensionSettings, Refusal> {
+        self.ask_host(host, 0, |reply| ExtensionCommand::SettingsGet { id, reply })
+            .await
+    }
+
+    /// `extensions.settings.set` on a paired host.
+    pub async fn extension_host_settings_set(
+        &self,
+        host: String,
+        params: ExtensionSettingsSetParams,
+    ) -> Result<ExtensionSettingValue, Refusal> {
+        self.ask_host(host, 0, |reply| ExtensionCommand::SettingsSet {
+            params,
+            reply,
+        })
+        .await
     }
 
     /// `extensions.asset`: a listed image of a package, base64. Nothing changes on the service.
@@ -711,6 +812,48 @@ pub(super) fn spawn_call(
                 let _ = reply.send(result);
             });
         }
+        ExtensionCommand::Points { reply } => {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let result = client
+                    .extension_points()
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
+        ExtensionCommand::SettingsGet { id, reply } => {
+            let client = client.clone();
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                let result = client
+                    .extension_settings_get(&id)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                if let Ok(settings) = &result {
+                    let _ = updates.send(StoreUpdate::ExtensionSettings(settings.clone()));
+                }
+                let _ = reply.send(result);
+            });
+        }
+        ExtensionCommand::SettingsSet { params, reply } => {
+            let client = client.clone();
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                let id = params.id.clone();
+                let result = client
+                    .extension_settings_set(&params)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                if let Ok(value) = &result {
+                    let _ = updates.send(StoreUpdate::ExtensionSettingChanged {
+                        id,
+                        value: value.clone(),
+                    });
+                }
+                let _ = reply.send(result);
+            });
+        }
     }
 }
 
@@ -779,6 +922,15 @@ pub(super) fn refuse_while_down(command: ExtensionCommand, refusal: Refusal) {
             let _ = reply.send(Err(refusal));
         }
         ExtensionCommand::Log { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        ExtensionCommand::Points { reply } => {
+            let _ = reply.send(Err(refusal));
+        }
+        ExtensionCommand::SettingsGet { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        ExtensionCommand::SettingsSet { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
     }
@@ -924,6 +1076,7 @@ mod tests {
             kinds: Vec::new(),
             installed: Vec::new(),
             catalogue: Vec::new(),
+            points: Default::default(),
         }
     }
 

@@ -132,3 +132,30 @@ fn a_built_in_kind_names_no_internal_variable() {
     assert_eq!(kind.credential_home_env, None);
     assert!(kind.env.is_empty());
 }
+
+#[test]
+fn changing_agent_hooks_changes_the_consent_fingerprint() {
+    let mut base = agent_package("acme", "kit", "kit");
+    base["contributes"]["agentHooks"] = serde_json::json!([
+        {
+            "id": "pre-edit",
+            "event": "pre_tool_use",
+            "matcher": "write_file",
+            "command": "hooks/check.sh",
+            "args": ["--strict"]
+        }
+    ]);
+    let dir1 = tempfile::tempdir().expect("temp dir");
+    write_dir(dir1.path(), &package_files(&base));
+    let pkg1 = load(&Source::Dir(dir1.path().to_path_buf()), None).expect("loads");
+    let rev1 = review(&pkg1, &FakeHost::new(), current_os());
+
+    let mut changed = base.clone();
+    changed["contributes"]["agentHooks"][0]["args"] = serde_json::json!(["--relaxed"]);
+    let dir2 = tempfile::tempdir().expect("temp dir");
+    write_dir(dir2.path(), &package_files(&changed));
+    let pkg2 = load(&Source::Dir(dir2.path().to_path_buf()), None).expect("loads");
+    let rev2 = review(&pkg2, &FakeHost::new(), current_os());
+
+    assert_ne!(rev1.consent, rev2.consent);
+}

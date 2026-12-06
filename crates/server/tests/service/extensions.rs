@@ -660,3 +660,131 @@ async fn log_lists_the_runs_of_a_package_and_refuses_an_id_that_is_not_one() {
     assert_eq!(remote_code(&invalid), codes::EXTENSION_NOT_FOUND);
     stop(running).await;
 }
+
+#[tokio::test]
+async fn extension_settings_get_set_validate_and_clear_on_remove() {
+    use massorca_protocol::methods::extensions::{
+        self as wire, ExtensionRef, ExtensionSettingValue, ExtensionSettings,
+        ExtensionSettingsSetParams,
+    };
+
+    let home = temp_home();
+    let package = temp_home();
+    write_package(package.path());
+    let manifest_path = package.path().join("extension.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).expect("read"))
+            .expect("json");
+    manifest["contributes"]["settings"] = json!([
+        {
+            "key": "mode",
+            "title": "Mode",
+            "type": "enum",
+            "choices": ["fast", "safe"],
+            "default": "fast"
+        },
+        {
+            "key": "token",
+            "title": "Token",
+            "type": "secret_ref",
+            "default": null
+        }
+    ]);
+    std::fs::write(&manifest_path, manifest.to_string()).expect("write manifest");
+
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let mut subscription = client.subscribe_events().await.expect("subscribe");
+    let source = format!("dir:{}", package.path().display());
+    let review = client.extension_inspect(&source).await.expect("inspect");
+    client
+        .extension_install(&ExtensionInstallParams {
+            source,
+            consent: Some(review.consent),
+            run_installer: false,
+            sha256: None,
+            agent_token: None,
+        })
+        .await
+        .expect("install");
+    let _installed_event = next_event(&mut subscription).await;
+
+    let initial: ExtensionSettings = client
+        .call(
+            wire::SETTINGS_GET,
+            &ExtensionRef {
+                id: "acme.kit".to_owned(),
+            },
+        )
+        .await
+        .expect("get");
+    assert_eq!(initial.settings.len(), 2);
+    assert_eq!(initial.settings[0].value, json!("fast"));
+    assert!(initial.settings[0].is_default);
+
+    let updated: ExtensionSettingValue = client
+        .call(
+            wire::SETTINGS_SET,
+            &ExtensionSettingsSetParams {
+                id: "acme.kit".to_owned(),
+                key: "mode".to_owned(),
+                value: json!("safe"),
+            },
+        )
+        .await
+        .expect("set enum");
+    assert_eq!(updated.value, json!("safe"));
+    assert!(!updated.is_default);
+    assert_eq!(
+        next_event(&mut subscription).await,
+        ChangeEvent {
+            topic: events::TOPIC_CONFIG_CHANGED.to_owned(),
+            id: "ext:acme.kit/mode".to_owned(),
+        }
+    );
+
+    let bad_secret = client
+        .call::<_, ExtensionSettingValue>(
+            wire::SETTINGS_SET,
+            &ExtensionSettingsSetParams {
+                id: "acme.kit".to_owned(),
+                key: "token".to_owned(),
+                value: json!("sk-plaintext-secret"),
+            },
+        )
+        .await
+        .expect_err("plaintext secret refused");
+    assert_eq!(remote_code(&bad_secret), codes::EXTENSION_SETTING_INVALID);
+
+    let secret_ref: ExtensionSettingValue = client
+        .call(
+            wire::SETTINGS_SET,
+            &ExtensionSettingsSetParams {
+                id: "acme.kit".to_owned(),
+                key: "token".to_owned(),
+                value: json!("KIT_API_TOKEN"),
+            },
+        )
+        .await
+        .expect("set secret_ref");
+    assert_eq!(secret_ref.value, json!("KIT_API_TOKEN"));
+    let _cfg_event = next_event(&mut subscription).await;
+
+    client
+        .extension_remove(&ExtensionRemoveParams {
+            id: "acme.kit".to_owned(),
+            ..ExtensionRemoveParams::default()
+        })
+        .await
+        .expect("remove");
+    stop(running).await;
+
+    let store = Store::open(profile(home.path(), "default").store_path()).expect("store");
+    assert!(
+        store
+            .list_settings(Some("ext:acme.kit"))
+            .expect("list")
+            .is_empty(),
+        "remove clears ext:<package_id> settings rows"
+    );
+}

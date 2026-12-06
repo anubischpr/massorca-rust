@@ -255,3 +255,76 @@ fn a_contributed_document_must_be_in_the_package() {
         other => panic!("expected a missing theme file, got {other:?}"),
     }
 }
+
+#[test]
+fn instructions_output_styles_and_subagents_validate_paths_and_files() {
+    let value = with(
+        data_only(),
+        json!({
+            "instructions": [{ "id": "persona", "title": "Persona", "path": "instructions/persona.md" }],
+            "outputStyles": [{ "id": "gentleman", "name": "Gentleman", "path": "styles/gentleman.md", "description": "Direct mentor" }],
+            "subagents": [{ "id": "reviewer", "name": "Reviewer", "description": "Reviews diffs", "path": "subagents/reviewer.md" }]
+        }),
+    );
+    let manifest = load(&bytes(&value)).expect("valid agent data contributions");
+    assert!(
+        check_files_present(
+            &manifest,
+            [
+                "instructions/persona.md",
+                "styles/gentleman.md",
+                "subagents/reviewer.md",
+            ]
+        )
+        .is_ok()
+    );
+    match check_files_present(&manifest, Vec::<&str>::new()) {
+        Err(Error::MissingFiles(missing)) => {
+            let paths: Vec<&str> = missing.iter().map(|p| p.path.as_str()).collect();
+            assert_eq!(
+                paths,
+                [
+                    "/contributes/instructions/0/path",
+                    "/contributes/outputStyles/0/path",
+                    "/contributes/subagents/0/path",
+                ]
+            );
+        }
+        other => panic!("expected missing files, got {other:?}"),
+    }
+
+    let bad = with(
+        data_only(),
+        json!({
+            "instructions": [{ "id": "persona", "title": " ", "path": "../bad.md" }],
+            "outputStyles": [{ "id": "gentleman", "name": "", "path": "styles/gentleman.md" }],
+            "subagents": [{ "id": "reviewer", "name": "Reviewer", "description": "", "path": "/abs.md" }]
+        }),
+    );
+    let found = problems(&bad);
+    assert!(has(
+        &found,
+        "/contributes/instructions/0/title",
+        "is required"
+    ));
+    assert!(has(
+        &found,
+        "/contributes/instructions/0/path",
+        "parent-directory segment"
+    ));
+    assert!(has(
+        &found,
+        "/contributes/outputStyles/0/name",
+        "is required"
+    ));
+    assert!(has(
+        &found,
+        "/contributes/subagents/0/description",
+        "is required"
+    ));
+    assert!(has(
+        &found,
+        "/contributes/subagents/0/path",
+        "absolute path"
+    ));
+}
