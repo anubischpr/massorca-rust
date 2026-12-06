@@ -6,6 +6,8 @@
 pub mod state;
 
 mod columns;
+#[cfg(test)]
+mod frame_renders_tests;
 pub(crate) mod reasoning_slider;
 
 pub use reasoning_slider::AgentBrand;
