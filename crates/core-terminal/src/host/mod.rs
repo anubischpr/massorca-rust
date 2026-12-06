@@ -1,8 +1,11 @@
 //! Standalone per-profile Terminal Host process and authenticated local IPC (decision 0240).
 
 pub mod auth;
+pub mod client;
 pub mod manifest;
+pub mod proxy;
 pub mod server;
+pub mod wire;
 
 use std::{io, path::PathBuf};
 
@@ -14,9 +17,11 @@ use interprocess::local_socket::{GenericNamespaced, ToNsName};
 use massorca_profile::{Profile, RootAccessError};
 
 pub use auth::{HostToken, TOKEN_FILE, read_token, token_path, write_token};
+pub use client::HostTerminalClient;
 pub use manifest::{
     HOST_PROTOCOL_NAME, HostManifest, manifest_path, read_manifest, write_manifest,
 };
+pub use proxy::HostAttachment;
 pub use server::{RunningHost, connect_authenticated, send_request, start_host};
 
 #[derive(Debug, thiserror::Error)]
