@@ -934,3 +934,67 @@ fn rename_from_generated_renames_a_generated_workspace_and_its_branch_and_refuse
         "a named branch is the person's"
     );
 }
+
+#[test]
+fn row_name_sets_prints_survives_restart_and_clears_via_cli() {
+    let sandbox = Sandbox::new();
+    let notes = sandbox.home().join("notes");
+    std::fs::create_dir_all(&notes).expect("create folder");
+    let notes_text = path_text(&notes);
+    sandbox.json_ok(
+        "default",
+        &["project", "add", notes_text.as_str(), "--folder"],
+    );
+    let created = sandbox.json_ok("default", &["workspace", "create", "notes", "main"]);
+    assert!(created.get("row_name").is_none());
+
+    let updated = sandbox.json_ok(
+        "default",
+        &[
+            "workspace",
+            "update",
+            "main",
+            "--row-name",
+            "  Billing fix  ",
+        ],
+    );
+    assert_eq!(updated["row_name"], "Billing fix");
+    assert_eq!(updated["id"], created["id"]);
+    assert_eq!(updated["name"], "main");
+
+    sandbox
+        .run("default", &["workspace", "show", "main"])
+        .success()
+        .stdout(contains("row name: Billing fix"));
+    sandbox
+        .run("default", &["workspace", "list"])
+        .success()
+        .stdout(contains("ROW NAME"))
+        .stdout(contains("Billing fix"));
+
+    sandbox.run("default", &["service", "restart"]).success();
+
+    let shown = sandbox.json_ok("default", &["workspace", "show", "main"]);
+    assert_eq!(shown["row_name"], "Billing fix");
+    let listed = sandbox.json_ok("default", &["workspace", "list"]);
+    assert_eq!(listed["workspaces"][0]["row_name"], "Billing fix");
+
+    let refused = sandbox
+        .run(
+            "default",
+            &with_json(&["workspace", "update", "main", "--row-name", "bad\nline"]),
+        )
+        .code(1);
+    assert_eq!(
+        single_document(&refused)["error"]["code"],
+        "request.invalid_params"
+    );
+
+    let cleared = sandbox.json_ok(
+        "default",
+        &["workspace", "update", "main", "--row-name", ""],
+    );
+    assert!(cleared.get("row_name").is_none());
+    let shown_after = sandbox.json_ok("default", &["workspace", "show", "main"]);
+    assert!(shown_after.get("row_name").is_none());
+}

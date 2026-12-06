@@ -4,6 +4,8 @@
 //! keeps a prompt queue (decision 0084), Send while the agent is busy queues the text, and the dock above the
 //! composer draws the session's queue from the store.
 
+use std::rc::Rc;
+
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, SharedString, Subscription, WeakEntity, div, px};
 use massorca_protocol::methods::agents::{
@@ -20,6 +22,9 @@ use massorca_ui::components::agent_status::{
 };
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::composer::{Composer, ComposerEvent};
+use massorca_ui::components::model_picker::frame_interval::{
+    FrameIntervalSink, FrameIntervalSummary,
+};
 use massorca_ui::components::model_picker::{Choice, PickerState};
 use massorca_ui::components::queued_message::{QueuedMessages, QueuedMessagesEvent};
 use massorca_ui::components::select::{SelectEvent, SelectView};
@@ -48,7 +53,7 @@ use crate::model::parent_wait::{child_wait, elapsed_words};
 use crate::model::permission_modes::{SessionModes, mode_to_set, session_modes};
 use crate::model::remote_sessions::host_label_of_session;
 use crate::model::session_ended::{
-    ENDED, ENDED_NOT_RESUMABLE, START_NEW, ended_offer, refusal_says_conversation_gone,
+    ENDED, ENDED_NOT_RESUMABLE, START_NEW, can_resume, ended_offer, refusal_says_conversation_gone,
     screen_says_conversation_gone,
 };
 use crate::model::shell::AgentState;
@@ -154,7 +159,7 @@ pub(super) fn composer_terms(
 
 /// The bar of an ended terminal-arm session: its reason and the one action its state offers.
 pub(super) struct EndedFrame {
-    pub reason: &'static str,
+    pub reason: String,
     pub resume: bool,
     pub start_new: bool,
     /// A call is in flight, or the service is not connected: the actions wait.
@@ -231,9 +236,19 @@ fn transcript_body(
     div().flex_1().min_h_0().child(view).into_any_element()
 }
 
+/// Writes the effort bar's frame intervals to the desktop log while `MASSORCA_DEBUG_FRAME_INTERVAL=1` is set.
+fn install_frame_interval_log(cx: &mut App) {
+    if cx.has_global::<FrameIntervalSink>() {
+        return;
+    }
+    let log = |summary: FrameIntervalSummary| tracing::info!("{}", summary);
+    cx.set_global(FrameIntervalSink(Rc::new(log)));
+}
+
 /// The session view: its header, then the terminal's pane, or the refusal of its attach with Retry, then the notice of
 /// a refused stop or resume, and the composer.
 pub(super) fn session_page(frame: SessionFrame, cx: &mut App) -> AnyElement {
+    install_frame_interval_log(cx);
     let theme = *cx.theme();
     let p = theme.palette;
     let wait_shell = frame.shell.clone();
@@ -584,9 +599,12 @@ impl Shell {
             Some(view) => (Some(view.surface.clone()), view.failure.clone()),
             None => (None, None),
         };
-        let resumable = kinds
+        // An ended run's terminal may already be gone: its refused attach is not an error to retry.
+        let failure = failure.filter(|_| session.execution.state != TerminalState::Exited);
+        let kind_resumable = kinds
             .iter()
             .any(|kind| kind.id == session.kind && kind.resumable);
+        let resumable = can_resume(&session, kind_resumable);
         let call = self.session_calls.get(&id).copied();
         let terms = composer_terms(&session, resumable, call);
         let modes = kinds
@@ -645,10 +663,10 @@ impl Shell {
                 screen_says_conversation_gone((0..feed.lines()).map(|row| feed.row_text(row)))
             });
             let gone = self.session_resume_gone.contains(&id) || shown_gone;
-            let offer = ended_offer(resumable, gone);
+            let offer = ended_offer(&session, resumable, gone);
             let reason = match call {
-                Some(SessionCall::Resuming) => RESUMING,
-                Some(SessionCall::Starting) => STARTING,
+                Some(SessionCall::Resuming) => RESUMING.to_owned(),
+                Some(SessionCall::Starting) => STARTING.to_owned(),
                 _ => offer.reason,
             };
             EndedFrame {
@@ -849,6 +867,7 @@ impl Shell {
                 }
                 ComposerEvent::Stop => shell.stop_session(&id, cx),
                 ComposerEvent::RefreshModels(agent) => shell.refresh_agent_models(*agent, cx),
+                ComposerEvent::ListingOpened(agent) => shell.open_agent_listing(*agent, cx),
                 ComposerEvent::Resume => shell.resume_session(&id, cx),
                 ComposerEvent::AccessChanged(index) => shell.set_session_mode(&id, *index, cx),
                 ComposerEvent::ModelChanged(choice) => shell.set_session_options(&id, choice, cx),

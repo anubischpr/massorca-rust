@@ -75,6 +75,15 @@ const ERROR_CODES: &[(&str, &str)] = &[
     ),
     (codes::GIT_AUTH_REQUIRED, "git.auth_required"),
     (codes::GIT_HOST_KEY_UNKNOWN, "git.host_key_unknown"),
+    (codes::SSH_HOST_KEY_CHANGED, "ssh.host_key_changed"),
+    (codes::SSH_HOST_KEY_UNKNOWN, "ssh.host_key_unknown"),
+    (
+        codes::SSH_SECURITY_KEY_REQUIRED,
+        "ssh.security_key_required",
+    ),
+    (codes::SSH_KERBEROS_FAILED, "ssh.kerberos_failed"),
+    (codes::SSH_LOGIN_REFUSED, "ssh.login_refused"),
+    (codes::SSH_ASKPASS_UNSUPPORTED, "ssh.askpass_unsupported"),
     (codes::GIT_REMOTE_UNREACHABLE, "git.remote_unreachable"),
     (codes::GIT_REMOTE_NOT_FOUND, "git.remote_not_found"),
     (codes::GIT_NO_UPSTREAM, "git.no_upstream"),
@@ -92,6 +101,7 @@ const ERROR_CODES: &[(&str, &str)] = &[
     (codes::WORKSPACE_BUSY, "workspace.busy"),
     (codes::WORKSPACE_MAIN_WORKTREE, "workspace.main_worktree"),
     (codes::WORKSPACE_HAS_CHILDREN, "workspace.has_children"),
+    (codes::WORKSPACE_PARENT_CYCLE, "workspace.parent_cycle"),
     (
         codes::WORKSPACE_REQUEST_ID_RESERVED,
         "workspace.request_id_reserved",
@@ -235,6 +245,8 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::WORKSPACE_STOP_RUNS, "workspace-stop-runs/1");
     assert_eq!(capabilities::WORKSPACE_ARCHIVE, "workspace-archive/1");
     assert_eq!(capabilities::WORKSPACE_PIN, "workspace-pin/1");
+    assert_eq!(capabilities::WORKSPACE_LINEAGE, "workspace-lineage/1");
+    assert_eq!(capabilities::WORKSPACE_ROW_NAME, "workspace-row-name/1");
     assert_eq!(capabilities::GIT, "git/1");
     assert_eq!(capabilities::GIT_REBASE_BASE, "git-rebase-base/1");
     assert_eq!(capabilities::HOSTED_REVIEW, "hosted-review/1");
@@ -247,6 +259,9 @@ fn capability_names_match_the_contract() {
     assert_eq!(capabilities::EVENTS, "events/1");
     assert_eq!(capabilities::CONFIG, "config/1");
     assert_eq!(capabilities::TERMINALS, "terminals/1");
+    assert_eq!(capabilities::TERMINAL_WAIT, "terminal-wait/1");
+    assert_eq!(capabilities::TERMINAL_SECRETS_ENV, "terminal-secrets-env/1");
+    assert_eq!(capabilities::TERMINAL_REFERENCE, "terminal-reference/1");
     assert_eq!(capabilities::BINARY_FRAMES, "binary-frames/1");
     assert_eq!(capabilities::AGENTS, "agents/1");
     assert_eq!(capabilities::AGENT_MODES, "agent-modes/1");

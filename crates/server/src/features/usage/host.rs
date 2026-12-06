@@ -276,16 +276,23 @@ fn read_with(
 /// An agent service over an in-memory store and `profile`, that starts nothing, for the readers' tests.
 #[cfg(test)]
 pub(super) fn test_agents(profile: &Path) -> Agents {
+    test_agents_with_store(
+        profile,
+        massorca_core_store::Store::open_in_memory().expect("an in-memory store"),
+    )
+}
+
+/// The same agent service over `store`, so a test can register accounts in it.
+#[cfg(test)]
+pub(super) fn test_agents_with_store(profile: &Path, store: massorca_core_store::Store) -> Agents {
     use std::sync::Arc;
 
     use massorca_core_agents::{AgentsConfig, BuiltInPackages};
     use massorca_core_git::Git;
-    use massorca_core_store::Store;
     use massorca_core_terminal::shell::EnvSnapshot;
     use massorca_core_terminal::{ManagerConfig, TerminalManager};
     use massorca_core_workspace::Workspaces;
 
-    let store = Store::open_in_memory().expect("an in-memory store");
     Agents::new(AgentsConfig {
         store: store.clone(),
         terminals: TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test")),
@@ -609,6 +616,7 @@ mod tests {
         let agents = test_agents(dir.path());
         let search = SearchEnv::default();
         assert!(rows_with(&agents, &search, dir.path()).is_empty());
+        let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
         let _fake = test_hooks::override_origin("gentle-shell", "http://127.0.0.1:9");
         let listed = rows_with(&agents, &search, dir.path());
         assert_eq!(listed.len(), 1);

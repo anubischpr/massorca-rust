@@ -154,14 +154,18 @@ pub fn folder_start_workspace<'a>(
     })
 }
 
-/// The branch popover's choices as Send reads them (D-AG-01). A blank base takes the project's base. The name is
-/// derived from the prompt; a name typed anywhere is never changed.
+/// The branch popover's choices as Send reads them (D-AG-01). When `existing_branch` is false, a blank base takes
+/// the project's base; when `existing_branch` is true, `base` names the existing local branch to check out. The name
+/// is derived from the prompt; a name typed anywhere is never changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkspaceDetails {
     /// Blank takes the prompt's first words, or the service's generated name.
     pub name: String,
-    /// The branch the new worktree starts from; blank takes the project's base.
+    /// The branch the new worktree starts from (`existing_branch == false`) or checks out (`existing_branch == true`);
+    /// blank takes the project's base when creating a new branch.
     pub base: String,
+    /// Check out an existing local branch (`existing_branch: true`) instead of creating a new branch.
+    pub existing_branch: bool,
     /// The "New worktree" switch is off: Send registers the project's own checkout instead (`workspace-in-place/1`).
     pub in_place: bool,
 }
@@ -173,9 +177,16 @@ pub struct BranchPill {
     pub detail: String,
 }
 
-/// The branch pill's labels: a new worktree from the base the popover names, else the project's base, else the default
-/// branch.
+/// The branch pill's labels: an existing local branch when `existing_branch` is set, else a new worktree from the
+/// base the popover names, else the project's base, else the default branch.
 pub fn branch_pill(details: &WorkspaceDetails, project_base: Option<&str>) -> BranchPill {
+    if details.existing_branch {
+        let branch = non_empty(&details.base).unwrap_or_else(|| "choose a branch".to_owned());
+        return BranchPill {
+            label: "Existing branch".to_owned(),
+            detail: branch,
+        };
+    }
     let base = non_empty(&details.base)
         .or_else(|| project_base.and_then(non_empty))
         .unwrap_or_else(|| "the default branch".to_owned());
@@ -226,6 +237,10 @@ pub fn create_params(
     offers: NameOffers,
 ) -> WorkspaceCreateParams {
     let typed = non_empty(&details.name);
+    let existing_branch = !details.in_place && details.existing_branch;
+    let picked = (!details.in_place)
+        .then(|| non_empty(&details.base))
+        .flatten();
     let mut params = WorkspaceCreateParams {
         startup_agent: None,
         in_place: details.in_place,
@@ -237,13 +252,13 @@ pub fn create_params(
                 workspace_name_seed(prompt)
             }
         }),
-        branch: None,
-        base: if details.in_place {
-            None
+        branch: if existing_branch {
+            picked.clone()
         } else {
-            non_empty(&details.base)
+            None
         },
-        existing_branch: false,
+        base: if existing_branch { None } else { picked },
+        existing_branch,
         refresh_base: false,
         path: None,
         request_id: None,
@@ -255,12 +270,12 @@ pub fn create_params(
     params
 }
 
-/// Sets `unique_name` and `name_generated` on a create (decision 0111). Only a name the desktop derived from the prompt is
-/// made free or renamed, and a named or existing branch is the person's, so its name is never renamed.
+/// Sets `unique_name` and `name_generated` on a create (decision 0111). Only a name the desktop derived from the prompt
+/// when the service also derives the branch is made free or renamed; a named or existing branch is the person's.
 pub fn set_name_options(params: &mut WorkspaceCreateParams, derived: bool, offers: NameOffers) {
-    params.unique_name = derived && offers.unique_name;
-    params.name_generated =
-        derived && offers.rename && params.branch.is_none() && !params.existing_branch;
+    let service_derives = derived && params.branch.is_none() && !params.existing_branch;
+    params.unique_name = service_derives && offers.unique_name;
+    params.name_generated = service_derives && offers.rename;
 }
 
 /// The text trimmed, or `None` when nothing is left of it.
@@ -433,6 +448,7 @@ mod tests {
         let details = WorkspaceDetails {
             name: String::new(),
             base: " release ".into(),
+            existing_branch: false,
             in_place: false,
         };
         let offers = NameOffers {
@@ -562,6 +578,28 @@ mod tests {
             !existing.name_generated,
             "an existing branch is the person's"
         );
+    }
+
+    #[test]
+    fn a_picked_existing_branch_sets_existing_branch_and_omits_base_and_service_renaming() {
+        let details = WorkspaceDetails {
+            name: String::new(),
+            base: " feat/existing ".into(),
+            existing_branch: true,
+            in_place: false,
+        };
+        let offers = NameOffers {
+            unique_name: true,
+            rename: true,
+        };
+        let params = create_params("p1", "fix the login", &details, offers);
+        assert!(params.existing_branch);
+        assert_eq!(params.branch.as_deref(), Some("feat/existing"));
+        assert_eq!(params.base, None);
+        assert!(!params.unique_name && !params.name_generated);
+        let pill = branch_pill(&details, Some("main"));
+        assert_eq!(pill.label, "Existing branch");
+        assert_eq!(pill.detail, "feat/existing");
     }
 
     #[test]

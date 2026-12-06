@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Context, Entity, Subscription, WeakEntity, Window, div, px};
+use massorca_protocol::methods::git::branch::GitBranch;
 use massorca_protocol::methods::projects::{Project, ProjectKind};
 use massorca_ui::components::composer::Composer;
 use massorca_ui::components::menu::{MenuEntry, MenuItem};
@@ -24,9 +25,7 @@ use massorca_ui::tokens::{
 use massorca_ui::{ActiveTheme, Icon, IconName, IconSize, TextStyled, Theme};
 
 use super::Shell;
-use super::start_page::{
-    key_hints, profile_banner, project_title_link, refuse_send, starting_line,
-};
+use super::start_page::{profile_banner, project_title_link, refuse_send, starting_line};
 use super::start_placement::{host_pill, off_pill, pill, pill_focus, placement_card};
 use super::workspace_dialogs::{MenuTarget, ProjectMenuChoice, project_menu};
 use crate::model::home_start::{
@@ -41,6 +40,13 @@ use crate::model::start_page::{StartMode, StartingSession, TERMINAL_NOTE};
 use crate::model::workspace_flow::{NO_PROJECT_LABEL, ProjectChoice};
 use crate::service::StoreUpdate;
 use crate::service::create_for_start;
+
+/// One local branch shown in the Home start branch popover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BranchOption {
+    pub name: String,
+    pub in_use: bool,
+}
 
 /// What the page draws, gathered by the shell for one frame.
 pub(super) struct HomeFrame {
@@ -62,7 +68,7 @@ pub(super) struct HomeFrame {
     /// Whether the project is a folder, which has no worktree or branch.
     pub folder: bool,
     /// The branches the popover lists: the project's base until the service lists the project's branches.
-    pub branches: Vec<String>,
+    pub branches: Vec<BranchOption>,
     /// The branch popover's selection and whether it is open.
     pub details: HomeDetails,
     /// Whether the service registers a project's own checkout (`workspace-in-place/1`); without it the switch stays on.
@@ -76,10 +82,14 @@ pub(super) struct HomeDetails {
     pub branch_menu: bool,
     /// The branch the new worktree starts from, once picked; `None` takes the project's base.
     pub base: Option<String>,
+    /// The existing local branch to check out (`existing_branch: true`), once picked.
+    pub existing: Option<String>,
+    /// Whether the "Use existing branch" switch is on.
+    pub existing_branch: bool,
     /// Whether the "New worktree" switch is on; off, Send registers the project's own checkout (`workspace-in-place/1`).
     pub new_worktree: bool,
     /// The branches a workspace of the project listed, with the project they belong to.
-    pub listed: Option<(String, Vec<String>)>,
+    pub listed: Option<(String, Vec<GitBranch>)>,
     pub search: Entity<TextField>,
     /// Redraws the popover as the search changes.
     _search_events: Rc<Subscription>,
@@ -97,6 +107,8 @@ impl HomeDetails {
         Self {
             branch_menu: false,
             base: None,
+            existing: None,
+            existing_branch: false,
             new_worktree: true,
             listed: None,
             search,
@@ -104,11 +116,24 @@ impl HomeDetails {
         }
     }
 
-    /// What Send reads from the popover: the base picked. The name comes from the prompt, never from the popover.
+    /// Clears branch choices when the Home project changes so one repository's branch never carries into another.
+    pub(super) fn reset_for_project(&mut self) {
+        self.base = None;
+        self.existing = None;
+        self.existing_branch = false;
+    }
+
+    /// What Send reads from the popover: the base or existing branch picked. The name comes from the prompt.
     fn values(&self) -> WorkspaceDetails {
+        let base = if self.existing_branch {
+            self.existing.clone()
+        } else {
+            self.base.clone()
+        };
         WorkspaceDetails {
             name: String::new(),
-            base: self.base.clone().unwrap_or_default(),
+            base: base.unwrap_or_default(),
+            existing_branch: self.existing_branch,
             in_place: !self.new_worktree,
         }
     }
@@ -274,7 +299,6 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
                     .child(TERMINAL_NOTE),
             )
         })
-        .child(key_hints(&theme))
         .when_some(frame.starting.clone(), |column, status| {
             column.child(starting_line(status, &theme))
         });
@@ -294,8 +318,8 @@ pub(super) fn home_page(frame: HomeFrame, window: &mut Window, cx: &mut App) -> 
         .into_any_element()
 }
 
-/// The branch popover (D-AG-01): the "New worktree" switch, which stays on, and the branch row, a search over the
-/// project's branches that picks the base the new worktree starts from. A blank base takes the project's.
+/// The branch popover (D-AG-01): the "New worktree" switch, the "Use existing branch" switch, and the branch row, a
+/// search over the project's local branches.
 fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> impl IntoElement {
     let (details, branches) = (&frame.details, frame.branches.as_slice());
     let project_base = frame.project_base.as_deref();
@@ -306,13 +330,28 @@ fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> impl IntoElemen
         .and_then(worktree_location_hint);
     let p = &theme.palette;
     let query = details.search.read(cx).text().to_lowercase();
-    let picked = details
-        .base
-        .clone()
-        .or_else(|| project_base.map(str::to_owned));
-    let current = picked
-        .clone()
-        .unwrap_or_else(|| "the default branch".to_owned());
+    let existing_mode = details.existing_branch;
+    let picked = if existing_mode {
+        details.existing.clone()
+    } else {
+        details
+            .base
+            .clone()
+            .or_else(|| project_base.map(str::to_owned))
+    };
+    let current = if existing_mode {
+        picked
+            .as_deref()
+            .map(|branch| format!("Branch: {branch}"))
+            .unwrap_or_else(|| "Choose an existing local branch.".to_owned())
+    } else {
+        format!(
+            "Branch: {}",
+            picked
+                .clone()
+                .unwrap_or_else(|| "the default branch".to_owned())
+        )
+    };
     let in_place = !details.new_worktree;
     let switch_shell = shell.clone();
     let switch = Switch::new("home-start-new-worktree", details.new_worktree)
@@ -332,29 +371,47 @@ fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> impl IntoElemen
         )
         .into_any_element()
     };
-    let rows = branches
+    let existing_shell = shell.clone();
+    let existing_switch = Switch::new("home-start-existing-branch", existing_mode)
+        .label("Use existing branch")
+        .on_change(move |on, _, cx| {
+            let _ = existing_shell.update(cx, |shell, cx| shell.set_home_existing_mode(on, cx));
+        });
+    let filtered: Vec<&BranchOption> = branches
         .iter()
-        .filter(|branch| query.is_empty() || branch.to_lowercase().contains(&query))
-        .enumerate()
-        .map(|(index, branch)| {
-            let shell = shell.clone();
-            let value = branch.clone();
-            let chosen = picked.as_deref() == Some(branch.as_str());
-            let row = format!("home-start-branch-row-{index}");
-            div()
-                .id(row.clone())
-                .debug_selector(move || row.clone())
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .h(px(SIZE_CONTROL_DEFAULT))
-                .px(px(SPACE_2))
-                .rounded(px(RADIUS_MD))
-                .text_style(TYPE_BODY)
+        .filter(|branch| query.is_empty() || branch.name.to_lowercase().contains(&query))
+        .collect();
+    let rows = filtered.iter().enumerate().map(|(index, option)| {
+        let shell = shell.clone();
+        let value = option.name.clone();
+        let chosen = picked.as_deref() == Some(option.name.as_str());
+        let row = format!("home-start-branch-row-{index}");
+        let base_row = div()
+            .id(row.clone())
+            .debug_selector(move || row.clone())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .h(px(SIZE_CONTROL_DEFAULT))
+            .px(px(SPACE_2))
+            .rounded(px(RADIUS_MD))
+            .text_style(TYPE_BODY);
+        if option.in_use {
+            base_row
+                .text_color(p.text.disabled)
+                .child(option.name.clone())
+                .child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(p.text.tertiary)
+                        .child("checked out"),
+                )
+        } else {
+            base_row
                 .text_color(p.text.primary)
                 .state_fills(theme, Surface::Overlay)
-                .child(branch.clone())
+                .child(option.name.clone())
                 .when(chosen, |row| {
                     row.child(
                         Icon::new(IconName::Check)
@@ -363,10 +420,17 @@ fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> impl IntoElemen
                     )
                 })
                 .on_click(move |_, _, cx| {
-                    let _ =
-                        shell.update(cx, |shell, cx| shell.set_home_base(Some(value.clone()), cx));
+                    let _ = shell.update(cx, |shell, cx| {
+                        if existing_mode {
+                            shell.set_home_existing_branch(Some(value.clone()), cx);
+                        } else {
+                            shell.set_home_base(Some(value.clone()), cx);
+                        }
+                    });
                 })
-        });
+        }
+    });
+    let empty_existing = existing_mode && filtered.is_empty();
     div()
         .debug_selector(|| "home-start-branch-popover".to_owned())
         .w_full()
@@ -390,9 +454,14 @@ fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> impl IntoElemen
             column
                 .child(
                     div()
+                        .debug_selector(|| "home-start-existing-branch".to_owned())
+                        .child(existing_switch),
+                )
+                .child(
+                    div()
                         .text_style(TYPE_CAPTION)
                         .text_color(p.text.secondary)
-                        .child(format!("Branch: {current}")),
+                        .child(current),
                 )
                 .when_some(location, |column, hint| {
                     column.child(
@@ -408,6 +477,15 @@ fn branch_popover(frame: &HomeFrame, theme: &Theme, cx: &App) -> impl IntoElemen
                         .debug_selector(|| "home-start-branch-list".to_owned())
                         .flex()
                         .flex_col()
+                        .when(empty_existing, |list| {
+                            list.child(
+                                div()
+                                    .px(px(SPACE_2))
+                                    .text_style(TYPE_CAPTION)
+                                    .text_color(p.text.tertiary)
+                                    .child("No local branches found."),
+                            )
+                        })
                         .children(rows),
                 )
         })
@@ -492,8 +570,9 @@ impl Shell {
         .detach();
     }
 
-    /// The branches the popover lists: the project's base first, then the branches a workspace of the project listed.
-    fn home_branch_list(&self, project_base: Option<&str>, cx: &App) -> Vec<String> {
+    /// The branches the popover lists: in New branch mode, the project's base first then listed branches; in Existing
+    /// branch mode, the listed local branches with `in_use` marking branches already checked out in a worktree.
+    fn home_branch_list(&self, project_base: Option<&str>, cx: &App) -> Vec<BranchOption> {
         let chosen = match home_choice(
             &self.store.read(cx).state().projects,
             self.home_project.as_ref(),
@@ -501,14 +580,32 @@ impl Shell {
             Some(ProjectChoice::Project(id)) => Some(id),
             _ => None,
         };
-        let listed: &[String] = match (&self.home_details.listed, chosen) {
+        let listed: &[GitBranch] = match (&self.home_details.listed, chosen) {
             (Some((id, names)), Some(chosen)) if *id == chosen => names.as_slice(),
             _ => &[],
         };
-        let mut branches: Vec<String> = project_base.map(str::to_owned).into_iter().collect();
-        for name in listed {
-            if !branches.contains(name) {
-                branches.push(name.clone());
+        if self.home_details.existing_branch {
+            return listed
+                .iter()
+                .map(|branch| BranchOption {
+                    name: branch.name.clone(),
+                    in_use: branch.current || branch.checked_out_elsewhere,
+                })
+                .collect();
+        }
+        let mut branches: Vec<BranchOption> = project_base
+            .map(|name| BranchOption {
+                name: name.to_owned(),
+                in_use: false,
+            })
+            .into_iter()
+            .collect();
+        for branch in listed {
+            if !branches.iter().any(|item| item.name == branch.name) {
+                branches.push(BranchOption {
+                    name: branch.name.clone(),
+                    in_use: false,
+                });
             }
         }
         branches
@@ -517,7 +614,29 @@ impl Shell {
     /// Picks the branch the new worktree starts from and closes the popover; `None` takes the project's base.
     pub(super) fn set_home_base(&mut self, base: Option<String>, cx: &mut Context<Self>) {
         self.home_details.base = base;
+        self.home_details.existing_branch = false;
         self.home_details.branch_menu = false;
+        cx.notify();
+    }
+
+    /// Picks an existing local branch to check out in a new worktree and closes the popover.
+    pub(super) fn set_home_existing_branch(
+        &mut self,
+        branch: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.home_details.existing = branch;
+        self.home_details.existing_branch = true;
+        self.home_details.branch_menu = false;
+        cx.notify();
+    }
+
+    /// Toggles "Use existing branch" inside the popover and refreshes local branches when opening existing mode.
+    pub(super) fn set_home_existing_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.home_details.existing_branch = on;
+        if on {
+            self.list_home_branches(cx);
+        }
         cx.notify();
     }
 
@@ -616,6 +735,31 @@ impl Shell {
         let mut details = self.home_details.values();
         // The switch is off only where the service registers the project's own checkout (`workspace-in-place/1`).
         details.in_place &= self.store.read(cx).state().workspace_in_place;
+        let existing_folder = match &choice {
+            ProjectChoice::Project(id) => {
+                let state = self.store.read(cx).state();
+                state
+                    .projects
+                    .iter()
+                    .find(|project| &project.id == id)
+                    .and_then(|project| folder_start_workspace(project, &state.workspaces))
+                    .map(|workspace| workspace.id.clone())
+            }
+            ProjectChoice::NoProject => None,
+        };
+        if matches!(choice, ProjectChoice::Project(_))
+            && existing_folder.is_none()
+            && !details.in_place
+            && details.existing_branch
+            && details.base.trim().is_empty()
+        {
+            return refuse_send(
+                prompt,
+                &composer,
+                "Choose a local branch or turn off Use existing branch.".to_owned(),
+                cx,
+            );
+        }
         let chat = self.start_mode(HOME_START, cx) == StartMode::Chat;
         self.start_pending = Some(StartingSession {
             workspace: HOME_START.to_owned(),
@@ -631,18 +775,6 @@ impl Shell {
                 unique_name: state.workspace_unique_name,
                 rename: state.workspace_rename,
             }
-        };
-        let existing_folder = match &choice {
-            ProjectChoice::Project(id) => {
-                let state = self.store.read(cx).state();
-                state
-                    .projects
-                    .iter()
-                    .find(|project| &project.id == id)
-                    .and_then(|project| folder_start_workspace(project, &state.workspaces))
-                    .map(|workspace| workspace.id.clone())
-            }
-            ProjectChoice::NoProject => None,
         };
         let prompt = prompt.to_owned();
         let shell = cx.entity().downgrade();

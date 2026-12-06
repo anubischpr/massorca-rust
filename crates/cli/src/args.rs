@@ -450,7 +450,8 @@ pub enum WorkspaceCommand {
     /// Creates a worktree on a new branch (git project), or registers a folder (folder project). With `--in-place`,
     /// registers the project's own checkout instead (decision 0112).
     Create(Box<WorkspaceCreateArgs>),
-    /// Lists every workspace that is not archived, or only those of one project; `--archived` adds the archived ones.
+    /// Lists every workspace that is not archived, or only those of one project; `--archived` adds the archived ones,
+    /// and `--parent` only the children of one workspace.
     List(WorkspaceListArgs),
     /// Shows one workspace, selected by id, name or path.
     Show {
@@ -477,6 +478,11 @@ pub enum WorkspaceCommand {
         /// Workspace id, name or path.
         workspace: String,
     },
+    /// Sets or clears the parent of a workspace (decision 0202).
+    Parent {
+        #[command(subcommand)]
+        command: WorkspaceParentCommand,
+    },
     /// Shows the workspace that contains the current directory, or the one that contains --path.
     Current(WorkspaceCurrentArgs),
     /// Removes a workspace. A worktree is deleted with its directory; a folder and an in-place workspace (the project's
@@ -500,7 +506,7 @@ pub enum WorkspaceCommand {
         #[arg(long)]
         allow_failed_archive: bool,
     },
-    /// Renames a workspace or sets its comment. A worktree's directory and branch keep their names.
+    /// Renames a workspace or sets its comment or one-line row name. A worktree's directory and branch keep their names.
     Update {
         /// Workspace id, name or path.
         workspace: String,
@@ -510,6 +516,9 @@ pub enum WorkspaceCommand {
         /// The comment shown on the workspace; an empty one clears it.
         #[arg(long)]
         comment: Option<String>,
+        /// A manual one-line label for the workspace row; an empty one clears it.
+        #[arg(long, value_name = "ROW_NAME")]
+        row_name: Option<String>,
     },
     /// Renames a workspace whose name the service chose, and its unpublished branch. The folder keeps its name.
     Rename {
@@ -532,6 +541,23 @@ pub enum WorkspaceCommand {
     /// Lists a workspace's agent sessions and terminals, or with --stop ends every live run and terminal in it; the
     /// workspace itself stays.
     Sessions(WorkspaceSessionsArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceParentCommand {
+    /// Makes PARENT the parent of WORKSPACE, which `workspace list --parent PARENT` then lists. A workspace cannot be its
+    /// own parent, and no loop of parents is allowed.
+    Set {
+        /// Workspace id, name or path of the child.
+        workspace: String,
+        /// Workspace id, name or path of the parent.
+        parent: String,
+    },
+    /// Clears the parent of a workspace.
+    Clear {
+        /// Workspace id, name or path.
+        workspace: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -621,6 +647,9 @@ pub struct WorkspaceListArgs {
     /// Lists the archived workspaces too, among the others (decision 0187).
     #[arg(long)]
     pub archived: bool,
+    /// Only the children of this workspace, those whose parent it is (id, name or path, decision 0202).
+    #[arg(long, value_name = "WORKSPACE")]
+    pub parent: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -773,8 +802,8 @@ pub enum HostCommand {
     /// Makes no connection.
     Route(HostRouteArgs),
     /// Shows the `ssh` program that SSH routes and installs run, and where it came from: `MASSORCA_SSH`, a fixed
-    /// OpenSSH location or `PATH`. Spawns nothing and reads no ssh configuration.
-    SshInfo,
+    /// OpenSSH location or `PATH`. Spawns nothing unless `--version` asks for `ssh -V`, and reads no ssh configuration.
+    SshInfo(SshInfoArgs),
     /// Shows the memory of the service and of its terminals, read on the host that runs them. Works with --host.
     Memory,
     /// Shows the TCP ports that the processes of each live terminal listen on, read on the host that runs them, with the
@@ -924,6 +953,14 @@ pub struct HostRouteArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct SshInfoArgs {
+    /// Also runs `ssh -V` and prints its banner and whether SSH_ASKPASS brokering is available (OpenSSH 8.4 or later).
+    /// Runs nothing else: no connection and no prompt.
+    #[arg(long)]
+    pub version: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct HostAddSshArgs {
     /// SSH destination, as ssh takes it: [user@]host.
     pub target: String,
@@ -946,4 +983,8 @@ pub struct HostAddSshArgs {
     /// ssh reaches (`host route`).
     #[arg(long)]
     pub tunnel: bool,
+    /// Runs the install's ssh steps without batch mode, so ssh can ask on this terminal: a security key touch or PIN,
+    /// a password or passphrase, a new host key. Every step is one ssh run and may ask again.
+    #[arg(long)]
+    pub interactive: bool,
 }

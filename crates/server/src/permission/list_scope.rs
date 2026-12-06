@@ -4,10 +4,10 @@
 use massorca_core_agents::RunIdentity;
 use massorca_core_store::{AutomationRow, Store};
 use massorca_protocol::methods::projects::{Project, ProjectList};
-use massorca_protocol::methods::terminals::{Terminal, TerminalList};
+use massorca_protocol::methods::terminals::{Terminal, TerminalList, TerminalReference};
 use massorca_protocol::methods::workspaces::{UnregisteredWorktree, Workspace, WorkspaceList};
 
-use super::Principal;
+use super::{Permission, Principal};
 
 /// The `workspace.list` reply the principal may see (decision 0191, G-d): the handler's answer, scoped.
 pub(crate) fn scope_workspace_list(principal: &Principal, list: WorkspaceList) -> WorkspaceList {
@@ -52,23 +52,44 @@ pub(crate) fn unregistered_in_scope(
     })
 }
 
-/// The `terminal.list` reply the principal may see (decision 0191, G-d): a run's terminals in its scope, by the
-/// terminal's workspace and that workspace's project. A workspace the store no longer has is in no project's scope.
+/// The `terminal.list` reply the principal may see (decision 0191, G-d; decision 0231):
+/// - An agent run sees only terminals and references whose workspaces lie in its scope.
+/// - Non-HostAdmin callers (e.g. standard paired devices) do not see referenced terminals marked `holds_secrets`.
 pub(crate) fn scope_terminal_list(
     principal: &Principal,
     store: &Store,
     list: TerminalList,
 ) -> TerminalList {
+    let terminals = retain_in_scope(principal, list.terminals, |run, terminal: &Terminal| {
+        workspace_in_scope(store, run, &terminal.workspace_id)
+    });
+    let allow_secret_refs = principal.holds(Permission::HostAdmin);
+    let visible_refs: Vec<TerminalReference> = list
+        .references
+        .into_iter()
+        .filter(|reference| allow_secret_refs || !reference.terminal.holds_secrets)
+        .collect();
+    let references = retain_in_scope(
+        principal,
+        visible_refs,
+        |run, reference: &TerminalReference| {
+            workspace_in_scope(store, run, &reference.terminal.workspace_id)
+                && workspace_in_scope(store, run, &reference.referenced_from)
+        },
+    );
     TerminalList {
-        terminals: retain_in_scope(principal, list.terminals, |run, terminal: &Terminal| {
-            // A workspace the store no longer has is in no scope, a workspace-only run's included (fail closed).
-            store
-                .get_workspace(&terminal.workspace_id)
-                .ok()
-                .flatten()
-                .is_some_and(|row| run.permits(Some(&terminal.workspace_id), Some(&row.project_id)))
-        }),
+        terminals,
+        references,
     }
+}
+
+/// A workspace the store no longer has is in no scope, a workspace-only run's included (fail closed).
+fn workspace_in_scope(store: &Store, run: &RunIdentity, workspace_id: &str) -> bool {
+    store
+        .get_workspace(workspace_id)
+        .ok()
+        .flatten()
+        .is_some_and(|row| run.permits(Some(workspace_id), Some(&row.project_id)))
 }
 
 /// The automations a principal's `automation.list` shows: a run's own project's, as the automation handlers check a
@@ -125,11 +146,13 @@ mod tests {
             prunable: None,
             base_refresh: None,
             comment: None,
+            row_name: None,
             setup: None,
             name_generated: false,
             in_place: false,
             archived: false,
             pinned: false,
+            parent: None,
             startup_agent: None,
         }
     }
@@ -354,11 +377,72 @@ mod tests {
             terminal("t-3", "ws-3"),
             terminal("t-gone", "ws-removed"),
         ];
-        scope_terminal_list(principal, store, TerminalList { terminals })
-            .terminals
-            .into_iter()
-            .map(|terminal| terminal.id)
-            .collect()
+        scope_terminal_list(
+            principal,
+            store,
+            TerminalList {
+                terminals,
+                references: Vec::new(),
+            },
+        )
+        .terminals
+        .into_iter()
+        .map(|terminal| terminal.id)
+        .collect()
+    }
+
+    #[test]
+    fn non_host_admin_and_out_of_scope_references_are_filtered_in_terminal_list() {
+        use crate::permission::Scopes;
+
+        let store = store_with_workspaces();
+        let mut secret_term = terminal("t-secret", "ws-2");
+        secret_term.holds_secrets = true;
+        let plain_same_proj = terminal("t-plain", "ws-2");
+        let other_proj = terminal("t-other", "ws-3");
+
+        let list = || TerminalList {
+            terminals: Vec::new(),
+            references: vec![
+                TerminalReference {
+                    terminal: secret_term.clone(),
+                    referenced_from: "ws-2".to_owned(),
+                },
+                TerminalReference {
+                    terminal: plain_same_proj.clone(),
+                    referenced_from: "ws-2".to_owned(),
+                },
+                TerminalReference {
+                    terminal: other_proj.clone(),
+                    referenced_from: "ws-3".to_owned(),
+                },
+            ],
+        };
+        let ids_of = |principal: &Principal| -> Vec<String> {
+            scope_terminal_list(principal, &store, list())
+                .references
+                .into_iter()
+                .map(|r| r.terminal.id)
+                .collect()
+        };
+
+        let standard = Principal::Device {
+            id: Arc::from("std"),
+            scopes: Scopes::STANDARD,
+        };
+        let admin = Principal::Device {
+            id: Arc::from("adm"),
+            scopes: Scopes::ADMIN,
+        };
+
+        assert_eq!(ids_of(&standard), vec!["t-plain", "t-other"]);
+        assert_eq!(ids_of(&admin), vec!["t-secret", "t-plain", "t-other"]);
+        assert_eq!(
+            ids_of(&Principal::Owner),
+            vec!["t-secret", "t-plain", "t-other"]
+        );
+        assert_eq!(ids_of(&run_principal()), vec!["t-secret", "t-plain"]);
+        assert!(ids_of(&contained_run_principal()).is_empty());
     }
 
     #[test]

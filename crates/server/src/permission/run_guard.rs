@@ -116,6 +116,8 @@ const SCOPED: &[&str] = &[
     "terminal.create",
     "terminal.input",
     "terminal.kill",
+    "terminal.ref_add",
+    "terminal.ref_remove",
     "terminal.resize",
     // Workspaces, by `workspace` or `project`.
     "workspace.archive",
@@ -123,6 +125,7 @@ const SCOPED: &[&str] = &[
     "workspace.pin",
     "workspace.remove",
     "workspace.rename",
+    "workspace.set_parent",
     "workspace.stop_runs",
     "workspace.unarchive",
     "workspace.unpin",
@@ -164,6 +167,7 @@ const READS: &[&str] = &[
     "extensions.program_update_review",
     "file.list",
     "file.read",
+    "file.read_recorded",
     "file.search",
     "git.branches",
     "git.diff",
@@ -309,6 +313,10 @@ const HANDLER: &[(&str, &str)] = &[
         "the handler checks every place the team uses and the project it links",
     ),
     (
+        "team.project_rm",
+        "the handler checks where the project runs, as team.project_update (D3)",
+    ),
+    (
         "team.project_update",
         "the handler checks every place the team uses and the project it links",
     ),
@@ -424,7 +432,6 @@ const OPEN: &[(&str, &str)] = &[
         "team.message_send",
         "a message between bots of a delegation; it starts nothing",
     ),
-    ("team.project_rm", "a team record; it starts nothing"),
     (
         "team.room_answer",
         "answers a card in the room; a start it causes passes the agents core",
@@ -466,6 +473,10 @@ const PLACE_KEYS: &[(&str, PlaceOf)] = &[
     ("project", Place::Project),
 ];
 
+/// Methods whose `parent` names a workspace, not a session: a workspace's parent link (decision 0202) and the children
+/// filter of `workspace.list`. Elsewhere `parent` is `agent.delegate`'s session.
+const WORKSPACE_PARENT_KEYED: &[&str] = &["workspace.list", "workspace.set_parent"];
+
 /// Every place a request of `method` names, one per key it sends (decision 0191): a caller cannot hide a second place
 /// behind its own session. A Board read's `project` is a project of the team it names.
 fn places_of(method: &str, params: &Value) -> Vec<Place> {
@@ -485,6 +496,7 @@ fn places_of(method: &str, params: &Value) -> Vec<Place> {
                     team: text("team").unwrap_or_default(),
                     project: named,
                 },
+                "parent" if WORKSPACE_PARENT_KEYED.contains(&method) => Place::Workspace(named),
                 _ => place(named),
             })
         })
@@ -893,6 +905,51 @@ mod tests {
     }
 
     #[test]
+    fn a_run_references_terminals_only_when_both_workspaces_are_in_scope() {
+        for method in ["terminal.ref_add", "terminal.ref_remove"] {
+            // Both ws-9 (target) and shell/ws-1 (source) are in proj-1 -> allowed.
+            assert!(
+                guard(
+                    method,
+                    serde_json::json!({ "workspace": "ws-9", "terminal": "shell" })
+                )
+                .is_ok(),
+                "{method}"
+            );
+            // Target workspace in proj-2 -> refused.
+            assert_eq!(
+                refused(
+                    method,
+                    serde_json::json!({ "workspace": "ws-2", "terminal": "shell" })
+                )
+                .code,
+                codes::PERMISSION_RUN_SCOPE,
+                "{method}"
+            );
+            // Source terminal in proj-2 -> refused even when target workspace is in proj-1.
+            assert_eq!(
+                refused(
+                    method,
+                    serde_json::json!({ "workspace": "ws-1", "terminal": "far-shell" })
+                )
+                .code,
+                codes::PERMISSION_RUN_SCOPE,
+                "{method}"
+            );
+            // Missing terminal -> fails closed.
+            assert_eq!(
+                refused(
+                    method,
+                    serde_json::json!({ "workspace": "ws-1", "terminal": "missing" })
+                )
+                .code,
+                codes::PERMISSION_RUN_SCOPE,
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
     fn a_missing_or_unresolved_place_fails_closed() {
         let missing = refused("agent.start", serde_json::json!({ "kind": "claude" }));
         assert_eq!(missing.code, codes::PERMISSION_RUN_SCOPE);
@@ -972,6 +1029,65 @@ mod tests {
     }
 
     #[test]
+    fn a_run_links_a_parent_and_lists_children_only_within_its_scope() {
+        // For these methods `parent` names a workspace, so the parent is checked like the child (decision 0202).
+        assert!(
+            guard(
+                "workspace.set_parent",
+                serde_json::json!({ "workspace": "ws-1", "parent": "ws-9" })
+            )
+            .is_ok()
+        );
+        for params in [
+            serde_json::json!({ "workspace": "ws-1", "parent": "ws-2" }),
+            serde_json::json!({ "workspace": "ws-2", "parent": "ws-1" }),
+        ] {
+            assert_eq!(
+                refused("workspace.set_parent", params).code,
+                codes::PERMISSION_RUN_SCOPE
+            );
+        }
+        assert!(
+            guard(
+                "workspace.set_parent",
+                serde_json::json!({ "workspace": "ws-9", "no_parent": true })
+            )
+            .is_ok()
+        );
+        let read = |params: Value| {
+            guard_with(
+                &run_principal(),
+                "workspace.list",
+                Permission::Read,
+                &params,
+                host,
+            )
+        };
+        assert!(read(serde_json::json!({ "parent": "ws-9" })).is_ok());
+        assert_eq!(
+            read(serde_json::json!({ "parent": "ws-2" }))
+                .unwrap_err()
+                .code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+        assert_eq!(
+            places_of(
+                "workspace.set_parent",
+                &serde_json::json!({ "workspace": "ws-1", "parent": "ws-9" })
+            ),
+            [
+                Place::Workspace("ws-9".to_owned()),
+                Place::Workspace("ws-1".to_owned()),
+            ]
+        );
+        // Elsewhere `parent` still names a session, as `agent.delegate`'s does.
+        assert_eq!(
+            places_of("agent.delegate", &serde_json::json!({ "parent": "own" })),
+            [Place::Session("own".to_owned())]
+        );
+    }
+
+    #[test]
     fn host_wide_vault_and_device_operations_are_refused_and_a_secret_request_is_not() {
         for method in [
             "secret.set",
@@ -1015,6 +1131,7 @@ mod tests {
             "team.bot_rm",
             "team.bot_update",
             "team.project_add",
+            "team.project_rm",
             "team.project_update",
             "task.stop",
         ] {

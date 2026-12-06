@@ -1,5 +1,6 @@
-//! Team cases of the run scope (decision 0191): a bot's run delegates inside its own team and is refused into another, and a
-//! coordinator's run manages its own team's Board task even when no run ever started it.
+//! Team cases of the run scope (decision 0191): a bot's run delegates inside its own team and is refused into another, may
+//! not remove another team's project, and a coordinator's run manages its own team's Board task even when no run ever
+//! started it.
 
 use serde_json::Value;
 
@@ -140,6 +141,35 @@ fn a_bot_run_is_refused_into_another_team() {
         !beta_board.to_string().contains("Write the guide"),
         "{beta_board}"
     );
+}
+
+/// `team project rm` from a bot run on another team's project is refused with `permission.run_scope` through the real
+/// service, so the handler passes the run, not the owner (decision 0191, D3); the project is still there.
+#[test]
+fn a_bot_run_cannot_remove_another_teams_project() {
+    let sandbox = team_sandbox();
+    sandbox.json_ok(
+        "default",
+        &[
+            "team",
+            "project",
+            "add",
+            "beta",
+            "guide",
+            "--goal",
+            "The user guide",
+        ],
+    );
+    let (bruno, _task) = bot_run(&sandbox, "alpha", "bruno", "Parse the headers");
+
+    let refused = run_refused(
+        &sandbox,
+        &bruno,
+        &["team", "project", "rm", "beta", "guide"],
+    );
+    assert_scope_refusal(&refused, &bruno);
+    let kept = sandbox.json_ok("default", &["team", "project", "show", "beta", "guide"]);
+    assert_eq!(kept["name"], "guide", "{kept}");
 }
 
 #[test]

@@ -14,9 +14,9 @@ use massorca_ui::components::banner::{Banner, BannerVariant};
 use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::composer::{AccessMode, Composer, ComposerEvent};
 use massorca_ui::components::invocation_banner::hex_colour;
-use massorca_ui::components::kbd::Kbd;
 use massorca_ui::components::model_picker::{
     AgentAvailability, AgentBrand, AgentOption, Choice, ModelList, ModelOption, PickerState,
+    VariantOption,
 };
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::rose_logo::rose_logo;
@@ -24,20 +24,20 @@ use massorca_ui::components::segmented_control::{Segment, SegmentedControl, Segm
 use massorca_ui::components::settings_row::{SettingsRow, SettingsSection};
 use massorca_ui::components::tooltip::{Tooltip, tooltip_view};
 use massorca_ui::tokens::{
-    LAYOUT_CONVERSATION_READING, SPACE_1, SPACE_2, SPACE_3, SPACE_6, SPACE_8, TYPE_CAPTION,
-    TYPE_HEADING,
+    LAYOUT_CONVERSATION_READING, SPACE_2, SPACE_6, SPACE_8, TYPE_CAPTION, TYPE_HEADING,
 };
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use super::Shell;
-use super::start_placement::{host_pill, off_pill, pill_focus, placement_card};
+use super::start_placement::{host_pill, pill_focus, placement_card, readonly_pill};
 use super::workspace_dialogs::{MenuTarget, project_menu};
 use crate::launch_options::DebugFocus;
 use crate::model::agent_kinds::{KindChoice, session_kind_choices};
 use crate::model::agent_models::{
-    choice_kind, declared_model, declared_models, listing_reasons, preselected_model,
+    choice_kind, declared_model, declared_models, featured_rows, is_on_demand, listing_reasons,
+    preselected_model,
 };
 use crate::model::agent_sessions::agent_of_kind;
 use crate::model::home_start::{ADD_A_PROJECT, HOME_START, home_choice};
@@ -45,9 +45,9 @@ use crate::model::marketplace::ItemKind;
 use crate::model::navigation::MarketplacePage;
 use crate::model::permission_modes::{DEFAULT_TAG, ModeChoice, remembered_mode, start_choices};
 use crate::model::start_page::{
-    CHOOSE_AN_AGENT, ChatAvailability, GIT_LATER, KEY_HINTS, NO_AGENTS_INSTALLED, StartMode,
-    StartOptions, StartingSession, TERMINAL_NOTE, VOICE_LATER, WorkspaceStart, fast_reason,
-    send_reason, start_options, start_params, start_refusal_sentence,
+    CHOOSE_AN_AGENT, ChatAvailability, NO_AGENTS_INSTALLED, StartMode, StartOptions,
+    StartingSession, TERMINAL_NOTE, VOICE_LATER, WorkspaceStart, fast_reason, send_reason,
+    start_options, start_params, start_refusal_sentence,
 };
 use crate::model::work_panel::terminal_unavailable;
 use crate::model::workspace_flow::ProjectChoice;
@@ -198,16 +198,14 @@ pub(super) fn start_page(frame: StartFrame, window: &mut Window, cx: &mut App) -
             let _ = shell.update(cx, |shell, cx| shell.open_start_project_menu(window, cx));
         })
     };
-    let branch = off_pill(
+    let branch = readonly_pill(
         "start-branch",
         IconName::GitBranch,
         page.branch
             .clone()
             .unwrap_or_else(|| "No branch".to_owned()),
-        None,
-        GIT_LATER,
+        page.branch.is_some(),
         &theme,
-        pill_focus("start-branch", window, cx),
     );
     let placement = placement_card(host, project, branch, &theme);
     // The real composer: the Chat / Terminal switch sits in its bottom row (A32). The placement card joins its top edge.
@@ -233,7 +231,6 @@ pub(super) fn start_page(frame: StartFrame, window: &mut Window, cx: &mut App) -
                     .child(TERMINAL_NOTE),
             )
         })
-        .child(key_hints(&theme))
         .when_some(frame.starting.clone(), |column, status| {
             column.child(starting_line(status, &theme))
         });
@@ -361,13 +358,16 @@ pub(super) fn access_tags(choices: &[ModeChoice]) -> Vec<Option<SharedString>> {
 /// The installed kinds as the picker's rail offers them: each kind's declared models with the levels each accepts. A
 /// kind that declares no models is its own one row, with the levels the kind declares. Each agent carries the brand
 /// colours its Marketplace listing gives. A model takes Fast only while the service offers `agent-fast/1` and the model
-/// declares it (decision 0165); otherwise the model names why, when its kind says so.
+/// declares it (decision 0165); otherwise the model names why, when its kind says so. An on-demand listing that is being
+/// read is `Loading` (decision 0166, amendment).
 pub(super) fn picker_agents(
     kinds: &[AgentKind],
     installed: &[KindChoice],
     brands: &BTreeMap<String, AgentBrand>,
     fast_offered: bool,
     reasons: &BTreeMap<String, String>,
+    reading: &BTreeSet<String>,
+    featured: &BTreeMap<String, usize>,
 ) -> Vec<AgentOption> {
     installed
         .iter()
@@ -385,6 +385,7 @@ pub(super) fn picker_agents(
                     name: choice.name.clone().into(),
                     efforts,
                     default_effort,
+                    variants: Vec::new(),
                     fast: fast_offered && takes_fast,
                     fast_reason: kind_reason,
                 }]
@@ -400,6 +401,20 @@ pub(super) fn picker_agents(
                             .map(|effort| SharedString::from(effort.label))
                             .collect(),
                         default_effort: model.default_effort,
+                        variants: model
+                            .variants
+                            .into_iter()
+                            .map(|variant| VariantOption {
+                                id: variant.id.into(),
+                                name: variant.label.into(),
+                                efforts: variant
+                                    .efforts
+                                    .into_iter()
+                                    .map(|effort| SharedString::from(effort.label))
+                                    .collect(),
+                                default_effort: variant.default_effort,
+                            })
+                            .collect(),
                         fast: fast_offered && model.fast,
                         fast_reason: if model.fast {
                             None
@@ -409,15 +424,21 @@ pub(super) fn picker_agents(
                     })
                     .collect()
             };
+            let listing_runs = reading.contains(&choice.id) && kind.is_some_and(is_on_demand);
             AgentOption {
                 kind: super::rail::agent_kind(agent_of_kind(&choice.id)),
                 availability: AgentAvailability::Ready,
-                list: ModelList::Loaded,
+                list: if listing_runs {
+                    ModelList::Loading
+                } else {
+                    ModelList::Loaded
+                },
                 models,
                 brand: brands.get(&choice.id).copied(),
                 listing_reason: reasons
                     .get(&choice.id)
                     .map(|reason| SharedString::from(reason.clone())),
+                featured_rows: featured.get(&choice.id).copied(),
             }
         })
         .collect()
@@ -486,6 +507,14 @@ pub(super) fn picked_options(
 ) -> StartOptions {
     let chosen = picker.choice().effort;
     if let Some((_, model)) = declared_model(kinds, &picker.choice().model) {
+        if let Some(variant) = model.variant(&picker.choice().model) {
+            // A variant is a whole model id, sent in place of the model; its chosen planner level goes as the effort, which
+            // the kind sends in its launch settings (decision 0211). No planner level, when the listing names none.
+            let level = chosen
+                .and_then(|index| variant.efforts.get(index))
+                .map(|level| level.id.as_str());
+            return start_options(offered, Some(&variant.id), level);
+        }
         let effort = chosen
             .and_then(|index| model.efforts.get(index))
             .map(|effort| effort.id.as_str());
@@ -502,29 +531,6 @@ pub(super) fn picked_options(
         .and_then(|(effort, index)| effort.levels.get(index))
         .map(|level| level.id.as_str());
     start_options(offered, None, effort)
-}
-
-/// The key hints under the composer, left-aligned at its edge: each key in a keycap, then what it does (D-AG-01).
-pub(super) fn key_hints(theme: &Theme) -> impl IntoElement {
-    div()
-        .debug_selector(|| "start-key-hints".to_owned())
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(SPACE_3))
-        .children(KEY_HINTS.iter().map(|(key, what)| {
-            let selector = format!("start-key-hint-{key}");
-            div()
-                .debug_selector(move || selector.clone())
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(SPACE_1))
-                .text_style(TYPE_CAPTION)
-                .text_color(theme.palette.text.tertiary)
-                .child(Kbd::new(*key))
-                .child(*what)
-        }))
 }
 
 /// The Chat / Terminal switch of the composer's bottom row: where the session it starts opens.
@@ -763,6 +769,9 @@ impl Shell {
                             ComposerEvent::RefreshModels(agent) => {
                                 shell.refresh_agent_models(*agent, cx);
                             }
+                            ComposerEvent::ListingOpened(agent) => {
+                                shell.open_agent_listing(*agent, cx);
+                            }
                             ComposerEvent::ModelChanged(_) => {
                                 // Chat follows the picked agent: the page refreshes it, the composer redraws.
                                 composer.update(cx, |_, cx| cx.notify());
@@ -844,10 +853,15 @@ impl Shell {
             .cloned()
             .collect();
         let preselect = preselected_model(&installed_kinds).map(SharedString::from);
-        let reasons = listing_reasons(&self.store.read(cx).state().agent_model_listings);
+        let listings = &self.store.read(cx).state().agent_model_listings;
+        let reasons = listing_reasons(listings);
+        let featured = featured_rows(listings);
+        let reading = self.store.read(cx).state().agent_model_reading.clone();
         composer.update(cx, |composer, cx| {
             composer.set_picker_agents(
-                picker_agents(&kinds, &choices, &brands, agent_fast, &reasons),
+                picker_agents(
+                    &kinds, &choices, &brands, agent_fast, &reasons, &reading, &featured,
+                ),
                 preselect,
                 cx,
             );
@@ -1137,7 +1151,7 @@ impl Shell {
     }
 
     /// Opens Settings at General, where the workspace folder is set.
-    fn open_general_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_general_settings(&mut self, cx: &mut Context<Self>) {
         self.open_settings(
             crate::model::settings_sections::SettingsSection::General,
             cx,

@@ -5,7 +5,6 @@ mod access;
 mod board;
 mod board_move;
 mod bot_edit;
-mod bot_options;
 mod bot_skills;
 mod card_menu;
 mod filters;
@@ -26,9 +25,6 @@ pub use access::{access_change, access_line, new_team_access_hint};
 pub use board::{BoardView, CardView, ColumnView, Landing, PickStep};
 pub use board_move::{BoardMove, board_move};
 pub use bot_edit::{BotChange, BotForm};
-pub use bot_options::{
-    KindOptions, OptionRow, effort_rows, kind_options, model_rows, options_of, row_index,
-};
 pub use bot_skills::{
     NO_SKILLS_FOUND, SKILLS_FULL, discovered_skill_names, skills_to_add, with_skill, without_skill,
 };

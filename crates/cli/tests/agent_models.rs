@@ -5,10 +5,10 @@
 mod harness;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use harness::{ChildGuard, Sandbox, massorca_in, stdout_text};
 use serde_json::{Value, json};
@@ -209,6 +209,120 @@ fn declare_codex(sandbox: &Sandbox) {
     fs::write(dir.join("codex-listing.json"), codex_kind_json()).expect("write the codex kind");
 }
 
+/// The captured `--list-models` output of a Gentle Shell CLI: its preamble, then the model table (decision 0166, amendment).
+fn pi_table_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi-model-table.txt")
+}
+
+/// The ids the captured table lists, in its order.
+const PI_IDS: [&str; 12] = [
+    "nan/deepseek-v4-flash",
+    "nan/deepseek-v4-pro",
+    "nan/gemma4",
+    "nan/glm5.3",
+    "nan/glm5.3-flash",
+    "nan/hy4",
+    "nan/kimi-k3.1-pro",
+    "nan/mimo-v2.6-flash",
+    "nan/qwen3.6",
+    "nan/qwen3.8-flash",
+    "nan/qwen3.8-max",
+    "nan/plain-chat",
+];
+
+/// The file the fake agent appends a line to for each `--list-models` run.
+fn pi_runs(sandbox: &Sandbox) -> PathBuf {
+    sandbox.home().join("pi-runs.txt")
+}
+
+/// A preamble with no model table, as a run prints when its setup failed before the table.
+fn pi_preamble_only(sandbox: &Sandbox) -> PathBuf {
+    let path = sandbox.home().join("pi-preamble-only.txt");
+    fs::write(
+        &path,
+        "gentle-shell: automatic setup failed (exit 1); starting anyway\nError: the companion package index could not be read\n",
+    )
+    .expect("the preamble");
+    path
+}
+
+/// A copy of the fake agent, the program a `pi-table` kind runs. Its file can be touched without changing the binary the
+/// other tests run.
+fn fake_agent_copy(sandbox: &Sandbox, name: &str) -> PathBuf {
+    let copy = sandbox
+        .home()
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(env!("CARGO_BIN_EXE_massorca-fake-agent"), &copy).expect("copy the fake agent");
+    copy
+}
+
+/// A profile kind whose listing is the `pi-table` format, as the built-in gentle-shell declaration is, run as `program`. Its
+/// account home is the fake agent's, so the fake's sign-in check finds the imported token.
+fn pi_kind_json(id: &str, program: &Path) -> String {
+    json!({
+        "id": id,
+        "name": id,
+        "icon": "bot",
+        "program": [path_text(program)],
+        "prompt": { "mode": "argv" },
+        "status": { "mechanism": "none" },
+        "credentials": { "home_env": "FAKE_AGENT_HOME", "files": ["token.json"] },
+        "accounts": {
+            "login": ["login"],
+            "logout": ["logout"],
+            "check": {
+                "args": ["whoami"],
+                "signed_in_exit": 0,
+                "identity_pattern": "signed in as (\\S+)"
+            }
+        },
+        "model": {
+            "flag": "--model",
+            "discover": { "args": ["--list-models"], "format": "pi-table" }
+        },
+        "effort": {
+            "flag": "--thinking",
+            "levels": [
+                { "id": "off", "label": "Off" },
+                { "id": "low", "label": "Low" },
+                { "id": "high", "label": "High" }
+            ]
+        }
+    })
+    .to_string()
+}
+
+/// Declares the `pi-table` kind `id` in the sandbox's profile, running `program`.
+fn declare_pi_kind(sandbox: &Sandbox, id: &str, program: &Path) {
+    let dir = sandbox.profile_dir("default").join("agents").join("kinds");
+    sandbox.prepare_profile("default");
+    fs::create_dir_all(&dir).expect("create the kinds directory");
+    fs::write(dir.join(format!("{id}.json")), pi_kind_json(id, program))
+        .expect("write the pi kind");
+}
+
+/// Starts the service for a `pi-table` test: the fake agent counts its runs in [`pi_runs`] and prints `output`, with `extra`
+/// set as well.
+fn pi_service(sandbox: &Sandbox, output: &Path, extra: &[(&str, &str)]) -> ChildGuard {
+    let runs = pi_runs(sandbox);
+    let mut env = vec![
+        ("FAKE_AGENT_PI_RUNS", path_text(&runs)),
+        ("FAKE_AGENT_PI_OUTPUT", path_text(output)),
+    ];
+    env.extend_from_slice(extra);
+    start_service(sandbox, &env)
+}
+
+/// The model of `models` whose id is `id`.
+fn model_named<'a>(models: &'a Value, id: &str) -> &'a Value {
+    models["models"]
+        .as_array()
+        .expect("a models array")
+        .iter()
+        .find(|model| model["id"] == id)
+        .unwrap_or_else(|| panic!("no model {id} in {models}"))
+}
+
 /// The `model/list` reply the fake app-server answers with: a fixture written from the documented shape.
 fn codex_models_fixture() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex-model-list.json")
@@ -360,6 +474,7 @@ fn the_declared_models_come_first_and_the_listed_ones_follow_for_the_account() {
     assert_eq!(models["models"][1]["source"], "discovered");
     assert!(models["fetched_at_ms"].as_u64().is_some(), "{models}");
     assert!(models.get("error").is_none(), "{models}");
+    assert!(models.get("featured").is_none(), "{models}");
 }
 
 #[test]
@@ -697,5 +812,471 @@ fn a_change_of_the_active_account_drops_the_default_listing() {
         calls(&counter),
         2,
         "the active account changed, so the default listing ran again"
+    );
+}
+
+#[test]
+fn agent_models_pi_table_lists_each_model_of_its_table_with_the_efforts_it_takes() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    let _service = pi_service(&sandbox, &pi_table_fixture(), &[]);
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+
+    let models = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert_eq!(ids(&models), PI_IDS, "{models}");
+    let glm = model_named(&models, "nan/glm5.3");
+    assert_eq!(glm["source"], "discovered", "{models}");
+    assert!(
+        glm.get("efforts").is_none(),
+        "thinking yes takes every level of the kind, which an absent list says: {glm}"
+    );
+    assert_eq!(
+        model_named(&models, "nan/plain-chat")["efforts"],
+        json!([]),
+        "thinking no takes no level: {models}"
+    );
+    assert_eq!(
+        calls(&pi_runs(&sandbox)),
+        1,
+        "one read runs the program once"
+    );
+}
+
+#[test]
+fn agent_models_pi_table_runs_once_per_program_version_however_often_it_is_read() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    let _service = pi_service(&sandbox, &pi_table_fixture(), &[]);
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+    let runs = pi_runs(&sandbox);
+
+    assert_eq!(ids(&models_of(&sandbox, "pi-listing", &alpha, &[])), PI_IDS);
+    assert_eq!(ids(&models_of(&sandbox, "pi-listing", &alpha, &[])), PI_IDS);
+    assert_eq!(
+        calls(&runs),
+        1,
+        "two reads of one program version run it once"
+    );
+
+    models_of(&sandbox, "pi-listing", &alpha, &["--refresh"]);
+    assert_eq!(
+        calls(&runs),
+        1,
+        "--refresh does not run a pi-table program again for its version"
+    );
+
+    let touched = fs::File::options()
+        .write(true)
+        .open(&program)
+        .expect("the program copy");
+    touched
+        .set_modified(SystemTime::now() + Duration::from_secs(3600))
+        .expect("a new modified time");
+    drop(touched);
+    assert_eq!(ids(&models_of(&sandbox, "pi-listing", &alpha, &[])), PI_IDS);
+    assert_eq!(
+        calls(&runs),
+        2,
+        "a new modified time is a new program version, so it runs once more"
+    );
+}
+
+#[test]
+fn agent_models_pi_table_without_a_table_is_a_failure_not_an_empty_listing() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    let _service = pi_service(&sandbox, &pi_preamble_only(&sandbox), &[]);
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+
+    let models = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert!(ids(&models).is_empty(), "{models}");
+    assert_eq!(
+        models["error"]["code"], "failed",
+        "output with no table is a failed listing, not no models: {models}"
+    );
+    assert!(models.get("fetched_at_ms").is_none(), "{models}");
+
+    let again = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert_eq!(again["error"]["code"], "failed", "{again}");
+    assert_eq!(
+        calls(&pi_runs(&sandbox)),
+        1,
+        "a failed run is not run again for its program version"
+    );
+}
+
+#[test]
+fn agent_models_pi_table_lists_its_table_when_the_setup_exits_non_zero() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    let _service = pi_service(
+        &sandbox,
+        &pi_table_fixture(),
+        &[("FAKE_AGENT_PI_EXIT_FAIL", "1")],
+    );
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+
+    let models = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert_eq!(
+        ids(&models),
+        PI_IDS,
+        "a table printed by a setup that then exited non-zero is the listing: {models}"
+    );
+    assert!(models.get("error").is_none(), "{models}");
+}
+
+#[test]
+fn pi_table_listing_is_never_run_in_the_background() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    let _service = pi_service(&sandbox, &pi_table_fixture(), &[]);
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+
+    sandbox.json_ok("default", &["agent", "kinds"]);
+    sandbox.json_ok("default", &["agent", "kinds"]);
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        calls(&pi_runs(&sandbox)),
+        0,
+        "a pi-table listing runs only when an agent models call asks for it"
+    );
+}
+
+/// A token whose account lists a captured agy listing's rows: grouped variants, orchestrators and a Claude model.
+const GROUPED_TOKEN: &str = r#"{"fake":true,"email":"grouped@example.com","refresh":"fake-secret-value","listing":["gemini-4-neon-high:Gemini 4 Neon (High)","gemini-4-neon-xhigh:Gemini 4 Neon (XHigh)","gemini-4-carbon-medium:Gemini 4 Carbon (Medium)","gemini-4-carbon-high:Gemini 4 Carbon (High)","gemini-pro-orchestrator-neon:Orchestrator (Neon)","gemini-pro-orchestrator:Orchestrator (Carbon)","gemini-pro-orchestrator-argon:Orchestrator (Argon)","claude-opus-5-5-low:Claude Opus 5.5 (Low)","claude-opus-5-5-high:Claude Opus 5.5 (High)"]}"#;
+
+/// The kind whose listing groups each model's levels (`group_levels`), with the levels a grouped model takes and the
+/// vendor's own models featured.
+fn grouped_kind_json() -> String {
+    json!({
+        "id": "grouped",
+        "name": "grouped",
+        "icon": "bot",
+        "program": [env!("CARGO_BIN_EXE_massorca-fake-agent")],
+        "prompt": { "mode": "argv" },
+        "status": { "mechanism": "none" },
+        "credentials": { "home_env": "FAKE_AGENT_HOME", "files": ["token.json"] },
+        "accounts": {
+            "login": ["login"],
+            "logout": ["logout"],
+            "check": {
+                "args": ["whoami"],
+                "signed_in_exit": 0,
+                "identity_pattern": "signed in as (\\S+)"
+            }
+        },
+        "model": {
+            "flag": "--model",
+            "choices": [],
+            "discover": {
+                "args": ["models"],
+                "format": "lines",
+                "group_levels": true,
+                "group_variants": true,
+                "featured_prefix": "gemini-",
+                "variant_planners": [
+                    { "variant": "gemini-pro-orchestrator-neon", "planner": "gemini-4-neon" },
+                    { "variant": "gemini-pro-orchestrator", "planner": "gemini-4-carbon" },
+                    { "variant": "gemini-pro-orchestrator-argon", "planner": "claude-opus-5-5" }
+                ]
+            }
+        },
+        "effort": {
+            "flag": "--effort",
+            "levels": [
+                { "id": "low", "label": "Low" },
+                { "id": "medium", "label": "Medium" },
+                { "id": "high", "label": "High" },
+                { "id": "xhigh", "label": "Extra high" },
+                { "id": "max", "label": "Max" }
+            ]
+        },
+        "launch_settings": {
+            "flag": "--settings",
+            "json_path": "orchestrator",
+            "when_model_prefix": "gemini-pro-orchestrator",
+            "fields": [
+                { "id": "planner", "label": "Orchestrator model", "help": "Plans the work." },
+                { "id": "executor", "label": "Executor model", "help": "Carries out the plan." }
+            ]
+        }
+    })
+    .to_string()
+}
+
+/// Adds a folder project and the workspace `main` a start runs in, as the other agent suites do.
+fn main_workspace(sandbox: &Sandbox) {
+    let folder = sandbox.home().join("notes");
+    fs::create_dir_all(&folder).expect("create folder");
+    let folder_text = path_text(&folder).to_owned();
+    sandbox.json_ok(
+        "default",
+        &["project", "add", folder_text.as_str(), "--folder"],
+    );
+    sandbox.json_ok("default", &["workspace", "create", "notes", "main"]);
+}
+
+/// The lines on the screen of `terminal`.
+fn screen_lines(sandbox: &Sandbox, terminal: &str) -> Vec<String> {
+    let screen = sandbox.json_ok("default", &["terminal", "screen", terminal]);
+    screen["lines"]
+        .as_array()
+        .map(|lines| {
+            lines
+                .iter()
+                .filter_map(|line| line.as_str().map(|line| line.trim().to_owned()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_grouped_listing_shows_one_row_per_model_with_its_levels_and_the_vendors_models_first() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.profile_dir("default").join("agents").join("kinds");
+    sandbox.prepare_profile("default");
+    fs::create_dir_all(&dir).expect("create the kinds directory");
+    fs::write(dir.join("grouped.json"), grouped_kind_json()).expect("write the grouped kind");
+    let _service = start_service(&sandbox, &[]);
+    import(&sandbox, "grouped", "alpha", GROUPED_TOKEN);
+    let alpha = account_id(&sandbox, "grouped", "alpha");
+
+    let models = models_of(&sandbox, "grouped", &alpha, &[]);
+    assert_eq!(
+        ids(&models),
+        [
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-pro-orchestrator-neon",
+            "claude-opus-5-5"
+        ],
+        "{models}"
+    );
+    assert_eq!(models["models"][0]["label"], "Gemini 4 Neon", "{models}");
+    assert_eq!(models["featured"], 3, "{models}");
+    assert_eq!(
+        models["models"][0]["efforts"],
+        json!(["high", "xhigh"]),
+        "{models}"
+    );
+    assert_eq!(models["models"][0]["default_effort"], "high", "{models}");
+    assert_eq!(
+        models["models"][1]["efforts"],
+        json!(["medium", "high"]),
+        "{models}"
+    );
+    assert_eq!(models["models"][2]["label"], "Orchestrator", "{models}");
+    assert_eq!(models["models"][2]["efforts"], json!([]), "{models}");
+    assert_eq!(
+        models["models"][2]["variants"],
+        json!([
+            { "id": "gemini-pro-orchestrator-neon", "label": "Gemini 4 Neon", "planner": "gemini-4-neon" },
+            { "id": "gemini-pro-orchestrator", "label": "Gemini 4 Carbon", "planner": "gemini-4-carbon" },
+            { "id": "gemini-pro-orchestrator-argon", "label": "Claude Opus 5.5", "planner": "claude-opus-5-5" }
+        ]),
+        "{models}"
+    );
+    assert!(
+        !models.to_string().contains("Argon"),
+        "the retired name never shows: {models}"
+    );
+    assert_eq!(
+        models["models"][3]["efforts"],
+        json!(["low", "high"]),
+        "{models}"
+    );
+}
+
+#[test]
+fn a_grouped_model_started_at_a_level_runs_its_variant_id_with_no_effort_flag() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.profile_dir("default").join("agents").join("kinds");
+    sandbox.prepare_profile("default");
+    fs::create_dir_all(&dir).expect("create the kinds directory");
+    fs::write(dir.join("grouped.json"), grouped_kind_json()).expect("write the grouped kind");
+    let _service = start_service(&sandbox, &[]);
+    import(&sandbox, "grouped", "alpha", GROUPED_TOKEN);
+    main_workspace(&sandbox);
+
+    let started = sandbox.json_ok(
+        "default",
+        &[
+            "agent",
+            "start",
+            "grouped",
+            "--workspace",
+            "main",
+            "--model",
+            "gemini-4-neon",
+            "--effort",
+            "xhigh",
+        ],
+    );
+    let terminal = started["terminal_id"].as_str().expect("terminal id");
+    let expected = "fake-agent: model gemini-4-neon-xhigh";
+    eventually("the variant id on the agent's screen", || {
+        screen_lines(&sandbox, terminal)
+            .iter()
+            .any(|line| line == expected)
+    });
+    let lines = screen_lines(&sandbox, terminal);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("fake-agent: effort")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn agent_models_pi_table_answers_within_the_on_demand_limit_not_the_normal_one() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    // The normal limit is half a second, and the program takes two seconds to print its table, as a run that provisions
+    // first does: only the longer on-demand limit lets the table through.
+    let _service = pi_service(
+        &sandbox,
+        &pi_table_fixture(),
+        &[
+            ("FAKE_AGENT_PI_DELAY_MS", "2000"),
+            ("MASSORCA_MODEL_LISTING_TIMEOUT_MS", "500"),
+            ("MASSORCA_MODEL_ON_DEMAND_TIMEOUT_MS", "20000"),
+        ],
+    );
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+
+    let models = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert_eq!(ids(&models), PI_IDS, "{models}");
+    assert!(models.get("error").is_none(), "{models}");
+}
+
+#[test]
+fn agent_models_pi_table_is_stopped_at_the_on_demand_limit() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    // The normal limit is a minute, so a run stopped well inside it was stopped at the on-demand limit.
+    let _service = pi_service(
+        &sandbox,
+        &pi_table_fixture(),
+        &[
+            ("FAKE_AGENT_PI_DELAY_MS", "60000"),
+            ("MASSORCA_MODEL_LISTING_TIMEOUT_MS", "60000"),
+            ("MASSORCA_MODEL_ON_DEMAND_TIMEOUT_MS", "1000"),
+        ],
+    );
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+
+    let started = Instant::now();
+    let models = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert_eq!(models["error"]["code"], "timed_out", "{models}");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the hung run stops at its on-demand limit, not the normal one"
+    );
+}
+
+#[test]
+fn a_start_that_names_an_effort_for_a_model_with_no_levels_is_refused_once_the_listing_is_read() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.profile_dir("default").join("agents").join("kinds");
+    sandbox.prepare_profile("default");
+    fs::create_dir_all(&dir).expect("create the kinds directory");
+    fs::write(dir.join("grouped.json"), grouped_kind_json()).expect("write the grouped kind");
+    let _service = start_service(&sandbox, &[]);
+    import(&sandbox, "grouped", "alpha", GROUPED_TOKEN);
+    let alpha = account_id(&sandbox, "grouped", "alpha");
+    main_workspace(&sandbox);
+    // Reading the listing fills the cache the start checks.
+    models_of(&sandbox, "grouped", &alpha, &[]);
+
+    let outcome = sandbox.run(
+        "default",
+        &[
+            "agent",
+            "start",
+            "grouped",
+            "--workspace",
+            "main",
+            "--model",
+            "gemini-pro-orchestrator-neon",
+            "--effort",
+            "high",
+        ],
+    );
+    assert!(
+        !outcome.get_output().status.success(),
+        "a refused start fails"
+    );
+    let output = outcome.get_output();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(text.contains("takes no effort"), "{text}");
+}
+
+#[test]
+fn agent_models_pi_table_listing_is_read_back_after_a_restart_without_running_the_program() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    let first = pi_service(&sandbox, &pi_table_fixture(), &[]);
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+    assert_eq!(ids(&models_of(&sandbox, "pi-listing", &alpha, &[])), PI_IDS);
+    drop(first);
+
+    let _second = pi_service(&sandbox, &pi_table_fixture(), &[]);
+    let models = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert_eq!(ids(&models), PI_IDS, "{models}");
+    assert_eq!(
+        calls(&pi_runs(&sandbox)),
+        1,
+        "the listing kept on disk answers the restarted service: one run per program version"
+    );
+}
+
+#[test]
+fn agent_models_pi_table_failure_after_a_restart_keeps_the_last_good_list() {
+    let sandbox = Sandbox::new();
+    let program = fake_agent_copy(&sandbox, "pi-agent");
+    declare_pi_kind(&sandbox, "pi-listing", &program);
+    let first = pi_service(&sandbox, &pi_table_fixture(), &[]);
+    import(&sandbox, "pi-listing", "alpha", ALPHA_TOKEN);
+    let alpha = account_id(&sandbox, "pi-listing", "alpha");
+    assert_eq!(ids(&models_of(&sandbox, "pi-listing", &alpha, &[])), PI_IDS);
+    drop(first);
+
+    // The program is a new version and its output has no table: the run fails, and the last good list stays.
+    let touched = fs::File::options()
+        .write(true)
+        .open(&program)
+        .expect("the program copy");
+    touched
+        .set_modified(SystemTime::now() + Duration::from_secs(3600))
+        .expect("a new modified time");
+    drop(touched);
+    let _second = pi_service(&sandbox, &pi_preamble_only(&sandbox), &[]);
+    let models = models_of(&sandbox, "pi-listing", &alpha, &[]);
+    assert_eq!(ids(&models), PI_IDS, "{models}");
+    assert_eq!(models["error"]["code"], "failed", "{models}");
+    assert_eq!(
+        calls(&pi_runs(&sandbox)),
+        2,
+        "the new version ran once, and its failure is kept for that version"
     );
 }

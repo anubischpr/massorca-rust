@@ -9,7 +9,8 @@ use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
     AgentBringBackParams, AgentDelegateParams, AgentDelegated, AgentKind, AgentMarkSeenParams,
     AgentModeSet, AgentOptionsSet, AgentPromptParams, AgentResumeParams, AgentSession,
-    AgentSetModeParams, AgentSetOptionsParams, AgentStartParams, BringBackResult, PromptReceipt,
+    AgentSetModeParams, AgentSetOptionsParams, AgentStartParams, BringBackResult, KindSettings,
+    KindSettingsSetParams, PromptReceipt,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -142,6 +143,26 @@ impl ServiceHandle {
         params: AgentSetOptionsParams,
     ) -> Result<AgentOptionsSet, Refusal> {
         self.ask(|reply| Command::AgentSetOptions { params, reply })
+            .await
+    }
+
+    /// `agent.settings.get` (decision 0174): a kind's standing launch settings. Nothing is stored in the store; the answer
+    /// is the only copy the Marketplace item page holds.
+    pub async fn agent_settings_get(&self, kind: &str) -> Result<KindSettings, Refusal> {
+        self.ask(|reply| Command::AgentSettingsGet {
+            kind: kind.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// `agent.settings.set` (decision 0174): stores or removes launch options of a kind, and answers with the kind's
+    /// settings as the service keeps them.
+    pub async fn agent_settings_set(
+        &self,
+        params: KindSettingsSetParams,
+    ) -> Result<KindSettings, Refusal> {
+        self.ask(|reply| Command::AgentSettingsSet { params, reply })
             .await
     }
 
@@ -383,6 +404,38 @@ pub(super) fn spawn_set_options(
         if let Ok(set) = &result {
             let _ = updates.send(StoreUpdate::AgentChanged(Box::new(set.session.clone())));
         }
+        let _ = reply.send(result);
+    });
+}
+
+/// Reads a kind's standing settings on its own task; the answer goes to the caller and to no store.
+pub(super) fn spawn_settings_get(
+    client: &Client,
+    kind: String,
+    reply: oneshot::Sender<Result<KindSettings, Refusal>>,
+) {
+    let client = client.clone();
+    tokio::spawn(async move {
+        let result = client
+            .agent_settings_get(&kind)
+            .await
+            .map_err(|error| Refusal::from(&error));
+        let _ = reply.send(result);
+    });
+}
+
+/// Changes a kind's standing settings on its own task; the answer goes to the caller and to no store.
+pub(super) fn spawn_settings_set(
+    client: &Client,
+    params: KindSettingsSetParams,
+    reply: oneshot::Sender<Result<KindSettings, Refusal>>,
+) {
+    let client = client.clone();
+    tokio::spawn(async move {
+        let result = client
+            .agent_settings_set(&params)
+            .await
+            .map_err(|error| Refusal::from(&error));
         let _ = reply.send(result);
     });
 }

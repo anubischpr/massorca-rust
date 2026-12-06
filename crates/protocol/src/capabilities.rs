@@ -39,6 +39,10 @@ pub const WORKSPACE_STOP_RUNS: &str = "workspace-stop-runs/1";
 pub const WORKSPACE_ARCHIVE: &str = "workspace-archive/1";
 /// `workspace.pin` and `workspace.unpin` (decision 0187): a pin is stored, and no listing is ordered by it.
 pub const WORKSPACE_PIN: &str = "workspace-pin/1";
+/// `workspace.set_parent`, the `parent` field of a workspace and the `parent` filter of `workspace.list` (decision 0202).
+pub const WORKSPACE_LINEAGE: &str = "workspace-lineage/1";
+/// Manual one-line row name (`row_name`) on `Workspace` and `WorkspaceUpdateParams` (decision 0230).
+pub const WORKSPACE_ROW_NAME: &str = "workspace-row-name/1";
 pub const EVENTS: &str = "events/1";
 pub const CONFIG: &str = "config/1";
 /// Paired devices and pairing offers (decision 0041).
@@ -53,6 +57,12 @@ pub const PAIRING_CANCEL: &str = "pairing-cancel/1";
 pub const TERMINALS: &str = "terminals/1";
 /// `terminal.wait`: a bounded wait for a terminal's exit (decision 0087).
 pub const TERMINAL_WAIT: &str = "terminal-wait/1";
+/// `include_secrets` on `terminal.create`: injects global and project vault secrets into a host-admin terminal
+/// (decision 0232). A service without it would ignore the field, so the client refuses before sending.
+pub const TERMINAL_SECRETS_ENV: &str = "terminal-secrets-env/1";
+/// `terminal.ref_add`, `terminal.ref_remove` and `references` on `terminal.list`: cross-workspace terminal references
+/// (decision 0231).
+pub const TERMINAL_REFERENCE: &str = "terminal-reference/1";
 /// Binary frame kinds beyond JSON; terminal output rides on frame kind `0x02`.
 pub const BINARY_FRAMES: &str = "binary-frames/1";
 /// Agent methods (`agent.*`) and the agent watch stream (decision 0057).
@@ -176,6 +186,8 @@ pub const SELF_UPDATE: &str = "self-update/1";
 pub const PORT_FORWARD: &str = "port-forward/1";
 /// A workspace's files, read-only and held inside its root (`file.list`, `file.read`, decision 0136).
 pub const FILES: &str = "files/1";
+/// Reads of a file a chat's journal records as written by one of its tools (`file.read_recorded`, REM-27).
+pub const FILES_RECORDED: &str = "files-recorded/1";
 /// Workspace file search by name and path (`file.search`, decision 0185). Not offered by a service that predates it.
 pub const FILE_SEARCH: &str = "file-search/1";
 /// The command table: `commands.describe`, which lists every command with its method, permission and parameters.

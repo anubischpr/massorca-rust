@@ -216,6 +216,13 @@ impl Store {
             let rows = statement.query_map([id], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
+        // The children of these workspaces in other projects lose their links, and their origins with them
+        // (decision 0202).
+        transaction.execute(
+            "UPDATE workspaces SET parent_origin = NULL WHERE parent_workspace_id IN \
+             (SELECT id FROM workspaces WHERE project_id = ?1)",
+            [id],
+        )?;
         transaction.execute("DELETE FROM workspaces WHERE project_id = ?1", [id])?;
         if transaction.execute("DELETE FROM projects WHERE id = ?1", [id])? == 0 {
             return Ok(None);

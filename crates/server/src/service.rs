@@ -576,6 +576,11 @@ impl Service {
             Arc::clone(&state),
             signal.clone(),
         ));
+        // The agent sessions the previous service stopped start again, one attempt each (decision 0054, amended).
+        let restart_stop = tokio::spawn(features::resume_after_restart(
+            Arc::clone(&state),
+            signal.clone(),
+        ));
         let listeners = network::spawn_listeners(&network, acceptor, &state, &signal);
         let accept_state = Arc::clone(&state);
         let task = tokio::spawn(async move {
@@ -594,6 +599,7 @@ impl Service {
             let _ = automations_stop.await;
             let _ = usage_stop.await;
             let _ = review_refresh_stop.await;
+            let _ = restart_stop.await;
         });
         timings.mark("serving");
         timings.report();

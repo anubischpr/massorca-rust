@@ -128,17 +128,19 @@ fn a_person_renaming_clears_the_flag_and_a_comment_keeps_it() {
         .create_workspace_once(create_params(&project.name, ""))
         .expect("create")
         .workspace;
-    let update = |name: Option<&str>, comment: Option<&str>| {
+    let update = |name: Option<&str>, comment: Option<&str>, row_name: Option<&str>| {
         fx.workspaces
             .update_workspace(WorkspaceUpdateParams {
                 workspace: ws.id.clone(),
                 name: name.map(str::to_owned),
                 comment: comment.map(str::to_owned),
+                row_name: row_name.map(str::to_owned),
             })
             .expect("update")
     };
 
-    assert!(update(None, Some("note")).name_generated);
-    assert!(!update(Some("typed"), None).name_generated);
+    assert!(update(None, Some("note"), None).name_generated);
+    assert!(update(None, None, Some("Billing fix")).name_generated);
+    assert!(!update(Some("typed"), None, None).name_generated);
     assert!(!fx.workspaces.show_workspace(&ws.id).unwrap().name_generated);
 }

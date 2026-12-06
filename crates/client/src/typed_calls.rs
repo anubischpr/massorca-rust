@@ -32,13 +32,14 @@ use massorca_protocol::methods::service::{self, ServiceInfo, ToolList, ToolsPara
 use massorca_protocol::methods::terminals::{
     self, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalDetails,
     TerminalInputParams, TerminalKillParams, TerminalList, TerminalListParams, TerminalRef,
-    TerminalResizeParams, TerminalWait, TerminalWaitParams,
+    TerminalRefRemoved, TerminalRefTargetParams, TerminalReference, TerminalResizeParams,
+    TerminalWait, TerminalWaitParams,
 };
 use massorca_protocol::methods::usage::{self, UsageList, UsageParams};
 use massorca_protocol::methods::workspaces::{
     self, Workspace, WorkspaceCheck, WorkspaceCreateParams, WorkspaceCurrentParams, WorkspaceList,
     WorkspaceListParams, WorkspaceRef, WorkspaceRemoveParams, WorkspaceRemoved,
-    WorkspaceRenameParams, WorkspaceRunsStopped, WorkspaceUpdateParams,
+    WorkspaceRenameParams, WorkspaceRunsStopped, WorkspaceSetParentParams, WorkspaceUpdateParams,
 };
 
 use crate::client::Client;
@@ -232,7 +233,9 @@ impl Client {
     }
 
     /// `workspace.list`: every workspace that is not archived, or only those of one project. Archived ones are asked for
-    /// with `include_archived`, which is never sent to a service without `workspace-archive/1` (decision 0187).
+    /// with `include_archived`, which is never sent to a service without `workspace-archive/1` (decision 0187). The
+    /// children of a parent are asked for with `parent`, never sent without `workspace-lineage/1` (decision 0202): an
+    /// older service would ignore the filter and list every workspace.
     pub async fn workspace_list(
         &self,
         params: &WorkspaceListParams,
@@ -242,6 +245,13 @@ impl Client {
                 self.has_capability(capabilities::WORKSPACE_ARCHIVE),
                 capabilities::WORKSPACE_ARCHIVE,
                 "archived workspaces",
+            )?;
+        }
+        if params.parent.is_some() {
+            require_offered(
+                self.has_capability(capabilities::WORKSPACE_LINEAGE),
+                capabilities::WORKSPACE_LINEAGE,
+                "the children of a workspace",
             )?;
         }
         self.call(workspaces::LIST, params).await
@@ -268,11 +278,18 @@ impl Client {
         self.call(workspaces::REMOVE, params).await
     }
 
-    /// `workspace.update`: renames a workspace or sets its comment.
+    /// `workspace.update`: renames a workspace or sets its comment or row name.
     pub async fn workspace_update(
         &self,
         params: &WorkspaceUpdateParams,
     ) -> Result<Workspace, ClientError> {
+        if params.row_name.is_some() {
+            require_offered(
+                self.has_capability(capabilities::WORKSPACE_ROW_NAME),
+                capabilities::WORKSPACE_ROW_NAME,
+                "setting a workspace's row name",
+            )?;
+        }
         self.call(workspaces::UPDATE, params).await
     }
 
@@ -343,11 +360,31 @@ impl Client {
         self.call(workspaces::UNPIN, params).await
     }
 
+    /// `workspace.set_parent`: sets or clears a workspace's parent (decision 0202).
+    pub async fn workspace_set_parent(
+        &self,
+        params: &WorkspaceSetParentParams,
+    ) -> Result<Workspace, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::WORKSPACE_LINEAGE),
+            capabilities::WORKSPACE_LINEAGE,
+            "setting a workspace's parent",
+        )?;
+        self.call(workspaces::SET_PARENT, params).await
+    }
+
     /// `terminal.create`: starts a terminal in a workspace.
     pub async fn terminal_create(
         &self,
         params: &TerminalCreateParams,
     ) -> Result<Terminal, ClientError> {
+        if params.include_secrets {
+            require_offered(
+                self.has_capability(capabilities::TERMINAL_SECRETS_ENV),
+                capabilities::TERMINAL_SECRETS_ENV,
+                "starting a terminal with vault secrets",
+            )?;
+        }
         self.call(terminals::CREATE, params).await
     }
 
@@ -425,6 +462,34 @@ impl Client {
         params: &TerminalWaitParams,
     ) -> Result<TerminalWait, ClientError> {
         self.call(terminals::WAIT, params).await
+    }
+
+    /// `terminal.ref_add`: links an existing terminal from another workspace into `workspace` by reference
+    /// (capability `terminal-reference/1`, decision 0231).
+    pub async fn terminal_ref_add(
+        &self,
+        params: &TerminalRefTargetParams,
+    ) -> Result<TerminalReference, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::TERMINAL_REFERENCE),
+            capabilities::TERMINAL_REFERENCE,
+            "referencing a terminal across workspaces",
+        )?;
+        self.call(terminals::REF_ADD, params).await
+    }
+
+    /// `terminal.ref_remove`: removes a cross-workspace terminal reference without stopping the terminal
+    /// (capability `terminal-reference/1`, decision 0231).
+    pub async fn terminal_ref_remove(
+        &self,
+        params: &TerminalRefTargetParams,
+    ) -> Result<TerminalRefRemoved, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::TERMINAL_REFERENCE),
+            capabilities::TERMINAL_REFERENCE,
+            "removing a terminal reference",
+        )?;
+        self.call(terminals::REF_REMOVE, params).await
     }
 
     /// `agent.kinds`: every declared agent kind, its package state, whether a program is detected, and its problems.
@@ -1146,6 +1211,46 @@ mod require_offered_tests {
                 assert_eq!(capability, "agent-prompt-attachments/1");
             }
             other => panic!("unexpected refusal: {other}"),
+        }
+    }
+
+    #[test]
+    fn terminal_create_with_secrets_needs_terminal_secrets_env() {
+        let what = "starting a terminal with vault secrets";
+        let refused = require_offered(false, capabilities::TERMINAL_SECRETS_ENV, what)
+            .expect_err("refused without the capability");
+        match refused {
+            ClientError::CapabilityMissing {
+                what: named,
+                capability,
+            } => {
+                assert_eq!(named, what);
+                assert_eq!(capability, "terminal-secrets-env/1");
+            }
+            other => panic!("unexpected refusal: {other}"),
+        }
+        assert!(require_offered(true, capabilities::TERMINAL_SECRETS_ENV, what).is_ok());
+    }
+
+    #[test]
+    fn terminal_references_need_terminal_reference_capability() {
+        for what in [
+            "referencing a terminal across workspaces",
+            "removing a terminal reference",
+        ] {
+            let refused = require_offered(false, capabilities::TERMINAL_REFERENCE, what)
+                .expect_err("refused without the capability");
+            match refused {
+                ClientError::CapabilityMissing {
+                    what: named,
+                    capability,
+                } => {
+                    assert_eq!(named, what);
+                    assert_eq!(capability, "terminal-reference/1");
+                }
+                other => panic!("unexpected refusal: {other}"),
+            }
+            assert!(require_offered(true, capabilities::TERMINAL_REFERENCE, what).is_ok());
         }
     }
 }

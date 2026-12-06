@@ -2,24 +2,37 @@
 //! (D-SH-05). Values come from the status view model; the glyphs are the shell's own.
 
 use super::Shell;
+use super::change;
+use super::key_table::all_entries;
 use super::tooltip::tooltip;
 use super::zones::region_focus_ring;
 use crate::model::navigation::Mode;
 use crate::model::shell::{ServiceStatus, ServiceTone, StatusBarModel};
+use crate::model::shortcut_list::groups;
 use crate::model::status_items::{StatusItem, StatusItemVisibility};
 use gpui::{
-    AnyElement, Div, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Role, SharedString,
-    Stateful, WeakEntity, div, point, prelude::*, px,
+    AnyElement, Div, Entity, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Role,
+    SharedString, Stateful, WeakEntity, div, point, prelude::*, px,
 };
 use massorca_ui::components::agent_status::{
     AgentState as GlyphState, AgentStatus, AgentStatusSize,
 };
+use massorca_ui::components::search_field::SearchField;
+use massorca_ui::components::shortcut_list::ShortcutList;
 use massorca_ui::style::Surface;
 use massorca_ui::tokens::{
     Color, DURATION_TOOLTIP_DELAY, RADIUS_FULL, RADIUS_SM, SIZE_INDICATOR_DOT, SIZE_STATUSBAR,
     SPACE_1, SPACE_3, TYPE_CAPTION,
 };
 use massorca_ui::{Icon, IconName, IconSize, TextStyled, Theme};
+
+/// What the Keyboard shortcuts popover needs from the shell: whether it is open, its search field,
+/// and the query the field holds (A108).
+pub(super) struct ShortcutListState<'a> {
+    pub(super) open: bool,
+    pub(super) search: &'a Entity<SearchField>,
+    pub(super) query: &'a str,
+}
 
 /// The Status bar: 24 px on the Canvas surface with caption text. Agent status sits at the left;
 /// memory, terminals, ports and hosts at the right (StatusBar spec). Items share one hover and
@@ -33,6 +46,7 @@ pub(super) fn status_bar(
     mode: Mode,
     shell: &WeakEntity<Shell>,
     theme: &Theme,
+    shortcuts: &ShortcutListState<'_>,
 ) -> Stateful<Div> {
     let bot_teams = mode == Mode::BotTeams;
     let secondary = theme.palette.text.secondary;
@@ -132,7 +146,62 @@ pub(super) fn status_bar(
     if visible.is_shown(StatusItem::Hosts) {
         bar = bar.child(hosts_item(status, service, bot_teams, theme));
     }
+    bar = bar.child(shortcut_item(shortcuts, shell, theme));
     bar
+}
+
+/// The Keyboard shortcuts item, last on the right: a keyboard glyph and no text. Its click opens the
+/// list above it, with the trailing edges aligned, and a second click closes it (A108).
+fn shortcut_item(
+    list: &ShortcutListState<'_>,
+    shell: &WeakEntity<Shell>,
+    theme: &Theme,
+) -> AnyElement {
+    let secondary = theme.palette.text.secondary;
+    let primary = theme.palette.text.primary;
+    let fills = Surface::Canvas.fills(theme);
+    let toggle = shell.clone();
+    let dismiss = shell.clone();
+    let open_settings = shell.clone();
+    let trigger = div()
+        .id("status-shortcuts")
+        .debug_selector(|| "status-shortcuts".to_owned())
+        .role(Role::Button)
+        .aria_label("Keyboard shortcuts")
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(SIZE_STATUSBAR))
+        .px(px(SPACE_1))
+        .rounded(px(RADIUS_SM))
+        .text_color(secondary)
+        .hover(move |style| style.bg(fills.hover).text_color(primary))
+        .active(move |style| style.bg(fills.pressed))
+        .cursor_pointer()
+        .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+        .tooltip(tooltip("Keyboard shortcuts"))
+        .on_click(move |_, _, cx| {
+            change(&toggle, cx, |shell| shell.model.toggle_shortcut_list());
+        })
+        .child(
+            Icon::new(IconName::Keyboard)
+                .size(IconSize::XSmall)
+                .color(secondary),
+        );
+    let shown = groups(&all_entries(), cfg!(target_os = "macos"), list.query);
+    ShortcutList::new("status-shortcut-list", trigger, list.search.clone())
+        .open(list.open)
+        .query(list.query.to_owned())
+        .groups(shown)
+        .on_dismiss(move |_, cx| {
+            change(&dismiss, cx, |shell| {
+                shell.model.close_shortcut_list();
+            });
+        })
+        .on_open_settings(move |_, cx| {
+            let _ = open_settings.update(cx, |shell, cx| shell.open_general_settings(cx));
+        })
+        .into_any_element()
 }
 
 /// One status item: an optional glyph and a caption. Its hover fill sits on the Canvas.

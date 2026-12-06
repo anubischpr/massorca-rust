@@ -52,6 +52,7 @@ fn ctx(agents: &Agents, profile: &Path, keys: KeySource) -> Ctx {
 fn read_from(fake: &Fake) -> HostRead {
     let profile = tempfile::tempdir().expect("a temporary folder");
     let agents = host::test_agents(profile.path());
+    let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
     let _gateway = test_hooks::override_origin("gentle-shell", &fake.origin);
     read(&ctx(&agents, profile.path(), keys(Some(KEY))))
 }
@@ -89,6 +90,7 @@ fn metered_models_read_as_monthly_windows_most_used_first_and_unclamped() {
     }));
     let reading = reading(read_from(&fake));
     assert_eq!(reading.source, UsageSource::OfficialApi);
+    assert_eq!(reading.plan.as_deref(), Some("Nan"));
     let [large, small] = &reading.windows[..] else {
         panic!("two windows: {:?}", reading.windows);
     };
@@ -263,6 +265,7 @@ fn a_refused_key_is_sent_once_and_not_again_until_it_changes() {
         let fake = Fake::serve(reply(status, "", KEY.as_bytes()));
         let profile = tempfile::tempdir().unwrap();
         let agents = host::test_agents(profile.path());
+        let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
         let _gateway = test_hooks::override_origin("gentle-shell", &fake.origin);
         let mut ctx = ctx(&agents, profile.path(), keys(Some(KEY)));
         let HostRead::Refused(fingerprint) = read(&ctx) else {
@@ -337,6 +340,7 @@ fn with_no_key_nothing_is_sent_and_the_row_is_not_reported() {
     let fake = fake_json(&json!({ "models": [] }));
     let profile = tempfile::tempdir().unwrap();
     let agents = host::test_agents(profile.path());
+    let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
     let _gateway = test_hooks::override_origin("gentle-shell", &fake.origin);
     let read = read(&ctx(&agents, profile.path(), keys(None)));
     assert!(matches!(read, HostRead::NotConfigured), "{}", name(&read));
@@ -387,6 +391,7 @@ fn the_debug_line_holds_counts_and_plain_key_names_only() {
         ],
     }));
     let captured = Captured::default();
+    let _log_lock = crate::features::usage::fake_endpoint::log_capture_lock();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
         .with_writer(captured.clone())

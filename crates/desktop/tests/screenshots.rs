@@ -23,7 +23,7 @@ use massorca_desktop::service::{ConnectionState, ServiceHandle};
 use massorca_desktop::shell::{self, Shell};
 use massorca_desktop::store::ClientDataSource;
 use massorca_protocol::methods::usage::{
-    AccountUsage, ExtraUsage, UsageList, UsageState, UsageWindow, WindowKind,
+    AccountUsage, ExtraUsage, HOST_ACCOUNT, UsageList, UsageState, UsageWindow, WindowKind,
 };
 use massorca_protocol::methods::workspaces::Workspace;
 use massorca_ui::{Appearance, Assets, Theme};
@@ -69,13 +69,15 @@ const AUTOMATIONS_ROW: (f32, f32) = (127.0, 174.0);
 const WORKSPACE_ROW: (f32, f32) = (150.0, 334.0);
 const UNREACHABLE_SESSION_ROW: (f32, f32) = (200.0, 574.0);
 const STATUS_HOSTS: (f32, f32) = (1357.0, 888.0);
+/// The Status bar's Keyboard shortcuts item, at its right end (A108).
+const SHORTCUT_ITEM: (f32, f32) = (1418.0, 888.0);
 const SESSION_SUMMARY_TOGGLE: (f32, f32) = (1220.0, 18.0);
 const WORK_PANEL_TOGGLE: (f32, f32) = (1252.0, 18.0);
 const PROJECT_SIDEBAR_TOGGLE: (f32, f32) = (1284.0, 18.0);
 const TEAM_CONFERENCE_ROW: (f32, f32) = (152.0, 142.0);
 const TEAM_BOARD_ROW: (f32, f32) = (120.0, 170.0);
 const NEW_TEAM_BUTTON: (f32, f32) = (1363.0, 345.0);
-const TEAM_ADD_BOT_BUTTON: (f32, f32) = (556.0, 548.0);
+const TEAM_ADD_BOT_BUTTON: (f32, f32) = (519.0, 575.0);
 /// The workspace-remove item of the Sidebar row menu, under the workspace row.
 const REMOVE_ITEM: (f32, f32) = (170.0, 352.0);
 /// The Remove button of the remove dialog that opens from the row menu.
@@ -127,6 +129,12 @@ enum FixtureState {
     Extra,
     TokenOnly,
     AllTokenOnly,
+    RefreshingKept,
+    RefreshingDropped,
+    UpdateRequired,
+    HostRow,
+    KeyRefused,
+    MonthlyPerModel,
 }
 
 impl Data {
@@ -468,6 +476,11 @@ fn usage_popover(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow
     click(cx, window, USAGE_RING)
 }
 
+/// Clicks the Status bar's Keyboard shortcuts item, which opens its list above the bar (A108).
+fn shortcut_list(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> anyhow::Result<()> {
+    click(cx, window, SHORTCUT_ITEM)
+}
+
 /// The clock the fixture shots read usage at, so their check and reset times are the same on every run.
 const FIXTURE_NOW_MS: i64 = 1_800_000_000_000;
 const MINUTE_MS: i64 = 60_000;
@@ -540,6 +553,53 @@ fn fixture_account(state: FixtureState) -> AccountUsage {
                 weekly(41.0, 3 * DAY_MS),
             ];
         }
+        FixtureState::RefreshingKept => {
+            account.state = UsageState::Refreshing;
+            account.windows = vec![
+                session(62.0, 2 * HOUR_MS + 10 * MINUTE_MS),
+                weekly(41.0, 3 * DAY_MS),
+            ];
+            account.windows_read_at_ms = Some(FIXTURE_NOW_MS - 12 * MINUTE_MS);
+        }
+        FixtureState::RefreshingDropped => {
+            account.state = UsageState::Refreshing;
+            account.windows_read_at_ms = None;
+        }
+        FixtureState::UpdateRequired => {
+            account.kind = "antigravity".into();
+            account.account = HOST_ACCOUNT.into();
+            account.state = UsageState::UpdateRequired;
+            account.windows_read_at_ms = None;
+        }
+        FixtureState::HostRow => {
+            account.kind = "gentle-shell".into();
+            account.account = HOST_ACCOUNT.into();
+            account.windows = vec![
+                named_monthly("GLM-4.6", 82.0, 9 * DAY_MS),
+                named_monthly("GPT-5", 40.0, 9 * DAY_MS),
+            ];
+        }
+        FixtureState::KeyRefused => {
+            account.kind = "gentle-shell".into();
+            account.account = HOST_ACCOUNT.into();
+            account.label = "Gentle Shell".into();
+            account.state = UsageState::KeyRefused;
+        }
+        FixtureState::MonthlyPerModel => {
+            account.kind = "gentle-shell".into();
+            account.account = HOST_ACCOUNT.into();
+            account.label = "Gentle Shell".into();
+            // Resets Dec 1, 2027 12:00 UTC, so the popover reads "Resets Dec 1" and the ring "resets December 1" (A116).
+            let reset = 320 * DAY_MS + 4 * HOUR_MS;
+            account.windows = vec![
+                named_monthly("GLM-4.6", 82.0, reset),
+                named_monthly("Kimi K2", 36.0, reset),
+                named_monthly("Qwen3 Coder", 19.0, reset),
+                named_monthly("DeepSeek V3.2", 7.0, reset),
+                named_monthly("Mistral Large", 3.0, reset),
+                named_monthly("Gemma 3", 1.0, reset),
+            ];
+        }
         FixtureState::Unavailable => account.state = UsageState::Unknown,
         FixtureState::NotReported => {
             account.state = UsageState::NoData;
@@ -608,6 +668,16 @@ fn named_weekly(name: &str, percent: f64, resets_in_ms: i64) -> UsageWindow {
     UsageWindow {
         name: Some(name.to_owned()),
         ..weekly(percent, resets_in_ms)
+    }
+}
+
+/// A monthly window of one model, such as "GLM-4.6": the gateway's allowance per model (A116).
+fn named_monthly(name: &str, percent: f64, resets_in_ms: i64) -> UsageWindow {
+    UsageWindow {
+        name: Some(name.to_owned()),
+        used_percent: Some(percent),
+        resets_at_ms: Some(FIXTURE_NOW_MS + resets_in_ms),
+        ..UsageWindow::new(WindowKind::Monthly)
     }
 }
 
@@ -752,6 +822,42 @@ const USAGE_FIXTURE_SHOTS: &[Shot] = &[
         reach: usage_popover,
     },
     Shot {
+        name: "usage-popover-refreshing-kept",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::RefreshingKept),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-refreshing-dropped",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::RefreshingDropped),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-update-required",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::UpdateRequired),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-host-row",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::HostRow),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-key-refused",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::KeyRefused),
+        reach: usage_popover,
+    },
+    Shot {
+        name: "usage-popover-monthly-per-model",
+        width: WIDTH,
+        data: Data::UsageFixture(FixtureState::MonthlyPerModel),
+        reach: usage_popover,
+    },
+    Shot {
         name: "usage-hover-normal",
         width: WIDTH,
         data: Data::UsageFixture(FixtureState::Normal),
@@ -790,6 +896,68 @@ fn usage_fixture_screenshots() -> anyhow::Result<()> {
     for (theme, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
         cx.update(|app| Theme::set(appearance, app));
         for shot in USAGE_FIXTURE_SHOTS {
+            let window = open(&mut cx, shot, home.path())?;
+            (shot.reach)(&mut cx, window)?;
+            let path = dir.join(format!("shell-{theme}-{}.png", shot.name));
+            support::write_png(&mut cx, window, &path)?;
+            cx.update_window(window, |_, window, _| window.remove_window())?;
+        }
+    }
+    Ok(())
+}
+
+/// The Keyboard shortcuts popover above the Status bar's item, in both themes (A108). Run with
+/// `-- --ignored --exact shortcut_list_screenshots`; no service is needed.
+#[test]
+#[ignore = "writes PNG screenshots; run with -- --ignored"]
+fn shortcut_list_screenshots() -> anyhow::Result<()> {
+    let Some((mut cx, _platform)) = support::headless_context(Arc::new(Assets)) else {
+        return Ok(());
+    };
+    cx.update(|app| massorca_ui::init(Appearance::Dark, app))?;
+    cx.update(shell::bind_keys);
+    support::assert_geist_loaded(&cx)?;
+    let dir = support::output_dir()?;
+    // The sample shell with the list opened by its item: no service is ever reached.
+    let home = TempDir::new()?;
+    let shot = Shot {
+        name: "shortcut-list",
+        width: WIDTH,
+        data: Data::Sample,
+        reach: shortcut_list,
+    };
+    for (theme, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
+        cx.update(|app| Theme::set(appearance, app));
+        let window = open(&mut cx, &shot, home.path())?;
+        (shot.reach)(&mut cx, window)?;
+        let path = dir.join(format!("shell-{theme}-{}.png", shot.name));
+        support::write_png(&mut cx, window, &path)?;
+        cx.update_window(window, |_, window, _| window.remove_window())?;
+    }
+    Ok(())
+}
+
+/// The shots the teams dialog run writes: the Add bot dialog, whose agent and model field is the shared picker (A109).
+const TEAMS_DIALOG_SHOTS: &[Shot] = &[sample("bot-teams-add-bot", bot_teams_add_bot)];
+
+/// The Add bot dialog in both themes, as the CI screenshot job writes it. Run with
+/// `-- --ignored --exact teams_dialog_screenshots`; no service is needed.
+#[test]
+#[ignore = "writes PNG screenshots; run with -- --ignored"]
+fn teams_dialog_screenshots() -> anyhow::Result<()> {
+    let Some((mut cx, _platform)) = support::headless_context(Arc::new(Assets)) else {
+        return Ok(());
+    };
+    cx.update(|app| massorca_ui::init(Appearance::Dark, app))?;
+    cx.update(shell::bind_keys);
+    support::assert_geist_loaded(&cx)?;
+    let dir = support::output_dir()?;
+    // The profile of the sample shots: an empty home, so no real service is ever reached.
+    let home = TempDir::new()?;
+
+    for (theme, appearance) in [("dark", Appearance::Dark), ("light", Appearance::Light)] {
+        cx.update(|app| Theme::set(appearance, app));
+        for shot in TEAMS_DIALOG_SHOTS {
             let window = open(&mut cx, shot, home.path())?;
             (shot.reach)(&mut cx, window)?;
             let path = dir.join(format!("shell-{theme}-{}.png", shot.name));

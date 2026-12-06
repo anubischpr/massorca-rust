@@ -22,8 +22,8 @@ use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 use super::Shell;
 use super::path_field::PickKind;
 use crate::model::add_host::{
-    Check, HostKind, Notice, SshTarget, Tone, can_add, key_choice_at, key_labels, list_key_files,
-    program_for, test_notices,
+    Check, HostKind, Notice, SshTarget, Tone, can_add, check_for_machine, key_choice_at,
+    key_labels, list_key_files, program_for, test_notices,
 };
 use crate::model::pairing::name_or_none;
 use crate::service::{SshHost, bundled_program};
@@ -233,8 +233,10 @@ impl Shell {
                     } else {
                         match result {
                             Ok(machine) => {
-                                flow.check = Check::Passed { arch: machine.arch };
-                                flow.checked = Some(checked);
+                                flow.check = check_for_machine(&machine.os, &machine.arch);
+                                if matches!(flow.check, Check::Passed { .. }) {
+                                    flow.checked = Some(checked);
+                                }
                             }
                             Err(failed) => {
                                 flow.check = Check::Failed {

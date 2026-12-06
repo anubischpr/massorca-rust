@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 
 use massorca_protocol::methods::agents::{
-    AgentKind, AgentModels, KindEffortLevel, KindModelChoice, ModelListingError, ModelSource,
+    AgentKind, AgentModels, KindEffortLevel, KindModelChoice, ModelListing, ModelListingError,
+    ModelSource,
 };
 
 /// One reasoning level of a declared model: the id `agent.start` takes and the name the picker shows.
@@ -27,6 +28,35 @@ pub struct DeclaredModel {
     pub default: bool,
     /// Whether the model takes fast mode at start (decision 0165).
     pub fast: bool,
+    /// The variants a grouped row lists (decision 0211): each names a whole model id that a start sends in place of the
+    /// row's model, with the levels of its planner. Empty for a row that is not grouped.
+    pub variants: Vec<DeclaredVariant>,
+}
+
+/// One variant of a grouped model, such as `Carbon` of the Orchestrator: the whole model id a start sends, the name the
+/// sub-menu shows (its planner's name), and the levels its planner takes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclaredVariant {
+    pub id: String,
+    pub label: String,
+    /// The listed model the variant's levels come from, such as `gemini-4-carbon`.
+    pub planner: Option<String>,
+    /// The planner's levels, low to high. Empty when the listing names no planner for the variant.
+    pub efforts: Vec<DeclaredEffort>,
+    /// The index of the level the picker preselects: High when the planner takes it, else its highest.
+    pub default_effort: usize,
+}
+
+impl DeclaredModel {
+    /// Whether the row answers to `id`: its own id, or the whole id of one of its variants.
+    pub fn holds(&self, id: &str) -> bool {
+        self.id == id || self.variants.iter().any(|variant| variant.id == id)
+    }
+
+    /// The variant `id` names, when the row groups variants.
+    pub fn variant(&self, id: &str) -> Option<&DeclaredVariant> {
+        self.variants.iter().find(|variant| variant.id == id)
+    }
 }
 
 fn level(levels: &[KindEffortLevel], id: &str) -> Option<DeclaredEffort> {
@@ -56,7 +86,28 @@ pub fn declared_models(kind: &AgentKind) -> Vec<DeclaredModel> {
         .choices
         .iter()
         .map(|choice| {
+            let variants: Vec<DeclaredVariant> = choice
+                .variants
+                .iter()
+                .map(|variant| {
+                    let efforts = variant.planner.as_deref().map_or_else(Vec::new, |planner| {
+                        planner_efforts(&model.choices, planner, levels)
+                    });
+                    let default_effort = efforts
+                        .iter()
+                        .position(|effort| effort.id == "high")
+                        .unwrap_or(efforts.len().saturating_sub(1));
+                    DeclaredVariant {
+                        id: variant.id.clone(),
+                        label: variant.label.clone(),
+                        planner: variant.planner.clone(),
+                        efforts,
+                        default_effort,
+                    }
+                })
+                .collect();
             let efforts: Vec<DeclaredEffort> = match &choice.efforts {
+                _ if !variants.is_empty() => Vec::new(),
                 None => levels
                     .iter()
                     .map(|declared| DeclaredEffort {
@@ -74,8 +125,13 @@ pub fn declared_models(kind: &AgentKind) -> Vec<DeclaredModel> {
                     })
                     .collect(),
             };
-            let default_effort = default_level
-                .and_then(|id| efforts.iter().position(|effort| effort.id == id))
+            // The level the listing names for the model comes first; the kind's default level, then the first, follow.
+            let position = |id: &str| efforts.iter().position(|effort| effort.id == id);
+            let default_effort = choice
+                .default_effort
+                .as_deref()
+                .and_then(position)
+                .or_else(|| default_level.and_then(position))
                 .unwrap_or(0);
             DeclaredModel {
                 id: choice.id.clone(),
@@ -84,9 +140,46 @@ pub fn declared_models(kind: &AgentKind) -> Vec<DeclaredModel> {
                 default_effort,
                 default: choice.default,
                 fast: choice.fast,
+                variants,
             }
         })
         .collect()
+}
+
+/// The levels a planner model takes, in the kind's order; a planner the listing does not name takes none.
+fn planner_efforts(
+    choices: &[KindModelChoice],
+    planner: &str,
+    levels: &[KindEffortLevel],
+) -> Vec<DeclaredEffort> {
+    let Some(choice) = choices.iter().find(|choice| choice.id == planner) else {
+        return Vec::new();
+    };
+    let mut efforts: Vec<DeclaredEffort> = match &choice.efforts {
+        Some(accepted) => accepted
+            .iter()
+            .map(|id| {
+                level(levels, id).unwrap_or_else(|| DeclaredEffort {
+                    id: id.clone(),
+                    label: id.clone(),
+                })
+            })
+            .collect(),
+        None => levels
+            .iter()
+            .map(|declared| DeclaredEffort {
+                id: declared.id.clone(),
+                label: declared.label.clone(),
+            })
+            .collect(),
+    };
+    efforts.sort_by_key(|effort| {
+        levels
+            .iter()
+            .position(|declared| declared.id == effort.id)
+            .unwrap_or(usize::MAX)
+    });
+    efforts
 }
 
 /// The declared model `model` names, with the kind that declares it; `None` when no kind declares it.
@@ -97,7 +190,7 @@ pub fn declared_model<'a>(
     kinds.iter().find_map(|kind| {
         declared_models(kind)
             .into_iter()
-            .find(|declared| declared.id == model)
+            .find(|declared| declared.holds(model))
             .map(|declared| (kind, declared))
     })
 }
@@ -123,9 +216,26 @@ pub fn preselected_model(kinds: &[AgentKind]) -> Option<String> {
         .map(|model| model.id)
 }
 
+/// Whether a kind's model listing runs only when a picker asks for it (decision 0166, amendment): such a listing runs
+/// the vendor CLI, which a client never does in the background. A value from a newer service counts as on demand.
+pub fn is_on_demand(kind: &AgentKind) -> bool {
+    matches!(
+        kind.model.as_ref().and_then(|model| model.listing),
+        Some(ModelListing::OnDemand | ModelListing::Unknown)
+    )
+}
+
 /// The reason a kind's model listing failed, as the picker shows it under the kind's rows (decision 0166).
 pub fn listing_reason(error: &ModelListingError) -> String {
     format!("Could not list models: {}", error.message)
+}
+
+/// The featured row count each kind's listing gives, by kind id (`AgentModels::featured`). A kind without a count has none.
+pub fn featured_rows(listings: &BTreeMap<String, AgentModels>) -> BTreeMap<String, usize> {
+    listings
+        .iter()
+        .filter_map(|(kind, listing)| listing.featured.map(|count| (kind.clone(), count as usize)))
+        .collect()
 }
 
 /// The reasons of the kinds whose model listing failed, by kind id. A listing that answered has none.
@@ -153,6 +263,7 @@ pub fn with_listed_models(kind: &AgentKind, listing: Option<&AgentModels>) -> Ag
             .models
             .iter()
             .map(|listed| KindModelChoice {
+                default_effort: listed.default_effort.clone(),
                 id: listed.id.clone(),
                 label: listed.label.clone(),
                 default: listed.default && listed.source == ModelSource::Declared,
@@ -160,6 +271,7 @@ pub fn with_listed_models(kind: &AgentKind, listing: Option<&AgentModels>) -> Ag
                 fast: declared
                     .iter()
                     .any(|choice| choice.id == listed.id && choice.fast),
+                variants: listed.variants.clone(),
             })
             .collect();
     }
@@ -176,6 +288,8 @@ mod tests {
 
     fn choice(id: &str, label: &str, default: bool, efforts: Option<&[&str]>) -> KindModelChoice {
         KindModelChoice {
+            default_effort: None,
+            variants: Vec::new(),
             id: id.into(),
             label: label.into(),
             default,
@@ -195,6 +309,7 @@ mod tests {
     fn claude() -> AgentKind {
         let mut kind = agent_kind("claude", "Claude", PackageState::Enabled);
         kind.model = Some(KindModel {
+            listing: None,
             choices: vec![
                 choice("opus", "Opus", false, None),
                 choice(
@@ -255,13 +370,58 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_default_level_is_preselected_over_the_kind_default() {
+        let mut kind = claude();
+        let model = kind.model.as_mut().expect("a model option");
+        let sonnet = model
+            .choices
+            .iter_mut()
+            .find(|choice| choice.id == "sonnet")
+            .expect("sonnet");
+        sonnet.default_effort = Some("low".into());
+        let models = declared_models(&kind);
+        assert_eq!(models[0].efforts[models[0].default_effort].id, "high");
+        assert_eq!(models[1].efforts[models[1].default_effort].id, "low");
+    }
+
+    #[test]
     fn a_model_that_does_not_take_the_default_level_starts_on_its_first() {
         let mut kind = claude();
         kind.model = Some(KindModel {
+            listing: None,
             choices: vec![choice("sonnet", "Sonnet", true, Some(&["low", "max"]))],
         });
         let models = declared_models(&kind);
         assert_eq!(models[0].default_effort, 0);
+    }
+
+    #[test]
+    fn with_no_kind_default_level_a_model_starts_on_the_first_level_its_listing_gives() {
+        // antigravity declares no default level, so each grouped model preselects its first listed level.
+        let mut kind = claude();
+        let mut effort = kind.effort.take().expect("the claude kind takes an effort");
+        effort.default = None;
+        kind.effort = Some(effort);
+        kind.model = Some(KindModel {
+            listing: None,
+            choices: vec![
+                choice(
+                    "gemini-4-carbon",
+                    "Gemini 4 Carbon",
+                    true,
+                    Some(&["medium", "high", "low"]),
+                ),
+                choice(
+                    "gemini-4-neon",
+                    "Gemini 4 Neon",
+                    false,
+                    Some(&["high", "xhigh"]),
+                ),
+            ],
+        });
+        let models = declared_models(&kind);
+        assert_eq!(models[0].efforts[models[0].default_effort].id, "medium");
+        assert_eq!(models[1].efforts[models[1].default_effort].id, "high");
     }
 
     #[test]
@@ -272,6 +432,7 @@ mod tests {
             ..crate::service::fixtures::base_kind_effort()
         });
         kind.model = Some(KindModel {
+            listing: None,
             choices: vec![choice("opus", "Opus", true, Some(&["xhigh", "turbo"]))],
         });
         let models = declared_models(&kind);
@@ -319,6 +480,8 @@ mod tests {
 
     fn listed(id: &str, source: ModelSource, efforts: Option<&[&str]>) -> AgentModel {
         AgentModel {
+            default_effort: None,
+            variants: Vec::new(),
             id: id.into(),
             label: format!("{id} label"),
             default: true,
@@ -332,6 +495,7 @@ mod tests {
             models,
             fetched_at_ms: Some(1),
             error: None,
+            featured: None,
         }
     }
 
@@ -374,6 +538,7 @@ mod tests {
                 code: ModelListingFailure::NotSignedIn,
                 message: "the account is not signed in".to_owned(),
             }),
+            featured: None,
         };
         let listings = BTreeMap::from([
             ("claude".to_owned(), failed),
@@ -401,6 +566,8 @@ mod tests {
             .choices
             .into_iter()
             .map(|choice| AgentModel {
+                default_effort: None,
+                variants: Vec::new(),
                 id: choice.id,
                 label: choice.label,
                 default: choice.default,
@@ -418,7 +585,44 @@ mod tests {
         assert_eq!(with_listed_models(&claude(), None), claude());
     }
 
+    #[test]
+    fn the_featured_count_of_each_kind_is_its_listings_own() {
+        let featured = AgentModels {
+            featured: Some(3),
+            ..listing(Vec::new())
+        };
+        let listings = BTreeMap::from([
+            ("antigravity".to_owned(), featured),
+            ("claude".to_owned(), listing(Vec::new())),
+        ]);
+        assert_eq!(
+            featured_rows(&listings),
+            BTreeMap::from([("antigravity".to_owned(), 3)])
+        );
+    }
+
     fn listing_for_plain() -> AgentModels {
         listing(vec![listed("gpt-x", ModelSource::Discovered, None)])
+    }
+
+    #[test]
+    fn a_listing_that_runs_on_demand_is_one_a_picker_asks_for_when_it_opens() {
+        let with_listing = |listing: Option<ModelListing>| {
+            let mut kind = claude();
+            if let Some(model) = kind.model.as_mut() {
+                model.listing = listing;
+            }
+            kind
+        };
+        assert!(is_on_demand(&with_listing(Some(ModelListing::OnDemand))));
+        assert!(
+            is_on_demand(&with_listing(Some(ModelListing::Unknown))),
+            "a value from a newer service is on demand too"
+        );
+        assert!(!is_on_demand(&with_listing(Some(ModelListing::Background))));
+        assert!(
+            !is_on_demand(&with_listing(None)),
+            "a kind that lists no models is not on demand"
+        );
     }
 }

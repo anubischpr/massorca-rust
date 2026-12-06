@@ -14,7 +14,7 @@ pub const NEXT_RESUME: &str = "when the session resumes";
 /// The model, effort and speed a session runs with, or that its next resume takes, by declared id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionOptions {
-    /// A declared model, or the kind's own id when it declares none.
+    /// A declared model, a variant's whole id, or the kind's own id when it declares none.
     pub model: String,
     pub effort: Option<String>,
     pub fast: bool,
@@ -26,6 +26,16 @@ pub fn session_options(kind: &AgentKind, record: &AgentSession) -> SessionOption
     let fast = record.fast.as_ref().is_some_and(|fast| fast.on);
     let declared = declared_models(kind);
     let stored_effort = record.meta.effort.as_deref();
+    // A stored variant id runs its row with that variant selected, at the planner level it started with.
+    if let Some(stored) = record.meta.model.as_deref()
+        && let Some(variant) = declared.iter().find_map(|model| model.variant(stored))
+    {
+        return SessionOptions {
+            model: variant.id.clone(),
+            effort: pick_effort(&variant.efforts, stored_effort, variant.default_effort),
+            fast,
+        };
+    }
     if declared.is_empty() {
         let levels = kind_levels(kind);
         let effort = pick_effort(&levels, stored_effort, kind_default_level(kind, &levels));
@@ -79,6 +89,12 @@ pub fn options_to_set(
 ) -> Option<AgentSetOptionsParams> {
     let current = session_options(kind, record);
     let declared = declared_models(kind);
+    if let Some(owner) = declared
+        .iter()
+        .find(|model| model.variant(choice.model.as_ref()).is_some())
+    {
+        return variant_options_to_set(owner, &current, record, choice);
+    }
     let picked_model = if declared.is_empty() {
         (choice.model.as_ref() == kind.id).then(|| kind.id.clone())?
     } else {
@@ -99,6 +115,24 @@ pub fn options_to_set(
         fast: (choice.fast != current.fast).then_some(choice.fast),
     };
     (params.model.is_some() || params.effort.is_some() || params.fast.is_some()).then_some(params)
+}
+
+/// A pick of a variant sends the variant's whole id as the model and no effort: the session then runs that model. Its
+/// planner level is sent at the session's next launch, not to the running session.
+fn variant_options_to_set(
+    owner: &DeclaredModel,
+    current: &SessionOptions,
+    record: &AgentSession,
+    choice: &Choice,
+) -> Option<AgentSetOptionsParams> {
+    let variant = owner.variant(choice.model.as_ref())?;
+    let params = AgentSetOptionsParams {
+        session: record.id.clone(),
+        model: (current.model != variant.id).then(|| variant.id.clone()),
+        effort: None,
+        fast: (choice.fast != current.fast).then_some(choice.fast),
+    };
+    (params.model.is_some() || params.fast.is_some()).then_some(params)
 }
 
 /// The note for the options the service kept for the next resume, e.g. "Model and effort apply when the session
@@ -152,8 +186,11 @@ fn efforts_of(kind: &AgentKind, model: &str) -> Vec<DeclaredEffort> {
     }
     declared
         .into_iter()
-        .find(|declared: &DeclaredModel| declared.id == model)
-        .map(|declared| declared.efforts)
+        .find(|declared: &DeclaredModel| declared.holds(model))
+        .map(|declared| match declared.variant(model) {
+            Some(variant) => variant.efforts.clone(),
+            None => declared.efforts,
+        })
         .unwrap_or_default()
 }
 
@@ -183,11 +220,14 @@ mod tests {
     use super::*;
     use crate::service::fixtures::{agent, agent_kind, base_kind_model_choice};
     use massorca_protocol::methods::agents::{
-        KindEffort, KindEffortLevel, KindModel, KindModelChoice, PackageState, SessionFast,
+        KindEffort, KindEffortLevel, KindModel, KindModelChoice, ModelVariant, PackageState,
+        SessionFast,
     };
 
     fn choice(id: &str, default: bool, fast: bool) -> KindModelChoice {
         KindModelChoice {
+            default_effort: None,
+            variants: Vec::new(),
             id: id.into(),
             label: id.to_uppercase(),
             default,
@@ -199,6 +239,7 @@ mod tests {
     fn claude() -> AgentKind {
         let mut kind = agent_kind("claude", "Claude", PackageState::Enabled);
         kind.model = Some(KindModel {
+            listing: None,
             choices: vec![choice("opus", false, true), choice("sonnet", true, false)],
         });
         kind.effort = Some(KindEffort {
@@ -248,6 +289,101 @@ mod tests {
         assert_eq!(
             session_choice(&claude(), &running(None, None)),
             pick("sonnet", Some(1), false)
+        );
+    }
+
+    /// Antigravity's shape: an Orchestrator row whose variants take their planners' levels.
+    fn orchestrator() -> AgentKind {
+        let variant = |id: &str, planner: &str| ModelVariant {
+            id: id.into(),
+            label: planner.into(),
+            planner: Some(planner.into()),
+        };
+        let listed = |id: &str, efforts: &[&str]| KindModelChoice {
+            id: id.into(),
+            label: id.into(),
+            efforts: Some(efforts.iter().map(|effort| (*effort).to_owned()).collect()),
+            ..base_kind_model_choice()
+        };
+        let mut kind = agent_kind("antigravity", "Antigravity", PackageState::Enabled);
+        kind.effort = Some(KindEffort {
+            levels: ["low", "medium", "high"]
+                .into_iter()
+                .map(|id| KindEffortLevel {
+                    id: id.into(),
+                    label: id.into(),
+                })
+                .collect(),
+            default: Some("high".into()),
+        });
+        kind.model = Some(KindModel {
+            listing: None,
+            choices: vec![
+                KindModelChoice {
+                    id: "gemini-pro-orchestrator-neon".into(),
+                    label: "Orchestrator".into(),
+                    variants: vec![
+                        variant("gemini-pro-orchestrator-neon", "gemini-4-neon"),
+                        variant("gemini-pro-orchestrator", "gemini-4-carbon"),
+                        variant("gemini-pro-orchestrator-argon", "claude-opus-5-5"),
+                    ],
+                    ..base_kind_model_choice()
+                },
+                listed("gemini-4-neon", &["low", "high"]),
+                listed("gemini-4-carbon", &["low", "medium", "high"]),
+                listed("claude-opus-5-5", &["low", "high"]),
+            ],
+        });
+        kind
+    }
+
+    #[test]
+    fn a_resumed_variant_session_shows_its_variant_and_its_planner_level() {
+        assert_eq!(
+            session_choice(
+                &orchestrator(),
+                &running(Some("gemini-pro-orchestrator-argon"), Some("high"))
+            ),
+            pick("gemini-pro-orchestrator-argon", Some(1), false)
+        );
+        assert_eq!(
+            session_choice(
+                &orchestrator(),
+                &running(Some("gemini-pro-orchestrator"), Some("medium"))
+            ),
+            pick("gemini-pro-orchestrator", Some(1), false)
+        );
+        assert_eq!(
+            session_choice(
+                &orchestrator(),
+                &running(Some("gemini-pro-orchestrator"), None)
+            ),
+            pick("gemini-pro-orchestrator", Some(2), false),
+            "a session without a stored level shows the planner's High"
+        );
+    }
+
+    #[test]
+    fn a_pick_of_a_variant_sends_its_whole_id_and_no_effort() {
+        let on_neon = running(Some("gemini-pro-orchestrator-neon"), None);
+        let set = options_to_set(
+            &orchestrator(),
+            &on_neon,
+            &pick("gemini-pro-orchestrator", Some(1), false),
+        )
+        .expect("a change");
+        assert_eq!(set.model.as_deref(), Some("gemini-pro-orchestrator"));
+        assert_eq!((set.effort, set.fast), (None, None));
+
+        let on_argon = running(Some("gemini-pro-orchestrator-argon"), None);
+        assert_eq!(
+            options_to_set(
+                &orchestrator(),
+                &on_argon,
+                &pick("gemini-pro-orchestrator-argon", Some(1), false)
+            ),
+            None,
+            "the variant that runs asks for nothing"
         );
     }
 

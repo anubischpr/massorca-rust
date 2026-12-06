@@ -18,11 +18,13 @@ use crate::project_icon_detection::detect_project_icon;
 use crate::views;
 use crate::workspaces::Workspaces;
 
-/// What `remove_project` took away: the project, and the ids of the workspace rows forgotten with it.
+/// What `remove_project` took away: the project, the ids of the workspace rows forgotten with it, and the ids of the
+/// children in other projects whose parent link forgetting them released (decision 0202).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovedProject {
     pub project: Project,
     pub workspaces: Vec<String>,
+    pub released_children: Vec<String>,
 }
 
 impl Workspaces {
@@ -176,10 +178,13 @@ impl Workspaces {
         let _guard = self.lock_mutations();
         let row = self.resolve_project(selector)?;
         if forget_workspaces {
+            // Read before the rows go: the children in other projects that forgetting them releases (decision 0202).
+            let released_children = self.store.child_ids_outside_project(&row.id)?;
             return match self.store.forget_project(&row.id)? {
                 Some(workspaces) => Ok(RemovedProject {
                     project: self.project_view(&row),
                     workspaces,
+                    released_children,
                 }),
                 None => Err(not_found(&row.name)),
             };
@@ -191,6 +196,7 @@ impl Workspaces {
             Ok(true) => Ok(RemovedProject {
                 project: self.project_view(&row),
                 workspaces: Vec::new(),
+                released_children: Vec::new(),
             }),
             Ok(false) => Err(not_found(&row.name)),
             // A workspace inserted after the count is still referenced; the foreign key refuses.

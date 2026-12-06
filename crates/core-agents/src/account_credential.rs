@@ -72,6 +72,7 @@ pub struct Credential {
     token: Secret,
     account_id: Option<Secret>,
     expires_at_ms: Option<i64>,
+    plan: Option<String>,
     fingerprint: Fingerprint,
 }
 
@@ -131,6 +132,13 @@ impl Credential {
     /// The access token. Use it only in the request to the [`CheckedUrl`] it was lent with.
     pub fn token(&self) -> &Secret {
         &self.token
+    }
+
+    /// The plan the vendor reports for the account, as the vendor writes it (`claudeAiOauth.subscriptionType` in Claude
+    /// Code's file). Not a secret, but it is lent for the usage reading only and never logged. `None` when the kind keeps
+    /// none, or the file names none, empty, or over 64 characters.
+    pub fn plan(&self) -> Option<&str> {
+        self.plan.as_deref()
     }
 
     /// The account id (`tokens.account_id` in Codex's `auth.json`), for the `ChatGPT-Account-Id` header of that same
@@ -231,6 +239,7 @@ impl Agents {
             token: Secret(Zeroizing::new(token.to_owned())),
             account_id: account_id.map(|id| Secret(Zeroizing::new(id.to_owned()))),
             expires_at_ms: access_token::expiry_ms(kind, text, token),
+            plan: access_token::plan_of(kind, text).map(str::to_owned),
             fingerprint: Fingerprint::of(token.as_bytes()),
         };
         drop(bytes);
@@ -280,6 +289,34 @@ mod tests {
 
     fn codex_file(profile: &tempfile::TempDir) -> std::path::PathBuf {
         paths::account_home(profile.path(), "codex", CODEX_ACCOUNT).join("auth.json")
+    }
+
+    #[test]
+    fn the_subscription_type_is_lent_beside_the_token_in_the_same_read() {
+        let (agents, profile) = fixture();
+        let file = claude_file(&profile);
+        fs::write(
+            &file,
+            r#"{"claudeAiOauth":{"accessToken":"fake-access-token","refreshToken":"fake-refresh-token","expiresAt":1,"subscriptionType":"max"}}"#,
+        )
+        .unwrap();
+        let (token, plan) = agents
+            .with_account_credential("claude", ACCOUNT, URL, |_, credential| {
+                (
+                    credential.token().expose().to_owned(),
+                    credential.plan().map(str::to_owned),
+                )
+            })
+            .unwrap();
+        assert_eq!(token, "fake-access-token");
+        assert_eq!(plan.as_deref(), Some("max"));
+        fs::write(&file, FAKE_CLAUDE_FILE).unwrap();
+        let plan = agents
+            .with_account_credential("claude", ACCOUNT, URL, |_, credential| {
+                credential.plan().map(str::to_owned)
+            })
+            .unwrap();
+        assert_eq!(plan, None, "a file with no subscription type lends no plan");
     }
 
     /// The token and account id lent for the codex account, as plain strings for the assertions.

@@ -23,6 +23,21 @@ thread_local! {
     static PAINTED_THUMB: RefCell<Option<Bounds<Pixels>>> = const { RefCell::new(None) };
     /// How many halo rings the last paint drew: all of them at the top level, none below it.
     static PAINTED_HALO_RINGS: Cell<usize> = const { Cell::new(0) };
+    /// How many times the track has painted, and the effects clock its last paint read.
+    static PAINTS: Cell<usize> = const { Cell::new(0) };
+    static PAINTED_AT: Cell<f32> = const { Cell::new(0.0) };
+}
+
+/// How many times the track has painted.
+#[cfg(test)]
+pub(in crate::components::model_picker) fn paint_count() -> usize {
+    PAINTS.with(Cell::get)
+}
+
+/// The effects clock the last paint read.
+#[cfg(test)]
+pub(in crate::components::model_picker) fn painted_at() -> f32 {
+    PAINTED_AT.with(Cell::get)
 }
 
 /// The thumb rectangle the last paint drew.
@@ -92,6 +107,11 @@ impl Frame {
 /// Paints the track into `bounds`, the rectangle the track itself was laid out in.
 pub(super) fn paint_track(bounds: Bounds<Pixels>, paint: &TrackPaint, window: &mut Window) {
     let frame = Frame::of(bounds);
+    #[cfg(test)]
+    {
+        PAINTS.with(|cell| cell.set(cell.get() + 1));
+        PAINTED_AT.with(|cell| cell.set(paint.elapsed));
+    }
     #[cfg(test)]
     PAINTED_HALO_RINGS.with(|cell| cell.set(if paint.top { effects::HALO_RINGS } else { 0 }));
     if paint.top {
