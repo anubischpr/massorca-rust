@@ -63,6 +63,8 @@ pub const TERMINAL_SECRETS_ENV: &str = "terminal-secrets-env/1";
 /// `terminal.ref_add`, `terminal.ref_remove` and `references` on `terminal.list`: cross-workspace terminal references
 /// (decision 0231).
 pub const TERMINAL_REFERENCE: &str = "terminal-reference/1";
+/// Standalone per-profile terminal host (`terminal-host/1`, decision 0240): plain terminals survive `service restart`.
+pub const TERMINAL_HOST: &str = "terminal-host/1";
 /// Binary frame kinds beyond JSON; terminal output rides on frame kind `0x02`.
 pub const BINARY_FRAMES: &str = "binary-frames/1";
 /// Agent methods (`agent.*`) and the agent watch stream (decision 0057).

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use massorca_core_terminal::pty::PtySize;
 use massorca_core_terminal::shell::EnvSnapshot;
-use massorca_core_terminal::{CreateSpec, EnvValue, ExitWait, ShellChoice, TerminalManager};
+use massorca_core_terminal::{CreateSpec, EnvValue, ExitWait, ShellChoice};
 use massorca_core_workspace::Workspaces;
 use massorca_core_workspace::setup::{ARCHIVE_KEY, read_script};
 use massorca_core_workspace::setup_runner::{
@@ -24,6 +24,7 @@ use massorca_protocol::{ErrorBody, codes};
 use crate::context::RequestCtx;
 use crate::features::script_trust;
 use crate::features::workspace_setup::interpreters;
+use crate::server_terminals::ServerTerminals;
 
 /// The archive terminal's title.
 const TITLE: &str = "Archive";
@@ -93,7 +94,7 @@ fn failed(reason: impl Into<String>) -> Option<Outcome> {
 
 fn archive(
     domain: &Workspaces,
-    terminals: &TerminalManager,
+    terminals: &ServerTerminals,
     store: &massorca_core_store::Store,
     workspace: &Workspace,
 ) -> Result<Option<Outcome>, ErrorBody> {

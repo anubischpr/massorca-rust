@@ -28,6 +28,12 @@ pub const DETACHED_PROCESS: u32 = 0x0000_0008;
 pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 /// The new process starts with its main thread suspended.
 pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+/// Breaks out of the parent's job object when the job allows `JOB_OBJECT_LIMIT_BREAKAWAY_OK`.
+pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+/// Win32 `ERROR_ACCESS_DENIED`, returned when `CREATE_BREAKAWAY_FROM_JOB` is refused by the parent job.
+#[cfg(windows)]
+const ERROR_ACCESS_DENIED: i32 = 5;
 
 /// Which console a Windows child gets.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -86,18 +92,39 @@ pub fn creation_flags(command: &mut Command, flags: u32) {
 
 /// Starts `command` as a process of its own that outlives this one, with no streams and no console. Returns at once.
 pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
+    spawn_detached_inner(command, false)
+}
+
+/// Like [`spawn_detached`], but on Windows also requests `CREATE_BREAKAWAY_FROM_JOB` so an
+/// independent host process escapes any supervisor job that permits breakaway, falling back cleanly
+/// without the flag when an outer job denies breakaway (`ERROR_ACCESS_DENIED`).
+pub fn spawn_detached_breakaway(command: &mut Command) -> io::Result<Child> {
+    spawn_detached_inner(command, true)
+}
+
+fn spawn_detached_inner(command: &mut Command, breakaway: bool) -> io::Result<Child> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]
     {
-        creation_flags(command, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        let base_flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
         // Otherwise the child inherits this process's pipes and holds them open for its whole life.
         standard_handles::stop_inheriting();
+        if breakaway {
+            creation_flags(command, base_flags | CREATE_BREAKAWAY_FROM_JOB);
+            match command.spawn() {
+                Ok(child) => return Ok(child),
+                Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        creation_flags(command, base_flags);
     }
     #[cfg(unix)]
     {
+        let _ = breakaway;
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
@@ -114,6 +141,16 @@ mod tests {
         assert_eq!(
             windows_flags(DETACHED_PROCESS, ConsoleUse::Hidden),
             DETACHED_PROCESS | CREATE_NO_WINDOW
+        );
+        assert_eq!(
+            windows_flags(
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+                ConsoleUse::Hidden
+            ),
+            DETACHED_PROCESS
+                | CREATE_NEW_PROCESS_GROUP
+                | CREATE_BREAKAWAY_FROM_JOB
+                | CREATE_NO_WINDOW
         );
         assert_eq!(windows_flags(0, ConsoleUse::Shared), 0);
     }
