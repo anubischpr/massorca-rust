@@ -466,7 +466,8 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   possible.
 - Every agent run finds `massorca` first on its `PATH` (the folder of the service's own
   executable). A kind that declares an `instructions` channel (the built-in `claude` and
-  `gentle-shell`, through `--append-system-prompt`; `codex` and `antigravity` have none) gets a
+  `gentle-shell`, through `--append-system-prompt`; `codex`, through `-c developer_instructions="<TEXT>"`;
+  `antigravity` has none) gets a
   short text, when the CLI's `--help` lists that flag, on its command line saying that
   `massorca` is on its `PATH`, that `massorca agent-context` lists every command, that the
   massorca skill says how to use them, and, when the person asks for a child session, to use
