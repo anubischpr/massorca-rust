@@ -12,19 +12,23 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use massorca_core_extensions::item::Item;
+use massorca_core_extensions::package_settings::{
+    clear_package_settings, get_package_settings, set_package_setting,
+};
 use massorca_core_extensions::source::Source;
 use massorca_core_extensions::{Diagnosis, Error, Extensions};
 use massorca_protocol::methods::events::{
-    TOPIC_EXTENSION_DISABLED, TOPIC_EXTENSION_ENABLED, TOPIC_EXTENSION_INSTALLED,
-    TOPIC_EXTENSION_REMOVED,
+    TOPIC_CONFIG_CHANGED, TOPIC_EXTENSION_DISABLED, TOPIC_EXTENSION_ENABLED,
+    TOPIC_EXTENSION_INSTALLED, TOPIC_EXTENSION_REMOVED,
 };
 use massorca_protocol::methods::extensions::{
     self, CliPlanState, ExtensionAsset, ExtensionAssetParams, ExtensionEnabled,
     ExtensionInspectParams, ExtensionInstallParams, ExtensionInstalled, ExtensionItem,
     ExtensionList, ExtensionLog, ExtensionRef, ExtensionRemoveParams, ExtensionRemoved,
     ExtensionReview, ExtensionRollbackParams, ExtensionRun, ExtensionSetEnabledParams,
-    ExtensionUpdateParams, ProgramReinstallParams, ProgramReinstallReview, ProgramReinstalled,
-    ProgramUpdateParams, ProgramUpdateReview, ProgramUpdated,
+    ExtensionSettingValue, ExtensionSettings, ExtensionSettingsSetParams, ExtensionUpdateParams,
+    ProgramReinstallParams, ProgramReinstallReview, ProgramReinstalled, ProgramUpdateParams,
+    ProgramUpdateReview, ProgramUpdated,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 use serde::Serialize;
@@ -148,6 +152,23 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             cap,
             Permission::HostAdmin,
             remove,
+        )?,
+        registries
+            .capabilities
+            .register(capabilities::EXTENSION_SETTINGS, Owner::Core)?,
+        methods.register(
+            Owner::Core,
+            extensions::SETTINGS_GET,
+            capabilities::EXTENSION_SETTINGS,
+            Permission::Read,
+            settings_get,
+        )?,
+        methods.register(
+            Owner::Core,
+            extensions::SETTINGS_SET,
+            capabilities::EXTENSION_SETTINGS,
+            Permission::HostAdmin,
+            settings_set,
         )?,
     ])
 }
@@ -383,8 +404,74 @@ async fn remove(
         )
     })
     .await?;
+    let store = ctx.state.store.clone();
+    let id = removed.id.clone();
+    let may_see_paths = may_see_host_paths(&ctx);
+    ctx.state
+        .activity
+        .blocking(move || clear_package_settings(&store, &id))
+        .await
+        .map_err(|error| {
+            ErrorBody::new(
+                codes::INTERNAL,
+                format!("the extension settings cleanup task failed: {error}"),
+            )
+        })?
+        .map_err(|error| refusal_body(error, may_see_paths))?;
     publish(&ctx, TOPIC_EXTENSION_REMOVED, &removed.id);
     wire(&removed)
+}
+
+async fn settings_get(
+    ctx: RequestCtx,
+    params: ExtensionRef,
+) -> Result<ExtensionSettings, ErrorBody> {
+    let extensions = Arc::clone(&ctx.state.extensions);
+    let store = ctx.state.store.clone();
+    let may_see_paths = may_see_host_paths(&ctx);
+    let settings = ctx
+        .state
+        .activity
+        .blocking(move || get_package_settings(&extensions, &store, &params.id))
+        .await
+        .map_err(|error| {
+            ErrorBody::new(
+                codes::INTERNAL,
+                format!("the extensions task failed: {error}"),
+            )
+        })?
+        .map_err(|error| refusal_body(error, may_see_paths))?;
+    wire(&settings)
+}
+
+async fn settings_set(
+    ctx: RequestCtx,
+    params: ExtensionSettingsSetParams,
+) -> Result<ExtensionSettingValue, ErrorBody> {
+    let extensions = Arc::clone(&ctx.state.extensions);
+    let store = ctx.state.store.clone();
+    let may_see_paths = may_see_host_paths(&ctx);
+    let id = params.id.clone();
+    let key = params.key.clone();
+    let value = params.value;
+    let updated = ctx
+        .state
+        .activity
+        .blocking(move || set_package_setting(&extensions, &store, &id, &key, value))
+        .await
+        .map_err(|error| {
+            ErrorBody::new(
+                codes::INTERNAL,
+                format!("the extensions task failed: {error}"),
+            )
+        })?
+        .map_err(|error| refusal_body(error, may_see_paths))?;
+    publish(
+        &ctx,
+        TOPIC_CONFIG_CHANGED,
+        &format!("ext:{}/{}", params.id, updated.key),
+    );
+    wire(&updated)
 }
 
 /// Whether the caller may see host paths: only a host administrator, since a path names the service host's files.
@@ -667,6 +754,14 @@ mod tests {
             ),
             (core_codes::IO, codes::EXTENSION_IO),
             (core_codes::TAMPERED, codes::EXTENSION_TAMPERED),
+            (
+                core_codes::SETTING_UNKNOWN,
+                codes::EXTENSION_SETTING_UNKNOWN,
+            ),
+            (
+                core_codes::SETTING_INVALID,
+                codes::EXTENSION_SETTING_INVALID,
+            ),
             (core_codes::BUSY, codes::EXTENSION_BUSY),
             (
                 core_codes::VENDOR_COMMAND_REFUSED,

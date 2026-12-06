@@ -5,7 +5,6 @@ use std::fs;
 use std::path::PathBuf;
 
 use massorca_ext_package::manifest::agent::AgentCli;
-use massorca_ext_package::manifest::settings::{SettingSection, SettingType};
 use massorca_ext_package::manifest::{self, Manifest};
 use massorca_ext_package::risk;
 use massorca_ext_package::uninstall::{Offer, uninstall_effects};
@@ -94,6 +93,12 @@ pub struct SettingItem {
     pub value_type: &'static str,
     pub section: &'static str,
     pub default: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -279,17 +284,12 @@ impl Extensions {
                 .map(|setting| SettingItem {
                     key: setting.key.clone(),
                     title: setting.title.clone(),
-                    value_type: match setting.value_type {
-                        SettingType::Boolean => "boolean",
-                        SettingType::Integer => "integer",
-                        SettingType::Number => "number",
-                        SettingType::String => "string",
-                    },
-                    section: match setting.section {
-                        SettingSection::Basic => "basic",
-                        SettingSection::Advanced => "advanced",
-                    },
+                    value_type: setting.value_type.wire(),
+                    section: setting.section.wire(),
                     default: setting.default.clone(),
+                    choices: setting.choices.clone(),
+                    help: setting.help.clone(),
+                    placeholder: setting.placeholder.clone(),
                 })
                 .collect(),
             uninstall: UninstallItem {
