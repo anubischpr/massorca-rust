@@ -44,6 +44,11 @@ impl Throwaway {
 
     /// `massorca --json host add-ssh <target> --binary <placeholder> <extra>` against the fake ssh.
     fn add_ssh(&self, target: &str, extra: &[&str]) -> Assert {
+        self.add_ssh_with(target, extra, &[])
+    }
+
+    /// As `add_ssh`, with `env` set for the run: the probe replies the fake ssh is scripted with, for one.
+    fn add_ssh_with(&self, target: &str, extra: &[&str], env: &[(&str, &str)]) -> Assert {
         let binary = self.binary.to_str().expect("a UTF-8 path");
         let mut args = vec!["host", "add-ssh", target, "--binary", binary];
         args.extend_from_slice(extra);
@@ -55,6 +60,7 @@ impl Throwaway {
             .env("MASSORCA_SSH", fake_ssh_program())
             .env("FAKE_SSH_LOG", &self.log)
             .env("SSH_ASKPASS", USER_ASKPASS)
+            .envs(env.iter().copied())
             .args(with_json(&args));
         execute(&mut command)
     }
@@ -130,12 +136,16 @@ fn a_batch_install_that_needs_a_security_key_touch_fails_fast_with_its_code() {
 fn an_interactive_install_lets_ssh_show_the_touch_notice_on_the_terminal() {
     let fixture = Throwaway::new();
     let outcome = fixture
-        .add_ssh("sk@ssh-host.example", &["--interactive"])
+        .add_ssh_with(
+            "sk@ssh-host.example",
+            &["--interactive"],
+            &[("FAKE_SSH_UNAME", "Linux x86_64")],
+        )
         .code(1);
     let document = single_document(&outcome);
-    // The login worked, so the install went on to check the system, which the fake reports as macOS.
+    // The login worked on a Linux x86_64 host; its placeholder program fails the ELF check before any upload.
     assert_eq!(
-        document["error"]["code"], "host.unsupported_system",
+        document["error"]["code"], "host.binary_mismatch",
         "{document}"
     );
     let stderr = stderr_of(&outcome);

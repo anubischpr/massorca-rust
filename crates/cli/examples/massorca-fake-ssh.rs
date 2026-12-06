@@ -16,7 +16,7 @@
 //!   - anyone else: the probes of an install (REM-23), as a test scripts them: `uname -sm` prints `FAKE_SSH_UNAME`, and a
 //!     PowerShell probe prints `FAKE_SSH_POWERSHELL` or fails as a missing program when unset. Any other command, and
 //!     `uname -sm` without `FAKE_SSH_UNAME`, fails as a refused login does, whatever `SSH_ASKPASS` is.
-//! - After a touch (`sk@`), it answers `uname -sm` with `Darwin arm64`; any other command there fails.
+//! - After a touch (`sk@`), it answers the probes as any other target does: `uname -sm` prints `FAKE_SSH_UNAME`.
 //! - `-V` prints its banner to stderr, as OpenSSH does: `FAKE_SSH_VERSION`, else OpenSSH 9.6.
 //! - `askpass@`: asks each `--fake-prompt=TEXT` as OpenSSH does with `SSH_ASKPASS`: it runs the askpass program with the
 //!   prompt as its only argument and `SSH_ASKPASS_PROMPT` set to the `--fake-prompt-type=TYPE` given just before that
@@ -126,7 +126,7 @@ fn remote_command(args: &[String], prompts: &[FakePrompt]) -> ExitCode {
         (Some("sk"), false) => {
             say("Confirm user presence for key ED25519-SK SHA256:placeholder");
             say("User presence confirmed");
-            answer(command)
+            answer_probe(command)
         }
         (Some("krb"), _) => refused(&format!("{target}: Permission denied (gssapi-with-mic).")),
         (Some("pw"), _) => refused(&format!(
@@ -149,16 +149,7 @@ fn remote_command(args: &[String], prompts: &[FakePrompt]) -> ExitCode {
     }
 }
 
-/// A logged-in run of `command`.
-fn answer(command: &str) -> ExitCode {
-    if command == "uname -sm" {
-        let _ = writeln!(io::stdout().lock(), "Darwin arm64");
-        return ExitCode::SUCCESS;
-    }
-    refused("fake ssh: no such remote command")
-}
-
-/// The probes of an install on a target no test gives a login (REM-23): `uname -sm` and PowerShell, as scripted.
+/// The probes of an install (REM-23): `uname -sm` and PowerShell, answered only as a test scripts them.
 fn answer_probe(command: &str) -> ExitCode {
     if command == "uname -sm" {
         return match env::var("FAKE_SSH_UNAME") {
