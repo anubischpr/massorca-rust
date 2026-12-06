@@ -17,7 +17,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 /// The stderr of a failed interactive ssh: it went to the terminal, so the error points there.
 const INTERACTIVE_STDERR: &str = "ssh printed its reason above";
 /// OpenSSH exits with 255 when its own connection or authentication fails.
-const SSH_OWN_FAILURE: i32 = 255;
+pub(crate) const SSH_OWN_FAILURE: i32 = 255;
 
 /// Runs one command through the remote login shell. The real implementation spawns `ssh`.
 pub trait RemoteShell {

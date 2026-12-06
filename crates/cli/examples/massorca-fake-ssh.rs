@@ -12,8 +12,11 @@
 //!   - `pw@`: a host that wants a password a batch ssh cannot ask for.
 //!   - `newkey@`: a host whose key is not in known_hosts, under batch mode.
 //!   - `changedkey@`: a known host whose key changed, which ssh refuses in either mode.
-//!   - anyone else: `no -W forward`, exit 255.
-//! - The only remote command it answers is `uname -sm`, with `Darwin arm64`.
+//!   - `denied@`: an authentication failure, exit 255.
+//!   - anyone else: the probes of an install (REM-23), as a test scripts them: `uname -sm` prints `FAKE_SSH_UNAME`, and a
+//!     PowerShell probe prints `FAKE_SSH_POWERSHELL` or fails as a missing program when unset. Any other command, and
+//!     `uname -sm` without `FAKE_SSH_UNAME`, fails as a refused login does, whatever `SSH_ASKPASS` is.
+//! - After a touch (`sk@`), it answers `uname -sm` with `Darwin arm64`; any other command there fails.
 //! - `-V` prints its banner to stderr, as OpenSSH does: `FAKE_SSH_VERSION`, else OpenSSH 9.6.
 //! - `askpass@`: asks each `--fake-prompt=TEXT` as OpenSSH does with `SSH_ASKPASS`: it runs the askpass program with the
 //!   prompt as its only argument and `SSH_ASKPASS_PROMPT` set to the `--fake-prompt-type=TYPE` given just before that
@@ -140,8 +143,9 @@ fn remote_command(args: &[String], prompts: &[FakePrompt]) -> ExitCode {
             ));
             refused("Host key verification failed.")
         }
+        (Some("denied"), _) => refused(&format!("{target}: Permission denied (publickey).")),
         (Some("askpass"), _) => ask(prompts),
-        _ => refused("fake ssh: no -W forward"),
+        _ => answer_probe(command),
     }
 }
 
@@ -152,6 +156,37 @@ fn answer(command: &str) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     refused("fake ssh: no such remote command")
+}
+
+/// The probes of an install on a target no test gives a login (REM-23): `uname -sm` and PowerShell, as scripted.
+fn answer_probe(command: &str) -> ExitCode {
+    if command == "uname -sm" {
+        return match env::var("FAKE_SSH_UNAME") {
+            Ok(reply) => print_reply(&reply),
+            Err(_) => unscripted(command),
+        };
+    }
+    if command.starts_with("powershell ") {
+        return match env::var("FAKE_SSH_POWERSHELL") {
+            Ok(reply) => print_reply(&reply),
+            Err(_) => {
+                say("powershell: command not found");
+                ExitCode::from(127)
+            }
+        };
+    }
+    unscripted(command)
+}
+
+/// Prints a scripted reply, as the remote command's output.
+fn print_reply(reply: &str) -> ExitCode {
+    let _ = writeln!(io::stdout().lock(), "{reply}");
+    ExitCode::SUCCESS
+}
+
+/// A command no test scripted: it fails as a refused login does, so the caller sees an unreachable host.
+fn unscripted(command: &str) -> ExitCode {
+    refused(&format!("fake ssh: no answer scripted for {command}"))
 }
 
 fn refused(line: &str) -> ExitCode {

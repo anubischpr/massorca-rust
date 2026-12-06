@@ -145,8 +145,9 @@ async fn remove(
     params: TeamProjectRemoveParams,
 ) -> Result<TeamProject, ErrorBody> {
     let workspaces = shared(&ctx);
+    let principal = ctx.principal.clone();
     let (project, tasks) = blocking(&ctx, move |store, agents| {
-        remove_project(store, agents, &workspaces, params)
+        remove_project(store, agents, &principal, &workspaces, params)
     })
     .await?;
     publish(&ctx, TOPIC_TEAM_CHANGED, &project.team_id);
@@ -241,15 +242,24 @@ pub(super) fn update_project(
     Ok(project_view(&row, &workspace_projects(workspaces)?))
 }
 
-/// `team.project_rm` for the caller of `agents`; the view it returns is the one `team.project_show` gives that caller.
+/// `team.project_rm` for the caller of `agents`; the view it returns is the one `team.project_show` gives that caller. A
+/// run removes only a project whose place lies in its scope, as [`update_project`] checks (decision 0191, D3).
 pub(super) fn remove_project(
     store: &Store,
     agents: &Agents,
+    principal: &Principal,
     workspaces: &Workspaces,
     params: TeamProjectRemoveParams,
 ) -> Result<(TeamProject, Vec<String>), ErrorBody> {
     let team = selectors::team(store, &params.team)?;
     let row = selectors::team_project(store, &team, &params.project)?;
+    runs_in_scope(
+        store,
+        principal,
+        teams::PROJECT_REMOVE,
+        &team.id,
+        row.source_project_id.clone(),
+    )?;
     let linked_projects = workspace_projects(workspaces)?;
     let linked = store.list_tasks_of_project(&row.id).map_err(store_error)?;
     if !store.delete_team_project(&row.id).map_err(store_error)? {

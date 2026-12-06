@@ -2,7 +2,7 @@
 //! 0059). Parts 1 to 3 are the header; the rest follow it in the order the model gives.
 
 use super::MarketplaceFrame;
-use super::catalogue::{item_mark, kind_icon};
+use super::catalogue::{ItemIcon, identity_mark, item_mark, kind_icon};
 use super::host_pick::host_picker_row;
 use super::item_images;
 use super::launch_settings::launch_section;
@@ -144,12 +144,14 @@ fn header(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &mut App) -> Any
     ))
     .copy_link(copy)
     .host(host_picker_row(frame, cx));
-    header = match item_mark(item) {
-        Some(mark) => header.agent(mark),
-        None => match item_images::logo(frame, item, cx) {
-            Some(logo) => header.logo(logo),
-            None => header,
-        },
+    header = match identity_mark(
+        item_images::logo(frame, item, cx),
+        item_mark(item),
+        Some(item.kind),
+    ) {
+        ItemIcon::Logo(logo) => header.logo(logo),
+        ItemIcon::Agent(mark) => header.agent(mark),
+        ItemIcon::Kind(_) | ItemIcon::Unmarked => header,
     };
     if !item.state.is_installed() {
         header = header.action(install_action(frame, item));
@@ -201,7 +203,7 @@ fn banner_image(picture: ImageSource) -> AnyElement {
 
 /// Part 4: the example prompts, each a pill that opens a new chat with it, and how to ask the item in any chat. The
 /// part is left out when the item has no example prompts.
-fn banner(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &App) -> Option<AnyElement> {
+fn banner(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &mut App) -> Option<AnyElement> {
     if item.examples.is_empty() {
         return None;
     }
@@ -224,9 +226,15 @@ fn banner(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &App) -> Option<
             shell.start_chat_with_prompt(&prompt, window, cx)
         });
     });
-    if let Some(agent) = item_mark(item) {
-        banner = banner.agent(agent);
-    }
+    banner = match identity_mark(
+        item_images::logo(frame, item, cx),
+        item_mark(item),
+        Some(item.kind),
+    ) {
+        ItemIcon::Logo(logo) => banner.logo(logo),
+        ItemIcon::Agent(mark) => banner.agent(mark),
+        ItemIcon::Kind(_) | ItemIcon::Unmarked => banner,
+    };
     for example in &item.examples {
         banner = banner.example(example.clone());
     }

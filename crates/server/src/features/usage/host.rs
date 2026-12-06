@@ -616,6 +616,7 @@ mod tests {
         let agents = test_agents(dir.path());
         let search = SearchEnv::default();
         assert!(rows_with(&agents, &search, dir.path()).is_empty());
+        let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
         let _fake = test_hooks::override_origin("gentle-shell", "http://127.0.0.1:9");
         let listed = rows_with(&agents, &search, dir.path());
         assert_eq!(listed.len(), 1);

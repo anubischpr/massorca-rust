@@ -14,7 +14,6 @@ use massorca_ui::components::banner::{Banner, BannerVariant};
 use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::composer::{AccessMode, Composer, ComposerEvent};
 use massorca_ui::components::invocation_banner::hex_colour;
-use massorca_ui::components::kbd::Kbd;
 use massorca_ui::components::model_picker::{
     AgentAvailability, AgentBrand, AgentOption, Choice, ModelList, ModelOption, PickerState,
     VariantOption,
@@ -25,15 +24,14 @@ use massorca_ui::components::segmented_control::{Segment, SegmentedControl, Segm
 use massorca_ui::components::settings_row::{SettingsRow, SettingsSection};
 use massorca_ui::components::tooltip::{Tooltip, tooltip_view};
 use massorca_ui::tokens::{
-    LAYOUT_CONVERSATION_READING, SPACE_1, SPACE_2, SPACE_3, SPACE_6, SPACE_8, TYPE_CAPTION,
-    TYPE_HEADING,
+    LAYOUT_CONVERSATION_READING, SPACE_2, SPACE_6, SPACE_8, TYPE_CAPTION, TYPE_HEADING,
 };
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use super::Shell;
-use super::start_placement::{host_pill, off_pill, pill_focus, placement_card};
+use super::start_placement::{host_pill, pill_focus, placement_card, readonly_pill};
 use super::workspace_dialogs::{MenuTarget, project_menu};
 use crate::launch_options::DebugFocus;
 use crate::model::agent_kinds::{KindChoice, session_kind_choices};
@@ -47,9 +45,9 @@ use crate::model::marketplace::ItemKind;
 use crate::model::navigation::MarketplacePage;
 use crate::model::permission_modes::{DEFAULT_TAG, ModeChoice, remembered_mode, start_choices};
 use crate::model::start_page::{
-    CHOOSE_AN_AGENT, ChatAvailability, GIT_LATER, KEY_HINTS, NO_AGENTS_INSTALLED, StartMode,
-    StartOptions, StartingSession, TERMINAL_NOTE, VOICE_LATER, WorkspaceStart, fast_reason,
-    send_reason, start_options, start_params, start_refusal_sentence,
+    CHOOSE_AN_AGENT, ChatAvailability, NO_AGENTS_INSTALLED, StartMode, StartOptions,
+    StartingSession, TERMINAL_NOTE, VOICE_LATER, WorkspaceStart, fast_reason, send_reason,
+    start_options, start_params, start_refusal_sentence,
 };
 use crate::model::work_panel::terminal_unavailable;
 use crate::model::workspace_flow::ProjectChoice;
@@ -200,16 +198,14 @@ pub(super) fn start_page(frame: StartFrame, window: &mut Window, cx: &mut App) -
             let _ = shell.update(cx, |shell, cx| shell.open_start_project_menu(window, cx));
         })
     };
-    let branch = off_pill(
+    let branch = readonly_pill(
         "start-branch",
         IconName::GitBranch,
         page.branch
             .clone()
             .unwrap_or_else(|| "No branch".to_owned()),
-        None,
-        GIT_LATER,
+        page.branch.is_some(),
         &theme,
-        pill_focus("start-branch", window, cx),
     );
     let placement = placement_card(host, project, branch, &theme);
     // The real composer: the Chat / Terminal switch sits in its bottom row (A32). The placement card joins its top edge.
@@ -235,7 +231,6 @@ pub(super) fn start_page(frame: StartFrame, window: &mut Window, cx: &mut App) -
                     .child(TERMINAL_NOTE),
             )
         })
-        .child(key_hints(&theme))
         .when_some(frame.starting.clone(), |column, status| {
             column.child(starting_line(status, &theme))
         });
@@ -536,29 +531,6 @@ pub(super) fn picked_options(
         .and_then(|(effort, index)| effort.levels.get(index))
         .map(|level| level.id.as_str());
     start_options(offered, None, effort)
-}
-
-/// The key hints under the composer, left-aligned at its edge: each key in a keycap, then what it does (D-AG-01).
-pub(super) fn key_hints(theme: &Theme) -> impl IntoElement {
-    div()
-        .debug_selector(|| "start-key-hints".to_owned())
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(SPACE_3))
-        .children(KEY_HINTS.iter().map(|(key, what)| {
-            let selector = format!("start-key-hint-{key}");
-            div()
-                .debug_selector(move || selector.clone())
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(SPACE_1))
-                .text_style(TYPE_CAPTION)
-                .text_color(theme.palette.text.tertiary)
-                .child(Kbd::new(*key))
-                .child(*what)
-        }))
 }
 
 /// The Chat / Terminal switch of the composer's bottom row: where the session it starts opens.
@@ -1179,7 +1151,7 @@ impl Shell {
     }
 
     /// Opens Settings at General, where the workspace folder is set.
-    fn open_general_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_general_settings(&mut self, cx: &mut Context<Self>) {
         self.open_settings(
             crate::model::settings_sections::SettingsSection::General,
             cx,
