@@ -1328,6 +1328,7 @@ pub(crate) mod fixtures {
             model: None,
             effort: None,
             fast: None,
+            auto: false,
         }
     }
 
@@ -1336,6 +1337,7 @@ pub(crate) mod fixtures {
         massorca_protocol::methods::agents::AgentDelegated {
             session: crate::service::fixtures::base_agent_session(),
             note: None,
+            routing: None,
         }
     }
 
