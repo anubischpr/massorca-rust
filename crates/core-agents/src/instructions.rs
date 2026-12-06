@@ -7,8 +7,15 @@
 use std::fs;
 use std::path::Path;
 
+use crate::extensions::{
+    ExtensionInstruction, ExtensionOutputStyle, ExtensionSubagent, bound_text,
+};
 use crate::kind::KindDecl;
 pub use crate::probe::PROBE_TIMEOUT;
+
+/// Maximum bytes of extension instructions/output-style/subagent summary appended to launch instructions,
+/// keeping the combined command line well under Windows `.cmd` shim limits.
+pub const MAX_EXTENSION_INSTRUCTIONS_BYTES: usize = 2048;
 
 /// The file in a session's run directory that holds why its current run got no instructions.
 const WITHHELD_FILE: &str = "instructions-withheld";
@@ -125,6 +132,104 @@ for a kind that reports no done, such as Antigravity, massorca agent status CHIL
 massorca agent status CHILD --json shows its result; massorca agent stop CHILD stops it; massorca agent bring-back \
 CHILD merges a finished writing child. Your own subagents are a different thing: you may still use them, but the \
 person cannot see them in the Sidebar.";
+
+/// Normalizes extension markdown/text into a single safe line free of `.cmd` shim metacharacters and TOML quotes.
+#[must_use]
+pub fn sanitize_instruction_fragment(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = true;
+    for ch in text.chars() {
+        let mapped = if ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch, '"' | '\'' | '\\' | '<' | '>' | '|' | '&' | '%' | '^')
+        {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Composes per-launch instructions from optional delegation text plus enabled extension instructions, output styles,
+/// and subagent summaries, sanitized for `.cmd` shims and Codex TOML `developer_instructions`.
+#[must_use]
+pub fn compose_instructions(
+    delegation: Option<&str>,
+    instructions: &[ExtensionInstruction],
+    output_styles: &[ExtensionOutputStyle],
+    subagents: &[ExtensionSubagent],
+) -> Option<String> {
+    let mut sections = Vec::new();
+    for item in instructions {
+        let body = sanitize_instruction_fragment(&item.content);
+        if body.is_empty() {
+            continue;
+        }
+        let label = sanitize_instruction_fragment(item.title.as_deref().unwrap_or(&item.id));
+        if label.is_empty() {
+            sections.push(body);
+        } else {
+            sections.push(format!("Instruction {label}: {body}"));
+        }
+    }
+    for style in output_styles {
+        let body = sanitize_instruction_fragment(&style.content);
+        if body.is_empty() {
+            continue;
+        }
+        let name = sanitize_instruction_fragment(&style.name);
+        if name.is_empty() {
+            sections.push(body);
+        } else {
+            sections.push(format!("Output style {name}: {body}"));
+        }
+    }
+    if !subagents.is_empty() {
+        let entries: Vec<String> = subagents
+            .iter()
+            .filter_map(|subagent| {
+                let name = sanitize_instruction_fragment(&subagent.name);
+                let desc = sanitize_instruction_fragment(&subagent.description);
+                if name.is_empty() {
+                    None
+                } else if desc.is_empty() {
+                    Some(name)
+                } else {
+                    Some(format!("{name} ({desc})"))
+                }
+            })
+            .collect();
+        if !entries.is_empty() {
+            sections.push(format!(
+                "Contributed subagents: {}, see subagents.json",
+                entries.join(", ")
+            ));
+        }
+    }
+    let ext = (!sections.is_empty()).then(|| {
+        let joined = sections.join("; ");
+        bound_text(&joined, MAX_EXTENSION_INSTRUCTIONS_BYTES)
+    });
+    match (delegation, ext) {
+        (None, None) => None,
+        (Some(base), None) => Some(base.to_owned()),
+        (None, Some(ext)) => Some(ext),
+        (Some(base), Some(ext)) => Some(format!("{base} {ext}")),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -298,5 +403,46 @@ mod tests {
         assert!(DELEGATION_INSTRUCTIONS.contains(
             "for a kind that reports no done, such as Antigravity, massorca agent status CHILD --until exited --timeout SECS"
         ));
+    }
+
+    #[test]
+    fn compose_instructions_sanitizes_and_bounds_extension_contributions() {
+        assert_eq!(compose_instructions(None, &[], &[], &[]), None);
+        assert_eq!(
+            compose_instructions(Some(DELEGATION_INSTRUCTIONS), &[], &[], &[]).as_deref(),
+            Some(DELEGATION_INSTRUCTIONS)
+        );
+        let composed = compose_instructions(
+            Some(DELEGATION_INSTRUCTIONS),
+            &[ExtensionInstruction {
+                id: "acme.a/rules".to_owned(),
+                package_id: "acme.a".to_owned(),
+                title: Some("Rules".to_owned()),
+                content: "# Header\nAlways use \"tests\" & <check> | %safe% ^1\\2\n".to_owned(),
+            }],
+            &[ExtensionOutputStyle {
+                id: "acme.a/terse".to_owned(),
+                package_id: "acme.a".to_owned(),
+                name: "Terse".to_owned(),
+                description: None,
+                content: "Be brief.\nNo fluff.".to_owned(),
+            }],
+            &[ExtensionSubagent {
+                id: "acme.a/rev".to_owned(),
+                package_id: "acme.a".to_owned(),
+                name: "Reviewer".to_owned(),
+                description: "Reviews code.".to_owned(),
+                document: std::path::PathBuf::from("subagents/rev.md"),
+                content: "Review body".to_owned(),
+            }],
+        )
+        .expect("composed");
+        for forbidden in ['\n', '\r', '"', '\'', '\\', '<', '>', '|', '&', '%', '^'] {
+            assert!(!composed.contains(forbidden), "{forbidden:?} in {composed}");
+        }
+        assert!(composed.contains("Instruction Rules: # Header Always use tests check safe 1 2"));
+        assert!(composed.contains("Output style Terse: Be brief. No fluff."));
+        assert!(composed.contains("Contributed subagents: Reviewer (Reviews code.)"));
+        crate::launch::check_prompt(&composed).expect("valid launch argument");
     }
 }

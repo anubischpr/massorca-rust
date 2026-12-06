@@ -10,6 +10,7 @@ use serde_json::json;
 fn the_method_and_capability_names_are_stable() {
     assert_eq!(wire::POINTS, "extensions.points");
     assert_eq!(capabilities::EXTENSION_POINTS, "extension-points/1");
+    assert_eq!(capabilities::EXTENSION_POINTS_V2, "extension-points/2");
 }
 
 #[test]
@@ -35,5 +36,10 @@ fn a_reply_round_trips_and_missing_lists_decode_empty() {
     .expect("a newer peer's field is ignored");
     assert_eq!(sparse.owners[0].owner, "core");
     assert!(sparse.owners[0].tools.is_empty());
+    assert!(sparse.owners[0].mcp_servers.is_empty());
+    assert!(sparse.owners[0].agent_hooks.is_empty());
+    assert!(sparse.owners[0].instructions.is_empty());
+    assert!(sparse.owners[0].output_styles.is_empty());
+    assert!(sparse.owners[0].subagents.is_empty());
     assert!(sparse.problems.is_empty());
 }
