@@ -127,3 +127,9 @@ On `resume_after_restart`, sessions with `starts_as_admin = 1` resume with `Secr
 affected sessions with `agent.secrets_unavailable` if the vault is locked), while sessions with `starts_as_admin = 0`
 continue to resume with `SecretGrant::Withhold` and preserve sticky `holds_secrets`. Chat sessions continue to
 auto-resume under the same creator grant rule.
+
+## Amendment 2026-12-06: imported external sessions (decision 0246)
+
+External Claude Code and Codex conversations imported via `history.import` (`history-import/1`, decision 0246) are
+stored as exited `chat` sessions with their `agent_ref` and `imported_from` set, so `agent.resume` resumes them
+through the same chat resume flow and `agent.forget` removes only MassOrca's session and journal.

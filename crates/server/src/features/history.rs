@@ -6,7 +6,8 @@ pub(super) mod commands;
 
 use massorca_core_agents::history::{self, HistoryHome};
 use massorca_protocol::methods::history::{
-    HistoryList, HistoryListParams, HistoryShow, HistoryShowParams, LIST, SHOW,
+    HistoryImportParams, HistoryImportResult, HistoryList, HistoryListParams, HistoryShow,
+    HistoryShowParams, IMPORT, LIST, SHOW,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
@@ -23,6 +24,9 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::HISTORY, Owner::Core)?,
+        registries
+            .capabilities
+            .register(capabilities::HISTORY_IMPORT, Owner::Core)?,
         registries.methods.register(
             Owner::Core,
             LIST,
@@ -40,6 +44,13 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             |ctx: RequestCtx, params: HistoryShowParams| async move {
                 show(&ctx.state, params).await
             },
+        )?,
+        registries.methods.register(
+            Owner::Core,
+            IMPORT,
+            capabilities::HISTORY_IMPORT,
+            Permission::HostAdmin,
+            import,
         )?,
     ])
 }
@@ -77,6 +88,31 @@ async fn show(state: &AppState, params: HistoryShowParams) -> Result<HistoryShow
     blocking_read(state, move || history::show(&homes, &id, offset, limit))
         .await?
         .ok_or_else(not_found)
+}
+
+async fn import(
+    ctx: RequestCtx,
+    params: HistoryImportParams,
+) -> Result<HistoryImportResult, ErrorBody> {
+    let not_found = || {
+        ErrorBody::new(
+            codes::HISTORY_NOT_FOUND,
+            "no conversation with that id on this host",
+        )
+    };
+    let kind = history::parse_id(&params.id)
+        .map(|(kind, _, _)| kind.to_owned())
+        .ok_or_else(not_found)?;
+    let homes = homes(&ctx.state, Some(kind.as_str())).await?;
+    let id = params.id;
+    let imported = blocking_read(&ctx.state, move || history::read_for_import(&homes, &id))
+        .await?
+        .ok_or_else(not_found)?;
+    let grant = super::agents::secret_grant(&ctx);
+    super::agents::on_agents(&ctx, move |agents| {
+        agents.import_history(imported, &params.workspace, params.title.as_deref(), grant)
+    })
+    .await
 }
 
 /// The folders of the kinds asked for: the usual folder, the credential home and each account's, per kind.
