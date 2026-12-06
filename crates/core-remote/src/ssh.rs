@@ -12,7 +12,7 @@ use crate::ssh_program::resolve_ssh;
 /// One remote command may run this long before its ssh process is stopped.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 /// OpenSSH exits with 255 when its own connection or authentication fails.
-const SSH_OWN_FAILURE: i32 = 255;
+pub(crate) const SSH_OWN_FAILURE: i32 = 255;
 
 /// Runs one command through the remote login shell. The real implementation spawns `ssh`.
 pub trait RemoteShell {
