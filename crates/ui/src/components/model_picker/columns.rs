@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use super::reasoning_slider::effects::{
-    clock_seconds, effects_fade_seconds, fade_progress, halo_fade_seconds, move_progress,
+    effects_fade_seconds, fade_progress, halo_fade_seconds, move_progress,
 };
 use super::reasoning_slider::{
     ReasoningSlider, brand_colours, has_slider, is_top_level, name_colour,
@@ -579,7 +579,7 @@ impl ModelPicker {
 
     /// The reasoning column: the level's name, the agent and model, and a vertical slider with one stop per
     /// level the model declares. A model with fewer than two levels says it has none.
-    pub(super) fn reasoning_column(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn reasoning_column(&self, elapsed: f64, cx: &mut Context<Self>) -> Div {
         let theme = *cx.theme();
         let p = theme.palette;
         let model = self.state.current_model().cloned();
@@ -669,7 +669,7 @@ impl ModelPicker {
             on_change: Rc::new(move |index, _, cx| {
                 picker.update(cx, |picker, cx| picker.choose_effort(index, cx));
             }),
-            elapsed: clock_seconds(reduced),
+            elapsed,
             reduced,
             moving_from: self.effort_move.map(|moved| moved.from),
             progress: self.effort_move.map_or(1.0, |moved| {
