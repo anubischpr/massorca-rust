@@ -25,7 +25,7 @@ thread_local! {
     static PAINTED_HALO_RINGS: Cell<usize> = const { Cell::new(0) };
     /// How many times the track has painted, and the effects clock its last paint read.
     static PAINTS: Cell<usize> = const { Cell::new(0) };
-    static PAINTED_AT: Cell<f32> = const { Cell::new(0.0) };
+    static PAINTED_AT: Cell<f64> = const { Cell::new(0.0) };
 }
 
 /// How many times the track has painted.
@@ -36,7 +36,7 @@ pub(in crate::components::model_picker) fn paint_count() -> usize {
 
 /// The effects clock the last paint read.
 #[cfg(test)]
-pub(in crate::components::model_picker) fn painted_at() -> f32 {
+pub(in crate::components::model_picker) fn painted_at() -> f64 {
     PAINTED_AT.with(Cell::get)
 }
 
@@ -66,7 +66,7 @@ pub(super) struct TrackPaint {
     pub stop_on: Hsla,
     pub stop_off: Hsla,
     pub thumb_shadows: Vec<BoxShadow>,
-    pub elapsed: f32,
+    pub elapsed: f64,
     pub reduced: bool,
     /// How far the top effects have faded in, 0 to 1.
     pub effects_fade: f32,
@@ -114,8 +114,9 @@ pub(super) fn paint_track(bounds: Bounds<Pixels>, paint: &TrackPaint, window: &m
     }
     #[cfg(test)]
     PAINTED_HALO_RINGS.with(|cell| cell.set(if paint.top { effects::HALO_RINGS } else { 0 }));
+    let mut key = effects::PaintKey::new(effects::recording());
     if paint.top {
-        paint_halo(frame, paint, window);
+        paint_halo(frame, paint, &mut key, window);
     }
     paint_fill(frame, paint, window);
     if paint.top {
@@ -124,6 +125,7 @@ pub(super) fn paint_track(bounds: Bounds<Pixels>, paint: &TrackPaint, window: &m
             paint.elapsed,
             paint.reduced,
             paint.effects_fade,
+            key,
             window,
         );
     }
@@ -133,7 +135,8 @@ pub(super) fn paint_track(bounds: Bounds<Pixels>, paint: &TrackPaint, window: &m
 
 /// The halo: rings of pills 1 to 6 px outside the track, stacked into the artboard's radial falloff from
 /// the bar's edge to nothing 6 px out.
-fn paint_halo(frame: Frame, paint: &TrackPaint, window: &mut Window) {
+fn paint_halo(frame: Frame, paint: &TrackPaint, key: &mut effects::PaintKey, window: &mut Window) {
+    let scale = window.scale_factor();
     for (reach, alpha) in effects::halo_rings(effects::HALO_PEAK) {
         let at = Bounds::new(
             frame.at(-reach, -reach),
@@ -142,7 +145,9 @@ fn paint_halo(frame: Frame, paint: &TrackPaint, window: &mut Window) {
                 px(frame.height + 2.0 * reach),
             ),
         );
-        let colour = paint.second.alpha(alpha * paint.halo_fade);
+        let alpha = alpha * paint.halo_fade;
+        key.bounds(at, alpha, scale);
+        let colour = paint.second.alpha(alpha);
         window
             .paint_quad(fill(at, colour).corner_radii(Corners::all(px(frame.width / 2.0 + reach))));
     }
