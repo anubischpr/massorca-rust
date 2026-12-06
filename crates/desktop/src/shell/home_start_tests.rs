@@ -14,6 +14,7 @@ use crate::service::fixtures::{agent, agent_kind, project, workspace};
 use crate::service::{ChatCommand, Command, KindChat, Refusal, Script, StoreUpdate};
 use gpui::{Focusable, Modifiers, TestAppContext, VisualTestContext, point, px};
 use massorca_protocol::methods::agents::{AgentSession, AgentStartParams, PackageState};
+use massorca_protocol::methods::git::branch::GitBranch;
 use massorca_protocol::methods::projects::{Project, ProjectKind};
 use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams};
 use massorca_ui::components::composer::Composer;
@@ -424,10 +425,23 @@ fn the_placement_card_has_the_host_project_and_branch_pills_and_the_host_opens_n
     });
 }
 
+fn branch(name: &str, current: bool, checked_out_elsewhere: bool) -> GitBranch {
+    GitBranch {
+        name: name.to_owned(),
+        commit: "0123456".to_owned(),
+        upstream: None,
+        ahead: None,
+        behind: None,
+        upstream_gone: false,
+        current,
+        checked_out_elsewhere,
+    }
+}
+
 /// Takes the `git.branches` call the popover sends, answering with the workspace it named.
 fn expect_git_branches(
     script: &mut Script,
-) -> (String, oneshot::Sender<Result<Vec<String>, Refusal>>) {
+) -> (String, oneshot::Sender<Result<Vec<GitBranch>, Refusal>>) {
     loop {
         match script.next() {
             Some(Command::GitBranches { workspace, reply }) => return (workspace, reply),
@@ -482,9 +496,9 @@ fn the_branch_popover_lists_the_projects_branches_and_the_search_filters_them(
     assert_eq!(workspace_id, "w1");
     reply
         .send(Ok(vec![
-            "main".to_owned(),
-            "feature/map".to_owned(),
-            "release".to_owned(),
+            branch("main", true, false),
+            branch("feature/map", false, false),
+            branch("release", false, false),
         ]))
         .expect("the shell waits for the branches");
     cx.run_until_parked();
@@ -524,7 +538,10 @@ fn picking_a_branch_starts_the_new_worktree_from_it(cx: &mut TestAppContext) {
     draw(cx);
     let (_, reply) = expect_git_branches(&mut rig.script);
     reply
-        .send(Ok(vec!["main".to_owned(), "release".to_owned()]))
+        .send(Ok(vec![
+            branch("main", true, false),
+            branch("release", false, false),
+        ]))
         .expect("the shell waits for the branches");
     cx.run_until_parked();
     draw(cx);
@@ -549,7 +566,7 @@ fn picking_a_branch_starts_the_new_worktree_from_it(cx: &mut TestAppContext) {
 /// Takes the `git.branches` call the popover sends for a project's own checkout, answering with the project it named.
 fn expect_git_project_branches(
     script: &mut Script,
-) -> (String, oneshot::Sender<Result<Vec<String>, Refusal>>) {
+) -> (String, oneshot::Sender<Result<Vec<GitBranch>, Refusal>>) {
     loop {
         match script.next() {
             Some(Command::GitProjectBranches { project, reply }) => return (project, reply),
@@ -574,7 +591,10 @@ fn the_branch_list_asks_for_the_project_when_the_service_offers_it(cx: &mut Test
         "the project the page creates in is named, with no workspace"
     );
     reply
-        .send(Ok(vec!["main".to_owned(), "release".to_owned()]))
+        .send(Ok(vec![
+            branch("main", true, false),
+            branch("release", false, false),
+        ]))
         .expect("the shell waits for the branches");
     cx.run_until_parked();
     draw(cx);
@@ -584,18 +604,98 @@ fn the_branch_list_asks_for_the_project_when_the_service_offers_it(cx: &mut Test
     );
 }
 
-/// Clicks the New worktree switch's track, which sits at the right end of its row after the label.
-fn click_new_worktree_track(cx: &mut VisualTestContext) {
+/// Clicks the right end of a switch row inside the branch popover.
+fn click_branch_switch(selector: &'static str, cx: &mut VisualTestContext) {
     draw(cx);
     let bounds = cx
-        .debug_bounds("home-start-new-worktree")
-        .expect("the New worktree switch is drawn");
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} switch is drawn"));
     let track = point(
         bounds.origin.x + bounds.size.width - px(8.),
         bounds.center().y,
     );
     cx.simulate_click(track, Modifiers::default());
     cx.run_until_parked();
+}
+
+/// Clicks the New worktree switch's track, which sits at the right end of its row after the label.
+fn click_new_worktree_track(cx: &mut VisualTestContext) {
+    click_branch_switch("home-start-new-worktree", cx);
+}
+
+#[gpui::test]
+fn picking_an_existing_branch_sends_existing_branch_true_and_skips_checked_out_rows(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = home_rig(cx);
+    rig.updates
+        .send(StoreUpdate::GitProjectBranchesOffered(true))
+        .expect("the store listens");
+    cx.run_until_parked();
+    click(cx, "home-start-branch");
+    draw(cx);
+    let (_, reply) = expect_git_project_branches(&mut rig.script);
+    reply
+        .send(Ok(vec![
+            branch("main", true, false),
+            branch("busy-elsewhere", false, true),
+            branch("feat/existing", false, false),
+        ]))
+        .expect("the shell waits for the branches");
+    cx.run_until_parked();
+    click_branch_switch("home-start-existing-branch", cx);
+    let (_, refresh_reply) = expect_git_project_branches(&mut rig.script);
+    refresh_reply
+        .send(Ok(vec![
+            branch("main", true, false),
+            branch("busy-elsewhere", false, true),
+            branch("feat/existing", false, false),
+        ]))
+        .expect("the shell waits for the refreshed branches");
+    cx.run_until_parked();
+    draw(cx);
+    // Rows already checked out (current or elsewhere) are not selectable in existing-branch mode.
+    click(cx, "home-start-branch-row-0");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("home-start-branch-popover").is_some(),
+        "clicking a checked-out branch keeps the popover open"
+    );
+    click(cx, "home-start-branch-row-1");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("home-start-branch-popover").is_some(),
+        "clicking a branch checked out elsewhere keeps the popover open"
+    );
+    click(cx, "home-start-branch-row-2");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("home-start-branch-popover").is_none(),
+        "picking a free existing branch closes the popover"
+    );
+    offer_chat(&rig);
+    type_and_send(&rig, cx, "Fix the login bug");
+    let (create, _reply) = expect_create(&mut rig.script);
+    assert!(create.existing_branch);
+    assert_eq!(create.branch.as_deref(), Some("feat/existing"));
+    assert_eq!(create.base, None);
+    assert!(!create.unique_name && !create.name_generated);
+}
+
+#[gpui::test]
+fn sending_in_existing_branch_mode_without_a_pick_refuses_without_calling_create(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = home_rig(cx);
+    click(cx, "home-start-branch");
+    draw(cx);
+    click_branch_switch("home-start-existing-branch", cx);
+    offer_chat(&rig);
+    type_and_send(&rig, cx, "Fix the login bug");
+    assert!(
+        next_call(&mut rig.script).is_none(),
+        "missing branch pick refuses locally without calling workspace.create"
+    );
 }
 
 #[gpui::test]

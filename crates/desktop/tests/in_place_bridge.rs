@@ -203,11 +203,13 @@ async fn the_in_place_checkout_is_one_row_and_its_branches_need_no_workspace() {
         .await
         .expect("the project's branches are listed");
     assert!(
-        branches.iter().any(|name| name == "release"),
+        branches.iter().any(|branch| branch.name == "release"),
         "the local branch is listed: {branches:?}"
     );
     assert!(
-        branches.iter().all(|name| !name.contains("remote-only")),
+        branches
+            .iter()
+            .all(|branch| !branch.name.contains("remote-only")),
         "remote-tracking branches are not listed: {branches:?}"
     );
 
