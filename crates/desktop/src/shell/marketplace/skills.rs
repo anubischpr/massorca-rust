@@ -1,15 +1,22 @@
 //! The Skills section of the Skills category: the skills agent tools keep on the host the Marketplace shows (SKL-01).
 //! It reads when the page opens, when the picked host changes and on Refresh, and shows pv96's states for each answer.
 
+use std::collections::BTreeMap;
+
 use gpui::{
-    AnyElement, App, Context, IntoElement, ParentElement, Role, SharedString, Styled, WeakEntity,
-    div, prelude::*, px,
+    AnyElement, App, Context, Global, IntoElement, ParentElement, Role, SharedString, Styled,
+    WeakEntity, div, prelude::*, px,
 };
+use massorca_protocol::methods::skill_delete::{SkillTrashEntry, SkillsTrashRestoreResult};
+use massorca_protocol::methods::skill_placement::{
+    PlacementAgent, PlacementState, SkillPlacementResult,
+};
+use massorca_ui::components::badge::Badge;
 use massorca_ui::components::banner::{Banner, BannerVariant};
 use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::empty_state::{EmptyState, EmptyStateVariant};
 use massorca_ui::components::error_state::{ErrorState, ErrorStateVariant};
-use massorca_ui::components::list_row::ListRow;
+use massorca_ui::components::list_row::{ListRow, RowLeading};
 use massorca_ui::tokens::{SPACE_1, SPACE_2, SPACE_3, TYPE_BODY_SM, TYPE_LABEL};
 use massorca_ui::{ActiveTheme, IconName, TextStyled};
 
@@ -21,14 +28,13 @@ use crate::model::marketplace::{
     BundledAction, BundledRow, HostTarget, ItemKind, ManagedRow, RootRow, SkillRow,
     bundled_review_sentence, bundled_rows, detected_agents, managed_rows, place_review_sentence,
     plan_detail_lines, remove_review_sentence, result_sentence, root_rows, search_skills,
-    skill_count_line, skill_rows,
+    skill_count_line, skill_rows, trash_rows,
 };
 use crate::model::navigation::{MarketplacePage, Page};
-use crate::service::{PlacementAnswer, PlacementCall, PlacementOutcome, SkillsListing};
-use crate::shell::Shell;
-use massorca_protocol::methods::skill_placement::{
-    PlacementAgent, PlacementState, SkillPlacementResult,
+use crate::service::{
+    PlacementAnswer, PlacementCall, PlacementOutcome, Refusal, ServiceHandle, SkillsListing,
 };
+use crate::shell::Shell;
 
 /// What the section says while the service it reads through is not connected.
 const NOT_CONNECTED: &str = "The service is not connected.";
@@ -52,6 +58,8 @@ pub(super) enum SkillsPanel {
 /// The host the section lists, as it reads in a sentence, and what the section shows for it.
 pub(super) struct SkillsSection {
     pub(super) host: String,
+    pub(super) host_key: Option<String>,
+    pub(super) skills_request: u64,
     pub(super) panel: SkillsPanel,
     pub(super) roots_open: bool,
     /// Whether the shown host is This computer, the only host skills are placed on.
@@ -66,8 +74,7 @@ pub(super) struct SkillsSection {
     pub(super) bundled: Vec<BundledRow>,
 }
 
-/// A placement the owner must confirm: the preview of placing a skill (answered under `request`), or the removal of the
-/// copies MassOrca placed for a skill.
+/// A placement or deletion the owner must confirm: placement reviews show inline; delete/purge render in `dialogs.rs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::shell) enum PlacementReview {
     Place {
@@ -85,6 +92,34 @@ pub(in crate::shell) enum PlacementReview {
         update: bool,
         agents: Vec<PlacementAgent>,
     },
+}
+
+/// Per-host trash drawer state in `Marketplace > Skills` (SKL-14).
+#[derive(Default)]
+struct SkillTrashState {
+    by_host: BTreeMap<Option<String>, HostTrashState>,
+    next_request: u64,
+}
+
+impl Global for SkillTrashState {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HostTrashState {
+    awaited_skills_request: Option<u64>,
+    latest_request: u64,
+    listing: TrashListing,
+    drawer_open: Option<bool>,
+    restoring_id: Option<String>,
+    notice: Option<(bool, String)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum TrashListing {
+    #[default]
+    Loading,
+    Found(Vec<SkillTrashEntry>),
+    UpdateNeeded,
+    Refused(String),
 }
 
 impl Shell {
@@ -181,6 +216,8 @@ pub(super) fn section_of(shell: &Shell, cx: &App) -> SkillsSection {
             HostTarget::Local => "this computer".to_owned(),
             HostTarget::Paired(name) => name.clone(),
         },
+        host_key: host.map(str::to_owned),
+        skills_request: shell.marketplace_skills_request,
         panel: shown,
         local: host.is_none(),
         review: shell.marketplace_placement_review.clone(),
@@ -197,6 +234,7 @@ pub(super) fn section_of(shell: &Shell, cx: &App) -> SkillsSection {
 pub(super) fn skills_section(frame: &MarketplaceFrame, cx: &mut App) -> AnyElement {
     let theme = *cx.theme();
     let p = &theme.palette;
+    let trash = ensure_trash_loaded(frame, cx);
     let section = &frame.skills;
     let title = format!("Found on {}", section.host);
     let count = match &section.panel {
@@ -272,6 +310,7 @@ pub(super) fn skills_section(frame: &MarketplaceFrame, cx: &mut App) -> AnyEleme
         .children(bundled_group(frame, cx))
         .child(body)
         .child(placement_panel(frame, cx))
+        .children(trash_section(frame, &trash, cx))
         .children(report)
         .into_any_element()
 }
@@ -299,14 +338,14 @@ fn found_body(frame: &MarketplaceFrame, rows: &[SkillRow], cx: &App) -> AnyEleme
     list.into_any_element()
 }
 
-/// One skill as a list row: its name, its description, and the agents and the root it has. On This computer a home
-/// skill also offers Place.
+/// One skill as a list row: its icon, name, description, agents/root, and Place (home local).
 fn skill_row(frame: &MarketplaceFrame, row: &SkillRow, cx: &App) -> AnyElement {
     let theme = *cx.theme();
     let mut item = ListRow::new(
         SharedString::from(format!("marketplace-skill-{}", row.id)),
         row.name.clone(),
-    );
+    )
+    .leading(RowLeading::Icon(IconName::WandSparkles));
     if let Some(description) = &row.description {
         item = item.secondary(description.clone());
     }
@@ -408,14 +447,23 @@ fn bundled_button(frame: &MarketplaceFrame, row: &BundledRow, action: BundledAct
 fn placement_panel(frame: &MarketplaceFrame, cx: &App) -> AnyElement {
     let section = &frame.skills;
     let mut panel = div().flex().flex_col().gap(px(SPACE_2));
-    if let Some(review) = &section.review {
-        panel = panel.child(review_body(frame, review, section.answer.as_ref(), cx));
-    } else if let Some(note) = answer_note(section.answer.as_ref()) {
-        panel = panel.child(Banner::new(
-            SharedString::from("marketplace-skills-placement-note"),
-            BannerVariant::Info,
-            note,
-        ));
+    match &section.review {
+        Some(
+            review @ (PlacementReview::Place { .. }
+            | PlacementReview::Remove { .. }
+            | PlacementReview::Bundled { .. }),
+        ) => {
+            panel = panel.child(review_body(frame, review, section.answer.as_ref(), cx));
+        }
+        _ => {
+            if let Some(note) = answer_note(section.answer.as_ref()) {
+                panel = panel.child(Banner::new(
+                    SharedString::from("marketplace-skills-placement-note"),
+                    BannerVariant::Info,
+                    note,
+                ));
+            }
+        }
     }
     if section.local && !section.placed.is_empty() {
         panel = panel.child(placed_list(frame, &section.placed, cx));
@@ -748,6 +796,294 @@ fn clear_review(shell: &WeakEntity<Shell>, cx: &mut App) {
         shell.marketplace_placement_review = None;
         cx.notify();
     });
+}
+
+fn update_trash(host: &Option<String>, cx: &mut App, f: impl FnOnce(&mut HostTrashState)) {
+    cx.update_global::<SkillTrashState, _>(|state, _| {
+        f(state.by_host.entry(host.clone()).or_default());
+    });
+}
+
+fn ensure_trash_loaded(frame: &MarketplaceFrame, cx: &mut App) -> HostTrashState {
+    let host_key = frame.skills.host_key.clone();
+    let skills_req = frame.skills.skills_request;
+    let needs_load = frame.service.is_some()
+        && cx
+            .default_global::<SkillTrashState>()
+            .by_host
+            .get(&host_key)
+            .is_none_or(|held| held.awaited_skills_request != Some(skills_req));
+    if needs_load {
+        update_trash(&host_key, cx, |entry| {
+            entry.awaited_skills_request = Some(skills_req)
+        });
+        if let Some(service) = frame.service.clone() {
+            spawn_trash_list(service, host_key.clone(), frame.shell.clone(), cx);
+        }
+    }
+    cx.default_global::<SkillTrashState>()
+        .by_host
+        .get(&host_key)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn spawn_trash_list(
+    service: ServiceHandle,
+    host: Option<String>,
+    shell: WeakEntity<Shell>,
+    cx: &mut App,
+) {
+    let request = {
+        let state = cx.default_global::<SkillTrashState>();
+        state.next_request += 1;
+        let req = state.next_request;
+        state
+            .by_host
+            .entry(host.clone())
+            .or_default()
+            .latest_request = req;
+        req
+    };
+    cx.spawn(async move |cx| {
+        let result = service.list_skill_trash(host.clone()).await;
+        cx.update_global::<SkillTrashState, _>(|state, _| {
+            let entry = state.by_host.entry(host).or_default();
+            if entry.latest_request > request {
+                return;
+            }
+            entry.listing = match result {
+                Ok(Some(entries)) => TrashListing::Found(entries),
+                Ok(None) => TrashListing::UpdateNeeded,
+                Err(refusal) => TrashListing::Refused(refusal.sentence()),
+            };
+        });
+        let _ = shell.update(cx, |_, cx| cx.notify());
+    })
+    .detach();
+}
+
+fn trash_muted_line(text: &'static str, cx: &App) -> AnyElement {
+    div()
+        .text_style(TYPE_BODY_SM)
+        .text_color(cx.theme().palette.text.tertiary)
+        .child(text)
+        .into_any_element()
+}
+
+fn trash_section(frame: &MarketplaceFrame, trash: &HostTrashState, cx: &App) -> Option<AnyElement> {
+    if !matches!(frame.skills.panel, SkillsPanel::Found { .. }) && trash.notice.is_none() {
+        return None;
+    }
+    let host_key = frame.skills.host_key.clone();
+    if matches!(trash.listing, TrashListing::UpdateNeeded) {
+        let msg = match &host_key {
+            Some(name) => {
+                format!("Local skill deletion and trash require a newer MassOrca on {name}.")
+            }
+            None => "Local skill deletion and trash require a newer MassOrca.".to_owned(),
+        };
+        return Some(
+            div()
+                .debug_selector(|| "marketplace-skills-trash-update".to_owned())
+                .child(Banner::new(
+                    SharedString::from("marketplace-skills-trash-update"),
+                    BannerVariant::Info,
+                    msg,
+                ))
+                .into_any_element(),
+        );
+    }
+    let has_entries = matches!(&trash.listing, TrashListing::Found(e) if !e.is_empty());
+    let open = trash.drawer_open.unwrap_or_else(|| {
+        has_entries || trash.notice.is_some() || matches!(&trash.listing, TrashListing::Refused(_))
+    });
+    let trailing: AnyElement = match &trash.listing {
+        TrashListing::Found(entries) if !entries.is_empty() => {
+            Badge::count(u32::try_from(entries.len()).unwrap_or(u32::MAX)).into_any_element()
+        }
+        TrashListing::Found(_) => trash_muted_line("Empty", cx),
+        TrashListing::Loading => trash_muted_line("Checking", cx),
+        TrashListing::Refused(_) => trash_muted_line("Unavailable", cx),
+        TrashListing::UpdateNeeded => return None,
+    };
+    let (toggle_host, toggle_shell) = (host_key.clone(), frame.shell.clone());
+    let mut section = div().flex().flex_col().gap(px(SPACE_1)).child(
+        ListRow::new("marketplace-skills-trash", "Trash")
+            .leading(RowLeading::Icon(IconName::Trash2))
+            .expanded(open)
+            .trailing(trailing)
+            .on_toggle(move |expanded, _, cx| {
+                update_trash(&toggle_host, cx, |entry| entry.drawer_open = Some(expanded));
+                let _ = toggle_shell.update(cx, |_, cx| cx.notify());
+            }),
+    );
+    if !open {
+        return Some(section.into_any_element());
+    }
+    if let Some((is_error, msg)) = &trash.notice {
+        let variant = if *is_error {
+            BannerVariant::Warning
+        } else {
+            BannerVariant::Info
+        };
+        section = section.child(Banner::new(
+            SharedString::from("marketplace-skills-trash-note"),
+            variant,
+            msg.clone(),
+        ));
+    }
+    match &trash.listing {
+        TrashListing::Loading => section = section.child(trash_muted_line("Checking trash", cx)),
+        TrashListing::Refused(reason) => {
+            let (retry_shell, retry_host) = (frame.shell.clone(), host_key.clone());
+            section = section.child(
+                ErrorState::new("marketplace-skills-trash-error", "Could not load trash")
+                    .variant(ErrorStateVariant::Section)
+                    .explanation(reason.clone())
+                    .on_retry(move |_, cx| {
+                        let _ = retry_shell.update(cx, |shell, cx| {
+                            if let Some(service) = shell.service.clone() {
+                                spawn_trash_list(service, retry_host.clone(), cx.weak_entity(), cx);
+                            }
+                        });
+                    }),
+            );
+        }
+        TrashListing::Found(entries) if entries.is_empty() => {
+            section = section.child(trash_muted_line("No deleted skills in trash.", cx));
+        }
+        TrashListing::Found(entries) => {
+            let rows = trash_rows(entries);
+            for row in &rows {
+                let restoring = trash.restoring_id.as_deref() == Some(row.trash_id.as_str());
+                section = section.child(trash_entry_row(frame, row, restoring, cx));
+            }
+        }
+        TrashListing::UpdateNeeded => {}
+    }
+    Some(section.into_any_element())
+}
+
+fn trash_entry_row(
+    frame: &MarketplaceFrame,
+    row: &crate::model::marketplace::TrashRow,
+    restoring: bool,
+    cx: &App,
+) -> AnyElement {
+    let (r_shell, r_host, r_id) = (
+        frame.shell.clone(),
+        frame.skills.host_key.clone(),
+        row.trash_id.clone(),
+    );
+    let info = match row.kind_label {
+        Some(kind) => format!("{} · {kind}", row.source_label),
+        None => row.source_label.clone(),
+    };
+    let trailing = div()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_2))
+        .child(
+            div()
+                .text_style(TYPE_BODY_SM)
+                .text_color(cx.theme().palette.text.tertiary)
+                .child(info),
+        )
+        .child(
+            Button::new(
+                format!("marketplace-skill-trash-restore-{}", row.trash_id),
+                "Restore",
+            )
+            .variant(ButtonVariant::Secondary)
+            .leading_icon(IconName::RotateCcw)
+            .disabled(restoring)
+            .on_click(move |_, cx| {
+                let _ = r_shell.update(cx, |shell, cx| {
+                    shell.restore_trash_entry(r_host.clone(), r_id.clone(), cx)
+                });
+            }),
+        );
+    ListRow::new(
+        SharedString::from(format!("marketplace-skill-trash-{}", row.trash_id)),
+        row.name.clone(),
+    )
+    .leading(RowLeading::Icon(IconName::Trash2))
+    .secondary(row.original_path.clone())
+    .trailing(trailing)
+    .into_any_element()
+}
+
+impl Shell {
+    fn restore_trash_entry(
+        &mut self,
+        host: Option<String>,
+        trash_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        update_trash(&host, cx, |entry| {
+            entry.restoring_id = Some(trash_id.clone());
+            entry.notice = None;
+        });
+        cx.spawn(async move |this, cx| {
+            let result = service.restore_skill_trash(host.clone(), trash_id).await;
+            let _ = this.update(cx, |shell, cx| shell.finish_trash_restore(host, result, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_trash_restore(
+        &mut self,
+        host: Option<String>,
+        result: Result<SkillsTrashRestoreResult, Refusal>,
+        cx: &mut Context<Self>,
+    ) {
+        update_trash(&host, cx, |entry| entry.restoring_id = None);
+        match result {
+            Ok(res) => {
+                self.set_trash_notice(&host, false, format!("Restored {}.", res.name), cx);
+                self.refresh_skills_and_trash(host, true, cx);
+            }
+            Err(refusal) => self.set_trash_notice(&host, true, refusal.sentence(), cx),
+        }
+        cx.notify();
+    }
+
+    fn set_trash_notice(
+        &self,
+        host: &Option<String>,
+        is_error: bool,
+        msg: String,
+        cx: &mut Context<Self>,
+    ) {
+        update_trash(host, cx, |entry| entry.notice = Some((is_error, msg)));
+    }
+
+    fn refresh_skills_and_trash(
+        &mut self,
+        host: Option<String>,
+        refresh_discovery: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if refresh_discovery {
+            let target = match &host {
+                Some(name) => HostTarget::Paired(name.clone()),
+                None => HostTarget::Local,
+            };
+            self.read_skills(&target, true);
+        }
+        if let Some(service) = self.service.clone() {
+            let skills_req = self.marketplace_skills_request;
+            update_trash(&host, cx, |entry| {
+                entry.awaited_skills_request = Some(skills_req)
+            });
+            spawn_trash_list(service, host, cx.weak_entity(), cx);
+        }
+    }
 }
 
 /// The agents that have a skill and the root it was read from, such as "Claude · Claude home".
