@@ -464,6 +464,7 @@ fn start_params_default_every_optional_field() {
             model: None,
             fast: None,
             effort: None,
+            trust_vendor_home: None,
         }
     );
 }
@@ -488,6 +489,7 @@ fn a_start_without_a_workspace_omits_the_key() {
         model: None,
         fast: None,
         effort: None,
+        trust_vendor_home: None,
     };
     assert_wire(&no_project, &json!({ "kind": "fake", "read_only": false }));
     let decoded: AgentStartParams =
@@ -514,6 +516,7 @@ fn a_start_with_a_model_and_an_effort_carries_both_keys() {
         model: Some("fast-model".to_owned()),
         fast: None,
         effort: Some("high".to_owned()),
+        trust_vendor_home: None,
     };
     assert_wire(
         &chosen,
@@ -1437,6 +1440,7 @@ fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_sess
         model: Some("opus".to_owned()),
         effort: None,
         fast: Some(true),
+        trust_vendor_home: None,
     };
     assert_wire(
         &asked,
@@ -1450,6 +1454,14 @@ fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_sess
     assert_wire(
         &plain,
         &json!({ "workspace": "main", "kind": "claude", "read_only": false }),
+    );
+    let no_trust = AgentStartParams {
+        trust_vendor_home: Some(false),
+        ..plain
+    };
+    assert_wire(
+        &no_trust,
+        &json!({ "workspace": "main", "kind": "claude", "read_only": false, "trust_vendor_home": false }),
     );
 
     let choices = KindModel {

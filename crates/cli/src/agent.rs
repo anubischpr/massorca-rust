@@ -384,6 +384,9 @@ pub struct AgentStartArgs {
     /// settings`, decision 0174).
     #[arg(long = "env", value_name = "KEY=VALUE", value_parser = agent_settings::EnvParser)]
     pub env: Vec<agent_settings::EnvVar>,
+    /// Do not write folder trust into the vendor's own home when starting without a MassOrca account.
+    #[arg(long = "no-trust-vendor-home")]
+    pub no_trust_vendor_home: bool,
     /// Arguments passed to the agent after its own, given after `--`.
     #[arg(last = true, value_name = "ARGS")]
     pub args: Vec<String>,
@@ -599,6 +602,7 @@ pub async fn execute(
                 model: args.model,
                 effort: args.effort,
                 fast: args.fast.then_some(true),
+                trust_vendor_home: args.no_trust_vendor_home.then_some(false),
             };
             let started = if args.chat {
                 client.agent_chat_start(&params).await?

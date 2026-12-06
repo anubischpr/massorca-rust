@@ -5,7 +5,7 @@ mod common;
 use common::{assert_conflict, project_row, workspace_row};
 use massorca_core_store::{
     AgentAccountRow, AgentSessionArchive, AgentSessionRow, BotRow, RunExit, RunExitReason, RunMode,
-    Store, StoreError, StoredActivity, TeamRow, new_id,
+    SessionOrigin, Store, StoreError, StoredActivity, TeamRow, new_id,
 };
 
 /// A store with one project and one workspace; returns the store and the workspace id.
@@ -594,6 +594,72 @@ fn the_secrets_mark_is_sticky_across_restarts() {
     let restarted = store.get_agent_session(&row.id).unwrap().unwrap();
     assert_eq!(restarted.terminal_id.as_deref(), Some("t-2"));
     assert!(restarted.holds_secrets);
+}
+
+#[test]
+fn starts_as_admin_defaults_to_false_and_keeps_creator_grant_across_restarts() {
+    let (store, workspace) = store_with_workspace();
+    let exited = || {
+        Some(RunExit {
+            code: Some(0),
+            signal: None,
+            reason: RunExitReason::ServiceStopped,
+            at: 20,
+        })
+    };
+
+    let mut plain = session_row(&workspace, 10);
+    plain.exit = exited();
+    store.insert_agent_session(&plain).unwrap();
+    assert_eq!(
+        store.agent_session_starts_as_admin(&plain.id).unwrap(),
+        Some(false)
+    );
+
+    let mut admin = session_row(&workspace, 11);
+    admin.exit = exited();
+    store
+        .insert_agent_session_started(&admin, &SessionOrigin::default(), Some("run-1"), true)
+        .unwrap();
+    assert_eq!(
+        store.agent_session_starts_as_admin(&admin.id).unwrap(),
+        Some(true)
+    );
+
+    let mut non_admin = session_row(&workspace, 12);
+    non_admin.holds_secrets = true;
+    non_admin.exit = exited();
+    store
+        .insert_agent_session_started(&non_admin, &SessionOrigin::default(), None, false)
+        .unwrap();
+    assert_eq!(
+        store.agent_session_starts_as_admin(&non_admin.id).unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        store.agent_session_starts_as_admin("missing").unwrap(),
+        None
+    );
+
+    // A later restart does not elevate a non-admin session or clear an admin session's mark.
+    assert!(
+        store
+            .restart_agent_session(&non_admin.id, "t-2", true, &RunMode::default(), None)
+            .unwrap()
+    );
+    assert_eq!(
+        store.agent_session_starts_as_admin(&non_admin.id).unwrap(),
+        Some(false)
+    );
+    assert!(
+        store
+            .restart_chat_agent_session(&admin.id, "run-2", false, &RunMode::default(), None)
+            .unwrap()
+    );
+    assert_eq!(
+        store.agent_session_starts_as_admin(&admin.id).unwrap(),
+        Some(true)
+    );
 }
 
 #[test]

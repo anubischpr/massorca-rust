@@ -57,7 +57,7 @@ impl VendorEnv {
         Self::new(|name: &str| std::env::var_os(name))
     }
 
-    fn get(&self, name: &str) -> Option<OsString> {
+    pub(crate) fn get(&self, name: &str) -> Option<OsString> {
         (self.0)(name)
     }
 }

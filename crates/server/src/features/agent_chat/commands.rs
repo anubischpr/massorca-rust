@@ -39,7 +39,8 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "permission_mode": { "type": "string" },
                     "model": { "type": "string" },
                     "effort": { "type": "string" },
-                    "request_id": { "type": "string" }
+                    "request_id": { "type": "string" },
+                    "trust_vendor_home": { "type": "boolean" }
                 }
             }),
         ),
