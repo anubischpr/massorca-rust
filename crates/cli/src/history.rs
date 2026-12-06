@@ -4,7 +4,8 @@
 
 use clap::Args;
 use massorca_protocol::methods::history::{
-    Conversation, HistoryList, HistoryListParams, HistoryShow, HistoryShowParams, Role,
+    Conversation, HistoryImportParams, HistoryImportResult, HistoryList, HistoryListParams,
+    HistoryShow, HistoryShowParams, Role,
 };
 
 use crate::connect::connect;
@@ -33,6 +34,19 @@ pub struct HistoryShowArgs {
     /// How many messages to show, at most 200. Defaults to 50.
     #[arg(long, value_name = "N")]
     pub limit: Option<u32>,
+}
+
+/// Options of `massorca history import`.
+#[derive(Debug, Args)]
+pub struct HistoryImportArgs {
+    /// The conversation's id, as `massorca history list` prints it.
+    pub id: String,
+    /// Target workspace (id, name or path).
+    #[arg(long, short = 'w', value_name = "WORKSPACE")]
+    pub workspace: String,
+    /// Optional title for the imported session.
+    #[arg(long, value_name = "TITLE")]
+    pub title: Option<String>,
 }
 
 /// Runs `history list` against the service `target` names.
@@ -67,6 +81,52 @@ pub async fn show(
         .await?;
     output.success(&shown, &show_lines(&shown));
     Ok(())
+}
+
+/// Runs `history import` against the service `target` names.
+pub async fn import(
+    target: &Target,
+    autostart: bool,
+    args: HistoryImportArgs,
+    output: Output,
+) -> Result<(), CliError> {
+    let client = connect(target, autostart).await?;
+    let imported = client
+        .history_import(&HistoryImportParams {
+            id: args.id,
+            workspace: args.workspace,
+            title: args.title,
+        })
+        .await?;
+    output.success(&imported, &import_lines(&imported));
+    Ok(())
+}
+
+/// Summary lines for `massorca history import`.
+pub fn import_lines(imported: &HistoryImportResult) -> Vec<String> {
+    let mut lines = if imported.already_imported {
+        vec![format!(
+            "already imported as {} ({}) in workspace {}",
+            imported.session.id, imported.session.kind, imported.session.workspace_id
+        )]
+    } else {
+        vec![format!(
+            "imported {} ({}, {} messages) into workspace {}",
+            imported.session.id,
+            imported.session.kind,
+            imported.imported_messages,
+            imported.session.workspace_id
+        )]
+    };
+    if let Some(agent_ref) = &imported.session.agent_ref {
+        lines.push(format!("agent ref: {agent_ref}"));
+    }
+    if !imported.complete {
+        lines.push(
+            "the log is larger than one read covers; only the read prefix was imported".to_owned(),
+        );
+    }
+    lines
 }
 
 /// One row per conversation, newest first; a line when there are none.

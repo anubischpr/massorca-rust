@@ -172,6 +172,7 @@ fn start_with_caller_env(sandbox: &Sandbox, env: BTreeMap<String, String>) -> St
                 model: None,
                 fast: None,
                 effort: None,
+                trust_vendor_home: None,
             })
             .await
             .expect("the agent starts");

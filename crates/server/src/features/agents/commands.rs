@@ -44,7 +44,8 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "request_id": { "type": "string" },
                     "model": { "type": "string" },
                     "effort": { "type": "string" },
-                    "account": { "type": "string" }
+                    "account": { "type": "string" },
+                    "trust_vendor_home": { "type": "boolean" }
                 }
             }),
         ),

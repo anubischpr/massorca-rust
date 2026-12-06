@@ -5,10 +5,13 @@
 
 mod claude;
 mod codex;
+mod import;
 
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+pub use import::{ImportedConversation, ImportedTurn, read_for_import};
 
 use massorca_protocol::methods::history::{Conversation, HistoryList, HistoryShow, Message, Role};
 use serde_json::Value;
@@ -255,16 +258,20 @@ impl Limits {
 }
 
 /// A conversation log the walk found, before it is read.
-struct Found {
-    kind: String,
-    label: String,
-    session: String,
-    path: PathBuf,
+pub(crate) struct Found {
+    pub(crate) kind: String,
+    pub(crate) label: String,
+    pub(crate) session: String,
+    pub(crate) path: PathBuf,
     modified: SystemTime,
 }
 
 /// The logs of `homes` (of `kind` when given), newest first and at most `max_files`, and whether that cut any.
-fn find(homes: &[HistoryHome], kind: Option<&str>, max_files: usize) -> (Vec<Found>, bool) {
+pub(crate) fn find(
+    homes: &[HistoryHome],
+    kind: Option<&str>,
+    max_files: usize,
+) -> (Vec<Found>, bool) {
     let mut found = Vec::new();
     let mut capped = false;
     for home in homes {
@@ -392,7 +399,7 @@ fn conversation(log: &Found, summary: &Summary) -> Conversation {
 }
 
 /// The first non-blank line of `text`, cut to `MAX_TITLE_CHARS` characters.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let line = text
         .lines()
         .map(str::trim)
@@ -402,7 +409,7 @@ fn one_line(text: &str) -> String {
 }
 
 /// `text` cut to at most `max_bytes` on a character boundary, and whether it was cut.
-fn cut(text: &str, max_bytes: usize) -> (String, bool) {
+pub(crate) fn cut(text: &str, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text.to_owned(), false);
     }

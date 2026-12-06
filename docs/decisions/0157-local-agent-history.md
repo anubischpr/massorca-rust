@@ -65,3 +65,7 @@ Both CLIs already write their conversations to their own folders on this machine
 - Importing an outside conversation into a MassOrca session (0054, not in Phase 4).
 - Readers for other agent kinds, through the same contract.
 - Byte-offset cursors for conversations larger than the read bound.
+
+## Amendment 2026-12-06: import into a MassOrca workspace (decision 0246)
+
+`history-import/1` (`history.import` and `massorca history import`) lifts the read-only-only restriction for Claude Code and Codex conversations by copying their bounded turns into MassOrca's chat journal and creating an exited `agent_sessions` row with `imported_from` and `agent_ref` (decision 0246). Vendor logs remain strictly read-only and are never modified or deleted, including by `agent forget`; `HostAdmin` and `HOST_WIDE` run-guard enforcement apply identically to `history/1`.

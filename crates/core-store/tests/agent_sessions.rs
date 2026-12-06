@@ -5,7 +5,7 @@ mod common;
 use common::{assert_conflict, project_row, workspace_row};
 use massorca_core_store::{
     AgentAccountRow, AgentSessionArchive, AgentSessionRow, BotRow, RunExit, RunExitReason, RunMode,
-    Store, StoreError, StoredActivity, TeamRow, new_id,
+    SessionOrigin, Store, StoreError, StoredActivity, TeamRow, new_id,
 };
 
 /// A store with one project and one workspace; returns the store and the workspace id.
@@ -597,6 +597,72 @@ fn the_secrets_mark_is_sticky_across_restarts() {
 }
 
 #[test]
+fn starts_as_admin_defaults_to_false_and_keeps_creator_grant_across_restarts() {
+    let (store, workspace) = store_with_workspace();
+    let exited = || {
+        Some(RunExit {
+            code: Some(0),
+            signal: None,
+            reason: RunExitReason::ServiceStopped,
+            at: 20,
+        })
+    };
+
+    let mut plain = session_row(&workspace, 10);
+    plain.exit = exited();
+    store.insert_agent_session(&plain).unwrap();
+    assert_eq!(
+        store.agent_session_starts_as_admin(&plain.id).unwrap(),
+        Some(false)
+    );
+
+    let mut admin = session_row(&workspace, 11);
+    admin.exit = exited();
+    store
+        .insert_agent_session_started(&admin, &SessionOrigin::default(), Some("run-1"), true)
+        .unwrap();
+    assert_eq!(
+        store.agent_session_starts_as_admin(&admin.id).unwrap(),
+        Some(true)
+    );
+
+    let mut non_admin = session_row(&workspace, 12);
+    non_admin.holds_secrets = true;
+    non_admin.exit = exited();
+    store
+        .insert_agent_session_started(&non_admin, &SessionOrigin::default(), None, false)
+        .unwrap();
+    assert_eq!(
+        store.agent_session_starts_as_admin(&non_admin.id).unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        store.agent_session_starts_as_admin("missing").unwrap(),
+        None
+    );
+
+    // A later restart does not elevate a non-admin session or clear an admin session's mark.
+    assert!(
+        store
+            .restart_agent_session(&non_admin.id, "t-2", true, &RunMode::default(), None)
+            .unwrap()
+    );
+    assert_eq!(
+        store.agent_session_starts_as_admin(&non_admin.id).unwrap(),
+        Some(false)
+    );
+    assert!(
+        store
+            .restart_chat_agent_session(&admin.id, "run-2", false, &RunMode::default(), None)
+            .unwrap()
+    );
+    assert_eq!(
+        store.agent_session_starts_as_admin(&admin.id).unwrap(),
+        Some(true)
+    );
+}
+
+#[test]
 fn a_session_keeps_its_mode_its_source_and_a_pending_mode_apart() {
     let (store, workspace) = store_with_workspace();
     let mut row = session_row(&workspace, 10);
@@ -1007,4 +1073,67 @@ fn child_workspaces_are_those_of_delegated_writers_deepest_first() {
             .collect::<Vec<_>>(),
         vec!["main-1-1".to_owned(), "main-1".to_owned()]
     );
+}
+
+#[test]
+fn imported_sessions_deduplicate_per_workspace_and_allow_reimport_after_delete() {
+    let (store, workspace) = store_with_workspace();
+    let project = store.list_projects().unwrap().remove(0);
+    let other = workspace_row(&project.id, "other", "/repos/app-workspaces/other");
+    store.insert_workspace(&other).unwrap();
+
+    let source_id = "claude/default/0195c0de-0000-7000-8000-0000000000a1";
+    let first = exited_row(&workspace);
+    store
+        .insert_imported_agent_session(&first, source_id, true)
+        .unwrap();
+    assert_eq!(
+        store.agent_session_imported_from(&first.id).unwrap(),
+        Some(source_id.to_owned())
+    );
+    assert_eq!(
+        store.agent_session_starts_as_admin(&first.id).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        store
+            .find_imported_agent_session(&workspace, source_id)
+            .unwrap()
+            .map(|row| row.id),
+        Some(first.id.clone())
+    );
+
+    // Re-importing the same history id into the same workspace conflicts.
+    let duplicate = exited_row(&workspace);
+    assert!(matches!(
+        store.insert_imported_agent_session(&duplicate, source_id, true),
+        Err(StoreError::Conflict { .. })
+    ));
+
+    // Importing the same history id into another workspace is allowed.
+    let in_other = exited_row(&other.id);
+    store
+        .insert_imported_agent_session(&in_other, source_id, false)
+        .unwrap();
+    assert_eq!(
+        store.agent_session_starts_as_admin(&in_other.id).unwrap(),
+        Some(false)
+    );
+
+    // Non-imported sessions (NULL imported_from) are never deduplicated against each other.
+    store.insert_agent_session(&exited_row(&workspace)).unwrap();
+    store.insert_agent_session(&exited_row(&workspace)).unwrap();
+
+    // Deleting the imported row allows importing the same history id into that workspace again.
+    assert!(store.delete_agent_session(&first.id).unwrap());
+    assert_eq!(
+        store
+            .find_imported_agent_session(&workspace, source_id)
+            .unwrap(),
+        None
+    );
+    let reimported = exited_row(&workspace);
+    store
+        .insert_imported_agent_session(&reimported, source_id, true)
+        .unwrap();
 }

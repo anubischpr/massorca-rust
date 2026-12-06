@@ -548,6 +548,7 @@ fn spawn(
             model,
             fast: None,
             effort,
+            trust_vendor_home: None,
         },
         grant,
     )?;
@@ -652,6 +653,7 @@ fn start_room_session(
             model,
             fast: None,
             effort,
+            trust_vendor_home: None,
         },
         grant,
     )?;
