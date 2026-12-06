@@ -3,9 +3,12 @@
 //! agent rail, a searchable model list and the reasoning levels, with a Standard or Fast footer.
 //! Access is the composer's own chip, never part of this picker.
 
+pub mod frame_interval;
 pub mod state;
 
 mod columns;
+#[cfg(test)]
+mod frame_renders_tests;
 pub(crate) mod reasoning_slider;
 
 pub use reasoning_slider::AgentBrand;
@@ -155,6 +158,8 @@ pub struct ModelPicker {
     field_style: bool,
     /// The layer the popover paints on (see [`ModelPicker::layer`]).
     layer: OverlayLayer,
+    /// The gaps between the effort animation's frames, reported only while the diagnostic is on.
+    frame_intervals: frame_interval::FrameIntervals,
 }
 
 impl fmt::Debug for ModelPicker {
@@ -204,6 +209,7 @@ impl ModelPicker {
             slider_track: TriggerBounds::default(),
             effort_move: None,
             top_since: None,
+            frame_intervals: frame_interval::FrameIntervals::from_env(),
             trigger_bounds: TriggerBounds::default(),
             area: None,
             search,
@@ -454,6 +460,9 @@ impl Render for ModelPicker {
             || (open && moving)
         {
             reasoning_slider::effects::request_frame(window);
+            self.report_frame(cx);
+        } else {
+            self.frame_intervals.reset();
         }
         let aria = match &effort {
             Some(effort) => format!("Model: {name}, {effort}"),
@@ -554,6 +563,16 @@ impl Render for ModelPicker {
 }
 
 impl ModelPicker {
+    /// Times one frame of the effort animation and passes any finished report to the app's sink.
+    fn report_frame(&mut self, cx: &mut Context<Self>) {
+        let Some(summary) = self.frame_intervals.record(Instant::now()) else {
+            return;
+        };
+        if let Some(sink) = cx.try_global::<frame_interval::FrameIntervalSink>() {
+            (sink.0)(summary);
+        }
+    }
+
     /// The popover, placed by `popover_place` from the trigger and its area. It is deferred so it paints over the
     /// composer and the transcript.
     fn overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
