@@ -241,15 +241,7 @@ fn install_frame_interval_log(cx: &mut App) {
     if cx.has_global::<FrameIntervalSink>() {
         return;
     }
-    let log = |summary: FrameIntervalSummary| {
-        tracing::info!(
-            gaps = summary.gaps,
-            min_ms = summary.min_ms,
-            avg_ms = summary.avg_ms,
-            max_ms = summary.max_ms,
-            "effort bar frame interval"
-        );
-    };
+    let log = |summary: FrameIntervalSummary| tracing::info!("{}", summary);
     cx.set_global(FrameIntervalSink(Rc::new(log)));
 }
 
