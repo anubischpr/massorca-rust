@@ -354,12 +354,14 @@ async fn connect_or_spawn_host(
 ) -> std::result::Result<(HostTerminalClient, Vec<TerminalInventoryItem>), ServiceError> {
     if let Some((client, inventory)) = try_connect_live(profile, None).await {
         log_reattached(profile, &inventory);
+        prune_windows_runtime_dirs(profile, None).await;
         return Ok((client, inventory));
     }
 
+    let (launch_exe, staged_dir) = prepare_host_executable(profile, host_exe).await?;
     let deadline = Instant::now() + SPAWN_TIMEOUT;
     loop {
-        let mut child = spawn_terminal_host(profile, host_exe)?;
+        let mut child = spawn_terminal_host(profile, &launch_exe)?;
         let child_pid = child.id();
         let mut already_running = false;
         while Instant::now() < deadline {
@@ -383,9 +385,11 @@ async fn connect_or_spawn_host(
 
             if let Some((client, inventory)) = try_connect_live(profile, Some(child_pid)).await {
                 release_child(child);
+                prune_windows_runtime_dirs(profile, staged_dir.as_deref()).await;
                 tracing::info!(
                     profile = %profile.name(),
                     host_pid = child_pid,
+                    host_exe = %launch_exe.display(),
                     terminals = inventory.len(),
                     "started and attached to terminal host"
                 );
@@ -397,6 +401,7 @@ async fn connect_or_spawn_host(
         if already_running {
             if let Some((client, inventory)) = try_connect_live(profile, None).await {
                 log_reattached(profile, &inventory);
+                prune_windows_runtime_dirs(profile, staged_dir.as_deref()).await;
                 return Ok((client, inventory));
             }
             if Instant::now() < deadline {
@@ -415,6 +420,55 @@ async fn connect_or_spawn_host(
         )));
     }
 }
+
+#[cfg(windows)]
+async fn prepare_host_executable(
+    profile: &Profile,
+    host_exe: &Path,
+) -> std::result::Result<(PathBuf, Option<PathBuf>), ServiceError> {
+    let (p, src) = (profile.clone(), host_exe.to_path_buf());
+    let staged = tokio::task::spawn_blocking(move || {
+        massorca_core_terminal::host::windows_relocate::stage_host_binary(
+            &p,
+            &src,
+            env!("CARGO_PKG_VERSION"),
+        )
+    })
+    .await
+    .map_err(io::Error::other)?;
+    match staged {
+        Ok(rel) => Ok((rel.executable, Some(rel.runtime_dir))),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(ServiceError::Io(e)),
+        Err(e) => {
+            tracing::warn!(%e, "Windows host relocation failed; using installed binary");
+            Ok((host_exe.to_path_buf(), None))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+async fn prepare_host_executable(
+    _: &Profile,
+    host_exe: &Path,
+) -> std::result::Result<(PathBuf, Option<PathBuf>), ServiceError> {
+    Ok((host_exe.to_path_buf(), None))
+}
+
+#[cfg(windows)]
+async fn prune_windows_runtime_dirs(profile: &Profile, staged_dir: Option<&Path>) {
+    let (p, keep) = (profile.clone(), staged_dir.map(Path::to_path_buf));
+    if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
+        let refs: Vec<&Path> = keep.as_deref().into_iter().collect();
+        massorca_core_terminal::host::windows_relocate::prune_unused_runtime_dirs(&p, &refs)
+    })
+    .await
+    {
+        tracing::warn!(%e, "failed pruning terminal-host runtime dirs");
+    }
+}
+
+#[cfg(not(windows))]
+async fn prune_windows_runtime_dirs(_: &Profile, _: Option<&Path>) {}
 
 async fn try_connect_live(
     profile: &Profile,
@@ -444,6 +498,22 @@ async fn try_connect_live(
     Some((client, inventory))
 }
 
+#[cfg(windows)]
+fn spawn_terminal_host(
+    profile: &Profile,
+    host_exe: &Path,
+) -> std::result::Result<Child, ServiceError> {
+    massorca_core_terminal::host::spawn_windows::spawn_host_detached(profile, host_exe).map_err(
+        |error| {
+            ServiceError::Io(io::Error::other(format!(
+                "failed to spawn terminal-host {}: {error}",
+                host_exe.display()
+            )))
+        },
+    )
+}
+
+#[cfg(not(windows))]
 fn spawn_terminal_host(
     profile: &Profile,
     host_exe: &Path,
