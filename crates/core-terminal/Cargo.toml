@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 # Reads each terminal's processes for host memory (decision 0081).
+base64.workspace = true
 getrandom.workspace = true
 interprocess.workspace = true
 massorca-host-stats.workspace = true
