@@ -11,6 +11,7 @@ use gpui::{
     StyleRefinement, Styled, TestAppContext, VisualTestContext, Window, div, px,
 };
 
+use super::frame_interval::{FrameIntervalSink, FrameIntervalSummary, FrameIntervals};
 use super::reasoning_slider::effects::FRAME_REQUESTS;
 use super::reasoning_slider::{paint_count, painted_at};
 use super::state::fixtures::sample;
@@ -276,4 +277,41 @@ fn reduced_motion_holds_one_frame(cx: &mut TestAppContext) {
         "nothing repaints while the frame is held"
     );
     assert_eq!(painted_at(), 0.0, "the clock stays at the held frame");
+}
+
+impl ModelPicker {
+    /// Switches the frame diagnostic on or off, as the environment does when a picker is created.
+    fn set_frame_diagnostics(&mut self, enabled: bool) {
+        self.frame_intervals = FrameIntervals::new(enabled);
+    }
+}
+
+#[gpui::test]
+fn the_diagnostic_reports_each_sixty_animation_frames_through_the_sink(cx: &mut TestAppContext) {
+    let reports: Rc<RefCell<Vec<FrameIntervalSummary>>> = Rc::default();
+    let sink = reports.clone();
+    cx.update(|cx| {
+        cx.set_global(FrameIntervalSink(Rc::new(
+            move |summary: FrameIntervalSummary| sink.borrow_mut().push(summary),
+        )));
+    });
+    let (_root, picker, _renders, cx) = framed_picker(cx, false, false);
+    picker.update(cx, |picker, _| picker.set_frame_diagnostics(true));
+    run_frames(cx, 70);
+    let reports = reports.borrow();
+    let report = reports
+        .first()
+        .expect("sixty animation frames complete a report");
+    assert_eq!(report.gaps.count, 60, "the cadence has sixty gaps");
+    assert!(report.animation_frames >= 60, "{report}");
+    assert!(
+        report.produce.count + 1 >= report.animation_frames,
+        "every animation frame but the one being built reached the picker's paint: {report}"
+    );
+    assert!(report.produce.min_ms > 0.0, "{report}");
+    assert!(report.active_frames <= report.animation_frames, "{report}");
+    assert!(
+        report.other_renders < report.animation_frames,
+        "most renders are animation renders: {report}"
+    );
 }
