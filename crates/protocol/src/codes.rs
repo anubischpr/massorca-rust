@@ -77,6 +77,16 @@ pub const SKILL_NOT_PLACEABLE: &str = "skill.not_placeable";
 pub const SKILL_RECORD_INVALID: &str = "skill.record_invalid";
 /// Skill placement: another placement holds this host's placement lock past the wait; try again when it is done.
 pub const SKILL_PLACEMENT_BUSY: &str = "skill.placement_busy";
+/// Skill deletion (SKL-14): another deletion or trash operation holds the trash lock past the wait.
+pub const SKILL_DELETE_BUSY: &str = "skill.delete_busy";
+/// Skill deletion (SKL-14): the guard token is missing, stale, or does not match the current state on disk.
+pub const SKILL_DELETE_GUARD_MISMATCH: &str = "skill.delete_guard_mismatch";
+/// Skill deletion (SKL-14): the target is bundled, plugin, symlinked, outside allowed roots, or over the batch limit.
+pub const SKILL_DELETE_UNSAFE: &str = "skill.delete_unsafe";
+/// Skill trash (SKL-14): no trashed skill entry with that id exists.
+pub const SKILL_TRASH_NOT_FOUND: &str = "skill.trash_not_found";
+/// Skill trash (SKL-14): restoring would overwrite an existing file or folder at the original path.
+pub const SKILL_TRASH_RESTORE_CONFLICT: &str = "skill.trash_restore_conflict";
 /// A workspace has a live terminal or agent run, or is being removed: a removal whose runs did not stop stays
 /// `removing`, and a project with such a workspace cannot be forgotten.
 pub const WORKSPACE_BUSY: &str = "workspace.busy";

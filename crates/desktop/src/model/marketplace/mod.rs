@@ -80,7 +80,11 @@ pub use skill_placement::{
     ManagedRow, detected_agents, managed_rows, place_review_sentence, plan_detail_lines,
     remove_review_sentence, result_sentence,
 };
-pub use skills::{RootRow, SkillRow, root_rows, search_skills, skill_count_line, skill_rows};
+pub use skills::{
+    RootRow, SkillRow, TrashRow, deletable_skill_ids, delete_guard_line, delete_plan_lines,
+    delete_result_sentence, delete_review_sentence, purge_result_sentence, purge_review_sentence,
+    root_rows, search_skills, skill_count_line, skill_rows, trash_rows,
+};
 pub use source::{MarketplaceSource, SourceError, UnavailableMarketplace};
 pub use types::{
     AccountId, AccountState, AgentAccount, DEFAULT_AGENT_KEY, Host, HostId, HostState, ItemKind,
