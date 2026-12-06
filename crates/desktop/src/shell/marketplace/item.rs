@@ -6,6 +6,7 @@ use super::catalogue::{ItemIcon, identity_mark, item_mark, kind_icon};
 use super::host_pick::host_picker_row;
 use super::item_images;
 use super::launch_settings::launch_section;
+use super::package_settings_view::package_settings_section;
 use crate::model::home_start::HOME_START;
 use crate::model::marketplace::{
     AccountActivity, AccountState, AccountView, ContributionGroup, ItemState, MarketplaceItem,
@@ -618,7 +619,13 @@ fn link_row(label: &'static str, url: String, cx: &App) -> AnyElement {
 fn settings_section(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &App) -> AnyElement {
     let theme = *cx.theme();
     let p = &theme.palette;
-    let rows = settings_rows(item);
+    let package = package_settings_section(frame, item, cx);
+    let rows: Vec<(&'static str, &'static str)> = if package.is_some() && item.agent_kind.is_none()
+    {
+        Vec::new()
+    } else {
+        settings_rows(item)
+    };
     let launch = launch_section(frame, item, cx);
     let mut body = div().flex().flex_col().gap(px(SPACE_2));
     let switch = match (&item.extension, &item.state) {
@@ -628,7 +635,7 @@ fn settings_section(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &App) 
     if let Some(enabled) = switch {
         body = body.child(enabled_row(frame, item, enabled, cx));
     }
-    if rows.is_empty() && switch.is_none() && launch.is_none() {
+    if rows.is_empty() && switch.is_none() && launch.is_none() && package.is_none() {
         let text = if item.state.is_installed() {
             "This item has no settings."
         } else {
@@ -670,6 +677,9 @@ fn settings_section(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &App) 
                 )
                 .child(Badge::text(NOT_AVAILABLE).tone(BadgeTone::Neutral)),
         );
+    }
+    if let Some(section) = package {
+        body = body.child(section);
     }
     if let Some(section) = launch {
         body = body.child(section);
