@@ -14,6 +14,7 @@ mod item;
 mod kind_packages;
 mod logos;
 mod min_host;
+mod package_settings;
 mod program_reinstall;
 mod program_reinstall_refusals;
 mod program_update;

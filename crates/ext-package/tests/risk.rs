@@ -117,6 +117,38 @@ fn agent_facing_data_counts_toward_risk() {
         json!({ "recipes": [{ "id": "setup", "document": "recipes/setup.json" }] }),
     );
     assert_eq!(level_of(&recipes), RiskLevel::High);
+
+    for (contributes, subject, copy) in [
+        (
+            json!({ "instructions": [{ "id": "rules", "path": "instructions/rules.md" }] }),
+            "contribution:instructions",
+            "Instructs your agents, which act with your rights.",
+        ),
+        (
+            json!({ "outputStyles": [{ "id": "style", "name": "Style", "path": "styles/s.md" }] }),
+            "contribution:outputStyles",
+            "Instructs your agents, which act with your rights.",
+        ),
+        (
+            json!({ "subagents": [{ "id": "sub", "name": "Sub", "description": "Helper", "path": "subagents/sub.md" }] }),
+            "contribution:subagents",
+            "Instructs your agents, which act with your rights.",
+        ),
+        (
+            json!({ "agentHooks": [{ "id": "guard", "event": "prompt_submit", "command": "guard" }] }),
+            "agentHooks:guard",
+            "Runs a program on this computer with your rights.",
+        ),
+    ] {
+        let risk = assess(&manifest(&package(json!([]), contributes)));
+        assert_eq!(risk.level, RiskLevel::High, "{subject}");
+        assert!(
+            risk.reasons
+                .iter()
+                .any(|reason| reason.subject == subject && reason.copy == copy),
+            "{subject}: {risk:?}"
+        );
+    }
 }
 
 #[test]

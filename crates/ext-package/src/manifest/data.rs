@@ -3,7 +3,8 @@
 use serde::Deserialize;
 
 use super::contributes::{handler_check, list, required};
-use super::{Manifest, check_path};
+use super::{HIDDEN_TEXT, Manifest, check_path};
+use crate::display_chars;
 use crate::error::{Problems, at};
 use crate::ids;
 
@@ -48,6 +49,37 @@ pub struct DocumentFile {
 pub struct Skill {
     pub id: String,
     pub title: String,
+    pub path: String,
+}
+
+/// An instruction document injected into agent runs.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Instruction {
+    pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub path: String,
+}
+
+/// An output style document contributed to agent runs.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct OutputStyle {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// A subagent definition document contributed to agent runs.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Subagent {
+    pub id: String,
+    pub name: String,
+    pub description: String,
     pub path: String,
 }
 
@@ -124,4 +156,53 @@ pub(crate) fn validate(manifest: &Manifest, problems: &mut Problems) {
             check_path(&item.path, &at(here, "path"), problems);
         },
     );
+    list(
+        &contributes.instructions,
+        "instructions",
+        "id",
+        ids::is_contribution_id,
+        |item| item.id.as_str(),
+        problems,
+        |item, here, problems| {
+            if let Some(title) = &item.title {
+                required_visible(title, &at(here, "title"), problems);
+            }
+            check_path(&item.path, &at(here, "path"), problems);
+        },
+    );
+    list(
+        &contributes.output_styles,
+        "outputStyles",
+        "id",
+        ids::is_contribution_id,
+        |item| item.id.as_str(),
+        problems,
+        |item, here, problems| {
+            required_visible(&item.name, &at(here, "name"), problems);
+            if let Some(description) = &item.description {
+                required_visible(description, &at(here, "description"), problems);
+            }
+            check_path(&item.path, &at(here, "path"), problems);
+        },
+    );
+    list(
+        &contributes.subagents,
+        "subagents",
+        "id",
+        ids::is_contribution_id,
+        |item| item.id.as_str(),
+        problems,
+        |item, here, problems| {
+            required_visible(&item.name, &at(here, "name"), problems);
+            required_visible(&item.description, &at(here, "description"), problems);
+            check_path(&item.path, &at(here, "path"), problems);
+        },
+    );
+}
+
+fn required_visible(text: &str, pointer: &str, problems: &mut Problems) {
+    required(text, pointer, problems);
+    if display_chars::hidden_char(text).is_some() {
+        problems.add(pointer, HIDDEN_TEXT);
+    }
 }

@@ -410,6 +410,14 @@ impl Agents {
         if lift_queue_pauses {
             self.lift_pauses(&row.id);
         }
+        if self.should_dispatch_prompt_hook(&row.id) {
+            let payload = serde_json::json!({ "prompt_bytes": bytes }).to_string();
+            self.dispatch_session_hook(
+                &row.id,
+                crate::extensions::ExtensionHookEvent::PromptSubmit,
+                Some(&payload),
+            );
+        }
         Ok(PromptReceipt {
             receipt: ReceiptKind::SentToChat,
             bytes: u64::try_from(bytes).unwrap_or(u64::MAX),

@@ -3,8 +3,8 @@
 use massorca_protocol::methods::extensions::{
     CliPlan, CliPlanState, CliRecord, CliRemoval, CliRemovalAction, ExtensionInstalled,
     ExtensionItem, ExtensionLog, ExtensionRemoved, ExtensionReview, ExtensionRunAction,
-    ExtensionRunOutcome, ExtensionState, ItemProblem, KindView, McpServerView, Permission, Risk,
-    RiskLevel, SourceKind,
+    ExtensionRunOutcome, ExtensionSettings, ExtensionState, ItemProblem, KindView, McpServerView,
+    Permission, Risk, RiskLevel, SourceKind,
 };
 
 use massorca_protocol::methods::extension_points::ExtensionPointsList;
@@ -184,6 +184,11 @@ pub fn points_lines(points: &ExtensionPointsList) -> Vec<String> {
             ("views", &owner.views),
             ("themes", &owner.themes),
             ("status rules", &owner.status_rules),
+            ("mcp servers", &owner.mcp_servers),
+            ("agent hooks", &owner.agent_hooks),
+            ("instructions", &owner.instructions),
+            ("output styles", &owner.output_styles),
+            ("subagents", &owner.subagents),
         ] {
             if !keys.is_empty() {
                 lines.push(format!("  {point}: {}", keys.join(", ")));
@@ -200,6 +205,41 @@ pub fn points_lines(points: &ExtensionPointsList) -> Vec<String> {
         lines.push("no extension registered on the points".to_owned());
     }
     lines
+}
+
+/// Formats an installed extension's declared settings and current values.
+pub fn settings_lines(settings: &ExtensionSettings) -> Vec<String> {
+    if settings.settings.is_empty() {
+        return vec![format!("{} declares no settings", settings.id)];
+    }
+    settings
+        .settings
+        .iter()
+        .map(|item| {
+            let default_note = if item.is_default { ", default" } else { "" };
+            let choices = item
+                .choices
+                .as_ref()
+                .map(|list| format!(" [choices: {}]", list.join(", ")))
+                .unwrap_or_default();
+            format!(
+                "{} = {} ({}{}){}",
+                item.key,
+                render_setting_value(&item.value),
+                item.value_type,
+                default_note,
+                choices
+            )
+        })
+        .collect()
+}
+
+/// Renders one JSON setting value for terminal display: strings bare, other JSON values serialized.
+pub fn render_setting_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
 }
 
 pub fn run_lines(log: &ExtensionLog, none: &str) -> Vec<String> {
@@ -501,6 +541,11 @@ mod tests {
                 owner: "ext:acme.all".to_owned(),
                 skills: vec!["acme.all/review".to_owned()],
                 status_rules: vec!["acme.all/waiting".to_owned()],
+                mcp_servers: vec!["acme.all/fs".to_owned()],
+                agent_hooks: vec!["acme.all/guard".to_owned()],
+                instructions: vec!["acme.all/style".to_owned()],
+                output_styles: vec!["acme.all/terse".to_owned()],
+                subagents: vec!["acme.all/reviewer".to_owned()],
                 ..ExtensionPointOwner::default()
             }],
             problems: vec![ExtensionPointProblem {
@@ -515,6 +560,11 @@ mod tests {
                 "ext:acme.all",
                 "  skills: acme.all/review",
                 "  status rules: acme.all/waiting",
+                "  mcp servers: acme.all/fs",
+                "  agent hooks: acme.all/guard",
+                "  instructions: acme.all/style",
+                "  output styles: acme.all/terse",
+                "  subagents: acme.all/reviewer",
                 "acme.bad: nothing registered (extension.tampered): the files of acme.bad cannot be trusted",
             ]
         );
