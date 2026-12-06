@@ -17,7 +17,9 @@ pub use state::{
     RowRef, VariantOption,
 };
 
+use std::cell::Cell;
 use std::fmt;
+use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
@@ -149,6 +151,11 @@ pub struct ModelPicker {
     effort_move: Option<EffortMove>,
     /// When the top level was first shown with the popover open; the top effects fade in from it.
     top_since: Option<Instant>,
+    /// Vsync-paced `f64` clock for the top-level shimmer and particles.
+    effect_clock: reasoning_slider::effects::AnimationClock,
+    /// Set by `on_next_frame` right before the animation notification fires, so extra non-animation
+    /// renders do not advance `effect_clock`.
+    animation_frame_ready: Rc<Cell<bool>>,
     trigger_bounds: TriggerBounds,
     /// The content the popover opens within, tracked by its owner; the window when none.
     area: Option<TriggerBounds>,
@@ -209,6 +216,8 @@ impl ModelPicker {
             slider_track: TriggerBounds::default(),
             effort_move: None,
             top_since: None,
+            effect_clock: reasoning_slider::effects::AnimationClock::default(),
+            animation_frame_ready: Rc::new(Cell::new(false)),
             frame_intervals: frame_interval::FrameIntervals::from_env(),
             trigger_bounds: TriggerBounds::default(),
             area: None,
@@ -427,6 +436,7 @@ impl Render for ModelPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
         let animated = self.frame_intervals.in_animation_frame();
+        let animation_frame = self.animation_frame_ready.replace(false);
         let theme = *cx.theme();
         let p = theme.palette;
         let none = self.state.no_agents_installed();
@@ -461,10 +471,20 @@ impl Render for ModelPicker {
         let effect =
             reasoning_slider::effects::effect_frames(open, self.top_level_shown(), reduced)
                 || (open && moving);
+        let elapsed = if top_shown {
+            self.effect_clock
+                .advance(window.refresh_interval(cx), reduced, animation_frame)
+        } else {
+            self.effect_clock.reset();
+            0.0
+        };
         if effect {
+            let ready = self.animation_frame_ready.clone();
+            window.on_next_frame(move |_, _| ready.set(true));
             reasoning_slider::effects::request_frame(window);
             self.frame_intervals.request_frame_start(window);
         } else {
+            self.animation_frame_ready.set(false);
             self.frame_intervals.reset();
         }
         let aria = match &effort {
@@ -560,7 +580,7 @@ impl Render for ModelPicker {
         };
         let anchor = self.trigger_bounds.track(slot).child(chip);
         let host = div().relative().flex().child(anchor);
-        let overlay = open.then(|| self.overlay(window, cx));
+        let overlay = open.then(|| self.overlay(elapsed, window, cx));
         let host = host.when_some(overlay, |host, overlay| host.child(overlay));
         if effect {
             self.finish_frame(render_started, animated, cx);
@@ -585,8 +605,13 @@ impl ModelPicker {
 
     /// The popover, placed by `popover_place` from the trigger and its area. It is deferred so it paints over the
     /// composer and the transcript.
-    fn overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let panel = self.panel(cx);
+    fn overlay(
+        &mut self,
+        elapsed: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let panel = self.panel(elapsed, cx);
         let layer = match self.trigger_bounds.get() {
             Some(trigger) => {
                 let window_bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
@@ -643,7 +668,7 @@ impl ModelPicker {
         }
     }
 
-    fn panel(&self, cx: &mut Context<Self>) -> Div {
+    fn panel(&self, elapsed: f64, cx: &mut Context<Self>) -> Div {
         let theme = *cx.theme();
         let p = theme.palette;
         let none = self.state.no_agents_installed();
@@ -656,7 +681,7 @@ impl ModelPicker {
                 .min_h_0()
                 .child(self.rail(cx))
                 .child(self.model_column(cx))
-                .child(self.reasoning_column(cx))
+                .child(self.reasoning_column(elapsed, cx))
         };
         let footer = (!none && self.state.fast_offered()).then(|| self.footer(cx));
         let trigger = self.trigger_bounds.clone();
