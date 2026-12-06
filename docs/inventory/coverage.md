@@ -6,8 +6,8 @@ Status: measured 2026-12-06 on commit `3e57b4fb6` (`origin/main`), against the 5
 
 | | Features | Done % | Done or in review % | Weighted % | Done incl. built replacements % |
 |---|---|---|---|---|---|
-| Whole inventory | 545 | 28.6% | 28.6% | 42.6% | 31.4% |
-| [First version](first-version.md) | 192 | 68.6% | 68.6% | 82.3% | 70.8% |
+| Whole inventory | 545 | 28.8% | 28.8% | 42.7% | 31.6% |
+| [First version](first-version.md) | 192 | 69.2% | 69.2% | 82.6% | 71.4% |
 
 Percentages exclude features marked `changed` or `dropped` from the denominator. **Weighted %** counts `done` as 1 and `partial` as 0.5. **Done or in review %** adds features held only in an open pull request. **Done incl. built replacements %** also counts as done the `changed` features whose replacement design is built on `main` (20 overall, 13 in the first version; detected from the row note, which says "built" and not "not built" or "in review").
 
@@ -20,19 +20,22 @@ The previous measurement was taken on commit `edd39f7f4`. Same method, same revi
 
 | Scope | Done % (edd39f7f4) | Done % (3e57b4fb6) | Done or in review % (edd39f7f4) | Done or in review % (3e57b4fb6) | Weighted % (edd39f7f4) | Weighted % (3e57b4fb6) |
 |---|---|---|---|---|---|---|
-| Whole inventory | 26.4% | 28.6% | 26.4% | 28.6% | 41.5% | 42.6% |
-| First version | 61.8% | 68.6% | 61.8% | 68.6% | 78.9% | 82.3% |
+| Whole inventory | 25.5% | 28.8% | 25.5% | 28.8% | 40.7% | 42.7% |
+| First version | 60.1% | 69.2% | 60.1% | 69.2% | 77.2% | 82.6% |
 | M1 | 70.0% | 84.7% | 70.0% | 84.7% | 85.0% | 92.4% |
 | M2 | 85.7% | 85.7% | 85.7% | 85.7% | 92.9% | 92.9% |
-| M3 | 60.6% | 63.6% | 60.6% | 63.6% | 79.5% | 81.1% |
-| M4 | 26.9% | 30.8% | 26.9% | 30.8% | 51.9% | 53.8% |
-| M6 | 7.4% | 7.4% | 7.4% | 7.4% | 21.6% | 21.6% |
+| M3 | 57.6% | 65.2% | 57.6% | 65.2% | 76.5% | 81.8% |
+| M4 | 23.1% | 30.8% | 23.1% | 30.8% | 48.1% | 53.8% |
+| M6 | 7.1% | 7.4% | 7.1% | 7.4% | 21.2% | 21.6% |
 
-12 features changed status:
+20 features changed status:
 
 | From | To | Features | IDs |
 |---|---|---|---|
-| partial | done | 11 | WS-09, WS-21, WS-29, WS-40, TERM-02, TERM-21, GIT-01, SCM-01, AG-14, AG-23, CLI-10 |
+| partial | done | 14 | WS-09, WS-21, WS-29, WS-40, TERM-02, TERM-21, GIT-01, SCM-01, AG-14, AG-23, HIST-02, REM-16, AUTO-03, CLI-10 |
+| not started | done | 2 | SCM-08, HIST-03 |
+| not started | partial | 2 | AG-37, SET-18 |
+| not started | changed | 1 | HIST-12 |
 | partial | changed | 1 | TERM-16 |
 
 ## Statuses
@@ -50,8 +53,8 @@ The previous measurement was taken on commit `edd39f7f4`. Same method, same revi
 
 | Scope | Features | Done | Partial | In review | Not started | Changed | Dropped | Done % | Done or in review % | Weighted % |
 |---|---|---|---|---|---|---|---|---|---|---|
-| Whole inventory | 545 | 142 | 139 | 0 | 215 | 40 | 9 | 28.6% | 28.6% | 42.6% |
-| First version | 192 | 118 | 47 | 0 | 7 | 18 | 2 | 68.6% | 68.6% | 82.3% |
+| Whole inventory | 545 | 143 | 138 | 0 | 215 | 40 | 9 | 28.8% | 28.8% | 42.7% |
+| First version | 192 | 119 | 46 | 0 | 7 | 18 | 2 | 69.2% | 69.2% | 82.6% |
 
 ### Per inventory area
 
@@ -67,7 +70,7 @@ The previous measurement was taken on commit `edd39f7f4`. Same method, same revi
 | [Session history](session-history.md) (HIST) | 18 | 3 | 7 | 0 | 7 | 1 | 0 | 17.6% | 17.6% | 38.2% |
 | [SSH and remote hosts](remote-hosts.md) (REM) | 27 | 12 | 6 | 0 | 3 | 4 | 2 | 57.1% | 57.1% | 71.4% |
 | [Headless server and pairing](server-and-pairing.md) (SRV) | 22 | 13 | 0 | 0 | 4 | 4 | 1 | 76.5% | 76.5% | 76.5% |
-| [Automations, bot teams and orchestration](automations.md) (AUTO) | 37 | 12 | 14 | 0 | 9 | 1 | 1 | 34.3% | 34.3% | 54.3% |
+| [Automations, bot teams and orchestration](automations.md) (AUTO) | 37 | 13 | 13 | 0 | 9 | 1 | 1 | 37.1% | 37.1% | 55.7% |
 | [Browser pane and devices](browser-and-devices.md) (BRW) | 30 | 0 | 3 | 0 | 27 | 0 | 0 | 0.0% | 0.0% | 5.0% |
 | [Skills, plugins and marketplace](skills-and-plugins.md) (SKL) | 45 | 4 | 18 | 0 | 15 | 8 | 0 | 10.8% | 10.8% | 35.1% |
 | [Command-line interface](cli.md) (CLI) | 37 | 10 | 11 | 0 | 15 | 1 | 0 | 27.8% | 27.8% | 43.1% |
@@ -85,7 +88,7 @@ Milestones as defined in `docs/WORKING-RULES.md`. M1 to M5 hold first-version fe
 |---|---|---|---|---|---|---|---|---|---|---|
 | M1 Core and CLI: workspaces, terminals, git | 66 | 50 | 9 | 0 | 0 | 7 | 0 | 84.7% | 84.7% | 92.4% |
 | M2 Headless server driven by the CLI | 25 | 18 | 3 | 0 | 0 | 4 | 0 | 85.7% | 85.7% | 92.9% |
-| M3 Agents, status, delegation, credentials | 75 | 42 | 23 | 0 | 1 | 7 | 2 | 63.6% | 63.6% | 81.1% |
+| M3 Agents, status, delegation, credentials | 75 | 43 | 22 | 0 | 1 | 7 | 2 | 65.2% | 65.2% | 81.8% |
 | M4 Desktop app, first-version scope | 26 | 8 | 12 | 0 | 6 | 0 | 0 | 30.8% | 30.8% | 53.8% |
 | M5 Android app | 0 | - | - | - | - | - | - | - | - | - |
 | M6 Extensions and the rest of the inventory | 353 | 24 | 92 | 0 | 208 | 22 | 7 | 7.4% | 7.4% | 21.6% |
@@ -399,7 +402,7 @@ Limits: nothing was run; statuses come from reading code. The milestone mapping 
 | SRV-22 | Push registration for paired phones | later | M6 | not started | none | No push registration. |
 | AUTO-01 | Scheduled automation definitions | first version | M3 | done | crates/protocol/src/methods/automations.rs; crates/server/src/features/automations/mod.rs; crates/desktop/src/shell/automations/mod.rs | Definitions are created, edited, enabled, disabled and removed from the app and the CLI on the service (0123). RRULE is deferred and is not in the row text |
 | AUTO-02 | Destinations and workspace modes | first version | M3 | done | crates/cli/src/automations/options.rs (--workspace, --new-worktree); crates/server/src/features/automations/destination.rs | Each run goes to one existing workspace or a fresh worktree (0127). Refusals are fixed sentences with codes and are recorded as skipped rows |
-| AUTO-03 | Schedule engine, missed runs and retention | first version | M3 | partial | docs/decisions/0125-automation-runs.md (D1); crates/core-schedule/src/claim.rs; crates/server/src/features/automations/timer.rs | Built: 60 s claim, no backlog, skipped_missed rows, grace, 100-run retention; the service keeps schedules running. Missing: desktop pause when the app closes (0125 D1 drops it; owner to confirm) |
+| AUTO-03 | Schedule engine, missed runs and retention | first version | M3 | done | docs/decisions/0125-automation-runs.md (D1); crates/core-schedule/src/claim.rs; crates/server/src/features/automations/timer.rs | Built: 60 s claim, no backlog, skipped_missed rows, grace, 100-run retention; the service keeps schedules running. Desktop pause clause dropped by owner decision 2026-12-06, as 0125 D1 states. |
 | AUTO-04 | Run now and run history | first version | M3 | done | crates/protocol/src/methods/automations.rs (automation.run_now, runs); crates/cli/src/automations/mod.rs; crates/server/src/features/automations/run_calls.rs | Run now and paged run history with run numbers and reasons, on the service (0125 D7, D18) |
 | AUTO-05 | Precheck gate | later | M6 | not started | none | No precheck gate on main or in an open PR |
 | AUTO-06 | Agent launch for runs, extra arguments and session reuse | first version | M3 | done | crates/server/src/features/automations/launch.rs; crates/server/src/features/automations/launch_options.rs; crates/cli/src/automations/options.rs | Runs start the saved agent with its saved prompt; extra arguments only for allowed kinds and flags; session reuse for existing-workspace automations (0125 D8) |
