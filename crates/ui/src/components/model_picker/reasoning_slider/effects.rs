@@ -85,6 +85,13 @@ pub fn particles() -> Vec<Particle> {
         .collect()
 }
 
+/// Cached particle table so `paint_top` does not re-run the generator on every frame.
+static PARTICLES: OnceLock<Vec<Particle>> = OnceLock::new();
+
+fn cached_particles() -> &'static [Particle] {
+    PARTICLES.get_or_init(particles).as_slice()
+}
+
 /// The lane a particle travels: the track plus `PARTICLE_PAD` past each end, so it wraps only once it is
 /// wholly out of view.
 fn lane_length(height: f32) -> f64 {
@@ -118,10 +125,18 @@ fn lap_unit(index: u32, lap: u64) -> f32 {
     (mixed >> 40) as f32 / (1u64 << 24) as f32
 }
 
-/// The particle's opacity: it twinkles between 35 and 100 percent.
+/// The particle's opacity: it twinkles between 35 and 100 percent. Reduces `elapsed` modulo one
+/// twinkle cycle in `f64` so phase precision never degrades over long process uptimes.
 pub fn particle_alpha(particle: &Particle, elapsed: f64) -> f32 {
-    let wave = (f64::from(particle.twinkle) * elapsed + f64::from(particle.phase)).sin();
-    (0.35 + 0.65 * (0.5 + 0.5 * wave)) as f32
+    let twinkle = f64::from(particle.twinkle);
+    let angle = if twinkle > 0.0 {
+        let cycle = std::f64::consts::TAU / twinkle;
+        (elapsed.rem_euclid(cycle) * twinkle + f64::from(particle.phase))
+            .rem_euclid(std::f64::consts::TAU)
+    } else {
+        f64::from(particle.phase)
+    };
+    (0.35 + 0.65 * (0.5 + 0.5 * angle.sin())) as f32
 }
 
 /// The shimmer's period, `duration.slider-shimmer`, in seconds.
@@ -134,6 +149,7 @@ pub fn shimmer_period() -> f64 {
 /// exact at any process age.
 pub fn shimmer_offset(elapsed: f64, fill: f32) -> f32 {
     let progress = (elapsed / shimmer_period()).rem_euclid(1.0);
+    let progress = if progress >= 1.0 { 0.0 } else { progress };
     (progress * (f64::from(fill) + f64::from(SHIMMER_BAND)) - f64::from(SHIMMER_BAND)) as f32
 }
 
@@ -225,16 +241,117 @@ pub fn scale_clock(seconds: f64, speed: f64) -> f64 {
     seconds * speed
 }
 
-/// Seconds since the effects first read the clock, as f64 so the phases stay exact at any process age,
-/// scaled by the diagnostic factor. Reduced motion reads it as 0, so the top level holds the same frame.
-pub fn clock_seconds(reduced: bool) -> f64 {
-    if reduced {
-        return 0.0;
+/// Unscaled wall-clock seconds in `f64` since the effects first read the clock.
+fn wall_clock_seconds() -> f64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+/// A gap longer than this is a pause (e.g. popover closed or system suspend), so the animation clock
+/// re-anchors instead of stepping in vsync ticks.
+const CLOCK_PAUSE_SECS: f64 = 0.25;
+
+/// Minimum lag behind wall-clock time (as a fraction of one display refresh interval) before snapping
+/// an animation frame to whole vsync ticks. Stays below real `WM_PAINT` wake jitter (~0.63x..1.30x)
+/// while letting faster sources (e.g. 120 Hz `DwmFlush` on a 60 Hz secondary display or rapid test
+/// frames) track wall time without overshooting into full-tick jumps.
+const CLOCK_SNAP_MIN_FRACTION: f64 = 0.60;
+
+/// Proportional gain pulling the vsync-paced clock back toward wall-clock time without amplifying
+/// single-frame `WM_PAINT` wake jitter.
+const CLOCK_PHASE_GAIN: f64 = 0.08;
+
+/// Maximum per-frame phase correction as a fraction of one display refresh interval.
+const CLOCK_PHASE_CLAMP: f64 = 0.04;
+
+/// Vsync-paced animation clock in `f64` seconds. Filters `WM_PAINT` wake jitter around the display
+/// refresh interval so frames presented at uniform vblanks advance by uniform steps, ignores
+/// mid-vblank non-animation renders so hover/input never speeds up the loop, and applies
+/// `MASSORCA_DEBUG_EFFECT_SPEED` only after pacing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AnimationClock {
+    last_real: Option<f64>,
+    paced: f64,
+}
+
+impl AnimationClock {
+    /// Forgets the previous sample, e.g. when the popover closes or leaves the top level.
+    pub fn reset(&mut self) {
+        self.last_real = None;
     }
-    scale_clock(
-        EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64(),
-        effect_speed(),
-    )
+
+    /// Advances the unscaled clock using wall-clock timestamp `now_secs` (`f64` seconds), display
+    /// refresh interval `refresh_secs` (when known), and whether this render was triggered by an
+    /// animation frame callback. Under `reduced` motion, returns `0.0` and resets.
+    pub fn advance_at(
+        &mut self,
+        now_secs: f64,
+        refresh_secs: Option<f64>,
+        reduced: bool,
+        animation_frame: bool,
+    ) -> f64 {
+        if reduced {
+            self.last_real = None;
+            self.paced = 0.0;
+            return 0.0;
+        }
+        let Some(prev_real) = self.last_real else {
+            self.last_real = Some(now_secs);
+            self.paced = now_secs;
+            return self.paced;
+        };
+        let raw_dt = (now_secs - prev_real).max(0.0);
+        if raw_dt > CLOCK_PAUSE_SECS {
+            self.last_real = Some(now_secs);
+            self.paced = self.paced.max(now_secs);
+            return self.paced;
+        }
+        if !animation_frame {
+            return self.paced;
+        }
+        self.last_real = Some(now_secs);
+
+        let Some(period) = refresh_secs.filter(|p| *p > 0.0 && p.is_finite()) else {
+            self.paced = self.paced.max(now_secs);
+            return self.paced;
+        };
+
+        let behind = now_secs - self.paced;
+        if behind < CLOCK_SNAP_MIN_FRACTION * period {
+            if behind > 0.0 {
+                self.paced += behind;
+            }
+        } else {
+            let ticks = (behind / period).round().max(1.0);
+            let nominal = ticks * period;
+            let residual = behind - nominal;
+            let limit = CLOCK_PHASE_CLAMP * period;
+            let correction = (residual * CLOCK_PHASE_GAIN).clamp(-limit, limit);
+            self.paced += (nominal + correction).max(0.0);
+        }
+        self.paced
+    }
+
+    /// Reads the process clock, paces it against the window's refresh interval, and applies the
+    /// diagnostic speed factor.
+    pub fn advance(
+        &mut self,
+        refresh: Option<std::time::Duration>,
+        reduced: bool,
+        animation_frame: bool,
+    ) -> f64 {
+        if reduced {
+            self.last_real = None;
+            self.paced = 0.0;
+            return 0.0;
+        }
+        let paced = self.advance_at(
+            wall_clock_seconds(),
+            refresh.map(|d| d.as_secs_f64()),
+            false,
+            animation_frame,
+        );
+        scale_clock(paced, effect_speed())
+    }
 }
 
 /// Asks the window for the next frame. The picker re-renders then, and the top effects advance.
@@ -410,22 +527,21 @@ pub struct Mark {
     pub alpha: f32,
 }
 
-/// The device-pixel marks of a disc of radius `radius` centred at `centre` px, with `alpha`, clipped to the
-/// rounded outline. Each device pixel carries its coverage of the disc and of the outline, so the disc's
-/// sub-pixel place survives the rounding.
-pub fn disc_marks(
+/// Appends the device-pixel marks of a disc of radius `radius` centred at `(x, y)` px, with `alpha`,
+/// clipped to the rounded outline.
+fn push_disc_marks(
+    marks: &mut Vec<Mark>,
     pill: Pill,
     (x, y): (f32, f32),
     radius: f32,
     alpha: f32,
     scale: f32,
-) -> Vec<Mark> {
+) {
     let (cx, cy, r) = (x * scale, y * scale, radius * scale);
     let x0 = (cx - r - 1.0).floor() as i32;
     let x1 = (cx + r + 1.0).ceil() as i32;
     let y0 = (cy - r - 1.0).floor() as i32;
     let y1 = (cy + r + 1.0).ceil() as i32;
-    let mut marks = Vec::new();
     for py in y0..y1 {
         for px in x0..x1 {
             let (sx, sy) = (px as f32 + 0.5, py as f32 + 0.5);
@@ -443,25 +559,46 @@ pub fn disc_marks(
             }
         }
     }
+}
+
+/// The device-pixel marks of a disc of radius `radius` centred at `centre` px, with `alpha`, clipped to the
+/// rounded outline. Each device pixel carries its coverage of the disc and of the outline, so the disc's
+/// sub-pixel place survives the rounding.
+#[cfg(test)]
+pub fn disc_marks(
+    pill: Pill,
+    (x, y): (f32, f32),
+    radius: f32,
+    alpha: f32,
+    scale: f32,
+) -> Vec<Mark> {
+    let mut marks = Vec::new();
+    push_disc_marks(&mut marks, pill, (x, y), radius, alpha, scale);
     marks
 }
 
-/// One particle's marks at `elapsed`, or none while it is wholly out of view.
-pub fn particle_marks(pill: Pill, particle: &Particle, elapsed: f64, scale: f32) -> Vec<Mark> {
+/// Appends one particle's marks at `elapsed`, or nothing while it is wholly out of view.
+fn push_particle_marks(
+    marks: &mut Vec<Mark>,
+    pill: Pill,
+    particle: &Particle,
+    elapsed: f64,
+    scale: f32,
+) {
     let (x, y) = particle_centre(pill, particle, elapsed);
     if y + particle.radius <= 0.0 || y - particle.radius >= pill.height {
-        return Vec::new();
+        return;
     }
     let alpha = particle_alpha(particle, elapsed);
-    disc_marks(pill, (x, y), particle.radius, alpha, scale)
+    push_disc_marks(marks, pill, (x, y), particle.radius, alpha, scale);
 }
 
-/// Every particle's marks at `elapsed`.
-pub fn all_particle_marks(pill: Pill, elapsed: f64, scale: f32) -> Vec<Mark> {
-    particles()
-        .iter()
-        .flat_map(|particle| particle_marks(pill, particle, elapsed, scale))
-        .collect()
+/// One particle's marks at `elapsed`, or none while it is wholly out of view.
+#[cfg(test)]
+pub fn particle_marks(pill: Pill, particle: &Particle, elapsed: f64, scale: f32) -> Vec<Mark> {
+    let mut marks = Vec::new();
+    push_particle_marks(&mut marks, pill, particle, elapsed, scale);
+    marks
 }
 
 /// A mark's bounds in px from the track's origin.
@@ -582,7 +719,10 @@ pub fn paint_top(
 /// The band's marks followed by the particles', in the order they paint.
 fn top_marks(pill: Pill, elapsed: f64, reduced: bool, scale: f32) -> Vec<Mark> {
     let mut marks = shimmer_marks(pill, elapsed, reduced, scale);
-    marks.extend(all_particle_marks(pill, elapsed, scale));
+    marks.reserve(PARTICLE_COUNT * 16);
+    for particle in cached_particles() {
+        push_particle_marks(&mut marks, pill, particle, elapsed, scale);
+    }
     marks
 }
 
@@ -1052,5 +1192,316 @@ mod tests {
     fn a_paint_keeps_no_record_unless_the_diagnostic_records() {
         PaintKey::new(false).finish(1.0);
         assert_eq!(take_frame_record(), None);
+    }
+
+    #[test]
+    fn animation_clock_bounds_frame_steps_under_60_fps_wake_jitter() {
+        let period = 1.0_f64 / 60.0;
+        let fill = 196.0_f32;
+        let travel = fill + SHIMMER_BAND;
+        let nominal_shimmer_step = (f64::from(travel) / shimmer_period() * period) as f32;
+        let mut clock = AnimationClock::default();
+
+        // Measured active-window WM_PAINT wake jitter (10.5..21.6 ms around 16.67 ms),
+        // including starting on a late wake (6.0 ms) followed by an early wake (0.0 ms).
+        let jitter_ms = [6.0, 0.0, 4.8, 0.2, 5.1, 0.4, 3.6, 0.1, 4.9, 1.2, 0.3];
+        let mut times = Vec::with_capacity(240);
+        for frame in 0..240usize {
+            let wall = frame as f64 * period + jitter_ms[frame % jitter_ms.len()] / 1000.0;
+            times.push(clock.advance_at(wall, Some(period), false, true));
+        }
+
+        let mut min_dt = f64::INFINITY;
+        let mut max_dt = 0.0_f64;
+        for pair in times.windows(2) {
+            let dt = pair[1] - pair[0];
+            assert!(dt > 0.0, "clock must advance strictly monotonically: {dt}");
+            min_dt = min_dt.min(dt);
+            max_dt = max_dt.max(dt);
+        }
+        assert!(
+            min_dt >= period * (1.0 - CLOCK_PHASE_CLAMP - 1e-6)
+                && max_dt <= period * (1.0 + CLOCK_PHASE_CLAMP + 1e-6),
+            "paced step [{:.3}, {:.3}] ms escaped the +/-4% band around {:.3} ms",
+            min_dt * 1000.0,
+            max_dt * 1000.0,
+            period * 1000.0
+        );
+
+        // Shimmer step per frame stays tightly bounded around the nominal 60 fps step.
+        for pair in times.windows(2) {
+            let mut step = shimmer_offset(pair[1], fill) - shimmer_offset(pair[0], fill);
+            if step < -travel / 2.0 {
+                step += travel;
+            }
+            assert!(
+                step > 0.0
+                    && step >= nominal_shimmer_step * 0.95
+                    && step <= nominal_shimmer_step * 1.05,
+                "shimmer step {step:.4} px drifted from nominal {nominal_shimmer_step:.4} px"
+            );
+        }
+
+        // Every particle's displacement per frame stays tightly bounded and positive.
+        let lane = lane_length(fill) as f32;
+        for particle in particles() {
+            let nominal = particle.rise * period as f32;
+            for pair in times.windows(2) {
+                let (_, up0) = particle_lap(&particle, fill, pair[0]);
+                let (_, up1) = particle_lap(&particle, fill, pair[1]);
+                let mut step = (up1 - up0) as f32;
+                if step < -lane / 2.0 {
+                    step += lane;
+                }
+                assert!(
+                    step > 0.0 && step >= nominal * 0.95 && step <= nominal * 1.05,
+                    "particle step {step:.5} px drifted from nominal {nominal:.5} px"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shimmer_and_particles_are_strictly_monotonic_within_each_cycle_at_60_fps() {
+        let period = 1.0_f64 / 60.0;
+        let fill = 196.0_f32;
+        let shimmer_secs = shimmer_period();
+
+        // One full shimmer cycle (96 frames at 60 fps = 1.6 s), strictly increasing within [0, 1.6).
+        let mut prev = shimmer_offset(0.0, fill);
+        for frame in 1..96usize {
+            let t = frame as f64 * period;
+            assert!(t < shimmer_secs);
+            let cur = shimmer_offset(t, fill);
+            assert!(
+                cur > prev,
+                "shimmer did not advance monotonically at frame {frame}: {prev} -> {cur}"
+            );
+            prev = cur;
+        }
+
+        // Every particle advances strictly monotonically within its own wrap lap at 60 fps.
+        let lane = lane_length(fill);
+        for particle in particles() {
+            let wrap_secs = lane / f64::from(particle.rise);
+            let first_wrap = f64::from(1.0 - particle.start) * wrap_secs;
+            let t0 = first_wrap + 1e-3;
+            let frames_in_cycle = ((wrap_secs - 2e-3) / period).floor() as usize;
+            let (lap0, mut prev_up) = particle_lap(&particle, fill, t0);
+            for frame in 1..frames_in_cycle {
+                let (lap, up) = particle_lap(&particle, fill, t0 + frame as f64 * period);
+                assert_eq!(lap, lap0, "unexpected wrap mid-cycle at frame {frame}");
+                assert!(
+                    up > prev_up,
+                    "particle (rise={}) stalled or reversed at frame {frame}: {prev_up} -> {up}",
+                    particle.rise
+                );
+                prev_up = up;
+            }
+        }
+    }
+
+    #[test]
+    fn paced_phase_precision_is_independent_of_process_age_at_1_hour_and_24_hours() {
+        let period = 1.0_f64 / 60.0;
+        let fill = 196.0_f32;
+        let travel = fill + SHIMMER_BAND;
+        let lane = lane_length(fill) as f32;
+        let ps = particles();
+
+        // 3600 s = 2250 * 1.6 s and 86400 s = 54000 * 1.6 s (exact multiples of shimmer period).
+        for (label, age) in [("1h", 3_600.0_f64), ("24h", 86_400.0_f64)] {
+            let mut clock_fresh = AnimationClock::default();
+            let mut clock_aged = AnimationClock::default();
+
+            let mut prev_aged = 0.0_f64;
+            for frame in 0..120usize {
+                let dt = frame as f64 * period;
+                let t_fresh = clock_fresh.advance_at(dt, Some(period), false, true);
+                let t_aged = clock_aged.advance_at(age + dt, Some(period), false, true);
+
+                let sh_fresh = shimmer_offset(t_fresh, fill);
+                let sh_aged = shimmer_offset(t_aged, fill);
+                let raw_diff = (sh_aged - sh_fresh).abs();
+                let cyclic_diff = raw_diff.min((travel - raw_diff).abs());
+                assert!(
+                    cyclic_diff < 1e-4,
+                    "{label} frame {frame}: shimmer phase drifted ({sh_aged} vs {sh_fresh}, cyclic diff {cyclic_diff})"
+                );
+
+                if frame > 0 {
+                    let mut sh_step = sh_aged - shimmer_offset(prev_aged, fill);
+                    if sh_step < -travel / 2.0 {
+                        sh_step += travel;
+                    }
+                    let expected_sh = (f64::from(travel) / shimmer_period() * period) as f32;
+                    assert!(
+                        (sh_step - expected_sh).abs() < 1e-3,
+                        "{label} frame {frame}: shimmer step {sh_step} != {expected_sh}"
+                    );
+                }
+                prev_aged = t_aged;
+            }
+
+            for particle in &ps {
+                let expected = particle.rise * period as f32;
+                let (_, mut prev_up) = particle_lap(particle, fill, age);
+                let mut prev_alpha = particle_alpha(particle, age);
+                let max_alpha_step = 0.65 * 0.5 * particle.twinkle * period as f32 + 1e-4;
+                for frame in 1..=60usize {
+                    let t = age + frame as f64 * period;
+                    let (_, up) = particle_lap(particle, fill, t);
+                    let mut step = (up - prev_up) as f32;
+                    if step < -lane / 2.0 {
+                        step += lane;
+                    }
+                    assert!(
+                        (step - expected).abs() < 1e-4,
+                        "{label} particle rise={} frame {frame}: step {step} != {expected}",
+                        particle.rise
+                    );
+                    let alpha = particle_alpha(particle, t);
+                    assert!(
+                        (0.35 - 1e-5..=1.0 + 1e-5).contains(&alpha),
+                        "{label} twinkle alpha out of range: {alpha}"
+                    );
+                    assert!(
+                        (alpha - prev_alpha).abs() <= max_alpha_step,
+                        "{label} twinkle jumped by {} > {max_alpha_step}",
+                        (alpha - prev_alpha).abs()
+                    );
+                    prev_up = up;
+                    prev_alpha = alpha;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn animation_clock_ignores_extra_non_animation_renders_without_speedup() {
+        let period = 1.0_f64 / 60.0;
+        let mut clock = AnimationClock::default();
+
+        // Anchor on initial render at t = 0.
+        let t0 = clock.advance_at(0.0, Some(period), false, false);
+        assert_eq!(t0, 0.0);
+
+        // Interleave extra non-animation renders (e.g. hover/typing every ~9 ms) with 60 Hz vblanks
+        // for 1 full second. The clock must neither jump mid-vblank nor run ahead of wall time.
+        let mut last_t = t0;
+        for frame in 1..=60usize {
+            let vblank = frame as f64 * period;
+            let mid_hover = vblank - 0.0075;
+            let hover_t = clock.advance_at(mid_hover, Some(period), false, false);
+            assert_eq!(
+                hover_t, last_t,
+                "mid-vblank non-animation render at frame {frame} must not advance or jump the clock"
+            );
+            let frame_t = clock.advance_at(vblank, Some(period), false, true);
+            let dt = frame_t - last_t;
+            assert!(
+                (dt - period).abs() < 1e-4,
+                "vblank {frame} advanced by {:.3} ms instead of {:.3} ms",
+                dt * 1000.0,
+                period * 1000.0
+            );
+            last_t = frame_t;
+        }
+        assert!(
+            (last_t - 1.0).abs() < 1e-3,
+            "1 s of wall time with interleaved hover renders drifted to {last_t:.4} s"
+        );
+    }
+
+    #[test]
+    fn animation_clock_does_not_run_away_under_dual_monitor_rate_mismatch_or_refresh_switch() {
+        let period_60 = 1.0_f64 / 60.0;
+        let period_120 = 1.0_f64 / 120.0;
+        let mut clock = AnimationClock::default();
+
+        // 120 Hz primary DwmFlush (~8.33 ms with jitter) driving a window whose display reports 60 Hz.
+        let jitter_ms = [0.0, 1.1, -0.7, 0.9, -0.5, 0.4];
+        let mut t = clock.advance_at(0.0, Some(period_60), false, true);
+        for frame in 1..=120usize {
+            let wall = frame as f64 * period_120 + jitter_ms[frame % jitter_ms.len()] / 1000.0;
+            let next = clock.advance_at(wall, Some(period_60), false, true);
+            assert!(next >= t, "clock must stay monotonic under rate mismatch");
+            t = next;
+        }
+        assert!(
+            (t - 1.0).abs() < 0.02,
+            "120 Hz DwmFlush on 60 Hz display drifted to {t:.4} s after 1.0 s of wall time"
+        );
+
+        // Hot-switch refresh interval from 60 Hz -> 120 Hz -> 60 Hz while open.
+        let mut switch_clock = AnimationClock::default();
+        let mut prev = switch_clock.advance_at(0.0, Some(period_60), false, true);
+        let mut wall = 0.0_f64;
+        for _ in 0..30 {
+            wall += period_60;
+            let cur = switch_clock.advance_at(wall, Some(period_60), false, true);
+            assert!((cur - prev - period_60).abs() < 1e-3);
+            prev = cur;
+        }
+        for _ in 0..60 {
+            wall += period_120;
+            let cur = switch_clock.advance_at(wall, Some(period_120), false, true);
+            assert!(
+                (cur - prev - period_120).abs() < 1e-3,
+                "60->120 Hz switch jumped: {:.3} ms",
+                (cur - prev) * 1000.0
+            );
+            prev = cur;
+        }
+        for _ in 0..30 {
+            wall += period_60;
+            let cur = switch_clock.advance_at(wall, Some(period_60), false, true);
+            assert!(
+                (cur - prev - period_60).abs() < 1e-3,
+                "120->60 Hz switch jumped: {:.3} ms",
+                (cur - prev) * 1000.0
+            );
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn animation_clock_handles_reduced_motion_inactive_drops_pauses_and_speed_scaling() {
+        let period = 1.0_f64 / 60.0;
+        let mut clock = AnimationClock::default();
+
+        assert_eq!(clock.advance_at(10.0, Some(period), true, true), 0.0);
+        assert_eq!(clock.advance_at(10.5, Some(period), false, true), 10.5);
+
+        // Inactive window / single dropped frame (2 * period = 33.33 ms): advances by ~2 ticks.
+        let after_inactive = clock.advance_at(10.5 + 2.0 * period, Some(period), false, true);
+        assert!((after_inactive - (10.5 + 2.0 * period)).abs() < 1e-6);
+
+        // Pause longer than 250 ms: re-anchors cleanly to wall time.
+        let after_pause = clock.advance_at(12.0, Some(period), false, true);
+        assert_eq!(after_pause, 12.0);
+
+        // Applying diagnostic speed scaling after pacing keeps every step exact at 0.25x and 1.5x.
+        for speed in [0.25_f64, 1.5, 2.0] {
+            let mut c = AnimationClock::default();
+            let mut prev = scale_clock(c.advance_at(0.0, Some(period), false, true), speed);
+            for frame in 1..=30usize {
+                let jitter = if frame % 2 == 0 { 0.004 } else { 0.0 };
+                let cur = scale_clock(
+                    c.advance_at(frame as f64 * period + jitter, Some(period), false, true),
+                    speed,
+                );
+                let step = cur - prev;
+                let expected = period * speed;
+                assert!(
+                    (step - expected).abs() <= expected * 0.05,
+                    "speed {speed}x frame {frame}: step {step:.5} != {expected:.5}"
+                );
+                prev = cur;
+            }
+        }
+
+        // Reduced motion freezes back to 0.0 and resets tracking.
+        assert_eq!(clock.advance_at(12.016, Some(period), true, true), 0.0);
     }
 }
