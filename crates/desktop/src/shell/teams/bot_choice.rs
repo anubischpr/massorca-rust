@@ -1,7 +1,7 @@
 //! The shared model picker in the Add and Edit bot forms: the agents it offers, the choice an edit opens on, and the
 //! model and effort a bot sends. Its rows come from the start page's adapter, so both pickers read one catalogue.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::SharedString;
 use massorca_protocol::methods::agents::AgentKind;
@@ -28,17 +28,36 @@ pub(super) struct OpenedBotChoice {
     kept_effort: Option<String>,
 }
 
+/// The catalogue inputs the start page's picker adapter takes when building a bot form's picker.
+pub(super) struct BotPickerCatalog<'a> {
+    pub(super) catalogue: &'a [AgentKind],
+    pub(super) offered: &'a [KindChoice],
+    pub(super) brands: &'a BTreeMap<String, AgentBrand>,
+    pub(super) fast_offered: bool,
+    pub(super) reasons: &'a BTreeMap<String, String>,
+    pub(super) reading: &'a BTreeSet<String>,
+    pub(super) featured: &'a BTreeMap<String, usize>,
+}
+
 /// The picker a bot form opens with, and what it keeps. `stored` is the kind, model and effort of the bot an edit changes.
 pub(super) fn bot_picker(
-    catalogue: &[AgentKind],
-    offered: &[KindChoice],
-    brands: &BTreeMap<String, AgentBrand>,
-    reasons: &BTreeMap<String, String>,
-    fast_offered: bool,
+    catalog: &BotPickerCatalog<'_>,
     stored: Option<(&str, Option<&str>, Option<&str>)>,
 ) -> (PickerState, OpenedBotChoice) {
-    let mut agents = picker_agents(catalogue, offered, brands, fast_offered, reasons);
-    let mut ids: Vec<String> = offered.iter().map(|choice| choice.id.clone()).collect();
+    let mut agents = picker_agents(
+        catalog.catalogue,
+        catalog.offered,
+        catalog.brands,
+        catalog.fast_offered,
+        catalog.reasons,
+        catalog.reading,
+        catalog.featured,
+    );
+    let mut ids: Vec<String> = catalog
+        .offered
+        .iter()
+        .map(|choice| choice.id.clone())
+        .collect();
     let (choice, kept_effort, current) = match stored {
         Some((kind, model, effort)) => {
             if !ids.iter().any(|id| id == kind) {
@@ -50,10 +69,11 @@ pub(super) fn bot_picker(
                     models: Vec::new(),
                     brand: None,
                     listing_reason: None,
+                    featured_rows: None,
                 });
                 ids.push(kind.to_owned());
             }
-            let (choice, kept) = stored_choice(catalogue, kind, model, effort);
+            let (choice, kept) = stored_choice(catalog.catalogue, kind, model, effort);
             (choice, kept, ids.iter().position(|id| id == kind))
         }
         None => (empty_choice(), None, (!ids.is_empty()).then_some(0)),
@@ -154,13 +174,18 @@ fn level_index(
 ) -> Option<usize> {
     let declared = catalogue.iter().find(|candidate| candidate.id == kind)?;
     let levels: Vec<String> = match model {
-        Some(model) => declared_models(declared)
-            .into_iter()
-            .find(|candidate| candidate.id == model)?
-            .efforts
-            .into_iter()
-            .map(|level| level.id)
-            .collect(),
+        Some(model) => {
+            let models = declared_models(declared);
+            let found = models.iter().find(|candidate| candidate.holds(model))?;
+            match found.variant(model) {
+                Some(variant) => variant
+                    .efforts
+                    .iter()
+                    .map(|level| level.id.clone())
+                    .collect(),
+                None => found.efforts.iter().map(|level| level.id.clone()).collect(),
+            }
+        }
         None => declared
             .effort
             .as_ref()?
@@ -209,6 +234,7 @@ mod tests {
     fn claude() -> AgentKind {
         AgentKind {
             model: Some(KindModel {
+                listing: None,
                 choices: vec![choice("opus", None), choice("haiku", Some(&["low"]))],
             }),
             effort: Some(KindEffort {

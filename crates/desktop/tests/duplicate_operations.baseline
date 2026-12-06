@@ -4,7 +4,7 @@
 popover shell/home_start.rs 1
 popover shell/usage_popover.rs 1
 select-agent-host shell/delegate.rs 1
-select-agent-host shell/teams/dialogs.rs 3
+select-agent-host shell/teams/dialogs.rs 2
 dialog shell/add_host.rs 1
 dialog shell/automations/editor.rs 1
 dialog shell/automations/mod.rs 1

@@ -2,17 +2,17 @@
 //! project or a memory entry. A form reads its fields when it is submitted; a refusal keeps it open
 //! with the reason, and nothing changes until the state accepts the change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::Shell;
-use super::bot_choice::{OpenedBotChoice, bot_picker, kind_id, sent_values};
+use super::bot_choice::{BotPickerCatalog, OpenedBotChoice, bot_picker, kind_id, sent_values};
 use super::bot_skills::{SkillChips, skills_view};
 use super::new_project::{NewProjectDialog, new_project_view};
 use super::team_bots::bots_section;
 use crate::model::agent_kinds::{
     KindChoice, bot_kind_choices, sample_bot_kind_choices, session_kind_choices,
 };
-use crate::model::agent_models::listing_reasons;
+use crate::model::agent_models::{featured_rows, listing_reasons};
 use crate::model::marketplace::MarketplaceItemId;
 use crate::model::navigation::MarketplacePage;
 use crate::model::teams::{
@@ -328,28 +328,33 @@ impl Shell {
         }
         // A connected service offers the kinds it lists; sample data offers the four built-ins. The picker offers the
         // kinds this host can run, and the others keep their Marketplace links.
-        let (kinds, offered, catalogue, brands, reasons, fast_offered) = match &self.service {
-            Some(_) => {
-                let state = self.store.read(cx).state();
-                let (installed, catalogue) = state.extension_lists();
-                (
-                    bot_kind_choices(&state.agent_kinds),
-                    session_kind_choices(&state.agent_kinds),
-                    state.agent_kinds.clone(),
-                    agent_brands(installed, catalogue),
-                    listing_reasons(&state.agent_model_listings),
-                    state.agent_fast,
-                )
-            }
-            None => (
-                sample_bot_kind_choices(),
-                sample_bot_kind_choices(),
-                Vec::new(),
-                BTreeMap::new(),
-                BTreeMap::new(),
-                false,
-            ),
-        };
+        let (kinds, offered, catalogue, brands, reasons, reading, featured, fast_offered) =
+            match &self.service {
+                Some(_) => {
+                    let state = self.store.read(cx).state();
+                    let (installed, catalogue) = state.extension_lists();
+                    (
+                        bot_kind_choices(&state.agent_kinds),
+                        session_kind_choices(&state.agent_kinds),
+                        state.agent_kinds.clone(),
+                        agent_brands(installed, catalogue),
+                        listing_reasons(&state.agent_model_listings),
+                        state.agent_model_reading.clone(),
+                        featured_rows(&state.agent_model_listings),
+                        state.agent_fast,
+                    )
+                }
+                None => (
+                    sample_bot_kind_choices(),
+                    sample_bot_kind_choices(),
+                    Vec::new(),
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                    BTreeSet::new(),
+                    BTreeMap::new(),
+                    false,
+                ),
+            };
         let stored = bot.as_ref().map(|current| {
             (
                 current.kind.as_str(),
@@ -358,11 +363,15 @@ impl Shell {
             )
         });
         let (picker_state, opened) = bot_picker(
-            &catalogue,
-            &offered,
-            &brands,
-            &reasons,
-            fast_offered,
+            &BotPickerCatalog {
+                catalogue: &catalogue,
+                offered: &offered,
+                brands: &brands,
+                fast_offered,
+                reasons: &reasons,
+                reading: &reading,
+                featured: &featured,
+            },
             stored,
         );
         let picker = cx.new(|cx| {
