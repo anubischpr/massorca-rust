@@ -13,6 +13,7 @@ pub mod agent_text;
 pub mod agent_title;
 pub mod app;
 pub mod args;
+pub mod askpass_helper;
 pub mod automations;
 pub mod calendar;
 pub mod cli_install;
