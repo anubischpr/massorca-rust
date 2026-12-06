@@ -28,6 +28,7 @@ fn headers() -> Vec<Header> {
 
 /// GETs `/usage` on `fake` as the fake kind `kind`.
 fn get_from(kind: &str, fake: &Fake) -> Result<Vec<u8>, String> {
+    let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
     let _override = test_hooks::override_origin(kind, &fake.origin);
     let url = check_url(kind, &format!("{}/usage", fake.origin)).expect("the fake origin passes");
     get(&url, &headers())
@@ -106,6 +107,7 @@ fn an_endpoint_that_does_not_answer_is_a_failure_without_the_client_error() {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
     let kind = "fake-usage-closed";
+    let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
     let _override = test_hooks::override_origin(kind, &origin);
     let url = check_url(kind, &format!("{origin}/usage")).unwrap();
     let error = get(&url, &headers()).unwrap_err();
@@ -116,6 +118,7 @@ fn an_endpoint_that_does_not_answer_is_a_failure_without_the_client_error() {
 /// the request refuses before any network.
 #[test]
 fn a_kind_without_a_fake_origin_refuses_before_any_network() {
+    let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
     for (kind, url) in [
         ("claude", "https://api.anthropic.com/api/oauth/usage"),
         ("codex", "https://chatgpt.com/backend-api/wham/usage"),
@@ -205,6 +208,7 @@ fn read_claude(file: &str, fake: &Fake) -> Option<Result<Reading, super::Failure
     fs::create_dir_all(&home).expect("the account home");
     fs::write(home.join(".credentials.json"), file).expect("the credential file");
     let agents = host::test_agents_with_store(profile.path(), store);
+    let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
     let _override = test_hooks::override_origin("claude", &fake.origin);
     read(&agents, "claude", CLAUDE_ACCOUNT, None, 0)
 }
