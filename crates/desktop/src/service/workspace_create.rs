@@ -74,6 +74,18 @@ mod tests {
     }
 
     #[test]
+    fn existing_branch_params_serialize_branch_without_base_or_unique_name() {
+        let mut create = params("fix-the-bug");
+        create.branch = Some("feat/existing".to_owned());
+        create.existing_branch = true;
+        let value = serde_json::to_value(&create).expect("the params serialize");
+        assert_eq!(value["existing_branch"], serde_json::json!(true));
+        assert_eq!(value["branch"], serde_json::json!("feat/existing"));
+        assert!(value.get("base").is_none());
+        assert!(value.get("unique_name").is_none());
+    }
+
+    #[test]
     fn a_taken_name_is_the_only_refusal_that_is_retried() {
         let taken = Refusal::Failed {
             code: codes::WORKSPACE_NAME_TAKEN.to_owned(),

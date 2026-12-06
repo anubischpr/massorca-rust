@@ -52,6 +52,14 @@ What A leaves open, which only B closes:
 - A process of the same OS user reaches the pipe and the profile. A run that unsets `MASSORCA_AGENT_SESSION`, `MASSORCA_AGENT_TOKEN` or `MASSORCA_PROFILE` connects as the owner, and it can read and change the profile's files directly.
 - The vault's secrets are reachable by a process that drops its token: as the owner it may start a run that receives them, and the vault key sits in the same user's profile.
 
+## Conference room sends (2026-11-30)
+
+The owner's rule "the app starts nothing by itself on send" covers a mention inside a chat with one agent: the receiving agent reads it and starts any child session itself.
+
+| # | Decision taken | Alternative | What changes with the alternative |
+|---|---|---|---|
+| R1 | **A line sent in a team's Conference room still starts the addressed bot's session.** The room is addressed to the team's bots, so sending there is the request to run. | The room only posts the line, and a bot runs only when a person or an agent starts it. | Room lines stop starting work; every bot run needs a second action. |
+
 ## Smaller decisions (confirm in one pass)
 
 Navigation and pages

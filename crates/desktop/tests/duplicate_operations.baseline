@@ -3,8 +3,7 @@
 # A count may only go down. A change that lowers a count lowers its line here in the same commit.
 popover shell/home_start.rs 1
 popover shell/usage_popover.rs 1
-select-agent-host shell/delegate.rs 1
-select-agent-host shell/teams/dialogs.rs 3
+select-agent-host shell/teams/dialogs.rs 2
 dialog shell/add_host.rs 1
 dialog shell/automations/editor.rs 1
 dialog shell/automations/mod.rs 1
@@ -34,5 +33,4 @@ menu shell/teams/routine_menu.rs 1
 menu shell/teams/team_switch.rs 1
 menu shell/workspace_dialogs.rs 1
 kind-icon shell/marketplace/catalogue.rs 3
-kind-icon shell/marketplace/installed.rs 2
 kind-icon shell/marketplace/item.rs 2

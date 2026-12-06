@@ -10,13 +10,15 @@ use massorca_protocol::methods::hosted_services::{ServiceConnect, ServiceList, S
 use massorca_ui::components::badge::Badge;
 use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::dialog::Dialog;
-use massorca_ui::components::list_row::{ListRow, RowLeading};
+use massorca_ui::components::list_row::ListRow;
 use massorca_ui::components::text_field::TextField;
 use massorca_ui::tokens::{SPACE_1, SPACE_2, TYPE_BODY_SM, TYPE_TITLE};
-use massorca_ui::{ActiveTheme, IconName, TextStyled};
+use massorca_ui::{ActiveTheme, TextStyled};
 
 use super::MarketplaceFrame;
+use super::catalogue::{identity_mark, item_mark, listing_for, row_leading, service_kind};
 use super::host_pick::effective_target;
+use super::item_images;
 use crate::model::marketplace::{
     HostTarget, ServiceAction, ServiceRow, ServicesState, connect_fields,
 };
@@ -205,7 +207,7 @@ impl Shell {
 }
 
 /// The Services section: a heading, then one row per service with its state and actions.
-pub(super) fn section(frame: &MarketplaceFrame, cx: &App) -> AnyElement {
+pub(super) fn section(frame: &MarketplaceFrame, cx: &mut App) -> AnyElement {
     let theme = *cx.theme();
     let p = &theme.palette;
     let mut column = div().flex().flex_col().gap(px(SPACE_2)).child(
@@ -233,14 +235,19 @@ pub(super) fn section(frame: &MarketplaceFrame, cx: &App) -> AnyElement {
                     .as_ref()
                     .filter(|(id, _)| *id == row.id)
                     .map(|(_, sentence)| sentence.clone());
-                column = column.child(service_row(frame, row, error));
+                column = column.child(service_row(frame, row, error, cx));
             }
         }
     }
     column.into_any_element()
 }
 
-fn service_row(frame: &MarketplaceFrame, row: &ServiceRow, error: Option<String>) -> AnyElement {
+fn service_row(
+    frame: &MarketplaceFrame,
+    row: &ServiceRow,
+    error: Option<String>,
+    cx: &mut App,
+) -> AnyElement {
     let id = row.id.clone();
     let secondary = [row.address.clone(), row.detail.clone()]
         .into_iter()
@@ -277,9 +284,18 @@ fn service_row(frame: &MarketplaceFrame, row: &ServiceRow, error: Option<String>
                 }),
         );
     }
-    let mut list_row = ListRow::new(format!("marketplace-service-{id}"), row.name.clone())
-        .leading(RowLeading::Icon(IconName::Server))
-        .trailing(actions);
+    let listing = listing_for(&frame.snapshot.items, &row.id);
+    let logo = listing.and_then(|item| item_images::logo(frame, item, cx));
+    let leading = row_leading(identity_mark(
+        logo,
+        listing.and_then(item_mark),
+        service_kind(&row.id),
+    ));
+    let mut list_row =
+        ListRow::new(format!("marketplace-service-{id}"), row.name.clone()).trailing(actions);
+    if let Some(leading) = leading {
+        list_row = list_row.leading(leading);
+    }
     if !secondary.is_empty() {
         list_row = list_row.secondary(secondary);
     }

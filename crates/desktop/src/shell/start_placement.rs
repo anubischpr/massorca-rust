@@ -142,6 +142,37 @@ pub(super) fn off_pill(
     .focus_handle(focus)
 }
 
+/// A non-interactive placement pill for read-only display, such as the branch of an existing empty workspace (WS-40).
+pub(super) fn readonly_pill(
+    id: &'static str,
+    icon: IconName,
+    label: String,
+    active: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let text = pill_text(active, theme);
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .aria_label(label.clone())
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap(px(SPACE_1))
+        .h(px(SIZE_CONTROL_DEFAULT))
+        .px(px(SPACE_2))
+        .rounded(px(RADIUS_MD))
+        .whitespace_nowrap()
+        .child(Icon::new(icon).size(IconSize::Small).color(text.icon))
+        .child(
+            div()
+                .text_style(TYPE_LABEL)
+                .text_color(text.label)
+                .child(label),
+        )
+}
+
 /// The host pill: the host the workspace would run on, off with its reason until the service takes a host for a
 /// workspace.
 pub(super) fn host_pill(

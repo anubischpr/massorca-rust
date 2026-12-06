@@ -48,6 +48,33 @@ pub(super) fn banner(
     listed(frame, item.banner_key()?, cx)
 }
 
+/// The icon a bundled skill ships as SVG markup in one ink, decoded through the same decoder as listed images and drawn in
+/// the theme's text colour. No service call is made for it: each version decodes once.
+pub(super) fn bundled_icon(
+    name: &str,
+    version: &str,
+    markup: &str,
+    cx: &mut App,
+) -> Option<ImageSource> {
+    let key = ImageKey {
+        host: HostTarget::Local.id(),
+        package: format!("bundled-skill/{name}"),
+        version: version.to_owned(),
+        path: "icon.svg".to_owned(),
+    };
+    let ink = ink_of(cx.theme());
+    let images = cx.default_global::<ItemImages>();
+    if images.slots.begin(&key) {
+        images
+            .slots
+            .finish(&key, decode_bytes(markup.as_bytes().to_vec()));
+    }
+    images
+        .slots
+        .loaded(&key)
+        .map(|image| inked(&mut images.inked, &key, image, &ink).into())
+}
+
 /// The loaded image of a key in the current theme's ink; the first ask starts its fetch, when a service is connected.
 fn listed(frame: &MarketplaceFrame, key: ImageKey, cx: &mut App) -> Option<ImageSource> {
     let ink = ink_of(cx.theme());
@@ -88,9 +115,14 @@ fn fetch(service: ServiceHandle, key: ImageKey, shell: WeakEntity<Shell>, cx: &m
     .detach();
 }
 
-/// The image a listed asset holds, when its bytes decode as that image (an SVG is checked as text).
+/// The image a listed asset holds, when its bytes decode as that image.
 fn decode(data: &str) -> Option<Arc<Image>> {
-    let bytes = STANDARD.decode(data).ok()?;
+    decode_bytes(STANDARD.decode(data).ok()?)
+}
+
+/// The image `bytes` hold, when they decode as that image (an SVG is checked as text): the one decoder of listed and
+/// bundled images.
+fn decode_bytes(bytes: Vec<u8>) -> Option<Arc<Image>> {
     let Ok(format) = image::guess_format(&bytes) else {
         let svg = std::str::from_utf8(&bytes).is_ok_and(|text| text.contains("<svg"));
         return svg.then(|| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes)));

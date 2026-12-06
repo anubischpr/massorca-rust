@@ -13,6 +13,8 @@ mod dialogs;
 mod extension_tests;
 mod extension_updates;
 mod host_pick;
+#[cfg(test)]
+mod identity_mark_tests;
 mod import;
 #[cfg(test)]
 mod import_tests;
