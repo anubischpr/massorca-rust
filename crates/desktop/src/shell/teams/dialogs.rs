@@ -2154,6 +2154,7 @@ mod tests {
     fn claude_options() -> AgentKind {
         AgentKind {
             model: Some(KindModel {
+                listing: None,
                 choices: vec![
                     model_choice("opus", "Opus", None),
                     model_choice("haiku", "Haiku", Some(vec!["low"])),
@@ -2171,6 +2172,7 @@ mod tests {
     fn codex_options() -> AgentKind {
         AgentKind {
             model: Some(KindModel {
+                listing: None,
                 choices: vec![model_choice("gpt", "GPT", None)],
             }),
             effort: Some(KindEffort {
@@ -2183,6 +2185,8 @@ mod tests {
 
     fn model_choice(id: &str, label: &str, efforts: Option<Vec<&str>>) -> KindModelChoice {
         KindModelChoice {
+            default_effort: None,
+            variants: Vec::new(),
             id: id.into(),
             label: label.into(),
             efforts: efforts.map(|ids| ids.into_iter().map(str::to_owned).collect()),

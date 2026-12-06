@@ -219,7 +219,7 @@ fn outcome_word(outcome: WorkerOutcome) -> Option<&'static str> {
 
 fn column_word(column: WireColumn) -> &'static str {
     match column {
-        WireColumn::Open => "Open",
+        WireColumn::Open => "To do",
         WireColumn::Running => "Running",
         WireColumn::Waiting => "Waiting for you",
         WireColumn::Done => "Done",
@@ -473,7 +473,7 @@ mod tests {
             task.children,
             vec![RoomChild {
                 title: "Review the headers".to_owned(),
-                column: "Open",
+                column: "To do",
                 read_only: true,
                 status: None,
                 reported: None,

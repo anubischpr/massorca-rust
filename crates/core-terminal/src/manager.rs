@@ -634,6 +634,12 @@ impl TerminalManager {
         Ok(self.inner.find(id)?.screen_text())
     }
 
+    /// The plain text of a terminal's visible rows only, without escape codes: what scrolled off the top of the screen is
+    /// not in it (decision 0083, amended), so a marker that scrolled away never reads as shown.
+    pub fn visible_text(&self, id: &str) -> Result<String> {
+        Ok(self.inner.find(id)?.visible_text())
+    }
+
     /// Kills the terminal if it is live, then forgets it.
     pub fn close(&self, id: &str) -> Result<TerminalInfo> {
         let terminal = self.inner.find(id)?;
@@ -1103,11 +1109,20 @@ impl Terminal {
 
     /// The plain text of the screen, rendered from a copy taken under the lock (see [`TerminalManager::text`]).
     fn screen_text(&self) -> String {
+        self.rendered_text(true)
+    }
+
+    /// The plain text of the visible rows, as [`Terminal::screen_text`] renders them without the scrollback.
+    fn visible_text(&self) -> String {
+        self.rendered_text(false)
+    }
+
+    fn rendered_text(&self, with_scrollback: bool) -> String {
         let (cols, rows, frozen) = {
             let core = lock(&self.core);
             (core.size.cols, core.size.rows, core.screen.freeze())
         };
-        plain_text(frozen, cols, rows)
+        plain_text(frozen, cols, rows, with_scrollback)
     }
 
     fn info(&self) -> TerminalInfo {
@@ -1395,9 +1410,9 @@ fn wait_for_exit(
 }
 
 /// Renders a frozen screen as plain text. Its snapshot is replayed into a fresh emulator of the same size, which yields the
-/// scrollback, oldest first, and then the visible rows. Each line loses its trailing blanks, and so do the blank lines at
-/// the end.
-fn plain_text(frozen: FrozenScreen, cols: u16, rows: u16) -> String {
+/// scrollback, oldest first, and then the visible rows; without `with_scrollback` only the visible rows are kept. Each line
+/// loses its trailing blanks, and so do the blank lines at the end.
+fn plain_text(frozen: FrozenScreen, cols: u16, rows: u16, with_scrollback: bool) -> String {
     let (Some(rows_nz), Some(cols_nz)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) else {
         return String::new();
     };
@@ -1405,8 +1420,9 @@ fn plain_text(frozen: FrozenScreen, cols: u16, rows: u16) -> String {
     replay.process(&frozen.serialize());
     let screen = replay.screen_mut();
     let scrollback = screen.scrollback_len();
+    let first = if with_scrollback { 0 } else { scrollback };
     let mut lines: Vec<String> = Vec::with_capacity(scrollback + usize::from(rows));
-    for index in 0..scrollback + usize::from(rows) {
+    for index in first..scrollback + usize::from(rows) {
         let (view_row, offset) = if index < scrollback {
             // With the view at `len - index`, its first row is scrollback row `index`.
             (0, scrollback - index)
@@ -1428,6 +1444,26 @@ fn plain_text(frozen: FrozenScreen, cols: u16, rows: u16) -> String {
 mod tests {
     use super::TerminalManager;
     use crate::attach::Attachment;
+
+    #[test]
+    fn visible_text_leaves_out_what_scrolled_off_the_screen() {
+        let mut screen = crate::screen::Screen::new(20, 3);
+        screen.process(b"old line\r\nline two\r\nline three\r\nline four\r\nprompt>");
+        let all = super::plain_text(screen.freeze(), 20, 3, true);
+        let visible = super::plain_text(screen.freeze(), 20, 3, false);
+        assert!(
+            all.contains("old line") && all.contains("line two"),
+            "{all:?}"
+        );
+        assert!(
+            !visible.contains("old line") && !visible.contains("line two"),
+            "{visible:?}"
+        );
+        assert_eq!(
+            visible, "line three\nline four\nprompt>",
+            "the visible rows only"
+        );
+    }
 
     fn is_send<T: Send>() {}
     fn is_send_sync<T: Send + Sync>() {}

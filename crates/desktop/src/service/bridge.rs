@@ -15,7 +15,8 @@ use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
     AgentBringBackParams, AgentDelegateParams, AgentDelegated, AgentMarkSeenParams, AgentModeSet,
     AgentOptionsSet, AgentPromptParams, AgentResumeParams, AgentSession, AgentSetModeParams,
-    AgentSetOptionsParams, AgentStartParams, BringBackResult, PromptReceipt,
+    AgentSetOptionsParams, AgentStartParams, BringBackResult, KindSettings, KindSettingsSetParams,
+    PromptReceipt,
 };
 use massorca_protocol::methods::automations::TOPIC_AUTOMATION_CHANGED;
 use massorca_protocol::methods::config::{ConfigKey, ConfigList, ConfigSet, ConfigValue};
@@ -130,6 +131,18 @@ pub(crate) enum Command {
     Remove {
         params: WorkspaceRemoveParams,
         reply: oneshot::Sender<Result<WorkspaceRemoved, Refusal>>,
+    },
+    /// `workspace.archive` or `workspace.unarchive` (`workspace-archive/1`), answered with the workspace.
+    WorkspaceArchive {
+        workspace: String,
+        archived: bool,
+        reply: oneshot::Sender<Result<Workspace, Refusal>>,
+    },
+    /// `workspace.pin` or `workspace.unpin` (`workspace-pin/1`), answered with the workspace.
+    WorkspacePin {
+        workspace: String,
+        pinned: bool,
+        reply: oneshot::Sender<Result<Workspace, Refusal>>,
     },
     AddProject {
         params: ProjectAddParams,
@@ -281,6 +294,16 @@ pub(crate) enum Command {
     AgentSetOptions {
         params: AgentSetOptionsParams,
         reply: oneshot::Sender<Result<AgentOptionsSet, Refusal>>,
+    },
+    /// `agent.settings.get` (decision 0174): a kind's standing launch settings, with the launch fields it declares.
+    AgentSettingsGet {
+        kind: String,
+        reply: oneshot::Sender<Result<KindSettings, Refusal>>,
+    },
+    /// `agent.settings.set` (decision 0174), answered with the kind's settings as the service keeps them.
+    AgentSettingsSet {
+        params: KindSettingsSetParams,
+        reply: oneshot::Sender<Result<KindSettings, Refusal>>,
     },
     /// A prompt queue call (decision 0084), answered on its oneshot.
     AgentQueue(QueueCommand),
@@ -462,6 +485,32 @@ impl ServiceHandle {
         params: WorkspaceCreateParams,
     ) -> Result<Workspace, Refusal> {
         self.ask(|reply| Command::Create { params, reply }).await
+    }
+
+    /// `workspace.archive` or `workspace.unarchive` (`workspace-archive/1`, decision 0187).
+    /// The store takes the workspace from the answer.
+    pub async fn workspace_archive(
+        &self,
+        workspace: &str,
+        archived: bool,
+    ) -> Result<Workspace, Refusal> {
+        self.ask(|reply| Command::WorkspaceArchive {
+            workspace: workspace.to_owned(),
+            archived,
+            reply,
+        })
+        .await
+    }
+
+    /// `workspace.pin` or `workspace.unpin` (`workspace-pin/1`, decision 0187).
+    /// The store takes the workspace from the answer.
+    pub async fn workspace_pin(&self, workspace: &str, pinned: bool) -> Result<Workspace, Refusal> {
+        self.ask(|reply| Command::WorkspacePin {
+            workspace: workspace.to_owned(),
+            pinned,
+            reply,
+        })
+        .await
     }
 
     /// `git.branches` for a workspace: the repository's local branch names, the current one first. Branches belong to the
@@ -1047,10 +1096,14 @@ impl Link {
     async fn subscribe_and_list(&self, client: &Client) -> Result<Subscription, ClientError> {
         let events = client.subscribe_events().await?;
         let projects = client.project_list().await?.projects;
+        let workspace_archive =
+            client.has_capability(massorca_protocol::capabilities::WORKSPACE_ARCHIVE);
+        let workspace_pin = client.has_capability(massorca_protocol::capabilities::WORKSPACE_PIN);
         let workspaces = client
             .workspace_list(&WorkspaceListParams {
                 project: None,
-                include_archived: false,
+                include_archived: workspace_archive,
+                parent: None,
             })
             .await?
             .workspaces;
@@ -1093,6 +1146,9 @@ impl Link {
         self.emit(StoreUpdate::AgentOptionsLiveOffered(client.has_capability(
             massorca_protocol::capabilities::AGENT_OPTIONS_LIVE,
         )));
+        self.emit(StoreUpdate::AgentSettingsOffered(
+            client.has_capability(massorca_protocol::capabilities::AGENT_SETTINGS),
+        ));
         self.emit(StoreUpdate::WorkspaceUniqueNameOffered(
             client.has_capability(massorca_protocol::capabilities::WORKSPACE_UNIQUE_NAME),
         ));
@@ -1120,6 +1176,8 @@ impl Link {
         self.emit(StoreUpdate::AgentArchiveOffered(
             client.has_capability(agent_forget::AGENT_ARCHIVE),
         ));
+        self.emit(StoreUpdate::WorkspaceArchiveOffered(workspace_archive));
+        self.emit(StoreUpdate::WorkspacePinOffered(workspace_pin));
         self.emit(StoreUpdate::ProgramUpdateOffered(client.has_capability(
             massorca_protocol::capabilities::EXTENSIONS_PROGRAMS,
         )));
@@ -1541,7 +1599,7 @@ fn spawn_call(
                     .await
                     .map_err(|error| Refusal::from(&error))
                     .inspect(|list| {
-                        let _ = updates.send(StoreUpdate::UsageResync(list.clone()));
+                        let _ = updates.send(StoreUpdate::UsageRefreshed(list.clone()));
                     });
                 let _ = reply.send(result);
             });
@@ -1594,6 +1652,46 @@ fn spawn_call(
                     .workspace_remove(&params)
                     .await
                     .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            });
+        }
+        Command::WorkspaceArchive {
+            workspace,
+            archived,
+            reply,
+        } => {
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                let params = WorkspaceRef { workspace };
+                let result = if archived {
+                    client.workspace_archive(&params).await
+                } else {
+                    client.workspace_unarchive(&params).await
+                }
+                .map_err(|error| Refusal::from(&error));
+                if let Ok(workspace) = &result {
+                    let _ = updates.send(StoreUpdate::WorkspaceChanged(workspace.clone()));
+                }
+                let _ = reply.send(result);
+            });
+        }
+        Command::WorkspacePin {
+            workspace,
+            pinned,
+            reply,
+        } => {
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                let params = WorkspaceRef { workspace };
+                let result = if pinned {
+                    client.workspace_pin(&params).await
+                } else {
+                    client.workspace_unpin(&params).await
+                }
+                .map_err(|error| Refusal::from(&error));
+                if let Ok(workspace) = &result {
+                    let _ = updates.send(StoreUpdate::WorkspaceChanged(workspace.clone()));
+                }
                 let _ = reply.send(result);
             });
         }
@@ -1768,6 +1866,12 @@ fn spawn_call(
         Command::AgentSetOptions { params, reply } => {
             agents::spawn_set_options(&client, params, reply, updates);
         }
+        Command::AgentSettingsGet { kind, reply } => {
+            agents::spawn_settings_get(&client, kind, reply)
+        }
+        Command::AgentSettingsSet { params, reply } => {
+            agents::spawn_settings_set(&client, params, reply);
+        }
         Command::MarkSeen { params, reply } => agents::spawn_mark_seen(&client, params, reply),
         Command::BringBack { params, reply } => {
             agents::spawn_bring_back(&client, params, reply, updates);
@@ -1826,6 +1930,9 @@ fn refuse_while_down(command: Command) {
             let _ = reply.send(Err(refusal));
         }
         Command::Remove { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        Command::WorkspaceArchive { reply, .. } | Command::WorkspacePin { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         Command::AddProject { reply, .. } => {
@@ -1899,6 +2006,12 @@ fn refuse_while_down(command: Command) {
             let _ = reply.send(Err(refusal));
         }
         Command::AgentSetOptions { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        Command::AgentSettingsGet { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        Command::AgentSettingsSet { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         Command::Delegate { reply, .. } => {

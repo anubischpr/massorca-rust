@@ -13,6 +13,8 @@ mod attachments;
 pub mod catalog;
 pub mod chat;
 mod check_retry;
+#[cfg(all(test, windows))]
+mod console_window;
 pub mod credentials;
 pub mod electron_import;
 pub mod event;
@@ -37,6 +39,7 @@ pub mod resolve;
 pub mod resume_state;
 mod run_notes;
 pub mod run_scope;
+mod screen_ready;
 mod session_options;
 pub mod sessions;
 pub mod sign_in;
@@ -46,6 +49,7 @@ pub mod status;
 pub mod title;
 pub mod usage;
 pub mod usage_refresh;
+pub mod usual_key;
 pub mod vendor_endpoint;
 
 pub use account_credential::{Credential, CredentialAccessError, Secret};

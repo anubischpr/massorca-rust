@@ -1,6 +1,7 @@
 //! `team.memory_list`, `team.memory_add` and `team.memory_rm` (capability `teams/1`, decision 0072): the lines a team and
 //! its bots keep for later tasks.
 
+use massorca_core_agents::Agents;
 use massorca_core_store::{Store, TeamMemoryRow, TeamRow, new_id, now_ms};
 use massorca_protocol::methods::events::TOPIC_TEAM_CHANGED;
 use massorca_protocol::methods::teams::{
@@ -49,7 +50,10 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 }
 
 async fn list(ctx: RequestCtx, params: TeamMemoryListParams) -> Result<TeamMemoryList, ErrorBody> {
-    blocking(&ctx, move |store, _agents| list_lines(store, &params)).await
+    blocking(&ctx, move |store, agents| {
+        list_lines(store, agents, &params)
+    })
+    .await
 }
 
 async fn add(ctx: RequestCtx, params: TeamMemoryAddParams) -> Result<TeamMemoryLine, ErrorBody> {
@@ -67,9 +71,14 @@ async fn remove(
     Ok(line_view(&row))
 }
 
-/// The team's lines newest first; with `bot`, only that bot's lines.
-fn list_lines(store: &Store, params: &TeamMemoryListParams) -> Result<TeamMemoryList, ErrorBody> {
-    let team = selectors::team(store, &params.team)?;
+/// The team's lines newest first; with `bot`, only that bot's lines. A run reads only a team with a place in its scope
+/// (decision 0191, G-d).
+pub(super) fn list_lines(
+    store: &Store,
+    agents: &Agents,
+    params: &TeamMemoryListParams,
+) -> Result<TeamMemoryList, ErrorBody> {
+    let team = super::run_lists::visible_team(store, agents, teams::MEMORY_LIST, &params.team)?;
     let bot = params
         .bot
         .as_deref()

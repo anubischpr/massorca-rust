@@ -10,7 +10,8 @@ pub(crate) mod reasoning_slider;
 
 pub use reasoning_slider::AgentBrand;
 pub use state::{
-    AgentAvailability, AgentOption, Choice, ModelList, ModelOption, PickerState, PickerView, RowRef,
+    AgentAvailability, AgentOption, Choice, ModelList, ModelOption, PickerState, PickerView,
+    RowRef, VariantOption,
 };
 
 use std::fmt;
@@ -18,13 +19,14 @@ use std::time::Instant;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Anchor, App, AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
-    FontWeight, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Render, Role,
-    StatefulInteractiveElement, Styled, Subscription, Window, actions, anchored, deferred, div,
-    point, px,
+    Anchor, App, AppContext, Bounds, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
+    FontWeight, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels, Point,
+    Render, Role, StatefulInteractiveElement, Styled, Subscription, Window, actions, anchored,
+    deferred, div, point, px,
 };
 
 use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
+use crate::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuOrigin, MenuView, menu_overlay};
 use crate::components::popover::{OverlayLayer, TriggerBounds, fade_in, overlay_surface};
 use crate::components::text_field::{TextField, TextFieldEvent};
 use crate::icon::{Icon, IconName, IconSize};
@@ -54,6 +56,44 @@ actions!(
 pub(crate) const KEY_CONTEXT: &str = "ModelPicker";
 /// Shown in the chip and the popover while no agent is installed.
 const NO_AGENTS: &str = "No agents installed";
+/// The gap between the trigger and the popover, the same as a popover's.
+const POPOVER_GAP: f32 = SPACE_2;
+
+/// Where the popover's top-left corner goes, and the corner of the popover that sits there. It opens below the trigger
+/// when the window has more room below it than above, else above. Its left edge starts at the trigger and is pulled back
+/// inside `area` when the panel would pass either of its edges.
+fn popover_place(
+    trigger: Bounds<Pixels>,
+    area: Bounds<Pixels>,
+    window_height: Pixels,
+    width: Pixels,
+) -> (Point<Pixels>, Anchor) {
+    let below = window_height - trigger.bottom() >= trigger.top();
+    let top = if below {
+        trigger.bottom() + px(POPOVER_GAP)
+    } else {
+        trigger.top() - px(POPOVER_GAP)
+    };
+    let (least, most) = (
+        area.left() + px(SPACE_2),
+        area.right() - width - px(SPACE_2),
+    );
+    let left = if most < least {
+        least
+    } else if trigger.left() > most {
+        most
+    } else if trigger.left() < least {
+        least
+    } else {
+        trigger.left()
+    };
+    let anchor = if below {
+        Anchor::TopLeft
+    } else {
+        Anchor::BottomLeft
+    };
+    (point(left, top), anchor)
+}
 
 /// Binds the picker's keys under its key context; apps call this once at startup.
 pub fn bind_keys(cx: &mut App) {
@@ -75,6 +115,8 @@ pub enum ModelPickerAction {
     OpenMarketplace,
     /// The user asked for the open agent's models to be read again.
     RefreshModels(AgentKind),
+    /// The picker opened on an agent: its models may be asked for, when its listing runs on demand.
+    ListingOpened(AgentKind),
 }
 
 /// A level change in progress: the level the slider moves from and when the move started.
@@ -84,10 +126,18 @@ struct EffortMove {
     started: Instant,
 }
 
+/// The sub-menu of a grouped model row: its variants, opened at the pointer beside the row (decision 0211).
+struct VariantMenu {
+    menu: Entity<MenuView>,
+    at: Point<Pixels>,
+    _events: Subscription,
+}
+
 /// The model picker: a trigger chip and its popover. The owner subscribes to its events.
 pub struct ModelPicker {
     state: PickerState,
     open: bool,
+    variant_menu: Option<VariantMenu>,
     trigger_focus: FocusHandle,
     marketplace_focus: FocusHandle,
     slider_focus: FocusHandle,
@@ -96,6 +146,8 @@ pub struct ModelPicker {
     /// When the top level was first shown with the popover open; the top effects fade in from it.
     top_since: Option<Instant>,
     trigger_bounds: TriggerBounds,
+    /// The content the popover opens within, tracked by its owner; the window when none.
+    area: Option<TriggerBounds>,
     search: Entity<TextField>,
     _search_events: Subscription,
 }
@@ -136,6 +188,7 @@ impl ModelPicker {
         Self {
             state,
             open: false,
+            variant_menu: None,
             trigger_focus: cx.focus_handle().tab_stop(true),
             marketplace_focus: cx.focus_handle().tab_stop(true),
             slider_focus: cx.focus_handle().tab_stop(true),
@@ -143,8 +196,32 @@ impl ModelPicker {
             effort_move: None,
             top_since: None,
             trigger_bounds: TriggerBounds::default(),
+            area: None,
             search,
             _search_events: search_events,
+        }
+    }
+
+    /// Keeps the popover inside `area`, the content its owner tracks: it starts at the trigger and stays within the area's
+    /// left and right edges.
+    pub fn bounded_by(mut self, area: TriggerBounds) -> Self {
+        self.area = Some(area);
+        self
+    }
+
+    /// Replaces the agents and their models, keeping the choice and an open popover.
+    pub fn set_agents(&mut self, agents: Vec<AgentOption>, cx: &mut Context<Self>) {
+        if self.state.agents() != agents.as_slice() {
+            self.state.set_agents(agents);
+            cx.notify();
+        }
+    }
+
+    /// Shows `choice` as the value, without telling the owner.
+    pub fn set_choice(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        if *self.state.choice() != choice {
+            self.state.set_choice(choice);
+            cx.notify();
         }
     }
 
@@ -169,6 +246,13 @@ impl ModelPicker {
             self.search
                 .update(cx, |search, cx| search.focus(window, cx));
         }
+        // The owner asks for the open agent's models when its listing runs on demand (decision 0166, amendment).
+        if let PickerView::Agent(agent) = self.state.view()
+            && let Some(option) = self.state.agents().get(agent)
+            && !self.state.no_agents_installed()
+        {
+            cx.emit(ModelPickerAction::ListingOpened(option.kind));
+        }
         cx.notify();
     }
 
@@ -192,6 +276,62 @@ impl ModelPicker {
 
     fn emit_change(&self, cx: &mut Context<Self>) {
         cx.emit(ModelPickerEvent::Changed(self.state.choice().clone()));
+    }
+
+    /// A click on a grouped row opens its sub-menu of variants; any other row is chosen.
+    fn activate_row(&mut self, row: RowRef, window: &mut Window, cx: &mut Context<Self>) {
+        let grouped = self
+            .state
+            .model(row)
+            .is_some_and(|model| !model.variants.is_empty());
+        if grouped {
+            self.open_variant_menu(row, window, cx);
+        } else {
+            self.choose_row(row, cx);
+        }
+    }
+
+    /// Opens the sub-menu of the grouped row `row`, with its variants and the chosen one checked.
+    fn open_variant_menu(&mut self, row: RowRef, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.state.model(row) else {
+            return;
+        };
+        let chosen = self.state.choice().model.clone();
+        let entries: Vec<MenuEntry> = model
+            .variants
+            .iter()
+            .map(|variant| {
+                MenuItem::new(variant.name.clone())
+                    .checked(variant.id == chosen)
+                    .into()
+            })
+            .collect();
+        let at = window.mouse_position();
+        let menu = cx.new(|cx| MenuView::new(entries, window, cx));
+        let events = cx.subscribe(&menu, move |this: &mut Self, _, event: &MenuEvent, cx| {
+            if let MenuEvent::Chosen(choice) = event {
+                this.choose_variant(row, choice.row, cx);
+            }
+            this.variant_menu = None;
+            cx.notify();
+        });
+        self.variant_menu = Some(VariantMenu {
+            menu,
+            at,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// Chooses a variant of the grouped row `row`: the row's model becomes the variant's whole id, at its planner's
+    /// preselected level.
+    fn choose_variant(&mut self, row: RowRef, index: usize, cx: &mut Context<Self>) {
+        let before = self.state.choice().effort;
+        if self.state.select_variant(row, index) {
+            self.note_level_change(before);
+            self.emit_change(cx);
+        }
+        cx.notify();
     }
 
     fn choose_row(&mut self, row: RowRef, cx: &mut Context<Self>) {
@@ -346,15 +486,29 @@ impl Render for ModelPicker {
 }
 
 impl ModelPicker {
-    /// The popover, anchored above the trigger and right-aligned to it. It is deferred so it
-    /// paints over the composer and the transcript.
+    /// The popover, placed by `popover_place` from the trigger and its area. It is deferred so it paints over the
+    /// composer and the transcript.
     fn overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let panel = self.panel(cx);
         let layer = match self.trigger_bounds.get() {
-            Some(target) => anchored()
-                .attach(target, Anchor::TopRight)
-                .anchor(Anchor::BottomRight)
-                .offset(point(px(0.), px(-SPACE_2))),
+            Some(trigger) => {
+                let window_bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+                let area = self
+                    .area
+                    .as_ref()
+                    .and_then(TriggerBounds::get)
+                    .unwrap_or(window_bounds);
+                let (origin, anchor) = popover_place(
+                    trigger,
+                    area,
+                    window.viewport_size().height,
+                    px(self.panel_width()),
+                );
+                anchored()
+                    .position(origin)
+                    .anchor(anchor)
+                    .snap_to_window_with_margin(px(SPACE_2))
+            }
             None => {
                 window.request_animation_frame();
                 anchored().anchor(Anchor::BottomRight)
@@ -363,12 +517,30 @@ impl ModelPicker {
         // The dialog role sits on a stateful wrapper; the animated panel is its child.
         let dialog = div()
             .id("model-picker-dialog")
+            .debug_selector(|| "model-picker-dialog".to_owned())
             .role(Role::Dialog)
             .aria_label("Choose model")
             .child(fade_in("model-picker-enter", panel, cx));
-        deferred(layer.child(dialog))
+        let popover = deferred(layer.child(dialog))
             .priority(OverlayLayer::Page.priority())
-            .into_any_element()
+            .into_any_element();
+        match self
+            .variant_menu
+            .as_ref()
+            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx))
+        {
+            Some(sub_menu) => div().child(popover).child(sub_menu).into_any_element(),
+            None => popover,
+        }
+    }
+
+    /// The width the panel draws at: the model column alone while no agent is installed.
+    fn panel_width(&self) -> f32 {
+        if self.state.no_agents_installed() {
+            LAYOUT_MODEL_PICKER_MODEL_COLUMN
+        } else {
+            LAYOUT_MODEL_PICKER_WIDTH
+        }
     }
 
     fn panel(&self, cx: &mut Context<Self>) -> Div {
@@ -386,13 +558,9 @@ impl ModelPicker {
                 .child(self.model_column(cx))
                 .child(self.reasoning_column(cx))
         };
-        let footer = (!none).then(|| self.footer(cx));
+        let footer = (!none && self.state.fast_offered()).then(|| self.footer(cx));
         let trigger = self.trigger_bounds.clone();
-        let width = if none {
-            LAYOUT_MODEL_PICKER_MODEL_COLUMN
-        } else {
-            LAYOUT_MODEL_PICKER_WIDTH
-        };
+        let width = self.panel_width();
         overlay_surface(&theme, RADIUS_XL, theme.shadows.e2)
             .key_context(KEY_CONTEXT)
             .occlude()
@@ -440,7 +608,9 @@ impl ModelPicker {
 
 #[cfg(test)]
 mod tests {
-    use super::state::fixtures::{sample, sample_with_listing_reason};
+    use super::state::fixtures::{
+        sample, sample_with_listing_progress, sample_with_listing_reason,
+    };
     use super::*;
 
     use gpui::{TestAppContext, VisualTestContext};
@@ -475,6 +645,86 @@ mod tests {
     fn open_and_draw(picker: &Entity<ModelPicker>, cx: &mut VisualTestContext) {
         picker.update_in(cx, |picker, window, cx| picker.open(window, cx));
         cx.run_until_parked();
+    }
+
+    /// Holds the picker at the right edge of a content area that is tracked, so a popover that opens to the right of its
+    /// trigger has to be pulled back inside it.
+    struct AreaView {
+        area: TriggerBounds,
+        picker: Entity<ModelPicker>,
+    }
+
+    impl Render for AreaView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                self.area.track(div().flex_none()).child(
+                    div()
+                        .w(px(AREA_WIDTH))
+                        .flex()
+                        .justify_end()
+                        .child(self.picker.clone()),
+                ),
+            )
+        }
+    }
+
+    const AREA_WIDTH: f32 = 700.;
+
+    /// A picker bounded by a tracked content area, with its first frame drawn.
+    fn picker_in_area(
+        cx: &mut TestAppContext,
+    ) -> (Entity<ModelPicker>, TriggerBounds, &mut VisualTestContext) {
+        cx.update(|cx| {
+            crate::components::text_field::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let area = TriggerBounds::default();
+        let (view, cx) = cx.add_window_view({
+            let area = area.clone();
+            move |_, cx| {
+                let picker = cx.new(|cx| ModelPicker::new(sample(), cx).bounded_by(area.clone()));
+                AreaView { area, picker }
+            }
+        });
+        let picker = view.read_with(cx, |view, _| view.picker.clone());
+        let area = view.read_with(cx, |view, _| view.area.clone());
+        (picker, area, cx)
+    }
+
+    #[gpui::test]
+    fn the_popover_starts_at_its_trigger_and_stays_inside_its_area(cx: &mut TestAppContext) {
+        let (picker, area, cx) = picker_in_area(cx);
+        open_and_draw(&picker, cx);
+        draw(cx);
+        let trigger = cx
+            .debug_bounds("model-picker-trigger")
+            .expect("the chip is drawn");
+        let dialog = cx
+            .debug_bounds("model-picker-dialog")
+            .expect("the popover is drawn");
+        let area = area.get().expect("the area is tracked");
+        assert_eq!(
+            dialog.origin.y,
+            trigger.bottom() + px(POPOVER_GAP),
+            "the popover opens below its trigger"
+        );
+        assert!(
+            dialog.left() >= area.left() && dialog.right() <= area.right(),
+            "the popover {dialog:?} stays inside the area {area:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_picker_without_fast_mode_draws_no_speed_switch(cx: &mut TestAppContext) {
+        let (picker, cx) =
+            cx.add_window_view(|_, cx| ModelPicker::new(sample().without_fast(), cx));
+        open_and_draw(&picker, cx);
+        draw(cx);
+        assert!(cx.debug_bounds("model-picker-dialog").is_some());
+        assert!(
+            cx.debug_bounds("model-picker-footer").is_none(),
+            "no Standard or Fast switch for a kind without fast mode"
+        );
     }
 
     #[gpui::test]
@@ -814,13 +1064,26 @@ mod tests {
     #[gpui::test]
     fn refresh_asks_for_the_open_agents_listing_again(cx: &mut TestAppContext) {
         let (picker, cx) = picker_in(cx);
-        let actions = record_actions(&picker, cx);
+        // Opening asks for the agent's listing too, so the record starts once the picker is open.
         open_and_draw(&picker, cx);
+        let actions = record_actions(&picker, cx);
         click(cx, "model-picker-refresh");
         assert_eq!(
             *actions.borrow(),
             vec![ModelPickerAction::RefreshModels(AgentKind::Claude)],
             "the refresh names the agent whose list is open"
+        );
+    }
+
+    #[gpui::test]
+    fn opening_the_picker_asks_for_the_open_agents_listing(cx: &mut TestAppContext) {
+        let (picker, cx) = picker_in(cx);
+        let actions = record_actions(&picker, cx);
+        open_and_draw(&picker, cx);
+        assert_eq!(
+            *actions.borrow(),
+            vec![ModelPickerAction::ListingOpened(AgentKind::Claude)],
+            "the picker asks for the models of the agent it opens on"
         );
     }
 
@@ -836,6 +1099,43 @@ mod tests {
         assert!(
             cx.debug_bounds("model-picker-listing-reason").is_some(),
             "the reason is drawn under the agent whose listing failed"
+        );
+    }
+
+    #[gpui::test]
+    fn a_listing_in_progress_is_said_under_its_agent(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::components::text_field::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let (picker, cx) =
+            cx.add_window_view(|_, cx| ModelPicker::new(sample_with_listing_progress(), cx));
+        open_and_draw(&picker, cx);
+        assert!(
+            cx.debug_bounds("model-picker-listing-progress").is_some(),
+            "the progress is drawn under the agent whose on-demand listing runs"
+        );
+        assert!(
+            cx.debug_bounds("model-star-0").is_some(),
+            "the agent's rows are listed while its listing runs"
+        );
+    }
+
+    #[gpui::test]
+    fn a_finished_listing_drops_its_progress_row(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::components::text_field::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let (picker, cx) = cx.add_window_view(|_, cx| ModelPicker::new(sample(), cx));
+        open_and_draw(&picker, cx);
+        assert!(
+            cx.debug_bounds("model-picker-listing-progress").is_none(),
+            "a listing that is not in progress shows no progress row"
+        );
+        assert!(
+            cx.debug_bounds("model-star-0").is_some(),
+            "the agent's rows are listed once its listing answered"
         );
     }
 

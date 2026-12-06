@@ -23,6 +23,7 @@ mod hosted_service_calls;
 #[cfg(feature = "local")]
 mod hosts;
 mod identity_mismatch;
+mod marketplace_audit_calls;
 #[cfg(feature = "local")]
 mod options;
 mod orchestration_calls;

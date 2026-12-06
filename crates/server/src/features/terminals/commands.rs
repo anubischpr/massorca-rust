@@ -91,5 +91,31 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 }
             }),
         ),
+        command(
+            "terminal.ref.add",
+            "Reference a terminal from another workspace",
+            "terminal.ref_add",
+            json!({
+                "type": "object",
+                "required": ["workspace", "terminal"],
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "terminal": { "type": "string" }
+                }
+            }),
+        ),
+        command(
+            "terminal.ref.rm",
+            "Remove a terminal reference from a workspace without stopping the terminal",
+            "terminal.ref_remove",
+            json!({
+                "type": "object",
+                "required": ["workspace", "terminal"],
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "terminal": { "type": "string" }
+                }
+            }),
+        ),
     ]
 }

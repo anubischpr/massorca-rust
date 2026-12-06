@@ -11,6 +11,7 @@ use massorca_client::{
     Backoff, Client, ClientError, HostDial, Hosts, LiveHost, LiveState, LiveWatch,
 };
 use massorca_profile::Profile;
+use massorca_protocol::methods::service::GitStatus as ServiceGitStatus;
 use tokio::sync::{mpsc, watch};
 
 use super::host_sessions;
@@ -70,6 +71,7 @@ impl LiveHosts {
                 link.watch(),
                 self.updates.clone(),
             ));
+            tokio::spawn(follow_git(name.clone(), link.watch(), self.updates.clone()));
             links.insert(name, link);
         }
     }
@@ -140,6 +142,81 @@ async fn forward(
         if states.changed().await.is_err() {
             return;
         }
+    }
+}
+
+/// What `follow_git` reads from a live host connection. `Client` asks the service; tests script answers.
+trait GitProbe: Send + Sync {
+    fn service_git(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Option<ServiceGitStatus>, ClientError>> + Send;
+}
+
+impl GitProbe for Client {
+    async fn service_git(&self) -> Result<Option<ServiceGitStatus>, ClientError> {
+        self.service_info().await.map(|info| info.git)
+    }
+}
+
+/// Reads `service.info` on each live connection of a paired host and sends its Git report to the store.
+async fn follow_git(
+    name: String,
+    mut link: LiveWatch,
+    updates: mpsc::UnboundedSender<StoreUpdate>,
+) {
+    loop {
+        if let Some(client) = link.current() {
+            let link_changed = report_git(&name, &client, &mut link, &updates).await;
+            drop(client);
+            match link_changed {
+                Some(true) => continue,
+                Some(false) => return,
+                None => {
+                    if !link.changed().await {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
+        if !link.changed().await {
+            return;
+        }
+    }
+}
+
+/// Probes `probe` once while `link` holds this connection; stops immediately if `link` drops or changes.
+async fn report_git<P: GitProbe>(
+    name: &str,
+    probe: &P,
+    link: &mut LiveWatch,
+    updates: &mpsc::UnboundedSender<StoreUpdate>,
+) -> Option<bool> {
+    tokio::select! {
+        answer = read_git(probe) => {
+            if let Some(result) = answer
+                && updates
+                    .send(StoreUpdate::HostGit {
+                        name: name.to_owned(),
+                        result,
+                    })
+                    .is_err()
+            {
+                return Some(false);
+            }
+            None
+        }
+        running = link.changed() => Some(running),
+    }
+}
+
+async fn read_git<P: GitProbe>(probe: &P) -> Option<Result<Option<ServiceGitStatus>, Refusal>> {
+    match probe.service_git().await {
+        Ok(git) => Some(Ok(git)),
+        Err(error @ (ClientError::Remote(_) | ClientError::Protocol(_))) => {
+            Some(Err(Refusal::from(&error)))
+        }
+        Err(_) => None,
     }
 }
 

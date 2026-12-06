@@ -20,6 +20,7 @@ pub mod history;
 pub mod host;
 pub mod hosted_review;
 pub mod hosted_services;
+pub mod marketplace_audit;
 pub mod orchestration;
 pub mod projects;
 pub mod secrets;

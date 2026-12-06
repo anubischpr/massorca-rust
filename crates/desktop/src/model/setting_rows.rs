@@ -2,6 +2,7 @@
 //! holds, and the value a change writes through `config.set`. Free of GPUI, so the rules test without a window.
 
 use massorca_protocol::methods::config::ConfigValue;
+use massorca_ui::accent::{AccentSeed, parse_hex};
 use serde_json::Value;
 
 /// A control bound to one core setting. Options are `(word the setting stores, label the control shows)`.
@@ -28,13 +29,15 @@ pub enum Live {
         key: &'static str,
         options: &'static [(&'static str, &'static str)],
     },
+    /// Six preset swatches and a custom `#rrggbb` seed over a `colour` setting.
+    Colour(&'static str),
 }
 
 impl Live {
     /// The core setting the control reads and writes.
     pub fn key(self) -> &'static str {
         match self {
-            Self::Switch(key) | Self::SwitchSound(key) => key,
+            Self::Switch(key) | Self::SwitchSound(key) | Self::Colour(key) => key,
             Self::Choice { key, .. } | Self::Number { key, .. } | Self::Checkboxes { key, .. } => {
                 key
             }
@@ -107,6 +110,21 @@ pub fn with_option(
     )
 }
 
+/// The accent seed a `colour` setting holds; `None` when it names neither a preset nor `#rrggbb`.
+pub fn colour_seed(value: &ConfigValue) -> Option<AccentSeed> {
+    value.value.as_str().and_then(AccentSeed::parse)
+}
+
+/// Validates and normalises a user-entered custom accent colour (`#rrggbb`).
+pub fn normalise_custom_hex(input: &str) -> Result<String, &'static str> {
+    let trimmed = input.trim();
+    if parse_hex(trimmed).is_some() {
+        Ok(trimmed.to_ascii_lowercase())
+    } else {
+        Err("Enter a #rrggbb hex colour.")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -167,6 +185,7 @@ mod tests {
     #[test]
     fn every_control_names_its_key() {
         assert_eq!(Live::Switch("a.b").key(), "a.b");
+        assert_eq!(Live::Colour("a.c").key(), "a.c");
         assert_eq!(
             Live::Number {
                 key: "c.d",
@@ -176,5 +195,17 @@ mod tests {
             .key(),
             "c.d"
         );
+    }
+
+    #[test]
+    fn colour_helpers_parse_presets_and_validate_custom_hex() {
+        assert_eq!(
+            colour_seed(&held(json!("teal"))),
+            Some(AccentSeed::Preset(massorca_ui::accent::AccentPreset::Teal))
+        );
+        assert_eq!(normalise_custom_hex("  #2C63DC "), Ok("#2c63dc".to_owned()));
+        assert!(normalise_custom_hex("red").is_err());
+        assert!(normalise_custom_hex("2c63dc").is_err());
+        assert!(normalise_custom_hex("#12345").is_err());
     }
 }

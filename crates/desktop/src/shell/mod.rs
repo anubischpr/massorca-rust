@@ -367,6 +367,8 @@ pub struct Shell {
     marketplace_add: Option<marketplace::AddFolderDialog>,
     /// The last refused change to an installed package, with the item it concerns.
     marketplace_item_error: Option<(crate::model::marketplace::MarketplaceItemId, String)>,
+    /// The launch settings of agent kinds, for the Marketplace item page (decision 0211).
+    pub(in crate::shell) marketplace_launch: marketplace::launch_settings::LaunchSettings,
     /// The update checks of the installed packages, and the review each checked package returned (decision 0062).
     marketplace_updates: marketplace::UpdateChecks,
     /// What the Connection part knows beyond the service's account lists.
@@ -434,6 +436,11 @@ pub struct Shell {
     collapsed_projects: BTreeSet<String>,
     /// The last refused write of a live Settings row, as `(key, the service's sentence)` (SET-01).
     setting_notice: Option<(String, String)>,
+    /// Custom `#rrggbb` accent input state in Settings -> Appearance (SET-01).
+    accent_field: Entity<TextField>,
+    _accent_field_changes: Subscription,
+    accent_custom_open: bool,
+    accent_input_error: Option<String>,
 }
 
 impl Shell {
@@ -650,6 +657,17 @@ impl Shell {
             });
         let settings_folder =
             cx.new(|cx| TextField::new(cx).placeholder("Full folder path").mono());
+        let accent_field = cx.new(|cx| TextField::new(cx).placeholder("#rrggbb").mono());
+        let accent_field_changes = cx.subscribe(
+            &accent_field,
+            |shell, _, event: &TextFieldEvent, cx| match event {
+                TextFieldEvent::Changed => {
+                    shell.accent_input_error = None;
+                    cx.notify();
+                }
+                TextFieldEvent::Submitted => shell.save_custom_accent(cx),
+            },
+        );
         let pairing_offer = cx.new(|cx| TextField::new(cx).placeholder("Paste the offer").mono());
         let pairing_name = cx.new(|cx| TextField::new(cx).placeholder("Name"));
         let pairing_address = cx.new(|cx| {
@@ -784,6 +802,7 @@ impl Shell {
             marketplace_service_error: None,
             marketplace_add: None,
             marketplace_item_error: None,
+            marketplace_launch: Default::default(),
             marketplace_updates: marketplace::UpdateChecks::default(),
             marketplace_accounts: marketplace::AccountsUi::default(),
             marketplace_pick: marketplace::HostPick::restored(
@@ -825,6 +844,10 @@ impl Shell {
             _appearance_changes: appearance_changes,
             collapsed_projects: BTreeSet::new(),
             setting_notice: None,
+            accent_field,
+            _accent_field_changes: accent_field_changes,
+            accent_custom_open: false,
+            accent_input_error: None,
         }
     }
 
@@ -986,6 +1009,8 @@ impl Render for Shell {
             .set_window_width(f32::from(window.viewport_size().width));
         self.drive_debug_page(window, cx);
         self.ensure_automations_loaded(cx);
+        self.ensure_launch_settings(cx);
+        self.sync_launch_pickers(cx);
         self.ensure_calendar_loaded(cx);
         self.focus_started_terminal(window, cx);
         self.focus_started_chat(window, cx);
@@ -1095,6 +1120,10 @@ impl Render for Shell {
             request_notice: self.request_notice.clone(),
             config: self.store.read(cx).state().config.clone(),
             setting_notice: self.setting_notice.clone(),
+            accent_field: &self.accent_field,
+            accent_custom_open: self.accent_custom_open,
+            accent_custom_text: self.accent_field.read(cx).text().to_owned(),
+            accent_error: self.accent_input_error.clone(),
         };
         let pairing = pairing::PairingFrame {
             state: self.pairing.clone(),
@@ -1186,12 +1215,10 @@ impl Render for Shell {
             .map(|notice| host_remove::removal_banner(notice, &shell));
         // Inline Sidebar, canvas, then an overlay Sidebar on top. A click on the body outside
         // an overlay closes it; the overlays stop their own clicks from reaching the body.
-        let archive = self
-            .store
-            .read(cx)
-            .state()
-            .agent_archive
-            .then(|| self.model.show_archived());
+        let archive = {
+            let state = self.store.read(cx).state();
+            (state.agent_archive || state.workspace_archive).then(|| self.model.show_archived())
+        };
         let body = div()
             .relative()
             .flex_1()

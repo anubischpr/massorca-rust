@@ -91,6 +91,10 @@ pub struct PlaceholderRow {
     pub path: Option<String>,
     /// The project's own checkout, registered in place (`workspace-in-place/1`), which the row marks.
     pub in_place: bool,
+    /// Whether the workspace is archived (decision 0187): hidden until Show archived is on, then dimmed.
+    pub archived: bool,
+    /// Whether the workspace is pinned (decision 0187): shown with a badge, without reordering rows.
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,6 +104,10 @@ pub struct WorkspaceRow {
     pub branch: Option<String>,
     /// Label colour, one of the six usage colours (1 to 6), never a status colour (P29).
     pub usage_slot: u8,
+    /// Whether the workspace is archived (decision 0187): hidden in the Sidebar until Show archived is on.
+    pub archived: bool,
+    /// Whether the workspace is pinned (decision 0187): shown with a badge, without reordering rows.
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -145,6 +153,13 @@ pub enum UsageStatus {
     SignedOut,
     /// The last read failed (A103). `last` is the percentage left of the windows the service still keeps, when it keeps any.
     Failed { last: Option<u8> },
+    /// The sign-in is refreshing by the agent's own CLI (A114). `last` is the percentage left of the windows the service
+    /// still keeps, when it keeps any: the ring keeps its arc and the popover its bars.
+    Refreshing { last: Option<u8> },
+    /// The agent is too old to report usage: track only, with no dot, and the popover says to update it (A118).
+    UpdateRequired,
+    /// The gateway refused the API key the host reads with, so usage cannot be read (A116).
+    KeyRefused,
     /// The service does not report usage (`usage/1`), so it needs a newer MassOrca.
     NeedsNewerService,
 }
@@ -160,6 +175,11 @@ impl UsageStatus {
             Self::Unavailable => Some("Usage unavailable".into()),
             Self::SignedOut => Some("Signed out".into()),
             Self::Failed { .. } => Some("Usage could not be read".into()),
+            Self::Refreshing { .. } => Some("Refreshing sign-in".into()),
+            Self::UpdateRequired => Some("This version can't report usage".into()),
+            Self::KeyRefused => {
+                Some("The gateway refused the API key, so usage can't be read.".into())
+            }
             Self::NeedsNewerService => Some("Usage unavailable".into()),
         }
     }
@@ -190,6 +210,12 @@ pub struct UsageModel {
     pub read_text: String,
     /// The counts a tokens-only ring names, such as "297k tokens this week"; `None` when no window counts tokens (A106).
     pub ring_tokens: Option<String>,
+    /// The headline model a Gentle Shell ring reads, as the gateway names it, such as "GLM-4.6"; `None` for other rings (A116).
+    pub ring_model: Option<String>,
+    /// When that model's window resets, as the ring name says it: "resets December 1" or "resets in 3 days" (A116).
+    pub ring_reset: Option<String>,
+    /// The 5-hour window's percentage left, which draws the inner arc of a double ring; `None` for a single ring.
+    pub ring_inner: Option<u8>,
     /// Why the last read failed; the ring then holds no numbers.
     pub error: Option<String>,
 }
@@ -243,6 +269,9 @@ impl UsageModel {
             reset_credits: None,
             extra: None,
             ring_tokens: None,
+            ring_model: None,
+            ring_reset: None,
+            ring_inner: None,
             windows: Vec::new(),
             read_text: String::new(),
             error: None,
@@ -530,6 +559,24 @@ mod tests {
         assert_eq!(
             UsageStatus::NeedsNewerService.headline().as_deref(),
             Some("Usage unavailable")
+        );
+        assert_eq!(
+            UsageStatus::Refreshing { last: Some(38) }
+                .headline()
+                .as_deref(),
+            Some("Refreshing sign-in")
+        );
+        assert_eq!(
+            UsageStatus::UpdateRequired.headline().as_deref(),
+            Some("This version can't report usage")
+        );
+    }
+
+    #[test]
+    fn gateway_key_refused_headline_says_the_gateway_refused_the_key() {
+        assert_eq!(
+            UsageStatus::KeyRefused.headline().as_deref(),
+            Some("The gateway refused the API key, so usage can't be read.")
         );
     }
 }

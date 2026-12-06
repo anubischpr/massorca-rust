@@ -10,6 +10,9 @@
 //! Nothing here writes the account's own state: that stays the account check's (decision 0059). At most one run per token
 //! ([`AuthMarks::refreshed`]), and a token the endpoint refused, or that expired, is never sent again
 //! ([`AuthMarks::refused`]), so a broken account costs a file read per cycle, not a request or a CLI start.
+//!
+//! Each read logs at debug the path that resolved it (`path`), with the delegated run's outcome (`run`) and the kind, never
+//! a token.
 
 use massorca_core_agents::account_credential::Fingerprint;
 
@@ -55,9 +58,10 @@ pub(super) const NOT_REFRESHED: &str =
 /// asked to refresh it. Distinct from a refusal (state `signed_out`): nothing was asked. It names no screen text.
 pub(super) const PROMPT_NOT_FOUND: &str = "the account's sign-in expired, and its agent ran to refresh it but never showed its input prompt";
 
-/// How a read recovers: whether a live session uses the account, the delegated refresh (`Ok` once its run ended),
-/// the endpoint read again with the token it must not send, and the local logs.
+/// How a read recovers: the kind (for the debug line only), whether a live session uses the account, the delegated
+/// refresh (`Ok` once its run ended), the endpoint read again with the token it must not send, and the local logs.
 pub(super) struct Recovery<'a> {
+    pub(super) kind: &'a str,
     pub(super) live: &'a dyn Fn() -> bool,
     pub(super) refresh: &'a mut dyn FnMut() -> Result<Ran, ()>,
     pub(super) read_again:
@@ -65,18 +69,90 @@ pub(super) struct Recovery<'a> {
     pub(super) logs: &'a mut dyn FnMut() -> Result<Option<Reading>, String>,
 }
 
-/// The outcome of a read whose first answer from the endpoint was `first`, and the marks to keep.
+/// The path that resolved a read, for its debug line: the path, and how the delegated run for the token ended (`none`
+/// on a path with no run).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Path {
+    /// No endpoint for the kind: the logs were read.
+    NoEndpoint,
+    /// The endpoint answered with a reading.
+    Valid,
+    /// The endpoint failed for another reason.
+    OtherFailure,
+    /// A live session of the account rotates its credential: the read waits for it.
+    LiveSessionWait,
+    /// The delegated refresh ran, now or earlier for the same token, and this is how its run ended.
+    DelegatedRefresh(&'static str),
+    /// The endpoint refused the sign-in again after a run that completed, now or earlier for the same token.
+    EndpointRefused(&'static str),
+}
+
+impl Path {
+    fn name(self) -> &'static str {
+        match self {
+            Self::NoEndpoint => "no_endpoint",
+            Self::Valid => "valid",
+            Self::OtherFailure => "other_failure",
+            Self::LiveSessionWait => "live_session_wait",
+            Self::DelegatedRefresh(_) => "delegated_refresh",
+            Self::EndpointRefused(_) => "endpoint_refused",
+        }
+    }
+
+    fn run(self) -> &'static str {
+        match self {
+            Self::DelegatedRefresh(run) | Self::EndpointRefused(run) => run,
+            Self::NoEndpoint | Self::Valid | Self::OtherFailure | Self::LiveSessionWait => "none",
+        }
+    }
+}
+
+/// The outcome of a read whose first answer from the endpoint was `first`, and the marks to keep. Logs at debug which
+/// path resolved the read.
 pub(super) fn settle(
     first: Option<Result<Reading, Failure>>,
     marks: AuthMarks,
     with: Recovery<'_>,
 ) -> (Outcome, AuthMarks) {
+    let kind = with.kind;
+    let (outcome, marks, path) = resolve(first, marks, with);
+    tracing::debug!(
+        kind,
+        path = path.name(),
+        run = path.run(),
+        "a usage read was resolved"
+    );
+    (outcome, marks)
+}
+
+/// The outcome of the read, the marks to keep, and the path that resolved it.
+fn resolve(
+    first: Option<Result<Reading, Failure>>,
+    marks: AuthMarks,
+    with: Recovery<'_>,
+) -> (Outcome, AuthMarks, Path) {
     let fingerprint = match first {
-        None => return (Outcome::from((with.logs)()), AuthMarks::default()),
-        Some(Ok(reading)) => return (Outcome::Read(Some(reading)), AuthMarks::default()),
+        None => {
+            return (
+                Outcome::from((with.logs)()),
+                AuthMarks::default(),
+                Path::NoEndpoint,
+            );
+        }
+        Some(Ok(reading)) => {
+            return (
+                Outcome::Read(Some(reading)),
+                AuthMarks::default(),
+                Path::Valid,
+            );
+        }
         Some(Err(Failure::Other(reason))) => {
             let logs = (with.logs)();
-            return (Outcome::EndpointFailed { reason, logs }, marks);
+            return (
+                Outcome::EndpointFailed { reason, logs },
+                marks,
+                Path::OtherFailure,
+            );
         }
         Some(Err(Failure::SignIn { fingerprint })) => fingerprint,
     };
@@ -90,6 +166,7 @@ pub(super) fn settle(
                 logs: (with.logs)(),
             },
             kept,
+            Path::LiveSessionWait,
         );
     }
     let failed = |reason: &str, with: Recovery<'_>| {
@@ -101,35 +178,56 @@ pub(super) fn settle(
     };
     match marks.refreshed {
         Some((ran_for, end)) if ran_for == fingerprint => {
+            let path = match end {
+                RunEnd::Completed => Path::EndpointRefused("completed"),
+                RunEnd::NotStarted => Path::DelegatedRefresh("not_started"),
+                RunEnd::PromptNotFound => Path::DelegatedRefresh("prompt_not_found"),
+            };
             let outcome = match end {
                 RunEnd::Completed => Outcome::SignInRefused,
                 RunEnd::NotStarted => failed(NOT_REFRESHED, with),
                 RunEnd::PromptNotFound => failed(PROMPT_NOT_FOUND, with),
             };
-            return (outcome, kept);
+            return (outcome, kept, path);
         }
         _ => {}
     }
     match (with.refresh)() {
         Err(()) => {
             kept.refreshed = Some((fingerprint, RunEnd::NotStarted));
-            return (failed(NOT_REFRESHED, with), kept);
+            return (
+                failed(NOT_REFRESHED, with),
+                kept,
+                Path::DelegatedRefresh("not_started"),
+            );
         }
         Ok(Ran::PromptNotFound) => {
             kept.refreshed = Some((fingerprint, RunEnd::PromptNotFound));
-            return (failed(PROMPT_NOT_FOUND, with), kept);
+            return (
+                failed(PROMPT_NOT_FOUND, with),
+                kept,
+                Path::DelegatedRefresh("prompt_not_found"),
+            );
         }
         // A launch won: its session refreshes the credential, as with a live session. Not signed out and no run counted:
         // the token the endpoint refused is still not sent again, and the next cycle reads again.
         Ok(Ran::Stopped) => {
             let logs = (with.logs)();
-            return (Outcome::Refreshing { logs }, kept);
+            return (
+                Outcome::Refreshing { logs },
+                kept,
+                Path::DelegatedRefresh("stopped"),
+            );
         }
         Ok(Ran::Completed) => {}
     }
     kept.refreshed = Some((fingerprint, RunEnd::Completed));
     match (with.read_again)(Some(fingerprint)) {
-        Some(Ok(reading)) => (Outcome::Read(Some(reading)), AuthMarks::default()),
+        Some(Ok(reading)) => (
+            Outcome::Read(Some(reading)),
+            AuthMarks::default(),
+            Path::DelegatedRefresh("completed"),
+        ),
         // Refused after a run that completed, rotated or not: signed out, until the credential changes.
         Some(Err(Failure::SignIn { fingerprint })) => (
             Outcome::SignInRefused,
@@ -137,12 +235,21 @@ pub(super) fn settle(
                 refused: Some(fingerprint),
                 refreshed: Some((fingerprint, RunEnd::Completed)),
             },
+            Path::EndpointRefused("completed"),
         ),
         Some(Err(Failure::Other(reason))) => {
             let logs = (with.logs)();
-            (Outcome::EndpointFailed { reason, logs }, kept)
+            (
+                Outcome::EndpointFailed { reason, logs },
+                kept,
+                Path::DelegatedRefresh("completed"),
+            )
         }
-        None => (Outcome::from((with.logs)()), kept),
+        None => (
+            Outcome::from((with.logs)()),
+            kept,
+            Path::DelegatedRefresh("completed"),
+        ),
     }
 }
 

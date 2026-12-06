@@ -8,6 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use massorca_protocol::codes;
+use massorca_protocol::methods::agents::SignIn;
 
 pub use crate::event::{DoneOutcome, EventTarget};
 use crate::sessions::AgentError;
@@ -45,11 +46,22 @@ pub struct KindDecl {
     pub fork: Option<Vec<String>>,
     #[serde(default)]
     pub status: StatusDecl,
+    /// Text the run's terminal shows once the agent waits for input (decision 0083, amended). A mode with a live switch and
+    /// no idle state is typed only after it shows, once, and its confirm line is awaited. Matched without whitespace or
+    /// escape sequences, as `usage_refresh.ready` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_screen: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<CredentialsDecl>,
     /// Sign-in, check and sign-out of the kind's accounts (decision 0059); absent means the kind has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounts: Option<AccountsDecl>,
+    /// How the kind signs in, as the desktop shows it: `accounts` (the account flow MassOrca runs), `own` (the kind
+    /// signs in with its own configuration), `host` (its single account is the one its own CLI is signed in with on this
+    /// host, shown read-only) or `accounts_planned` (accounts the product has and MassOrca has not built).
+    /// Absent: `accounts` when the kind has credential files, else none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignIn>,
     /// The permission modes the vendor documents (decision 0083); empty means the kind declares none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permission_modes: Vec<PermissionModeDecl>,
@@ -68,6 +80,10 @@ pub struct KindDecl {
     /// Absent means the kind has no fast mode, and a start that asks for it is refused with `agent.option_unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast: Option<FastDecl>,
+    /// Launch options a start passes as one JSON flag, such as the Orchestrator's planner and executor models (decision
+    /// 0176). Absent means the kind declares none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_settings: Option<LaunchSettingsDecl>,
     /// Inherited variables that no run of the kind and none of its account commands may see (decision 0160): markers
     /// that a process above the service left, such as another agent's session stamp. Names compare without case on
     /// Windows. A name the launch itself sets is set, not stripped.
@@ -263,7 +279,42 @@ pub struct DiscoverDecl {
     pub stdin: Option<String>,
     /// How the output is read.
     pub format: ListingFormat,
+    /// Whether a listed label `Name (Level)` groups under `Name`, one row with the levels it lists, when `Level` is one of
+    /// the kind's effort levels and the id ends in `-<level>`. The launch then passes the variant id `<id>-<level>` as the
+    /// model and no effort flag. Every other row takes no effort.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_levels: bool,
+    /// Whether listed labels `Name (Variant)` that share a `Name` group under it, one row whose id is the first listed
+    /// variant's and whose variants are each listed variant's whole id and name. The launch sends the chosen variant's
+    /// id as the model and no effort flag. A `Name (Variant)` row that no other row shares stays its own row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_variants: bool,
+    /// The id prefix of the vendor's own models, which the picker shows first in the order listed (the rest follow).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub featured_prefix: Option<String>,
+    /// The listed model each variant of a grouped row takes its levels from (decision 0211): a variant with no entry here,
+    /// or whose planner the listing does not name, is left out. The variant's label becomes its planner's. Needs
+    /// `group_variants` and the launch field `planner`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variant_planners: Vec<VariantPlannerDecl>,
 }
+
+/// The planner a variant of a grouped model launches with (decision 0211): the listed model whose levels its sub-menu
+/// offers, such as `gemini-4-carbon` for the variant `gemini-pro-orchestrator`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VariantPlannerDecl {
+    /// The variant's whole model id, as the listing gives it.
+    pub variant: String,
+    /// The listed model whose levels the variant's launch takes, such as `gemini-4-carbon`.
+    pub planner: String,
+    /// A note for the person reading the declaration; the loader ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// The launch field a variant's planner level is sent in (decision 0211): `planner`, of the kind's `launch_settings`.
+pub const PLANNER_FIELD: &str = "planner";
 
 /// Longest `stdin` a model listing may declare; a longer one is a problem with the declaration.
 pub const MAX_DISCOVER_STDIN: usize = 4096;
@@ -278,6 +329,9 @@ pub enum ListingFormat {
     ClaudeControl,
     /// The `model/list` reply of `app-server`, asked over the chat client's handshake (decision 0166, amendment).
     CodexAppServer,
+    /// The table `--list-models` prints after a preamble: a `provider model … thinking …` header, then one row per model
+    /// (decision 0166, amendment).
+    PiTable,
 }
 
 impl ModelDecl {
@@ -461,6 +515,21 @@ pub struct LiveSwitchDecl {
     #[serde(rename = "type")]
     pub kind: LiveSwitchType,
     pub text: String,
+    /// The line the terminal shows once the switch took effect, such as `Permissions: YOLO`. Only a switch typed after the
+    /// kind's `ready_screen` shows waits for it; matched as `ready_screen` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+/// Longest text a `ready_screen` or a live switch's `confirm` may declare.
+pub const MAX_SCREEN_TEXT_LEN: usize = 128;
+
+/// Whether `text` can be matched on a terminal screen: one non-blank line of at most [`MAX_SCREEN_TEXT_LEN`] bytes, with no
+/// control character.
+pub(crate) fn valid_screen_text(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= MAX_SCREEN_TEXT_LEN
+        && !text.chars().any(char::is_control)
 }
 
 /// A flag that can take a value: it starts with `-` and holds no spaces, `=` or control characters.
@@ -534,6 +603,99 @@ fn launch_args(flag: Option<&str>, args: Option<&[String]>, value: &str) -> Vec<
             .map(|arg| arg.replace(VALUE_PLACEHOLDER, value))
             .collect(),
         (None, None) => Vec::new(),
+    }
+}
+
+/// The launch options a kind takes through one JSON flag (decision 0211): a start whose model starts with
+/// `when_model_prefix` gets `<flag> {"<json_path>":{"<field id>":"<value>"}}` with the fields the service's settings set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchSettingsDecl {
+    /// The long flag that carries the JSON, such as `--settings`.
+    pub flag: String,
+    /// The top-level key the fields sit under, such as `orchestrator`.
+    pub json_path: String,
+    /// The fields, in declared order: 1 to [`MAX_LAUNCH_FIELDS`].
+    pub fields: Vec<LaunchFieldDecl>,
+    /// The start's model must start with this for the fields to be passed, such as `gemini-pro-orchestrator`.
+    pub when_model_prefix: String,
+}
+
+/// One launch field: its id, the label and the help the settings show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchFieldDecl {
+    pub id: String,
+    pub label: String,
+    pub help: String,
+}
+
+/// Most launch fields a kind may declare.
+pub const MAX_LAUNCH_FIELDS: usize = 8;
+
+/// Longest label or help text of a launch field.
+pub const MAX_LAUNCH_TEXT_LEN: usize = 200;
+
+impl LaunchSettingsDecl {
+    /// The declared field `id` names, if any.
+    #[must_use]
+    pub fn field(&self, id: &str) -> Option<&LaunchFieldDecl> {
+        self.fields.iter().find(|field| field.id == id)
+    }
+
+    /// Whether a start of `model` passes the settings: the model starts with the declared prefix.
+    #[must_use]
+    pub fn applies_to(&self, model: Option<&str>) -> bool {
+        model.is_some_and(|model| model.starts_with(&self.when_model_prefix))
+    }
+}
+
+fn launch_settings_problems(launch: &LaunchSettingsDecl, problems: &mut Vec<String>) {
+    let flag = &launch.flag;
+    if !flag.starts_with("--")
+        || flag.len() > MAX_OPTION_VALUE_LEN
+        || flag.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        problems.push(format!(
+            "launch_settings.flag {flag:?} must be a long flag such as --settings"
+        ));
+    }
+    if !valid_id(&launch.json_path) {
+        problems.push(format!(
+            "launch_settings.json_path {:?} must be 1 to {MAX_ID_LEN} characters of a-z, 0-9 and -",
+            launch.json_path
+        ));
+    }
+    if !valid_option_value(&launch.when_model_prefix) {
+        problems.push(format!(
+            "launch_settings.when_model_prefix {:?} must be a model id prefix",
+            launch.when_model_prefix
+        ));
+    }
+    if launch.fields.is_empty() || launch.fields.len() > MAX_LAUNCH_FIELDS {
+        problems.push(format!(
+            "launch_settings.fields must list 1 to {MAX_LAUNCH_FIELDS} fields"
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for field in &launch.fields {
+        if !valid_id(&field.id) || !seen.insert(field.id.as_str()) {
+            problems.push(format!(
+                "launch_settings field {:?} must have a unique id of a-z, 0-9 and -",
+                field.id
+            ));
+        }
+        for (name, text) in [("label", &field.label), ("help", &field.help)] {
+            if text.trim().is_empty()
+                || text.len() > MAX_LAUNCH_TEXT_LEN
+                || text.chars().any(char::is_control)
+            {
+                problems.push(format!(
+                    "launch_settings field {:?} {name} must be one line of text, 1 to {MAX_LAUNCH_TEXT_LEN} bytes",
+                    field.id
+                ));
+            }
+        }
     }
 }
 
@@ -647,6 +809,27 @@ pub struct SessionRefDecl {
     /// The hook payload field that carries the agent's id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learn: Option<String>,
+    /// The history file a run names its conversation in, read as a terminal run ends, for a CLI that reports no hook
+    /// (decision 0054, amended).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<HistoryRefDecl>,
+}
+
+/// A JSON-lines history file: one record per line, each naming the folder a run started in, the time (milliseconds)
+/// and the run's conversation, under the keys below (decision 0054, amended).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryRefDecl {
+    /// The folder the file is in, as `resume_transcript.dir` writes it: `{home}/.gemini/antigravity-cli`.
+    pub dir: String,
+    /// The file's name in that folder.
+    pub file: String,
+    /// The key that holds the folder a run started in.
+    pub folder: String,
+    /// The key that holds the record's time in milliseconds since the epoch.
+    pub time: String,
+    /// The key that holds the conversation id, a UUID.
+    pub conversation: String,
 }
 
 /// How a kind's status hooks are installed (0053).
@@ -833,10 +1016,27 @@ impl KindDecl {
 
     /// Whether a new run of an exited session can be started: a resume form, and a way to know the ref.
     pub fn resumable(&self) -> bool {
-        self.resume.is_some()
-            && self.session_ref.as_ref().is_some_and(|session_ref| {
-                session_ref.assign.is_some() || session_ref.learn.is_some()
-            })
+        self.resume_gap().is_none()
+    }
+
+    /// Why a new run of an exited session cannot start from this declaration, in plain words; `None` when it can. A
+    /// resume form alone is not enough: with no ref assigned, learned or read from a history file, nothing records the
+    /// ref a resume names (0160, 0054 amended).
+    pub fn resume_gap(&self) -> Option<String> {
+        if self.resume.is_none() {
+            return Some(format!("kind {} declares no resume form", self.id));
+        }
+        let knows_ref = self.session_ref.as_ref().is_some_and(|session_ref| {
+            session_ref.assign.is_some()
+                || session_ref.learn.is_some()
+                || session_ref.history.is_some()
+        });
+        (!knows_ref).then(|| {
+            format!(
+                "kind {} declares no way to learn or assign its agent ref (session_ref), so a run cannot be resumed",
+                self.id
+            )
+        })
     }
 
     /// Whether the kind can report `idle`, the state a first prompt waits for (0054): it has a status mechanism and maps
@@ -848,6 +1048,19 @@ impl KindDecl {
                 .events
                 .values()
                 .any(|target| *target == EventTarget::Idle)
+    }
+
+    /// The readiness marker a live switch without an idle state may wait for (decision 0083, amended): the kind's
+    /// `ready_screen`, but only for a kind whose marker and permission modes equal the built-in declaration of the same id.
+    /// A package or profile kind that declares a marker gets none, as a usage refresh is not run from one either.
+    pub fn ready_screen_of(&self) -> Option<&str> {
+        let declared = self.ready_screen.as_deref()?;
+        let built_in = crate::catalog::built_ins()
+            .into_iter()
+            .find(|built_in| built_in.id == self.id)?;
+        (built_in.ready_screen.as_deref() == Some(declared)
+            && built_in.permission_modes == self.permission_modes)
+            .then_some(declared)
     }
 
     /// Whether `agent.credentials.import` works for the kind.
@@ -903,6 +1116,29 @@ impl KindDecl {
             if session_ref.learn.as_deref().is_some_and(str::is_empty) {
                 problems.push("session_ref.learn must not be empty".to_owned());
             }
+            if let Some(history) = &session_ref.history {
+                if !valid_transcript_dir(&history.dir) {
+                    problems.push(format!(
+                        "session_ref.history.dir {:?} must be {{home}} or an absolute local folder, without ..",
+                        history.dir
+                    ));
+                }
+                if !valid_file_name(&history.file) {
+                    problems.push(format!(
+                        "session_ref.history.file {:?} must be a plain file name",
+                        history.file
+                    ));
+                }
+                if [&history.folder, &history.time, &history.conversation]
+                    .iter()
+                    .any(|key| key.is_empty())
+                {
+                    problems.push(
+                        "session_ref.history needs its folder, time and conversation keys"
+                            .to_owned(),
+                    );
+                }
+            }
         }
         if let Some(resume) = &self.resume {
             needs_placeholder("resume", resume, &mut problems);
@@ -924,8 +1160,12 @@ impl KindDecl {
         if let Some(accounts) = &self.accounts {
             accounts_problems(self.credentials.as_ref(), accounts, &mut problems);
         }
+        sign_in_problems(self, &mut problems);
         self.mode_problems(&mut problems);
         self.model_problems(&mut problems);
+        if let Some(launch) = &self.launch_settings {
+            launch_settings_problems(launch, &mut problems);
+        }
         self.effort_problems(&mut problems);
         self.fast_problems(&mut problems);
         self.inherited_env_problems(&mut problems);
@@ -1147,16 +1387,19 @@ impl KindDecl {
         effort: Option<&str>,
     ) -> Result<Vec<String>, AgentError> {
         let mut args = Vec::new();
+        // A grouped model's level is part of its variant id, so the variant is the model and no effort flag is passed.
+        let variant = self.grouped_variant(model, effort)?;
         if let Some(value) = model {
             let decl = self
                 .model
                 .as_ref()
                 .ok_or_else(|| self.unsupported("model"))?;
             check_option_value("model", value)?;
+            let sent = variant.as_deref().unwrap_or(value);
             args.extend(launch_args(
                 decl.flag.as_deref(),
                 decl.args.as_deref(),
-                value,
+                sent,
             ));
         }
         if let Some(value) = effort {
@@ -1166,13 +1409,53 @@ impl KindDecl {
                 .ok_or_else(|| self.unsupported("effort"))?;
             check_option_value("effort", value)?;
             self.check_effort(decl, model, value)?;
-            args.extend(launch_args(
-                decl.flag.as_deref(),
-                decl.args.as_deref(),
-                value,
-            ));
+            // A variant with a planner sends its level in the launch settings, never as a flag (decision 0211).
+            if variant.is_none() && self.planner_of(model).is_none() {
+                args.extend(launch_args(
+                    decl.flag.as_deref(),
+                    decl.args.as_deref(),
+                    value,
+                ));
+            }
         }
         Ok(args)
+    }
+
+    /// The planner a variant of a grouped model launches with (decision 0211), when the kind names one for `model`.
+    pub(crate) fn planner_of(&self, model: Option<&str>) -> Option<&str> {
+        let model = model?;
+        self.model
+            .as_ref()?
+            .discover
+            .as_ref()?
+            .variant_planners
+            .iter()
+            .find(|planner| planner.variant == model)
+            .map(|planner| planner.planner.as_str())
+    }
+
+    /// The variant id a grouped model's launch passes for `effort` (`<model>-<effort>`), when the kind's listing groups
+    /// levels and both are named. `None` for any other start, and for a variant with a planner: that variant is launched
+    /// by its listed id as it is, and its level goes to the planner setting (decision 0211).
+    fn grouped_variant(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Option<String>, AgentError> {
+        let grouped = self
+            .model
+            .as_ref()
+            .and_then(|model| model.discover.as_ref())
+            .is_some_and(|discover| discover.group_levels)
+            && self.planner_of(model).is_none();
+        match (grouped, model, effort) {
+            (true, Some(base), Some(level)) => {
+                let variant = format!("{base}-{level}");
+                check_option_value("model", &variant)?;
+                Ok(Some(variant))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// The `fast` declaration a start with fast mode asked for takes (decision 0165), or None when it is off. A kind with
@@ -1320,6 +1603,47 @@ impl KindDecl {
                 );
             }
         }
+        if model
+            .discover
+            .as_ref()
+            .is_some_and(|discover| discover.group_levels)
+            && self
+                .effort
+                .as_ref()
+                .is_none_or(|effort| effort.levels.is_empty())
+        {
+            problems.push(
+                "model.discover.group_levels needs effort.levels, the levels a listed label names"
+                    .to_owned(),
+            );
+        }
+        if let Some(discover) = model.discover.as_ref()
+            && !discover.variant_planners.is_empty()
+        {
+            if !discover.group_variants {
+                problems.push(
+                    "model.discover.variant_planners needs group_variants, the variants it names"
+                        .to_owned(),
+                );
+            }
+            if self
+                .launch_settings
+                .as_ref()
+                .is_none_or(|launch| launch.field(PLANNER_FIELD).is_none())
+            {
+                problems.push(format!(
+                    "model.discover.variant_planners needs the launch_settings field {PLANNER_FIELD:?}"
+                ));
+            }
+            for planner in &discover.variant_planners {
+                if !valid_option_value(&planner.variant) || !valid_option_value(&planner.planner) {
+                    problems.push(format!(
+                        "model.discover.variant_planners pairs {:?} with {:?}: each must be a valid model id",
+                        planner.variant, planner.planner
+                    ));
+                }
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         let mut defaults = 0;
         for choice in &model.choices {
@@ -1446,6 +1770,16 @@ impl KindDecl {
                     "{field}: live_switch.text must be one line of text without control characters"
                 ));
             }
+            if let Some(confirm) = mode
+                .live_switch
+                .as_ref()
+                .and_then(|switch| switch.confirm.as_deref())
+                && !valid_screen_text(confirm)
+            {
+                problems.push(format!(
+                    "{field}: live_switch.confirm must be one line of text without control characters, at most {MAX_SCREEN_TEXT_LEN} bytes"
+                ));
+            }
             if let Some(icon) = &mode.icon
                 && !valid_icon_name(icon)
             {
@@ -1475,6 +1809,13 @@ impl KindDecl {
                     "{field}: a mode with no args and no live_switch can only be the default"
                 ));
             }
+        }
+        if let Some(ready) = &self.ready_screen
+            && !valid_screen_text(ready)
+        {
+            problems.push(format!(
+                "ready_screen must be one line of text without control characters, at most {MAX_SCREEN_TEXT_LEN} bytes"
+            ));
         }
         match (
             &self.default_permission_mode,
@@ -1554,6 +1895,33 @@ impl KindDecl {
         {
             problems.push("status.result_field must not be empty".to_owned());
         }
+    }
+}
+
+/// `sign_in` is one of the four ways (`unknown` is refused). `accounts` needs credential files to import, and `own`,
+/// `host` or `accounts_planned` cannot sit beside an account login.
+fn sign_in_problems(decl: &KindDecl, problems: &mut Vec<String>) {
+    match decl.sign_in {
+        None => {}
+        Some(SignIn::Unknown) => {
+            problems.push("sign_in must be accounts, own, host or accounts_planned".to_owned());
+        }
+        Some(SignIn::Accounts) if !decl.credentials_supported() => {
+            problems.push(
+                "sign_in accounts needs credentials.files (the files an account keeps)".to_owned(),
+            );
+        }
+        Some(SignIn::Own) if decl.accounts_supported() => {
+            problems.push("sign_in own cannot be declared with accounts.login".to_owned());
+        }
+        Some(SignIn::Host) if decl.accounts_supported() => {
+            problems.push("sign_in host cannot be declared with accounts.login".to_owned());
+        }
+        Some(SignIn::AccountsPlanned) if decl.accounts_supported() => {
+            problems
+                .push("sign_in accounts_planned cannot be declared with accounts.login".to_owned());
+        }
+        Some(_) => {}
     }
 }
 
@@ -2163,8 +2531,24 @@ mod tests {
         let mut value = minimal();
         value["resume"] = serde_json::json!(["--resume", "{ref}"]);
         assert!(!parse(value.clone()).resumable());
+        // The resume form is declared, so the gap is the missing ref source, not the form.
+        let gap = parse(value.clone())
+            .resume_gap()
+            .expect("a resume form with no ref source");
+        assert!(
+            gap.contains("declares no way to learn or assign its agent ref"),
+            "{gap}"
+        );
+        assert!(!gap.contains("no resume form"), "{gap}");
         value["session_ref"] = serde_json::json!({ "learn": "session_id" });
-        assert!(parse(value).resumable());
+        assert!(parse(value.clone()).resumable());
+        assert_eq!(parse(value).resume_gap(), None);
+    }
+
+    #[test]
+    fn a_kind_without_a_resume_form_says_so() {
+        let gap = parse(minimal()).resume_gap().expect("no resume form");
+        assert!(gap.contains("declares no resume form"), "{gap}");
     }
 
     /// A fork form needs `{ref}`, and a ref learned from the run, since the fork's own id is never assigned (decision 0168).
@@ -2448,6 +2832,72 @@ mod tests {
         })
     }
 
+    /// A kind with credential files, with an account login when `login` is set, and `sign_in` when one is given.
+    fn with_sign_in(sign_in: &str, login: bool) -> Vec<String> {
+        problems_of(|value| {
+            value["credentials"] =
+                serde_json::json!({ "home_env": "FAKE_AGENT_HOME", "files": ["token.json"] });
+            if login {
+                value["accounts"] = serde_json::json!({ "login": ["login"] });
+            }
+            value["sign_in"] = serde_json::json!(sign_in);
+        })
+    }
+
+    #[test]
+    fn sign_in_is_absent_or_one_of_the_declared_ways() {
+        assert_eq!(parse(minimal()).sign_in, None);
+        let own = problems_of(|value| value["sign_in"] = serde_json::json!("own"));
+        assert!(own.is_empty(), "{own:?}");
+        let host = problems_of(|value| value["sign_in"] = serde_json::json!("host"));
+        assert!(host.is_empty(), "{host:?}");
+        let planned = problems_of(|value| value["sign_in"] = serde_json::json!("accounts_planned"));
+        assert!(planned.is_empty(), "{planned:?}");
+        let accounts = with_sign_in("accounts", true);
+        assert!(accounts.is_empty(), "{accounts:?}");
+        assert_eq!(
+            parse(serde_json::json!({
+                "id": "fake", "name": "Fake agent", "program": ["fake-agent"], "sign_in": "own"
+            }))
+            .sign_in,
+            Some(SignIn::Own)
+        );
+    }
+
+    #[test]
+    fn sign_in_accounts_needs_credential_files() {
+        let without = problems_of(|value| value["sign_in"] = serde_json::json!("accounts"));
+        assert_eq!(
+            without,
+            ["sign_in accounts needs credentials.files (the files an account keeps)"]
+        );
+    }
+
+    #[test]
+    fn sign_in_own_host_and_accounts_planned_are_refused_beside_an_account_login() {
+        assert_eq!(
+            with_sign_in("own", true),
+            ["sign_in own cannot be declared with accounts.login"]
+        );
+        assert_eq!(
+            with_sign_in("host", true),
+            ["sign_in host cannot be declared with accounts.login"]
+        );
+        assert_eq!(
+            with_sign_in("accounts_planned", true),
+            ["sign_in accounts_planned cannot be declared with accounts.login"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_sign_in_is_refused() {
+        let unknown = problems_of(|value| value["sign_in"] = serde_json::json!("sso"));
+        assert_eq!(
+            unknown,
+            ["sign_in must be accounts, own, host or accounts_planned"]
+        );
+    }
+
     #[test]
     fn the_json_fields_of_a_check_are_validated() {
         let check = |fields: serde_json::Value| {
@@ -2597,12 +3047,99 @@ mod tests {
             wild.live_switch,
             Some(LiveSwitchDecl {
                 kind: LiveSwitchType::Input,
-                text: "/mode wild".to_owned()
+                text: "/mode wild".to_owned(),
+                confirm: None,
             })
         );
         assert!(
             parse(minimal()).permission_modes.is_empty(),
             "a kind may declare none"
+        );
+    }
+
+    #[test]
+    fn the_shipped_gentle_shell_declares_a_typed_model_effort_and_a_pi_table_listing() {
+        const CORE: &str = include_str!("../kinds/gentle-shell.json");
+        const PACKAGE: &str =
+            include_str!("../../../packages/agents/massorca.gentle-shell/agents/gentle-shell.json");
+        assert_eq!(
+            CORE, PACKAGE,
+            "the package copy is byte-identical to the core one"
+        );
+        let kind = KindDecl::from_json(CORE).unwrap();
+        assert!(kind.problems().is_empty(), "{:?}", kind.problems());
+        let model = kind.model.as_ref().expect("a model is declared");
+        assert_eq!(model.flag.as_deref(), Some("--model"));
+        assert!(model.choices.is_empty(), "the choices come from no listing");
+        let discover = model
+            .discover
+            .as_ref()
+            .expect("the models are listed on demand");
+        assert_eq!(discover.format, ListingFormat::PiTable);
+        assert_eq!(discover.args, ["--list-models"]);
+        assert_eq!(discover.stdin, None);
+        assert!(
+            model.live.is_none(),
+            "a model change waits for the next resume"
+        );
+        let effort = kind.effort.as_ref().expect("an effort is declared");
+        assert_eq!(effort.flag.as_deref(), Some("--thinking"));
+        let levels: Vec<&str> = effort
+            .levels
+            .iter()
+            .map(|level| level.id.as_str())
+            .collect();
+        assert_eq!(
+            levels,
+            ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+    }
+
+    #[test]
+    fn a_ready_screen_and_a_confirm_line_are_one_line_of_screen_text() {
+        let declared = |ready: &str, confirm: &str| {
+            serde_json::json!({
+                "id": "gs", "name": "Gs", "program": ["gs"], "ready_screen": ready,
+                "permission_modes": [
+                    { "id": "normal", "label": "Normal" },
+                    {
+                        "id": "yolo", "label": "YOLO",
+                        "live_switch": { "type": "input", "text": "/gentle:mode yolo", "confirm": confirm }
+                    }
+                ],
+                "default_permission_mode": "normal"
+            })
+        };
+        let good = parse(declared("✿ waiting for input", "Permissions: YOLO"));
+        assert!(good.problems().is_empty(), "{:?}", good.problems());
+        assert_eq!(good.ready_screen.as_deref(), Some("✿ waiting for input"));
+        let switch = good.permission_mode("yolo").unwrap().live_switch.clone();
+        assert_eq!(
+            switch.and_then(|switch| switch.confirm).as_deref(),
+            Some("Permissions: YOLO")
+        );
+        let blank = parse(declared("  ", "Permissions: YOLO")).problems();
+        assert!(
+            blank.iter().any(|p| p.starts_with("ready_screen")),
+            "{blank:?}"
+        );
+        let control = parse(declared("ready\u{7}", "Permissions: YOLO")).problems();
+        assert!(
+            control.iter().any(|p| p.starts_with("ready_screen")),
+            "{control:?}"
+        );
+        let long = "x".repeat(MAX_SCREEN_TEXT_LEN + 1);
+        let confirm = parse(declared("ready", &long)).problems();
+        assert!(
+            confirm.iter().any(|p| p.contains("live_switch.confirm")),
+            "{confirm:?}"
+        );
+        assert!(
+            parse(declared("ready", " "))
+                .problems()
+                .iter()
+                .any(|p| p.contains("live_switch.confirm")),
+            "a blank confirm line is refused"
         );
     }
 
@@ -3115,6 +3652,77 @@ mod tests {
     }
 
     #[test]
+    fn a_grouped_model_launches_its_variant_for_the_picked_level_with_no_effort_flag() {
+        let antigravity = KindDecl::from_json(include_str!("../kinds/antigravity.json"))
+            .expect("antigravity parses");
+        assert_eq!(
+            antigravity
+                .option_args(Some("gemini-4-neon"), Some("xhigh"))
+                .expect("a level of a grouped model passes"),
+            ["--model", "gemini-4-neon-xhigh"]
+        );
+        assert_eq!(
+            antigravity
+                .option_args(Some("gemini-4-neon"), None)
+                .expect("a model without a level passes"),
+            ["--model", "gemini-4-neon"]
+        );
+        let (code, _) = refusal(antigravity.option_args(Some("gemini-4-neon"), Some("ultra")));
+        assert_eq!(code, codes::REQUEST_INVALID_PARAMS);
+
+        let claude = KindDecl::from_json(include_str!("../kinds/claude.json")).expect("parses");
+        assert_eq!(
+            claude
+                .option_args(Some("opus"), Some("high"))
+                .expect("an ungrouped kind keeps its effort flag"),
+            ["--model", "opus", "--effort", "high"]
+        );
+    }
+
+    #[test]
+    fn an_orchestrator_variant_launches_by_its_listed_id_whatever_level_is_picked() {
+        // agy lists the Orchestrator variants with no level suffix: `gemini-pro-orchestrator-neon-high` does not exist and
+        // agy falls back to its default model. The picked level goes to the planner setting only (decision 0211).
+        let antigravity = KindDecl::from_json(include_str!("../kinds/antigravity.json"))
+            .expect("antigravity parses");
+        for variant in [
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-argon",
+        ] {
+            assert_eq!(
+                antigravity
+                    .option_args(Some(variant), Some("high"))
+                    .expect("an Orchestrator variant with a level passes"),
+                ["--model", variant],
+                "{variant}"
+            );
+            assert_eq!(
+                antigravity
+                    .option_args(Some(variant), None)
+                    .expect("an Orchestrator variant without a level passes"),
+                ["--model", variant],
+                "{variant}"
+            );
+        }
+    }
+
+    #[test]
+    fn group_levels_needs_the_effort_levels_it_reads_from_the_labels() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(include_str!("../kinds/antigravity.json")).expect("json");
+        value.as_object_mut().expect("an object").remove("effort");
+        let decl = KindDecl::from_json(&value.to_string()).expect("parses");
+        assert!(
+            decl.problems()
+                .iter()
+                .any(|problem| problem.contains("group_levels")),
+            "{:?}",
+            decl.problems()
+        );
+    }
+
+    #[test]
     fn the_built_in_kinds_list_models_only_where_their_vendor_has_a_listing() {
         let claude =
             KindDecl::from_json(include_str!("../kinds/claude.json")).expect("claude parses");
@@ -3155,12 +3763,14 @@ mod tests {
 
         let gentle =
             KindDecl::from_json(include_str!("../kinds/gentle-shell.json")).expect("parses");
-        assert!(
-            gentle
-                .model
-                .as_ref()
-                .is_none_or(|model| model.discover.is_none())
-        );
+        let discover = gentle
+            .model
+            .as_ref()
+            .and_then(|model| model.discover.as_ref())
+            .expect("gentle-shell lists its models on demand");
+        assert_eq!(discover.format, ListingFormat::PiTable);
+        assert_eq!(discover.args, ["--list-models"]);
+        assert_eq!(discover.stdin, None);
     }
 
     #[test]
@@ -3284,17 +3894,30 @@ mod tests {
             .map(|level| level.id.as_str())
             .collect();
         assert_eq!(levels, ["low", "medium", "high", "xhigh", "max"]);
+        // No kind default: a grouped model preselects its own first listed level (the picker's fallback).
         assert_eq!(
             antigravity
                 .effort
                 .as_ref()
                 .and_then(|effort| effort.default.as_deref()),
-            Some("high")
+            None
         );
 
         let gentle = KindDecl::from_json(include_str!("../kinds/gentle-shell.json"))
             .expect("gentle-shell parses");
-        assert!(gentle.model.is_none() && gentle.effort.is_none());
+        let gentle_model = gentle.model.as_ref().expect("gentle-shell takes a model");
+        assert_eq!(gentle_model.flag.as_deref(), Some("--model"));
+        assert!(
+            gentle_model.choices.is_empty(),
+            "no listing declares its choices"
+        );
+        assert_eq!(
+            gentle
+                .effort
+                .as_ref()
+                .and_then(|effort| effort.flag.as_deref()),
+            Some("--thinking")
+        );
     }
 
     fn with_sources(credentials: serde_json::Value) -> Vec<String> {

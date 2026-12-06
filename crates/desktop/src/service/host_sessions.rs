@@ -175,6 +175,7 @@ async fn read(client: &Client) -> Option<HostAgents> {
         client.workspace_list(&WorkspaceListParams {
             project: None,
             include_archived: false,
+            parent: None,
         })
     );
     let sessions = sessions.ok()?;

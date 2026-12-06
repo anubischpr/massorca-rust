@@ -6,6 +6,8 @@ pub const SERVICE_TOOLS: &str = "service-tools/1";
 pub const PROJECTS: &str = "projects/1";
 /// `project.init_git` (decision 0115): turning a folder project into a git project.
 pub const PROJECT_INIT_GIT: &str = "project-init-git/1";
+/// `project.clone` (decision 0201): cloning a git URL into a new folder on the host and registering it.
+pub const PROJECT_CLONE: &str = "project-clone/1";
 /// `project.update` (decision 0091): changing a project's icon.
 pub const PROJECT_UPDATE: &str = "project-update/1";
 /// The colour of a Lucide project icon (`ProjectIcon::Lucide` `color`): an older service would drop it silently.
@@ -37,6 +39,10 @@ pub const WORKSPACE_STOP_RUNS: &str = "workspace-stop-runs/1";
 pub const WORKSPACE_ARCHIVE: &str = "workspace-archive/1";
 /// `workspace.pin` and `workspace.unpin` (decision 0187): a pin is stored, and no listing is ordered by it.
 pub const WORKSPACE_PIN: &str = "workspace-pin/1";
+/// `workspace.set_parent`, the `parent` field of a workspace and the `parent` filter of `workspace.list` (decision 0202).
+pub const WORKSPACE_LINEAGE: &str = "workspace-lineage/1";
+/// Manual one-line row name (`row_name`) on `Workspace` and `WorkspaceUpdateParams` (decision 0230).
+pub const WORKSPACE_ROW_NAME: &str = "workspace-row-name/1";
 pub const EVENTS: &str = "events/1";
 pub const CONFIG: &str = "config/1";
 /// Paired devices and pairing offers (decision 0041).
@@ -51,6 +57,12 @@ pub const PAIRING_CANCEL: &str = "pairing-cancel/1";
 pub const TERMINALS: &str = "terminals/1";
 /// `terminal.wait`: a bounded wait for a terminal's exit (decision 0087).
 pub const TERMINAL_WAIT: &str = "terminal-wait/1";
+/// `include_secrets` on `terminal.create`: injects global and project vault secrets into a host-admin terminal
+/// (decision 0232). A service without it would ignore the field, so the client refuses before sending.
+pub const TERMINAL_SECRETS_ENV: &str = "terminal-secrets-env/1";
+/// `terminal.ref_add`, `terminal.ref_remove` and `references` on `terminal.list`: cross-workspace terminal references
+/// (decision 0231).
+pub const TERMINAL_REFERENCE: &str = "terminal-reference/1";
 /// Binary frame kinds beyond JSON; terminal output rides on frame kind `0x02`.
 pub const BINARY_FRAMES: &str = "binary-frames/1";
 /// Agent methods (`agent.*`) and the agent watch stream (decision 0057).
@@ -206,3 +218,5 @@ pub const ORCHESTRATION: &str = "orchestration/1";
 /// acts as that run, which may create sessions, workspaces and terminals only in its own project. A client without it
 /// acts as the owner, as before.
 pub const AGENT_RUN_IDENTITY: &str = "agent-run-identity/1";
+/// `marketplace.catalog.audit` (SKL-43): every Marketplace row on the host, with whether its page opens. Read only.
+pub const MARKETPLACE_AUDIT: &str = "marketplace-audit/1";

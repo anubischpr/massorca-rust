@@ -132,3 +132,32 @@ and 0176 stands (the refresh token never leaves core-agents).
   Codex's app-server answers `account/rateLimits/read` from the backend, no
   turn either. Neither claim was checked against the real CLIs here: tests
   use a fake vendor command only.
+
+## Amendment 2026-12-01: how a kind signs in
+
+The desktop could not tell a kind that signs in with its own configuration
+(nothing for MassOrca to add) from a kind that has accounts in the product
+that MassOrca has not built yet: both reported `credentials.supported: false`.
+A kind now declares how it signs in, with a top-level `sign_in` in its
+declaration (beside `accounts`):
+
+- `accounts`: the account flow MassOrca runs, as Claude and Codex (Codex has
+  no `accounts.login`; its accounts are imported credential files).
+- `own`: the kind signs in with its own configuration, as Gentle Shell.
+- `host` (design ruling A123): the kind's single account is the one its own
+  CLI is signed in with on this host. It is shown read-only, as Antigravity
+  declares it. Its `credentials.supported` stays `false`.
+- `accounts_planned`: the product has accounts that MassOrca has not built.
+  No bundled kind declares it now; it stays a valid value.
+
+- **Refused.** `accounts` needs credential files (`credentials.files`).
+  `own`, `host` and `accounts_planned` are refused beside an account login
+  (`accounts.login`). Any other value is refused.
+- **Absent** means: `accounts` when the kind has credential files, else no
+  value. An older peer sends none; a client derives the value the same way.
+- **Unknown values** from a newer peer decode as `unknown`. A client treats
+  `unknown` like `own`: it shows the kind's own sign-in card and never offers
+  Add or Remove.
+- **Wire.** `agent.kinds` shows the value as `credentials.sign_in`. A peer
+  that predates it sends none, and a client reads `accounts` when
+  `credentials.supported` is set, else no value.

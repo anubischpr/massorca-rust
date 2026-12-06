@@ -13,6 +13,7 @@ mod error;
 mod generated_names;
 mod in_place;
 mod layout;
+mod lineage;
 mod names;
 mod path_limit;
 mod paths;

@@ -31,6 +31,7 @@ is `docs/inventory/agents.md` (AG-xx) and `agent-status.md` (STAT-xx).
   homes/<kind>/           0056 credential home; moved to accounts/ on first access (0059)
   accounts/<kind>/<id>/   credential home per account (0059)
   runs/<session>/         generated hook settings for a run (0053); `starting` while a start is unsettled
+  model-listings/<kind>.json  last good `pi-table` model listing and its program version (0166, amendment)
 ```
 
 ## Kind packages (decision 0059)
@@ -142,6 +143,9 @@ directory that does not exist has no kinds.
   attached to a prompt is named, with `{path}` for its path, for example `"@{path}"` for Claude.
 - `session_ref.assign`: args added at the first launch with a generated
   UUID as `{ref}`. `learn`: payload field that carries the agent's own id.
+  `history` (`{ dir, file, folder, time, conversation }`, decision 0054, amended): a JSON-lines file under the
+  home that names each run's conversation, read when a terminal run ends and no ref is known yet (Antigravity:
+  `{home}/.gemini/antigravity-cli/history.jsonl`, keys `workspace`, `timestamp`, `conversationId`).
 - `resume`: args for a new run of an exited session; absent means not
   resumable. `resume_transcript` (`{ env?, dir, glob }`) says where the CLI saves one
   conversation per ref, and `resume_not_found_pattern` is a regular expression over a failed
@@ -180,6 +184,11 @@ directory that does not exist has no kinds.
   names (no separator, `..`, drive or absolute path). Every declared file is required by
   import unless `optional` lists it (decision 0097). `state` declares how the CLI's own state
   file is built and repaired (decision 0099).
+- `sign_in` (top level, decision 0056 amendment of 2026-12-01): `accounts`, `own`, `host` or
+  `accounts_planned`. `accounts` needs `credentials.files`; `own`, `host` and `accounts_planned`
+  are refused beside `accounts.login`. Absent means `accounts` when the kind has credential files,
+  else no value. It reaches `agent.kinds` as `credentials.sign_in`; a client treats `unknown` like
+  `own`.
 - `permission_modes` and `default_permission_mode` (decision 0083): optional together. Each
   mode has the vendor's `id` and `label`, `args` that select it at launch (placed after the
   kind's own `args`), an optional deterministic `live_switch` typed into a running session,
@@ -189,6 +198,9 @@ directory that does not exist has no kinds.
   start another mode in without failing. `default_permission_mode` names the mode the vendor
   CLI starts in by itself; it is informational, may differ by CLI version, and is never shown
   as a session's mode. The built-in modes and their sources are in decision 0083.
+- `ready_screen` (decision 0083, amended), optional: the text the run's terminal shows once the agent waits for input. A
+  mode with only a live switch in a kind with no idle state is typed once it shows, and its `live_switch.confirm` line is
+  awaited; a run whose screen starts working, or whose line never shows, stops that switch with a note and is not retried.
 - `launch_values` (decision 0164), optional: the vendor's spellings of the mode's launch value, in preference order.
   `args` then holds `{value}` exactly once, right after its flag. At launch the first spelling the CLI's `--help` lists
   for that flag is passed, and the first spelling when the help lists none or cannot be read. The help is the
@@ -243,10 +255,10 @@ returns `fetched_at_ms` when a listing succeeded, and `error` (`cli_missing`, `n
 - Declaration: `model.discover` holds `args` (after the kind's program), an optional `stdin` written then closed, and a
   `format`. `lines` reads `id<TAB>label` per line (`agy models`); `claude-control` reads the stream-json
   `control_response` to the `list_models` request that a `-p` run takes on stdin. Built-in discovery is declared by
-  `antigravity`, `claude` and `codex`. `codex-app-server` (decision 0166, amendment) runs `app-server`, sends the chat
-  client's handshake one reply at a time, reads each `model/list` page (following `nextCursor` for at most ten pages), and
-  declares no `stdin`. Gentle Shell (no model
-  option) does not list.
+  `antigravity`, `claude`, `codex` and `gentle-shell`. `codex-app-server` (decision 0166, amendment) runs `app-server`,
+  sends the chat client's handshake one reply at a time, reads each `model/list` page (following `nextCursor` for at most
+  ten pages), and declares no `stdin`. `pi-table` (decision 0166, amendment) reads the table `--list-models` prints after
+  a preamble; see the Gentle Shell bullet below.
 - Run: the program resolves as a start resolves it. The account home is set in `credentials.home_env`, the names a
   check strips and the run identity names are removed, and the process is started with `massorca_process::command`.
   It runs under a 15 second limit (`MASSORCA_MODEL_LISTING_TIMEOUT_MS` for tests), its stdout is read to 8 MiB, and its
@@ -262,13 +274,20 @@ returns `fetched_at_ms` when a listing succeeded, and `error` (`cli_missing`, `n
 - Refusals: a kind that is not enabled is refused with `agent.kind_not_enabled`, as a start refuses it. An account of
   another kind, or an unknown one, is refused with `agent.account_not_found`, and an account with no usable home with
   `agent.credentials_invalid`.
+- Gentle Shell (decision 0166, amendment): its `pi-table` listing runs `--list-models`, which may provision the agent
+  home, so it runs only when `agent.models` asks for it, never in the background `agent.kinds` starts. It runs once per
+  installed program version, keyed by the resolved program path with its size and modified time (no `--version`). The
+  outcome, a table or a failure, is kept for that version, and `refresh` does not run it again. A run that printed a table
+  lists it even when it exits non-zero; output with no table is `failed`, never an empty list. The stamp is cached with
+  the answer in memory, so a restart runs the program once more.
 - Versioned labels (decision 0166, amendment): a declared model whose listed row names the model the vendor resolves
   it to (Claude's `resolvedModel`) shows a label derived from that id: the family word title-cased, then the version
   numbers joined by dots, so `claude-opus-5-5` reads as `Opus 5.5`. A trailing eight-digit date and a bracketed variant
   are dropped. Any other shape, or no resolved id, keeps the declared label. `agent.models` shows it on the declared row,
   and `agent.kinds` shows it on `model.choices[].label` from the last listing of the kind's active account (or of the
   usual home when the kind has never had an account). A discovered row keeps the vendor's own label.
-- Background listing (decision 0166, amendment): when a detected, enabled kind that declares `model.discover` has an
+- Background listing (decision 0166, amendment): when a detected, enabled kind that declares `model.discover` (other than
+  `pi-table`) has an
   active account whose listing is missing or stale (the cache would not answer it fresh), `agent.kinds` starts one
   listing for that account on its own thread and answers at once with the labels it has. A second call while that
   listing is under way starts none. The listing runs as `agent.models` runs it (account home, time limit, failure
@@ -308,6 +327,21 @@ the local logs (0154 and 0176, amendments of 2026-11-29).
 - Secret: `Credential::token()` and `account_id()` are `Secret`s: zeroed on drop, `Debug` is `[redacted]`, no
   `Display`, `Serialize` or `Clone`; never logged, never in argv, a child's environment or a protocol type.
 
+## Usual key access (decision 0176, amendment for Gentle Shell)
+
+`Agents::with_usual_key(kind, url, source, |checked, key| ...)` (`usual_key.rs`) checks `url` first, then lends the API
+key a built-in agent keeps in the person's usual home, as a `UsualKey` (`Secret` plus `Fingerprint`). Its one caller is
+the server's Gentle Shell usage reader (`features/usage/nan_api.rs`, decision 0158).
+
+- Table: code only (`USUAL_KEYS`). `gentle-shell`: `<agent home>/auth.json`, entry `nan` (`type` absent or
+  `api_key`), field `key`; agent home `PI_CODING_AGENT_DIR`, else `<user home>/.gentle-shell/agent`; fallback
+  `NAN_API_KEY`. Origin `https://cloud-api.nan.builders` in `vendor_endpoint`'s table.
+- A usable key is trimmed, non-empty, without CR or LF, and does not start with `!` (a shell command to the agent,
+  never run). The file is read only, at lend time, with `credentials::read_exact_capped`; never written, logged or
+  stored.
+- `KeySource` injects the environment and the user home; `KeySource::process()` is empty in a build with test hooks.
+- `Agents::kind_enabled(kind)`: the kind is declared, valid and its package enabled; the reader's row needs it.
+
 ## Session record (`AgentSession`)
 
 | Field | Meaning |
@@ -342,7 +376,7 @@ Capability `agents/1`, and `agent-modes/1` for permission modes (decision 0083).
 
 | Method | Permission | Params | Result |
 |---|---|---|---|
-| `agent.kinds` | read | — | `{ kinds: [{ id, name, icon, owner, installed (deprecated: = detected), detected, package: { state, id?, version? }, program_path?, resumable, status_mechanism, credentials: { supported, imported }, problems, permission_modes?: [{ id, label, description?, bypass, live_switch, may_fall_back, icon?, tone?, selectable? }], default_permission_mode?, model?: { choices?: [{ id, label, default?, efforts?, fast? }] }, effort?: { levels?: [{ id, label }], default? }, fast?: { supported, reason? } }] }` |
+| `agent.kinds` | read | — | `{ kinds: [{ id, name, icon, owner, installed (deprecated: = detected), detected, package: { state, id?, version? }, program_path?, resumable, status_mechanism, credentials: { supported, imported, sign_in? }, problems, permission_modes?: [{ id, label, description?, bypass, live_switch, may_fall_back, icon?, tone?, selectable? }], default_permission_mode?, model?: { choices?: [{ id, label, default?, efforts?, fast? }] }, effort?: { levels?: [{ id, label }], default? }, fast?: { supported, reason? } }] }` |
 | `agent.start` | workspace, or none for a session with no project | `workspace?`, `kind`, `prompt?`, `args?`, `env?`, `read_only?`, `title?`, `cols?`, `rows?`, `request_id?`, `permission_mode?`, `model?`, `effort?`, `fast?`, `account?` | `AgentSession`. An absent `workspace` needs capability `agent-no-project/1`; `model` and `effort` need `agent-options/1`; `fast` needs `agent-fast/1` (decision 0165); `account` needs `workspace-startup-agent/1` (decision 0175). The client refuses each before sending when the service does not offer it. |
 | `agent.list` | read | `workspace?`, `include_archived?` | `{ sessions }`, newest first; archived sessions only with `include_archived` (capability `agent-archive/1`) |
 | `agent.show` | read | `session` | `AgentSession` |
@@ -610,8 +644,9 @@ exit is cleared, and its activity is absent until the new run reports. The calle
 environment of the first start are not kept, so a resumed run gets the kind's own arguments, the
 resume arguments, and the model and effort flags of the start (decision 0168) when the kind still takes them; a stored model or effort it no longer takes is left out, the run's notes say so, and the record is rewritten to what the run uses. The run is registered under the status lock before its program starts, as in
 `agent.start`, so its first hook report is accepted. Refusals: `agent.busy` while the run is live;
-`agent.resume_unavailable` when the kind is no longer declared, declares no resume form, or the
-session's ref is not known yet (a Codex session learns its ref at a turn's end), or its last run has
+`agent.resume_unavailable` when the kind is no longer declared, declares no resume form, declares no
+`session_ref` to assign or learn the ref from (its reason says so), or the session's ref is not known yet (a
+Codex session learns its ref at a turn's end), or its last run has
 no recorded end (no terminal and no exit; decision 0058); `agent.resume_not_found` when the
 session's `resume` state says so (below); `agent.not_installed`
 when no program of the kind resolves; `agent.workspace_busy` when another session writes in the
@@ -681,6 +716,14 @@ Every session view carries `resume: { available, code?, reason? }`, set by the s
   mark.
 
 `agent.resume` refuses a session whose state is `agent.resume_not_found` before it starts a run.
+
+Automatic resume after a service restart (decision 0054, amended; `crates/core-agents/src/sessions/restart.rs`): when a
+service starts, each session whose last run the previous service stopped (`service_stopped`), that is neither archived
+nor released, and that can resume now, starts once through the same resume. Its run's notes say it was resumed
+automatically after the restart, and `agent status` prints them. A session that the user stopped, one that exited on its
+own, or one whose resume is refused stays exited with its reason; a resume that fails is not tried again at that start.
+Known gap: a terminal run does not survive a service restart (keeping it alive in a separate terminal process is out of
+scope for the first version); the restart ends it and the automatic resume starts it again.
 
 ### Crash-safe start
 
@@ -1000,6 +1043,14 @@ logs one that fails, by session id and error code, without stopping.
   (truncated to 16 KiB on a character boundary; a `done` without it clears the result);
   any accepted report sets `agent_ref` from the `session_ref.learn` field when none is
   set. A payload over 64 KiB is refused with `request.invalid_params`.
+  A terminal run that ends with no ref learns it from `session_ref.history` instead (decision 0054, amended):
+  the first record of the run's folder from the session's creation to the end of the run names the conversation.
+  A run the service finds left live at its start (no end recorded) learns it the same way in
+  `mark_stale_on_startup`, up to that start, before an automatic resume reads the session. Two different
+  conversations in the window name none when another session of the kind ran in that folder during it, whether
+  still running or ended inside it. The file is read-only, bounded to its newest 4 MiB, never followed through a
+  link, and a malformed line is skipped. A copy of the kind installed before this declaration learns at the
+  package refresh, which follows the start pass, so a run left live at that one start is not learned.
 - Exits: a sweep checks the terminals of live runs every 200 ms; `agent.stop` applies
   the exit it gets back from the terminal at once. A run that exits while `working` or
   `waiting` becomes `done` / `interrupted` with source `process`, also for runs found

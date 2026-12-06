@@ -8,7 +8,7 @@ use massorca_core_store::Store;
 use massorca_protocol::{ErrorBody, codes};
 use serde_json::Value;
 
-use super::board_place::{board_place, team_project_place};
+use super::board_place::{board_place, run_own_team, team_id_of, team_project_place};
 use super::{Permission, Principal, require_run_scope};
 use crate::context::AppState;
 
@@ -116,6 +116,8 @@ const SCOPED: &[&str] = &[
     "terminal.create",
     "terminal.input",
     "terminal.kill",
+    "terminal.ref_add",
+    "terminal.ref_remove",
     "terminal.resize",
     // Workspaces, by `workspace` or `project`.
     "workspace.archive",
@@ -123,6 +125,7 @@ const SCOPED: &[&str] = &[
     "workspace.pin",
     "workspace.remove",
     "workspace.rename",
+    "workspace.set_parent",
     "workspace.stop_runs",
     "workspace.unarchive",
     "workspace.unpin",
@@ -183,6 +186,7 @@ const READS: &[&str] = &[
     "hosted_review.refresh_now",
     "host.memory",
     "host.ports",
+    "marketplace.catalog.audit",
     "marketplace.service.status",
     "network.status",
     "orchestration.request_show",
@@ -375,6 +379,7 @@ const HOST_WIDE: &[&str] = &[
     "marketplace.service.connect",
     "marketplace.service.disconnect",
     "project.add",
+    "project.clone",
     "project.trust_script",
     "service.shutdown",
     "skills.agents",
@@ -465,6 +470,10 @@ const PLACE_KEYS: &[(&str, PlaceOf)] = &[
     ("project", Place::Project),
 ];
 
+/// Methods whose `parent` names a workspace, not a session: a workspace's parent link (decision 0202) and the children
+/// filter of `workspace.list`. Elsewhere `parent` is `agent.delegate`'s session.
+const WORKSPACE_PARENT_KEYED: &[&str] = &["workspace.list", "workspace.set_parent"];
+
 /// Every place a request of `method` names, one per key it sends (decision 0191): a caller cannot hide a second place
 /// behind its own session. A Board read's `project` is a project of the team it names.
 fn places_of(method: &str, params: &Value) -> Vec<Place> {
@@ -484,6 +493,7 @@ fn places_of(method: &str, params: &Value) -> Vec<Place> {
                     team: text("team").unwrap_or_default(),
                     project: named,
                 },
+                "parent" if WORKSPACE_PARENT_KEYED.contains(&method) => Place::Workspace(named),
                 _ => place(named),
             })
         })
@@ -592,9 +602,14 @@ pub(crate) async fn guard_run(
         params.clone(),
     );
     tokio::task::spawn_blocking(move || {
-        guard_with(&principal, &method, permission, &params, |place| {
-            locate(&state, place)
-        })
+        guard_with_member(
+            &principal,
+            &method,
+            permission,
+            &params,
+            |place| locate(&state, place),
+            |place| own_team_place(&state.store, &principal, place),
+        )
     })
     .await
     .unwrap_or_else(|_| {
@@ -605,14 +620,54 @@ pub(crate) async fn guard_run(
     })
 }
 
-/// [`guard_run`] with the places found by `locate`. For a scoped method a run's request must name a place, every place
-/// it names must resolve, and each must lie in its scope; a write into a terminal must reach an agent run's terminal.
+/// Board reads a run may make of its own team's tasks and team projects wherever they run (decision 0191, S1): reads
+/// match what it may already change.
+const MEMBER_READS: &[&str] = &["task.list", "task.show", "team.board", "team.project_show"];
+
+/// The team a Board place belongs to: a task's team, or the team of a team project a Board read names; `None` when it
+/// does not resolve.
+fn board_team(store: &Store, place: &Place) -> Option<String> {
+    match place {
+        Place::Task(id) => Some(store.get_task(id).ok()??.team_id),
+        Place::TeamProject { team, project } => {
+            team_project_place(store, team, project).ok()??;
+            team_id_of(store, team).ok()?
+        }
+        _ => None,
+    }
+}
+
+/// Whether `place` belongs to the team of the Board task whose session the run is (S1), by the Board write rule's
+/// membership lookup ([`run_own_team`]). Never another team's.
+fn own_team_place(store: &Store, principal: &Principal, place: &Place) -> bool {
+    let (Some(run), Some(team)) = (principal.run(), board_team(store, place)) else {
+        return false;
+    };
+    run_own_team(store, run).ok().flatten().as_deref() == Some(team.as_str())
+}
+
+/// [`guard_run`] with the places found by `locate`, and no Board membership.
+#[cfg(test)]
 fn guard_with(
     principal: &Principal,
     method: &str,
     permission: Permission,
     params: &Value,
     locate: impl Fn(&Place) -> Option<Located>,
+) -> Result<(), ErrorBody> {
+    guard_with_member(principal, method, permission, params, locate, |_| false)
+}
+
+/// [`guard_run`] with the places found by `locate`. For a scoped method a run's request must name a place, every place
+/// it names must resolve, and each must lie in its scope; a write into a terminal must reach an agent run's terminal. A
+/// Board read ([`MEMBER_READS`]) of a place `own_team` says is the run's own team passes wherever it runs (S1).
+fn guard_with_member(
+    principal: &Principal,
+    method: &str,
+    permission: Permission,
+    params: &Value,
+    locate: impl Fn(&Place) -> Option<Located>,
+    own_team: impl Fn(&Place) -> bool,
 ) -> Result<(), ErrorBody> {
     let Some(run) = principal.run() else {
         return Ok(());
@@ -631,6 +686,9 @@ fn guard_with(
         return Err(no_place(run, method));
     }
     for place in &places {
+        if MEMBER_READS.contains(&method) && own_team(place) {
+            continue;
+        }
         let Some(located) = locate(place) else {
             return Err(no_place(run, method));
         };
@@ -844,6 +902,51 @@ mod tests {
     }
 
     #[test]
+    fn a_run_references_terminals_only_when_both_workspaces_are_in_scope() {
+        for method in ["terminal.ref_add", "terminal.ref_remove"] {
+            // Both ws-9 (target) and shell/ws-1 (source) are in proj-1 -> allowed.
+            assert!(
+                guard(
+                    method,
+                    serde_json::json!({ "workspace": "ws-9", "terminal": "shell" })
+                )
+                .is_ok(),
+                "{method}"
+            );
+            // Target workspace in proj-2 -> refused.
+            assert_eq!(
+                refused(
+                    method,
+                    serde_json::json!({ "workspace": "ws-2", "terminal": "shell" })
+                )
+                .code,
+                codes::PERMISSION_RUN_SCOPE,
+                "{method}"
+            );
+            // Source terminal in proj-2 -> refused even when target workspace is in proj-1.
+            assert_eq!(
+                refused(
+                    method,
+                    serde_json::json!({ "workspace": "ws-1", "terminal": "far-shell" })
+                )
+                .code,
+                codes::PERMISSION_RUN_SCOPE,
+                "{method}"
+            );
+            // Missing terminal -> fails closed.
+            assert_eq!(
+                refused(
+                    method,
+                    serde_json::json!({ "workspace": "ws-1", "terminal": "missing" })
+                )
+                .code,
+                codes::PERMISSION_RUN_SCOPE,
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
     fn a_missing_or_unresolved_place_fails_closed() {
         let missing = refused("agent.start", serde_json::json!({ "kind": "claude" }));
         assert_eq!(missing.code, codes::PERMISSION_RUN_SCOPE);
@@ -923,6 +1026,65 @@ mod tests {
     }
 
     #[test]
+    fn a_run_links_a_parent_and_lists_children_only_within_its_scope() {
+        // For these methods `parent` names a workspace, so the parent is checked like the child (decision 0202).
+        assert!(
+            guard(
+                "workspace.set_parent",
+                serde_json::json!({ "workspace": "ws-1", "parent": "ws-9" })
+            )
+            .is_ok()
+        );
+        for params in [
+            serde_json::json!({ "workspace": "ws-1", "parent": "ws-2" }),
+            serde_json::json!({ "workspace": "ws-2", "parent": "ws-1" }),
+        ] {
+            assert_eq!(
+                refused("workspace.set_parent", params).code,
+                codes::PERMISSION_RUN_SCOPE
+            );
+        }
+        assert!(
+            guard(
+                "workspace.set_parent",
+                serde_json::json!({ "workspace": "ws-9", "no_parent": true })
+            )
+            .is_ok()
+        );
+        let read = |params: Value| {
+            guard_with(
+                &run_principal(),
+                "workspace.list",
+                Permission::Read,
+                &params,
+                host,
+            )
+        };
+        assert!(read(serde_json::json!({ "parent": "ws-9" })).is_ok());
+        assert_eq!(
+            read(serde_json::json!({ "parent": "ws-2" }))
+                .unwrap_err()
+                .code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+        assert_eq!(
+            places_of(
+                "workspace.set_parent",
+                &serde_json::json!({ "workspace": "ws-1", "parent": "ws-9" })
+            ),
+            [
+                Place::Workspace("ws-9".to_owned()),
+                Place::Workspace("ws-1".to_owned()),
+            ]
+        );
+        // Elsewhere `parent` still names a session, as `agent.delegate`'s does.
+        assert_eq!(
+            places_of("agent.delegate", &serde_json::json!({ "parent": "own" })),
+            [Place::Session("own".to_owned())]
+        );
+    }
+
+    #[test]
     fn host_wide_vault_and_device_operations_are_refused_and_a_secret_request_is_not() {
         for method in [
             "secret.set",
@@ -948,6 +1110,14 @@ mod tests {
             "{}",
             refused.message
         );
+    }
+
+    /// A run cannot add a project, by registering a folder or by cloning one onto the host (decision 0201).
+    #[test]
+    fn a_run_cannot_add_or_clone_a_project() {
+        for method in ["project.add", "project.clone"] {
+            assert_eq!(run_guard(method), Some(RunGuard::Refused), "{method}");
+        }
     }
 
     /// Team records a team starts work from later are checked by their handlers, not open (decision 0191, G-c).

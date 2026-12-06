@@ -10,8 +10,10 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
+use massorca_protocol::methods::agents::SignIn;
 use zeroize::Zeroizing;
 
+use crate::kind::KindDecl;
 pub(crate) use account::{host_use, refuse_host_removal};
 use codec::MAX_BLOB_BYTES;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -34,8 +36,10 @@ pub enum NativeIdentity {
     Unsupported,
 }
 
-/// A kind whose sign-in belongs to the agent itself, and which MassOrca shows as its single `host` account.
-struct NativeIdentityKind {
+/// A kind's native identity reader: the kind it reads for and the reader. `owner` and `sign_out` only word the refusal
+/// that names where the person signs out. The table names no host kind: a declaration does that
+/// ([`has_native_identity`]).
+struct NativeIdentityReader {
     kind: &'static str,
     /// Who owns the sign-in, and how the person signs out there.
     owner: &'static str,
@@ -43,23 +47,26 @@ struct NativeIdentityKind {
     read: fn(&Path) -> NativeIdentity,
 }
 
-/// The kinds with a native identity reader: the one place that says which kinds these are.
-const NATIVE_IDENTITY_KINDS: &[NativeIdentityKind] = &[NativeIdentityKind {
+/// The kinds with a native identity reader.
+const NATIVE_IDENTITY_READERS: &[NativeIdentityReader] = &[NativeIdentityReader {
     kind: "antigravity",
     owner: "Antigravity",
     sign_out: "/logout inside agy",
     read: read_identity,
 }];
 
-fn native_kind(kind: &str) -> Option<&'static NativeIdentityKind> {
-    NATIVE_IDENTITY_KINDS
+/// The reader of `kind`, when the table has one.
+fn native_reader(kind: &str) -> Option<&'static NativeIdentityReader> {
+    NATIVE_IDENTITY_READERS
         .iter()
-        .find(|entry| entry.kind == kind)
+        .find(|reader| reader.kind == kind)
 }
 
-/// Whether `kind`'s sign-in belongs to the agent itself, shown as its single `host` account.
-pub fn has_native_identity(kind: &str) -> bool {
-    native_kind(kind).is_some()
+/// Whether the kind `decl` declares has a sign-in that belongs to the agent itself, shown as its single `host` account
+/// (decision 0159, design ruling A123). It needs both: the declaration says `host`, and the table has a reader for the
+/// kind. Either alone is none.
+pub fn has_native_identity(decl: &KindDecl) -> bool {
+    decl.sign_in == Some(SignIn::Host) && native_reader(&decl.id).is_some()
 }
 
 /// agy's folder under the user's home.
@@ -323,11 +330,28 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_antigravity_has_a_native_identity_reader() {
-        assert!(has_native_identity("antigravity"));
-        for kind in ["claude", "codex", "gentle-shell", "fake"] {
-            assert!(!has_native_identity(kind), "{kind}");
+    /// A declaration of `id` with `sign_in` when given, as a profile file would state it.
+    fn declared(id: &str, sign_in: Option<&str>) -> KindDecl {
+        let mut value = serde_json::json!({ "id": id, "name": "Fake", "program": ["fake-agent"] });
+        if let Some(sign_in) = sign_in {
+            value["sign_in"] = serde_json::json!(sign_in);
         }
+        KindDecl::from_json(&value.to_string()).expect("a declaration parses")
+    }
+
+    #[test]
+    fn a_declared_host_kind_with_a_reader_has_a_host_identity() {
+        assert!(has_native_identity(&declared("antigravity", Some("host"))));
+    }
+
+    #[test]
+    fn a_declared_host_kind_without_a_reader_has_none() {
+        assert!(!has_native_identity(&declared("fake", Some("host"))));
+    }
+
+    #[test]
+    fn a_reader_without_a_host_declaration_has_none() {
+        assert!(!has_native_identity(&declared("antigravity", None)));
+        assert!(!has_native_identity(&declared("antigravity", Some("own"))));
     }
 }

@@ -3,6 +3,7 @@
 mod availability;
 mod base;
 mod branches;
+mod clone;
 mod commit;
 mod config;
 mod diff;

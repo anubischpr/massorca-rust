@@ -81,14 +81,28 @@ fn group_windows(group: &Map<String, Value>) -> Vec<UsageWindow> {
         .filter_map(Value::as_object)
         .filter(|bucket| bucket.get("disabled").and_then(Value::as_bool) != Some(true))
         .collect();
+    let window_of = |bucket: &Map<String, Value>| {
+        bucket
+            .get("window")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
     buckets
         .iter()
-        .filter_map(|bucket| bucket_window(bucket, name, buckets.len()))
+        .filter_map(|bucket| {
+            let window = window_of(bucket);
+            let alike = buckets
+                .iter()
+                .filter(|other| window_of(other) == window)
+                .count();
+            bucket_window(bucket, name, alike)
+        })
         .collect()
 }
 
-/// The window of one enabled bucket; `None` when it has no id or no finite remaining fraction.
-fn bucket_window(bucket: &Map<String, Value>, group: &str, siblings: usize) -> Option<UsageWindow> {
+/// The window of one enabled bucket, `alike` being how many of its group's enabled buckets share its window; `None` when
+/// it has no id or no finite remaining fraction.
+fn bucket_window(bucket: &Map<String, Value>, group: &str, alike: usize) -> Option<UsageWindow> {
     bucket
         .get("id")
         .and_then(Value::as_str)
@@ -110,21 +124,25 @@ fn bucket_window(bucket: &Map<String, Value>, group: &str, siblings: usize) -> O
         .and_then(Value::as_str)
         .filter(|name| !name.is_empty());
     Some(UsageWindow {
-        name: Some(capped(label(group, bucket_name, siblings))),
+        name: Some(capped(label(group, bucket_name, kind, alike))),
         window_minutes: minutes,
         used_percent: Some(f64::from(percent)),
+        // agy sends the epoch for a pool with nothing to reset: that is no reset time, not one in 1970.
         resets_at_ms: bucket
             .get("reset_time")
             .and_then(Value::as_str)
-            .and_then(reset_ms),
+            .and_then(reset_ms)
+            .filter(|at| *at > 0),
         ..UsageWindow::new(kind)
     })
 }
 
-/// The window's name: the group's, or "group · bucket" when the group has more than one enabled bucket.
-fn label(group: &str, bucket: Option<&str>, siblings: usize) -> String {
+/// The window's name: the group's. The window's kind already says weekly or five-hour, and agy's bucket names ("Weekly
+/// Limit Remaining") would contradict the percent used drawn beside them. Only a window of unknown kind, or one that
+/// shares its window with another bucket of the group, adds the bucket's name to tell it apart.
+fn label(group: &str, bucket: Option<&str>, kind: WindowKind, alike: usize) -> String {
     match bucket {
-        Some(bucket) if siblings > 1 => format!("{group} · {bucket}"),
+        Some(bucket) if kind == WindowKind::Unknown || alike > 1 => format!("{group} · {bucket}"),
         _ => group.to_owned(),
     }
 }
@@ -258,13 +276,49 @@ mod tests {
             .into_iter()
             .map(|window| window.name)
             .collect();
+        // The kind tells the two windows apart, so each is named by its group only.
         assert_eq!(
             names,
             [
-                Some("Gemini Models · 5h".to_owned()),
-                Some("Gemini Models · Weekly".to_owned())
+                Some("Gemini Models".to_owned()),
+                Some("Gemini Models".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn a_bucket_name_is_kept_only_where_the_kind_cannot_tell_windows_apart() {
+        let stdout = envelope(json!([{
+            "name": "Gemini Models",
+            "buckets": [
+                { "id": "a", "name": "Pro Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 1 },
+                { "id": "b", "name": "Flash Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 1 },
+                { "id": "c", "name": "Daily", "window": "daily", "remaining_fraction": 1 }
+            ]
+        }]));
+        let names: Vec<Option<String>> = windows_from_stdout(&stdout)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|window| window.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                Some("Gemini Models · Pro Weekly Limit Remaining".to_owned()),
+                Some("Gemini Models · Flash Weekly Limit Remaining".to_owned()),
+                Some("Gemini Models · Daily".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn an_epoch_reset_time_is_no_reset_time() {
+        let stdout = envelope(json!([{
+            "name": "Claude and GPT models",
+            "buckets": [{ "id": "3p-weekly", "window": "weekly", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z" }]
+        }]));
+        let windows = windows_from_stdout(&stdout).expect("the envelope reads");
+        assert_eq!(windows[0].resets_at_ms, None);
     }
 
     #[test]

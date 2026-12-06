@@ -31,6 +31,16 @@ const EXPIRY_PATHS: &[(&str, [&str; 2])] = &[
     ("claude", ["claudeAiOauth", "expiresAt"]),
 ];
 
+/// Where a kind's credential file keeps the subscription type the vendor reports for the account, the plan the usage
+/// popover shows. Read in the same lend as the token; it is not a secret.
+const PLAN_PATHS: &[(&str, [&str; 2])] = &[
+    // Claude Code's `.credentials.json`: `{ "claudeAiOauth": { "subscriptionType": "max" } }`.
+    ("claude", ["claudeAiOauth", "subscriptionType"]),
+];
+
+/// The longest plan lent, in characters, as codex's plan is capped: a longer one is not lent.
+const MAX_PLAN_CHARS: usize = 64;
+
 /// The kinds whose access token is a JWT that carries its own expiry, `exp` in epoch seconds. Codex's `auth.json` keeps
 /// no expiry beside its token, only `last_refresh`, which says when it was refreshed, not when it ends.
 const JWT_EXPIRY_KINDS: &[&str] = &["codex"];
@@ -78,6 +88,14 @@ pub(crate) fn find_token<'t>(text: &'t str, path: &[&str]) -> Option<&'t str> {
     let found = Path(path, Token).deserialize(&mut deserializer).ok()??;
     deserializer.end().ok()?;
     (!found.is_empty()).then_some(found)
+}
+
+/// The plan the vendor reports for the account, as the vendor writes it, from `text` (the credential file of `kind`):
+/// `None` when the kind keeps none, the key is missing, null, empty, not a plain string, or over [`MAX_PLAN_CHARS`]
+/// characters. A plan is optional, so none of these fails the lend.
+pub(crate) fn plan_of<'t>(kind: &str, text: &'t str) -> Option<&'t str> {
+    let path = path_of(PLAN_PATHS, kind)?;
+    find_token(text, &path).filter(|plan| plan.chars().count() <= MAX_PLAN_CHARS)
 }
 
 /// When the access token of `kind` expires, in epoch milliseconds: from `text`, the credential file, for a kind that
@@ -381,6 +399,43 @@ mod tests {
         assert_eq!(
             find_token(codex, &["tokens", "access_token"]),
             Some("fake-codex")
+        );
+    }
+
+    #[test]
+    fn claude_lends_its_subscription_type_as_written_and_only_when_it_is_a_plain_string() {
+        let plan = |text: &str| plan_of("claude", text).map(str::to_owned);
+        let with = |value: &str| {
+            format!(
+                r#"{{"claudeAiOauth":{{"accessToken":"fake-access","subscriptionType":{value}}}}}"#
+            )
+        };
+        assert_eq!(plan(&with(r#""max""#)).as_deref(), Some("max"));
+        assert_eq!(plan(&with(r#""Team""#)).as_deref(), Some("Team"));
+        let exactly = "p".repeat(MAX_PLAN_CHARS);
+        assert_eq!(
+            plan(&with(&format!("\"{exactly}\""))),
+            Some(exactly.clone())
+        );
+        for odd in [
+            "null".to_owned(),
+            r#""""#.to_owned(),
+            "5".to_owned(),
+            r#"["max"]"#.to_owned(),
+            r#""ma\u0078""#.to_owned(),
+            format!("\"{}\"", "p".repeat(MAX_PLAN_CHARS + 1)),
+        ] {
+            assert_eq!(plan(&with(&odd)), None, "{odd}");
+        }
+        assert_eq!(
+            plan(r#"{"claudeAiOauth":{"accessToken":"fake-access"}}"#),
+            None
+        );
+        assert_eq!(
+            plan(
+                r#"{"claudeAiOauth":{"accessToken":"a","subscriptionType":"max","subscriptionType":"pro"}}"#
+            ),
+            None
         );
     }
 
