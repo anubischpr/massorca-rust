@@ -11,18 +11,19 @@ use massorca_client::Client;
 use massorca_protocol::codes;
 use massorca_protocol::methods::extensions::{
     CliPlanState, ExtensionInstallParams, ExtensionRemoveParams, ExtensionReview,
-    ExtensionRollbackParams, ExtensionSetEnabledParams, ExtensionState, ExtensionUpdateParams,
-    PROGRAM_REINSTALL, PROGRAM_REINSTALL_REVIEW, ProgramReinstallParams, ProgramReinstallReview,
-    ProgramReinstalled, ProgramUpdateParams, SourceKind, SourceRef,
+    ExtensionRollbackParams, ExtensionSetEnabledParams, ExtensionSettingsSetParams, ExtensionState,
+    ExtensionUpdateParams, PROGRAM_REINSTALL, PROGRAM_REINSTALL_REVIEW, ProgramReinstallParams,
+    ProgramReinstallReview, ProgramReinstalled, ProgramUpdateParams, SourceKind, SourceRef,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::agent_hook::{ENV_SESSION, ENV_TOKEN};
 use crate::connect::connect;
 use crate::error::{CliError, exit};
 use crate::extension_text::{
     UNINSTALL_CLI_WARNING, command_text, doctor_lines, installed_lines, item_lines, item_rows,
-    points_lines, removed_lines, review_lines, run_lines, state_text,
+    points_lines, removed_lines, render_setting_value, review_lines, run_lines, settings_lines,
+    state_text,
 };
 use crate::output::Output;
 use crate::target::Target;
@@ -83,6 +84,33 @@ pub enum ExtensionCommand {
         /// Package id, such as massorca.claude.
         id: String,
     },
+    /// Reads and updates per-package settings for an installed extension.
+    Settings {
+        #[command(subcommand)]
+        command: ExtensionSettingsCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ExtensionSettingsCommand {
+    /// Shows all settings declared by an installed extension and their current values.
+    Get {
+        /// Package id.
+        id: String,
+    },
+    /// Sets one setting of an installed extension (`secret_ref` values take Vault secret names).
+    Set(ExtensionSettingsSetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ExtensionSettingsSetArgs {
+    /// Package id.
+    pub id: String,
+    /// Setting key declared in the extension manifest.
+    pub key: String,
+    /// New value (JSON value, or plain text when it is not valid JSON).
+    #[arg(allow_hyphen_values = true)]
+    pub value: String,
 }
 
 #[derive(Debug, Args)]
@@ -240,8 +268,36 @@ pub async fn execute(
         ExtensionCommand::Enable { id } => set_enabled(&client, id, true, output).await?,
         ExtensionCommand::Disable { id } => set_enabled(&client, id, false, output).await?,
         ExtensionCommand::Remove(args) => remove(&client, args, output).await?,
+        ExtensionCommand::Settings { command } => match command {
+            ExtensionSettingsCommand::Get { id } => {
+                let settings = client.extension_settings_get(&id).await?;
+                output.success(&settings, &settings_lines(&settings));
+            }
+            ExtensionSettingsCommand::Set(args) => {
+                let value = parse_setting_value(&args.value);
+                let updated = client
+                    .extension_settings_set(&ExtensionSettingsSetParams {
+                        id: args.id,
+                        key: args.key,
+                        value,
+                    })
+                    .await?;
+                output.success(
+                    &updated,
+                    &[format!(
+                        "{} = {}",
+                        updated.key,
+                        render_setting_value(&updated.value)
+                    )],
+                );
+            }
+        },
     }
     Ok(())
+}
+
+fn parse_setting_value(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
 }
 
 async fn install(
