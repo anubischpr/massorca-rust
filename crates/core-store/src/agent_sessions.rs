@@ -298,6 +298,49 @@ impl Store {
         )
     }
 
+    /// Inserts an imported external conversation as a chat session in `row.workspace_id` with its source history id
+    /// (`imported_from`, decision 0246). Conflicts on `(workspace_id, imported_from)` return `StoreError::Conflict`.
+    pub fn insert_imported_agent_session(
+        &self,
+        row: &AgentSessionRow,
+        imported_from: &str,
+        starts_as_admin: bool,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock();
+        let transaction = connection.unchecked_transaction()?;
+        Self::insert_agent_session_in(&transaction, row)?;
+        transaction.execute(
+            "UPDATE agent_sessions SET run_type = 'chat', imported_from = ?2, starts_as_admin = ?3 WHERE id = ?1",
+            params![row.id, imported_from, starts_as_admin],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The session already imported from `imported_from` into `workspace_id` (decision 0246), if any.
+    pub fn find_imported_agent_session(
+        &self,
+        workspace_id: &str,
+        imported_from: &str,
+    ) -> Result<Option<AgentSessionRow>, StoreError> {
+        self.query_optional(
+            &format!("{SELECT_SESSIONS} WHERE workspace_id = ?1 AND imported_from = ?2"),
+            params![workspace_id, imported_from],
+            session_from_row,
+        )
+    }
+
+    /// The source history id `id` was imported from (decision 0246), or `None` when it was not imported.
+    pub fn agent_session_imported_from(&self, id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .query_optional(
+                "SELECT imported_from FROM agent_sessions WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )?
+            .flatten())
+    }
+
     /// Sets the model and effort a session records (decision 0168), so they name what its latest run used: a resume or a
     /// fork that leaves out one the kind no longer takes stores the rest.
     pub fn set_agent_session_options(

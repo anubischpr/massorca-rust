@@ -1074,3 +1074,66 @@ fn child_workspaces_are_those_of_delegated_writers_deepest_first() {
         vec!["main-1-1".to_owned(), "main-1".to_owned()]
     );
 }
+
+#[test]
+fn imported_sessions_deduplicate_per_workspace_and_allow_reimport_after_delete() {
+    let (store, workspace) = store_with_workspace();
+    let project = store.list_projects().unwrap().remove(0);
+    let other = workspace_row(&project.id, "other", "/repos/app-workspaces/other");
+    store.insert_workspace(&other).unwrap();
+
+    let source_id = "claude/default/0195c0de-0000-7000-8000-0000000000a1";
+    let first = exited_row(&workspace);
+    store
+        .insert_imported_agent_session(&first, source_id, true)
+        .unwrap();
+    assert_eq!(
+        store.agent_session_imported_from(&first.id).unwrap(),
+        Some(source_id.to_owned())
+    );
+    assert_eq!(
+        store.agent_session_starts_as_admin(&first.id).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        store
+            .find_imported_agent_session(&workspace, source_id)
+            .unwrap()
+            .map(|row| row.id),
+        Some(first.id.clone())
+    );
+
+    // Re-importing the same history id into the same workspace conflicts.
+    let duplicate = exited_row(&workspace);
+    assert!(matches!(
+        store.insert_imported_agent_session(&duplicate, source_id, true),
+        Err(StoreError::Conflict { .. })
+    ));
+
+    // Importing the same history id into another workspace is allowed.
+    let in_other = exited_row(&other.id);
+    store
+        .insert_imported_agent_session(&in_other, source_id, false)
+        .unwrap();
+    assert_eq!(
+        store.agent_session_starts_as_admin(&in_other.id).unwrap(),
+        Some(false)
+    );
+
+    // Non-imported sessions (NULL imported_from) are never deduplicated against each other.
+    store.insert_agent_session(&exited_row(&workspace)).unwrap();
+    store.insert_agent_session(&exited_row(&workspace)).unwrap();
+
+    // Deleting the imported row allows importing the same history id into that workspace again.
+    assert!(store.delete_agent_session(&first.id).unwrap());
+    assert_eq!(
+        store
+            .find_imported_agent_session(&workspace, source_id)
+            .unwrap(),
+        None
+    );
+    let reimported = exited_row(&workspace);
+    store
+        .insert_imported_agent_session(&reimported, source_id, true)
+        .unwrap();
+}
