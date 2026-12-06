@@ -94,6 +94,7 @@ impl From<ClientError> for CliError {
             ClientError::HostsBusy(_) => "host.busy",
             ClientError::InvalidHostName(_) => "host.invalid_name",
             ClientError::CapabilityMissing { .. } => "service.capability_missing",
+            ClientError::HostTooOld { .. } => "host.too_old",
         };
         Self::new(code, message, exit_code)
     }
