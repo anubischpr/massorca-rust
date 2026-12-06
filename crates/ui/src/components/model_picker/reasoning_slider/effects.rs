@@ -75,25 +75,28 @@ pub fn particles() -> Vec<Particle> {
 
 /// The particle's height in px from the bottom of a fill `fill` px tall, `elapsed` seconds in. It rises
 /// and re-enters at the bottom when it leaves the top.
-pub fn particle_offset(particle: &Particle, fill: f32, elapsed: f32) -> f32 {
-    (particle.start * fill + particle.rise * elapsed).rem_euclid(fill.max(f32::EPSILON))
+pub fn particle_offset(particle: &Particle, fill: f32, elapsed: f64) -> f32 {
+    let travel = f64::from(particle.start) * f64::from(fill) + f64::from(particle.rise) * elapsed;
+    travel.rem_euclid(f64::from(fill.max(f32::EPSILON))) as f32
 }
 
 /// The particle's opacity: it twinkles between 35 and 100 percent.
-pub fn particle_alpha(particle: &Particle, elapsed: f32) -> f32 {
-    0.35 + 0.65 * (0.5 + 0.5 * (particle.twinkle * elapsed + particle.phase).sin())
+pub fn particle_alpha(particle: &Particle, elapsed: f64) -> f32 {
+    let wave = (f64::from(particle.twinkle) * elapsed + f64::from(particle.phase)).sin();
+    (0.35 + 0.65 * (0.5 + 0.5 * wave)) as f32
 }
 
 /// The shimmer's period, `duration.slider-shimmer`, in seconds.
-pub fn shimmer_period() -> f32 {
-    DURATION_SLIDER_SHIMMER.as_secs_f32()
+pub fn shimmer_period() -> f64 {
+    DURATION_SLIDER_SHIMMER.as_secs_f64()
 }
 
 /// The band's bottom edge, in px from the bottom of a fill `fill` px tall. The band starts below the
-/// fill and leaves above it once per period.
-pub fn shimmer_offset(elapsed: f32, fill: f32) -> f32 {
+/// fill and leaves above it once per period. The phase is reduced in f64 before it is scaled, so it stays
+/// exact at any process age.
+pub fn shimmer_offset(elapsed: f64, fill: f32) -> f32 {
     let progress = (elapsed / shimmer_period()).rem_euclid(1.0);
-    progress * (fill + SHIMMER_BAND) - SHIMMER_BAND
+    (progress * (f64::from(fill) + f64::from(SHIMMER_BAND)) - f64::from(SHIMMER_BAND)) as f32
 }
 
 /// The band under reduced motion: resting at the top of the fill.
@@ -157,13 +160,38 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
-/// Seconds since the effects first read the clock. Reduced motion reads it as 0, so the top level holds
-/// the same frame.
-pub fn clock_seconds(reduced: bool) -> f32 {
+/// The diagnostic that scales the effects clock. Unset, or unreadable, it is 1.
+pub const SPEED_ENV: &str = "MASSORCA_DEBUG_EFFECT_SPEED";
+
+/// The clock factor a `MASSORCA_DEBUG_EFFECT_SPEED` value sets: 1 when it is unset, unreadable or not
+/// finite, and clamped to 0.25 to 8 otherwise.
+pub fn speed_from(value: Option<&str>) -> f64 {
+    value
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|speed| speed.is_finite())
+        .map_or(1.0, |speed| speed.clamp(0.25, 8.0))
+}
+
+fn effect_speed() -> f64 {
+    static SPEED: OnceLock<f64> = OnceLock::new();
+    *SPEED.get_or_init(|| speed_from(std::env::var(SPEED_ENV).ok().as_deref()))
+}
+
+/// The effects clock at `seconds` of wall time, under a speed factor.
+pub fn scale_clock(seconds: f64, speed: f64) -> f64 {
+    seconds * speed
+}
+
+/// Seconds since the effects first read the clock, as f64 so the phases stay exact at any process age,
+/// scaled by the diagnostic factor. Reduced motion reads it as 0, so the top level holds the same frame.
+pub fn clock_seconds(reduced: bool) -> f64 {
     if reduced {
         return 0.0;
     }
-    EPOCH.get_or_init(Instant::now).elapsed().as_secs_f32()
+    scale_clock(
+        EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64(),
+        effect_speed(),
+    )
 }
 
 /// Asks the window for the next frame. The picker re-renders then, and the top effects advance.
@@ -277,7 +305,7 @@ pub struct Stripe {
 
 /// The band's rows at `scale` device pixels per px. Each row is one device pixel tall and spans only the
 /// outline at its height, so the band never paints past the rounded ends.
-pub fn shimmer_stripes(pill: Pill, elapsed: f32, reduced: bool, scale: f32) -> Vec<Stripe> {
+pub fn shimmer_stripes(pill: Pill, elapsed: f64, reduced: bool, scale: f32) -> Vec<Stripe> {
     let band_bottom = if reduced {
         held_shimmer_offset(pill.height)
     } else {
@@ -318,7 +346,7 @@ fn band_alpha(y: f32, band_top: f32) -> f32 {
 }
 
 /// The particle's centre at `elapsed`, pulled inside the rounded ends where it would cross them.
-pub fn particle_centre(pill: Pill, particle: &Particle, elapsed: f32) -> (f32, f32) {
+pub fn particle_centre(pill: Pill, particle: &Particle, elapsed: f64) -> (f32, f32) {
     let y = pill.height - particle_offset(particle, pill.height, elapsed);
     pill.inset_centre(particle.x, y, particle.radius)
 }
@@ -328,7 +356,7 @@ pub fn particle_centre(pill: Pill, particle: &Particle, elapsed: f32) -> (f32, f
 /// clock is frozen at 0 and the band rests at the top of the track, so the frame holds still.
 pub fn paint_top(
     track: Bounds<Pixels>,
-    elapsed: f32,
+    elapsed: f64,
     reduced: bool,
     fade: f32,
     window: &mut Window,
@@ -456,7 +484,7 @@ mod tests {
         let pill = outline();
         let radius = pill.radius();
         for step in 0..200 {
-            let elapsed = step as f32 * 0.07;
+            let elapsed = step as f64 * 0.07;
             for particle in particles() {
                 let (x, y) = particle_centre(pill, &particle, elapsed);
                 let r = particle.radius;
@@ -531,7 +559,7 @@ mod tests {
             phase: 0.0,
         };
         let alphas: Vec<f32> = (0..200)
-            .map(|step| particle_alpha(&particle, step as f32 * 0.05))
+            .map(|step| particle_alpha(&particle, step as f64 * 0.05))
             .collect();
         let low = alphas.iter().copied().fold(f32::MAX, f32::min);
         let high = alphas.iter().copied().fold(f32::MIN, f32::max);
@@ -626,6 +654,51 @@ mod tests {
     fn reduced_motion_shows_the_top_effects_at_once() {
         assert_eq!(fade_progress(0.0, effects_fade_seconds(), true), 1.0);
         assert_eq!(fade_progress(0.0, halo_fade_seconds(), true), 1.0);
+    }
+
+    /// The distance `to - from` travels around a loop `fill` px long, in px.
+    fn wrapped_step(from: f32, to: f32, fill: f32) -> f32 {
+        (to - from).rem_euclid(fill)
+    }
+
+    #[test]
+    fn the_clock_factor_is_one_unless_the_diagnostic_sets_it() {
+        assert_eq!(speed_from(None), 1.0, "unset");
+        assert_eq!(speed_from(Some("2")), 2.0);
+        assert_eq!(speed_from(Some(" 0.5 ")), 0.5, "spaces are trimmed");
+        assert_eq!(speed_from(Some("0.1")), 0.25, "clamped below");
+        assert_eq!(speed_from(Some("100")), 8.0, "clamped above");
+        assert_eq!(speed_from(Some("fast")), 1.0, "unreadable");
+        assert_eq!(speed_from(Some("NaN")), 1.0, "not finite");
+        assert_eq!(scale_clock(12.5, 1.0), 12.5, "unset changes nothing");
+        assert_eq!(scale_clock(12.5, 2.0), 25.0, "the effect's clock scales");
+    }
+
+    #[test]
+    fn the_phase_stays_exact_at_one_hour_and_one_day() {
+        for offset in [0.0, 0.1, 0.5, 1.2] {
+            let base = shimmer_offset(offset, 220.0);
+            for age in [3600.0, 86400.0] {
+                assert!(
+                    (shimmer_offset(age + offset, 220.0) - base).abs() < 1e-4,
+                    "the band at {age} s + {offset} s is where it is at {offset} s"
+                );
+            }
+        }
+        for particle in &particles() {
+            for age in [0.0, 3600.0, 86400.0] {
+                let step = wrapped_step(
+                    particle_offset(particle, 220.0, age),
+                    particle_offset(particle, 220.0, age + 1.0 / 60.0),
+                    220.0,
+                );
+                let expected = particle.rise / 60.0;
+                assert!(
+                    (step - expected).abs() < 1e-4,
+                    "a frame moves {step} px at {age} s, expected {expected} px"
+                );
+            }
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@ thread_local! {
     static PAINTED_HALO_RINGS: Cell<usize> = const { Cell::new(0) };
     /// How many times the track has painted, and the effects clock its last paint read.
     static PAINTS: Cell<usize> = const { Cell::new(0) };
-    static PAINTED_AT: Cell<f32> = const { Cell::new(0.0) };
+    static PAINTED_AT: Cell<f64> = const { Cell::new(0.0) };
 }
 
 /// How many times the track has painted.
@@ -36,7 +36,7 @@ pub(in crate::components::model_picker) fn paint_count() -> usize {
 
 /// The effects clock the last paint read.
 #[cfg(test)]
-pub(in crate::components::model_picker) fn painted_at() -> f32 {
+pub(in crate::components::model_picker) fn painted_at() -> f64 {
     PAINTED_AT.with(Cell::get)
 }
 
@@ -66,7 +66,7 @@ pub(super) struct TrackPaint {
     pub stop_on: Hsla,
     pub stop_off: Hsla,
     pub thumb_shadows: Vec<BoxShadow>,
-    pub elapsed: f32,
+    pub elapsed: f64,
     pub reduced: bool,
     /// How far the top effects have faded in, 0 to 1.
     pub effects_fade: f32,

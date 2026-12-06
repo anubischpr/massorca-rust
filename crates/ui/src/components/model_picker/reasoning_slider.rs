@@ -61,7 +61,7 @@ pub struct ReasoningSlider {
     pub track: TriggerBounds,
     pub on_change: Pick,
     /// Seconds on the effects clock, frozen under reduced motion.
-    pub elapsed: f32,
+    pub elapsed: f64,
     pub reduced: bool,
     /// The level the thumb and fill are moving from, and how far the move has got (0 to 1).
     pub moving_from: Option<usize>,
