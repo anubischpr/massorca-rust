@@ -3,8 +3,8 @@
 //! On Windows a console program started by a process with no console of its own (the service runs detached) gets a new
 //! console, and the default terminal application shows it as a window, one per start. Every [`Command`] made here
 //! carries `CREATE_NO_WINDOW`, and [`creation_flags`] keeps it when a caller adds flags of its own, because
-//! `CommandExt::creation_flags` replaces the flags instead of adding to them. A child that inherits a console keeps
-//! using it; one that would get a new console gets one with no window.
+//! `CommandExt::creation_flags` replaces the flags instead of adding to them. With the flag the child gets a hidden
+//! console of its own. The one exception is [`command_sharing_console`], for a child that must prompt the user.
 //!
 //! Nothing else in the workspace calls `Command::new` or `creation_flags` (see `tests/one_spawn_path.rs`).
 
@@ -29,6 +29,25 @@ pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 /// The new process starts with its main thread suspended.
 pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
+/// Which console a Windows child gets.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsoleUse {
+    /// `CREATE_NO_WINDOW`: the default for every child.
+    Hidden,
+    /// No flag, so the child shares this process's console, and its prompts reach the user.
+    Shared,
+}
+
+/// The Windows creation flags for `flags` and a console use.
+#[cfg_attr(not(windows), allow(dead_code))]
+const fn windows_flags(flags: u32, console: ConsoleUse) -> u32 {
+    match console {
+        ConsoleUse::Hidden => flags | CREATE_NO_WINDOW,
+        ConsoleUse::Shared => flags,
+    }
+}
+
 /// A command for `program` that never opens a console window on Windows.
 #[must_use]
 pub fn command(program: impl AsRef<OsStr>) -> Command {
@@ -39,6 +58,21 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+/// A command for `program` that shares this process's console on Windows instead of getting a hidden one, so a prompt
+/// it reads from the console reaches the user's terminal. Only for a child that must ask the user, such as an
+/// interactive ssh (decision 0137); every other child uses `command`. No shell is involved. Elsewhere it is `command`.
+#[must_use]
+pub fn command_sharing_console(program: impl AsRef<OsStr>) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_flags(0, ConsoleUse::Shared));
+    }
+    command
+}
+
 /// Sets `flags` on `command` and keeps `CREATE_NO_WINDOW` with them. Flags only exist on Windows; elsewhere this does
 /// nothing.
 #[cfg_attr(not(windows), allow(unused_variables))]
@@ -46,7 +80,7 @@ pub fn creation_flags(command: &mut Command, flags: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(flags | CREATE_NO_WINDOW);
+        command.creation_flags(windows_flags(flags, ConsoleUse::Hidden));
     }
 }
 
@@ -68,4 +102,19 @@ pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
         command.process_group(0);
     }
     command.spawn()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_child_but_a_console_sharing_one_gets_create_no_window() {
+        assert_eq!(windows_flags(0, ConsoleUse::Hidden), CREATE_NO_WINDOW);
+        assert_eq!(
+            windows_flags(DETACHED_PROCESS, ConsoleUse::Hidden),
+            DETACHED_PROCESS | CREATE_NO_WINDOW
+        );
+        assert_eq!(windows_flags(0, ConsoleUse::Shared), 0);
+    }
 }

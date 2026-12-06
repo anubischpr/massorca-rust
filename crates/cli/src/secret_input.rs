@@ -6,11 +6,14 @@ use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
+use massorca_core_remote::ssh_prompt::escape_for_display;
 
 use crate::error::{CliError, exit};
 
 /// How long input must stay quiet before a refused paste counts as fully drained.
 const DRAIN_QUIET: Duration = Duration::from_millis(50);
+/// How often a cancellable prompt checks whether it must stop.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// The value for `name` in `scope`; refuses an empty one so nothing reaches the service.
 pub fn read_value(scope: &str, name: &str) -> Result<String, CliError> {
@@ -120,11 +123,32 @@ fn is_chord(modifiers: KeyModifiers) -> bool {
 }
 
 /// Reads one value from `events` until Enter. Input still pending after Enter is a multi-line paste cut at its
-/// first line: it is drained, so the rest never reaches the shell, and refused.
-fn read_hidden(events: &mut impl EventSource) -> Result<String, CliError> {
+/// first line: it is drained, so the rest never reaches the shell, and refused. With `echo`, what is typed is shown
+/// there, escaped; without, nothing is. With `cancelled`, the read stops as soon as it says so, before taking another
+/// event, so a line typed after that is left for whoever reads next.
+fn read_line(
+    events: &mut impl EventSource,
+    mut echo: Option<&mut dyn Write>,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<String, CliError> {
     let mut value = String::new();
     loop {
-        match apply_event(events.read()?, &mut value) {
+        if let Some(cancelled) = cancelled {
+            loop {
+                if cancelled() {
+                    return Err(timed_out());
+                }
+                if events.pending(CANCEL_POLL)? {
+                    break;
+                }
+            }
+        }
+        let before = value.chars().count();
+        let step = apply_event(events.read()?, &mut value);
+        if let Some(out) = echo.as_deref_mut() {
+            echo_change(out, &value, before)?;
+        }
+        match step {
             Step::Continue => {}
             Step::Cancel => {
                 return Err(CliError::new(
@@ -174,13 +198,55 @@ impl Drop for RawMode {
     }
 }
 
+/// Shows what one event changed: the characters it added, escaped, or one erase per character it removed.
+fn echo_change(out: &mut dyn Write, value: &str, before: usize) -> io::Result<()> {
+    let now = value.chars().count();
+    if now > before {
+        let added: String = value.chars().skip(before).collect();
+        write!(out, "{}", escape_for_display(&added))?;
+    } else {
+        for _ in now..before {
+            write!(out, "\u{8} \u{8}")?;
+        }
+    }
+    out.flush()
+}
+
+fn timed_out() -> CliError {
+    CliError::new("prompt.timed_out", "no answer came in time", exit::ERROR)
+}
+
+/// Whether what is typed at a prompt is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Echo {
+    /// A secret: nothing typed is shown.
+    Hidden,
+    /// A yes-or-no answer: what is typed is shown, escaped.
+    Visible,
+}
+
 /// Reads one line from the terminal in raw mode, so typed characters are never echoed.
-fn prompt_hidden(prompt: &str) -> Result<String, CliError> {
+pub(crate) fn prompt_hidden(prompt: &str) -> Result<String, CliError> {
+    prompt_line(prompt, Echo::Hidden, None)
+}
+
+/// Reads one line from the terminal in raw mode, echoed only when `echo` says so. With `cancelled`, the read stops
+/// with `prompt.timed_out` once it says so; the terminal mode is restored however the read ends.
+pub(crate) fn prompt_line(
+    prompt: &str,
+    echo: Echo,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<String, CliError> {
     let mut stderr = io::stderr();
     write!(stderr, "{prompt}")?;
     stderr.flush()?;
     let guard = RawMode::enter()?;
-    let outcome = read_hidden(&mut Terminal);
+    let mut shown = io::stderr();
+    let sink: Option<&mut dyn Write> = match echo {
+        Echo::Visible => Some(&mut shown),
+        Echo::Hidden => None,
+    };
+    let outcome = read_line(&mut Terminal, sink, cancelled);
     drop(guard);
     writeln!(stderr)?;
     outcome
@@ -194,7 +260,11 @@ mod tests {
 
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
-    use super::{EventSource, read_hidden, strip_one_newline};
+    use super::{CliError, EventSource, read_line, strip_one_newline};
+
+    fn read_hidden(events: &mut impl EventSource) -> Result<String, CliError> {
+        read_line(events, None, None)
+    }
 
     /// A scripted terminal: every event is already pending.
     struct Script(VecDeque<Event>);
@@ -227,6 +297,40 @@ mod tests {
 
     fn run(events: Vec<Event>) -> Result<String, String> {
         read_hidden(&mut Script(events.into())).map_err(|error| error.code)
+    }
+
+    #[test]
+    fn a_cancelled_read_stops_without_taking_the_line_typed_after_it() {
+        let mut script = Script(typed("yes").into_iter().chain([enter()]).collect());
+        let outcome = read_line(&mut script, None, Some(&|| true));
+        assert_eq!(
+            outcome.map_err(|error| error.code),
+            Err("prompt.timed_out".to_owned())
+        );
+        assert_eq!(
+            script.0.len(),
+            4,
+            "the late line is left for the next prompt"
+        );
+        let next = read_line(&mut script, None, Some(&|| false));
+        assert_eq!(next.map_err(|error| error.code), Ok("yes".to_owned()));
+    }
+
+    #[test]
+    fn a_visible_read_shows_what_is_typed_and_a_hidden_one_shows_nothing() {
+        let events = || -> Script {
+            let mut events = typed("yez");
+            events.push(key(KeyCode::Backspace, KeyModifiers::NONE));
+            events.extend(typed("s"));
+            events.push(enter());
+            Script(events.into())
+        };
+        let mut shown = Vec::new();
+        let visible = read_line(&mut events(), Some(&mut shown), None).map_err(|error| error.code);
+        assert_eq!(visible, Ok("yes".to_owned()));
+        assert_eq!(String::from_utf8(shown).expect("UTF-8"), "yez\u{8} \u{8}s");
+        let hidden = read_hidden(&mut events()).map_err(|error| error.code);
+        assert_eq!(hidden, Ok("yes".to_owned()));
     }
 
     #[test]
