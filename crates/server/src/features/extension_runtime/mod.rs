@@ -1,6 +1,10 @@
 //! Server-side [`ExtensionRuntime`] bridge assembling `ExtensionPoints`, `package_settings`,
 //! Vault `secret_ref` resolution, and sandboxed hook execution for `core-agents`.
 
+mod mcp;
+#[cfg(test)]
+mod tests;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
@@ -38,6 +42,8 @@ pub(crate) struct ServerExtensionRuntime {
     points: Arc<ExtensionPoints>,
     vault: Arc<Vault>,
     host_programs: Arc<HostPrograms>,
+    #[cfg(test)]
+    hook_timeout_override: Option<Duration>,
 }
 
 impl ServerExtensionRuntime {
@@ -55,6 +61,8 @@ impl ServerExtensionRuntime {
             points,
             vault,
             host_programs,
+            #[cfg(test)]
+            hook_timeout_override: None,
         }
     }
 
@@ -84,6 +92,10 @@ impl ServerExtensionRuntime {
     }
 
     fn hook_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(override_timeout) = self.hook_timeout_override {
+            return override_timeout;
+        }
         std::env::var(ENV_HOOK_TIMEOUT_MS)
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok())
@@ -99,7 +111,6 @@ impl ExtensionRuntime for ServerExtensionRuntime {
         project_id: &str,
         grant: SecretGrant,
     ) -> Result<AgentLaunchExtensions, AgentError> {
-        let _ = (project_id, grant);
         let mut settings_cache = HashMap::new();
         let mut out = AgentLaunchExtensions::default();
 
@@ -147,6 +158,21 @@ impl ExtensionRuntime for ServerExtensionRuntime {
             }
         }
 
+        let mut requested_secrets: BTreeSet<String> = BTreeSet::new();
+        for entry in self.points.mcp_servers.list() {
+            let Some(pkg) = self.settings_for(&mut settings_cache, &entry.owner) else {
+                continue;
+            };
+            if !mcp::mcp_server_enabled(&entry.key, pkg) {
+                continue;
+            }
+            let Some(server) = mcp::build_mcp_server(&entry.key, &entry.value, pkg) else {
+                continue;
+            };
+            mcp::collect_mcp_secrets(&entry.value, pkg, &mut requested_secrets);
+            out.mcp_servers.push(server);
+        }
+
         for entry in self.points.agent_hooks.list() {
             let Some(event) = ExtensionHookEvent::from_wire_or_vendor(&entry.value.event) else {
                 continue;
@@ -158,6 +184,8 @@ impl ExtensionRuntime for ServerExtensionRuntime {
                 out.hook_events.insert(event);
             }
         }
+
+        mcp::apply_vault_secrets(&self.vault, project_id, grant, &requested_secrets, &mut out)?;
 
         Ok(out)
     }
