@@ -9,17 +9,26 @@ publish.workspace = true
 
 [dependencies]
 # Reads each terminal's processes for host memory (decision 0081).
+base64.workspace = true
+getrandom.workspace = true
+interprocess.workspace = true
 massorca-host-stats.workspace = true
+massorca-profile.workspace = true
+massorca-protocol.workspace = true
 portable-pty.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 tracing.workspace = true
 uuid.workspace = true
 vt100.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs"] }
+libc.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
 
 # A job object per terminal ends its whole process tree (decision 0031).
 [target.'cfg(windows)'.dependencies]
