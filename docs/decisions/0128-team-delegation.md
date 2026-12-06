@@ -70,6 +70,9 @@ Status: accepted, 2026-11-26.
   room. A child that sends `worker_done` (decision 0129) wakes a live lead run.
 - Only a task run can delegate. A bot's reply run in the Conference room cannot yet.
 - Automatic routing by usage (ACC-26) is not built.
+- *Amended 2026-12-06:* Opt-in `auto: true` (`--auto` on `massorca team delegate`, capability `auto-route/1`) picks a
+  teammate bot by its kind's cached `usage/1` quota headroom, breaking same-kind ties by competence then bot name
+  (see decision 0247). Explicit `bot` and default keyword competence routing remain unchanged when `auto` is unset.
 - No end-to-end test covers a live bot run that calls `team delegate`: the fake agent cannot run the CLI. The run-token,
   placement, mode and outcome paths are covered by code review and the tests listed in the commit history.
 

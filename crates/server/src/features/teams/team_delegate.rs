@@ -10,13 +10,14 @@ use massorca_core_agents::{
 };
 use massorca_core_store::{BotRow, Store, TaskRow, TeamRow, now_ms};
 use massorca_core_workspace::Workspaces;
-use massorca_protocol::methods::agents::PermissionMode;
+use massorca_protocol::methods::agents::{AutoRouteDecision, PermissionMode};
 use massorca_protocol::methods::events::TOPIC_TASK_CHANGED;
 use massorca_protocol::methods::tasks::{TaskCreateParams, TaskRef};
 use massorca_protocol::methods::teams::{
     self, DelegationChild, DelegationLink, DelegationList, DelegationTree, TeamDelegateParams,
     TeamDelegated, TeamRef,
 };
+use massorca_protocol::methods::usage::AccountUsage;
 use massorca_protocol::methods::workspaces::Workspace;
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
@@ -76,12 +77,36 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
 }
 
 async fn delegate(ctx: RequestCtx, params: TeamDelegateParams) -> Result<TeamDelegated, ErrorBody> {
+    if params.auto && params.bot.is_some() {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "cannot combine explicit bot with auto routing",
+        ));
+    }
     delegates_as_itself(&ctx.principal, params.session.as_deref())?;
     let workspaces = for_mutation(&ctx).await?;
     let principal = ctx.principal.clone();
+    let now = now_ms();
+    let snapshots = if params.auto {
+        ctx.state.usage.cached_snapshots(now)
+    } else {
+        Vec::new()
+    };
     let (changes, result) = blocking(&ctx, move |store, agents| {
         let mut changes = Changes::default();
-        let result = delegate_task(store, agents, &workspaces, &principal, params, &mut changes);
+        let usage = UsageSnapshot {
+            accounts: &snapshots,
+            now,
+        };
+        let result = delegate_task(
+            store,
+            agents,
+            &workspaces,
+            &principal,
+            params,
+            usage,
+            &mut changes,
+        );
         Ok((changes, result))
     })
     .await?;
@@ -89,6 +114,12 @@ async fn delegate(ctx: RequestCtx, params: TeamDelegateParams) -> Result<TeamDel
     let delegated = result?;
     publish(&ctx, TOPIC_TASK_CHANGED, &delegated.task.id);
     Ok(delegated)
+}
+
+#[derive(Clone, Copy)]
+struct UsageSnapshot<'a> {
+    accounts: &'a [AccountUsage],
+    now: i64,
 }
 
 /// A bot's run on its own connection delegates as itself (decision 0191). The child keeps the parent's project or gets
@@ -159,10 +190,19 @@ fn delegate_task(
     workspaces: &Workspaces,
     principal: &Principal,
     params: TeamDelegateParams,
+    usage: UsageSnapshot<'_>,
     changes: &mut Changes,
 ) -> Result<TeamDelegated, ErrorBody> {
     let (parent, caller) = caller(store, agents, &params)?;
-    let (child, picked) = plan_child(store, principal, &params, &parent, &caller)?;
+    let (child, picked, routing) = plan_child_with_routing(
+        store,
+        Some(agents),
+        principal,
+        &params,
+        &parent,
+        &caller,
+        usage,
+    )?;
     // Stored with its link in one transaction. A repeated request from this parent returns the child it made first.
     let request_id = optional_text(params.request_id.clone());
     let repeated = {
@@ -183,6 +223,7 @@ fn delegate_task(
             task: view_of(&row, &task_state::load(agents, &row)?),
             parent: parent.id,
             picked,
+            routing: None,
         });
     }
     // A child that cannot start stays Open with the reason in its `error`, as a task does; the delegation stands.
@@ -195,7 +236,15 @@ fn delegate_task(
         changes,
     );
     let task = match started {
-        Ok(task) => task,
+        Ok(task) => {
+            if let (Some(session_id), Some(decision)) = (&task.session_id, &routing) {
+                agents.record_run_note(
+                    session_id,
+                    &crate::features::agent_routing::decision_note(decision),
+                );
+            }
+            task
+        }
         Err(_) => {
             let row = selectors::task(store, &child.id)?;
             view_of(&row, &task_state::load(agents, &row)?)
@@ -205,12 +254,14 @@ fn delegate_task(
         task,
         parent: parent.id,
         picked,
+        routing,
     })
 }
 
 /// The child task `caller`'s run asks for under `parent`, checked but not yet stored, and whether competence picked its
 /// bot. A writing child runs in its project's worktree or its team's folder, which must lie in a run's scope before
 /// anything is stored or made (decision 0191, G-c); a read-only child shares the parent's own workspace.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn plan_child(
     store: &Store,
     principal: &Principal,
@@ -218,6 +269,36 @@ pub(super) fn plan_child(
     parent: &TaskRow,
     caller: &BotRow,
 ) -> Result<(TaskRow, bool), ErrorBody> {
+    let (child, picked, _) = plan_child_with_routing(
+        store,
+        None,
+        principal,
+        params,
+        parent,
+        caller,
+        UsageSnapshot {
+            accounts: &[],
+            now: 0,
+        },
+    )?;
+    Ok((child, picked))
+}
+
+fn plan_child_with_routing(
+    store: &Store,
+    agents: Option<&Agents>,
+    principal: &Principal,
+    params: &TeamDelegateParams,
+    parent: &TaskRow,
+    caller: &BotRow,
+    usage: UsageSnapshot<'_>,
+) -> Result<(TaskRow, bool, Option<AutoRouteDecision>), ErrorBody> {
+    if params.auto && params.bot.is_some() {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "cannot combine explicit bot with auto routing",
+        ));
+    }
     let text = non_blank(&params.text, "the task text")?;
     let parent_team = selectors::team(store, &parent.team_id)?;
     let team = match optional_text(params.team.clone()) {
@@ -225,9 +306,25 @@ pub(super) fn plan_child(
         None => parent_team,
     };
     stays_in_team(store, principal, &parent.team_id, &team)?;
-    let (bot, picked) = match optional_text(params.bot.clone()) {
-        Some(selector) => (selectors::bot(store, &team, &selector)?, false),
-        None => (pick_teammate(store, &team, caller, &text)?, true),
+    let (bot, picked, routing) = match optional_text(params.bot.clone()) {
+        Some(selector) => (selectors::bot(store, &team, &selector)?, false, None),
+        None if params.auto => {
+            let agents = agents.ok_or_else(|| {
+                ErrorBody::new(codes::INTERNAL, "auto routing requires the agents service")
+            })?;
+            let project_id = target_workspaces_project(store, &team, parent, params.read_only)?;
+            let (bot, decision) = pick_teammate_auto(
+                store,
+                agents,
+                &team,
+                caller,
+                &text,
+                project_id.as_deref(),
+                usage,
+            )?;
+            (bot, true, Some(decision))
+        }
+        None => (pick_teammate(store, &team, caller, &text)?, true, None),
     };
     if bot.id == caller.id && team.id == caller.team_id {
         return Err(ErrorBody::new(
@@ -256,7 +353,7 @@ pub(super) fn plan_child(
     if !params.read_only {
         super::require_task_place_in_scope(store, principal, teams::DELEGATE, &child)?;
     }
-    Ok((child, picked))
+    Ok((child, picked, routing))
 }
 
 /// A read-only child shares its parent's workspace, so it stays in the parent's team: another team's bot would share a
@@ -385,6 +482,85 @@ fn pick_teammate(
             "no teammate's job or skills match this task; name the bot with bot",
         )
     })
+}
+
+/// Picks a teammate bot by its kind's cached `usage/1` headroom (`auto-route/1`, decision 0247), breaking kind ties
+/// with the Q5 order and same-kind bot ties by competence word match then bot name.
+fn pick_teammate_auto(
+    store: &Store,
+    agents: &Agents,
+    team: &TeamRow,
+    caller: &BotRow,
+    text: &str,
+    project_id: Option<&str>,
+    usage: UsageSnapshot<'_>,
+) -> Result<(BotRow, AutoRouteDecision), ErrorBody> {
+    let teammates: Vec<BotRow> = store
+        .list_bots(&team.id)
+        .map_err(store_error)?
+        .into_iter()
+        .filter(|bot| !(bot.id == caller.id && team.id == caller.team_id))
+        .collect();
+    if teammates.is_empty() {
+        return Err(ErrorBody::new(
+            codes::TEAM_DELEGATE_NO_BOT,
+            "no teammate bot is available to auto-route this task to",
+        ));
+    }
+    let skills = store.team_bot_skills(&team.id).map_err(store_error)?;
+    let wanted = words_of(text);
+    let mut candidates = Vec::new();
+    for bot in teammates {
+        let Some(account) = agents
+            .kind_account_if_startable(&bot.kind, project_id)
+            .map_err(ErrorBody::from)?
+        else {
+            continue;
+        };
+        let profile = profile_words(&bot, &skills);
+        let competence_matches = wanted.intersection(&profile).count();
+        candidates.push(crate::features::agent_routing::BotCandidate {
+            bot,
+            account,
+            competence_matches,
+        });
+    }
+    let default = crate::features::agent_routing::default_kind(store)?;
+    crate::features::agent_routing::route_team_delegate(
+        &candidates,
+        &caller.kind,
+        &default,
+        usage.accounts,
+        usage.now,
+    )
+}
+
+fn target_workspaces_project(
+    store: &Store,
+    team: &TeamRow,
+    parent: &TaskRow,
+    read_only: bool,
+) -> Result<Option<String>, ErrorBody> {
+    if read_only
+        && let Some(ws_id) = parent.workspace_id.as_deref()
+        && let Some(ws) = store.get_workspace(ws_id).map_err(store_error)?
+    {
+        return Ok(Some(ws.project_id));
+    }
+    if !read_only
+        && team.id == parent.team_id
+        && let Some(tp_id) = parent.project_id.as_deref()
+        && let Some(tp) = store.get_team_project(tp_id).map_err(store_error)?
+        && let Some(source) = tp.source_project_id
+    {
+        return Ok(Some(source));
+    }
+    if let Some(ws_id) = store.team_workspace(&team.id).map_err(store_error)?
+        && let Some(ws) = store.get_workspace(&ws_id).map_err(store_error)?
+    {
+        return Ok(Some(ws.project_id));
+    }
+    Ok(None)
 }
 
 fn profile_words(bot: &BotRow, skills: &HashMap<String, Vec<String>>) -> BTreeSet<String> {

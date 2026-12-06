@@ -109,6 +109,7 @@ pub fn delegate_params(
         model: None,
         effort: None,
         fast: None,
+        auto: false,
     })
 }
 

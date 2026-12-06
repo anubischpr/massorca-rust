@@ -399,6 +399,7 @@ fn delegate(read_only: bool) -> TeamDelegateParams {
         session: Some("session-1".to_owned()),
         agent_token: Some("secret-token".to_owned()),
         request_id: None,
+        auto: false,
     }
 }
 
@@ -406,11 +407,31 @@ fn delegate(read_only: bool) -> TeamDelegateParams {
 fn a_delegation_sends_read_only_only_when_it_is_set() {
     let writing = serde_json::to_value(delegate(false)).unwrap();
     assert!(writing.get("read_only").is_none());
+    assert!(writing.get("auto").is_none());
     assert!(writing.get("team").is_none());
     assert_eq!(
         serde_json::to_value(delegate(true)).unwrap()["read_only"],
         json!(true)
     );
+}
+
+#[test]
+fn a_delegation_auto_roundtrips_and_omits_when_false() {
+    let auto_params = TeamDelegateParams {
+        bot: None,
+        auto: true,
+        ..delegate(false)
+    };
+    let encoded = serde_json::to_value(&auto_params).unwrap();
+    assert_eq!(encoded["auto"], json!(true));
+    let decoded: TeamDelegateParams = serde_json::from_value(encoded).unwrap();
+    assert!(decoded.auto);
+
+    let legacy: TeamDelegateParams = serde_json::from_value(json!({
+        "text": "Parse the headers"
+    }))
+    .unwrap();
+    assert!(!legacy.auto);
 }
 
 #[test]

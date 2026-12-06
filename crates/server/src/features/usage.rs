@@ -54,9 +54,9 @@ const MIN_GAP_MS: i64 = 5_000;
 /// update-required or signed-out waits that long between reads, so it never loops.
 const PARKED_FAILURES: u32 = 4;
 /// How long an error keeps the windows of its last good read: 30 minutes (ACC-15).
-const KEPT_MS: i64 = 30 * 60_000;
+pub(super) const KEPT_MS: i64 = 30 * 60_000;
 /// How long an error keeps windows that show the limit reached: 24 hours (ACC-15).
-const KEPT_LIMITED_MS: i64 = 24 * 60 * 60_000;
+pub(super) const KEPT_LIMITED_MS: i64 = 24 * 60 * 60_000;
 /// How often the refresher looks for due accounts.
 const TICK: Duration = Duration::from_secs(5);
 
@@ -154,6 +154,21 @@ impl UsageBook {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Arc::clone(gates.entry(key.clone()).or_default())
+    }
+
+    /// Returns a read-only snapshot of every cached reading at `now`, dropping expired error windows in the returned
+    /// copies without mutating the cache or waking the refresher (decision 0247).
+    pub(crate) fn cached_snapshots(&self, now: i64) -> Vec<AccountUsage> {
+        self.entries()
+            .values()
+            .map(|entry| {
+                let mut answer = entry.usage.clone();
+                if expired(&answer, now) {
+                    drop_reading(&mut answer);
+                }
+                answer
+            })
+            .collect()
     }
 
     /// The cached reading of `row`, or a pending one that the refresher is woken to read. A signed-out account answers
@@ -1447,5 +1462,23 @@ mod tests {
             READ_AT + INTERVAL_MS,
             gap_of(&host, MIN_GAP_MS)
         ));
+    }
+
+    #[test]
+    fn cached_snapshots_reads_without_mutating_or_dropping_live_entries() {
+        let book = UsageBook::default();
+        assert!(book.cached_snapshots(READ_AT).is_empty());
+        let r = row("signed_in");
+        book.record(&r, read(22.0, false), READ_AT);
+        book.record(&r, failure(), READ_AT + MINUTE);
+        let kept = book.cached_snapshots(READ_AT + MINUTE * 10);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].windows.len(), 1);
+
+        let expired_copy = book.cached_snapshots(READ_AT + KEPT_MS + 1);
+        assert_eq!(expired_copy.len(), 1);
+        assert!(expired_copy[0].windows.is_empty());
+        // Original entry stays untouched until refresher sweeps/expires it.
+        assert_eq!(book.entries().len(), 1);
     }
 }

@@ -20,6 +20,7 @@ fn delegate(session: Option<&str>, token: Option<&str>) -> TeamDelegateParams {
         session: session.map(str::to_owned),
         agent_token: token.map(str::to_owned),
         request_id: None,
+        auto: false,
     }
 }
 
@@ -193,4 +194,51 @@ async fn a_team_without_delegations_lists_none_and_an_unknown_team_is_refused() 
 #[test]
 fn the_delegation_capability_is_named_in_the_protocol() {
     assert_eq!(capabilities::TEAM_DELEGATE, "team-delegate/1");
+    assert_eq!(capabilities::AUTO_ROUTE, "auto-route/1");
+}
+
+#[tokio::test]
+async fn auto_rejects_explicit_bot_and_explicit_kind_with_invalid_params() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    assert!(client.has_capability(capabilities::AUTO_ROUTE));
+
+    let bad_team = client
+        .call::<_, TeamDelegated>(
+            teams::DELEGATE,
+            &TeamDelegateParams {
+                auto: true,
+                ..delegate(Some("s1"), Some("tok"))
+            },
+        )
+        .await
+        .expect_err("bot + auto must be rejected");
+    assert_eq!(remote_code(&bad_team), codes::REQUEST_INVALID_PARAMS);
+
+    let bad_agent = client
+        .call::<_, massorca_protocol::methods::agents::AgentDelegated>(
+            massorca_protocol::methods::agents::DELEGATE,
+            &massorca_protocol::methods::agents::AgentDelegateParams {
+                parent: "s1".to_owned(),
+                prompt: "go".to_owned(),
+                kind: Some("claude".to_owned()),
+                name: None,
+                title: None,
+                read_only: true,
+                same_workspace: false,
+                token: None,
+                request_id: None,
+                permission_mode: None,
+                model: None,
+                effort: None,
+                fast: None,
+                auto: true,
+            },
+        )
+        .await
+        .expect_err("kind + auto must be rejected");
+    assert_eq!(remote_code(&bad_agent), codes::REQUEST_INVALID_PARAMS);
+
+    stop(running).await;
 }

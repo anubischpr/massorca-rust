@@ -102,6 +102,9 @@ pub const AGENT_FORK: &str = "agent-fork/1";
 /// `model`, `effort` and `fast` on `agent.delegate` (decision 0055, amended 2026-11-30): the child starts with them, checked
 /// against its own kind as `agent.start` checks them. A host without it ignores the fields.
 pub const AGENT_DELEGATE_OPTIONS: &str = "agent-delegate-options/1";
+/// Automatic quota-headroom routing on `agent.delegate` and opt-in `team.delegate` (`auto` param and `routing` result,
+/// decision 0247). A host without it would ignore `auto` and fall back to the parent kind or keyword matching.
+pub const AUTO_ROUTE: &str = "auto-route/1";
 /// Structured chat sessions (`agent.chat.*`, decision 0101): `agent.chat.start`, the transcript stream, history paging,
 /// approvals and interrupt, and `chat` on `agent.kinds`. Not offered until the service runs chat sessions.
 pub const AGENT_CHAT: &str = "agent-chat/1";
