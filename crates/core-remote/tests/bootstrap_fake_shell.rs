@@ -64,6 +64,30 @@ impl RemoteShell for UnreachableHost {
     }
 }
 
+type ResultAnswer = Box<dyn Fn(&str) -> Result<RemoteOutput, SshError>>;
+
+/// Records every command and answers each with a reply or a transport error.
+struct ResultShell {
+    calls: RefCell<Vec<String>>,
+    answer: ResultAnswer,
+}
+
+impl ResultShell {
+    fn new(answer: impl Fn(&str) -> Result<RemoteOutput, SshError> + 'static) -> Self {
+        Self {
+            calls: RefCell::new(Vec::new()),
+            answer: Box::new(answer),
+        }
+    }
+}
+
+impl RemoteShell for ResultShell {
+    fn run(&self, command: &str, _stdin: Option<&[u8]>) -> Result<RemoteOutput, SshError> {
+        self.calls.borrow_mut().push(command.to_owned());
+        (self.answer)(command)
+    }
+}
+
 fn ok(stdout: &str) -> RemoteOutput {
     RemoteOutput {
         status: 0,
@@ -555,6 +579,63 @@ fn a_probe_that_fails_names_the_step_that_failed() {
     assert!(
         error.to_string().contains("checking the remote system"),
         "{error}"
+    );
+}
+
+#[test]
+fn a_refused_ssh_login_is_a_remote_failure_and_no_second_probe_runs() {
+    let shell = FakeShell::new(|_| fail(255, "Permission denied (publickey)."));
+    let error = probe_machine(&shell).expect_err("the login is refused");
+    assert!(matches!(error, BootstrapError::Remote(_)), "{error:?}");
+    assert_eq!(
+        shell.commands(),
+        ["uname -sm"],
+        "a refused login must not be retried with PowerShell"
+    );
+}
+
+#[test]
+fn a_dropped_ssh_connection_on_the_probe_is_not_retried_with_powershell() {
+    let shell = ResultShell::new(|_| {
+        Err(SshError::Failed {
+            status: 255,
+            stderr: "Connection closed by 203.0.113.7".to_owned(),
+        })
+    });
+    let error = probe_machine(&shell).expect_err("the connection drops");
+    assert!(
+        matches!(
+            error,
+            BootstrapError::Ssh(SshError::Failed { status: 255, .. })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(shell.calls.borrow().as_slice(), ["uname -sm"]);
+}
+
+#[test]
+fn a_lost_powershell_probe_keeps_the_uname_reply_in_the_error() {
+    let shell = ResultShell::new(|command: &str| {
+        if command == "uname -sm" {
+            Ok(fail(1, "'uname' is not recognized"))
+        } else {
+            Err(SshError::Failed {
+                status: 255,
+                stderr: "Connection reset".to_owned(),
+            })
+        }
+    });
+    let error = probe_machine(&shell).expect_err("the second probe is lost");
+    assert!(
+        matches!(error, BootstrapError::UnsupportedSystem(_)),
+        "{error:?}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("is not recognized"), "{text}");
+    assert!(text.contains("Connection reset"), "{text}");
+    assert_eq!(
+        shell.calls.borrow().as_slice(),
+        ["uname -sm", POWERSHELL_PROBE]
     );
 }
 

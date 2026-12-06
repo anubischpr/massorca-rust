@@ -10,7 +10,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::process::excerpt;
-use crate::ssh::{RemoteOutput, RemoteShell, SshError, SystemSsh};
+use crate::ssh::{RemoteOutput, RemoteShell, SSH_OWN_FAILURE, SshError, SystemSsh};
 
 /// Install directory on the host unless the plan says otherwise.
 pub const DEFAULT_REMOTE_DIR: &str = "~/.massorca";
@@ -320,6 +320,9 @@ pub fn probe_machine(shell: &dyn RemoteShell) -> Result<RemoteMachine, Bootstrap
 /// asked too and the error carries both replies (REM-23). Darwin on x86_64 is refused at once: there is no such build.
 fn probe_target(shell: &dyn RemoteShell) -> Result<HostTarget, BootstrapError> {
     let uname = shell.run("uname -sm", None)?;
+    if uname.status == SSH_OWN_FAILURE {
+        return Err(failed("checking the remote system", &uname));
+    }
     if uname.status == 0 {
         if let Some(target) = target_of_uname(&uname.stdout) {
             return Ok(target);
@@ -332,11 +335,14 @@ fn probe_target(shell: &dyn RemoteShell) -> Result<HostTarget, BootstrapError> {
             ));
         }
     }
-    let powershell = shell.run(POWERSHELL_PROBE, None)?;
+    let powershell = match shell.run(POWERSHELL_PROBE, None) {
+        Ok(output) => format!("replied {}", reply_of(&output)),
+        Err(err) => format!("could not run: {err}"),
+    };
     Err(BootstrapError::UnsupportedSystem(format!(
-        "checking the remote system found no MassOrca machine: `uname -sm` replied {}; the PowerShell probe replied {}. MassOrca runs on Linux (x86_64, aarch64) and macOS (arm64)",
+        "checking the remote system found no MassOrca machine: `uname -sm` replied {}; the PowerShell probe {}. MassOrca runs on Linux (x86_64, aarch64) and macOS (arm64)",
         reply_of(&uname),
-        reply_of(&powershell)
+        powershell
     )))
 }
 
