@@ -3,6 +3,7 @@
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Row, params};
 
+use crate::agent_chat::SessionRunType;
 use crate::error::StoreError;
 use crate::store::Store;
 
@@ -298,20 +299,22 @@ impl Store {
         )
     }
 
-    /// Inserts an imported external conversation as a chat session in `row.workspace_id` with its source history id
-    /// (`imported_from`, decision 0246). Conflicts on `(workspace_id, imported_from)` return `StoreError::Conflict`.
+    /// Inserts an imported external conversation into `row.workspace_id` with its source history id
+    /// (`imported_from`, decision 0246) and run type (`chat` for copied transcripts, `terminal` for reference imports).
+    /// Conflicts on `(workspace_id, imported_from)` return `StoreError::Conflict`.
     pub fn insert_imported_agent_session(
         &self,
         row: &AgentSessionRow,
         imported_from: &str,
+        run_type: SessionRunType,
         starts_as_admin: bool,
     ) -> Result<(), StoreError> {
         let connection = self.lock();
         let transaction = connection.unchecked_transaction()?;
         Self::insert_agent_session_in(&transaction, row)?;
         transaction.execute(
-            "UPDATE agent_sessions SET run_type = 'chat', imported_from = ?2, starts_as_admin = ?3 WHERE id = ?1",
-            params![row.id, imported_from, starts_as_admin],
+            "UPDATE agent_sessions SET run_type = ?2, imported_from = ?3, starts_as_admin = ?4 WHERE id = ?1",
+            params![row.id, run_type.as_str(), imported_from, starts_as_admin],
         )?;
         transaction.commit()?;
         Ok(())

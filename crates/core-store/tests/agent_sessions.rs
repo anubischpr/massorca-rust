@@ -5,7 +5,7 @@ mod common;
 use common::{assert_conflict, project_row, workspace_row};
 use massorca_core_store::{
     AgentAccountRow, AgentSessionArchive, AgentSessionRow, BotRow, RunExit, RunExitReason, RunMode,
-    SessionOrigin, Store, StoreError, StoredActivity, TeamRow, new_id,
+    SessionOrigin, SessionRunType, Store, StoreError, StoredActivity, TeamRow, new_id,
 };
 
 /// A store with one project and one workspace; returns the store and the workspace id.
@@ -1085,8 +1085,16 @@ fn imported_sessions_deduplicate_per_workspace_and_allow_reimport_after_delete()
     let source_id = "claude/default/0195c0de-0000-7000-8000-0000000000a1";
     let first = exited_row(&workspace);
     store
-        .insert_imported_agent_session(&first, source_id, true)
+        .insert_imported_agent_session(&first, source_id, SessionRunType::Chat, true)
         .unwrap();
+    assert_eq!(
+        store
+            .agent_session_run(&first.id)
+            .unwrap()
+            .unwrap()
+            .run_type,
+        SessionRunType::Chat
+    );
     assert_eq!(
         store.agent_session_imported_from(&first.id).unwrap(),
         Some(source_id.to_owned())
@@ -1106,15 +1114,23 @@ fn imported_sessions_deduplicate_per_workspace_and_allow_reimport_after_delete()
     // Re-importing the same history id into the same workspace conflicts.
     let duplicate = exited_row(&workspace);
     assert!(matches!(
-        store.insert_imported_agent_session(&duplicate, source_id, true),
+        store.insert_imported_agent_session(&duplicate, source_id, SessionRunType::Chat, true),
         Err(StoreError::Conflict { .. })
     ));
 
-    // Importing the same history id into another workspace is allowed.
+    // Importing the same history id into another workspace is allowed (and reference imports keep terminal run_type).
     let in_other = exited_row(&other.id);
     store
-        .insert_imported_agent_session(&in_other, source_id, false)
+        .insert_imported_agent_session(&in_other, source_id, SessionRunType::Terminal, false)
         .unwrap();
+    assert_eq!(
+        store
+            .agent_session_run(&in_other.id)
+            .unwrap()
+            .unwrap()
+            .run_type,
+        SessionRunType::Terminal
+    );
     assert_eq!(
         store.agent_session_starts_as_admin(&in_other.id).unwrap(),
         Some(false)
@@ -1134,6 +1150,6 @@ fn imported_sessions_deduplicate_per_workspace_and_allow_reimport_after_delete()
     );
     let reimported = exited_row(&workspace);
     store
-        .insert_imported_agent_session(&reimported, source_id, true)
+        .insert_imported_agent_session(&reimported, source_id, SessionRunType::Chat, true)
         .unwrap();
 }
