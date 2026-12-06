@@ -1585,4 +1585,203 @@ mod tests {
             }
         );
     }
+
+    use crate::service::Command;
+    use crate::shell::service_tests::{Rig, click, draw, rig};
+    use gpui::{TestAppContext, VisualTestContext};
+    use massorca_protocol::methods::skill_delete::{
+        SkillDeleteEntryResult, SkillDeletePlanEntry, SkillDeleteStatus,
+    };
+    use massorca_protocol::methods::skills::{DiscoveredSkill, SkillSourceKind};
+
+    fn local_skill(id: &str, name: &str, kind: SkillSourceKind) -> DiscoveredSkill {
+        DiscoveredSkill {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            source_kind: kind,
+            source_label: "Claude home".to_owned(),
+            directory_path: Some(format!("/h/.claude/skills/{name}")),
+            ..crate::service::fixtures::base_discovered_skill()
+        }
+    }
+
+    fn drain_skill_open(
+        rig: &mut Rig,
+        cx: &mut VisualTestContext,
+        skills: Vec<DiscoveredSkill>,
+        trash: Option<Vec<SkillTrashEntry>>,
+    ) {
+        draw(cx);
+        cx.run_until_parked();
+        while let Some(cmd) = rig.script.next() {
+            match cmd {
+                Command::Skills { request, .. } | Command::HostSkills { request, .. } => {
+                    let _ = rig.updates.send(crate::service::StoreUpdate::Skills(
+                        crate::service::SkillsRead {
+                            host: None,
+                            request,
+                            listing: SkillsListing::Found(SkillDiscovery {
+                                skills: skills.clone(),
+                                sources: Vec::new(),
+                                ..crate::service::fixtures::base_skill_discovery()
+                            }),
+                        },
+                    ));
+                }
+                Command::SkillTrashList { reply, .. } => {
+                    let _ = reply.send(Ok(trash.clone()));
+                }
+                _ => {}
+            }
+        }
+        cx.run_until_parked();
+        draw(cx);
+    }
+
+    #[gpui::test]
+    fn delete_previews_confirms_with_guard_restores_and_purges_and_hides_on_older_host(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut rig, cx) = rig(cx, &[]);
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_marketplace(MarketplacePage::Category(ItemKind::Skill), cx);
+        });
+        drain_skill_open(
+            &mut rig,
+            cx,
+            vec![
+                local_skill("h1", "notes", SkillSourceKind::Home),
+                local_skill("b1", "massorca", SkillSourceKind::Bundled),
+            ],
+            Some(Vec::new()),
+        );
+        assert!(
+            cx.debug_bounds("button:marketplace-skill-delete-h1")
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds("button:marketplace-skill-delete-b1")
+                .is_none()
+        );
+
+        // Delete -> preview -> dialog confirm -> delete with guard_token -> refresh
+        click(cx, "button:marketplace-skill-delete-h1");
+        match rig.script.next() {
+            Some(Command::SkillDeletePreview {
+                host,
+                skill_ids,
+                reply,
+            }) => {
+                assert_eq!(host, None);
+                assert_eq!(skill_ids, vec!["h1"]);
+                let _ = reply.send(Ok(SkillsDeletePreviewResult {
+                    entries: vec![SkillDeletePlanEntry {
+                        skill_id: "h1".to_owned(),
+                        name: "notes".to_owned(),
+                        source_kind: Some(SkillSourceKind::Home),
+                        path: Some("/h/.claude/skills/notes".to_owned()),
+                        eligible: true,
+                        block_reason: None,
+                    }],
+                    guard_token: Some("guard-123".to_owned()),
+                }));
+            }
+            _ => panic!("expected SkillDeletePreview"),
+        }
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("dialog-panel").is_some());
+        assert!(cx.debug_bounds("marketplace-skill-delete-body").is_some());
+
+        click(cx, "dialog-action");
+        match rig.script.next() {
+            Some(Command::SkillDelete {
+                skill_ids,
+                guard_token,
+                reply,
+                ..
+            }) => {
+                assert_eq!(skill_ids, vec!["h1"]);
+                assert_eq!(guard_token, "guard-123");
+                let _ = reply.send(Ok(SkillsDeleteResult {
+                    entries: vec![SkillDeleteEntryResult {
+                        skill_id: "h1".to_owned(),
+                        name: "notes".to_owned(),
+                        status: SkillDeleteStatus::Deleted,
+                        trash_id: Some("t1".to_owned()),
+                        block_reason: None,
+                        error: None,
+                    }],
+                }));
+            }
+            _ => panic!("expected SkillDelete"),
+        }
+        let trashed = vec![SkillTrashEntry {
+            trash_id: "t1".to_owned(),
+            skill_id: "h1".to_owned(),
+            name: "notes".to_owned(),
+            source_kind: SkillSourceKind::Home,
+            source_label: "Claude home".to_owned(),
+            original_path: "/h/.claude/skills/notes".to_owned(),
+            deleted_at: 100,
+        }];
+        drain_skill_open(&mut rig, cx, Vec::new(), Some(trashed.clone()));
+        assert!(cx.debug_bounds("dialog-panel").is_none());
+        assert!(
+            cx.debug_bounds("button:marketplace-skill-trash-restore-t1")
+                .is_some()
+        );
+
+        // Restore
+        click(cx, "button:marketplace-skill-trash-restore-t1");
+        match rig.script.next() {
+            Some(Command::SkillTrashRestore {
+                trash_id, reply, ..
+            }) => {
+                assert_eq!(trash_id, "t1");
+                let _ = reply.send(Ok(SkillsTrashRestoreResult {
+                    trash_id: "t1".to_owned(),
+                    name: "notes".to_owned(),
+                    restored_path: "/h/.claude/skills/notes".to_owned(),
+                }));
+            }
+            _ => panic!("expected SkillTrashRestore"),
+        }
+        drain_skill_open(
+            &mut rig,
+            cx,
+            vec![local_skill("h1", "notes", SkillSourceKind::Home)],
+            Some(trashed),
+        );
+
+        // Manual Purge with confirmation
+        click(cx, "button:marketplace-skill-trash-purge-t1");
+        draw(cx);
+        assert!(cx.debug_bounds("dialog-panel").is_some());
+        assert!(cx.debug_bounds("marketplace-skill-purge-body").is_some());
+        click(cx, "dialog-action");
+        match rig.script.next() {
+            Some(Command::SkillTrashPurge { params, reply, .. }) => {
+                assert_eq!(params.trash_ids, vec!["t1"]);
+                assert!(!params.all);
+                let _ = reply.send(Ok(SkillsTrashPurgeResult {
+                    purged_ids: vec!["t1".to_owned()],
+                    failed: Vec::new(),
+                }));
+            }
+            _ => panic!("expected SkillTrashPurge"),
+        }
+        drain_skill_open(
+            &mut rig,
+            cx,
+            vec![local_skill("h1", "notes", SkillSourceKind::Home)],
+            None,
+        );
+        // Older host without skills-delete/1 hides Delete and shows update banner gracefully
+        assert!(
+            cx.debug_bounds("button:marketplace-skill-delete-h1")
+                .is_none()
+        );
+        assert!(cx.debug_bounds("marketplace-skills-trash-update").is_some());
+    }
 }
