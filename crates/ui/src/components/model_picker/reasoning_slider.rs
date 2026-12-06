@@ -22,7 +22,7 @@ use stops::{STOP_INSET, Slide, nearest_stop, stop_fraction, value_text};
 pub use stops::{has_slider, is_top_level};
 use track_paint::TrackPaint;
 #[cfg(test)]
-pub(super) use track_paint::{painted_halo_rings, painted_thumb};
+pub(super) use track_paint::{paint_count, painted_at, painted_halo_rings, painted_thumb};
 
 use crate::components::popover::TriggerBounds;
 use crate::key_table::{self, KeyGroup};
