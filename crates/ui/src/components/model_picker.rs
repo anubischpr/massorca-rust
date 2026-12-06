@@ -425,6 +425,8 @@ impl ModelPicker {
 
 impl Render for ModelPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let render_started = Instant::now();
+        let animated = self.frame_intervals.in_animation_frame();
         let theme = *cx.theme();
         let p = theme.palette;
         let none = self.state.no_agents_installed();
@@ -456,11 +458,12 @@ impl Render for ModelPicker {
         if self.effort_move.is_some() && !moving {
             self.effort_move = None;
         }
-        if reasoning_slider::effects::effect_frames(open, self.top_level_shown(), reduced)
-            || (open && moving)
-        {
+        let effect =
+            reasoning_slider::effects::effect_frames(open, self.top_level_shown(), reduced)
+                || (open && moving);
+        if effect {
             reasoning_slider::effects::request_frame(window);
-            self.report_frame(cx);
+            self.frame_intervals.request_frame_start(window);
         } else {
             self.frame_intervals.reset();
         }
@@ -558,14 +561,21 @@ impl Render for ModelPicker {
         let anchor = self.trigger_bounds.track(slot).child(chip);
         let host = div().relative().flex().child(anchor);
         let overlay = open.then(|| self.overlay(window, cx));
-        host.when_some(overlay, |host, overlay| host.child(overlay))
+        let host = host.when_some(overlay, |host, overlay| host.child(overlay));
+        if effect {
+            self.finish_frame(render_started, animated, cx);
+        }
+        host
     }
 }
 
 impl ModelPicker {
-    /// Times one frame of the effort animation and passes any finished report to the app's sink.
-    fn report_frame(&mut self, cx: &mut Context<Self>) {
-        let Some(summary) = self.frame_intervals.record(Instant::now()) else {
+    /// Hands one animation render to the diagnostic; a finished report goes to the app's sink.
+    fn finish_frame(&mut self, started: Instant, animated: bool, cx: &mut Context<Self>) {
+        let Some(summary) = self
+            .frame_intervals
+            .rendered(started, started.elapsed(), animated)
+        else {
             return;
         };
         if let Some(sink) = cx.try_global::<frame_interval::FrameIntervalSink>() {
@@ -602,12 +612,15 @@ impl ModelPicker {
             }
         };
         // The dialog role sits on a stateful wrapper; the animated panel is its child.
-        let dialog = div()
+        let mut dialog = div()
             .id("model-picker-dialog")
             .debug_selector(|| "model-picker-dialog".to_owned())
             .role(Role::Dialog)
             .aria_label("Choose model")
             .child(fade_in("model-picker-enter", panel, cx));
+        if let Some(samples) = self.frame_intervals.samples() {
+            dialog = dialog.child(frame_interval::frame_end_marker(samples));
+        }
         let popover = deferred(layer.child(dialog))
             .priority(self.layer.priority())
             .into_any_element();
