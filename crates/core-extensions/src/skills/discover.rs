@@ -213,7 +213,7 @@ fn scan_file(root: &SkillRoot, skill_file: PathBuf) -> Option<(PathBuf, Discover
 }
 
 /// Whether a skill file sits under the `.system` folder an agent tool ships in its home root.
-fn in_system_folder(root: &SkillRoot, skill_file: &Path) -> bool {
+pub(super) fn in_system_folder(root: &SkillRoot, skill_file: &Path) -> bool {
     skill_file
         .strip_prefix(&root.path)
         .ok()
