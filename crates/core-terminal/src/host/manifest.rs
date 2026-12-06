@@ -20,6 +20,8 @@ pub struct HostManifest {
     pub profile: String,
     pub endpoint: String,
     pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
 }
 
 #[must_use]

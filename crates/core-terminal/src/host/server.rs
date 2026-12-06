@@ -69,6 +69,9 @@ pub async fn start_host(profile: Profile, cfg: ManagerConfig) -> Result<RunningH
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let executable = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
     let manifest = HostManifest {
         schema: "orca_terminal_host".into(),
         schema_version: 1,
@@ -79,6 +82,7 @@ pub async fn start_host(profile: Profile, cfg: ManagerConfig) -> Result<RunningH
         profile: profile.name().into(),
         endpoint: endpoint_string(&profile),
         started_at_ms: ms,
+        executable,
     };
     write_manifest(&profile, &manifest)?;
     let manager = TerminalManager::new(cfg);

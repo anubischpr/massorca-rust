@@ -5,6 +5,10 @@ pub mod client;
 pub mod manifest;
 pub mod proxy;
 pub mod server;
+#[cfg(windows)]
+pub mod spawn_windows;
+#[cfg(windows)]
+pub mod windows_relocate;
 pub mod wire;
 
 use std::{io, path::PathBuf};
