@@ -518,6 +518,47 @@ impl<'a> JournalWriter<'a> {
             JournalOp::Send { .. } | JournalOp::LearnRef { .. } => Ok(()),
         }
     }
+
+    /// Copies turns read from an external vendor log into this session's journal (decision 0246).
+    /// Each user message opens a turn; assistant replies attach to it before the turn closes as `Completed`.
+    pub(crate) fn record_imported_turns(
+        &mut self,
+        turns: &[crate::history::ImportedTurn],
+    ) -> Result<u64, StoreError> {
+        use massorca_protocol::methods::history::Role;
+
+        let mut count = 0_u64;
+        for turn in turns {
+            match turn.role {
+                Role::User => {
+                    if self.state.turn_running() {
+                        self.end_turn(TurnState::Completed, Some(Outcome::Success))?;
+                    }
+                    self.start_turn(&turn.text)?;
+                    count += 1;
+                }
+                Role::Assistant => {
+                    let id = uuid::Uuid::now_v7().to_string();
+                    let open_turn = self.state.open_turn.clone();
+                    self.add(
+                        &id,
+                        open_turn.as_deref(),
+                        None,
+                        &ChatItemBody::AssistantMessage {
+                            text: turn.text.clone(),
+                            state: MessageState::Completed,
+                        },
+                    )?;
+                    count += 1;
+                }
+                Role::Unknown => {}
+            }
+        }
+        if self.state.turn_running() {
+            self.end_turn(TurnState::Completed, Some(Outcome::Success))?;
+        }
+        Ok(count)
+    }
 }
 
 /// The newest page of a session's journal, the cursor of its newest change, and whether older items exist.

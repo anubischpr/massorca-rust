@@ -115,3 +115,21 @@ stay exited with their reason, and a resume that fails is not tried again at tha
 vault variables, as an automation run does, because no caller is there to grant them; its notes say it was resumed
 after the restart. A kind with a resume form but no `session_ref` cannot record the ref, so its sessions never resume;
 the reason says so. Keeping a terminal run alive across a restart stays out of scope for the first version.
+
+## Amendment 2026-12-06: vault secrets on automatic resume after a service restart
+
+An automatic resume after a service restart now grants vault secrets (`SecretGrant::Provide`) when the session was
+created by a host-admin caller, keeping decision 0071's creator grant rule across restarts. `agent_sessions` records
+`starts_as_admin` when a session is created (terminal start, chat start, fork, and delegation: `1` only when the
+creating call held `SecretGrant::Provide`, so runs started by a standard device, an automation, or an agent run keep
+`0`). Existing rows migrate fail-closed with `DEFAULT 0` and backfill `starts_as_admin = 1` only where `holds_secrets = 1`.
+On `resume_after_restart`, sessions with `starts_as_admin = 1` resume with `SecretGrant::Provide` (failing only those
+affected sessions with `agent.secrets_unavailable` if the vault is locked), while sessions with `starts_as_admin = 0`
+continue to resume with `SecretGrant::Withhold` and preserve sticky `holds_secrets`. Chat sessions continue to
+auto-resume under the same creator grant rule.
+
+## Amendment 2026-12-06: imported external sessions (decision 0246)
+
+External Claude Code and Codex conversations imported via `history.import` (`history-import/1`, decision 0246) are
+stored as exited `chat` sessions with their `agent_ref` and `imported_from` set, so `agent.resume` resumes them
+through the same chat resume flow and `agent.forget` removes only MassOrca's session and journal.

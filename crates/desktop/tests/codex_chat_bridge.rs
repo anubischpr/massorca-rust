@@ -256,6 +256,7 @@ fn base_agent_start_params() -> AgentStartParams {
         effort: None,
         fast: None,
         account: None,
+        trust_vendor_home: None,
     }
 }
 

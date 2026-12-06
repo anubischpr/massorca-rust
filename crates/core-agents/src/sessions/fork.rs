@@ -108,6 +108,7 @@ impl Agents {
             effort: kept.effort,
             // A fork takes no fast mode, as a resume does: the start's choice is not kept with the session (decision 0165).
             fast: None,
+            trust_vendor_home: None,
         };
         let from = ForkFrom {
             source_id: source.id.clone(),

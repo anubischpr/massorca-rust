@@ -22,7 +22,8 @@ use massorca_protocol::methods::commands::{self, CommandTable};
 use massorca_protocol::methods::config::{self, ConfigKey, ConfigList, ConfigSet, ConfigValue};
 use massorca_protocol::methods::events;
 use massorca_protocol::methods::history::{
-    self, HistoryList, HistoryListParams, HistoryShow, HistoryShowParams,
+    self, HistoryImportParams, HistoryImportResult, HistoryList, HistoryListParams, HistoryShow,
+    HistoryShowParams,
 };
 use massorca_protocol::methods::host::{self, HostMemory, HostPorts};
 use massorca_protocol::methods::projects::{
@@ -158,6 +159,20 @@ impl Client {
             history::SHOW,
         )?;
         self.call(history::SHOW, params).await
+    }
+
+    /// `history.import`: imports a local Claude Code or Codex conversation into a workspace (capability
+    /// `history-import/1`, decision 0246).
+    pub async fn history_import(
+        &self,
+        params: &HistoryImportParams,
+    ) -> Result<HistoryImportResult, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::HISTORY_IMPORT),
+            capabilities::HISTORY_IMPORT,
+            history::IMPORT,
+        )?;
+        self.call(history::IMPORT, params).await
     }
 
     /// `events.subscribe`: the change events the service publishes.

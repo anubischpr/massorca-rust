@@ -1357,6 +1357,7 @@ pub(crate) mod fixtures {
             model: None,
             effort: None,
             fast: None,
+            trust_vendor_home: None,
         }
     }
 

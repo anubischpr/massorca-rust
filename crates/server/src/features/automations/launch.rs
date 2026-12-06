@@ -289,6 +289,7 @@ fn start_params(
         fast: None,
         effort,
         account: None,
+        trust_vendor_home: None,
     }
 }
 
