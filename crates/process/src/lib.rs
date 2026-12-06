@@ -90,19 +90,45 @@ pub fn creation_flags(command: &mut Command, flags: u32) {
     }
 }
 
+/// How a detached child is isolated from its parent session/job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetachMode {
+    /// New process group (Unix) or detached/new-group without job breakaway (Windows).
+    ProcessGroup,
+    /// Windows job breakaway (with `ERROR_ACCESS_DENIED` fallback); process group on Unix.
+    Breakaway,
+    /// Unix `setsid()` in `pre_exec` for a new session with no controlling terminal;
+    /// delegates to [`DetachMode::Breakaway`] on Windows.
+    Setsid,
+}
+
+impl DetachMode {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    const fn requests_windows_breakaway(self) -> bool {
+        matches!(self, Self::Breakaway | Self::Setsid)
+    }
+}
+
 /// Starts `command` as a process of its own that outlives this one, with no streams and no console. Returns at once.
 pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
-    spawn_detached_inner(command, false)
+    spawn_detached_inner(command, DetachMode::ProcessGroup)
 }
 
 /// Like [`spawn_detached`], but on Windows also requests `CREATE_BREAKAWAY_FROM_JOB` so an
 /// independent host process escapes any supervisor job that permits breakaway, falling back cleanly
 /// without the flag when an outer job denies breakaway (`ERROR_ACCESS_DENIED`).
 pub fn spawn_detached_breakaway(command: &mut Command) -> io::Result<Child> {
-    spawn_detached_inner(command, true)
+    spawn_detached_inner(command, DetachMode::Breakaway)
 }
 
-fn spawn_detached_inner(command: &mut Command, breakaway: bool) -> io::Result<Child> {
+/// Like [`spawn_detached`], but on Unix starts a new session via `libc::setsid()` in `pre_exec`
+/// so the child detaches from the parent's controlling terminal, process group, and session; on
+/// Windows, delegates to the same behavior as [`spawn_detached_breakaway`].
+pub fn spawn_detached_setsid(command: &mut Command) -> io::Result<Child> {
+    spawn_detached_inner(command, DetachMode::Setsid)
+}
+
+fn spawn_detached_inner(command: &mut Command, mode: DetachMode) -> io::Result<Child> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -112,7 +138,7 @@ fn spawn_detached_inner(command: &mut Command, breakaway: bool) -> io::Result<Ch
         let base_flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
         // Otherwise the child inherits this process's pipes and holds them open for its whole life.
         standard_handles::stop_inheriting();
-        if breakaway {
+        if mode.requests_windows_breakaway() {
             creation_flags(command, base_flags | CREATE_BREAKAWAY_FROM_JOB);
             match command.spawn() {
                 Ok(child) => return Ok(child),
@@ -124,10 +150,29 @@ fn spawn_detached_inner(command: &mut Command, breakaway: bool) -> io::Result<Ch
     }
     #[cfg(unix)]
     {
-        let _ = breakaway;
         use std::os::unix::process::CommandExt;
-        command.process_group(0);
+        match mode {
+            DetachMode::ProcessGroup | DetachMode::Breakaway => {
+                command.process_group(0);
+            }
+            DetachMode::Setsid => {
+                // SAFETY: `libc::setsid()` is async-signal-safe and takes no arguments. We avoid
+                // calling `process_group(0)` beforehand because `setpgid(0, 0)` would make the
+                // child a process-group leader and cause `setsid()` to fail with `EPERM`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    command.pre_exec(|| {
+                        if libc::setsid() == -1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+        }
     }
+    #[cfg(not(any(windows, unix)))]
+    let _ = mode;
     command.spawn()
 }
 
@@ -153,5 +198,48 @@ mod tests {
                 | CREATE_NO_WINDOW
         );
         assert_eq!(windows_flags(0, ConsoleUse::Shared), 0);
+    }
+
+    #[test]
+    fn detach_modes_map_breakaway_consistently() {
+        assert!(!DetachMode::ProcessGroup.requests_windows_breakaway());
+        assert!(DetachMode::Breakaway.requests_windows_breakaway());
+        assert!(DetachMode::Setsid.requests_windows_breakaway());
+    }
+
+    #[test]
+    fn spawn_detached_setsid_runs_child_with_null_stdio() {
+        let exe = std::env::current_exe().expect("test executable");
+        let mut cmd = command(exe);
+        cmd.arg("--help");
+        let mut child = spawn_detached_setsid(&mut cmd).expect("spawn_detached_setsid");
+        let status = child.wait().expect("wait child");
+        assert!(status.success(), "child failed: {status}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_detached_setsid_creates_new_session() {
+        const ROLE: &str = "MASSORCA_SETSID_TEST_ROLE";
+        const TEST: &str = "spawn_detached_setsid_creates_new_session";
+        if let Ok(parent_sid) = std::env::var(ROLE) {
+            let parent_sid: libc::pid_t = parent_sid.parse().expect("parent sid");
+            // SAFETY: `getsid(0)` and `getpid()` only read this process's identifiers.
+            #[allow(unsafe_code)]
+            let (pid, sid) = unsafe { (libc::getpid(), libc::getsid(0)) };
+            assert_eq!(sid, pid, "setsid child must be its own session leader");
+            assert_ne!(sid, parent_sid, "setsid child must leave parent session");
+            return;
+        }
+        // SAFETY: `getsid(0)` only reads the current process's session id.
+        #[allow(unsafe_code)]
+        let sid = unsafe { libc::getsid(0) };
+        let exe = std::env::current_exe().expect("test executable");
+        let mut cmd = command(exe);
+        cmd.args([TEST, "--exact", "--test-threads=1"])
+            .env(ROLE, sid.to_string());
+        let mut child = spawn_detached_setsid(&mut cmd).expect("spawn_detached_setsid");
+        let status = child.wait().expect("wait child");
+        assert!(status.success(), "setsid child check failed: {status}");
     }
 }

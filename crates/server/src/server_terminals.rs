@@ -528,7 +528,7 @@ fn spawn_terminal_host(
     ])
     .env("MASSORCA_HOME", profile.home())
     .current_dir(profile.dir());
-    massorca_process::spawn_detached(&mut cmd).map_err(|error| {
+    massorca_process::spawn_detached_setsid(&mut cmd).map_err(|error| {
         ServiceError::Io(io::Error::other(format!(
             "failed to spawn terminal-host {}: {error}",
             host_exe.display()
