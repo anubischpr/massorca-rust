@@ -9,7 +9,7 @@ use std::f32::consts::TAU;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use gpui::{Bounds, Corners, Pixels, Window, fill, hsla, point, px, size};
+use gpui::{Bounds, Pixels, Point, Window, fill, hsla, point, px, size};
 
 use crate::tokens::{
     DURATION_MODERATE, DURATION_SLIDER_MOVE, DURATION_SLIDER_SHIMMER, DURATION_SLOW,
@@ -33,9 +33,15 @@ pub const SHIMMER_BAND: f32 = 46.0;
 /// The particles' horizontal span inside the 28 px track, in px.
 const PARTICLE_LANE: (f32, f32) = (3.0, 25.0);
 
+/// How far past each end of the track a particle travels, which is more than its largest radius, so a
+/// particle is wholly out of view when it wraps.
+const PARTICLE_PAD: f32 = 2.5;
+
 /// One particle inside the fill.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Particle {
+    /// Its place in the generator, which seeds its column on each later lap.
+    pub index: u32,
     /// Its place across the fill, in px from the fill's left edge.
     pub x: f32,
     /// Its starting height as a fraction of the fill's height.
@@ -62,7 +68,8 @@ pub fn particles() -> Vec<Particle> {
     };
     let (left, right) = PARTICLE_LANE;
     (0..PARTICLE_COUNT)
-        .map(|_| Particle {
+        .map(|index| Particle {
+            index: index as u32,
             x: left + (right - left) * unit(),
             start: unit(),
             radius: 0.7 + 1.3 * unit(),
@@ -73,11 +80,37 @@ pub fn particles() -> Vec<Particle> {
         .collect()
 }
 
-/// The particle's height in px from the bottom of a fill `fill` px tall, `elapsed` seconds in. It rises
-/// and re-enters at the bottom when it leaves the top.
-pub fn particle_offset(particle: &Particle, fill: f32, elapsed: f64) -> f32 {
-    let travel = f64::from(particle.start) * f64::from(fill) + f64::from(particle.rise) * elapsed;
-    travel.rem_euclid(f64::from(fill.max(f32::EPSILON))) as f32
+/// The lane a particle travels: the track plus `PARTICLE_PAD` past each end, so it wraps only once it is
+/// wholly out of view.
+fn lane_length(height: f32) -> f64 {
+    f64::from(height) + 2.0 * f64::from(PARTICLE_PAD)
+}
+
+/// A particle's place on its lane at `elapsed` seconds: how many laps it has run, and how far up the lane
+/// it is, in px.
+pub fn particle_lap(particle: &Particle, height: f32, elapsed: f64) -> (u64, f64) {
+    let lane = lane_length(height);
+    let travelled = f64::from(particle.start) * lane + f64::from(particle.rise) * elapsed.max(0.0);
+    let laps = (travelled / lane).floor();
+    (laps as u64, travelled - laps * lane)
+}
+
+/// The column a particle rises in on lap `lap`: its own on the first lap, and a new one on each later lap.
+pub fn particle_column(particle: &Particle, lap: u64) -> f32 {
+    if lap == 0 {
+        return particle.x;
+    }
+    let (left, right) = PARTICLE_LANE;
+    left + (right - left) * lap_unit(particle.index, lap)
+}
+
+/// A deterministic value in 0 to 1 for a particle's column on a lap: a 64-bit mix of its index and the lap.
+fn lap_unit(index: u32, lap: u64) -> f32 {
+    let mut mixed = (u64::from(index) << 32) ^ lap.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^= mixed >> 31;
+    (mixed >> 40) as f32 / (1u64 << 24) as f32
 }
 
 /// The particle's opacity: it twinkles between 35 and 100 percent.
@@ -268,26 +301,15 @@ impl Pill {
         (self.width / 2.0 - half, self.width / 2.0 + half)
     }
 
-    /// The centre of a disc of radius `r` at (`x`, `y`), moved the least it takes to lie wholly inside.
-    pub fn inset_centre(&self, x: f32, y: f32, r: f32) -> (f32, f32) {
+    /// The signed distance in px from (`x`, `y`) to the outline: positive inside, negative outside.
+    pub fn inside_distance(&self, x: f32, y: f32) -> f32 {
         let radius = self.radius();
-        let cap = if y < radius {
-            radius
+        if y < radius {
+            radius - (x - self.width / 2.0).hypot(y - radius)
         } else if y > self.height - radius {
-            self.height - radius
+            radius - (x - self.width / 2.0).hypot(y - (self.height - radius))
         } else {
-            return (x.max(r).min(self.width - r), y);
-        };
-        let (dx, dy) = (x - self.width / 2.0, y - cap);
-        let limit = (radius - r).max(0.0);
-        let distance = (dx * dx + dy * dy).sqrt();
-        if distance <= limit {
-            (x, y)
-        } else {
-            (
-                self.width / 2.0 + dx * limit / distance,
-                cap + dy * limit / distance,
-            )
+            x.min(self.width - x)
         }
     }
 }
@@ -345,10 +367,88 @@ fn band_alpha(y: f32, band_top: f32) -> f32 {
     }
 }
 
-/// The particle's centre at `elapsed`, pulled inside the rounded ends where it would cross them.
+/// A particle's centre in px from the track's top-left corner at `elapsed`. The centre is not pulled inside
+/// the rounded ends: the disc is clipped there, as the artboard clips it, so its motion never stops at an end.
 pub fn particle_centre(pill: Pill, particle: &Particle, elapsed: f64) -> (f32, f32) {
-    let y = pill.height - particle_offset(particle, pill.height, elapsed);
-    pill.inset_centre(particle.x, y, particle.radius)
+    let (lap, up) = particle_lap(particle, pill.height, elapsed);
+    let y = f64::from(pill.height) + f64::from(PARTICLE_PAD) - up;
+    (particle_column(particle, lap), y as f32)
+}
+
+/// One device pixel of paint: its whole-pixel place in the track, its width in device pixels and the alpha
+/// that reaches the scene. Moving elements are painted as these marks, so the rounding of quads to whole
+/// device pixels has nothing left to move.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mark {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub alpha: f32,
+}
+
+/// The device-pixel marks of a disc of radius `radius` centred at `centre` px, with `alpha`, clipped to the
+/// rounded outline. Each device pixel carries its coverage of the disc and of the outline, so the disc's
+/// sub-pixel place survives the rounding.
+pub fn disc_marks(
+    pill: Pill,
+    (x, y): (f32, f32),
+    radius: f32,
+    alpha: f32,
+    scale: f32,
+) -> Vec<Mark> {
+    let (cx, cy, r) = (x * scale, y * scale, radius * scale);
+    let x0 = (cx - r - 1.0).floor() as i32;
+    let x1 = (cx + r + 1.0).ceil() as i32;
+    let y0 = (cy - r - 1.0).floor() as i32;
+    let y1 = (cy + r + 1.0).ceil() as i32;
+    let mut marks = Vec::new();
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let (sx, sy) = (px as f32 + 0.5, py as f32 + 0.5);
+            let disc = (r + 0.5 - (sx - cx).hypot(sy - cy)).clamp(0.0, 1.0);
+            let outline =
+                (pill.inside_distance(sx / scale, sy / scale) * scale + 0.5).clamp(0.0, 1.0);
+            let coverage = alpha * disc * outline;
+            if coverage > 0.0 {
+                marks.push(Mark {
+                    x: px,
+                    y: py,
+                    width: 1,
+                    alpha: coverage,
+                });
+            }
+        }
+    }
+    marks
+}
+
+/// One particle's marks at `elapsed`, or none while it is wholly out of view.
+pub fn particle_marks(pill: Pill, particle: &Particle, elapsed: f64, scale: f32) -> Vec<Mark> {
+    let (x, y) = particle_centre(pill, particle, elapsed);
+    if y + particle.radius <= 0.0 || y - particle.radius >= pill.height {
+        return Vec::new();
+    }
+    let alpha = particle_alpha(particle, elapsed);
+    disc_marks(pill, (x, y), particle.radius, alpha, scale)
+}
+
+/// Every particle's marks at `elapsed`.
+pub fn all_particle_marks(pill: Pill, elapsed: f64, scale: f32) -> Vec<Mark> {
+    particles()
+        .iter()
+        .flat_map(|particle| particle_marks(pill, particle, elapsed, scale))
+        .collect()
+}
+
+/// A mark's bounds in px from the track's origin.
+pub fn mark_bounds(origin: Point<Pixels>, mark: Mark, scale: f32) -> Bounds<Pixels> {
+    Bounds::new(
+        point(
+            origin.x + px(mark.x as f32 / scale),
+            origin.y + px(mark.y as f32 / scale),
+        ),
+        size(px(mark.width as f32 / scale), px(1.0 / scale)),
+    )
 }
 
 /// Paints the top level's shimmer band and particles inside the rounded track `track`. Every row and
@@ -376,17 +476,10 @@ pub fn paint_top(
         );
         window.paint_quad(fill(at, hsla(0.0, 0.0, 1.0, stripe.alpha * fade)));
     }
-    for particle in particles() {
-        let (x, y) = particle_centre(pill, &particle, elapsed);
-        let radius = particle.radius;
-        let at = Bounds::new(
-            point(origin.x + px(x - radius), origin.y + px(y - radius)),
-            size(px(2.0 * radius), px(2.0 * radius)),
-        );
-        let alpha = particle_alpha(&particle, elapsed) * fade;
-        window.paint_quad(
-            fill(at, hsla(0.0, 0.0, 1.0, alpha)).corner_radii(Corners::all(px(radius))),
-        );
+    let scale = window.scale_factor();
+    for mark in all_particle_marks(pill, elapsed, scale) {
+        let at = mark_bounds(origin, mark, scale);
+        window.paint_quad(fill(at, hsla(0.0, 0.0, 1.0, mark.alpha * fade)));
     }
 }
 
@@ -400,10 +493,6 @@ mod tests {
             width: 28.0,
             height: 220.0,
         }
-    }
-
-    fn distance(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-        ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt()
     }
 
     #[test]
@@ -480,27 +569,134 @@ mod tests {
     }
 
     #[test]
-    fn a_particle_at_a_rounded_end_is_pulled_inside_the_track() {
+    fn a_particle_rises_at_its_speed_without_stopping_at_the_ends() {
         let pill = outline();
-        let radius = pill.radius();
-        for step in 0..200 {
-            let elapsed = step as f64 * 0.07;
-            for particle in particles() {
-                let (x, y) = particle_centre(pill, &particle, elapsed);
-                let r = particle.radius;
-                let inside = if y < radius {
-                    distance(x, y, radius, radius) <= radius - r + 1e-3
-                } else if y > pill.height - radius {
-                    distance(x, y, radius, pill.height - radius) <= radius - r + 1e-3
-                } else {
-                    x >= r - 1e-3 && x <= pill.width - r + 1e-3
-                };
-                assert!(
-                    inside,
-                    "a particle at ({x}, {y}) of radius {r} crosses the rounded end at {elapsed} s"
-                );
+        for particle in particles() {
+            let lap_seconds = lane_length(pill.height) / f64::from(particle.rise);
+            let mut previous: Option<(u64, f32)> = None;
+            for frame in 0..(lap_seconds * 60.0) as usize {
+                let elapsed = frame as f64 / 60.0;
+                let (lap, _) = particle_lap(&particle, pill.height, elapsed);
+                let (_, y) = particle_centre(pill, &particle, elapsed);
+                if let Some((previous_lap, before)) = previous {
+                    if previous_lap == lap {
+                        let step = before - y;
+                        let expected = particle.rise / 60.0;
+                        assert!(
+                            (step - expected).abs() < 1e-3,
+                            "a frame moves {step} px, expected {expected} px"
+                        );
+                    }
+                }
+                previous = Some((lap, y));
             }
         }
+    }
+
+    #[test]
+    fn a_particle_is_out_of_view_when_it_wraps() {
+        let pill = outline();
+        for particle in particles() {
+            let wrap = lane_length(pill.height) * (1.0 - f64::from(particle.start))
+                / f64::from(particle.rise);
+            let (_, above) = particle_centre(pill, &particle, wrap - 1e-6);
+            let (_, below) = particle_centre(pill, &particle, wrap + 1e-6);
+            assert!(
+                above + particle.radius <= 0.0,
+                "it leaves the top wholly out of view"
+            );
+            assert!(
+                below - particle.radius >= pill.height,
+                "it re-enters from below wholly out of view"
+            );
+        }
+    }
+
+    #[test]
+    fn a_particle_moves_at_sub_pixel_precision_after_device_rounding() {
+        let pill = outline();
+        for scale in [1.0, 1.25, 1.5] {
+            for particle in particles() {
+                let mut previous: Option<(u64, f32)> = None;
+                let expected = particle.rise * scale / 60.0;
+                let mut run = Vec::new();
+                let mut samples: Vec<(u64, f32)> = Vec::new();
+                for frame in 0..600 {
+                    let elapsed = 86_400.0 + frame as f64 / 60.0;
+                    let (lap, _) = particle_lap(&particle, pill.height, elapsed);
+                    let (_, y) = particle_centre(pill, &particle, elapsed);
+                    let marks = particle_marks(pill, &particle, elapsed, scale);
+                    let total: f32 = marks.iter().map(|mark| mark.alpha).sum();
+                    if total <= 0.0 || !(30.0..190.0).contains(&y) {
+                        previous = None;
+                        samples.clear();
+                        continue;
+                    }
+                    let centroid = marks
+                        .iter()
+                        .map(|mark| (mark.y as f32 + 0.5) * mark.alpha)
+                        .sum::<f32>()
+                        / total;
+                    if let Some((previous_lap, before)) = previous {
+                        if previous_lap == lap {
+                            let step = (centroid - before).abs();
+                            assert!(
+                                (step - expected).abs() <= 0.25,
+                                "at {scale}x a frame moves {step} device px, expected {expected}: no whole-pixel hop"
+                            );
+                            run.push(step);
+                        }
+                    }
+                    previous = Some((lap, centroid));
+                    samples.push((lap, centroid));
+                    if samples.len() > 6 {
+                        let (old_lap, old) = samples[samples.len() - 7];
+                        let (new_lap, new) = samples[samples.len() - 1];
+                        if old_lap == new_lap {
+                            assert!(
+                                (new - old).abs() >= 3.0 * expected,
+                                "at {scale}x six frames move {} device px, expected {}",
+                                (new - old).abs(),
+                                6.0 * expected
+                            );
+                        }
+                    }
+                }
+                if run.len() >= 30 {
+                    let mean = run.iter().sum::<f32>() / run.len() as f32;
+                    assert!(
+                        (mean - expected).abs() <= 0.03,
+                        "at {scale}x the mean step is {mean} device px, expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_rounded_ends_fade_a_disc_instead_of_stopping_it() {
+        let pill = outline();
+        let mut last = f32::MAX;
+        for step in 0..60 {
+            let y = 12.0 - step as f32 * 0.25;
+            let marks = disc_marks(pill, (14.0, y), 1.0, 1.0, 1.0);
+            let total: f32 = marks.iter().map(|mark| mark.alpha).sum();
+            assert!(
+                total <= last + 0.3,
+                "the disc only fades as it leaves: {total} after {last} at {y} px"
+            );
+            last = total;
+        }
+        assert!(last <= 1e-3, "it is gone above the track");
+    }
+
+    #[test]
+    fn the_outline_distance_is_positive_inside_and_negative_outside() {
+        let pill = outline();
+        assert_eq!(pill.inside_distance(14.0, 14.0), 14.0, "the cap's centre");
+        assert!(pill.inside_distance(-1.0, 110.0) < 0.0, "left of the track");
+        assert!(pill.inside_distance(14.0, -1.0) < 0.0, "above the track");
+        assert_eq!(pill.inside_distance(0.0, 110.0), 0.0, "on the side edge");
     }
 
     #[test]
@@ -530,27 +726,9 @@ mod tests {
     }
 
     #[test]
-    fn a_particle_rises_and_re_enters_at_the_bottom() {
-        let particle = Particle {
-            x: 10.0,
-            start: 0.0,
-            radius: 1.0,
-            rise: 10.0,
-            twinkle: 1.0,
-            phase: 0.0,
-        };
-        assert_eq!(particle_offset(&particle, 100.0, 0.0), 0.0);
-        assert_eq!(particle_offset(&particle, 100.0, 3.0), 30.0);
-        assert_eq!(
-            particle_offset(&particle, 100.0, 10.5),
-            5.0,
-            "it leaves the top and comes back at the bottom"
-        );
-    }
-
-    #[test]
     fn a_particle_twinkles_between_35_and_100_percent() {
         let particle = Particle {
+            index: 0,
             x: 10.0,
             start: 0.0,
             radius: 1.0,
@@ -656,11 +834,6 @@ mod tests {
         assert_eq!(fade_progress(0.0, halo_fade_seconds(), true), 1.0);
     }
 
-    /// The distance `to - from` travels around a loop `fill` px long, in px.
-    fn wrapped_step(from: f32, to: f32, fill: f32) -> f32 {
-        (to - from).rem_euclid(fill)
-    }
-
     #[test]
     fn the_clock_factor_is_one_unless_the_diagnostic_sets_it() {
         assert_eq!(speed_from(None), 1.0, "unset");
@@ -687,16 +860,18 @@ mod tests {
         }
         for particle in &particles() {
             for age in [0.0, 3600.0, 86400.0] {
-                let step = wrapped_step(
-                    particle_offset(particle, 220.0, age),
-                    particle_offset(particle, 220.0, age + 1.0 / 60.0),
-                    220.0,
-                );
-                let expected = particle.rise / 60.0;
-                assert!(
-                    (step - expected).abs() < 1e-4,
-                    "a frame moves {step} px at {age} s, expected {expected} px"
-                );
+                let (lap, _) = particle_lap(particle, 220.0, age);
+                let (later_lap, _) = particle_lap(particle, 220.0, age + 1.0 / 60.0);
+                if lap == later_lap {
+                    let (_, before) = particle_centre(outline(), particle, age);
+                    let (_, after) = particle_centre(outline(), particle, age + 1.0 / 60.0);
+                    let step = before - after;
+                    let expected = particle.rise / 60.0;
+                    assert!(
+                        (step - expected).abs() < 1e-3,
+                        "a frame moves {step} px at {age} s, expected {expected} px"
+                    );
+                }
             }
         }
     }
