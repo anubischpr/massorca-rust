@@ -323,6 +323,28 @@ fn a_read_only_child_runs_in_the_parent_workspace_and_creates_none() {
 }
 
 #[test]
+fn the_owner_may_still_pick_its_worktree_for_a_writing_child() {
+    let (sandbox, lead) = git_sandbox();
+    let (parent, _) = start_parent(&sandbox, "lead");
+
+    let shared = delegate(
+        &sandbox,
+        &parent,
+        "write:shared.txt",
+        &["--same-workspace", "--title", "Sharer"],
+    );
+    let child = id_of(&shared);
+    assert_eq!(
+        shared["workspace_id"],
+        workspace(&sandbox, "lead")["id"],
+        "{shared}"
+    );
+    until(&sandbox, &child, "done");
+    told(&sandbox, &parent, &child);
+    assert!(lead.join("shared.txt").is_file());
+}
+
+#[test]
 fn a_child_cannot_delegate_and_a_wrong_token_is_refused() {
     let (sandbox, _lead) = git_sandbox();
     let (parent, _) = start_parent(&sandbox, "lead");

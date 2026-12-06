@@ -9,6 +9,7 @@ use std::path::Path;
 use massorca_core_agents::oneshot::{TitleRequest, title_timeout};
 use massorca_core_agents::{AgentError, Agents, Change, MergeResult, RepoOps, SecretGrant};
 use massorca_core_git::{Git, GitError, MergeOutcome};
+use massorca_core_store::{Store, WorkspaceKind};
 use massorca_core_workspace::DomainError;
 use massorca_protocol::methods::agents::{
     self, AccountSummary, AccountsActivateParams, AccountsAddParams, AccountsAdded,
@@ -790,6 +791,7 @@ async fn delegate(
     params: AgentDelegateParams,
 ) -> Result<AgentDelegated, ErrorBody> {
     require_delegate_token(&ctx.principal, params.token.as_deref())?;
+    require_run_worktree_pick(&ctx, &params).await?;
     require_admin_for_session(&ctx, params.parent.clone()).await?;
     let grant = secret_grant(&ctx);
     let mut delegated = on_agents(&ctx, move |agents| agents.delegate(params, grant)).await?;
@@ -1374,6 +1376,80 @@ fn require_delegate_token(principal: &Principal, token: Option<&str>) -> Result<
     }
 }
 
+/// Whether a delegation asks for a writing child in its parent's own workspace: the pick (AG-26, decision 0195).
+fn writes_in_parent_workspace(params: &AgentDelegateParams) -> bool {
+    params.same_workspace && !params.read_only
+}
+
+/// A run's writing child may not share its parent's worktree (AG-26, decision 0195): only the owner picks that, on the
+/// delegation card. A plain folder is shared by every writing child anyway (decision 0161), so it is not refused.
+fn refuse_run_worktree_pick(
+    principal: &Principal,
+    params: &AgentDelegateParams,
+    parent: WorkspaceKind,
+) -> Result<(), ErrorBody> {
+    match principal.run() {
+        Some(run) if writes_in_parent_workspace(params) && parent == WorkspaceKind::Worktree => {
+            let mut error = ErrorBody::new(
+                codes::PERMISSION_RUN_SCOPE,
+                format!(
+                    "agent.delegate from agent run {} may not use same_workspace for a writing child of a worktree: only \
+                     the owner picks the parent's worktree, on the delegation card. Delegate without --same-workspace, or \
+                     with --read-only if the child only reads; or ask the owner to pick it from their own client.",
+                    run.session
+                ),
+            );
+            error.data = Some(serde_json::json!({ "session": run.session }));
+            Err(error)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The pick checked against the kind of the parent's workspace, on the store and agents the handler reads (decision
+/// 0195). An unknown workspace counts as a worktree, so the pick is refused (fail closed).
+fn check_run_worktree_pick(
+    agents: &Agents,
+    store: &Store,
+    principal: &Principal,
+    params: &AgentDelegateParams,
+) -> Result<(), ErrorBody> {
+    if principal.run().is_none() || !writes_in_parent_workspace(params) {
+        return Ok(());
+    }
+    let parent = agents.show(&params.parent).map_err(ErrorBody::from)?;
+    let kind = store
+        .get_workspace(&parent.workspace_id)
+        .map_err(|error| ErrorBody::new(codes::INTERNAL, error.to_string()))?
+        .map_or(WorkspaceKind::Worktree, |row| row.kind);
+    refuse_run_worktree_pick(principal, params, kind)
+}
+
+/// The handler's check of a run's pick: only a run's writing pick reads the parent's workspace, on the blocking pool.
+async fn require_run_worktree_pick(
+    ctx: &RequestCtx,
+    params: &AgentDelegateParams,
+) -> Result<(), ErrorBody> {
+    if ctx.principal.run().is_none() || !writes_in_parent_workspace(params) {
+        return Ok(());
+    }
+    let agents = agents_for(ctx);
+    let store = ctx.state.store.clone();
+    let principal = ctx.principal.clone();
+    let params = params.clone();
+    match tokio::task::spawn_blocking(move || {
+        check_run_worktree_pick(&agents, &store, &principal, &params)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(ErrorBody::new(
+            codes::INTERNAL,
+            format!("the agents task failed: {error}"),
+        )),
+    }
+}
+
 /// The agents service as the caller sees it (decision 0191): an agent run's handle keeps every start and resume in the
 /// run's scope. Every handler takes its handle here; background jobs keep the owner's.
 pub(crate) fn agents_for(ctx: &RequestCtx) -> Agents {
@@ -1412,14 +1488,18 @@ where
 
 #[cfg(test)]
 mod tests {
-    use massorca_protocol::methods::agents::{CandidateFile, ImportCandidate};
+    use massorca_protocol::methods::agents::{AgentDelegateParams, CandidateFile, ImportCandidate};
 
     use massorca_protocol::codes;
 
-    use super::{candidate_for_caller, grant_for, require_delegate_token, title_account_refusal};
-    use crate::permission::Principal;
+    use super::{
+        candidate_for_caller, grant_for, refuse_run_worktree_pick, require_delegate_token,
+        title_account_refusal,
+    };
     use crate::permission::tests::run_principal;
+    use crate::permission::{Principal, Scopes};
     use massorca_core_agents::SecretGrant;
+    use massorca_core_store::WorkspaceKind;
 
     #[test]
     fn a_run_starts_its_children_without_the_vault_though_it_holds_host_admin() {
@@ -1491,5 +1571,93 @@ mod tests {
         let no_active = title_account_refusal(false, Some("other"), None)
             .expect("nothing is active, so no named account is the active one");
         assert_eq!(no_active.code, codes::PERMISSION_DENIED);
+    }
+
+    /// The params of a delegation from `s-1` that writes unless `read_only`, and shares the parent's workspace when
+    /// `same_workspace` is set.
+    fn delegate_call(read_only: bool, same_workspace: bool) -> AgentDelegateParams {
+        AgentDelegateParams {
+            parent: "s-1".to_owned(),
+            prompt: "change the tests".to_owned(),
+            kind: None,
+            name: None,
+            title: None,
+            read_only,
+            same_workspace,
+            token: None,
+            request_id: None,
+            permission_mode: None,
+            model: None,
+            effort: None,
+            fast: None,
+        }
+    }
+
+    #[test]
+    fn a_run_may_not_pick_a_worktree_parents_workspace_for_a_writing_child() {
+        let refused = refuse_run_worktree_pick(
+            &run_principal(),
+            &delegate_call(false, true),
+            WorkspaceKind::Worktree,
+        )
+        .expect_err("a run's writing child gets a workspace of its own");
+        assert_eq!(refused.code, codes::PERMISSION_RUN_SCOPE);
+        for words in [
+            "run-1",
+            "without --same-workspace",
+            "with --read-only",
+            "ask the owner",
+        ] {
+            assert!(refused.message.contains(words), "{}", refused.message);
+        }
+        assert_eq!(
+            refused.data,
+            Some(serde_json::json!({ "session": "run-1" }))
+        );
+    }
+
+    #[test]
+    fn a_run_may_pick_a_plain_folder_parents_workspace_for_a_writing_child() {
+        assert_eq!(
+            refuse_run_worktree_pick(
+                &run_principal(),
+                &delegate_call(false, true),
+                WorkspaceKind::Folder
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_run_read_only_child_may_take_the_parents_workspace() {
+        let read_only = delegate_call(true, true);
+        assert_eq!(
+            refuse_run_worktree_pick(&run_principal(), &read_only, WorkspaceKind::Worktree),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_run_writing_child_without_the_pick_is_not_refused() {
+        let plain = delegate_call(false, false);
+        assert_eq!(
+            refuse_run_worktree_pick(&run_principal(), &plain, WorkspaceKind::Worktree),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_owner_and_a_paired_device_keep_the_pick_for_a_writing_child() {
+        let pick = delegate_call(false, true);
+        let device = Principal::Device {
+            id: "dev-1".into(),
+            scopes: Scopes::ADMIN,
+        };
+        for principal in [Principal::Owner, device] {
+            assert_eq!(
+                refuse_run_worktree_pick(&principal, &pick, WorkspaceKind::Worktree),
+                Ok(())
+            );
+        }
     }
 }

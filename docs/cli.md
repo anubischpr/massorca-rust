@@ -442,10 +442,15 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   `notes` say "This workspace has no Git, so the child works in this folder."; the
   folder takes several writers, so the child's writing start is not refused there (decisions 0161, 0169). A parent in a worktree with
   no branch fails with `agent.delegate_needs_git` unless `--read-only` is given. A `--read-only` child
-  runs in the parent's workspace and does not hold its writing slot. `--same-workspace` (not with
+  runs in the parent's workspace and does not hold its writing slot, but core does not yet keep it
+  from writing (decision 0195, open gap). `--same-workspace` (not with
   `--name`) runs a writing child in the parent's own worktree, the person's manual pick; its `note`
   and `notes` say "The child works in its parent's worktree, and the parent waits until it
-  finishes." (decision 0170). A second writing `--same-workspace` child, while another writing
+  finishes." (decision 0170). A run's `agent delegate` may not pass `--same-workspace` for a writing
+  child of a worktree: it fails with `permission.run_scope`, and the message says to delegate without
+  `--same-workspace`, or with `--read-only`, or to ask the owner (decision 0195). A plain folder is
+  shared by every writing child with or without the flag, so it is not refused there. A second writing
+  `--same-workspace` child, while another writing
   session of the tree (a sibling or a grandchild) works unfinished in that worktree, or an ancestor
   of the delegating session has a live run there, fails with `agent.workspace_busy` naming it in
   `data.session`; `agent resume` of such a child is refused the same way. While a writing child works unfinished in the
@@ -466,7 +471,8 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   possible.
 - Every agent run finds `massorca` first on its `PATH` (the folder of the service's own
   executable). A kind that declares an `instructions` channel (the built-in `claude` and
-  `gentle-shell`, through `--append-system-prompt`; `codex` and `antigravity` have none) gets a
+  `gentle-shell`, through `--append-system-prompt`; `codex`, through `-c developer_instructions="<TEXT>"`;
+  `antigravity` has none) gets a
   short text, when the CLI's `--help` lists that flag, on its command line saying that
   `massorca` is on its `PATH`, that `massorca agent-context` lists every command, that the
   massorca skill says how to use them, and, when the person asks for a child session, to use
