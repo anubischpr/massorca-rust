@@ -253,9 +253,62 @@ impl PickerState {
         }
     }
 
+    /// Replaces the agents and their models while preserving the open view and query when possible.
+    /// Keeps the current choice if still offered; otherwise picks `preselect` or the first model offered.
+    /// Returns whether the agents changed.
+    pub fn replace_agents(&mut self, agents: Vec<AgentOption>, preselect: Option<&str>) -> bool {
+        if self.agents == agents.as_slice() {
+            return false;
+        }
+        let was_located = self.locate(self.choice.model.as_ref()).is_some();
+        let view_kind = match self.view {
+            PickerView::Agent(index) => self.agents.get(index).map(|agent| agent.kind),
+            PickerView::Favourites => None,
+        };
+        self.agents = agents;
+        if self.locate(self.choice.model.as_ref()).is_none() {
+            let first = self
+                .agents
+                .iter()
+                .position(|agent| !agent.models.is_empty())
+                .map(|agent| RowRef { agent, model: 0 });
+            let row = preselect.and_then(|id| self.locate(id)).or(first);
+            if let Some(row) = row {
+                self.select_model(row);
+            }
+        }
+        if !was_located
+            && self.view == PickerView::Favourites
+            && let Some(row) = self.locate(self.choice.model.as_ref())
+        {
+            self.view = PickerView::Agent(row.agent);
+        } else if let Some(kind) = view_kind {
+            self.view = self
+                .agents
+                .iter()
+                .position(|agent| agent.kind == kind)
+                .map_or(PickerView::Favourites, PickerView::Agent);
+        }
+        let count = self.rows().len();
+        if count == 0 {
+            self.highlight = 0;
+        } else if self.highlight >= count {
+            self.highlight = count - 1;
+        }
+        true
+    }
+
     /// Shows `choice` as the value, without choosing a row.
     pub fn set_choice(&mut self, choice: Choice) {
         self.choice = choice;
+    }
+
+    /// Shows `choice` as the value, optionally syncing the active view to that choice's agent.
+    pub fn set_choice_syncing_view(&mut self, choice: Choice, sync_view: bool) {
+        self.choice = choice;
+        if sync_view && let Some(row) = self.locate(self.choice.model.as_ref()) {
+            self.view = PickerView::Agent(row.agent);
+        }
     }
 
     /// Starred models, in the order the user starred them.

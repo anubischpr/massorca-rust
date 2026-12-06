@@ -30,7 +30,7 @@ use crate::kind::{
 };
 use crate::paths::model_listing_file;
 use crate::process_tree;
-use crate::resolve::{SearchEnv, resolve_first};
+use crate::resolve::{resolve, resolve_first};
 use crate::sessions::{AgentError, Agents, Change};
 
 mod app_server;
@@ -1502,7 +1502,8 @@ impl Agents {
     }
 
     /// The kind's declaration and the program it runs, or `None` for the program when no candidate resolves on the
-    /// service's `PATH`. The kind must be declared, valid and enabled, as a start requires.
+    /// agent's search `PATH`. Respects standing `program` launch settings and requires the kind to be declared,
+    /// valid and enabled.
     fn listing_kind(&self, kind: &str) -> Result<(KindDecl, Option<PathBuf>), AgentError> {
         let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
         let entry = catalog.find(kind).ok_or_else(|| {
@@ -1517,7 +1518,12 @@ impl Agents {
                 ),
             )
         })?;
-        let program = resolve_first(&decl.program, &SearchEnv::current());
+        let search = self.program_search();
+        let settings = self.standing_settings(kind)?;
+        let program = match &settings.program {
+            Some(program) => resolve(program, &search),
+            None => resolve_first(&decl.program, &search),
+        };
         Ok((decl.clone(), program))
     }
 
@@ -3163,6 +3169,150 @@ mod tests {
                 Claim::Lead(_)
             ),
             "a dropped listing runs again, whatever its file says"
+        );
+    }
+
+    fn write_listing_script(dir: &Path, stem: &str, model_id: &str, model_label: &str) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{stem}.cmd"));
+            let body = format!("@echo off\r\necho {model_id}\t{model_label}\r\n");
+            std::fs::write(&path, body).expect("write listing script");
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(stem);
+            let body = format!("#!/bin/sh\nprintf '%s\\t%s\\n' '{model_id}' '{model_label}'\n");
+            std::fs::write(&path, body).expect("write listing script");
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        }
+    }
+
+    #[test]
+    fn agent_models_uses_vendor_search_and_standing_program_settings() {
+        use std::ffi::OsString;
+        use std::sync::Arc;
+
+        use massorca_protocol::methods::agents::KindSettingsSetParams;
+        use serde_json::json;
+
+        use crate::packages::{KindPackages, PackageKind, PackageState};
+        use crate::resolve::{SearchEnv, VendorSearch};
+        use crate::sessions::tests::service_searching;
+
+        struct DiscoverKind;
+        impl KindPackages for DiscoverKind {
+            fn kinds(&self) -> Vec<PackageKind> {
+                vec![PackageKind {
+                    kind_id: "discover-only".to_owned(),
+                    package_id: "ext.discover-only".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    state: PackageState::Enabled,
+                    decl: Ok(json!({
+                        "id": "discover-only",
+                        "name": "Discover Only",
+                        "program": ["massorca-test-vendor-listing"],
+                        "resume": ["--resume", "{ref}"],
+                        "model": {
+                            "flag": "--model",
+                            "choices": [],
+                            "discover": {
+                                "args": ["models"],
+                                "format": "lines"
+                            }
+                        }
+                    })
+                    .to_string()),
+                }]
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("user-bin");
+        let empty_dir = dir.path().join("empty-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let _script = write_listing_script(
+            &bin_dir,
+            "massorca-test-vendor-listing",
+            "gemini-4-neon",
+            "Gemini 4 Neon",
+        );
+        let override_dir = dir.path().join("override-bin");
+        std::fs::create_dir_all(&override_dir).unwrap();
+        let override_script = write_listing_script(
+            &override_dir,
+            "custom-listing",
+            "override-model",
+            "Override Model",
+        );
+
+        let pathext = cfg!(windows).then(|| ".COM;.EXE;.BAT;.CMD".to_owned());
+        let empty_env = SearchEnv {
+            path: Some(OsString::from(empty_dir.as_os_str())),
+            pathext: pathext.clone(),
+        };
+        let vendor_env = SearchEnv {
+            path: Some(OsString::from(bin_dir.as_os_str())),
+            pathext,
+        };
+
+        // Without the bin dir in VendorSearch (even if process PATH were different), the CLI is missing.
+        let (missing_agents, _, _profile_a) = service_searching(
+            Arc::new(DiscoverKind),
+            VendorSearch::fixed(empty_env.clone()),
+        );
+        let missing = missing_agents
+            .agent_models("discover-only", None, false)
+            .expect("returns listing status");
+        assert!(missing.models.is_empty());
+        assert_eq!(
+            missing.error.as_ref().map(|err| err.code),
+            Some(ModelListingFailure::CliMissing)
+        );
+
+        // When VendorSearch resolves the binary (as User Path does on Windows), models are discovered.
+        let (vendor_agents, _, _profile_b) =
+            service_searching(Arc::new(DiscoverKind), VendorSearch::fixed(vendor_env));
+        let listed = vendor_agents
+            .agent_models("discover-only", None, false)
+            .expect("discovers models via VendorSearch");
+        assert_eq!(listed.error, None);
+        assert_eq!(
+            listed
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["gemini-4-neon"]
+        );
+
+        // Standing `program` launch settings override the declared program even when VendorSearch lacks it.
+        let (override_agents, _, _profile_c) =
+            service_searching(Arc::new(DiscoverKind), VendorSearch::fixed(empty_env));
+        override_agents
+            .set_kind_settings(&KindSettingsSetParams {
+                kind: "discover-only".to_owned(),
+                program: Some(override_script.to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .expect("save standing program override");
+        let overridden = override_agents
+            .agent_models("discover-only", None, true)
+            .expect("discovers models via standing program override");
+        assert_eq!(overridden.error, None);
+        assert_eq!(
+            overridden
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["override-model"]
         );
     }
 }

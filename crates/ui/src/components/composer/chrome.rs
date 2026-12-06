@@ -98,14 +98,18 @@ impl Composer {
         selected: usize,
         cx: &mut Context<Self>,
     ) {
-        self.access_index = if selected < modes.len() { selected } else { 0 };
+        let next_index = if selected < modes.len() { selected } else { 0 };
+        let changed = self.access_index != next_index || self.access != modes;
+        self.access_index = next_index;
         if self.access != modes {
             self.access = modes;
             self.access_details.clear();
             self.access_tags.clear();
             self.access_menu = None;
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     /// The access modes the chip offers.
@@ -192,6 +196,12 @@ impl Composer {
     }
 
     fn open_access_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.access_menu.is_some() {
+            self.access_menu = None;
+            cx.notify();
+            return;
+        }
+        self.attach_menu = None;
         let entries: Vec<MenuEntry> = self
             .access
             .iter()
@@ -232,6 +242,12 @@ impl Composer {
     }
 
     fn open_attach_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.attach_menu.is_some() {
+            self.attach_menu = None;
+            cx.notify();
+            return;
+        }
+        self.access_menu = None;
         let entries: Vec<MenuEntry> = vec![
             MenuItem::new("Attach files")
                 .icon(IconName::Paperclip)

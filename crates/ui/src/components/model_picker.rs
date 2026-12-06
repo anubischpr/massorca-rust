@@ -26,8 +26,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     Anchor, App, AppContext, Bounds, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
     FontWeight, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Pixels, Point,
-    Render, Role, StatefulInteractiveElement, Styled, Subscription, Window, actions, anchored,
-    deferred, div, point, px,
+    Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, actions,
+    anchored, deferred, div, point, px,
 };
 
 use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind, NameTooltip};
@@ -243,10 +243,23 @@ impl ModelPicker {
         }
     }
 
+    /// Replaces the agents and their models while preserving an open popover, applying the
+    /// `preselect` / first-model fallback when the current choice is no longer offered.
+    pub fn replace_agents(
+        &mut self,
+        agents: Vec<AgentOption>,
+        preselect: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.replace_agents(agents, preselect.as_deref()) {
+            cx.notify();
+        }
+    }
+
     /// Shows `choice` as the value, without telling the owner.
     pub fn set_choice(&mut self, choice: Choice, cx: &mut Context<Self>) {
         if *self.state.choice() != choice {
-            self.state.set_choice(choice);
+            self.state.set_choice_syncing_view(choice, !self.open);
             cx.notify();
         }
     }
