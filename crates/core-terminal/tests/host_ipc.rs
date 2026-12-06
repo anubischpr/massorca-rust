@@ -108,3 +108,80 @@ async fn host_auth_lock_and_shutdown_if_empty() {
         .expect("wait")
         .expect("ok");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_host_publishes_0600_socket_replaces_stale_and_cleans_up_on_shutdown() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let home = dir.path().join("h");
+    create_home(&home).expect("home");
+    let profile = Profile::resolve_with(Some(home), Some("unix-sock".into()), |_| None).expect("p");
+    massorca_profile::ensure_dir(&profile).expect("dir");
+
+    // Pre-populate a dead stale socket (simulating SIGKILL crash without cleanup).
+    let sock_path = massorca_core_terminal::host::socket_path(&profile);
+    let stale_listener = UnixListener::bind(&sock_path).expect("bind stale");
+    drop(stale_listener);
+    assert!(sock_path.exists());
+
+    let cfg = ManagerConfig::new(EnvSnapshot::current(), "0.1.0");
+    let host = start_host(profile.clone(), cfg)
+        .await
+        .expect("start_host replaces dead stale socket");
+
+    let meta = std::fs::symlink_metadata(&sock_path).expect("socket lstat");
+    assert!(!meta.file_type().is_symlink());
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.mode() & 0o777, 0o600);
+    assert_eq!(meta.uid(), massorca_profile::current_uid());
+
+    let leftover_temp = std::fs::read_dir(profile.dir())
+        .expect("read profile dir")
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_name().to_string_lossy().starts_with(".p"));
+    assert!(!leftover_temp, "no temporary .p* socket may linger");
+
+    let mut c = connect_authenticated(&profile).await.expect("connect");
+    let empty = send_request(&mut c, "shutdown_if_empty")
+        .await
+        .expect("shutdown_if_empty");
+    assert_eq!(empty["shutting_down"], true);
+    drop(c);
+    tokio::time::timeout(Duration::from_secs(5), host.wait())
+        .await
+        .expect("wait")
+        .expect("ok");
+
+    assert!(
+        std::fs::symlink_metadata(&sock_path).is_err(),
+        "canonical socket must be cleaned up on clean host shutdown"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_host_refuses_symlink_at_socket_path() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let home = dir.path().join("h");
+    create_home(&home).expect("home");
+    let profile = Profile::resolve_with(Some(home), Some("unix-sym".into()), |_| None).expect("p");
+    massorca_profile::ensure_dir(&profile).expect("dir");
+
+    let decoy = dir.path().join("decoy.sock");
+    let sock_path = massorca_core_terminal::host::socket_path(&profile);
+    std::os::unix::fs::symlink(&decoy, &sock_path).expect("create symlink");
+
+    let cfg = ManagerConfig::new(EnvSnapshot::current(), "0.1.0");
+    let err = start_host(profile.clone(), cfg)
+        .await
+        .expect_err("start_host must refuse symlink");
+    assert!(matches!(err, HostError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData));
+
+    let conn_err = connect_authenticated(&profile)
+        .await
+        .expect_err("connect_authenticated must refuse symlink");
+    assert_eq!(conn_err.kind(), std::io::ErrorKind::InvalidData);
+}

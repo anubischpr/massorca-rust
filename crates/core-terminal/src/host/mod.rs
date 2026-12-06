@@ -7,6 +7,7 @@ pub mod proxy;
 pub mod server;
 #[cfg(windows)]
 pub mod spawn_windows;
+mod unix_socket;
 mod unix_socket_policy;
 #[cfg(windows)]
 pub mod windows_relocate;

@@ -6,6 +6,7 @@ use std::io::{self, ErrorKind};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(not(unix))]
 use interprocess::local_socket::ListenerOptions;
 use interprocess::local_socket::tokio::{Listener, Stream};
 use interprocess::local_socket::traits::tokio::{Listener as _, Stream as _};
@@ -23,6 +24,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use super::auth::{HostToken, read_token, write_token};
 use super::manifest::{HOST_PROTOCOL_NAME, HostManifest, write_manifest};
+use super::unix_socket::EndpointGuard;
 use super::wire::{
     self, WireAttachEvent, WireAttachParams, WireCreateSpec, WireExitWait, WireInputParams,
     WireInventoryItem, WireKillParams, WirePinParams, WireResizeParams, WireStillMembersParams,
@@ -65,7 +67,7 @@ pub async fn start_host(profile: Profile, cfg: ManagerConfig) -> Result<RunningH
     let lock = acquire_lock(&profile)?;
     let token = HostToken::generate()?;
     write_token(&profile, &token)?;
-    let listener = bind_endpoint(&profile).await?;
+    let (listener, endpoint_guard) = bind_endpoint(&profile).await?;
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
@@ -94,7 +96,7 @@ pub async fn start_host(profile: Profile, cfg: ManagerConfig) -> Result<RunningH
         started: Instant::now(),
         shutdown: shutdown.clone(),
     });
-    let task = tokio::spawn(accept_loop(listener, st, lock, rx));
+    let task = tokio::spawn(accept_loop(listener, endpoint_guard, st, lock, rx));
     Ok(RunningHost {
         manifest,
         manager,
@@ -117,6 +119,7 @@ async fn rx(io: &mut &Stream) -> io::Result<Option<Message>> {
 
 async fn accept_loop(
     listener: Listener,
+    endpoint_guard: EndpointGuard,
     st: Arc<State>,
     _lock: File,
     mut stop: watch::Receiver<bool>,
@@ -134,6 +137,7 @@ async fn accept_loop(
         }
     }
     drop(listener);
+    drop(endpoint_guard);
     let drain = async { while conns.join_next().await.is_some() {} };
     if tokio::time::timeout(Duration::from_secs(2), drain)
         .await
@@ -146,6 +150,10 @@ async fn accept_loop(
 }
 
 async fn serve_conn(stream: LocalStream, st: Arc<State>) {
+    #[cfg(unix)]
+    if super::unix_socket::verify_unix_peer_uid(stream.get()).is_err() {
+        return;
+    }
     {
         let mut io = stream.get();
         let auth = tokio::time::timeout(Duration::from_secs(10), auth_conn(&mut io, &st)).await;
@@ -641,8 +649,13 @@ async fn auth_conn(io: &mut &Stream, st: &State) -> bool {
 }
 
 pub async fn connect_authenticated(profile: &Profile) -> io::Result<LocalStream> {
+    #[cfg(unix)]
+    super::unix_socket::verify_unix_endpoint_before_connect(profile)?;
     let token = read_token(profile)?;
-    let local = LocalStream::new(Stream::connect(local_socket_name(profile)?).await?);
+    let stream = Stream::connect(local_socket_name(profile)?).await?;
+    #[cfg(unix)]
+    super::unix_socket::verify_unix_peer_uid(&stream)?;
+    let local = LocalStream::new(stream);
     let mut io = local.get();
     let cli = PeerInfo {
         name: "massorca".into(),
@@ -709,31 +722,32 @@ fn acquire_lock(profile: &Profile) -> Result<File, HostError> {
     }
 }
 
-async fn bind_endpoint(profile: &Profile) -> Result<Listener, HostError> {
+#[cfg(windows)]
+async fn bind_endpoint(profile: &Profile) -> Result<(Listener, EndpointGuard), HostError> {
+    use interprocess::os::windows::local_socket::ListenerOptionsExt;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let opts = ListenerOptions::new().name(local_socket_name(profile)?);
-        #[cfg(windows)]
-        let res = {
-            use interprocess::os::windows::local_socket::ListenerOptionsExt;
-            let sd = massorca_profile::owner_only_security_descriptor()?;
-            opts.security_descriptor(sd).create_tokio()
-        };
-        #[cfg(unix)]
-        let res = {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::remove_file(super::socket_path(profile));
-            let perm = std::fs::Permissions::from_mode(0o600);
-            opts.create_tokio().and_then(|l| {
-                std::fs::set_permissions(super::socket_path(profile), perm)?;
-                Ok(l)
-            })
-        };
-        match res {
+        let sd = massorca_profile::owner_only_security_descriptor()?;
+        match opts.security_descriptor(sd).create_tokio() {
+            Ok(listener) => return Ok((listener, EndpointGuard::none())),
             Err(e) if e.kind() == ErrorKind::PermissionDenied && Instant::now() < deadline => {
-                tokio::time::sleep(POLL).await
+                tokio::time::sleep(POLL).await;
             }
-            other => return Ok(other?),
+            Err(e) => return Err(e.into()),
         }
     }
+}
+
+#[cfg(unix)]
+async fn bind_endpoint(profile: &Profile) -> Result<(Listener, EndpointGuard), HostError> {
+    super::unix_socket::bind_and_publish(profile)
+}
+
+#[cfg(not(any(windows, unix)))]
+async fn bind_endpoint(profile: &Profile) -> Result<(Listener, EndpointGuard), HostError> {
+    let listener = ListenerOptions::new()
+        .name(local_socket_name(profile)?)
+        .create_tokio()?;
+    Ok((listener, EndpointGuard::none()))
 }
