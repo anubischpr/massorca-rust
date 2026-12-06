@@ -3,6 +3,7 @@
 //! No protocol and no async runtime: the service maps requests onto this crate.
 
 pub mod attach;
+pub mod backend;
 pub mod credential_guard;
 pub mod host;
 pub mod manager;
@@ -20,7 +21,9 @@ mod windows_registry;
 pub type EnvValue = zeroize::Zeroizing<String>;
 
 pub use attach::{AttachItem, AttachMode, Attachment, QueryAnswers};
+pub use backend::{BackendAttachment, TerminalBackend};
 pub use manager::{
     CreateSpec, ExitReason, ExitRecord, ExitWait, ManagerConfig, ShellChoice, TerminalError,
-    TerminalInfo, TerminalManager, TerminalMembers, TerminalSample, TerminalState, TerminalTheme,
+    TerminalInfo, TerminalInventoryItem, TerminalManager, TerminalMembers, TerminalOffsets,
+    TerminalSample, TerminalState, TerminalTheme,
 };
