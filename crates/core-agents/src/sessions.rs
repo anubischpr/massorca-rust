@@ -1027,9 +1027,10 @@ impl Agents {
             Started::Terminal(_) => None,
             Started::Chat(chat_run) => Some(chat_run.run_id.as_str()),
         };
-        let inserted = self
-            .store()
-            .insert_agent_session_with_origin(&row, &origin, chat_run);
+        let starts_as_admin = matches!(grant, SecretGrant::Provide);
+        let inserted =
+            self.store()
+                .insert_agent_session_started(&row, &origin, chat_run, starts_as_admin);
         if let Err(error) = inserted {
             live.remove(&session_id);
             // Closed once the status lock is released: a close can wait for the terminal's kill grace.
