@@ -1,15 +1,15 @@
-//! Folder trust at session start (decision 0099, amended 2026-11-28): before a session starts on an account home,
-//! the service records the session's workspace folder as trusted in that vendor's own trust store in that home, so the
-//! vendor CLI does not ask to trust it.
+//! Folder trust at session start (decisions 0099, 0248): before a session starts, the service records the session's
+//! workspace folder as trusted in that vendor's own trust store — in the MassOrca account home when the session uses
+//! one, or in the vendor's real home when `trust_vendor_home` allows it — so the vendor CLI does not ask to trust it.
 //!
 //! - Claude Code: `projects["<folder>"].hasTrustDialogAccepted = true` in `<home>/.claude.json`.
-//! - Codex: `[projects."<folder>"] trust_level = "trusted"` in `<home>/config.toml`.
+//! - Codex: `[projects."<folder>"] trust_level = "trusted"` in `<home>/config.toml` (or `<user_home>/.codex/config.toml`).
+//! - Antigravity: `<realpath>` in `trustedWorkspaces` of `<user_home>/.gemini/antigravity-cli/settings.json`.
 //!
 //! Only the exact folder is written, never a folder that is a home or holds one. Edits are additive and idempotent: a
-//! store that already trusts the folder is not written. A store that cannot be read or parsed is left as it is, and the
-//! session goes on with a note saying so. Only a MassOrca account home is written: the person's own vendor files never
-//! are, so a session without an account home (and every Antigravity session) is noted as not trusted. Contents are
-//! never logged or returned: reasons only.
+//! store that already trusts the folder is not written. For real vendor homes, one `<vendor_file>.massorca.bak` backup
+//! is kept next to an existing file before the first write. A store that cannot be read or parsed is left as it is, and
+//! the session goes on with a note saying so. Contents are never logged or returned: reasons only.
 
 use std::fs;
 use std::io;
@@ -20,6 +20,7 @@ use serde_json::{Map, Value};
 use toml_edit::{DocumentMut, Item, Table};
 
 use crate::credentials::{self, MISSING};
+use crate::history::UsualHomes;
 use crate::kind::KindDecl;
 use crate::state_file::{self, NOT_AN_OBJECT};
 
@@ -37,20 +38,45 @@ const CHANGED: &str = "the store changed while it was being updated";
 const CLAUDE_FILE: &str = ".claude.json";
 const CLAUDE_TRUSTED: &str = "hasTrustDialogAccepted";
 
-/// Codex's config file in its home, and the key and value that hold a folder's trust.
+/// Codex's config file in its home, its folder under the user home, and the key and value that hold a folder's trust.
+const CODEX_DIR: &str = ".codex";
 const CODEX_FILE: &str = "config.toml";
 const CODEX_TRUST_LEVEL: &str = "trust_level";
 const CODEX_TRUSTED: &str = "trusted";
 
-/// The kind id of Antigravity, whose trust store lives only in the person's own home.
+/// Antigravity's kind id, its folder under the user home, its settings file, and the key that holds trusted workspaces.
 const ANTIGRAVITY: &str = "antigravity";
+const ANTIGRAVITY_DIR: [&str; 2] = [".gemini", "antigravity-cli"];
+const ANTIGRAVITY_FILE: &str = "settings.json";
+const ANTIGRAVITY_TRUSTED: &str = "trustedWorkspaces";
 
-/// The reason given when a session runs on the vendor's usual home, which is the person's own and never written
-/// (decision 0099, amended; ruling of 2026-11-29).
+/// The core setting that controls writing folder trust into real vendor homes (decision 0248).
+pub const TRUST_VENDOR_HOMES_SETTING: &str = "agents.trust_vendor_homes";
+
+/// Resolves the vendor's usual homes from `vendor_env`; `None` when `vendor_env` is absent so tests without one never
+/// touch files outside the profile.
+pub(crate) fn usual_homes_from_env(vendor_env: Option<&crate::VendorEnv>) -> Option<UsualHomes> {
+    let env = vendor_env?;
+    let lookup = |name: &str| env.get(name);
+    let user_home = crate::sources::user_home(crate::sources::Platform::current(), &lookup);
+    let claude_config_dir = crate::sources::override_dir(&lookup, "CLAUDE_CONFIG_DIR");
+    let codex_home = crate::sources::override_dir(&lookup, "CODEX_HOME");
+    if user_home.is_none() && claude_config_dir.is_none() && codex_home.is_none() {
+        return None;
+    }
+    Some(UsualHomes {
+        user_home,
+        claude_config_dir,
+        codex_home,
+    })
+}
+
+/// The reason given when a session has no account home and no real vendor home was resolved.
 pub(crate) const NO_ACCOUNT_HOME: &str = "no MassOrca account home";
+/// The reason given when real vendor home trust is turned off by setting or per-start flag (decision 0248).
+pub(crate) const VENDOR_TRUST_DISABLED: &str = "vendor home trust is disabled";
 
-/// A vendor trust store, known by the home variable the kind's CLI reads. Antigravity's store is known but never
-/// written: it has no account home.
+/// A vendor trust store, known by the home variable the kind's CLI reads or its kind id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Store {
     Claude,
@@ -83,26 +109,101 @@ fn not_trusted_note(agent: &str, reason: &str) -> String {
     format!("Folder not trusted for {agent}: {reason}")
 }
 
-/// Records `folder` as trusted for the kind of `decl` in the account home `home`, and returns the note the session
-/// shows: `Folder trusted for <agent>` when it holds, or why it was not recorded. A session with no account home runs on
-/// the person's own vendor home, which is never written: its note says so. `None` for a kind with no known trust store.
-/// `user_home` is the person's home folder. The caller holds the homes gate.
+/// Where a trust write lands: a base directory, optional subdirectories created before writing, the store file name,
+/// and whether to keep a one-time `.massorca.bak` backup of an existing file (true for real vendor homes).
+struct TargetStore<'a> {
+    base: &'a Path,
+    subdirs: &'a [&'a str],
+    file: &'a str,
+    backup: bool,
+}
+
+impl<'a> TargetStore<'a> {
+    fn dir(&self) -> PathBuf {
+        self.subdirs
+            .iter()
+            .fold(self.base.to_path_buf(), |path, part| path.join(part))
+    }
+}
+
+fn target_store<'a>(
+    store: Store,
+    account_home: Option<&'a Path>,
+    usual: Option<&'a UsualHomes>,
+    trust_vendor_home: bool,
+) -> Result<TargetStore<'a>, &'static str> {
+    let make = |base: &'a Path, subdirs: &'a [&'a str], file: &'a str, backup: bool| TargetStore {
+        base,
+        subdirs,
+        file,
+        backup,
+    };
+    if let Some(home) = account_home {
+        return match store {
+            Store::Claude => Ok(make(home, &[], CLAUDE_FILE, false)),
+            Store::Codex => Ok(make(home, &[], CODEX_FILE, false)),
+            Store::Antigravity => Err(NO_ACCOUNT_HOME),
+        };
+    }
+    if !trust_vendor_home {
+        return Err(VENDOR_TRUST_DISABLED);
+    }
+    let usual = usual.ok_or(NO_ACCOUNT_HOME)?;
+    match store {
+        Store::Claude => usual
+            .claude_config_dir
+            .as_deref()
+            .or(usual.user_home.as_deref())
+            .map(|base| make(base, &[], CLAUDE_FILE, true)),
+        Store::Codex => usual
+            .codex_home
+            .as_deref()
+            .map(|base| make(base, &[], CODEX_FILE, true))
+            .or_else(|| {
+                usual
+                    .user_home
+                    .as_deref()
+                    .map(|base| make(base, &[CODEX_DIR], CODEX_FILE, true))
+            }),
+        Store::Antigravity => usual
+            .user_home
+            .as_deref()
+            .map(|base| make(base, &ANTIGRAVITY_DIR, ANTIGRAVITY_FILE, true)),
+    }
+    .ok_or(NO_ACCOUNT_HOME)
+}
+
+/// Records `folder` as trusted for `decl` in the account home `home`, or in `user_home` when absent.
 pub(crate) fn trust_folder(
     decl: &KindDecl,
     home: Option<&Path>,
     folder: &Path,
     user_home: Option<&Path>,
 ) -> Option<String> {
+    let usual = user_home.map(|home| UsualHomes {
+        user_home: Some(home.to_path_buf()),
+        ..Default::default()
+    });
+    trust_session_folder(decl, home, folder, usual.as_ref(), home.is_some())
+}
+
+/// Records `folder` as trusted for the kind of `decl` in `account_home`, or in the vendor's real home from `usual`
+/// when `account_home` is absent and `trust_vendor_home` is true. Returns the note the session shows (`Folder trusted
+/// for <agent>` or `Folder not trusted for <agent>: <reason>`), or `None` for a kind with no known trust store.
+/// The caller holds the homes gate when `account_home` is set.
+pub(crate) fn trust_session_folder(
+    decl: &KindDecl,
+    account_home: Option<&Path>,
+    folder: &Path,
+    usual: Option<&UsualHomes>,
+    trust_vendor_home: bool,
+) -> Option<String> {
     let store = Store::of(decl)?;
-    let Some(home) = home else {
-        return Some(not_trusted_note(&decl.name, NO_ACCOUNT_HOME));
+    let target = match target_store(store, account_home, usual, trust_vendor_home) {
+        Ok(target) => target,
+        Err(reason) => return Some(not_trusted_note(&decl.name, reason)),
     };
-    let recorded =
-        exact_folder(folder, &[Some(home), user_home]).and_then(|canonical| match store {
-            Store::Claude => trust_claude(home, folder),
-            Store::Codex => trust_codex(home, &canonical),
-            Store::Antigravity => Err(NO_ACCOUNT_HOME.to_owned()),
-        });
+    let recorded = record_trust(store, &target, folder, account_home, usual);
     Some(match recorded {
         Ok(()) => trusted_note(&decl.name),
         Err(reason) => {
@@ -110,6 +211,46 @@ pub(crate) fn trust_folder(
             not_trusted_note(&decl.name, &reason)
         }
     })
+}
+
+fn record_trust(
+    store: Store,
+    target: &TargetStore<'_>,
+    folder: &Path,
+    account_home: Option<&Path>,
+    usual: Option<&UsualHomes>,
+) -> Result<(), String> {
+    local_path(target.base)?;
+    let dir = target.dir();
+    local_path(&dir)?;
+    let canonical_dir = canonical_store_dir(target);
+    let homes = [
+        account_home,
+        usual.and_then(|homes| homes.user_home.as_deref()),
+        usual.and_then(|homes| homes.claude_config_dir.as_deref()),
+        usual.and_then(|homes| homes.codex_home.as_deref()),
+        Some(dir.as_path()),
+        canonical_dir.as_deref(),
+    ];
+    let canonical = exact_folder(folder, &homes)?;
+    dir_chain(target.base, target.subdirs, false)?;
+    match store {
+        Store::Claude => trust_claude(target, &dir, folder),
+        Store::Codex => trust_codex(target, &dir, &canonical),
+        Store::Antigravity => trust_antigravity(target, &dir, &canonical),
+    }
+}
+
+/// Canonicalizes `target.base` first so an uncreated subdirectory under a symlinked parent (such as `/var` on macOS)
+/// is still rejected as a home folder by [`exact_folder`].
+fn canonical_store_dir(target: &TargetStore<'_>) -> Option<PathBuf> {
+    let base = dunce::canonicalize(target.base).ok()?;
+    Some(
+        target
+            .subdirs
+            .iter()
+            .fold(base, |path, part| path.join(part)),
+    )
 }
 
 /// The canonical `folder`, when it may be trusted: an absolute local folder that exists, is not a filesystem root, and
@@ -183,10 +324,76 @@ thread_local! {
     static BEFORE_WRITE: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
-/// Writes `bytes` as the store `name` of `home`, owner-only, unless it changed since `seen`: then nothing is written,
-/// so an update another process made in between is never lost.
-fn write_store(home: &Path, name: &str, seen: Seen, bytes: &[u8]) -> Result<(), String> {
-    let path = home.join(name);
+/// Checks that `base` and any existing `subdirs` are non-link directories; when `create` is true, creates missing
+/// subdirectories (`0700` on Unix) without following links.
+fn dir_chain(base: &Path, subdirs: &[&str], create: bool) -> Result<(), String> {
+    let mut current = base.to_path_buf();
+    for step in std::iter::once(None).chain(subdirs.iter().copied().map(Some)) {
+        if let Some(segment) = step {
+            current.push(segment);
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if credentials::is_link(&meta) => {
+                return Err("its trust store folder is a link".to_owned());
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err("its trust store folder is not a directory".to_owned());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound && step.is_some() => {
+                if !create {
+                    break;
+                }
+                create_store_dir(&current)?;
+            }
+            Err(_) => return Err("its trust store folder cannot be used (unreadable)".to_owned()),
+        }
+    }
+    Ok(())
+}
+
+fn create_store_dir(dir: &Path) -> Result<(), String> {
+    let builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    let mut builder = builder;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .map_err(|error| format!("cannot create the trust store folder: {error}"))
+}
+
+/// Writes `<dir>/<name>.massorca.bak` with owner-only permissions once before the first write when the store existed
+/// and no backup exists yet. Never overwrites or follows an existing `.massorca.bak`.
+fn backup_if_needed(dir: &Path, name: &str, original: &[u8]) -> Result<(), String> {
+    let backup = dir.join(format!("{name}.massorca.bak"));
+    match fs::symlink_metadata(&backup) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match credentials::write_private_file(&backup, original) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                Err(error) => Err(format!("cannot back up the trust store: {error}")),
+            }
+        }
+        Err(error) => Err(format!("cannot check the trust store backup: {error}")),
+    }
+}
+
+/// Writes `bytes` to `target` in `dir`, owner-only, creating missing subdirectories first unless the store changed
+/// since `seen`. When `original` is `Some` and `target.backup` is set, saves one `<name>.massorca.bak` copy before replacing.
+fn write_store(
+    target: &TargetStore<'_>,
+    dir: &Path,
+    seen: Seen,
+    bytes: &[u8],
+    original: Option<&[u8]>,
+) -> Result<(), String> {
+    dir_chain(target.base, target.subdirs, true)?;
+    let path = dir.join(target.file);
     #[cfg(test)]
     if let Some(hook) = BEFORE_WRITE.get() {
         hook(&path);
@@ -194,7 +401,13 @@ fn write_store(home: &Path, name: &str, seen: Seen, bytes: &[u8]) -> Result<(), 
     if seen_now(&path)? != seen {
         return Err(CHANGED.to_owned());
     }
-    state_file::replace(home, name, bytes)
+    if let Some(original) = original.filter(|_| target.backup) {
+        backup_if_needed(dir, target.file, original)?;
+        if seen_now(&path)? != seen {
+            return Err(CHANGED.to_owned());
+        }
+    }
+    state_file::replace(dir, target.file, bytes)
 }
 
 /// Claude Code keeps a folder under its working directory as spelled, with forward slashes on Windows.
@@ -208,11 +421,11 @@ fn claude_key(folder: &Path) -> String {
 }
 
 /// Sets `projects["<folder>"].hasTrustDialogAccepted` to `true` in Claude Code's state file, keeping every other key.
-fn trust_claude(home: &Path, folder: &Path) -> Result<(), String> {
-    let read = read_store(&home.join(CLAUDE_FILE))?;
-    let mut state = match read.bytes {
+fn trust_claude(target: &TargetStore<'_>, dir: &Path, folder: &Path) -> Result<(), String> {
+    let read = read_store(&dir.join(target.file))?;
+    let mut state = match &read.bytes {
         None => Map::new(),
-        Some(bytes) => state_file::parse_object(&bytes)
+        Some(bytes) => state_file::parse_object(bytes)
             .ok_or_else(|| format!("its trust store is {NOT_AN_OBJECT}"))?,
     };
     let projects = state
@@ -229,7 +442,13 @@ fn trust_claude(home: &Path, folder: &Path) -> Result<(), String> {
         return Ok(());
     }
     project.insert(CLAUDE_TRUSTED.to_owned(), Value::Bool(true));
-    write_store(home, CLAUDE_FILE, read.seen, &state_file::to_bytes(state))
+    write_store(
+        target,
+        dir,
+        read.seen,
+        &state_file::to_bytes(state),
+        read.bytes.as_deref(),
+    )
 }
 
 /// Codex keeps a folder under its canonical path, lower-cased on Windows (its `project_trust_key`).
@@ -245,11 +464,11 @@ fn codex_key(canonical: &Path) -> String {
 /// Sets `[projects."<folder>"] trust_level = "trusted"` in Codex's config, as Codex itself writes it: an explicit
 /// table, with the rest of the file kept as it is written. A folder the person marked otherwise, under any spelling
 /// Codex reads as the folder's, is left as it is.
-fn trust_codex(home: &Path, canonical: &Path) -> Result<(), String> {
-    let read = read_store(&home.join(CODEX_FILE))?;
-    let mut doc = match read.bytes {
+fn trust_codex(target: &TargetStore<'_>, dir: &Path, canonical: &Path) -> Result<(), String> {
+    let read = read_store(&dir.join(target.file))?;
+    let mut doc = match &read.bytes {
         None => DocumentMut::new(),
-        Some(bytes) => String::from_utf8(bytes)
+        Some(bytes) => std::str::from_utf8(bytes)
             .ok()
             .and_then(|text| text.parse::<DocumentMut>().ok())
             .ok_or("its trust store is not valid TOML")?,
@@ -291,12 +510,12 @@ fn trust_codex(home: &Path, canonical: &Path) -> Result<(), String> {
         return Ok(());
     }
     // The exact spelling when it is there, else the first other spelling, else a new table under the exact one.
-    let target = if matches.contains(&key) {
+    let target_key = if matches.contains(&key) {
         Some(key.clone())
     } else {
         matches.into_iter().next()
     };
-    match target.and_then(|target| projects.get_mut(&target)) {
+    match target_key.and_then(|target_key| projects.get_mut(&target_key)) {
         Some(project) => {
             if let Some(project) = project.as_table_like_mut() {
                 project.insert(CODEX_TRUST_LEVEL, toml_edit::value(CODEX_TRUSTED));
@@ -308,7 +527,47 @@ fn trust_codex(home: &Path, canonical: &Path) -> Result<(), String> {
             projects.insert(&key, Item::Table(project));
         }
     }
-    write_store(home, CODEX_FILE, read.seen, doc.to_string().as_bytes())
+    write_store(
+        target,
+        dir,
+        read.seen,
+        doc.to_string().as_bytes(),
+        read.bytes.as_deref(),
+    )
+}
+
+/// Appends `canonical` to `trustedWorkspaces` in Antigravity's `settings.json`, keeping every sibling key and existing
+/// entry. A store that already includes `canonical` is left untouched.
+fn trust_antigravity(target: &TargetStore<'_>, dir: &Path, canonical: &Path) -> Result<(), String> {
+    let read = read_store(&dir.join(target.file))?;
+    let mut settings = match &read.bytes {
+        None => Map::new(),
+        Some(bytes) => state_file::parse_object(bytes)
+            .ok_or_else(|| format!("its trust store is {NOT_AN_OBJECT}"))?,
+    };
+    let canonical_str = canonical.to_string_lossy().into_owned();
+    let workspaces = settings
+        .entry(ANTIGRAVITY_TRUSTED)
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or("its trustedWorkspaces entry is not a JSON array")?;
+    if workspaces.iter().any(|entry| {
+        entry.as_str().is_some_and(|text| {
+            text == canonical_str
+                || (local_path(Path::new(text)).is_ok()
+                    && dunce::canonicalize(text).ok().as_deref() == Some(canonical))
+        })
+    }) {
+        return Ok(());
+    }
+    workspaces.push(Value::String(canonical_str));
+    write_store(
+        target,
+        dir,
+        read.seen,
+        &state_file::to_bytes(settings),
+        read.bytes.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -357,12 +616,21 @@ mod tests {
     }
 
     impl Fixture {
+        fn usual(&self) -> UsualHomes {
+            UsualHomes {
+                user_home: Some(self.user_home.path().to_path_buf()),
+                claude_config_dir: None,
+                codex_home: None,
+            }
+        }
+
         fn trust(&self, decl: &KindDecl, folder: &Path) -> Option<String> {
-            trust_folder(
+            trust_session_folder(
                 decl,
                 Some(self.home.path()),
                 folder,
-                Some(self.user_home.path()),
+                Some(&self.usual()),
+                true,
             )
         }
 
@@ -382,6 +650,13 @@ mod tests {
             names.sort();
             names
         }
+    }
+
+    fn antigravity() -> KindDecl {
+        KindDecl::from_json(
+            &json!({ "id": "antigravity", "name": "Antigravity", "program": ["fake"] }).to_string(),
+        )
+        .unwrap()
     }
 
     /// The key Claude Code keeps a folder under: the folder as the session's working directory spells it, with forward
@@ -616,16 +891,12 @@ mod tests {
     }
 
     #[test]
-    fn a_session_without_an_account_home_is_noted_and_nothing_is_written() {
+    fn a_session_without_an_account_or_usual_home_is_noted_and_nothing_is_written() {
         let fixture = fixture();
         let folder = fixture.folder.path();
-        let antigravity = KindDecl::from_json(
-            &json!({ "id": "antigravity", "name": "Antigravity", "program": ["fake"] }).to_string(),
-        )
-        .unwrap();
-        for decl in [claude(), codex(), antigravity] {
+        for decl in [claude(), codex(), antigravity()] {
             assert_eq!(
-                trust_folder(&decl, None, folder, Some(fixture.user_home.path())),
+                trust_session_folder(&decl, None, folder, None, true),
                 Some(format!(
                     "Folder not trusted for {}: no MassOrca account home",
                     decl.name
@@ -651,7 +922,7 @@ mod tests {
             None
         );
         assert_eq!(
-            trust_folder(&kind("FAKE_AGENT_HOME", "Fake"), None, folder, None),
+            trust_session_folder(&kind("FAKE_AGENT_HOME", "Fake"), None, folder, None, true),
             None
         );
         assert!(fixture.entries().is_empty());
@@ -811,11 +1082,15 @@ mod tests {
         let root = fixture.folder.path().ancestors().last().unwrap();
         for decl in [claude(), codex()] {
             let note = not_trusted(
-                trust_folder(&decl, Some(fixture.home.path()), root, None),
+                trust_session_folder(&decl, Some(fixture.home.path()), root, None, true),
                 &decl.name,
             );
             assert!(note.contains("root"), "{note}");
         }
+        let root_agy =
+            trust_session_folder(&antigravity(), None, root, Some(&fixture.usual()), true);
+        let note = not_trusted(root_agy, "Antigravity");
+        assert!(note.contains("root"), "{note}");
         assert!(fixture.entries().is_empty());
     }
 
@@ -871,11 +1146,17 @@ mod tests {
         use massorca_protocol::methods::agents::{AgentSession, AgentStartParams};
 
         use super::*;
-        use crate::{Agents, SecretGrant, credentials, paths, sessions::tests::service};
+        use crate::{
+            Agents, SecretGrant, VendorEnv, credentials, paths,
+            sessions::tests::service_with_vendor_env,
+        };
 
         /// A service with kind `trusting` declared and a workspace at `folder`; returns it, the workspace and the profile.
-        fn service_in(folder: &Path) -> (Agents, String, tempfile::TempDir) {
-            let (agents, base, profile) = service();
+        fn service_in(
+            folder: &Path,
+            vendor_env: Option<VendorEnv>,
+        ) -> (Agents, String, tempfile::TempDir) {
+            let (agents, base, profile) = service_with_vendor_env(vendor_env);
             let mut workspace = agents.store().get_workspace(&base).unwrap().unwrap();
             workspace.id = new_id();
             workspace.name = "trusted".to_owned();
@@ -905,7 +1186,11 @@ mod tests {
             (agents, workspace.id, profile)
         }
 
-        fn start(agents: &Agents, workspace: &str) -> AgentSession {
+        fn start(
+            agents: &Agents,
+            workspace: &str,
+            trust_vendor_home: Option<bool>,
+        ) -> AgentSession {
             agents
                 .start(
                     AgentStartParams {
@@ -924,7 +1209,7 @@ mod tests {
                         effort: None,
                         fast: None,
                         account: None,
-                        trust_vendor_home: None,
+                        trust_vendor_home,
                     },
                     SecretGrant::Withhold("test"),
                 )
@@ -978,9 +1263,9 @@ mod tests {
             use massorca_protocol::methods::terminals::TerminalState;
 
             let folder = tempfile::tempdir().unwrap();
-            let (agents, workspace, profile) = service_in(folder.path());
+            let (agents, workspace, profile) = service_in(folder.path(), None);
             let home = active_account_home(&agents, profile.path());
-            let session = start(&agents, &workspace);
+            let session = start(&agents, &workspace, None);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while agents.show(&session.id).unwrap().execution.state != TerminalState::Exited {
                 assert!(std::time::Instant::now() < deadline, "the run never exited");
@@ -999,10 +1284,10 @@ mod tests {
         #[test]
         fn a_session_on_an_account_home_records_its_folder_and_shows_the_note() {
             let folder = tempfile::tempdir().unwrap();
-            let (agents, workspace, profile) = service_in(folder.path());
+            let (agents, workspace, profile) = service_in(folder.path(), None);
             let home = active_account_home(&agents, profile.path());
 
-            let session = start(&agents, &workspace);
+            let session = start(&agents, &workspace, None);
 
             assert_noted(&agents, &session, "Folder trusted for Trusting");
             assert_eq!(
@@ -1012,11 +1297,11 @@ mod tests {
         }
 
         #[test]
-        fn a_session_without_an_account_home_shows_that_its_folder_is_not_trusted() {
+        fn a_session_without_an_account_home_or_vendor_env_shows_not_trusted() {
             let folder = tempfile::tempdir().unwrap();
-            let (agents, workspace, _profile) = service_in(folder.path());
+            let (agents, workspace, _profile) = service_in(folder.path(), None);
 
-            let session = start(&agents, &workspace);
+            let session = start(&agents, &workspace, None);
 
             assert_noted(
                 &agents,

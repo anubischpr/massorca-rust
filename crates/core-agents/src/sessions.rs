@@ -753,6 +753,24 @@ impl Agents {
         Ok(root)
     }
 
+    /// Whether `agents.trust_vendor_homes` is on (default `true`, decision 0248).
+    pub(crate) fn trust_vendor_homes_enabled(&self) -> bool {
+        let Ok(Some(text)) = self
+            .store()
+            .get_setting("core", crate::folder_trust::TRUST_VENDOR_HOMES_SETTING)
+        else {
+            return true;
+        };
+        serde_json::from_str::<bool>(&text).unwrap_or(true)
+    }
+
+    fn effective_trust_vendor_home(&self, requested: Option<bool>) -> bool {
+        if self.caller.is_some() {
+            return self.trust_vendor_homes_enabled() && requested.unwrap_or(true);
+        }
+        requested.unwrap_or_else(|| self.trust_vendor_homes_enabled())
+    }
+
     /// Starts a session, delegated from `parent` when one is given (0055); a child of a run holding secrets is marked
     /// as holding them too.
     pub(crate) fn start_session(
@@ -887,12 +905,16 @@ impl Agents {
             params.effort.as_deref(),
         )?;
         // Only at a session's start, under the homes gate: its exact folder is trusted in the account home's vendor
-        // store (decision 0099, amended 2026-11-28). A store that cannot take it only loses the trust, with a note.
-        let trust_note = crate::folder_trust::trust_folder(
+        // store, or in the real vendor home when allowed (decisions 0099, 0248). Failure never blocks starting.
+        let usual =
+            crate::folder_trust::usual_homes_from_env(self.inner.config.vendor_env.as_ref());
+        let trust_vendor = self.effective_trust_vendor_home(params.trust_vendor_home);
+        let trust_note = crate::folder_trust::trust_session_folder(
             &decl,
             access.home.as_deref(),
             Path::new(&workspace.path),
-            crate::sources::service_home().as_deref(),
+            usual.as_ref(),
+            trust_vendor,
         );
         let plan = launch::plan(&LaunchInput {
             decl: &decl,
@@ -3521,6 +3543,25 @@ pub(crate) mod tests {
         packages: Arc<dyn KindPackages>,
         vendor_search: VendorSearch,
     ) -> (Agents, String, tempfile::TempDir) {
+        service_with_env(packages, vendor_search, None)
+    }
+
+    /// [`service`], with `vendor_env` injected for tests that verify real vendor home behaviour against a fake home.
+    pub(crate) fn service_with_vendor_env(
+        vendor_env: Option<crate::VendorEnv>,
+    ) -> (Agents, String, tempfile::TempDir) {
+        service_with_env(
+            Arc::new(crate::BuiltInPackages),
+            VendorSearch::fixed(SearchEnv::current()),
+            vendor_env,
+        )
+    }
+
+    fn service_with_env(
+        packages: Arc<dyn KindPackages>,
+        vendor_search: VendorSearch,
+        vendor_env: Option<crate::VendorEnv>,
+    ) -> (Agents, String, tempfile::TempDir) {
         let profile = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
         let project = ProjectRow {
@@ -3566,7 +3607,7 @@ pub(crate) mod tests {
             conversations_default: std::env::temp_dir().join("MassOrca").join("Conversations"),
             env_provider: None,
             kind_packages: packages,
-            vendor_env: None,
+            vendor_env,
             vendor_search,
             kind_settings: Some(crate::KindSettingsStore::in_memory()),
         });
