@@ -255,6 +255,9 @@ pub struct AgentDelegateArgs {
     /// Fast mode for the child: passed to the settings its kind declares for it. Needs a kind and a model that offer it.
     #[arg(long)]
     pub fast: bool,
+    /// Pick the child's agent kind automatically by cached `usage/1` quota headroom. Cannot be combined with --kind.
+    #[arg(long, conflicts_with = "kind")]
+    pub auto: bool,
 }
 
 #[derive(Debug, Args)]
@@ -842,9 +845,16 @@ pub async fn execute(
                     model: args.model,
                     effort: args.effort,
                     fast: args.fast.then_some(true),
+                    auto: args.auto,
                 })
                 .await?;
             let mut lines = agent_text::session_details(&delegated.session);
+            if let Some(routing) = &delegated.routing {
+                lines.push(format!(
+                    "routing: chose {} ({})",
+                    routing.chosen_kind, routing.reason
+                ));
+            }
             if let Some(note) = &delegated.note {
                 lines.push(format!("note: {note}"));
             }
