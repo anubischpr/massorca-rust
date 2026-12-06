@@ -1137,6 +1137,134 @@ mod tests {
         assert_eq!(fs::read_to_string(fixture.codex_file()).unwrap(), original);
     }
 
+    #[test]
+    fn real_vendor_homes_and_antigravity_trust_backup_and_guards() {
+        let fixture = fixture();
+        let (folder, child) = (fixture.folder.path(), fixture.folder.path().join("child"));
+        fs::create_dir(&child).unwrap();
+        let agy = |h: &Path| {
+            h.join(".gemini")
+                .join("antigravity-cli")
+                .join("settings.json")
+        };
+        let bak_of = |p: &Path| {
+            p.with_file_name(format!(
+                "{}.massorca.bak",
+                p.file_name().unwrap().to_str().unwrap()
+            ))
+        };
+        let trust = |d: &KindDecl, dir: &Path, u: &UsualHomes, on: bool| {
+            trust_session_folder(d, None, dir, Some(u), on)
+        };
+        let canon = |p: &Path| {
+            dunce::canonicalize(p)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let agy_f = agy(fixture.user_home.path());
+        let agy_ok = Some("Folder trusted for Antigravity".into());
+        assert_eq!(
+            trust(&antigravity(), folder, &fixture.usual(), true),
+            agy_ok
+        );
+        assert!(!bak_of(&agy_f).exists());
+        assert_eq!(
+            trust(&antigravity(), &child, &fixture.usual(), true),
+            agy_ok
+        );
+        assert_eq!(
+            json_of(&agy_f)["trustedWorkspaces"],
+            json!([canon(folder), canon(&child)])
+        );
+
+        // Existing stores keep one `.massorca.bak`, preserve sibling keys, and treat re-trust as no-op.
+        let (uh, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let up = uh.path();
+        let u = UsualHomes {
+            user_home: Some(up.to_path_buf()),
+            ..Default::default()
+        };
+        let (c_p, x_p, a_p) = (
+            up.join(".claude.json"),
+            up.join(".codex").join("config.toml"),
+            agy(up),
+        );
+        let agy_orig = r#"{"agentMode":"accept-edits","model":"gemini-3.8-flash"}"#;
+        for (decl, path, orig) in [
+            (claude(), &c_p, r#"{"theme":"dark"}"#),
+            (codex(), &x_p, "# note\nmodel = \"fake\"\n"),
+            (antigravity(), &a_p, agy_orig),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, orig).unwrap();
+            let ok = Some(format!("Folder trusted for {}", decl.name));
+            assert_eq!(trust(&decl, folder, &u, true), ok);
+            let bak = bak_of(path);
+            assert_eq!(fs::read_to_string(&bak).unwrap(), orig);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::symlink_metadata(&bak).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+            let before = fs::read(path).unwrap();
+            assert_eq!(trust(&decl, folder, &u, true), ok);
+            assert_eq!(fs::read(path).unwrap(), before);
+            assert_eq!(trust(&decl, second.path(), &u, true), ok);
+            assert_eq!(fs::read_to_string(&bak).unwrap(), orig);
+        }
+        let v = json_of(&a_p);
+        assert_eq!(
+            (&v["agentMode"], &v["model"]),
+            (&json!("accept-edits"), &json!("gemini-3.8-flash"))
+        );
+
+        // Corrupt Antigravity settings untouched; disabled skips vendor homes only; overrides & home refusal.
+        for bad in ["not json", "[true]", r#"{"trustedWorkspaces": {}}"#] {
+            fs::write(&a_p, bad).unwrap();
+            not_trusted(trust(&antigravity(), folder, &u, true), "Antigravity");
+            assert_eq!(fs::read_to_string(&a_p).unwrap(), bad);
+        }
+        for decl in [claude(), codex(), antigravity()] {
+            let msg = format!(
+                "Folder not trusted for {}: vendor home trust is disabled",
+                decl.name
+            );
+            assert_eq!(trust(&decl, folder, &u, false), Some(msg));
+        }
+        let acc_ok = Some("Folder trusted for Claude".into());
+        assert_eq!(
+            trust_session_folder(
+                &claude(),
+                Some(fixture.home.path()),
+                folder,
+                Some(&u),
+                false
+            ),
+            acc_ok
+        );
+
+        // Overrides (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) and home-folder refusal.
+        let (c_dir, x_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let fp = fixture.user_home.path();
+        let ov = UsualHomes {
+            user_home: Some(fp.to_path_buf()),
+            claude_config_dir: Some(c_dir.path().to_path_buf()),
+            codex_home: Some(x_dir.path().to_path_buf()),
+        };
+        for home in [fp, c_dir.path(), x_dir.path()] {
+            not_trusted(trust(&antigravity(), home, &ov, true), "Antigravity");
+        }
+        assert_eq!(trust(&claude(), folder, &ov, true), acc_ok);
+        assert!(c_dir.path().join(".claude.json").is_file());
+        let codex_ok = Some("Folder trusted for Codex".into());
+        assert_eq!(trust(&codex(), folder, &ov, true), codex_ok);
+        assert!(x_dir.path().join("config.toml").is_file());
+    }
+
     /// Sessions started through [`Agents::start`] on a kind `trusting`, whose program is the platform shell, which exits
     /// at once: no vendor CLI runs. The kind reads Claude Code's home variable.
     mod started {
@@ -1308,6 +1436,41 @@ mod tests {
                 &session,
                 "Folder not trusted for Trusting: no MassOrca account home",
             );
+        }
+
+        #[test]
+        fn a_session_without_account_trusts_fake_vendor_home_unless_disabled() {
+            let (folder, uh) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let hv = uh.path().as_os_str().to_os_string();
+            let env =
+                VendorEnv::new(move |n| matches!(n, "HOME" | "USERPROFILE").then(|| hv.clone()));
+            let (agents, ws, _profile) = service_in(folder.path(), Some(env));
+            let set = |v: &str| {
+                agents
+                    .store()
+                    .replace_setting("core", TRUST_VENDOR_HOMES_SETTING, v, &[])
+                    .unwrap()
+            };
+            let off = "Folder not trusted for Trusting: vendor home trust is disabled";
+            let cfg = uh.path().join(".claude.json");
+
+            assert_noted(&agents, &start(&agents, &ws, Some(false)), off);
+            assert!(!cfg.exists());
+            set("false");
+            assert_noted(&agents, &start(&agents, &ws, None), off);
+            assert!(!cfg.exists());
+
+            set("true");
+            fs::write(&cfg, r#"{"theme":"dark"}"#).unwrap();
+            assert_noted(
+                &agents,
+                &start(&agents, &ws, None),
+                "Folder trusted for Trusting",
+            );
+            let proj = &json_of(&cfg)["projects"][claude_key(folder.path())];
+            assert_eq!(proj["hasTrustDialogAccepted"], json!(true));
+            let bak = fs::read_to_string(uh.path().join(".claude.json.massorca.bak")).unwrap();
+            assert_eq!(bak, r#"{"theme":"dark"}"#);
         }
     }
 }
