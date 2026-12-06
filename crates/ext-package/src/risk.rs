@@ -58,11 +58,23 @@ pub(crate) fn reasons(manifest: &Manifest) -> Vec<RiskReason> {
     if !contributes.skills.is_empty() {
         push("contribution:skills".to_owned(), INSTRUCTS_AGENTS);
     }
+    if !contributes.instructions.is_empty() {
+        push("contribution:instructions".to_owned(), INSTRUCTS_AGENTS);
+    }
+    if !contributes.output_styles.is_empty() {
+        push("contribution:outputStyles".to_owned(), INSTRUCTS_AGENTS);
+    }
+    if !contributes.subagents.is_empty() {
+        push("contribution:subagents".to_owned(), INSTRUCTS_AGENTS);
+    }
     if !contributes.agent_rules.is_empty() {
         push("contribution:agentRules".to_owned(), INSTRUCTS_AGENTS);
     }
     if !contributes.recipes.is_empty() {
         push("contribution:recipes".to_owned(), RECIPES);
+    }
+    for hook in &contributes.agent_hooks {
+        push(format!("agentHooks:{}", hook.id), PROGRAM);
     }
     for adapter in &contributes.agent_adapters {
         push(format!("agentAdapters:{}", adapter.id), PROGRAM);

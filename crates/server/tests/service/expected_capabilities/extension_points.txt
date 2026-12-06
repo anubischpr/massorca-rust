@@ -1,1 +1,2 @@
 extension-points/1
+extension-points/2

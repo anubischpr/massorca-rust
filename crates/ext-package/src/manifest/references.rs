@@ -49,6 +49,18 @@ pub(crate) fn referenced(manifest: &Manifest) -> Vec<(String, String)> {
         let here = format!("/contributes/skills/{index}");
         out.push((at(&here, "path"), format!("{}/SKILL.md", skill.path)));
     }
+    for (index, item) in contributes.instructions.iter().enumerate() {
+        let here = format!("/contributes/instructions/{index}");
+        out.push((at(&here, "path"), item.path.clone()));
+    }
+    for (index, item) in contributes.output_styles.iter().enumerate() {
+        let here = format!("/contributes/outputStyles/{index}");
+        out.push((at(&here, "path"), item.path.clone()));
+    }
+    for (index, item) in contributes.subagents.iter().enumerate() {
+        let here = format!("/contributes/subagents/{index}");
+        out.push((at(&here, "path"), item.path.clone()));
+    }
     for (index, view) in contributes.views.iter().enumerate() {
         let here = format!("/contributes/views/{index}");
         out.push((at(&here, "document"), view.document.clone()));

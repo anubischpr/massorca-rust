@@ -431,3 +431,82 @@ fn the_review_quotes_every_argument_unambiguously() {
     };
     assert!(built_in.contains(quoted), "{built_in}");
 }
+
+#[test]
+fn extension_settings_and_points_round_trip_through_the_cli() {
+    let host = Host::new();
+    let dir = host.packages.path().join("full-ext");
+    fs::create_dir_all(dir.join("instructions")).expect("instructions dir");
+    fs::create_dir_all(dir.join("styles")).expect("styles dir");
+    fs::create_dir_all(dir.join("subagents")).expect("subagents dir");
+    fs::write(dir.join("instructions/guide.md"), "# Guide\n").expect("instruction");
+    fs::write(dir.join("styles/terse.md"), "# Terse\n").expect("style");
+    fs::write(dir.join("subagents/helper.md"), "# Helper\n").expect("subagent");
+    let manifest = json!({
+        "id": "acme.full",
+        "name": "Full",
+        "version": "1.0.0",
+        "publisher": "acme",
+        "description": "Extension with points and settings.",
+        "api": "1.0",
+        "requires": { "massorca": ">=0.1.0" },
+        "surfaces": ["desktop"],
+        "modes": ["workspaces"],
+        "permissions": [
+            { "kind": "process", "scope": { "programs": ["acme-mcp"] }, "reason": "Runs MCP server and hooks." }
+        ],
+        "contributes": {
+            "mcpServers": [{ "id": "srv", "command": ["acme-mcp"] }],
+            "agentHooks": [{ "id": "chk", "event": "pre_tool_use", "command": "hooks/check.sh", "settingToggle": "enabled" }],
+            "instructions": [{ "id": "guide", "path": "instructions/guide.md" }],
+            "outputStyles": [{ "id": "terse", "name": "Terse", "path": "styles/terse.md" }],
+            "subagents": [{ "id": "helper", "name": "Helper", "description": "Helps.", "path": "subagents/helper.md" }],
+            "settings": [
+                { "key": "enabled", "title": "Enabled", "type": "boolean", "default": true },
+                { "key": "mode", "title": "Mode", "type": "enum", "choices": ["fast", "safe"], "default": "fast" },
+                { "key": "api_key", "title": "API Key", "type": "secret_ref", "default": null }
+            ]
+        }
+    });
+    fs::write(dir.join("extension.json"), manifest.to_string()).expect("manifest");
+    let source = format!("dir:{}", dir.display());
+
+    let installed = host.json(&["extension", "install", &source, "--yes"]);
+    assert_eq!(installed["id"], "acme.full");
+
+    let points = host.json(&["extension", "points"]);
+    let owner = &points["owners"][0];
+    assert_eq!(owner["owner"], "ext:acme.full");
+    assert_eq!(owner["mcp_servers"], json!(["acme.full/srv"]));
+    assert_eq!(owner["agent_hooks"], json!(["acme.full/chk"]));
+    assert_eq!(owner["instructions"], json!(["acme.full/guide"]));
+    assert_eq!(owner["output_styles"], json!(["acme.full/terse"]));
+    assert_eq!(owner["subagents"], json!(["acme.full/helper"]));
+
+    let initial = host.json(&["extension", "settings", "get", "acme.full"]);
+    assert_eq!(initial["settings"].as_array().expect("settings").len(), 3);
+
+    let updated = host.json(&["extension", "settings", "set", "acme.full", "mode", "safe"]);
+    assert_eq!(updated["value"], json!("safe"));
+    assert_eq!(updated["is_default"], false);
+
+    let bad_secret = host.json_error(&[
+        "extension",
+        "settings",
+        "set",
+        "acme.full",
+        "api_key",
+        "sk-plaintext-nope",
+    ]);
+    assert_eq!(bad_secret["code"], "extension.setting_invalid");
+
+    let secret_ref = host.json(&[
+        "extension",
+        "settings",
+        "set",
+        "acme.full",
+        "api_key",
+        "ACME_API_KEY",
+    ]);
+    assert_eq!(secret_ref["value"], json!("ACME_API_KEY"));
+}
