@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 use super::Shell;
-use super::start_placement::{host_pill, off_pill, pill_focus, placement_card};
+use super::start_placement::{host_pill, pill_focus, placement_card, readonly_pill};
 use super::workspace_dialogs::{MenuTarget, project_menu};
 use crate::launch_options::DebugFocus;
 use crate::model::agent_kinds::{KindChoice, session_kind_choices};
@@ -45,7 +45,7 @@ use crate::model::marketplace::ItemKind;
 use crate::model::navigation::MarketplacePage;
 use crate::model::permission_modes::{DEFAULT_TAG, ModeChoice, remembered_mode, start_choices};
 use crate::model::start_page::{
-    CHOOSE_AN_AGENT, ChatAvailability, GIT_LATER, NO_AGENTS_INSTALLED, StartMode, StartOptions,
+    CHOOSE_AN_AGENT, ChatAvailability, NO_AGENTS_INSTALLED, StartMode, StartOptions,
     StartingSession, TERMINAL_NOTE, VOICE_LATER, WorkspaceStart, fast_reason, send_reason,
     start_options, start_params, start_refusal_sentence,
 };
@@ -198,16 +198,14 @@ pub(super) fn start_page(frame: StartFrame, window: &mut Window, cx: &mut App) -
             let _ = shell.update(cx, |shell, cx| shell.open_start_project_menu(window, cx));
         })
     };
-    let branch = off_pill(
+    let branch = readonly_pill(
         "start-branch",
         IconName::GitBranch,
         page.branch
             .clone()
             .unwrap_or_else(|| "No branch".to_owned()),
-        None,
-        GIT_LATER,
+        page.branch.is_some(),
         &theme,
-        pill_focus("start-branch", window, cx),
     );
     let placement = placement_card(host, project, branch, &theme);
     // The real composer: the Chat / Terminal switch sits in its bottom row (A32). The placement card joins its top edge.

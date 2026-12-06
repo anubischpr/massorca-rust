@@ -175,6 +175,24 @@ fn the_start_page_places_its_host_project_and_branch_in_one_card(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn the_start_page_branch_pill_is_read_only_without_git_later(cx: &mut TestAppContext) {
+    let (rig, cx) = start_page_rig(cx, Vec::new());
+    draw(cx);
+    assert!(
+        cx.debug_bounds("start-branch").is_some(),
+        "the read-only branch pill is drawn"
+    );
+    assert!(
+        cx.debug_bounds("start-branch-reason").is_none(),
+        "GIT_LATER tooltip wrapper is removed from start-branch"
+    );
+    click(cx, "start-branch");
+    draw(cx);
+    rig.shell
+        .read_with(cx, |shell, _| assert!(shell.dialogs.menu.is_none()));
+}
+
+#[gpui::test]
 fn the_start_page_composer_has_no_key_hint_row(cx: &mut TestAppContext) {
     let (projects, workspaces) = two_projects();
     let (rig, cx) = rig(cx, projects, workspaces);
