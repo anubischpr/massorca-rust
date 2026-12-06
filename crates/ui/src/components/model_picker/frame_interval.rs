@@ -1,13 +1,14 @@
 //! The effort bar's frame diagnostic, off unless `MASSORCA_DEBUG_FRAME_INTERVAL=1` is set. Every `REPORT_EVERY`
 //! gaps between animation frames it reports one summary: the cadence, how long each frame took to produce from our
 //! side, how many frames the animation requested, whether GPUI saw the window active and the platform in battery
-//! saver, and the display refresh rate.
+//! saver, the display refresh rate, how many frames painted something new, and how far the band moved per frame.
 
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use super::reasoning_slider::effects::{FrameRecord, set_frame_recording, take_frame_record};
 use gpui::{Global, IntoElement, PowerMode, Styled, ThermalState, Window, canvas, px};
 
 /// The switch, read when a picker is created. Only the value `1` turns the report on.
@@ -24,6 +25,16 @@ pub struct Stats {
     pub min_ms: f64,
     pub avg_ms: f64,
     pub max_ms: f64,
+}
+
+/// The smallest, average and largest distance, in device px, that the band moved between animation frames. `count` is
+/// how many were taken.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PxStats {
+    pub count: usize,
+    pub min_px: f64,
+    pub avg_px: f64,
+    pub max_px: f64,
 }
 
 /// One report. `gaps` is the cadence. `produce` runs from the start of an animation frame, which is its first
@@ -48,6 +59,12 @@ pub struct FrameIntervalSummary {
     pub thermal: Option<ThermalState>,
     /// The display refresh rate the platform reports for the window, in hertz.
     pub refresh_hz: Option<f64>,
+    /// Animation frames whose painted effect differed from the frame before. The first frame of a run counts, since it
+    /// differs from the nothing painted before it. Paints can land in the next report, as `produce` does.
+    pub distinct_frames: usize,
+    /// How far the band's top edge moved between consecutive animation frames, in device px. A sweep's restart is left
+    /// out, and so is a step across a pause.
+    pub band_step: PxStats,
 }
 
 impl fmt::Display for FrameIntervalSummary {
@@ -57,7 +74,8 @@ impl fmt::Display for FrameIntervalSummary {
             "effort bar frame interval gaps={} min_ms={:.2} avg_ms={:.2} max_ms={:.2} \
              produce_frames={} produce_min_ms={:.2} produce_avg_ms={:.2} produce_max_ms={:.2} \
              render_avg_ms={:.2} animation_frames={} other_renders={} active_frames={} \
-             low_power_frames={} power={} thermal={} refresh_hz={}",
+             low_power_frames={} power={} thermal={} refresh_hz={} distinct_frames={} \
+             band_steps={} band_step_min_px={:.2} band_step_avg_px={:.2} band_step_max_px={:.2}",
             self.gaps.count,
             self.gaps.min_ms,
             self.gaps.avg_ms,
@@ -77,6 +95,11 @@ impl fmt::Display for FrameIntervalSummary {
                 .map_or_else(|| "unknown".to_owned(), |thermal| format!("{thermal:?}")),
             self.refresh_hz
                 .map_or_else(|| "unknown".to_owned(), |hz| format!("{hz:.2}")),
+            self.distinct_frames,
+            self.band_step.count,
+            self.band_step.min_px,
+            self.band_step.avg_px,
+            self.band_step.max_px,
         )
     }
 }
@@ -111,25 +134,26 @@ fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
+/// Adds up values, which are times in ms for the gaps and distances in device px for the band, and keeps their spread.
 #[derive(Clone, Copy, Debug, Default)]
 struct Accumulator {
     count: usize,
-    sum_ms: f64,
-    min_ms: f64,
-    max_ms: f64,
+    sum: f64,
+    min: f64,
+    max: f64,
 }
 
 impl Accumulator {
-    fn add(&mut self, value_ms: f64) {
+    fn add(&mut self, value: f64) {
         if self.count == 0 {
-            self.min_ms = value_ms;
-            self.max_ms = value_ms;
+            self.min = value;
+            self.max = value;
         } else {
-            self.min_ms = self.min_ms.min(value_ms);
-            self.max_ms = self.max_ms.max(value_ms);
+            self.min = self.min.min(value);
+            self.max = self.max.max(value);
         }
         self.count += 1;
-        self.sum_ms += value_ms;
+        self.sum += value;
     }
 
     fn stats(&self) -> Stats {
@@ -138,10 +162,66 @@ impl Accumulator {
         }
         Stats {
             count: self.count,
-            min_ms: self.min_ms,
-            avg_ms: self.sum_ms / self.count as f64,
-            max_ms: self.max_ms,
+            min_ms: self.min,
+            avg_ms: self.sum / self.count as f64,
+            max_ms: self.max,
         }
+    }
+
+    fn px_stats(&self) -> PxStats {
+        if self.count == 0 {
+            return PxStats::default();
+        }
+        PxStats {
+            count: self.count,
+            min_px: self.min,
+            avg_px: self.sum / self.count as f64,
+            max_px: self.max,
+        }
+    }
+}
+
+/// Follows the painted effect across a report's animation frames: whether each frame painted something new, and how far
+/// the band's top edge moved from one frame to the next.
+#[derive(Debug, Default)]
+struct EffectMotion {
+    /// The last frame's start and record, which the next frame is compared with.
+    last: Option<(Instant, FrameRecord)>,
+    distinct: usize,
+    band_step: Accumulator,
+}
+
+impl EffectMotion {
+    /// Notes an animation frame that began at `started` and left `record`, when the top effect painted.
+    fn note(&mut self, started: Instant, record: Option<FrameRecord>) {
+        let Some(record) = record else {
+            return;
+        };
+        match self.last.replace((started, record)) {
+            None => self.distinct += 1,
+            Some((previous_at, previous)) => {
+                if record.key != previous.key {
+                    self.distinct += 1;
+                }
+                let step = previous.band_top_px - record.band_top_px;
+                if step >= 0.0 && started.saturating_duration_since(previous_at) <= PAUSE {
+                    self.band_step.add(f64::from(step));
+                }
+            }
+        }
+    }
+
+    /// Ends the report's counts, which start again from zero. The last frame is kept for the next comparison.
+    fn take(&mut self) -> (usize, PxStats) {
+        let counts = (self.distinct, self.band_step.px_stats());
+        self.distinct = 0;
+        self.band_step = Accumulator::default();
+        counts
+    }
+
+    /// Forgets the last frame, because the effect has stopped.
+    fn clear(&mut self) {
+        self.last = None;
     }
 }
 
@@ -158,6 +238,7 @@ pub struct FrameSamples {
     power: Option<PowerMode>,
     thermal: Option<ThermalState>,
     refresh_hz: Option<f64>,
+    motion: EffectMotion,
 }
 
 impl FrameSamples {
@@ -176,10 +257,12 @@ impl FrameSamples {
         self.refresh_hz = sample.refresh_hz;
     }
 
-    /// The picker's paint in the frame, which closes the production sample of an animation frame.
-    pub fn end_frame(&mut self, at: Instant) {
+    /// The picker's paint in the frame, which closes the production sample of an animation frame. `record` is what the
+    /// top effect painted in the frame, if it painted.
+    pub fn end_frame(&mut self, at: Instant, record: Option<FrameRecord>) {
         if let Some(started) = self.started.take() {
             self.produce.add(ms(at.saturating_duration_since(started)));
+            self.motion.note(started, record);
         }
     }
 
@@ -198,6 +281,7 @@ impl FrameSamples {
 
     /// Ends the report: the counts so far, with the gap statistics given. The counts start again from zero.
     fn take(&mut self, gaps: Stats) -> FrameIntervalSummary {
+        let (distinct_frames, band_step) = self.motion.take();
         let summary = FrameIntervalSummary {
             gaps,
             produce: self.produce.stats(),
@@ -209,6 +293,8 @@ impl FrameSamples {
             power: self.power,
             thermal: self.thermal,
             refresh_hz: self.refresh_hz,
+            distinct_frames,
+            band_step,
         };
         self.produce = Accumulator::default();
         self.render = Accumulator::default();
@@ -222,6 +308,7 @@ impl FrameSamples {
     /// Forgets the counts and the frame in progress, because the effect has stopped.
     fn clear(&mut self) {
         self.started = None;
+        self.motion.clear();
         let _ = self.take(Stats::default());
     }
 }
@@ -234,7 +321,11 @@ pub type SharedSamples = Rc<RefCell<FrameSamples>>;
 pub fn frame_end_marker(samples: SharedSamples) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        move |_, _, _, _| samples.borrow_mut().end_frame(Instant::now()),
+        move |_, _, _, _| {
+            samples
+                .borrow_mut()
+                .end_frame(Instant::now(), take_frame_record())
+        },
     )
     .absolute()
     .w(px(0.))
@@ -257,6 +348,7 @@ impl FrameIntervals {
     }
 
     pub fn new(enabled: bool) -> Self {
+        set_frame_recording(enabled);
         Self {
             enabled,
             ..Self::default()
@@ -338,6 +430,9 @@ impl FrameIntervals {
 
 #[cfg(test)]
 mod tests {
+    use super::super::reasoning_slider::effects::{
+        Pill, SHIMMER_BAND, record_top, scale_clock, shimmer_period,
+    };
     use super::*;
 
     fn sample(active: bool, power: PowerMode) -> WindowSample {
@@ -457,7 +552,7 @@ mod tests {
         let mut samples = FrameSamples::default();
         let start = Instant::now();
         samples.begin_frame(start, sample(true, PowerMode::HighPower));
-        samples.end_frame(start + Duration::from_millis(7));
+        samples.end_frame(start + Duration::from_millis(7), None);
         let summary = samples.take(Stats::default());
         assert_eq!(summary.produce.count, 1);
         assert!((summary.produce.avg_ms - 7.0).abs() < 1e-6);
@@ -467,7 +562,7 @@ mod tests {
     #[test]
     fn a_paint_without_a_frame_start_is_not_a_sample() {
         let mut samples = FrameSamples::default();
-        samples.end_frame(Instant::now());
+        samples.end_frame(Instant::now(), None);
         assert_eq!(samples.take(Stats::default()).produce.count, 0);
     }
 
@@ -517,7 +612,7 @@ mod tests {
                 .begin_frame(frame_start, sample(false, PowerMode::HighPower));
             samples
                 .borrow_mut()
-                .end_frame(frame_start + Duration::from_millis(5));
+                .end_frame(frame_start + Duration::from_millis(5), None);
             report = report.or(intervals.rendered(frame_start, Duration::from_millis(2), true));
         }
         let line = report.expect("sixty gaps complete a report").to_string();
@@ -529,5 +624,106 @@ mod tests {
         assert!(line.contains("active_frames=0"), "{line}");
         assert!(line.contains("power=HighPower"), "{line}");
         assert!(line.contains("refresh_hz=60.00"), "{line}");
+        assert!(line.contains("distinct_frames=0 band_steps=0"), "{line}");
+    }
+
+    fn record(key: u64, band_top_px: f32) -> Option<FrameRecord> {
+        Some(FrameRecord { key, band_top_px })
+    }
+
+    #[test]
+    fn a_frame_is_distinct_when_its_painted_effect_differs_from_the_last_one() {
+        let mut samples = FrameSamples::default();
+        let start = Instant::now();
+        for (index, key) in [1_u64, 1, 2, 2, 3].into_iter().enumerate() {
+            let at = start + Duration::from_millis(16) * index as u32;
+            samples.begin_frame(at, sample(false, PowerMode::HighPower));
+            samples.end_frame(at, record(key, 0.0));
+        }
+        assert_eq!(
+            samples.take(Stats::default()).distinct_frames,
+            3,
+            "the first frame, then each change"
+        );
+    }
+
+    #[test]
+    fn the_band_step_is_the_device_distance_between_frames_and_a_restart_is_left_out() {
+        let mut samples = FrameSamples::default();
+        let start = Instant::now();
+        let tops = [100.0, 97.0, 94.0, 91.0, 150.0, 147.0];
+        for (index, top) in tops.into_iter().enumerate() {
+            let at = start + Duration::from_millis(16) * index as u32;
+            samples.begin_frame(at, sample(false, PowerMode::HighPower));
+            samples.end_frame(at, record(index as u64, top));
+        }
+        let step = samples.take(Stats::default()).band_step;
+        assert_eq!(step.count, 4, "the restart from 91 to 150 is not a step");
+        for value in [step.min_px, step.avg_px, step.max_px] {
+            assert!((value - 3.0).abs() < 1e-6, "{step:?}");
+        }
+    }
+
+    #[test]
+    fn a_step_across_a_pause_is_not_a_frame_step_but_the_frame_is_distinct() {
+        let mut samples = FrameSamples::default();
+        let start = Instant::now();
+        for (at, key, top) in [
+            (start, 1, 100.0),
+            (start + Duration::from_millis(400), 2, 90.0),
+        ] {
+            samples.begin_frame(at, sample(false, PowerMode::HighPower));
+            samples.end_frame(at, record(key, top));
+        }
+        let summary = samples.take(Stats::default());
+        assert_eq!(summary.band_step.count, 0, "the pause is not a frame");
+        assert_eq!(summary.distinct_frames, 2);
+    }
+
+    #[test]
+    fn the_frame_after_a_stop_counts_as_distinct_even_with_the_same_record() {
+        let mut samples = FrameSamples::default();
+        let start = Instant::now();
+        samples.begin_frame(start, sample(false, PowerMode::HighPower));
+        samples.end_frame(start, record(7, 10.0));
+        samples.clear();
+        samples.begin_frame(start, sample(false, PowerMode::HighPower));
+        samples.end_frame(start, record(7, 10.0));
+        assert_eq!(samples.take(Stats::default()).distinct_frames, 1);
+    }
+
+    /// At 60 frames a second, a day into the process, every frame paints something new at each scale, and the band
+    /// steps the same device distance each frame except where its sweep restarts.
+    #[test]
+    fn at_sixty_frames_a_second_every_frame_paints_something_new_at_each_scale() {
+        // The track as the picker lays it out in its tests: 28 by 196 px.
+        let pill = Pill {
+            width: 28.0,
+            height: 196.0,
+        };
+        let per_frame_css = (pill.height + SHIMMER_BAND) / shimmer_period() as f32 / 60.0;
+        let started = Instant::now();
+        for scale in [1.0_f32, 1.25, 1.5] {
+            let mut motion = EffectMotion::default();
+            for frame in 0..120_u32 {
+                let elapsed = scale_clock(86_400.0 + f64::from(frame) / 60.0, 1.0);
+                record_top(pill, elapsed, false, 1.0, scale);
+                let at = started + Duration::from_millis(16) * frame;
+                motion.note(at, take_frame_record());
+            }
+            let (distinct, band_step) = motion.take();
+            assert_eq!(
+                distinct, 120,
+                "every frame paints something new at {scale}x"
+            );
+            assert!(band_step.count >= 110, "{band_step:?}");
+            let expected = f64::from(per_frame_css * scale);
+            for value in [band_step.min_px, band_step.max_px] {
+                assert!(
+                    (value - expected).abs() < 1e-3,
+                    "the band steps {expected} device px a frame at {scale}x: {band_step:?}"
+                );
+            }
+        }
     }
 }
