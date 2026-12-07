@@ -106,6 +106,9 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::TERMINAL_REFERENCE, Owner::Core)?,
+        registries
+            .capabilities
+            .register(capabilities::TERMINAL_HOST, Owner::Core)?,
         registries.methods.register(
             Owner::Core,
             terminals::REF_ADD,
@@ -278,7 +281,12 @@ async fn list(ctx: RequestCtx, params: TerminalListParams) -> Result<TerminalLis
         }
         None => None,
     };
-    let infos = ctx.state.terminals.list(workspace_id.as_deref());
+    let infos = ctx
+        .state
+        .terminals
+        .list_async(workspace_id.as_deref())
+        .await
+        .map_err(error_of)?;
     let (principal, store, manager) = (
         ctx.principal.clone(),
         ctx.state.store.clone(),
@@ -383,7 +391,8 @@ async fn ref_add(
     let info = ctx
         .state
         .terminals
-        .get(&params.terminal)
+        .get_async(&params.terminal)
+        .await
         .map_err(error_of)?;
     if info.holds_secrets {
         authorize(&ctx.principal, Permission::HostAdmin)?;
@@ -430,7 +439,7 @@ async fn ref_remove(
     let domain = shared(&ctx);
     let selector = params.workspace;
     let target_ws = blocking(move || domain.show_workspace(&selector)).await?;
-    let live_info = ctx.state.terminals.get(&params.terminal).ok();
+    let live_info = ctx.state.terminals.get_async(&params.terminal).await.ok();
     if let Some(info) = &live_info
         && info.holds_secrets
     {
@@ -481,7 +490,8 @@ async fn ref_remove(
 async fn show(ctx: RequestCtx, params: TerminalRef) -> Result<TerminalDetails, ErrorBody> {
     ctx.state
         .terminals
-        .get(&params.terminal)
+        .get_async(&params.terminal)
+        .await
         .map(|info| TerminalDetails {
             path_source: Some(path_source_of(info.path_source)),
             terminal: terminal_for(&ctx.principal, info),
@@ -502,7 +512,8 @@ pub(super) async fn require_admin_for_terminal(
     let holds = ctx
         .state
         .terminals
-        .get(terminal)
+        .get_async(terminal)
+        .await
         .is_ok_and(|info| info.holds_secrets);
     if holds {
         return authorize(&ctx.principal, Permission::HostAdmin);

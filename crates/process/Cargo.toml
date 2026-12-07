@@ -11,6 +11,9 @@ publish.workspace = true
 # Test helpers for other crates' dev-dependencies; the product never enables it.
 test-support = []
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys.workspace = true
 

@@ -3803,10 +3803,20 @@ name = "massorca-core-terminal"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "base64 0.22.1",
+ "getrandom 0.4.3",
+ "interprocess",
+ "libc",
  "massorca-host-stats",
  "massorca-process",
+ "massorca-profile",
+ "massorca-protocol",
  "portable-pty",
  "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3955,6 +3965,7 @@ dependencies = [
 name = "massorca-process"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "windows-sys 0.61.2",
 ]
 

@@ -52,6 +52,7 @@ use crate::network::{self, NetworkConfig};
 use crate::owner_avatar::AvatarTransport;
 use crate::owner_avatar_http::UreqAvatarTransport;
 use crate::readiness::Readiness;
+use crate::server_terminals::{ServerTerminals, TerminalHostOptions};
 use crate::service_json;
 use crate::shutdown::{self, ShutdownHandle};
 use crate::start_timing::StartTimings;
@@ -277,7 +278,8 @@ impl Service {
         checked: RootAccess,
     ) -> Result<RunningService, ServiceError> {
         let (vault, discovery) = (VaultOptions::from_env(), DiscoveryOptions::from_env());
-        Self::start_inner(
+        let terminal_host = TerminalHostOptions::for_service_run()?;
+        Self::start_inner_with_options(
             config,
             network,
             vault,
@@ -286,7 +288,31 @@ impl Service {
                 history: HistoryOptions::from_env(),
             },
             Some(checked),
+            None,
             SelfUpdateOptions::from_env(),
+            terminal_host,
+        )
+        .await
+    }
+
+    /// [`Service::start`] with explicit terminal-host options (for `HostProxy` vs `Embedded`).
+    pub async fn start_with_terminal_host(
+        config: ServiceConfig,
+        terminal_host: TerminalHostOptions,
+    ) -> Result<RunningService, ServiceError> {
+        let (vault, discovery) = (VaultOptions::from_env(), DiscoveryOptions::from_env());
+        Self::start_inner_with_options(
+            config,
+            NetworkConfig::default(),
+            vault,
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::from_env(),
+            },
+            None,
+            None,
+            SelfUpdateOptions::from_env(),
+            terminal_host,
         )
         .await
     }
@@ -341,6 +367,30 @@ impl Service {
         avatar: Option<Arc<dyn AvatarTransport>>,
         self_update: SelfUpdateOptions,
     ) -> Result<RunningService, ServiceError> {
+        Self::start_inner_with_options(
+            config,
+            network,
+            vault_options,
+            homes,
+            checked,
+            avatar,
+            self_update,
+            TerminalHostOptions::for_in_process(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_inner_with_options(
+        config: ServiceConfig,
+        network: NetworkConfig,
+        vault_options: VaultOptions,
+        homes: HomeOptions,
+        checked: Option<RootAccess>,
+        avatar: Option<Arc<dyn AvatarTransport>>,
+        self_update: SelfUpdateOptions,
+        terminal_host: TerminalHostOptions,
+    ) -> Result<RunningService, ServiceError> {
         let mut timings = StartTimings::new();
         let HomeOptions {
             discovery: discovery_options,
@@ -391,7 +441,14 @@ impl Service {
         let mut terminal_config = ManagerConfig::new(base_env, server_version.clone());
         terminal_config.massorca_home = profile.home().to_str().map(str::to_owned);
         terminal_config.massorca_profile = Some(profile.name().to_owned());
-        let terminals = TerminalManager::new(terminal_config);
+        let agent_terminals = TerminalManager::new(terminal_config);
+        let terminals = match terminal_host {
+            TerminalHostOptions::HostProxy { host_exe } => {
+                ServerTerminals::connect_or_spawn(&profile, &host_exe, agent_terminals.clone())
+                    .await?
+            }
+            TerminalHostOptions::Embedded => ServerTerminals::embedded(agent_terminals.clone()),
+        };
         let theme_store = store.clone();
         let theme =
             tokio::task::spawn_blocking(move || features::stored_terminal_theme(&theme_store))
@@ -411,7 +468,7 @@ impl Service {
         ));
         let agents = Agents::new(AgentsConfig {
             store: store.clone(),
-            terminals: terminals.clone(),
+            terminals: agent_terminals,
             workspaces: Arc::clone(&workspaces),
             profile_dir: profile.dir().to_path_buf(),
             massorca_bin: std::env::current_exe()?,
@@ -558,12 +615,13 @@ impl Service {
         service_json::write(&profile, &server_version, started_at_ms)?;
 
         // Terminals and chat runs end as soon as shutdown is requested, alongside the connections' grace period.
+        // In HostProxy mode, `shutdown_async` calls `shutdown_if_empty` so live host terminals survive restart.
         let mut terminals_signal = signal.clone();
         let chat_runs = state.agents.clone();
         let terminals_stop = tokio::spawn(async move {
             terminals_signal.wait().await;
+            terminals.shutdown_async().await;
             let _ = tokio::task::spawn_blocking(move || {
-                terminals.shutdown();
                 chat_runs.stop_chat_runs();
             })
             .await;
@@ -707,7 +765,7 @@ impl RunningService {
                 Some(Readiness::of(
                     &self.state.profile,
                     &self.state.network,
-                    self.state.terminals.live_count(),
+                    self.state.terminals.live_count_async().await,
                 ))
             }
         }

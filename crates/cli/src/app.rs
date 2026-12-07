@@ -14,7 +14,7 @@ use crate::agent_context;
 use crate::agent_hook;
 use crate::args::{
     Cli, Commands, HistoryCommand, HostCommand, PairCommand, ProfileCommand, ServerCommand,
-    ServiceCommand, ServiceLogCommand,
+    ServiceCommand, ServiceLogCommand, TerminalHostCommand,
 };
 use crate::askpass_helper;
 use crate::cli_install;
@@ -30,7 +30,7 @@ use crate::pair;
 use crate::profile_secure;
 use crate::project;
 use crate::server_status;
-use crate::service::{control, foreground, log_path, unit};
+use crate::service::{control, foreground, log_path, terminal_host, unit};
 use crate::skills;
 use crate::target::{Target, reject_host};
 use crate::terminal;
@@ -106,6 +106,12 @@ fn dispatch(cli: Cli, output: Output) -> Result<(), CliError> {
     let autostart = globals.autostart;
     match command {
         Commands::Service { command } => service_command(&globals, command, output),
+        Commands::TerminalHost { command } => match command {
+            TerminalHostCommand::Serve => {
+                globals.local_only("terminal-host serve")?;
+                terminal_host::run(&globals.profile()?, output)
+            }
+        },
         Commands::Open => {
             globals.local_only("open")?;
             open::run(&globals.profile()?, globals.autostart, output)
