@@ -30,6 +30,11 @@ use massorca_protocol::methods::projects::{
     self, Project, ProjectAddParams, ProjectCloneParams, ProjectList, ProjectRef,
 };
 use massorca_protocol::methods::service::{self, ServiceInfo, ToolList, ToolsParams};
+use massorca_protocol::methods::skill_delete::{
+    self, SkillsDeleteParams, SkillsDeletePreviewParams, SkillsDeletePreviewResult,
+    SkillsDeleteResult, SkillsTrashListParams, SkillsTrashListResult, SkillsTrashPurgeParams,
+    SkillsTrashPurgeResult, SkillsTrashRestoreParams, SkillsTrashRestoreResult,
+};
 use massorca_protocol::methods::terminals::{
     self, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalDetails,
     TerminalInputParams, TerminalKillParams, TerminalList, TerminalListParams, TerminalRef,
@@ -1065,6 +1070,54 @@ impl Client {
         params: &GenerateTitleParams,
     ) -> Result<GenerateTitleResult, ClientError> {
         self.call(agents::GENERATE_TITLE, params).await
+    }
+
+    async fn skill_delete_call<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::SKILLS_DELETE),
+            capabilities::SKILLS_DELETE,
+            method,
+        )?;
+        self.call(method, params).await
+    }
+
+    pub async fn skills_delete_preview(
+        &self,
+        params: &SkillsDeletePreviewParams,
+    ) -> Result<SkillsDeletePreviewResult, ClientError> {
+        self.skill_delete_call(skill_delete::PREVIEW, params).await
+    }
+
+    pub async fn skills_delete(
+        &self,
+        params: &SkillsDeleteParams,
+    ) -> Result<SkillsDeleteResult, ClientError> {
+        self.skill_delete_call(skill_delete::DELETE, params).await
+    }
+
+    pub async fn skills_trash_list(&self) -> Result<SkillsTrashListResult, ClientError> {
+        self.skill_delete_call(skill_delete::TRASH_LIST, &SkillsTrashListParams::default())
+            .await
+    }
+
+    pub async fn skills_trash_restore(
+        &self,
+        params: &SkillsTrashRestoreParams,
+    ) -> Result<SkillsTrashRestoreResult, ClientError> {
+        self.skill_delete_call(skill_delete::TRASH_RESTORE, params)
+            .await
+    }
+
+    pub async fn skills_trash_purge(
+        &self,
+        params: &SkillsTrashPurgeParams,
+    ) -> Result<SkillsTrashPurgeResult, ClientError> {
+        self.skill_delete_call(skill_delete::TRASH_PURGE, params)
+            .await
     }
 }
 

@@ -12,7 +12,9 @@ use massorca_core_agents::{
     Agents, AgentsConfig, Change, EnvProvider, Listener as ChangeListener, ProvidedEnv,
     ProviderError,
 };
-use massorca_core_extensions::skills::{PlacementStore, SkillRootEnv, recover_placements};
+use massorca_core_extensions::skills::{
+    PlacementStore, SkillRootEnv, TrashStore, recover_placements, recover_skill_trash,
+};
 use massorca_core_extensions::{Extensions, HookError};
 use massorca_core_git::Git;
 use massorca_core_store::{Store, now_ms};
@@ -439,20 +441,29 @@ impl Service {
                 .remove_package_accounts(&removed.id, &removed.agent_kinds)
                 .map_err(|error| HookError::new(error.code, error.message))
         });
-        // An interrupted skill placement is recovered before any placement state is read (decision 0150).
+        // An interrupted skill placement or trash transaction is recovered before state is read (decisions 0150, 0245).
         let placements = PlacementStore::in_profile(profile.dir());
+        let trash = TrashStore::in_profile(profile.dir());
         let placement_home = discovery_options.home.clone();
-        let recovered = tokio::task::spawn_blocking(move || match placement_home {
-            Some(home) => recover_placements(&home, &placements),
-            None => Ok(()),
+        let recovered = tokio::task::spawn_blocking(move || {
+            let placement_res = match placement_home {
+                Some(home) => recover_placements(&home, &placements),
+                None => Ok(()),
+            };
+            let trash_res = recover_skill_trash(&trash);
+            (placement_res, trash_res)
         })
         .await;
         match recovered {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "an interrupted skill placement was not recovered")
+            Ok((placement_res, trash_res)) => {
+                if let Err(error) = placement_res {
+                    tracing::warn!(%error, "an interrupted skill placement was not recovered");
+                }
+                if let Err(error) = trash_res {
+                    tracing::warn!(%error, "an interrupted skill trash operation was not recovered");
+                }
             }
-            Err(error) => tracing::warn!(%error, "the skill placement recovery did not finish"),
+            Err(error) => tracing::warn!(%error, "the skill recovery did not finish"),
         }
         // No run survives the previous service (0051); nothing has started one yet in this service.
         let marker = agents.clone();

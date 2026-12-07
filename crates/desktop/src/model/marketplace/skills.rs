@@ -1,6 +1,12 @@
 //! The skills agent tools keep on this host, as the Skills section lists them (SKL-01): one row per skill,
 //! however many folders hold it, and each root with why it was or was not read.
 
+use std::collections::BTreeSet;
+
+use massorca_protocol::methods::skill_delete::{
+    SkillDeleteBlockReason, SkillDeleteStatus, SkillTrashEntry, SkillsDeletePreviewResult,
+    SkillsDeleteResult,
+};
 use massorca_protocol::methods::skills::{
     DiscoveredSkill, SkillDiscovery, SkillProvider, SkillSource, SkillSourceKind, SkipReason,
 };
@@ -32,6 +38,147 @@ pub struct RootRow {
     pub exists: bool,
     /// Why the root was not read in full; None when it was read.
     pub skip_reason: Option<&'static str>,
+}
+
+/// A trashed skill row for the Trash drawer in Marketplace > Skills (SKL-14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashRow {
+    pub trash_id: String,
+    pub name: String,
+    pub source_label: String,
+    pub kind_label: Option<&'static str>,
+    pub original_path: String,
+    pub deleted_at: i64,
+}
+
+/// Skill IDs from a discovery scan whose source kind allows safe deletion (`Home` or `Repo`).
+pub fn deletable_skill_ids(discovery: &SkillDiscovery) -> BTreeSet<String> {
+    discovery
+        .skills
+        .iter()
+        .filter(|s| matches!(s.source_kind, SkillSourceKind::Home | SkillSourceKind::Repo))
+        .map(|s| s.id.clone())
+        .collect()
+}
+
+/// Plain-English explanation for why the server blocked a skill from deletion.
+pub fn delete_block_reason_text(reason: SkillDeleteBlockReason) -> &'static str {
+    match reason {
+        SkillDeleteBlockReason::NotFound => "This skill was not found on disk anymore.",
+        SkillDeleteBlockReason::Bundled => "Built-in MassOrca skills cannot be deleted here.",
+        SkillDeleteBlockReason::Plugin => "Plugin skills are managed by their extension package.",
+        SkillDeleteBlockReason::Symlink => "Linked skill folders cannot be deleted automatically.",
+        SkillDeleteBlockReason::OutsideRoots => "This path is outside allowed skill folders.",
+        SkillDeleteBlockReason::Unreadable => "This skill folder could not be read safely.",
+        SkillDeleteBlockReason::Unknown => "This skill cannot be deleted by this build.",
+    }
+}
+
+/// One-sentence prompt in the delete confirmation dialog.
+pub fn delete_review_sentence(name: &str, preview: Option<&SkillsDeletePreviewResult>) -> String {
+    match preview {
+        None => format!("Checking what deleting {name} will affect."),
+        Some(p) if p.guard_token.is_some() && p.entries.iter().any(|e| e.eligible) => {
+            format!("Move {name} to MassOrca trash? You can restore it from Trash later.")
+        }
+        Some(_) => format!("{name} cannot be moved to trash."),
+    }
+}
+
+/// Exact server-planned paths (or block reasons) shown inside the delete confirmation dialog.
+pub fn delete_plan_lines(preview: &SkillsDeletePreviewResult) -> Vec<String> {
+    preview
+        .entries
+        .iter()
+        .map(|e| {
+            if e.eligible {
+                match (e.source_kind.and_then(kind_label), e.path.as_deref()) {
+                    (Some(kind), Some(path)) => format!("{kind}: {path}"),
+                    (None, Some(path)) => path.to_owned(),
+                    (_, None) => e.skill_id.clone(),
+                }
+            } else {
+                let label = if e.name.is_empty() {
+                    &e.skill_id
+                } else {
+                    &e.name
+                };
+                let reason = e
+                    .block_reason
+                    .map(delete_block_reason_text)
+                    .unwrap_or("Blocked by the server.");
+                format!("{label}: {reason}")
+            }
+        })
+        .collect()
+}
+
+/// Guard line shown in the delete confirmation dialog when the server issued a `guard_token`.
+pub fn delete_guard_line(preview: &SkillsDeletePreviewResult) -> Option<String> {
+    preview
+        .guard_token
+        .as_deref()
+        .map(|t| format!("Guard: {t}"))
+}
+
+/// User-facing status after `skills.delete`, or error text when nothing was moved to trash.
+pub fn delete_result_sentence(name: &str, result: &SkillsDeleteResult) -> Result<String, String> {
+    if result
+        .entries
+        .iter()
+        .any(|e| e.status == SkillDeleteStatus::Deleted)
+    {
+        return Ok(format!("Moved {name} to trash."));
+    }
+    if let Some(err) = result.entries.iter().find_map(|e| e.error.as_deref()) {
+        return Err(err.to_owned());
+    }
+    if let Some(reason) = result.entries.iter().find_map(|e| e.block_reason) {
+        return Err(delete_block_reason_text(reason).to_owned());
+    }
+    Err(format!("Could not move {name} to trash."))
+}
+
+/// Trashed skills sorted newest deletion first, then by name ignoring case.
+pub fn trash_rows(entries: &[SkillTrashEntry]) -> Vec<TrashRow> {
+    let mut rows: Vec<TrashRow> = entries
+        .iter()
+        .map(|e| TrashRow {
+            trash_id: e.trash_id.clone(),
+            name: e.name.clone(),
+            source_label: e.source_label.clone(),
+            kind_label: kind_label(e.source_kind),
+            original_path: e.original_path.clone(),
+            deleted_at: e.deleted_at,
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.deleted_at
+            .cmp(&a.deleted_at)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.trash_id.cmp(&b.trash_id))
+    });
+    rows
+}
+
+/// One-sentence prompt in the manual purge confirmation dialog.
+pub fn purge_review_sentence(label: &str, count: usize, all: bool) -> String {
+    if all {
+        format!("Permanently delete all {count} trashed skills? This cannot be undone.")
+    } else {
+        format!("Permanently delete {label} from trash? This cannot be undone.")
+    }
+}
+
+/// User-facing status after `skills.trash.purge`.
+pub fn purge_result_sentence(purged: usize, failed: usize) -> Result<String, String> {
+    match (purged, failed) {
+        (0, f) if f > 0 => Err("Could not purge from trash.".to_owned()),
+        (p, f) if f > 0 => Err(format!("Purged {p}, {f} failed.")),
+        (1, 0) => Ok("Permanently deleted 1 trashed skill.".to_owned()),
+        (p, 0) => Ok(format!("Permanently deleted {p} trashed skills.")),
+        _ => unreachable!(),
+    }
 }
 
 /// The rows of a discovery, sorted by name ignoring case, then by id.
@@ -307,5 +454,87 @@ mod tests {
         assert_eq!(skill_count_line(0), "0 skills");
         assert_eq!(skill_count_line(1), "1 skill");
         assert_eq!(skill_count_line(3), "3 skills");
+    }
+
+    #[test]
+    fn only_home_and_repo_skills_are_deletable_and_plan_lines_show_paths_and_guard() {
+        let mut repo = skill("r1", "repo-skill", None, &[], "Repo");
+        repo.source_kind = SkillSourceKind::Repo;
+        let mut bundled = skill("b1", "massorca", None, &[], "Bundled");
+        bundled.source_kind = SkillSourceKind::Bundled;
+        let mut plugin = skill("p1", "plug", None, &[], "Plugin");
+        plugin.source_kind = SkillSourceKind::Plugin;
+        let home = skill("h1", "notes", None, &[], "Claude home");
+        let ids = deletable_skill_ids(&discovery(vec![home, repo, bundled, plugin], Vec::new()));
+        assert_eq!(ids, BTreeSet::from(["h1".to_owned(), "r1".to_owned()]));
+
+        let preview = SkillsDeletePreviewResult {
+            entries: vec![
+                massorca_protocol::methods::skill_delete::SkillDeletePlanEntry {
+                    skill_id: "h1".to_owned(),
+                    name: "notes".to_owned(),
+                    source_kind: Some(SkillSourceKind::Home),
+                    path: Some("/h/.claude/skills/notes".to_owned()),
+                    eligible: true,
+                    block_reason: None,
+                },
+            ],
+            guard_token: Some("sha256:abc".to_owned()),
+        };
+        assert_eq!(
+            delete_plan_lines(&preview),
+            ["Home: /h/.claude/skills/notes"]
+        );
+        assert_eq!(
+            delete_guard_line(&preview).as_deref(),
+            Some("Guard: sha256:abc")
+        );
+        assert!(delete_review_sentence("notes", Some(&preview)).contains("Move notes"));
+    }
+
+    #[test]
+    fn blocked_preview_and_trash_rows_format_clearly() {
+        let blocked = SkillsDeletePreviewResult {
+            entries: vec![
+                massorca_protocol::methods::skill_delete::SkillDeletePlanEntry {
+                    skill_id: "h1".to_owned(),
+                    name: "notes".to_owned(),
+                    source_kind: Some(SkillSourceKind::Home),
+                    path: None,
+                    eligible: false,
+                    block_reason: Some(SkillDeleteBlockReason::Symlink),
+                },
+            ],
+            guard_token: None,
+        };
+        assert!(delete_review_sentence("notes", Some(&blocked)).contains("cannot be moved"));
+        assert!(delete_plan_lines(&blocked)[0].contains("Linked skill folders"));
+        let rows = trash_rows(&[
+            SkillTrashEntry {
+                trash_id: "t1".to_owned(),
+                skill_id: "h1".to_owned(),
+                name: "older".to_owned(),
+                source_kind: SkillSourceKind::Home,
+                source_label: "Claude home".to_owned(),
+                original_path: "/h/.claude/skills/older".to_owned(),
+                deleted_at: 10,
+            },
+            SkillTrashEntry {
+                trash_id: "t2".to_owned(),
+                skill_id: "r1".to_owned(),
+                name: "newer".to_owned(),
+                source_kind: SkillSourceKind::Repo,
+                source_label: "Repo".to_owned(),
+                original_path: "/ws/.agents/skills/newer".to_owned(),
+                deleted_at: 20,
+            },
+        ]);
+        assert_eq!(rows[0].trash_id, "t2");
+        assert_eq!(rows[0].kind_label, Some("Workspace"));
+        assert!(purge_review_sentence("newer", 1, false).contains("Permanently delete newer"));
+        assert_eq!(
+            purge_result_sentence(1, 0),
+            Ok("Permanently deleted 1 trashed skill.".to_owned())
+        );
     }
 }

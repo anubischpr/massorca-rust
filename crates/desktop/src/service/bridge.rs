@@ -217,6 +217,46 @@ pub(crate) enum Command {
         request: u64,
         call: skills::PlacementCall,
     },
+    /// `skills.delete_preview` on this computer (`host: None`) or a paired host.
+    SkillDeletePreview {
+        host: Option<String>,
+        skill_ids: Vec<String>,
+        reply: oneshot::Sender<
+            Result<massorca_protocol::methods::skill_delete::SkillsDeletePreviewResult, Refusal>,
+        >,
+    },
+    /// `skills.delete` on this computer (`host: None`) or a paired host.
+    SkillDelete {
+        host: Option<String>,
+        skill_ids: Vec<String>,
+        guard_token: String,
+        reply: oneshot::Sender<
+            Result<massorca_protocol::methods::skill_delete::SkillsDeleteResult, Refusal>,
+        >,
+    },
+    /// `skills.trash.list` on this computer (`host: None`) or a paired host.
+    SkillTrashList {
+        host: Option<String>,
+        reply: oneshot::Sender<
+            Result<Option<Vec<massorca_protocol::methods::skill_delete::SkillTrashEntry>>, Refusal>,
+        >,
+    },
+    /// `skills.trash.restore` on this computer (`host: None`) or a paired host.
+    SkillTrashRestore {
+        host: Option<String>,
+        trash_id: String,
+        reply: oneshot::Sender<
+            Result<massorca_protocol::methods::skill_delete::SkillsTrashRestoreResult, Refusal>,
+        >,
+    },
+    /// `skills.trash.purge` on this computer (`host: None`) or a paired host.
+    SkillTrashPurge {
+        host: Option<String>,
+        params: massorca_protocol::methods::skill_delete::SkillsTrashPurgeParams,
+        reply: oneshot::Sender<
+            Result<massorca_protocol::methods::skill_delete::SkillsTrashPurgeResult, Refusal>,
+        >,
+    },
     Secret(SecretCommand),
     /// A hosted-service call on this computer (`host: None`) or a paired host, answered on its oneshot.
     HostedServices {
@@ -1033,6 +1073,14 @@ impl Link {
                 );
                 None
             }
+            cmd @ (Command::SkillDeletePreview { host: Some(_), .. }
+            | Command::SkillDelete { host: Some(_), .. }
+            | Command::SkillTrashList { host: Some(_), .. }
+            | Command::SkillTrashRestore { host: Some(_), .. }
+            | Command::SkillTrashPurge { host: Some(_), .. }) => {
+                skills::spawn_host_delete(&self.live_hosts, cmd);
+                None
+            }
             other => Some(other),
         }
     }
@@ -1342,6 +1390,13 @@ impl Link {
                             Some(Command::SkillPlacement { request, call }) => {
                                 skills::spawn_placement(client, request, call, &self.updates);
                             }
+                            Some(
+                                cmd @ (Command::SkillDeletePreview { .. }
+                                | Command::SkillDelete { .. }
+                                | Command::SkillTrashList { .. }
+                                | Command::SkillTrashRestore { .. }
+                                | Command::SkillTrashPurge { .. }),
+                            ) => skills::spawn_local_delete(client, cmd),
                             Some(Command::Secret(command)) => {
                                 secrets::spawn_call(
                                     client,
@@ -1996,6 +2051,11 @@ fn refuse_while_down(command: Command) {
             let _ = reply.send(Err(refusal));
         }
         Command::Skills { .. } | Command::HostSkills { .. } | Command::SkillPlacement { .. } => {}
+        cmd @ (Command::SkillDeletePreview { .. }
+        | Command::SkillDelete { .. }
+        | Command::SkillTrashList { .. }
+        | Command::SkillTrashRestore { .. }
+        | Command::SkillTrashPurge { .. }) => skills::refuse_delete(cmd, refusal),
         Command::ListDevices { reply } => {
             let _ = reply.send(Err(refusal));
         }

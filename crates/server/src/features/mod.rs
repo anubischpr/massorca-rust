@@ -36,6 +36,7 @@ mod secrets;
 pub(crate) mod self_update;
 mod service;
 mod skill_bundled;
+mod skill_delete;
 mod skill_placement;
 pub(crate) mod skills;
 mod teams;
@@ -111,6 +112,7 @@ const FEATURES: &[(Register, Descriptors)] = &[
     (extension_points::register, no_descriptors),
     (skills::register, skills::commands::descriptors),
     (skill_placement::register, no_descriptors),
+    (skill_delete::register, skill_delete::descriptors),
     (skill_bundled::register, no_descriptors),
     (
         hosted_services::register,

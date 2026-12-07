@@ -390,6 +390,11 @@ const HOST_WIDE: &[&str] = &[
     "skills.agents",
     "skills.bundled.install",
     "skills.bundled.refresh",
+    "skills.delete",
+    "skills.delete_preview",
+    "skills.trash.list",
+    "skills.trash.purge",
+    "skills.trash.restore",
     "team.rm",
 ];
 
