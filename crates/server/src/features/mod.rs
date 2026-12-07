@@ -16,6 +16,7 @@ mod devices;
 mod events;
 mod extension_points;
 pub(crate) mod extension_process;
+pub(crate) mod extension_runtime;
 mod extensions;
 mod files;
 pub(crate) mod first_prompt_rename;

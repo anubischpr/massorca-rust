@@ -18,6 +18,7 @@ mod console_window;
 pub mod credentials;
 pub mod electron_import;
 pub mod event;
+pub mod extensions;
 pub mod fast_mode;
 mod folder_trust;
 pub mod history;
@@ -55,6 +56,10 @@ pub mod vendor_endpoint;
 pub use account_credential::{Credential, CredentialAccessError, Secret};
 pub use catalog::{Catalog, CatalogEntry, OWNER_CORE, OWNER_USER, built_ins};
 pub use event::{DoneOutcome, EventTarget};
+pub use extensions::{
+    AgentLaunchExtensions, ExtensionHookEvent, ExtensionInstruction, ExtensionMcpServer,
+    ExtensionOutputStyle, ExtensionRuntime, ExtensionSubagent, HookContext,
+};
 pub use folder_trust::TRUST_VENDOR_HOMES_SETTING;
 pub use kind::KindDecl;
 pub use kind_settings::{KindSettingsStore, RunEnv, SettingsVault, StandingSettings};
