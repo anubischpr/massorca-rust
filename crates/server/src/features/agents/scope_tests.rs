@@ -262,6 +262,7 @@ fn pick_of(parent: &str) -> AgentDelegateParams {
         model: None,
         effort: None,
         fast: None,
+        auto: false,
     }
 }
 

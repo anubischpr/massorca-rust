@@ -540,6 +540,7 @@ mod tests {
             model: None,
             effort: None,
             fast: None,
+            auto: false,
         };
         assert_not_enabled(
             agents.delegate(params, SecretGrant::Provide),

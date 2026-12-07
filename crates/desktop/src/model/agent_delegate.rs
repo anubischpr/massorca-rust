@@ -5,11 +5,17 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
-    AgentDelegateParams, AgentSession, WritingChild as WireWritingChild,
+    AgentDelegateParams, AgentSession, AutoRouteDecision, WritingChild as WireWritingChild,
 };
 
 use super::agent_kinds::KindChoice;
+use crate::service::Refusal;
+
+/// Helper note shown while automatic quota routing is enabled on the delegate form.
+pub const AUTO_ROUTE_HELPER: &str =
+    "Routes by remaining usage quota headroom (< 90%); stale/absent usage counts as 60%.";
 
 /// Why the form does not send: its prompt is blank.
 pub const PROMPT_REQUIRED: &str = "Write what the child should do first.";
@@ -77,6 +83,21 @@ pub struct DelegateDraft {
     pub read_only: bool,
     /// The person picked the current worktree for the writing child (the card's manual pick).
     pub same_workspace: bool,
+    /// Pick the child's agent kind automatically from cached `usage/1` quota headroom (`auto-route/1`).
+    pub auto: bool,
+}
+
+/// User-facing summary of an automatic quota routing decision returned by `agent.delegate`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoRouteSummary {
+    /// Display name of the chosen agent kind (or its kind id when not in the form's choices).
+    pub chosen_agent: String,
+    /// Formatted quota utilization and window (e.g. `"25.0% utilized (5h)"` or `"60.0% utilized"`).
+    pub quota_label: String,
+    /// Whether a stale or absent usage reading fell back to 60%.
+    pub stale_fallback: bool,
+    /// Server reason and tie-break explanation.
+    pub reason: String,
 }
 
 /// The call one submit sends, carrying that submit's `request_id`. The prompt is trimmed, and a blank name or
@@ -89,8 +110,13 @@ pub fn delegate_params(
     if prompt.is_empty() {
         return Err(PROMPT_REQUIRED);
     }
-    let Some(kind) = &draft.kind else {
-        return Err(NO_KIND);
+    let (kind, auto) = if draft.auto {
+        (None, true)
+    } else {
+        let Some(kind) = &draft.kind else {
+            return Err(NO_KIND);
+        };
+        (Some(kind.clone()), false)
     };
     // The pick only applies to a writing child, and the service refuses it together with a workspace name, so a pick
     // sends no name of its own, as a read-only child does not.
@@ -98,7 +124,7 @@ pub fn delegate_params(
     Ok(AgentDelegateParams {
         parent: draft.parent.clone(),
         prompt: prompt.to_owned(),
-        kind: Some(kind.clone()),
+        kind,
         name: optional(&draft.name).filter(|_| !draft.read_only && !same_workspace),
         title: optional(&draft.title),
         read_only: draft.read_only,
@@ -109,7 +135,58 @@ pub fn delegate_params(
         model: None,
         effort: None,
         fast: None,
+        auto,
     })
+}
+
+/// Summarizes an `AutoRouteDecision` for the delegation confirmation dialog.
+pub fn auto_route_summary(decision: &AutoRouteDecision, kinds: &[KindChoice]) -> AutoRouteSummary {
+    let chosen_agent = kinds
+        .iter()
+        .find(|choice| choice.id == decision.chosen_kind)
+        .map(|choice| choice.name.clone())
+        .unwrap_or_else(|| decision.chosen_kind.clone());
+    let quota_label = match decision
+        .window
+        .as_deref()
+        .map(str::trim)
+        .filter(|window| !window.is_empty())
+    {
+        Some(window) => format!("{:.1}% utilized ({window})", decision.utilization_pct),
+        None => format!("{:.1}% utilized", decision.utilization_pct),
+    };
+    let reason = match decision
+        .tie_break_used
+        .as_deref()
+        .map(str::trim)
+        .filter(|rule| !rule.is_empty())
+    {
+        Some(rule) if !decision.reason.contains(rule) => {
+            format!("{}; tie broken by {rule}", decision.reason)
+        }
+        _ => decision.reason.clone(),
+    };
+    AutoRouteSummary {
+        chosen_agent,
+        quota_label,
+        stale_fallback: decision.stale_fallback,
+        reason,
+    }
+}
+
+/// Formats an `agent.delegate` refusal for the form's error line, explaining `agent.no_eligible_agent` clearly.
+pub fn delegate_refusal(refusal: &Refusal) -> String {
+    if refusal.code() == Some(codes::AGENT_NO_ELIGIBLE_AGENT) {
+        let detail = refusal.sentence();
+        let trimmed = detail.trim_end_matches('.');
+        if trimmed.is_empty() {
+            return "No eligible agent is below the 90% usage quota cutoff. Turn off Automatic (by usage quota) to pick an agent manually.".to_owned();
+        }
+        return format!(
+            "{trimmed}. Turn off Automatic (by usage quota) to pick an agent manually."
+        );
+    }
+    refusal.message()
 }
 
 /// A fresh id for one submit, unique within this process and across its restarts.
@@ -230,6 +307,7 @@ mod tests {
             title: String::new(),
             read_only: false,
             same_workspace: false,
+            auto: false,
         }
     }
 
@@ -524,6 +602,96 @@ mod tests {
         assert_eq!(
             form_notice(&unavailable, false, true),
             placement_notice(&unavailable, false)
+        );
+    }
+
+    #[test]
+    fn auto_draft_sends_auto_true_and_omits_kind_even_when_kind_is_set() {
+        let auto_with_kind = DelegateDraft {
+            auto: true,
+            ..draft()
+        };
+        let params = delegate_params(&auto_with_kind, "r1").expect("auto sends");
+        assert!(params.auto);
+        assert_eq!(params.kind, None);
+
+        let auto_without_kind = DelegateDraft {
+            auto: true,
+            kind: None,
+            ..draft()
+        };
+        let params = delegate_params(&auto_without_kind, "r2").expect("auto needs no kind");
+        assert!(params.auto);
+        assert_eq!(params.kind, None);
+    }
+
+    #[test]
+    fn auto_route_summary_formats_window_fallback_and_tie_break() {
+        let kinds = [
+            KindChoice {
+                id: "claude".to_owned(),
+                name: "Claude".to_owned(),
+                unavailable: None,
+            },
+            choice("codex"),
+        ];
+        let live = AutoRouteDecision {
+            chosen_kind: "claude".to_owned(),
+            utilization_pct: 22.5,
+            window: Some("5h".to_owned()),
+            stale_fallback: false,
+            tie_break_used: None,
+            reason: "22.5% 5h utilized".to_owned(),
+            candidates: Vec::new(),
+        };
+        assert_eq!(
+            auto_route_summary(&live, &kinds),
+            AutoRouteSummary {
+                chosen_agent: "Claude".to_owned(),
+                quota_label: "22.5% utilized (5h)".to_owned(),
+                stale_fallback: false,
+                reason: "22.5% 5h utilized".to_owned(),
+            }
+        );
+
+        let fallback = AutoRouteDecision {
+            chosen_kind: "gemini".to_owned(),
+            utilization_pct: 60.0,
+            window: None,
+            stale_fallback: true,
+            tie_break_used: Some("default_kind".to_owned()),
+            reason: "cached usage reading is stale".to_owned(),
+            candidates: Vec::new(),
+        };
+        assert_eq!(
+            auto_route_summary(&fallback, &kinds),
+            AutoRouteSummary {
+                chosen_agent: "gemini".to_owned(),
+                quota_label: "60.0% utilized".to_owned(),
+                stale_fallback: true,
+                reason: "cached usage reading is stale; tie broken by default_kind".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn delegate_refusal_explains_no_eligible_agent_and_preserves_other_errors() {
+        let no_agent = Refusal::Failed {
+            code: codes::AGENT_NO_ELIGIBLE_AGENT.to_owned(),
+            message: "every eligible agent kind is at or above 90% quota utilization".to_owned(),
+        };
+        assert_eq!(
+            delegate_refusal(&no_agent),
+            "Every eligible agent kind is at or above 90% quota utilization. Turn off Automatic (by usage quota) to pick an agent manually."
+        );
+
+        let other = Refusal::Failed {
+            code: codes::AGENT_DELEGATE_NEEDS_GIT.to_owned(),
+            message: "The parent workspace has no branch to start from.".to_owned(),
+        };
+        assert_eq!(
+            delegate_refusal(&other),
+            "The parent workspace has no branch to start from."
         );
     }
 }

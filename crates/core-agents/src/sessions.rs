@@ -78,7 +78,7 @@ use fork::ForkFrom;
 
 pub use delegation::{
     DELEGATION_DEPTH_DEFAULT, DELEGATION_DEPTH_MAX, DELEGATION_DEPTH_MIN, DELEGATION_DEPTH_SETTING,
-    MergeResult, RepoOps,
+    DelegableKind, DelegationPool, MergeResult, RepoOps,
 };
 
 /// How often the terminals of live runs are checked for an exit (0052).

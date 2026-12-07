@@ -314,6 +314,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "kind": { "type": "string" },
                     "name": { "type": "string" },
                     "read_only": { "type": "boolean" },
+                    "auto": { "type": "boolean" },
                     "request_id": { "type": "string" },
                     "permission_mode": { "type": "string" }
                 }

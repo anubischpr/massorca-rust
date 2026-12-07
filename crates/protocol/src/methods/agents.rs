@@ -887,17 +887,55 @@ pub struct AgentDelegateParams {
     /// means off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast: Option<bool>,
+    /// Pick the child's kind automatically from cached `usage/1` quota headroom (`auto-route/1`, decision 0247).
+    /// Cannot be combined with `kind`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto: bool,
+}
+
+/// One candidate evaluated during automatic usage-based routing (`auto-route/1`, decision 0247).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoRouteCandidate {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
+    pub utilization_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    pub stale_fallback: bool,
+    pub eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Structured decision metadata returned when `agent.delegate` or `team.delegate` runs with `auto: true`
+/// (`auto-route/1`, decision 0247).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoRouteDecision {
+    pub chosen_kind: String,
+    pub utilization_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    pub stale_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tie_break_used: Option<String>,
+    pub reason: String,
+    #[serde(default)]
+    pub candidates: Vec<AutoRouteCandidate>,
 }
 
 /// Result of `agent.delegate`: the child's record, with its fields at the top level, and an optional note. A reader that
 /// expects an [`AgentSession`] reads it unchanged; `note` was added for the result to say that the parent's uncommitted
 /// changes were not carried over (0055).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentDelegated {
     #[serde(flatten)]
     pub session: AgentSession,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Automatic routing decision metadata when `auto: true` was used (`auto-route/1`, decision 0247).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<AutoRouteDecision>,
 }
 
 /// Result of `agent.tree`.
