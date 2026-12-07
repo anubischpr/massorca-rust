@@ -1,0 +1,97 @@
+{
+  "id": "expo.expo",
+  "name": "Expo",
+  "version": "0.1.0",
+  "publisher": "expo",
+  "description": "Plain-vanilla Expo, React Native, and EAS workflow guidance with optional Expo MCP server integration.",
+  "api": "1.0",
+  "requires": {
+    "massorca": ">=0.1.0"
+  },
+  "surfaces": ["desktop"],
+  "modes": ["workspaces"],
+  "readme": "README.md",
+  "permissions": [
+    {
+      "kind": "process",
+      "scope": {
+        "programs": ["npx"]
+      },
+      "reason": "Launches the Expo MCP server through npx when MCP integration is enabled."
+    }
+  ],
+  "contributes": {
+    "instructions": [
+      {
+        "id": "expo-workflow",
+        "title": "Expo & React Native workflow",
+        "path": "instructions/expo-workflow.md"
+      }
+    ],
+    "skills": [
+      {
+        "id": "expo-dev",
+        "title": "Expo Development",
+        "path": "skills/expo-dev"
+      }
+    ],
+    "mcpServers": [
+      {
+        "id": "expo-mcp",
+        "command": ["npx", "-y", "expo-mcp"]
+      }
+    ],
+    "settings": [
+      {
+        "key": "mcp_enabled",
+        "title": "Enable Expo MCP server",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Expose the Expo MCP server (npx -y expo-mcp) to workspace agents."
+      },
+      {
+        "key": "instructions_enabled",
+        "title": "Enable Expo workflow instructions",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Include plain-vanilla Expo and React Native guidance in agent instructions."
+      },
+      {
+        "key": "skills_enabled",
+        "title": "Enable Expo skills",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Register the expo-dev skill for Expo CLI and EAS workflows."
+      },
+      {
+        "key": "eas_enabled",
+        "title": "Enable EAS workflow guidance",
+        "type": "boolean",
+        "section": "basic",
+        "default": false,
+        "help": "Opt in to Expo Application Services (EAS Build, Update, and Submit) commands."
+      },
+      {
+        "key": "default_platform",
+        "title": "Default target platform",
+        "type": "enum",
+        "section": "basic",
+        "choices": ["all", "ios", "android", "web"],
+        "default": "all",
+        "help": "Default target platform when starting dev servers or builds."
+      }
+    ]
+  },
+  "listing": {
+    "logo": "media/icon.svg",
+    "category": "extensions",
+    "developer": {
+      "name": "Expo",
+      "url": "https://expo.dev"
+    },
+    "website": "https://github.com/expo/expo"
+  }
+}
