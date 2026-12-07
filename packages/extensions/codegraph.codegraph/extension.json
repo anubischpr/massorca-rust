@@ -1,0 +1,88 @@
+{
+  "id": "codegraph.codegraph",
+  "name": "CodeGraph",
+  "version": "0.1.0",
+  "publisher": "codegraph",
+  "description": "Local AST and call-graph code intelligence, symbol search, and impact analysis via CodeGraph.",
+  "api": "1.0",
+  "requires": {
+    "massorca": ">=0.1.0"
+  },
+  "surfaces": ["desktop"],
+  "modes": ["workspaces"],
+  "readme": "README.md",
+  "permissions": [
+    {
+      "kind": "process",
+      "scope": {
+        "programs": ["codegraph"]
+      },
+      "reason": "Runs the local codegraph MCP server for AST and call-graph queries."
+    }
+  ],
+  "contributes": {
+    "instructions": [
+      {
+        "id": "codegraph-impact",
+        "title": "CodeGraph AST and Impact Analysis",
+        "path": "instructions/codegraph-impact.md"
+      }
+    ],
+    "skills": [
+      {
+        "id": "codegraph-explore",
+        "title": "CodeGraph Explore",
+        "path": "skills/codegraph-explore"
+      }
+    ],
+    "mcpServers": [
+      {
+        "id": "codegraph-mcp",
+        "command": ["codegraph", "serve", "--mcp"]
+      }
+    ],
+    "settings": [
+      {
+        "key": "mcp_enabled",
+        "title": "Enable CodeGraph MCP Server",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Expose CodeGraph MCP tools for symbol search, call graphs, and impact analysis during agent runs."
+      },
+      {
+        "key": "instructions_enabled",
+        "title": "Enable CodeGraph Instructions",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Inject CodeGraph impact-analysis guidance into agent sessions."
+      },
+      {
+        "key": "skills_enabled",
+        "title": "Enable CodeGraph Skills",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Expose the codegraph-explore skill for graph-first repository navigation."
+      },
+      {
+        "key": "auto_index_enabled",
+        "title": "Auto-Index Workspaces",
+        "type": "boolean",
+        "section": "basic",
+        "default": false,
+        "help": "Allow CodeGraph tools to index workspace repositories automatically when needed."
+      }
+    ]
+  },
+  "listing": {
+    "logo": "media/icon.svg",
+    "category": "extensions",
+    "developer": {
+      "name": "CodeGraph",
+      "url": "https://github.com/colbymchenry/codegraph"
+    },
+    "website": "https://github.com/colbymchenry/codegraph"
+  }
+}
