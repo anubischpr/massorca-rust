@@ -100,6 +100,7 @@ fn the_chat_start_carries_the_agent_start_fields_at_the_top_level() {
             model: None,
             fast: None,
             effort: None,
+            trust_vendor_home: None,
         },
     };
     assert_wire(

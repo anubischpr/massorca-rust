@@ -4,6 +4,7 @@ pub(super) mod commands;
 
 use std::collections::HashMap;
 
+use massorca_core_agents::TRUST_VENDOR_HOMES_SETTING;
 use massorca_core_store::{Store, StoreError};
 use massorca_core_terminal::TerminalTheme;
 use massorca_core_workspace::WorkspaceLayout;
@@ -80,6 +81,15 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             kind: SettingKind::Choice(&[LAYOUT_NESTED, LAYOUT_FLAT, LAYOUT_IN_PROJECT]),
             default: Value::String(LAYOUT_IN_PROJECT.to_owned()),
             description: "Where a new project's workspaces go: in a folder named after the project under the default root, directly in the default root, or in the project's own .worktrees folder."
+                .to_owned(),
+            aliases: Vec::new(),
+        })?,
+        registries.settings.register(SettingDecl {
+            owner: Owner::Core,
+            key: TRUST_VENDOR_HOMES_SETTING.to_owned(),
+            kind: SettingKind::Bool,
+            default: Value::Bool(true),
+            description: "Write folder trust into the user's real vendor home when a session starts without a MassOrca account."
                 .to_owned(),
             aliases: Vec::new(),
         })?,

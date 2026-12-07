@@ -18,8 +18,17 @@ fn the_usual_home_is_the_vendor_override_else_the_user_folder() {
         usual.for_kind("codex"),
         Some(Path::new("/home/me").join(".codex"))
     );
+    assert_eq!(
+        usual.for_kind("antigravity"),
+        Some(
+            Path::new("/home/me")
+                .join(".gemini")
+                .join("antigravity-cli")
+        )
+    );
     assert_eq!(usual.for_kind("gentle-shell"), None);
     assert_eq!(UsualHomes::default().for_kind("claude"), None);
+    assert_eq!(UsualHomes::default().for_kind("antigravity"), None);
 }
 
 #[test]
@@ -90,12 +99,18 @@ fn ids_split_into_kind_home_and_session_and_malformed_ones_are_refused() {
 }
 
 #[test]
-fn the_readers_are_claude_and_codex_and_only_they_have_history() {
+fn the_readers_are_claude_and_codex_and_supported_kinds_include_antigravity() {
     let kinds: Vec<&str> = history::readers()
         .iter()
         .map(|reader| reader.kind())
         .collect();
     assert_eq!(kinds, ["claude", "codex"]);
+    assert_eq!(
+        history::supported_kinds(),
+        ["claude", "codex", "antigravity"]
+    );
+    assert!(history::supports_kind("antigravity"));
+    assert!(!history::supports_kind("gentle-shell"));
     assert!(history::reader("gentle-shell").is_none());
 
     let root = tempfile::tempdir().unwrap();

@@ -3,6 +3,7 @@
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Row, params};
 
+use crate::agent_chat::SessionRunType;
 use crate::error::StoreError;
 use crate::store::Store;
 
@@ -246,19 +247,38 @@ impl Store {
     }
 
     /// Inserts a session with what it was started with (decision 0168), and the id of its chat run when it is one
-    /// (decision 0101), in one transaction.
+    /// (decision 0101), in one transaction. Leaves `starts_as_admin` at its fail-closed default (`false`).
     pub fn insert_agent_session_with_origin(
         &self,
         row: &AgentSessionRow,
         origin: &SessionOrigin,
         chat_run: Option<&str>,
     ) -> Result<(), StoreError> {
+        self.insert_agent_session_started(row, origin, chat_run, false)
+    }
+
+    /// Inserts a session with what it was started with (decision 0168), the id of its chat run when it is one
+    /// (decision 0101), and whether its creator held host-admin scope (`starts_as_admin`, decision 0054), in one
+    /// transaction.
+    pub fn insert_agent_session_started(
+        &self,
+        row: &AgentSessionRow,
+        origin: &SessionOrigin,
+        chat_run: Option<&str>,
+        starts_as_admin: bool,
+    ) -> Result<(), StoreError> {
         let connection = self.lock();
         let transaction = connection.unchecked_transaction()?;
         Self::insert_agent_session_in(&transaction, row)?;
         transaction.execute(
-            "UPDATE agent_sessions SET model = ?2, effort = ?3, forked_from = ?4 WHERE id = ?1",
-            params![row.id, origin.model, origin.effort, origin.forked_from],
+            "UPDATE agent_sessions SET model = ?2, effort = ?3, forked_from = ?4, starts_as_admin = ?5 WHERE id = ?1",
+            params![
+                row.id,
+                origin.model,
+                origin.effort,
+                origin.forked_from,
+                starts_as_admin
+            ],
         )?;
         if let Some(run_id) = chat_run {
             transaction.execute(
@@ -268,6 +288,60 @@ impl Store {
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Whether `id` was created by a host-admin caller (decision 0054); `None` when there is no such session.
+    pub fn agent_session_starts_as_admin(&self, id: &str) -> Result<Option<bool>, StoreError> {
+        self.query_optional(
+            "SELECT starts_as_admin FROM agent_sessions WHERE id = ?1",
+            [id],
+            |row| Ok(row.get::<_, i64>(0)? != 0),
+        )
+    }
+
+    /// Inserts an imported external conversation into `row.workspace_id` with its source history id
+    /// (`imported_from`, decision 0246) and run type (`chat` for copied transcripts, `terminal` for reference imports).
+    /// Conflicts on `(workspace_id, imported_from)` return `StoreError::Conflict`.
+    pub fn insert_imported_agent_session(
+        &self,
+        row: &AgentSessionRow,
+        imported_from: &str,
+        run_type: SessionRunType,
+        starts_as_admin: bool,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock();
+        let transaction = connection.unchecked_transaction()?;
+        Self::insert_agent_session_in(&transaction, row)?;
+        transaction.execute(
+            "UPDATE agent_sessions SET run_type = ?2, imported_from = ?3, starts_as_admin = ?4 WHERE id = ?1",
+            params![row.id, run_type.as_str(), imported_from, starts_as_admin],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The session already imported from `imported_from` into `workspace_id` (decision 0246), if any.
+    pub fn find_imported_agent_session(
+        &self,
+        workspace_id: &str,
+        imported_from: &str,
+    ) -> Result<Option<AgentSessionRow>, StoreError> {
+        self.query_optional(
+            &format!("{SELECT_SESSIONS} WHERE workspace_id = ?1 AND imported_from = ?2"),
+            params![workspace_id, imported_from],
+            session_from_row,
+        )
+    }
+
+    /// The source history id `id` was imported from (decision 0246), or `None` when it was not imported.
+    pub fn agent_session_imported_from(&self, id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .query_optional(
+                "SELECT imported_from FROM agent_sessions WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )?
+            .flatten())
     }
 
     /// Sets the model and effort a session records (decision 0168), so they name what its latest run used: a resume or a

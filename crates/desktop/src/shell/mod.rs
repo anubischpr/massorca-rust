@@ -15,6 +15,8 @@ mod diff_image_preview;
 mod diff_page;
 mod display_settings;
 mod git_install;
+mod history_import;
+mod history_import_views;
 mod home_start;
 mod host_remove;
 pub mod key_table;
@@ -132,6 +134,8 @@ mod diff_image_preview_tests;
 mod display_settings_tests;
 #[cfg(test)]
 mod git_install_tests;
+#[cfg(test)]
+mod history_import_tests;
 #[cfg(test)]
 mod home_start_tests;
 #[cfg(test)]
@@ -363,6 +367,8 @@ pub struct Shell {
     marketplace_review: Option<marketplace::InstallReview>,
     /// The Git install on screen, if any: the review of the Git package and what the person did with it (GIT-31).
     git_install: Option<git_install::GitInstall>,
+    /// The History Import modal on screen, if any (HIST-18 Part 3).
+    history_import: Option<history_import::HistoryImportDialog>,
     /// The Services section's reads of the picked host (SKL-35).
     marketplace_services: crate::model::marketplace::HostedServicesView,
     /// The connect dialog of a hosted service, if open.
@@ -816,6 +822,7 @@ impl Shell {
             marketplace_run_log: None,
             marketplace_review: None,
             git_install: None,
+            history_import: None,
             marketplace_services: crate::model::marketplace::HostedServicesView::default(),
             marketplace_service_dialog: None,
             marketplace_service_error: None,
@@ -914,6 +921,19 @@ impl Shell {
             self.palette_restore = window.focused(cx);
         }
         self.model.open_palette(mode);
+        if mode == PaletteMode::Commands {
+            let state = self.store.read(cx).state();
+            if self.service.is_none()
+                || !state.connection.is_connected()
+                || !state.history_offered
+                || !state.history_import_offered
+            {
+                self.model.disable_command_in_palette(
+                    Command::ImportHistory,
+                    "Requires a connected service with history import",
+                );
+            }
+        }
         let placeholder = match mode {
             PaletteMode::Commands => "Search workspaces, tabs and commands",
             PaletteMode::GoToFile => "Search files",
@@ -955,6 +975,9 @@ impl Shell {
         self.dismiss_palette(window, cx);
         match action {
             PaletteAction::Command(Command::ToggleTheme) => self.toggle_app_theme(cx),
+            PaletteAction::Command(Command::ImportHistory) => {
+                self.open_history_import_for_current_workspace(cx);
+            }
             PaletteAction::OpenSession(id) => self.open_session(&id, cx),
             other => self.model.run_palette_action(&other),
         }
@@ -1057,6 +1080,10 @@ impl Render for Shell {
         self.sync_pairing_field(window, cx);
         self.sync_source_control(window, cx);
         let connected = self.store.read(cx).state().connection.is_connected();
+        let history_import_offered = {
+            let state = self.store.read(cx).state();
+            state.history_offered && state.history_import_offered
+        };
         // The start page's composer is created before the frames below borrow the Shell's fields.
         self.project_icon = self
             .project_icon
@@ -1079,6 +1106,7 @@ impl Render for Shell {
             let mode = self.start_mode(&page.id, cx);
             start_page::StartFrame {
                 profile_unsafe: self.profile_unsafe,
+                history_import_offered,
                 page,
                 composer,
                 shell: shell.clone(),
@@ -1413,6 +1441,7 @@ impl Render for Shell {
         });
         let marketplace_dialog = marketplace::dialog(self, &shell, cx);
         let git_install_dialog = git_install::dialog(self, &shell, cx);
+        let history_import_dialog = history_import_views::dialog(self, &shell, cx);
         let bring_back_dialog = bring_back::dialog(self, &shell, cx);
         let delegate_dialog = delegate::dialog(self, &shell, cx);
         let close_dialog = close_confirm::dialog(self, &shell, cx);
@@ -1527,6 +1556,7 @@ impl Render for Shell {
             .when_some(vault_remove, |el, dialog| el.child(dialog))
             .when_some(marketplace_dialog, |el, dialog| el.child(dialog))
             .when_some(git_install_dialog, |el, dialog| el.child(dialog))
+            .when_some(history_import_dialog, |el, dialog| el.child(dialog))
             .when_some(bring_back_dialog, |el, dialog| el.child(dialog))
             .when_some(delegate_dialog, |el, dialog| el.child(dialog))
             .when_some(stop_terminal, |el, dialog| el.child(dialog))

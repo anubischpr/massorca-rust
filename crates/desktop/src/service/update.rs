@@ -111,6 +111,10 @@ pub enum StoreUpdate {
     GitProjectBranchesOffered(bool),
     /// Whether the service turns a folder project into a git project (`project-init-git/1`), read on each connect.
     ProjectInitGitOffered(bool),
+    /// Whether the service offers `history.list` and `history.show` (`history/1`), read on each connect.
+    HistoryOffered(bool),
+    /// Whether the service offers `history.import` (`history-import/1`), read on each connect.
+    HistoryImportOffered(bool),
     /// Whether the service reports usage (`usage/1`), read on each connect.
     UsageOffered(bool),
     /// The usage readings the service holds for this computer, read again after a change; replaces what was held.
@@ -406,6 +410,10 @@ pub struct StoreState {
     /// Whether the service turns a folder project into a git project (`project-init-git/1`), so the No Git warning
     /// offers Initialize Git.
     pub project_init_git: bool,
+    /// Whether the service offers `history/1` (`history.list`, `history.show`).
+    pub history_offered: bool,
+    /// Whether the service offers `history-import/1` (`history.import`).
+    pub history_import_offered: bool,
     /// Whether the service reports usage (`usage/1`); without it the rail says that it needs a newer MassOrca.
     pub usage_offered: bool,
     /// The usage this computer's service last reported; `None` until the first read.
@@ -492,6 +500,8 @@ impl Default for StoreState {
             workspace_in_place: false,
             git_project_branches: false,
             project_init_git: false,
+            history_offered: false,
+            history_import_offered: false,
             usage_offered: false,
             usage: None,
             tools: None,
@@ -649,6 +659,8 @@ impl StoreState {
             StoreUpdate::WorkspaceInPlaceOffered(offered) => self.workspace_in_place = offered,
             StoreUpdate::GitProjectBranchesOffered(offered) => self.git_project_branches = offered,
             StoreUpdate::ProjectInitGitOffered(offered) => self.project_init_git = offered,
+            StoreUpdate::HistoryOffered(offered) => self.history_offered = offered,
+            StoreUpdate::HistoryImportOffered(offered) => self.history_import_offered = offered,
             StoreUpdate::UsageOffered(offered) => self.usage_offered = offered,
             StoreUpdate::UsageResync(list) => self.usage = Some(list),
             StoreUpdate::UsageRefreshed(list) => {
@@ -1357,6 +1369,7 @@ pub(crate) mod fixtures {
             model: None,
             effort: None,
             fast: None,
+            trust_vendor_home: None,
         }
     }
 

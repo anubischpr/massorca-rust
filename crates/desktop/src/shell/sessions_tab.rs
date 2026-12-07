@@ -5,6 +5,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, SharedString, WeakEntity, div, px};
 use massorca_ui::components::agent_icon::{AgentIcon, AgentIconSize};
 use massorca_ui::components::agent_status::{AgentStatus, AgentStatusSize};
+use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::empty_state::EmptyState;
 use massorca_ui::components::row_tooltip::RowTooltip;
 use massorca_ui::components::scroll_area::ScrollArea;
@@ -12,7 +13,7 @@ use massorca_ui::tokens::{
     DURATION_TOOLTIP_DELAY, SIZE_ICON_SM, SPACE_1, SPACE_2, TYPE_BODY, TYPE_BODY_SM, TYPE_CAPTION,
     TYPE_OVERLINE,
 };
-use massorca_ui::{ActiveTheme, TextStyled};
+use massorca_ui::{ActiveTheme, IconName, TextStyled};
 
 use super::Shell;
 use super::rail::agent_kind;
@@ -29,22 +30,60 @@ const CHILD_STEP: f32 = SIZE_ICON_SM + SPACE_2;
 
 /// The Sessions tab's body: the project's sessions in their groups, or a note when it has none.
 pub(super) fn sessions_tab(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) -> AnyElement {
+    let import_workspace = {
+        let state = shell.store.read(cx).state();
+        (state.connection.is_connected() && state.history_offered && state.history_import_offered)
+            .then(|| shell.model.current_workspace().map(str::to_owned))
+            .flatten()
+    };
     let sections = project_sessions(shell)
         .map(|top| sessions_tab_sections(&top))
         .unwrap_or_default();
     if sections.is_empty() {
-        return EmptyState::new("project-sessions-empty", "Sessions")
-            .explanation("No sessions yet.")
-            .into_any_element();
+        let mut empty =
+            EmptyState::new("project-sessions-empty", "Sessions").explanation("No sessions yet.");
+        if let Some(workspace) = import_workspace {
+            empty = empty.action(import_history_button(workspace, handle));
+        }
+        return empty.into_any_element();
     }
     let body = sections
         .iter()
         .fold(div().flex().flex_col(), |column, section| {
             column.child(section_element(section, handle, cx))
         });
-    ScrollArea::new("sessions-scroll")
-        .child(body)
+    let scroll = ScrollArea::new("sessions-scroll").child(body);
+    let Some(workspace) = import_workspace else {
+        return scroll.into_any_element();
+    };
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .px(px(SPACE_2))
+                .pt(px(SPACE_2))
+                .child(import_history_button(workspace, handle)),
+        )
+        .child(div().flex_1().min_h_0().child(scroll))
         .into_any_element()
+}
+
+fn import_history_button(workspace: String, handle: &WeakEntity<Shell>) -> Button {
+    let handle = handle.clone();
+    Button::new("sessions-import-history", "Import history…")
+        .variant(ButtonVariant::Secondary)
+        .size(ButtonSize::Compact)
+        .leading_icon(IconName::History)
+        .on_click(move |_, cx| {
+            let _ = handle.update(cx, |shell, cx| {
+                shell.open_history_import(workspace.clone(), cx);
+            });
+        })
 }
 
 /// The top sessions of the selected workspace's project across its hosts, each with its children below it. They come

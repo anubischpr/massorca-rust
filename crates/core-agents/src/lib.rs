@@ -55,6 +55,7 @@ pub mod vendor_endpoint;
 pub use account_credential::{Credential, CredentialAccessError, Secret};
 pub use catalog::{Catalog, CatalogEntry, OWNER_CORE, OWNER_USER, built_ins};
 pub use event::{DoneOutcome, EventTarget};
+pub use folder_trust::TRUST_VENDOR_HOMES_SETTING;
 pub use kind::KindDecl;
 pub use kind_settings::{KindSettingsStore, RunEnv, SettingsVault, StandingSettings};
 pub use packages::{BuiltInPackages, KindPackages, PackageKind, PackageState, used_kinds};

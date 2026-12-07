@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::fast_mode;
 use massorca_core_store::{
-    AgentSessionRow, RunExit, RunExitReason, RunMode, SessionDetails, SessionOrigin, Store,
-    StoreError, StoredActivity, new_id, now_ms,
+    AgentSessionRow, RunExit, RunExitReason, RunMode, SessionDetails, SessionOrigin,
+    SessionRunType, Store, StoreError, StoredActivity, new_id, now_ms,
 };
 use massorca_core_terminal::pty::PtySize;
 use massorca_core_terminal::{
@@ -27,10 +27,12 @@ use massorca_core_workspace::{DomainError, Workspaces};
 use massorca_protocol::methods::agents::{
     AccountsChanged, Activity, ActivityState, AgentHookParams, AgentKinds, AgentModeSet,
     AgentOptionsSet, AgentSession, AgentSetOptionsParams, AgentStartParams, Execution,
-    MAX_HOOK_PAYLOAD_BYTES, MAX_PREVIEW_CHARS, ModeApplied, ModeSource, OptionApplied,
-    OptionsApplied, PromptReceipt, ReceiptKind, ResumeState, SessionFast, SessionMeta,
+    MAX_HOOK_PAYLOAD_BYTES, MAX_PREVIEW_CHARS, MAX_TITLE_CHARS, ModeApplied, ModeSource,
+    OptionApplied, OptionsApplied, PromptReceipt, ReceiptKind, ResumeState, SessionFast,
+    SessionMeta,
 };
 use massorca_protocol::methods::chat::RunType;
+use massorca_protocol::methods::history::HistoryImportResult;
 use massorca_protocol::methods::terminals::{
     DEFAULT_COLS, DEFAULT_ROWS, ExitReason, TerminalExit, TerminalState,
 };
@@ -40,6 +42,8 @@ use serde_json::{Value, json};
 
 use crate::attachments::{self, Attachment};
 use crate::catalog::Catalog;
+use crate::chat::journal::{JournalState, JournalWriter};
+use crate::history::ImportedConversation;
 use crate::instructions::{self, DELEGATION_INSTRUCTIONS};
 use crate::kind::{KindDecl, PasteMode, PromptMode, StatusMechanism};
 use crate::kind_settings::StandingSettings;
@@ -753,6 +757,24 @@ impl Agents {
         Ok(root)
     }
 
+    /// Whether `agents.trust_vendor_homes` is on (default `true`, decision 0248).
+    pub(crate) fn trust_vendor_homes_enabled(&self) -> bool {
+        let Ok(Some(text)) = self
+            .store()
+            .get_setting("core", crate::folder_trust::TRUST_VENDOR_HOMES_SETTING)
+        else {
+            return true;
+        };
+        serde_json::from_str::<bool>(&text).unwrap_or(true)
+    }
+
+    fn effective_trust_vendor_home(&self, requested: Option<bool>) -> bool {
+        if self.caller.is_some() {
+            return self.trust_vendor_homes_enabled() && requested.unwrap_or(true);
+        }
+        requested.unwrap_or_else(|| self.trust_vendor_homes_enabled())
+    }
+
     /// Starts a session, delegated from `parent` when one is given (0055); a child of a run holding secrets is marked
     /// as holding them too.
     pub(crate) fn start_session(
@@ -887,12 +909,16 @@ impl Agents {
             params.effort.as_deref(),
         )?;
         // Only at a session's start, under the homes gate: its exact folder is trusted in the account home's vendor
-        // store (decision 0099, amended 2026-11-28). A store that cannot take it only loses the trust, with a note.
-        let trust_note = crate::folder_trust::trust_folder(
+        // store, or in the real vendor home when allowed (decisions 0099, 0248). Failure never blocks starting.
+        let usual =
+            crate::folder_trust::usual_homes_from_env(self.inner.config.vendor_env.as_ref());
+        let trust_vendor = self.effective_trust_vendor_home(params.trust_vendor_home);
+        let trust_note = crate::folder_trust::trust_session_folder(
             &decl,
             access.home.as_deref(),
             Path::new(&workspace.path),
-            crate::sources::service_home().as_deref(),
+            usual.as_ref(),
+            trust_vendor,
         );
         let plan = launch::plan(&LaunchInput {
             decl: &decl,
@@ -1027,9 +1053,10 @@ impl Agents {
             Started::Terminal(_) => None,
             Started::Chat(chat_run) => Some(chat_run.run_id.as_str()),
         };
-        let inserted = self
-            .store()
-            .insert_agent_session_with_origin(&row, &origin, chat_run);
+        let starts_as_admin = matches!(grant, SecretGrant::Provide);
+        let inserted =
+            self.store()
+                .insert_agent_session_started(&row, &origin, chat_run, starts_as_admin);
         if let Err(error) = inserted {
             live.remove(&session_id);
             // Closed once the status lock is released: a close can wait for the terminal's kill grace.
@@ -2405,6 +2432,135 @@ impl Agents {
         Ok(session)
     }
 
+    /// Imports a local external conversation into `workspace_selector` as an exited chat session (decision 0246).
+    /// Idempotent per `(workspace_id, imported_from)`: re-importing returns the existing session without duplicating.
+    pub fn import_history(
+        &self,
+        imported: ImportedConversation,
+        workspace_selector: &str,
+        title_override: Option<&str>,
+        grant: SecretGrant,
+    ) -> Result<HistoryImportResult, AgentError> {
+        let title = match title_override {
+            Some(raw) => Some(validate_session_title(raw)?),
+            None => imported.title.as_deref().and_then(sanitize_imported_title),
+        };
+        let workspace = self.started_workspace(workspace_selector)?;
+        self.check_caller_scope(Some(&workspace))?;
+
+        let _gate = lock(&self.inner.start_gate);
+        if let Some(existing) = self
+            .store()
+            .find_imported_agent_session(&workspace.id, &imported.id)?
+        {
+            return Ok(HistoryImportResult {
+                session: self.view(existing)?,
+                already_imported: true,
+                imported_messages: 0,
+                complete: true,
+            });
+        }
+
+        let session_id = new_id();
+        let created_at = now_ms();
+        let exit_at = imported.updated_at_ms.unwrap_or(created_at);
+        let row = AgentSessionRow {
+            id: session_id.clone(),
+            kind: imported.kind.clone(),
+            workspace_id: workspace.id.clone(),
+            parent_id: None,
+            title,
+            read_only: false,
+            agent_ref: Some(imported.agent_ref.clone()),
+            terminal_id: None,
+            request_id: None,
+            created_at,
+            exit: Some(RunExit {
+                code: Some(0),
+                signal: None,
+                reason: RunExitReason::Exited,
+                at: exit_at,
+            }),
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+        };
+        let starts_as_admin = matches!(grant, SecretGrant::Provide);
+        let run_type = if imported.reference_only {
+            SessionRunType::Terminal
+        } else {
+            SessionRunType::Chat
+        };
+        match self.store().insert_imported_agent_session(
+            &row,
+            &imported.id,
+            run_type,
+            starts_as_admin,
+        ) {
+            Ok(()) => {}
+            Err(StoreError::Conflict { .. }) => {
+                if let Some(existing) = self
+                    .store()
+                    .find_imported_agent_session(&workspace.id, &imported.id)?
+                {
+                    return Ok(HistoryImportResult {
+                        session: self.view(existing)?,
+                        already_imported: true,
+                        imported_messages: 0,
+                        complete: true,
+                    });
+                }
+                return Err(AgentError::new(
+                    codes::INTERNAL,
+                    format!(
+                        "conflict importing conversation {} into {}",
+                        imported.id, workspace.id
+                    ),
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
+
+        let imported_messages = if imported.reference_only {
+            0
+        } else {
+            let journal_result = (|| -> Result<u64, AgentError> {
+                let mut state = JournalState::open(self.store(), &session_id)?;
+                let mut writer = JournalWriter::new(self.store(), &session_id, &mut state);
+                Ok(writer.record_imported_turns(&imported.turns)?)
+            })();
+            match journal_result {
+                Ok(count) => count,
+                Err(error) => {
+                    let _ = self.store().delete_agent_session(&session_id);
+                    return Err(error);
+                }
+            }
+        };
+
+        if imported.home != "default" && imported.home != "profile" {
+            let run_dir = paths::run_dir(self.profile_dir(), &session_id);
+            if std::fs::create_dir_all(&run_dir).is_ok() {
+                let _ = resume_state::record_run_account(&run_dir, Some(&imported.home));
+            }
+        }
+
+        let fresh = self.reload(&session_id)?;
+        let session = self.view(fresh)?;
+        self.notify(Change::Updated(Box::new(session.clone())));
+        Ok(HistoryImportResult {
+            session,
+            already_imported: false,
+            imported_messages,
+            complete: imported.complete,
+        })
+    }
+
     /// Releases an exited session (decision 0090): archives the newest output of its terminal, frees the terminal, clears
     /// its retain and keeps the record, marked released. A live run is refused with `agent.busy`. When the terminal's
     /// output cannot be read, the terminal is kept and the release fails with `agent.archive_failed`. A terminal the
@@ -3104,6 +3260,29 @@ fn keeps_one_writer(kind: WorkspaceKind) -> bool {
     }
 }
 
+fn validate_session_title(raw: &str) -> Result<String, AgentError> {
+    let title = raw.trim();
+    let count = title.chars().count();
+    if count == 0 || count > MAX_TITLE_CHARS || title.chars().any(char::is_control) {
+        return Err(AgentError::new(
+            codes::REQUEST_INVALID_PARAMS,
+            format!(
+                "a session title is 1 to {MAX_TITLE_CHARS} characters without control characters"
+            ),
+        ));
+    }
+    Ok(title.to_owned())
+}
+
+fn sanitize_imported_title(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_TITLE_CHARS).collect())
+}
+
 /// What a resume or a fork passes again of the model and the effort `origin` names (decision 0168): the ones the kind
 /// still takes, and a note for each one it no longer takes, which the run records. A model is kept when
 /// [`KindDecl::takes_model`] accepts it; an effort when the kind's effort flag accepts it for the kept model.
@@ -3520,6 +3699,25 @@ pub(crate) mod tests {
         packages: Arc<dyn KindPackages>,
         vendor_search: VendorSearch,
     ) -> (Agents, String, tempfile::TempDir) {
+        service_with_env(packages, vendor_search, None)
+    }
+
+    /// [`service`], with `vendor_env` injected for tests that verify real vendor home behaviour against a fake home.
+    pub(crate) fn service_with_vendor_env(
+        vendor_env: Option<crate::VendorEnv>,
+    ) -> (Agents, String, tempfile::TempDir) {
+        service_with_env(
+            Arc::new(crate::BuiltInPackages),
+            VendorSearch::fixed(SearchEnv::current()),
+            vendor_env,
+        )
+    }
+
+    fn service_with_env(
+        packages: Arc<dyn KindPackages>,
+        vendor_search: VendorSearch,
+        vendor_env: Option<crate::VendorEnv>,
+    ) -> (Agents, String, tempfile::TempDir) {
         let profile = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
         let project = ProjectRow {
@@ -3565,7 +3763,7 @@ pub(crate) mod tests {
             conversations_default: std::env::temp_dir().join("MassOrca").join("Conversations"),
             env_provider: None,
             kind_packages: packages,
-            vendor_env: None,
+            vendor_env,
             vendor_search,
             kind_settings: Some(crate::KindSettingsStore::in_memory()),
         });
@@ -3867,6 +4065,7 @@ pub(crate) mod tests {
             model: None,
             effort: None,
             fast: None,
+            trust_vendor_home: None,
         }
     }
 

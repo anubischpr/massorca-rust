@@ -121,3 +121,7 @@ variable:
 - A store that a running session of the same account writes may race this write; the check before the rename keeps
   the other write, and the write happens only when the folder is not trusted yet.
 - Trusting the folder lets the vendor CLI load that folder's own hooks, MCP servers and settings without a prompt.
+
+## Amendment 2026-12-06: real vendor homes may also be pre-trusted
+
+The owner selected T1 option B (decision 0248): when a session starts without a MassOrca account home (Claude, Codex, or Antigravity), MassOrca may now record the exact workspace folder in the vendor's real home under `agents.trust_vendor_homes` (default `true`, per-start override `--no-trust-vendor-home`), keeping a one-time `<vendor_file>.massorca.bak` copy before the first write to an existing file. See decision 0248 for the exact stores, limits, and backup rules.

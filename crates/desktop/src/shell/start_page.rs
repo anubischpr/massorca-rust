@@ -71,6 +71,8 @@ pub(super) struct StartFrame {
     pub mode: StartMode,
     /// The service refused because the data folder is not secured.
     pub profile_unsafe: bool,
+    /// Whether the service offers `history/1` and `history-import/1`.
+    pub history_import_offered: bool,
 }
 
 /// The banner a data folder that is not secured gets: the service refuses every call until the
@@ -638,6 +640,32 @@ fn open_terminal_button(frame: &StartFrame) -> impl IntoElement {
         .child(button)
 }
 
+/// "Import history…": opens the local conversation history import dialog for this workspace.
+fn import_history_button(frame: &StartFrame) -> impl IntoElement {
+    let (shell, workspace) = (frame.shell.clone(), frame.page.id.clone());
+    let button = Button::new("start-import-history", "Import history…")
+        .variant(ButtonVariant::Secondary)
+        .leading_icon(IconName::History);
+    let reason = if !frame.connected {
+        Some("Connect to MassOrca to import conversation history.")
+    } else if !frame.history_import_offered {
+        Some("This service does not offer conversation history import yet.")
+    } else {
+        None
+    };
+    let button = match reason {
+        Some(reason) => button.disabled(true).tooltip(reason),
+        None => button.on_click(move |_, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                shell.open_history_import(workspace.clone(), cx);
+            });
+        }),
+    };
+    div()
+        .debug_selector(|| "start-import-history".to_owned())
+        .child(button)
+}
+
 /// The actions the page will have. Removing the workspace uses the existing flow; the rest wait
 /// for the layer they need.
 fn actions(frame: &StartFrame) -> AnyElement {
@@ -649,6 +677,7 @@ fn actions(frame: &StartFrame) -> AnyElement {
         .flex_wrap()
         .gap(px(SPACE_2))
         .child(open_terminal_button(frame))
+        .child(import_history_button(frame))
         .child({
             let shell = shell.clone();
             Button::new("start-source-control", "Source control")

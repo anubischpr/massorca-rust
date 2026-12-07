@@ -1,4 +1,4 @@
-//! The history commands: `history.list` and `history.show`.
+//! The history commands: `history.list`, `history.show`, and `history.import`.
 
 use serde_json::{Value, json};
 
@@ -8,7 +8,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
     vec![
         command(
             "history.list",
-            "List the Claude Code and Codex conversations this host kept",
+            "List the Claude Code, Codex, and Antigravity conversations this host kept",
             "history.list",
             history_list_args(),
         ),
@@ -17,6 +17,12 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
             "Show one page of a local conversation's messages",
             "history.show",
             history_show_args(),
+        ),
+        command(
+            "history.import",
+            "Import a local Claude Code, Codex, or Antigravity conversation into a workspace",
+            "history.import",
+            history_import_args(),
         ),
     ]
 }
@@ -39,5 +45,18 @@ fn history_show_args() -> Value {
             "limit": { "type": "integer" }
         },
         "required": ["id"]
+    })
+}
+
+/// The conversation and workspace `history.import` takes.
+fn history_import_args() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "workspace": { "type": "string" },
+            "title": { "type": "string" }
+        },
+        "required": ["id", "workspace"]
     })
 }

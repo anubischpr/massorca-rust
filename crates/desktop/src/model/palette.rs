@@ -53,6 +53,8 @@ pub enum Command {
     Open(Page),
     /// Shows or hides a region.
     Toggle(Region),
+    /// Opens the local conversation history import dialog for the active workspace.
+    ImportHistory,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -176,6 +178,21 @@ impl PaletteModel {
         }
     }
 
+    /// Marks every item matching `command` disabled with `reason` and refreshes matches.
+    pub fn disable_command(&mut self, command: Command, reason: &str) {
+        let mut changed = false;
+        for item in &mut self.items {
+            if item.action == PaletteAction::Command(command) && item.disabled_reason.is_none() {
+                item.disabled_reason = Some(reason.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            let query = self.query.clone();
+            self.set_query(&query);
+        }
+    }
+
     fn first_enabled_from(&self, start: usize, step: isize) -> Option<usize> {
         let len = self.matches.len();
         (0..len)
@@ -284,8 +301,9 @@ fn push_session(items: &mut Vec<PaletteItem>, session: &SessionRow, location: &s
 }
 
 fn command_items() -> Vec<PaletteItem> {
-    let commands: [(&str, Option<&'static str>, Command); 9] = [
+    let commands: [(&str, Option<&'static str>, Command); 10] = [
         ("Toggle theme", None, Command::ToggleTheme),
+        ("Import local conversation", None, Command::ImportHistory),
         (
             "Open settings",
             Some("Mod+,"),
@@ -475,7 +493,7 @@ mod tests {
         let count = |group| items.iter().filter(|item| item.group == group).count();
         assert_eq!(count(PaletteGroup::Workspaces), 4);
         assert_eq!(count(PaletteGroup::Sessions), 6);
-        assert_eq!(count(PaletteGroup::Commands), 9);
+        assert_eq!(count(PaletteGroup::Commands), 10);
         assert_eq!(
             items.first().map(|item| item.group),
             Some(PaletteGroup::Workspaces)
