@@ -471,6 +471,10 @@ pub const EXTENSION_NEEDS_PERSON: &str = "extension.needs_person";
 pub const EXTENSION_UP_TO_DATE: &str = "extension.up_to_date";
 /// `extensions.rollback` found no version kept for the package: nothing changed.
 pub const EXTENSION_NO_PREVIOUS_VERSION: &str = "extension.no_previous_version";
+/// The package declares no setting with that key (`extensions.settings.set`).
+pub const EXTENSION_SETTING_UNKNOWN: &str = "extension.setting_unknown";
+/// The setting value does not match the declared setting schema (`extensions.settings.set`).
+pub const EXTENSION_SETTING_INVALID: &str = "extension.setting_invalid";
 /// No automation has the id or name given (`automation.*`, decision 0123).
 pub const AUTOMATION_NOT_FOUND: &str = "automation.not_found";
 /// An automation's cadence, time, weekday, cron expression or grace is refused, such as a cron that can never occur.

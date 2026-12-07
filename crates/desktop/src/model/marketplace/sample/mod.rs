@@ -124,6 +124,7 @@ impl MarketplaceSource for SampleMarketplaceSource {
             default_agent_available: false,
             rollback_offered: false,
             log_offered: false,
+            points: Default::default(),
         }
     }
 

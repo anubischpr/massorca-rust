@@ -63,7 +63,11 @@ pub(crate) fn require_offered_pub(
     require_offered(offered, capability, what)
 }
 
-fn require_offered(offered: bool, capability: &str, what: &str) -> Result<(), ClientError> {
+pub(crate) fn require_offered(
+    offered: bool,
+    capability: &str,
+    what: &str,
+) -> Result<(), ClientError> {
     if offered {
         Ok(())
     } else {

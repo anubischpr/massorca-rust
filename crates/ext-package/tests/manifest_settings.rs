@@ -109,3 +109,71 @@ fn settings_default_to_the_basic_section_and_accept_advanced() {
     assert_eq!(settings[1].section, SettingSection::Advanced);
     assert_eq!(settings[1].value_type, SettingType::Boolean);
 }
+
+#[test]
+fn enum_and_secret_ref_settings_validate_choices_metadata_and_vault_names() {
+    let value = with(
+        base(),
+        json!({ "settings": [
+            {
+                "key": "routing.mode",
+                "title": "Routing Mode",
+                "type": "enum",
+                "choices": ["auto", "strict", "off"],
+                "default": "auto",
+                "help": "Controls how tools are routed.",
+                "placeholder": "Select mode"
+            },
+            {
+                "key": "auth.token_ref",
+                "title": "API Token (Vault secret name)",
+                "type": "secret_ref",
+                "section": "advanced",
+                "help": "Name of a Vault secret, never a plaintext secret.",
+                "placeholder": "ENGRAM_TOKEN"
+            }
+        ] }),
+    );
+    let manifest = load(&bytes(&value)).expect("valid enum and secret_ref settings");
+    assert_eq!(
+        manifest.contributes.settings[0].value_type,
+        SettingType::Enum
+    );
+    assert_eq!(
+        manifest.contributes.settings[1].value_type,
+        SettingType::SecretRef
+    );
+    assert_eq!(manifest.contributes.settings[1].default, Value::Null);
+
+    let invalid = with(
+        base(),
+        json!({ "settings": [
+            { "key": "mode", "title": "Mode", "type": "enum", "choices": ["a", "a"], "default": "b" },
+            { "key": "flag", "title": "Flag", "type": "boolean", "choices": ["true"], "default": true },
+            { "key": "tok", "title": "Token", "type": "secret_ref", "default": "sk-plaintext-secret" },
+            { "key": "empty_help", "title": "Empty", "type": "string", "default": "", "help": " " }
+        ] }),
+    );
+    let found = problems(&invalid);
+    assert!(has(
+        &found,
+        "/contributes/settings/0/choices/1",
+        "listed twice"
+    ));
+    assert!(has(
+        &found,
+        "/contributes/settings/0/default",
+        "declared choices"
+    ));
+    assert!(has(
+        &found,
+        "/contributes/settings/1/choices",
+        "only valid for enum"
+    ));
+    assert!(has(
+        &found,
+        "/contributes/settings/2/default",
+        "Vault secret name"
+    ));
+    assert!(has(&found, "/contributes/settings/3/help", "is required"));
+}

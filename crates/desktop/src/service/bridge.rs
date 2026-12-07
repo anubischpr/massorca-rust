@@ -1210,6 +1210,9 @@ impl Link {
         self.emit(StoreUpdate::AgentSettingsOffered(
             client.has_capability(massorca_protocol::capabilities::AGENT_SETTINGS),
         ));
+        self.emit(StoreUpdate::ExtensionSettingsOffered(
+            client.has_capability(massorca_protocol::capabilities::EXTENSION_SETTINGS),
+        ));
         self.emit(StoreUpdate::WorkspaceUniqueNameOffered(
             client.has_capability(massorca_protocol::capabilities::WORKSPACE_UNIQUE_NAME),
         ));
@@ -1556,17 +1559,29 @@ impl Link {
                 Err(error) => Err(error),
             },
             // The event names `<owner>/<key>` and no value, so the changed setting is read again.
+            // Package settings use owner `ext:<package_id>` and are read via `extensions.settings.get`.
             TOPIC_CONFIG_CHANGED => {
                 let Some((owner, key)) = id.split_once('/') else {
                     return Outcome::Continue;
                 };
-                client
-                    .config_get(&ConfigKey {
-                        owner: Some(owner.to_owned()),
-                        key: key.to_owned(),
-                    })
-                    .await
-                    .map(StoreUpdate::ConfigChanged)
+                if let Some(package_id) = owner.strip_prefix("ext:") {
+                    if !client.has_capability(massorca_protocol::capabilities::EXTENSION_SETTINGS) {
+                        return Outcome::Continue;
+                    }
+                    match client.extension_settings_get(package_id).await {
+                        Ok(settings) => Ok(StoreUpdate::ExtensionSettings(settings)),
+                        Err(ClientError::Remote(_)) => return Outcome::Continue,
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    client
+                        .config_get(&ConfigKey {
+                            owner: Some(owner.to_owned()),
+                            key: key.to_owned(),
+                        })
+                        .await
+                        .map(StoreUpdate::ConfigChanged)
+                }
             }
             // The event names an account; its reading is read again with the rest, which the cache answers without a fetch.
             massorca_protocol::methods::usage::TOPIC_USAGE_CHANGED => client

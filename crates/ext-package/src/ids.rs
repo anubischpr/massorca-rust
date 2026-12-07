@@ -27,6 +27,16 @@ pub fn is_setting_key(text: &str) -> bool {
         })
 }
 
+/// Vault secret reference names: 1 to 64 ASCII letters, digits or `_`, starting with a letter or `_`.
+pub fn is_secret_ref_name(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    text.len() <= 64
+        && bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 /// Extension ids: `publisher.name` with exactly one dot, each side a lowercase segment of at most 32 characters.
 pub fn is_extension_id(text: &str) -> bool {
     match text.split_once('.') {
@@ -128,5 +138,16 @@ mod tests {
         assert!(!is_handler("1on"));
         assert!(!is_handler("add-note"));
         assert!(!is_handler(""));
+    }
+
+    #[test]
+    fn secret_ref_names_follow_vault_env_var_rules() {
+        assert!(is_secret_ref_name("API_KEY"));
+        assert!(is_secret_ref_name("_private_1"));
+        assert!(!is_secret_ref_name(""));
+        assert!(!is_secret_ref_name("1_KEY"));
+        assert!(!is_secret_ref_name("sk-1234"));
+        assert!(!is_secret_ref_name("has space"));
+        assert!(!is_secret_ref_name(&"A".repeat(65)));
     }
 }

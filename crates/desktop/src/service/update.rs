@@ -12,7 +12,9 @@ use massorca_protocol::methods::agents::{
 use massorca_protocol::methods::chat::{ChatEvent, ChatHistoryPage};
 use massorca_protocol::methods::config::{ConfigValue, DEFAULT_OWNER};
 use massorca_protocol::methods::devices::{DeviceInfo, NetworkStatus};
-use massorca_protocol::methods::extensions::ExtensionItem;
+use massorca_protocol::methods::extensions::{
+    ExtensionItem, ExtensionSettingValue, ExtensionSettings,
+};
 use massorca_protocol::methods::git::log::GitLog;
 use massorca_protocol::methods::git::status::GitStatus;
 use massorca_protocol::methods::projects::Project;
@@ -101,6 +103,8 @@ pub enum StoreUpdate {
     AgentOptionsLiveOffered(bool),
     /// Whether the service keeps an agent kind's launch settings (`agent-settings/1`), read on each connect.
     AgentSettingsOffered(bool),
+    /// Whether the service keeps per-package extension settings (`extension-settings/1`), read on each connect.
+    ExtensionSettingsOffered(bool),
     /// Whether the service makes a taken workspace name unique itself (`workspace-unique-name/1`), read on each connect.
     WorkspaceUniqueNameOffered(bool),
     /// Whether the service renames a name it chose (`workspace-rename/1`), read on each connect.
@@ -149,6 +153,13 @@ pub enum StoreUpdate {
     TeamRoom(TeamRoomRead),
     /// What the extension reads learned: the installed packages and the catalogue, each replaced as a whole.
     Extensions(ExtensionsRead),
+    /// One installed extension package's settings, read or updated via `extension-settings/1`.
+    ExtensionSettings(ExtensionSettings),
+    /// One setting of an installed extension package updated via `extensions.settings.set`.
+    ExtensionSettingChanged {
+        id: String,
+        value: ExtensionSettingValue,
+    },
     /// What a paired host's Marketplace reads answered; the newest answer per host is kept.
     HostMarketplace(HostMarketplaceRead),
     /// What a discovery of skills answered, for This computer or a paired host; the newest answer per host is kept.
@@ -360,6 +371,8 @@ pub struct StoreState {
     pub extension_read: u64,
     /// The installed packages and the catalogue, once read; `None` while the service cannot be asked.
     pub extensions: Option<ExtensionsRead>,
+    /// Per-package settings last read or updated for installed packages, by package id.
+    pub package_settings: BTreeMap<String, ExtensionSettings>,
     /// The newest Marketplace answer of each paired host, by host name.
     pub host_listings: BTreeMap<String, HostMarketplaceRead>,
     /// The agent sessions each paired host last reported, by host name (STAT-16).
@@ -399,6 +412,8 @@ pub struct StoreState {
     pub agent_options_live: bool,
     /// Whether the service offers `agent.settings.get` and `set` (`agent-settings/1`); without it no item shows launch settings.
     pub agent_settings: bool,
+    /// Whether the service offers `extensions.settings.get` and `set` (`extension-settings/1`); without it packages have no live settings.
+    pub extension_settings: bool,
     /// Whether the service makes a taken workspace name unique itself (`workspace-unique-name/1`); without it a derived
     /// name is retried with a suffix on the client.
     pub workspace_unique_name: bool,
@@ -480,6 +495,7 @@ impl Default for StoreState {
             secrets: SecretsState::default(),
             extension_read: 0,
             extensions: None,
+            package_settings: BTreeMap::new(),
             host_listings: BTreeMap::new(),
             host_sessions: BTreeMap::new(),
             forgotten_hosts: BTreeSet::new(),
@@ -499,6 +515,7 @@ impl Default for StoreState {
             agent_fast: false,
             agent_options_live: false,
             agent_settings: false,
+            extension_settings: false,
             workspace_unique_name: false,
             workspace_rename: false,
             workspace_in_place: false,
@@ -548,6 +565,8 @@ impl StoreState {
                 if !state.is_connected() {
                     self.teams = None;
                     self.extensions = None;
+                    self.extension_settings = false;
+                    self.package_settings.clear();
                 }
                 self.connection = state;
             }
@@ -657,6 +676,7 @@ impl StoreState {
             StoreUpdate::AgentFastOffered(offered) => self.agent_fast = offered,
             StoreUpdate::AgentOptionsLiveOffered(offered) => self.agent_options_live = offered,
             StoreUpdate::AgentSettingsOffered(offered) => self.agent_settings = offered,
+            StoreUpdate::ExtensionSettingsOffered(offered) => self.extension_settings = offered,
             StoreUpdate::WorkspaceUniqueNameOffered(offered) => {
                 self.workspace_unique_name = offered;
             }
@@ -713,6 +733,14 @@ impl StoreState {
             }
             StoreUpdate::TeamRoom(read) => keep_newest(&mut self.team_rooms, read),
             StoreUpdate::Extensions(read) => self.apply_extensions(read),
+            StoreUpdate::ExtensionSettings(settings) => {
+                self.package_settings.insert(settings.id.clone(), settings);
+            }
+            StoreUpdate::ExtensionSettingChanged { id, value } => {
+                if let Some(settings) = self.package_settings.get_mut(&id) {
+                    replace_by(&mut settings.settings, value, |item| item.key.clone());
+                }
+            }
             StoreUpdate::HostMarketplace(read) => self.apply_host_marketplace(read),
             StoreUpdate::HostSessions(read) => self.apply_host_sessions(read),
             StoreUpdate::Skills(read) => self.apply_skills(read),
@@ -807,6 +835,10 @@ impl StoreState {
             return;
         }
         self.extension_read = read.number;
+        if let Ok(installed) = &read.installed {
+            self.package_settings
+                .retain(|id, _| installed.iter().any(|item| &item.id == id));
+        }
         self.extensions = Some(read);
     }
 

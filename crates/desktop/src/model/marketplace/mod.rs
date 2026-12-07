@@ -17,6 +17,7 @@ mod item_images;
 mod item_page;
 mod launch_settings;
 mod package_problem;
+mod package_settings;
 mod program_reinstall;
 mod program_update;
 mod remove_review;
@@ -54,15 +55,19 @@ pub use install_review::{ReviewOutcome, installer_runs, review_outcome};
 pub use installed_offers::{RowOffers, row_offers};
 pub use item_images::{ImageKey, ImageSlots};
 pub use item_page::{
-    CLI_REMOVAL_SENTENCE, PARTS, Part, absent_reason, advanced_rows, banner_palette_slot,
-    banner_tag, information, information_links, offers_cli_removal, settings_rows, state_chip,
-    uninstall_body, uninstall_body_for,
+    CLI_REMOVAL_SENTENCE, ContributionGroup, PARTS, Part, absent_reason, advanced_rows,
+    banner_palette_slot, banner_tag, contribution_groups, information, information_links,
+    offers_cli_removal, settings_rows, state_chip, uninstall_body, uninstall_body_for,
 };
 pub use launch_settings::{
     SECTION_TITLE, choice_of_option, clear_params, offered_for_field, option_id, set_params,
 };
 pub use package_problem::{
     PackageAction, ProblemAlert, ProblemTone, package_refusal, problem_alert,
+};
+pub use package_settings::{
+    is_valid_secret_ref_name, parse_setting_input, setting_refusal_text, setting_text,
+    split_settings, vault_secret_names,
 };
 pub use program_reinstall::{
     program_reinstall_details, program_reinstall_outcome, reinstallable_program,

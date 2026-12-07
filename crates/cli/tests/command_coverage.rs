@@ -169,6 +169,8 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "extension.list",
             "extension.remove",
             "extension.rollback",
+            "extension.settings.get",
+            "extension.settings.set",
             "extension.show",
             "extension.update",
             "file.cat",
