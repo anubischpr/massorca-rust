@@ -292,7 +292,7 @@ pub fn format_timestamp_ago(conv: &Conversation, now_ms: i64) -> String {
     }
 }
 
-fn matches_query(conv: &Conversation, query: &str) -> bool {
+pub fn matches_query(conv: &Conversation, query: &str) -> bool {
     let tokens: Vec<String> = query
         .split_whitespace()
         .map(|part| part.to_lowercase())

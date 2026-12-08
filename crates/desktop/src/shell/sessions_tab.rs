@@ -30,11 +30,13 @@ const CHILD_STEP: f32 = SIZE_ICON_SM + SPACE_2;
 
 /// The Sessions tab's body: the project's sessions in their groups, or a note when it has none.
 pub(super) fn sessions_tab(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) -> AnyElement {
-    let import_workspace = {
+    let (history_offered, import_workspace) = {
         let state = shell.store.read(cx).state();
-        (state.connection.is_connected() && state.history_offered && state.history_import_offered)
+        let history_offered = state.connection.is_connected() && state.history_offered;
+        let import_workspace = (history_offered && state.history_import_offered)
             .then(|| shell.model.current_workspace().map(str::to_owned))
-            .flatten()
+            .flatten();
+        (history_offered, import_workspace)
     };
     let sections = project_sessions(shell)
         .map(|top| sessions_tab_sections(&top))
@@ -44,6 +46,8 @@ pub(super) fn sessions_tab(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) 
             EmptyState::new("project-sessions-empty", "Sessions").explanation("No sessions yet.");
         if let Some(workspace) = import_workspace {
             empty = empty.action(import_history_button(workspace, handle));
+        } else if history_offered {
+            empty = empty.action(browse_history_button(handle));
         }
         return empty.into_any_element();
     }
@@ -53,24 +57,42 @@ pub(super) fn sessions_tab(shell: &Shell, handle: &WeakEntity<Shell>, cx: &App) 
             column.child(section_element(section, handle, cx))
         });
     let scroll = ScrollArea::new("sessions-scroll").child(body);
-    let Some(workspace) = import_workspace else {
+    if !history_offered && import_workspace.is_none() {
         return scroll.into_any_element();
-    };
+    }
+    let mut actions = div()
+        .flex()
+        .justify_end()
+        .gap(px(SPACE_1))
+        .px(px(SPACE_2))
+        .pt(px(SPACE_2));
+    if history_offered {
+        actions = actions.child(browse_history_button(handle));
+    }
+    if let Some(workspace) = import_workspace {
+        actions = actions.child(import_history_button(workspace, handle));
+    }
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .px(px(SPACE_2))
-                .pt(px(SPACE_2))
-                .child(import_history_button(workspace, handle)),
-        )
+        .child(actions)
         .child(div().flex_1().min_h_0().child(scroll))
         .into_any_element()
+}
+
+fn browse_history_button(handle: &WeakEntity<Shell>) -> Button {
+    let handle = handle.clone();
+    Button::new("sessions-browse-history", "Browse history")
+        .variant(ButtonVariant::Ghost)
+        .size(ButtonSize::Compact)
+        .leading_icon(IconName::History)
+        .on_click(move |_, cx| {
+            let _ = handle.update(cx, |shell, cx| {
+                shell.open_history_browser(cx);
+            });
+        })
 }
 
 fn import_history_button(workspace: String, handle: &WeakEntity<Shell>) -> Button {
