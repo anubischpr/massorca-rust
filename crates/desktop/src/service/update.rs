@@ -119,6 +119,10 @@ pub enum StoreUpdate {
     HistoryOffered(bool),
     /// Whether the service offers `history.import` (`history-import/1`), read on each connect.
     HistoryImportOffered(bool),
+    /// Whether the service offers `file.list` (`files/1`), read on each connect.
+    FilesOffered(bool),
+    /// Whether the service offers `file.search` (`file-search/1`), read on each connect.
+    FileSearchOffered(bool),
     /// Whether the service reports usage (`usage/1`), read on each connect.
     UsageOffered(bool),
     /// The usage readings the service holds for this computer, read again after a change; replaces what was held.
@@ -431,6 +435,10 @@ pub struct StoreState {
     pub history_offered: bool,
     /// Whether the service offers `history-import/1` (`history.import`).
     pub history_import_offered: bool,
+    /// Whether the service offers `files/1` (`file.list`).
+    pub files_offered: bool,
+    /// Whether the service offers `file-search/1` (`file.search`).
+    pub file_search_offered: bool,
     /// Whether the service reports usage (`usage/1`); without it the rail says that it needs a newer MassOrca.
     pub usage_offered: bool,
     /// The usage this computer's service last reported; `None` until the first read.
@@ -523,6 +531,8 @@ impl Default for StoreState {
             project_init_git: false,
             history_offered: false,
             history_import_offered: false,
+            files_offered: false,
+            file_search_offered: false,
             usage_offered: false,
             usage: None,
             tools: None,
@@ -686,6 +696,8 @@ impl StoreState {
             StoreUpdate::ProjectInitGitOffered(offered) => self.project_init_git = offered,
             StoreUpdate::HistoryOffered(offered) => self.history_offered = offered,
             StoreUpdate::HistoryImportOffered(offered) => self.history_import_offered = offered,
+            StoreUpdate::FilesOffered(offered) => self.files_offered = offered,
+            StoreUpdate::FileSearchOffered(offered) => self.file_search_offered = offered,
             StoreUpdate::UsageOffered(offered) => self.usage_offered = offered,
             StoreUpdate::UsageResync(list) => self.usage = Some(list),
             StoreUpdate::UsageRefreshed(list) => {

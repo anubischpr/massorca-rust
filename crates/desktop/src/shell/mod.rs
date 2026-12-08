@@ -8,6 +8,7 @@ mod bring_back;
 mod calendar;
 mod canvas;
 mod close_confirm;
+mod composer_mentions;
 mod debug_focus;
 mod debug_page;
 mod delegate;
@@ -15,6 +16,8 @@ mod diff_image_preview;
 mod diff_page;
 mod display_settings;
 mod git_install;
+mod history_browser;
+mod history_browser_views;
 mod history_import;
 mod history_import_views;
 mod home_start;
@@ -57,6 +60,7 @@ mod source_control_sync;
 mod start_page;
 mod start_placement;
 mod status_bar;
+mod tasks;
 mod teams;
 mod title_bar;
 mod tooltip;
@@ -123,6 +127,8 @@ mod bring_back_tests;
 #[cfg(test)]
 mod close_confirm_tests;
 #[cfg(test)]
+mod composer_mentions_tests;
+#[cfg(test)]
 mod debug_focus_tests;
 #[cfg(test)]
 mod debug_page_tests;
@@ -134,6 +140,8 @@ mod diff_image_preview_tests;
 mod display_settings_tests;
 #[cfg(test)]
 mod git_install_tests;
+#[cfg(test)]
+mod history_browser_tests;
 #[cfg(test)]
 mod history_import_tests;
 #[cfg(test)]
@@ -194,6 +202,8 @@ mod source_control_tests;
 mod start_page_tests;
 #[cfg(test)]
 mod status_bar_tests;
+#[cfg(test)]
+mod tasks_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -279,6 +289,9 @@ pub struct Shell {
     debug_page: Option<DebugPage>,
     /// Each workspace's start page composer, kept so its draft survives redraws.
     start_composers: HashMap<String, start_page::StartComposer>,
+    /// Active `@` mention lookup sequence per composer entity to drop stale async file results.
+    mention_requests: HashMap<gpui::EntityId, (u64, String)>,
+    mention_seq: u64,
     /// The session a start is asking the service for, until the service answers.
     start_pending: Option<crate::model::start_page::StartingSession>,
     /// The start heading's project icon popover, while it is open (decision 0091).
@@ -369,6 +382,8 @@ pub struct Shell {
     git_install: Option<git_install::GitInstall>,
     /// The History Import modal on screen, if any (HIST-18 Part 3).
     history_import: Option<history_import::HistoryImportDialog>,
+    /// The dedicated Past Sessions browser full page (`Page::History`, HIST-01).
+    history_browser: history_browser::HistoryBrowserState,
     /// The Services section's reads of the picked host (SKL-35).
     marketplace_services: crate::model::marketplace::HostedServicesView,
     /// The connect dialog of a hosted service, if open.
@@ -402,6 +417,8 @@ pub struct Shell {
     calendar: crate::model::calendar::CalendarState,
     /// Whether the Calendar was on screen at the last render, so opening it reads the week again.
     calendar_on_screen: bool,
+    /// The Tasks page's composer switches, selects, open tasks table, and review state.
+    tasks: tasks::TasksPageState,
     /// The Marketplace's host picker, and the subscription that picks the host chosen in it.
     marketplace_host_select: Entity<SelectView>,
     _marketplace_host_changes: Subscription,
@@ -781,6 +798,8 @@ impl Shell {
             debug_focus: None,
             debug_page: None,
             start_composers: HashMap::new(),
+            mention_requests: HashMap::new(),
+            mention_seq: 0,
             start_pending: None,
             project_icon: None,
             home_project: None,
@@ -827,6 +846,7 @@ impl Shell {
             marketplace_review: None,
             git_install: None,
             history_import: None,
+            history_browser: history_browser::HistoryBrowserState::new(cx),
             marketplace_services: crate::model::marketplace::HostedServicesView::default(),
             marketplace_service_dialog: None,
             marketplace_service_error: None,
@@ -850,6 +870,7 @@ impl Shell {
                 calendar
             },
             calendar_on_screen: false,
+            tasks: tasks::TasksPageState::new(cx),
             marketplace_host_select,
             _marketplace_host_changes: marketplace_host_changes,
             marketplace_skills_request: 0,
@@ -1061,6 +1082,8 @@ impl Render for Shell {
         self.ensure_package_settings(cx);
         self.sync_package_settings(window, cx);
         self.ensure_calendar_loaded(cx);
+        self.ensure_tasks_loaded(cx);
+        self.ensure_history_browser_loaded(cx);
         self.focus_started_terminal(window, cx);
         self.focus_started_chat(window, cx);
         self.focus_session_rename(window, cx);
@@ -1128,6 +1151,10 @@ impl Render for Shell {
         .then(|| self.home_frame(cx))
         .flatten();
         self.sync_chat_watch(cx);
+        let tasks = (self.model.canvas() == Canvas::Page(Page::Tasks))
+            .then(|| self.tasks_frame(&shell, cx));
+        let history_browser = (self.model.canvas() == Canvas::Page(Page::History))
+            .then(|| self.history_browser_frame(&shell, cx));
         let session = self.session_frame(cx);
         let remote_session = self.remote_session_frame(cx);
         let room = self.room_frame(window, cx);
@@ -1223,6 +1250,8 @@ impl Render for Shell {
                     .then(|| self.automations_frame(&shell)),
                 calendar: (self.model.canvas() == Canvas::Page(Page::Calendar))
                     .then(|| self.calendar_frame(&shell)),
+                tasks,
+                history_browser,
                 start,
                 home,
                 setup_rows,

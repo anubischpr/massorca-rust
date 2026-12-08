@@ -1,0 +1,381 @@
+//! `@` mention suggestions for the session and start-page composers (AG-37):
+//! suggests agents, workspace files (via `file.list` / `file.search` and git status), and sessions,
+//! and updates the composer's suggestion menu without blocking typing.
+
+use std::collections::BTreeSet;
+
+use gpui::{Context, Entity, EntityId};
+use massorca_protocol::methods::agents::{AgentKind, AgentSession};
+use massorca_protocol::methods::files::{FileListParams, FileSearchParams};
+use massorca_protocol::methods::git::status::GitStatus;
+use massorca_ui::components::composer::{Composer, MentionItem, MentionKind};
+
+use super::rail::agent_kind;
+use crate::model::agent_sessions::agent_of_kind;
+
+use super::Shell;
+use crate::model::home_start::{HOME_START, home_choice};
+use crate::model::start_page::first_workspace_of;
+use crate::model::workspace_flow::ProjectChoice;
+
+const MAX_AGENT_MENTIONS: usize = 4;
+const MAX_FILE_MENTIONS: usize = 6;
+const MAX_SESSION_MENTIONS: usize = 4;
+
+/// Which composer asked for `@` mention suggestions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ComposerMentionTarget {
+    Workspace(String),
+    Session(String),
+    HomeStart,
+    TasksStart,
+}
+
+struct MentionFetchContext {
+    entity_id: EntityId,
+    seq: u64,
+    workspace_id: String,
+    exclude_session: Option<String>,
+    query: String,
+}
+
+impl Shell {
+    /// Updates `@` mention suggestions on `composer` for `query` (`None` closes and cancels pending file fetches).
+    pub(super) fn handle_composer_mention_query(
+        &mut self,
+        target: &ComposerMentionTarget,
+        composer: Entity<Composer>,
+        query: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let entity_id = composer.entity_id();
+        let Some(query) = query else {
+            self.mention_requests.remove(&entity_id);
+            composer.update(cx, |composer, cx| {
+                composer.set_mention_loading(false, cx);
+                composer.set_mention_suggestions(Vec::new(), cx);
+            });
+            return;
+        };
+
+        self.mention_seq = self.mention_seq.wrapping_add(1);
+        let seq = self.mention_seq;
+        self.mention_requests
+            .insert(entity_id, (seq, query.clone()));
+
+        let workspace_id = self.mention_workspace(target, cx);
+        let exclude_session = match target {
+            ComposerMentionTarget::Session(session_id) => Some(session_id.clone()),
+            _ => None,
+        };
+
+        let (initial, fetch_kind) = {
+            let state = self.store.read(cx).state();
+            let git_status = workspace_id
+                .as_deref()
+                .and_then(|ws| state.git.get(ws))
+                .and_then(|git| git.status.as_ref())
+                .and_then(|res| res.as_ref().ok());
+            let items = build_mention_suggestions(
+                &state.agent_kinds,
+                &state.agents,
+                git_status,
+                &[],
+                exclude_session.as_deref(),
+                &query,
+            );
+            let fetch = if self.service.is_some()
+                && state.connection.is_connected()
+                && workspace_id.is_some()
+            {
+                let trimmed = query.trim();
+                if trimmed.is_empty() && state.files_offered {
+                    Some(FileFetch::List)
+                } else if !trimmed.is_empty() && state.file_search_offered {
+                    Some(FileFetch::Search(trimmed.to_owned()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (items, fetch)
+        };
+
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_suggestions(initial, cx);
+            composer.set_mention_loading(fetch_kind.is_some(), cx);
+        });
+
+        let (Some(service), Some(ws), Some(fetch)) =
+            (self.service.clone(), workspace_id, fetch_kind)
+        else {
+            return;
+        };
+
+        let shell = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let paths: Vec<String> = match fetch {
+                FileFetch::List => service
+                    .file_list(FileListParams {
+                        workspace: ws.clone(),
+                        path: None,
+                        limit: Some(12),
+                    })
+                    .await
+                    .map(|list| list.entries.into_iter().map(|entry| entry.name).collect())
+                    .unwrap_or_default(),
+                FileFetch::Search(q) => service
+                    .file_search(FileSearchParams {
+                        workspace: ws.clone(),
+                        query: q,
+                        limit: Some(12),
+                    })
+                    .await
+                    .map(|found| found.matches.into_iter().map(|m| m.path).collect())
+                    .unwrap_or_default(),
+            };
+            let fetch_ctx = MentionFetchContext {
+                entity_id,
+                seq,
+                workspace_id: ws,
+                exclude_session,
+                query,
+            };
+            let _ = shell.update(cx, |shell, cx| {
+                shell.finish_composer_mention_files(&fetch_ctx, &paths, composer, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_composer_mention_files(
+        &mut self,
+        ctx: &MentionFetchContext,
+        service_files: &[String],
+        composer: Entity<Composer>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mention_requests.get(&ctx.entity_id) != Some(&(ctx.seq, ctx.query.clone())) {
+            return;
+        }
+        let items = {
+            let state = self.store.read(cx).state();
+            let git_status = state
+                .git
+                .get(&ctx.workspace_id)
+                .and_then(|git| git.status.as_ref())
+                .and_then(|res| res.as_ref().ok());
+            build_mention_suggestions(
+                &state.agent_kinds,
+                &state.agents,
+                git_status,
+                service_files,
+                ctx.exclude_session.as_deref(),
+                &ctx.query,
+            )
+        };
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_loading(false, cx);
+            composer.set_mention_suggestions(items, cx);
+        });
+    }
+
+    fn mention_workspace(&self, target: &ComposerMentionTarget, cx: &gpui::App) -> Option<String> {
+        let state = self.store.read(cx).state();
+        match target {
+            ComposerMentionTarget::Workspace(ws) => Some(ws.clone()),
+            ComposerMentionTarget::Session(session_id) => state
+                .agents
+                .iter()
+                .find(|session| session.id == *session_id)
+                .map(|session| session.workspace_id.clone()),
+            ComposerMentionTarget::HomeStart => {
+                match home_choice(&state.projects, self.home_project.as_ref()) {
+                    Some(ProjectChoice::Project(project_id)) => {
+                        first_workspace_of(state, &project_id)
+                    }
+                    _ => None,
+                }
+            }
+            ComposerMentionTarget::TasksStart => {
+                let _ = HOME_START;
+                self.model.selected_workspace().map(str::to_owned)
+            }
+        }
+    }
+}
+
+enum FileFetch {
+    List,
+    Search(String),
+}
+
+/// Builds typed `@` mention suggestions across agents, workspace files, and past/active sessions.
+pub(super) fn build_mention_suggestions(
+    kinds: &[AgentKind],
+    sessions: &[AgentSession],
+    git_status: Option<&GitStatus>,
+    service_files: &[String],
+    exclude_session: Option<&str>,
+    query: &str,
+) -> Vec<MentionItem> {
+    let needle = query.trim().to_lowercase();
+    let mut items = Vec::new();
+
+    for kind in kinds
+        .iter()
+        .filter(|kind| {
+            needle.is_empty()
+                || kind.id.to_lowercase().contains(&needle)
+                || kind.name.to_lowercase().contains(&needle)
+        })
+        .take(MAX_AGENT_MENTIONS)
+    {
+        let status = if kind.installed {
+            "Ready"
+        } else {
+            "Not installed"
+        };
+        items.push(MentionItem {
+            id: kind.id.clone().into(),
+            kind: MentionKind::Agent,
+            agent: Some(agent_kind(agent_of_kind(&kind.id))),
+            label: kind.name.clone().into(),
+            detail: Some(format!("{} · {status}", kind.id).into()),
+            insert: format!("@agent:{}", kind.id).into(),
+        });
+    }
+
+    let mut seen_files = BTreeSet::new();
+    let mut file_candidates: Vec<(&str, &'static str)> = Vec::new();
+    for path in service_files {
+        if seen_files.insert(path.as_str()) {
+            file_candidates.push((path.as_str(), "Workspace file"));
+        }
+    }
+    if let Some(status) = git_status {
+        for entry in &status.entries {
+            if seen_files.insert(entry.path.as_str()) {
+                file_candidates.push((entry.path.as_str(), "Changed file"));
+            }
+        }
+    }
+    for (path, origin) in file_candidates
+        .into_iter()
+        .filter(|(path, _)| needle.is_empty() || path.to_lowercase().contains(&needle))
+        .take(MAX_FILE_MENTIONS)
+    {
+        items.push(MentionItem {
+            id: path.to_owned().into(),
+            kind: MentionKind::File,
+            agent: None,
+            label: path.to_owned().into(),
+            detail: Some(origin.into()),
+            insert: format!("@file:{path}").into(),
+        });
+    }
+
+    let mut session_list: Vec<&AgentSession> = sessions
+        .iter()
+        .filter(|session| {
+            !session.archived && exclude_session.is_none_or(|excluded| session.id != excluded)
+        })
+        .collect();
+    session_list.sort_by(|a, b| {
+        let a_ms = a.activity.as_ref().map_or(a.created_at_ms, |act| act.at_ms);
+        let b_ms = b.activity.as_ref().map_or(b.created_at_ms, |act| act.at_ms);
+        b_ms.cmp(&a_ms).then_with(|| a.id.cmp(&b.id))
+    });
+    for session in session_list
+        .into_iter()
+        .filter(|session| {
+            if needle.is_empty() {
+                return true;
+            }
+            let title = session.title.as_deref().unwrap_or_default().to_lowercase();
+            title.contains(&needle)
+                || session.id.to_lowercase().contains(&needle)
+                || session.kind.to_lowercase().contains(&needle)
+        })
+        .take(MAX_SESSION_MENTIONS)
+    {
+        let label = session
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&session.id);
+        let kind_label = kinds
+            .iter()
+            .find(|kind| kind.id == session.kind)
+            .map_or(session.kind.as_str(), |kind| kind.name.as_str());
+        items.push(MentionItem {
+            id: session.id.clone().into(),
+            kind: MentionKind::Session,
+            agent: None,
+            label: label.to_owned().into(),
+            detail: Some(format!("{kind_label} · {}", session.workspace_id).into()),
+            insert: format!("@session:{}", session.id).into(),
+        });
+    }
+
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::fixtures::{agent, agent_kind};
+    use massorca_protocol::methods::agents::PackageState;
+
+    #[test]
+    fn builds_typed_suggestions_for_agents_files_and_sessions_and_filters_by_query() {
+        let kinds = vec![
+            agent_kind("claude", "Claude Code", PackageState::Enabled),
+            agent_kind("codex", "Codex", PackageState::Enabled),
+        ];
+        let mut s1 = agent("s-auth", "w1", 5_000);
+        s1.title = Some("Fix auth login".to_owned());
+        let mut s2 = agent("s-current", "w1", 9_000);
+        s2.title = Some("Current session".to_owned());
+        let mut archived = agent("s-arch", "w1", 8_000);
+        archived.archived = true;
+        archived.title = Some("Old auth".to_owned());
+
+        let files = vec!["src/auth.rs".to_owned(), "README.md".to_owned()];
+        let all = build_mention_suggestions(
+            &kinds,
+            &[s1.clone(), s2.clone(), archived.clone()],
+            None,
+            &files,
+            Some("s-current"),
+            "",
+        );
+        assert!(all.iter().any(|item| item.kind == MentionKind::Agent
+            && item.id == "claude"
+            && item.agent == Some(massorca_ui::components::agent_icon::AgentKind::Claude)));
+        assert!(
+            all.iter()
+                .any(|item| item.kind == MentionKind::File && item.id == "src/auth.rs")
+        );
+        assert!(
+            all.iter()
+                .any(|item| item.kind == MentionKind::Session && item.id == "s-auth")
+        );
+        assert!(!all.iter().any(|item| item.id == "s-current"));
+        assert!(!all.iter().any(|item| item.id == "s-arch"));
+
+        let filtered = build_mention_suggestions(
+            &kinds,
+            &[s1, s2, archived],
+            None,
+            &files,
+            Some("s-current"),
+            "auth",
+        );
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].kind, MentionKind::File);
+        assert_eq!(filtered[1].kind, MentionKind::Session);
+    }
+}

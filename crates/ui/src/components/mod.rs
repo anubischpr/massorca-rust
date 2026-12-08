@@ -22,6 +22,7 @@ pub mod error_state;
 pub mod extension_card;
 pub mod extension_manager_row;
 pub mod field_trigger;
+pub mod file_icon;
 pub mod file_tree;
 pub mod icon_button;
 pub mod invocation_banner;

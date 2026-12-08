@@ -1,5 +1,89 @@
 //! The composer's rules without a window: what the primary button does, what Enter and
-//! Escape mean, which sent messages Up and Down recall, and how attachments and names fit.
+//! Escape mean, which sent messages Up and Down recall, how attachments and names fit,
+//! and `@` mention parsing/serialization.
+
+use std::ops::Range;
+
+use gpui::SharedString;
+
+use crate::components::agent_icon::AgentKind;
+
+/// Kind of entity referenced by an `@` mention chip in the composer (AG-37).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MentionKind {
+    Agent,
+    File,
+    Session,
+}
+
+impl MentionKind {
+    /// Human-readable label shown on the mention menu badge and chip tooltip.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Agent => "Agent",
+            Self::File => "File",
+            Self::Session => "Session",
+        }
+    }
+}
+
+/// One candidate listed in the composer `@` mention menu (AG-37).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionItem {
+    pub id: SharedString,
+    pub kind: MentionKind,
+    pub agent: Option<AgentKind>,
+    pub label: SharedString,
+    pub detail: Option<SharedString>,
+    pub insert: SharedString,
+}
+
+/// One typed `@` mention chip inserted into the composer (AG-37).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionChip {
+    pub id: u64,
+    pub kind: MentionKind,
+    pub agent: Option<AgentKind>,
+    pub key: SharedString,
+    pub label: SharedString,
+    pub insert: SharedString,
+}
+
+/// Detects an active `@<query>` token ending at byte `cursor` in `text`.
+///
+/// The `@` must sit at index 0 or immediately after whitespace so email-like strings
+/// (`user@host`) do not trigger the mention menu. Returns `(byte_range, query)`.
+pub fn mention_query_at(text: &str, cursor: usize) -> Option<(Range<usize>, &str)> {
+    let mut cursor = cursor.min(text.len());
+    while !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    let before = &text[..cursor];
+    if before.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let word_start = before.rfind(char::is_whitespace).map_or(0, |at| {
+        at + before[at..].chars().next().map_or(1, char::len_utf8)
+    });
+    let word = &before[word_start..];
+    let query = word.strip_prefix('@')?;
+    Some((word_start..cursor, query))
+}
+
+/// Combines inserted typed mention chips with the composer's draft text when sending.
+pub fn compose_prompt_with_mentions(text: &str, chips: &[MentionChip]) -> String {
+    if chips.is_empty() {
+        return text.to_owned();
+    }
+    let mentions: Vec<&str> = chips.iter().map(|chip| chip.insert.as_ref()).collect();
+    let prefix = mentions.join(" ");
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        prefix
+    } else {
+        format!("{prefix} {trimmed}")
+    }
+}
 
 /// What the composer's state allows right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,5 +367,49 @@ mod tests {
         let cut = truncate_name("a-very-long-attachment-name-indeed.pdf", 24);
         assert_eq!(cut.chars().count(), 24);
         assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn mention_query_detects_at_tokens_at_cursor_and_ignores_emails() {
+        assert_eq!(mention_query_at("@", 1), Some((0..1, "")));
+        assert_eq!(mention_query_at("ask @cl", 7), Some((4..7, "cl")));
+        assert_eq!(
+            mention_query_at("check @src/lib.rs later", 17),
+            Some((6..17, "src/lib.rs"))
+        );
+        assert_eq!(mention_query_at("ask @cl ", 8), None);
+        assert_eq!(mention_query_at("mail me@x", 9), None);
+        assert_eq!(mention_query_at("", 0), None);
+    }
+
+    #[test]
+    fn compose_prompt_with_mentions_prefixes_inserted_chips() {
+        let chips = vec![
+            MentionChip {
+                id: 1,
+                kind: MentionKind::Agent,
+                agent: Some(AgentKind::Claude),
+                key: "agent:claude".into(),
+                label: "Claude".into(),
+                insert: "@agent:claude".into(),
+            },
+            MentionChip {
+                id: 2,
+                kind: MentionKind::File,
+                agent: None,
+                key: "file:src/main.rs".into(),
+                label: "src/main.rs".into(),
+                insert: "@file:src/main.rs".into(),
+            },
+        ];
+        assert_eq!(
+            compose_prompt_with_mentions("review this", &chips),
+            "@agent:claude @file:src/main.rs review this"
+        );
+        assert_eq!(
+            compose_prompt_with_mentions("   ", &chips),
+            "@agent:claude @file:src/main.rs"
+        );
+        assert_eq!(compose_prompt_with_mentions("plain", &[]), "plain");
     }
 }

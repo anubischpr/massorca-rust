@@ -4,27 +4,50 @@
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, AppContext, ClickEvent, Context, Entity, ExternalPaths, InteractiveElement,
-    IntoElement, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, px, relative,
+    Anchor, AnyElement, App, AppContext, ClickEvent, Context, Entity, ExternalPaths,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Role, SharedString,
+    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px, relative,
 };
 
-use super::policy::{PrimaryAction, primary_action, truncate_name, visible_attachments};
+use super::policy::{
+    MentionChip, MentionItem, MentionKind, PrimaryAction, primary_action, truncate_name,
+    visible_attachments,
+};
 use super::{AccessMode, Attachment, Composer, ComposerEvent, KEY_CONTEXT, OpenModelPicker};
+use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
+use crate::components::badge::{Badge, BadgeTone};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
+use crate::components::file_icon;
 use crate::components::icon_button::IconButton;
 use crate::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuOrigin, MenuView, menu_overlay};
+use crate::components::popover::{OverlayLayer, overlay_surface};
 use crate::components::tooltip::{Tooltip, TooltipTrigger, tooltip_view};
 use crate::icon::{Icon, IconName, IconSize};
-use crate::style::FocusRing;
-use crate::theme::{ActiveTheme, TextStyled, box_shadows};
+use crate::style::{FocusRing, Surface};
+use crate::theme::{ActiveTheme, TextStyled, Theme, box_shadows};
 use crate::tokens::{
-    DURATION_TOOLTIP_DELAY, LAYOUT_CONVERSATION_READING, RADIUS_FULL, RADIUS_XL,
-    SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_ICON_XS, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
-    TYPE_BODY_SM, TYPE_CAPTION, TYPE_CHAT, TYPE_LABEL,
+    DURATION_TOOLTIP_DELAY, LAYOUT_CONVERSATION_READING, RADIUS_FULL, RADIUS_LG, RADIUS_MD,
+    RADIUS_XL, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_ICON_XS, SPACE_1, SPACE_2, SPACE_3,
+    SPACE_4, TYPE_BODY_SM, TYPE_CAPTION, TYPE_CHAT, TYPE_LABEL,
 };
 
 const CHIP_NAME_MAX: usize = 24;
+
+struct ChipSpec {
+    id: u64,
+    key: (&'static str, usize),
+    chip_id: Option<(&'static str, usize)>,
+    group_name: SharedString,
+    chip_selector: Option<String>,
+    remove_selector: String,
+    agent: Option<AgentKind>,
+    icon: IconName,
+    icon_color: gpui::Hsla,
+    prefix: Option<&'static str>,
+    label: String,
+    remove_label: &'static str,
+    tooltip_text: Option<SharedString>,
+}
 
 impl Composer {
     /// The agent's name, used for the accessible label of the text ("Message to Claude").
@@ -271,26 +294,24 @@ impl Composer {
         cx.notify();
     }
 
-    fn attachment_chip(
+    fn removable_chip(
         &self,
-        attachment: &Attachment,
+        spec: ChipSpec,
+        on_remove: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> AnyElement {
         let p = cx.theme().palette;
-        let id = attachment.id;
-        let label = truncate_name(&attachment.name, CHIP_NAME_MAX);
         let composer = cx.entity();
-        let chip_group: SharedString = format!("composer-chip-{id}").into();
         let remove_focus = window
-            .use_keyed_state(("composer-chip-focus", id as usize), cx, |_, cx| {
-                cx.focus_handle()
-            })
+            .use_keyed_state(spec.key, cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
         let remove_focused = remove_focus.is_focused(window);
-        div()
-            .group(chip_group.clone())
+        let group_name = spec.group_name;
+        let remove_selector = spec.remove_selector;
+        let mut chip = div()
+            .group(group_name.clone())
             .flex()
             .flex_none()
             .items_center()
@@ -304,44 +325,129 @@ impl Composer {
             .border_color(p.border.subtle)
             .text_style(TYPE_LABEL)
             .text_color(p.text.primary)
-            .child(
-                Icon::new(IconName::File)
+            .when_some(spec.chip_selector, |el, selector| {
+                el.debug_selector(move || selector.clone())
+            })
+            .child(match spec.agent {
+                Some(agent) => AgentIcon::new(agent)
+                    .size(AgentIconSize::XSmall)
+                    .into_any_element(),
+                None => Icon::new(spec.icon)
                     .size(IconSize::Small)
-                    .color(p.text.secondary),
-            )
-            .child(div().min_w_0().child(label))
-            // The remove x shows on hover and focus only (Composer.md Anatomy, chip row); at rest
-            // it is transparent, so it keeps its place and stays reachable with Tab.
-            .child(
+                    .color(spec.icon_color)
+                    .into_any_element(),
+            });
+        if let Some(prefix) = spec.prefix {
+            chip = chip.child(
                 div()
-                    .debug_selector(move || format!("chip-remove-{id}"))
-                    .when(!remove_focused, |slot| {
-                        slot.opacity(0.)
-                            .group_hover(chip_group.clone(), |slot| slot.opacity(1.))
-                    })
-                    .child(
-                        IconButton::new(
-                            ("composer-chip-remove", id as usize),
-                            IconName::X,
-                            "Remove attachment",
-                        )
-                        .size(ButtonSize::Compact)
-                        .focus_handle(remove_focus)
-                        .on_click(move |_, cx| {
-                            composer
-                                .update(cx, |_, cx| cx.emit(ComposerEvent::RemoveAttachment(id)));
-                        }),
-                    ),
-            )
+                    .text_style(TYPE_CAPTION)
+                    .text_color(p.text.tertiary)
+                    .child(prefix),
+            );
+        }
+        chip = chip.child(div().min_w_0().child(spec.label));
+        let remove_slot = div()
+            .debug_selector(move || remove_selector.clone())
+            .when(!remove_focused, |slot| {
+                slot.opacity(0.)
+                    .group_hover(group_name.clone(), |slot| slot.opacity(1.))
+            })
+            .child(
+                IconButton::new(spec.key, IconName::X, spec.remove_label)
+                    .size(ButtonSize::Compact)
+                    .focus_handle(remove_focus)
+                    .on_click(move |_, cx| {
+                        composer.update(cx, |this, cx| on_remove(this, cx));
+                    }),
+            );
+        let chip = chip.child(remove_slot);
+        match (spec.chip_id, spec.tooltip_text) {
+            (Some((tip_id, _)), Some(tip)) => {
+                let id_usize = spec.id as usize;
+                div()
+                    .id((tip_id, id_usize))
+                    .tooltip(tooltip_view(Tooltip::new(tip)))
+                    .child(chip)
+                    .into_any_element()
+            }
+            _ => chip.into_any_element(),
+        }
     }
 
-    /// The chip row: attachments wrap; past four, three and a "+N" chip.
+    fn attachment_chip(
+        &self,
+        attachment: &Attachment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = cx.theme().palette;
+        let id = attachment.id;
+        let label = truncate_name(&attachment.name, CHIP_NAME_MAX);
+        self.removable_chip(
+            ChipSpec {
+                id,
+                key: ("composer-chip-focus", id as usize),
+                chip_id: None,
+                group_name: format!("composer-chip-{id}").into(),
+                chip_selector: None,
+                remove_selector: format!("chip-remove-{id}"),
+                agent: None,
+                icon: IconName::File,
+                icon_color: p.text.secondary.into(),
+                prefix: None,
+                label,
+                remove_label: "Remove attachment",
+                tooltip_text: None,
+            },
+            move |_, cx| cx.emit(ComposerEvent::RemoveAttachment(id)),
+            window,
+            cx,
+        )
+    }
+
+    fn mention_chip(
+        &self,
+        chip: &MentionChip,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = cx.theme().palette;
+        let id = chip.id;
+        let (icon, icon_color) = mention_kind_icon(chip.kind, &p);
+        let label = truncate_name(&chip.label, CHIP_NAME_MAX);
+        let tip: SharedString = format!("{}: {}", chip.kind.label(), chip.insert).into();
+        self.removable_chip(
+            ChipSpec {
+                id,
+                key: ("composer-mention-chip-focus", id as usize),
+                chip_id: Some(("composer-mention-chip", id as usize)),
+                group_name: format!("composer-mention-chip-{id}").into(),
+                chip_selector: Some(format!("composer-mention-chip-{id}")),
+                remove_selector: format!("composer-mention-remove-{id}"),
+                agent: chip.agent,
+                icon,
+                icon_color,
+                prefix: Some(chip.kind.label()),
+                label,
+                remove_label: "Remove mention",
+                tooltip_text: Some(tip),
+            },
+            move |this, cx| this.remove_mention_chip(id, cx),
+            window,
+            cx,
+        )
+    }
+
+    /// The chip row: typed mention chips plus file attachments; attachments collapse past four.
     fn chips(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        if self.attachments.is_empty() {
+        if self.attachments.is_empty() && self.mention_chips.is_empty() {
             return None;
         }
-        let (shown, hidden) = visible_attachments(self.attachments.len());
         let mut row = div().flex().flex_wrap().gap(px(SPACE_1));
+        for chip in &self.mention_chips {
+            row = row.child(self.mention_chip(chip, window, cx));
+        }
+        let (shown, hidden) = visible_attachments(self.attachments.len());
         for attachment in self.attachments.iter().take(shown) {
             row = row.child(self.attachment_chip(attachment, window, cx));
         }
@@ -359,6 +465,64 @@ impl Composer {
             );
         }
         Some(row)
+    }
+
+    fn mention_menu_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.mention_menu_open() {
+            return None;
+        }
+        let bounds = self.mention_trigger.get()?;
+        let theme = *cx.theme();
+        let p = theme.palette;
+        let composer = cx.entity();
+
+        let mut panel = overlay_surface(&theme, RADIUS_LG, theme.shadows.e2)
+            .id("composer-mention-menu")
+            .debug_selector(|| "composer-mention-menu".to_owned())
+            .role(Role::ListBox)
+            .aria_label("Mention agents, files, or sessions")
+            .flex()
+            .flex_col()
+            .w(px(360.0))
+            .max_h(px(240.0))
+            .overflow_y_scroll()
+            .p(px(SPACE_1))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        if self.mention_suggestions.is_empty() {
+            let empty_text = if self.mention_loading {
+                "Searching workspace files, agents, and sessions…"
+            } else {
+                "No matching agents, files, or sessions"
+            };
+            panel = panel.child(
+                div()
+                    .debug_selector(|| "composer-mention-empty".to_owned())
+                    .px(px(SPACE_2))
+                    .py(px(SPACE_2))
+                    .text_style(TYPE_CAPTION)
+                    .text_color(p.text.secondary)
+                    .child(empty_text),
+            );
+        } else {
+            for (index, item) in self.mention_suggestions.iter().enumerate() {
+                let active = index == self.mention_active;
+                panel = panel.child(mention_menu_row(index, item, active, &composer, &theme));
+            }
+        }
+
+        let layer = anchored()
+            .attach(bounds, Anchor::TopLeft)
+            .anchor(Anchor::BottomLeft)
+            .offset(point(px(0.), px(-SPACE_1)))
+            .snap_to_window_with_margin(px(SPACE_2))
+            .child(panel);
+        Some(
+            deferred(layer)
+                .priority(OverlayLayer::Page.priority())
+                .into_any_element(),
+        )
     }
 
     /// The circle at the end of the bottom row: arrow-up to send, with a clock to queue, a
@@ -689,6 +853,7 @@ impl Render for Composer {
         }
         column = column.child(bottom);
 
+        let mention_menu = self.mention_menu_overlay(cx);
         let menus = [
             self.access_menu.as_ref().and_then(|(menu, _)| {
                 self.access_trigger
@@ -712,12 +877,116 @@ impl Render for Composer {
             .flex()
             .justify_center()
             .when(!self.joined_top, |root| root.px(px(SPACE_4)))
-            .child(column);
+            .child(self.mention_trigger.track(column));
         for (menu, bounds) in menus.into_iter().flatten() {
             root = root.child(menu_overlay(&menu, MenuOrigin::Below(bounds), cx));
         }
+        if let Some(overlay) = mention_menu {
+            root = root.child(overlay);
+        }
         root
     }
+}
+
+fn mention_kind_icon(
+    kind: MentionKind,
+    palette: &crate::tokens::Palette,
+) -> (IconName, gpui::Hsla) {
+    match kind {
+        MentionKind::Agent => (IconName::Bot, palette.accent.fg.into()),
+        MentionKind::File => (IconName::File, palette.text.secondary.into()),
+        MentionKind::Session => (IconName::MessageSquare, palette.status.info_fg.into()),
+    }
+}
+
+fn mention_kind_tone(kind: MentionKind) -> BadgeTone {
+    match kind {
+        MentionKind::Agent => BadgeTone::Accent,
+        MentionKind::File => BadgeTone::Neutral,
+        MentionKind::Session => BadgeTone::Info,
+    }
+}
+
+fn mention_menu_row(
+    index: usize,
+    item: &MentionItem,
+    active: bool,
+    composer: &Entity<Composer>,
+    theme: &Theme,
+) -> AnyElement {
+    let p = &theme.palette;
+    let fills = Surface::Overlay.fills(theme);
+    let leading: AnyElement = if let Some(agent) = item.agent {
+        div()
+            .debug_selector(move || format!("composer-mention-agent-icon-{index}"))
+            .flex_none()
+            .child(AgentIcon::new(agent).size(AgentIconSize::Small))
+            .into_any_element()
+    } else if item.kind == MentionKind::File {
+        div()
+            .debug_selector(move || format!("composer-mention-file-icon-{index}"))
+            .flex_none()
+            .child(file_icon::file_glyph(&item.label, p))
+            .into_any_element()
+    } else {
+        let (icon, icon_color) = mention_kind_icon(item.kind, p);
+        Icon::new(icon)
+            .size(IconSize::Small)
+            .color(icon_color)
+            .into_any_element()
+    };
+    let pick = composer.clone();
+    let hover_bg = fills.hover;
+    let mut row = div()
+        .id(("composer-mention-row", index))
+        .debug_selector(move || format!("composer-mention-row-{index}"))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_2))
+        .py(px(SPACE_1))
+        .rounded(px(RADIUS_MD))
+        .cursor_pointer()
+        .on_click(move |_, window, cx| {
+            pick.update(cx, |this, cx| {
+                this.pick_mention(index, cx);
+                this.focus(window, cx);
+            });
+        });
+    row = if active {
+        row.bg(fills.selected)
+    } else {
+        row.hover(move |style| style.bg(hover_bg))
+    };
+    row.child(leading)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_style(TYPE_LABEL)
+                        .text_color(p.text.primary)
+                        .child(item.label.clone()),
+                )
+                .when_some(item.detail.clone(), |col, detail| {
+                    col.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_style(TYPE_CAPTION)
+                            .text_color(p.text.tertiary)
+                            .child(detail),
+                    )
+                }),
+        )
+        .child(Badge::tag(item.kind.label()).tone(mention_kind_tone(item.kind)))
+        .into_any_element()
 }
 
 /// The send-failed row (A117): the message clamps at three lines with an ellipsis, as Banner clamps its message. Its full
