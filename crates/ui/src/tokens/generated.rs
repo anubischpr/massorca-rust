@@ -495,7 +495,7 @@ impl Palette {
             remove_fg: Color::rgba8(255, 158, 164, 1.0),
         },
         terminal: TerminalColors {
-            bg: Color::rgba8(16, 16, 18, 1.0),
+            bg: Color::rgba8(21, 21, 23, 1.0),
             fg: Color::rgba8(220, 220, 224, 1.0),
             cursor: Color::rgba8(232, 232, 236, 1.0),
             selection: Color::rgba8(47, 79, 133, 1.0),

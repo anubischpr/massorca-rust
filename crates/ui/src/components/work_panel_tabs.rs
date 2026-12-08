@@ -10,8 +10,8 @@ use crate::icon::{Icon, IconName, IconSize};
 use crate::style::FocusRing;
 use crate::theme::{ActiveTheme, TextStyled};
 use crate::tokens::{
-    BORDER_WIDTH_THICK, DURATION_TOOLTIP_DELAY, LAYOUT_TAB_MAX_WIDTH, RADIUS_FULL, RADIUS_LG,
-    SIZE_CONTROL_DEFAULT, SIZE_INDICATOR_DOT, SPACE_1, SPACE_2, TYPE_LABEL,
+    DURATION_TOOLTIP_DELAY, LAYOUT_TAB_MAX_WIDTH, RADIUS_2XL, RADIUS_FULL, RADIUS_LG,
+    SIZE_CONTROL_DEFAULT, SIZE_INDICATOR_DOT, SIZE_TOOLBAR, SPACE_1, SPACE_2, SPACE_3, TYPE_LABEL,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -305,15 +305,23 @@ fn tab_element(
         .items_center()
         .gap(px(SPACE_1))
         .h(px(SIZE_CONTROL_DEFAULT))
-        .px(px(SPACE_2))
+        .pl(px(SPACE_3))
+        .pr(px(SPACE_2))
         .max_w(px(LAYOUT_TAB_MAX_WIDTH))
+        .rounded(px(RADIUS_2XL))
+        .border_1()
         .track_focus(handle)
         .focus_ring(theme)
         .cursor_pointer()
         .text_style(TYPE_LABEL)
         .text_color(ink)
-        .when(selected, |el| el.bg(p.fill.selected_canvas))
-        .when(!selected, |el| el.hover(move |s| s.bg(p.fill.hover_canvas)))
+        .when(selected, |el| {
+            el.bg(p.surface.raised).border_color(p.border.default)
+        })
+        .when(!selected, |el| {
+            el.border_color(gpui::transparent_black())
+                .hover(move |s| s.bg(p.fill.hover_canvas))
+        })
         .active(move |s| s.bg(p.fill.pressed_canvas))
         .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
         .tooltip(move |_, cx| cx.new(|_| NameTooltip(tip.clone())).into())
@@ -351,17 +359,6 @@ fn tab_element(
         element = element
             .on_click(move |_, window, cx| handler(WorkTabsAction::Select(index), window, cx));
     }
-    if selected {
-        element = element.child(
-            div()
-                .absolute()
-                .left(px(0.))
-                .right(px(0.))
-                .bottom(px(0.))
-                .h(px(BORDER_WIDTH_THICK))
-                .bg(p.accent.default),
-        );
-    }
     element.into_any_element()
 }
 
@@ -395,6 +392,8 @@ impl RenderOnce for WorkPanelTabs {
             .flex_1()
             .min_w_0()
             .items_center()
+            .gap(px(SPACE_1))
+            .px(px(SPACE_2))
             .overflow_x_scroll()
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 let current = arrow_handles
@@ -429,7 +428,8 @@ impl RenderOnce for WorkPanelTabs {
             .aria_label("Work panel")
             .flex()
             .items_center()
-            .h(px(SIZE_CONTROL_DEFAULT))
+            .h(px(SIZE_TOOLBAR))
+            .pr(px(SPACE_1))
             .border_b_1()
             .border_color(p.border.subtle)
             .bg(p.surface.canvas)
