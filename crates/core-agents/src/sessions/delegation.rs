@@ -22,7 +22,7 @@ use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams, WorkspaceKind};
 use serde_json::{Value, json};
 
-use super::{AgentError, Agents, Change, LiveRuns, lock, tokens_match};
+use super::{AgentError, Agents, Change, LiveRuns, lock};
 use crate::catalog::Catalog;
 use crate::credentials;
 use crate::instructions;
@@ -925,10 +925,7 @@ impl Agents {
 
     /// Refuses a call that carries a token unless it is the token of `session`'s live run (0055).
     fn check_run_token(&self, session: &str, token: &str) -> Result<(), AgentError> {
-        let matches = lock(&self.inner.status)
-            .get(session)
-            .is_some_and(|run| tokens_match(&run.token, token));
-        if matches {
+        if self.run_token_matches(session, token) {
             Ok(())
         } else {
             Err(AgentError::new(
@@ -2137,5 +2134,131 @@ then report"
             list.items[0].text.contains("finished: interrupted."),
             "{list:?}"
         );
+    }
+
+    #[test]
+    fn chat_run_token_matches_and_authorizes_delegation_and_bring_back() {
+        let (agents, workspace_id, profile) = service();
+        let workspace_path = agents
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&workspace_id)
+            .unwrap()
+            .path;
+        std::fs::create_dir_all(&workspace_path).unwrap();
+        let parent_id = new_id();
+        let parent = AgentSessionRow {
+            id: parent_id.clone(),
+            kind: "fake".to_owned(),
+            workspace_id: workspace_id.clone(),
+            parent_id: None,
+            title: Some("Parent chat".to_owned()),
+            read_only: false,
+            agent_ref: None,
+            terminal_id: None,
+            request_id: None,
+            created_at: now_ms(),
+            exit: None,
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: massorca_core_store::RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+        };
+        let (program, args) = if cfg!(windows) {
+            (
+                std::path::PathBuf::from("cmd.exe"),
+                vec!["/C".to_owned(), "more".to_owned()],
+            )
+        } else {
+            (std::path::PathBuf::from("/bin/cat"), Vec::new())
+        };
+        let plan = crate::launch::LaunchPlan {
+            program,
+            args,
+            env: BTreeMap::new(),
+            remove_env: Vec::new(),
+            files: Vec::new(),
+            agent_ref: None,
+            pending_prompt: None,
+            holds_secrets: false,
+            mcp_servers: Vec::new(),
+            subagents: Vec::new(),
+        };
+        let chat_run = agents
+            .spawn_chat_run(crate::sessions::chat::ChatLaunch {
+                session: &parent_id,
+                token: "chat-parent-token".to_owned(),
+                plan,
+                workspace_id: &workspace_id,
+                cwd: &workspace_path,
+                adapter: Box::new(crate::chat::TestAdapter::default()),
+                mention: None,
+            })
+            .unwrap();
+        agents
+            .store()
+            .insert_agent_session_started(
+                &parent,
+                &crate::sessions::SessionOrigin::default(),
+                Some(&chat_run.run_id),
+                false,
+            )
+            .unwrap();
+        // `status` does not hold chat runs, yet `run_token_matches` and `run_identity` succeed.
+        assert!(!lock(&agents.inner.status).contains_key(&parent_id));
+        assert!(agents.run_token_matches(&parent_id, "chat-parent-token"));
+        assert!(!agents.run_token_matches(&parent_id, "wrong-token"));
+        assert!(!agents.run_token_matches(&parent_id, ""));
+        assert_eq!(
+            agents
+                .run_identity(&parent_id, "chat-parent-token")
+                .unwrap()
+                .map(|id| id.session),
+            Some(parent_id.clone())
+        );
+
+        let child = session_row(&workspace_id, Some(&parent_id));
+        agents.store().insert_agent_session(&child).unwrap();
+        let refused = agents
+            .bring_back(
+                &AgentBringBackParams {
+                    child: child.id.clone(),
+                    merge: false,
+                    prompt: false,
+                    token: Some("wrong-token".to_owned()),
+                },
+                &NoGit,
+            )
+            .unwrap_err();
+        assert_eq!(refused.code, codes::AGENT_HOOK_REFUSED);
+
+        let brought = agents
+            .bring_back(
+                &AgentBringBackParams {
+                    child: child.id.clone(),
+                    merge: false,
+                    prompt: false,
+                    token: Some("chat-parent-token".to_owned()),
+                },
+                &NoGit,
+            )
+            .unwrap();
+        assert!(brought.child.brought_back_at_ms.is_some());
+
+        // Stopping the chat run drops its token once the run exits.
+        agents.stop_chat_run(&parent_id, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while agents.run_token_matches(&parent_id, "chat-parent-token")
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!agents.run_token_matches(&parent_id, "chat-parent-token"));
+        let _ = profile;
     }
 }

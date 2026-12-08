@@ -1276,6 +1276,42 @@ fn claude_stream() -> ExitCode {
             }
         } else if let Some(wait) = parsed["sleep_ms"].as_u64() {
             thread::sleep(Duration::from_millis(wait));
+        } else if let Some(args) = parsed["run_massorca"].as_array() {
+            let bin = env::var_os("MASSORCA_BIN").unwrap_or_else(|| OsString::from("massorca"));
+            let session_env = env::var("MASSORCA_AGENT_SESSION").unwrap_or_default();
+            let cmd_args: Vec<String> = args
+                .iter()
+                .filter_map(|arg| arg.as_str())
+                .map(|arg| {
+                    if arg == "$MASSORCA_AGENT_SESSION" {
+                        session_env.clone()
+                    } else {
+                        arg.to_owned()
+                    }
+                })
+                .collect();
+            let output = massorca_process::command(&bin)
+                .args(&cmd_args)
+                .output()
+                .expect("run massorca from fake claude");
+            let stdout_text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let msg_id = parsed["id"].as_str().unwrap_or("exec");
+            let text = format!(
+                "exec:{}:{}:{}",
+                output.status.code().unwrap_or(-1),
+                stdout_text,
+                stderr_text
+            );
+            emit(&serde_json::json!({
+                "type": "assistant",
+                "parent_tool_use_id": null,
+                "message": {
+                    "id": msg_id,
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": text }]
+                }
+            }));
         } else {
             let mut stdout = io::stdout().lock();
             let _ = writeln!(stdout, "{step}");

@@ -54,12 +54,25 @@ pub(super) enum Started {
 pub(crate) struct ChatRun {
     /// Names the run in the session row, as a terminal id names a terminal run (decision 0058).
     pub(crate) run_id: String,
+    /// Run identity token (0055, decision 0191), kept in memory while the run is live.
+    pub(crate) token: String,
     pipe: Arc<pipe::PipeRun>,
     adapter: Mutex<Box<dyn ChatAdapter>>,
     /// A queued prompt is being sent (decision 0084).
     pub(crate) delivering: AtomicBool,
     /// How the run's kind names an attached file, `{path}` for its path (decision 0172).
     mention: Option<String>,
+}
+
+/// Everything [`Agents::spawn_chat_run`] needs to start a live chat process.
+pub(super) struct ChatLaunch<'a> {
+    pub(super) session: &'a str,
+    pub(super) token: String,
+    pub(super) plan: LaunchPlan,
+    pub(super) workspace_id: &'a str,
+    pub(super) cwd: &'a str,
+    pub(super) adapter: Box<dyn ChatAdapter>,
+    pub(super) mention: Option<String>,
 }
 
 /// The first events of a chat stream, and the journal position they bring the client to.
@@ -184,13 +197,17 @@ impl Agents {
     /// registered at once, and reads no output until [`Self::begin_chat`] or [`Self::abandon_chat_run`].
     pub(super) fn spawn_chat_run(
         &self,
-        session: &str,
-        plan: LaunchPlan,
-        workspace_id: &str,
-        cwd: &str,
-        mut adapter: Box<dyn ChatAdapter>,
-        mention: Option<String>,
+        launch: ChatLaunch<'_>,
     ) -> Result<Arc<ChatRun>, AgentError> {
+        let ChatLaunch {
+            session,
+            token,
+            plan,
+            workspace_id,
+            cwd,
+            mut adapter,
+            mention,
+        } = launch;
         if !plan.files.is_empty() {
             crate::credentials::create_agents_dir(self.profile_dir())?;
         }
@@ -228,6 +245,7 @@ impl Agents {
         let pipe = pipe::spawn(&spec, on_line, on_exit)?;
         let run = Arc::new(ChatRun {
             run_id,
+            token,
             pipe,
             adapter: Mutex::new(adapter),
             delivering: AtomicBool::new(false),
