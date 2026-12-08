@@ -27,10 +27,11 @@ use super::task_state::{self, Session};
 use super::team_delegate::read_only_mode_of;
 use super::{blocking_state, selectors, store_error};
 
-/// The setting that names the default agent, its old name, and the kind used when neither is stored.
+/// The setting that names the default agent and its old name (used by tests; canonical logic lives in `agent_routing`).
+#[cfg(test)]
 const KIND_SETTING: &str = "agents.default_kind";
+#[cfg(test)]
 const LEGACY_KIND_SETTING: &str = "agents.default";
-const DEFAULT_KIND: &str = "claude";
 /// The routing query never gets vault variables.
 const NO_SECRETS: &str = "the Conference room routing query runs without vault variables";
 /// Why a routed request's bot runs without vault variables when its author was not a host admin.
@@ -44,17 +45,7 @@ const TOKEN: &str = "route=";
 
 /// The kind Settings names as the default agent, else `claude`.
 pub(super) fn default_kind(store: &Store) -> Result<String, ErrorBody> {
-    for key in [KIND_SETTING, LEGACY_KIND_SETTING] {
-        let stored = store.get_setting("core", key).map_err(store_error)?;
-        if let Some(kind) = stored
-            .and_then(|json| serde_json::from_str::<String>(&json).ok())
-            .map(|kind| kind.trim().to_owned())
-            .filter(|kind| !kind.is_empty())
-        {
-            return Ok(kind);
-        }
-    }
-    Ok(DEFAULT_KIND.to_owned())
+    crate::features::agent_routing::default_kind(store)
 }
 
 /// Where the routing query sends a request.

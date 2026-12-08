@@ -190,6 +190,7 @@ fn a_run_delegates_no_child_into_a_project_outside_its_scope() {
         session: Some("a-lead".to_owned()),
         agent_token: Some("token".to_owned()),
         request_id: None,
+        auto: false,
     };
     let tasks: fn(&Store) -> Vec<TaskRow> = |store| store.list_tasks(Some("a")).unwrap();
     let before = tasks(&store).len();
@@ -491,6 +492,7 @@ fn a_run_delegating_into_another_team_is_refused_with_the_run_scope_shape() {
         session: Some("a-lead".to_owned()),
         agent_token: Some("token".to_owned()),
         request_id: None,
+        auto: false,
     };
 
     let refused =

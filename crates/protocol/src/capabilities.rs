@@ -63,6 +63,8 @@ pub const TERMINAL_SECRETS_ENV: &str = "terminal-secrets-env/1";
 /// `terminal.ref_add`, `terminal.ref_remove` and `references` on `terminal.list`: cross-workspace terminal references
 /// (decision 0231).
 pub const TERMINAL_REFERENCE: &str = "terminal-reference/1";
+/// Standalone per-profile terminal host (`terminal-host/1`, decision 0240): plain terminals survive `service restart`.
+pub const TERMINAL_HOST: &str = "terminal-host/1";
 /// Binary frame kinds beyond JSON; terminal output rides on frame kind `0x02`.
 pub const BINARY_FRAMES: &str = "binary-frames/1";
 /// Agent methods (`agent.*`) and the agent watch stream (decision 0057).
@@ -102,6 +104,9 @@ pub const AGENT_FORK: &str = "agent-fork/1";
 /// `model`, `effort` and `fast` on `agent.delegate` (decision 0055, amended 2026-11-30): the child starts with them, checked
 /// against its own kind as `agent.start` checks them. A host without it ignores the fields.
 pub const AGENT_DELEGATE_OPTIONS: &str = "agent-delegate-options/1";
+/// Automatic quota-headroom routing on `agent.delegate` and opt-in `team.delegate` (`auto` param and `routing` result,
+/// decision 0247). A host without it would ignore `auto` and fall back to the parent kind or keyword matching.
+pub const AUTO_ROUTE: &str = "auto-route/1";
 /// Structured chat sessions (`agent.chat.*`, decision 0101): `agent.chat.start`, the transcript stream, history paging,
 /// approvals and interrupt, and `chat` on `agent.kinds`. Not offered until the service runs chat sessions.
 pub const AGENT_CHAT: &str = "agent-chat/1";
@@ -159,12 +164,19 @@ pub const EXTENSIONS_PROGRAMS: &str = "extensions-programs/1";
 pub const EXTENSIONS_REINSTALL: &str = "extensions-reinstall/1";
 /// What each owner registered on the tool, skill, view, theme and status-rule points (`extensions.points`, decision 0153).
 pub const EXTENSION_POINTS: &str = "extension-points/1";
+/// Additive `mcp_servers`, `agent_hooks`, `instructions`, `output_styles` and `subagents` fields on `extensions.points`.
+/// A host offering it also keeps `extension-points/1`.
+pub const EXTENSION_POINTS_V2: &str = "extension-points/2";
+/// Per-package extension settings (`extensions.settings.get`, `extensions.settings.set`).
+pub const EXTENSION_SETTINGS: &str = "extension-settings/1";
 /// Usage and limits of each agent account, read on the host that runs the agent (`usage.list`, `usage.refresh` and the
 /// `usage.changed` topic, decision 0154).
 pub const USAGE: &str = "usage/1";
 /// Local conversation history of Claude Code and Codex, read from their session logs (`history.list`, `history.show`,
 /// decision 0157).
 pub const HISTORY: &str = "history/1";
+/// Importing a local Claude Code or Codex conversation into a workspace (`history.import`, decision 0246).
+pub const HISTORY_IMPORT: &str = "history-import/1";
 /// The run log of a package (`extensions.log`).
 pub const EXTENSIONS_LOG: &str = "extensions-log/1";
 /// Skill discovery (`skills.discover`, SKL-01): the skills agent tools and registered folders keep on this host.
@@ -176,6 +188,8 @@ pub const SKILLS_PLACE: &str = "skills-place/1";
 pub const SKILLS_PLACE_SCOPES: &str = "skills-place/2";
 /// The skills MassOrca ships (`skills.bundled.list`, `skills.bundled.install`, `skills.bundled.refresh`, SKL-04).
 pub const SKILLS_BUNDLED: &str = "skills-bundled/1";
+/// Safe local skill deletion and trash recovery (`skills.delete_preview`, `skills.delete`, `skills.trash.*`, SKL-14).
+pub const SKILLS_DELETE: &str = "skills-delete/1";
 /// Hosted-service connections (`marketplace.service.*`, SKL-35, decision 0097).
 pub const SERVICES: &str = "services/1";
 /// Figures read on the host that runs the service: `host.memory` (decision 0081).

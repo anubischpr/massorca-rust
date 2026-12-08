@@ -16,6 +16,7 @@ pub mod layout;
 pub mod lockfile;
 #[cfg(test)]
 mod logo_check;
+pub mod package_settings;
 pub mod program_reinstall;
 pub mod program_update;
 pub mod removal;

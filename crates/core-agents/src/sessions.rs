@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::fast_mode;
 use massorca_core_store::{
-    AgentSessionRow, RunExit, RunExitReason, RunMode, SessionDetails, SessionOrigin, Store,
-    StoreError, StoredActivity, new_id, now_ms,
+    AgentSessionRow, RunExit, RunExitReason, RunMode, SessionDetails, SessionOrigin,
+    SessionRunType, Store, StoreError, StoredActivity, new_id, now_ms,
 };
 use massorca_core_terminal::pty::PtySize;
 use massorca_core_terminal::{
@@ -27,10 +27,12 @@ use massorca_core_workspace::{DomainError, Workspaces};
 use massorca_protocol::methods::agents::{
     AccountsChanged, Activity, ActivityState, AgentHookParams, AgentKinds, AgentModeSet,
     AgentOptionsSet, AgentSession, AgentSetOptionsParams, AgentStartParams, Execution,
-    MAX_HOOK_PAYLOAD_BYTES, MAX_PREVIEW_CHARS, ModeApplied, ModeSource, OptionApplied,
-    OptionsApplied, PromptReceipt, ReceiptKind, ResumeState, SessionFast, SessionMeta,
+    MAX_HOOK_PAYLOAD_BYTES, MAX_PREVIEW_CHARS, MAX_TITLE_CHARS, ModeApplied, ModeSource,
+    OptionApplied, OptionsApplied, PromptReceipt, ReceiptKind, ResumeState, SessionFast,
+    SessionMeta,
 };
 use massorca_protocol::methods::chat::RunType;
+use massorca_protocol::methods::history::HistoryImportResult;
 use massorca_protocol::methods::terminals::{
     DEFAULT_COLS, DEFAULT_ROWS, ExitReason, TerminalExit, TerminalState,
 };
@@ -40,6 +42,12 @@ use serde_json::{Value, json};
 
 use crate::attachments::{self, Attachment};
 use crate::catalog::Catalog;
+use crate::chat::journal::{JournalState, JournalWriter};
+use crate::extensions::{
+    AgentLaunchExtensions, ExtensionHookEvent, ExtensionRuntime, ExtensionSubagent, HookContext,
+    bound_text, extract_hook_target,
+};
+use crate::history::ImportedConversation;
 use crate::instructions::{self, DELEGATION_INSTRUCTIONS};
 use crate::kind::{KindDecl, PasteMode, PromptMode, StatusMechanism};
 use crate::kind_settings::StandingSettings;
@@ -74,7 +82,7 @@ use fork::ForkFrom;
 
 pub use delegation::{
     DELEGATION_DEPTH_DEFAULT, DELEGATION_DEPTH_MAX, DELEGATION_DEPTH_MIN, DELEGATION_DEPTH_SETTING,
-    MergeResult, RepoOps,
+    DelegableKind, DelegationPool, MergeResult, RepoOps,
 };
 
 /// How often the terminals of live runs are checked for an exit (0052).
@@ -168,6 +176,9 @@ impl std::fmt::Debug for PromptDelivered {
 
 /// Receives every prompt of the person once it is written. Called outside the status lock, so it must not block.
 pub type PromptListener = Box<dyn Fn(PromptDelivered) + Send + Sync>;
+
+/// Lists live terminal IDs in a workspace owned outside `AgentsConfig::terminals`.
+pub type WorkspaceTerminalLister = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 
 /// Shortest id prefix a session selector may be.
 pub const MIN_SELECTOR_PREFIX: usize = 8;
@@ -387,6 +398,51 @@ struct Inner {
     /// The background retries of timed-out checks, one per account at most. Taken after the homes gate and the account
     /// busy lock when they are held; nothing else is taken while it is held.
     check_retries: Mutex<crate::check_retry::CheckRetries>,
+    /// Extension runtime bridge supplying active contributions, settings, and hook execution.
+    extension_runtime: OnceLock<Arc<dyn ExtensionRuntime>>,
+    /// Extra live workspace terminal lister (e.g. `HostProxy` terminals outside `config.terminals`).
+    extra_workspace_terminals: OnceLock<WorkspaceTerminalLister>,
+    /// Per-live-session metadata needed to dispatch extension lifecycle hooks without holding `status`.
+    hook_meta: Mutex<HashMap<String, HookRunMeta>>,
+}
+
+/// Session metadata kept while a run is live so extension lifecycle hooks can fire cleanly without holding `status`.
+#[derive(Clone)]
+struct HookRunMeta {
+    kind: String,
+    workspace_id: String,
+    workspace_path: Option<PathBuf>,
+    may_access_secrets: bool,
+    is_child: bool,
+    chat: bool,
+    has_vendor_start: bool,
+    has_vendor_prompt: bool,
+}
+
+impl HookRunMeta {
+    fn from_launch(
+        decl: &KindDecl,
+        workspace: &Workspace,
+        grant: SecretGrant,
+        is_child: bool,
+        chat: bool,
+    ) -> Self {
+        let has_hooks = !chat && decl.status.mechanism != StatusMechanism::None;
+        Self {
+            kind: decl.id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_path: Some(PathBuf::from(&workspace.path)),
+            may_access_secrets: matches!(grant, SecretGrant::Provide),
+            is_child,
+            chat,
+            has_vendor_start: has_hooks
+                && (decl.status.events.contains_key("SessionStart")
+                    || decl.status.events.contains_key("start")),
+            has_vendor_prompt: has_hooks
+                && (decl.status.events.contains_key("UserPromptSubmit")
+                    || decl.status.events.contains_key("prompt")),
+        }
+    }
 }
 
 /// A handle on the service that does not keep it alive, for a background thread that must end with it.
@@ -530,6 +586,9 @@ impl Agents {
                 ),
                 check_settings: Mutex::new(crate::check_retry::CheckSettings::default()),
                 check_retries: Mutex::new(crate::check_retry::CheckRetries::default()),
+                extension_runtime: OnceLock::new(),
+                extra_workspace_terminals: OnceLock::new(),
+                hook_meta: Mutex::new(HashMap::new()),
             }),
             caller: None,
         };
@@ -548,6 +607,27 @@ impl Agents {
     /// Sets the receiver of every prompt of the person (decision 0118). Only the first call takes effect.
     pub fn set_prompt_listener(&self, listener: PromptListener) {
         let _ = self.inner.prompt_listener.set(listener);
+    }
+
+    /// Sets the extension runtime bridge supplying active contributions, settings, and hook execution.
+    /// Only the first call takes effect.
+    pub fn set_extension_runtime(&self, runtime: Arc<dyn ExtensionRuntime>) {
+        let _ = self.inner.extension_runtime.set(runtime);
+    }
+
+    /// Registers an additional callback returning live terminal ids for a workspace (for standalone
+    /// `terminal-host` proxies whose PTYs are outside `AgentsConfig::terminals`). Only the first call takes effect.
+    pub fn set_extra_workspace_terminals(&self, lister: WorkspaceTerminalLister) {
+        let _ = self.inner.extra_workspace_terminals.set(lister);
+    }
+
+    /// Enabled subagents contributed by installed extension packages.
+    #[must_use]
+    pub fn contributed_subagents(&self) -> Vec<ExtensionSubagent> {
+        self.inner
+            .extension_runtime
+            .get()
+            .map_or_else(Vec::new, |runtime| runtime.subagents())
     }
 
     /// Tells the prompt listener that the person's prompt reached `session`. A session that cannot be read is not told.
@@ -753,6 +833,24 @@ impl Agents {
         Ok(root)
     }
 
+    /// Whether `agents.trust_vendor_homes` is on (default `true`, decision 0248).
+    pub(crate) fn trust_vendor_homes_enabled(&self) -> bool {
+        let Ok(Some(text)) = self
+            .store()
+            .get_setting("core", crate::folder_trust::TRUST_VENDOR_HOMES_SETTING)
+        else {
+            return true;
+        };
+        serde_json::from_str::<bool>(&text).unwrap_or(true)
+    }
+
+    fn effective_trust_vendor_home(&self, requested: Option<bool>) -> bool {
+        if self.caller.is_some() {
+            return self.trust_vendor_homes_enabled() && requested.unwrap_or(true);
+        }
+        requested.unwrap_or_else(|| self.trust_vendor_homes_enabled())
+    }
+
     /// Starts a session, delegated from `parent` when one is given (0055); a child of a run holding secrets is marked
     /// as holding them too.
     pub(crate) fn start_session(
@@ -865,13 +963,18 @@ impl Agents {
             Some(parent) => self.delegation_depth_of(parent)? + 1,
             None => 0,
         };
+        let launch_extensions = self.launch_extensions_for(&workspace.project_id, grant)?;
         let (instructions, instructions_withheld) =
-            self.instructions_for(&decl, &program, depth)?;
+            self.instructions_for(&decl, &program, depth, launch_extensions.as_ref())?;
         let inherited_path = std::env::var("PATH").ok();
 
         // Before the homes gate and the status lock: the provider reads the vault, bounded by its timeout.
         let provided = self.provided_env(&workspace.project_id, grant)?;
-        let holds_secrets = !provided.is_empty() || parent_holds || run_env.holds_secrets;
+        let has_ext_secrets = launch_extensions
+            .as_ref()
+            .is_some_and(|ext| !ext.provided_env.is_empty());
+        let holds_secrets =
+            !provided.is_empty() || has_ext_secrets || parent_holds || run_env.holds_secrets;
         let token = new_token();
         let new_ref = uuid::Uuid::new_v4().to_string();
         // The gate holds from the account's resolution until the run is registered, so a removal of the account sees it.
@@ -887,12 +990,16 @@ impl Agents {
             params.effort.as_deref(),
         )?;
         // Only at a session's start, under the homes gate: its exact folder is trusted in the account home's vendor
-        // store (decision 0099, amended 2026-11-28). A store that cannot take it only loses the trust, with a note.
-        let trust_note = crate::folder_trust::trust_folder(
+        // store, or in the real vendor home when allowed (decisions 0099, 0248). Failure never blocks starting.
+        let usual =
+            crate::folder_trust::usual_homes_from_env(self.inner.config.vendor_env.as_ref());
+        let trust_vendor = self.effective_trust_vendor_home(params.trust_vendor_home);
+        let trust_note = crate::folder_trust::trust_session_folder(
             &decl,
             access.home.as_deref(),
             Path::new(&workspace.path),
-            crate::sources::service_home().as_deref(),
+            usual.as_ref(),
+            trust_vendor,
         );
         let plan = launch::plan(&LaunchInput {
             decl: &decl,
@@ -918,11 +1025,14 @@ impl Agents {
             holds_secrets,
             caller_env: &run_env.env,
             standing_env_names: &run_env.standing,
-            instructions,
+            instructions: instructions.as_deref(),
             inherited_path: inherited_path.as_deref(),
             fast,
+            extensions: launch_extensions.as_ref(),
         })?;
 
+        let hook_meta =
+            HookRunMeta::from_launch(&decl, &workspace, grant, parent_id.is_some(), chat);
         let run_dir = paths::run_dir(self.profile_dir(), &session_id);
         // The start is recorded before its program starts and settled once the row exists, so a crash in between leaves
         // a mark the next service start finds (docs/architecture/agents.md, "Crash-safe start").
@@ -1027,9 +1137,10 @@ impl Agents {
             Started::Terminal(_) => None,
             Started::Chat(chat_run) => Some(chat_run.run_id.as_str()),
         };
-        let inserted = self
-            .store()
-            .insert_agent_session_with_origin(&row, &origin, chat_run);
+        let starts_as_admin = matches!(grant, SecretGrant::Provide);
+        let inserted =
+            self.store()
+                .insert_agent_session_started(&row, &origin, chat_run, starts_as_admin);
         if let Err(error) = inserted {
             live.remove(&session_id);
             // Closed once the status lock is released: a close can wait for the terminal's kill grace.
@@ -1101,6 +1212,10 @@ impl Agents {
                 fast: Some(fast.is_some()),
             },
         );
+        self.register_hook_meta(&session.id, hook_meta.clone());
+        if hook_meta.chat || !hook_meta.has_vendor_start {
+            self.dispatch_session_hook(&session.id, ExtensionHookEvent::SessionStart, None);
+        }
         Ok(session)
     }
 
@@ -1253,8 +1368,9 @@ impl Agents {
         }
 
         let depth = self.delegation_depth_of(&row)?;
+        let launch_extensions = self.launch_extensions_for(&workspace.project_id, grant)?;
         let (instructions, instructions_withheld) =
-            self.instructions_for(&decl, &program, depth)?;
+            self.instructions_for(&decl, &program, depth, launch_extensions.as_ref())?;
         let inherited_path = std::env::var("PATH").ok();
         // Before the homes gate and the status lock, as in `start`.
         let provided = self.provided_env(&workspace.project_id, grant)?;
@@ -1266,8 +1382,14 @@ impl Agents {
             None => false,
         };
         // Sticky: once a run of the session got secrets, its scrollback may hold them, so the mark never clears.
-        let holds_secrets =
-            !provided.is_empty() || parent_holds || row.holds_secrets || standing_env.holds_secrets;
+        let has_ext_secrets = launch_extensions
+            .as_ref()
+            .is_some_and(|ext| !ext.provided_env.is_empty());
+        let holds_secrets = !provided.is_empty()
+            || has_ext_secrets
+            || parent_holds
+            || row.holds_secrets
+            || standing_env.holds_secrets;
         let token = new_token();
         // The gate holds from the account's resolution until the run is registered (see `start`).
         let (gate, access) = self.resolve_home_waiting(&decl, &workspace.project_id, None)?;
@@ -1308,10 +1430,11 @@ impl Agents {
             holds_secrets,
             caller_env: &standing_env.env,
             standing_env_names: &standing_env.standing,
-            instructions,
+            instructions: instructions.as_deref(),
             inherited_path: inherited_path.as_deref(),
             // A resume takes the fast mode `agent.set_options` chose for the session, if any (decisions 0165, 0171).
             fast,
+            extensions: launch_extensions.as_ref(),
         })?;
         // The record names what the run uses from now on (decision 0168); a plan that fails leaves it as it was.
         if kept.model != origin.model || kept.effort != origin.effort {
@@ -1321,6 +1444,8 @@ impl Agents {
                 kept.effort.as_deref(),
             )?;
         }
+        let hook_meta =
+            HookRunMeta::from_launch(&decl, &workspace, grant, row.parent_id.is_some(), chat);
         let run_dir = paths::run_dir(self.profile_dir(), &row.id);
         // As in `start`: recorded before the program starts, settled once the row names the new terminal.
         mark_starting(&run_dir).inspect_err(|_| remove_dir(&run_dir))?;
@@ -1472,6 +1597,10 @@ impl Agents {
                 fast: Some(fast.is_some()),
             },
         );
+        self.register_hook_meta(&session.id, hook_meta.clone());
+        if hook_meta.chat || !hook_meta.has_vendor_start {
+            self.dispatch_session_hook(&session.id, ExtensionHookEvent::SessionStart, None);
+        }
         Ok(session)
     }
 
@@ -1570,6 +1699,10 @@ impl Agents {
         let Some(report) =
             status::report(&rules, &params.event, params.payload.as_deref(), now_ms())
         else {
+            drop(live);
+            if let Some(ext_event) = ExtensionHookEvent::from_wire_or_vendor(&params.event) {
+                self.dispatch_session_hook(&params.session, ext_event, params.payload.as_deref());
+            }
             return Ok(());
         };
         let first_idle = report.activity.state == "idle";
@@ -1664,6 +1797,9 @@ impl Agents {
         // The notice, and any prompt the child's work held (decision 0170), may go now.
         if let Some(parent) = parent {
             self.drain_queue(&parent);
+        }
+        if let Some(ext_event) = ExtensionHookEvent::from_wire_or_vendor(&params.event) {
+            self.dispatch_session_hook(&params.session, ext_event, params.payload.as_deref());
         }
         Ok(())
     }
@@ -1806,6 +1942,14 @@ impl Agents {
         // An accepted prompt from the person lifts the session's queue pauses (decision 0084, D5).
         if lift_queue_pauses {
             self.lift_pauses(&session_id);
+        }
+        if self.should_dispatch_prompt_hook(&session_id) {
+            let payload = serde_json::json!({ "prompt_bytes": bytes.len() }).to_string();
+            self.dispatch_session_hook(
+                &session_id,
+                ExtensionHookEvent::PromptSubmit,
+                Some(&payload),
+            );
         }
         Ok(PromptReceipt {
             receipt: ReceiptKind::HandedToTerminal,
@@ -2405,6 +2549,135 @@ impl Agents {
         Ok(session)
     }
 
+    /// Imports a local external conversation into `workspace_selector` as an exited chat session (decision 0246).
+    /// Idempotent per `(workspace_id, imported_from)`: re-importing returns the existing session without duplicating.
+    pub fn import_history(
+        &self,
+        imported: ImportedConversation,
+        workspace_selector: &str,
+        title_override: Option<&str>,
+        grant: SecretGrant,
+    ) -> Result<HistoryImportResult, AgentError> {
+        let title = match title_override {
+            Some(raw) => Some(validate_session_title(raw)?),
+            None => imported.title.as_deref().and_then(sanitize_imported_title),
+        };
+        let workspace = self.started_workspace(workspace_selector)?;
+        self.check_caller_scope(Some(&workspace))?;
+
+        let _gate = lock(&self.inner.start_gate);
+        if let Some(existing) = self
+            .store()
+            .find_imported_agent_session(&workspace.id, &imported.id)?
+        {
+            return Ok(HistoryImportResult {
+                session: self.view(existing)?,
+                already_imported: true,
+                imported_messages: 0,
+                complete: true,
+            });
+        }
+
+        let session_id = new_id();
+        let created_at = now_ms();
+        let exit_at = imported.updated_at_ms.unwrap_or(created_at);
+        let row = AgentSessionRow {
+            id: session_id.clone(),
+            kind: imported.kind.clone(),
+            workspace_id: workspace.id.clone(),
+            parent_id: None,
+            title,
+            read_only: false,
+            agent_ref: Some(imported.agent_ref.clone()),
+            terminal_id: None,
+            request_id: None,
+            created_at,
+            exit: Some(RunExit {
+                code: Some(0),
+                signal: None,
+                reason: RunExitReason::Exited,
+                at: exit_at,
+            }),
+            activity: None,
+            result: None,
+            brought_back_at: None,
+            holds_secrets: false,
+            mode: RunMode::default(),
+            pending_permission_mode: None,
+            retained: false,
+            released_at: None,
+        };
+        let starts_as_admin = matches!(grant, SecretGrant::Provide);
+        let run_type = if imported.reference_only {
+            SessionRunType::Terminal
+        } else {
+            SessionRunType::Chat
+        };
+        match self.store().insert_imported_agent_session(
+            &row,
+            &imported.id,
+            run_type,
+            starts_as_admin,
+        ) {
+            Ok(()) => {}
+            Err(StoreError::Conflict { .. }) => {
+                if let Some(existing) = self
+                    .store()
+                    .find_imported_agent_session(&workspace.id, &imported.id)?
+                {
+                    return Ok(HistoryImportResult {
+                        session: self.view(existing)?,
+                        already_imported: true,
+                        imported_messages: 0,
+                        complete: true,
+                    });
+                }
+                return Err(AgentError::new(
+                    codes::INTERNAL,
+                    format!(
+                        "conflict importing conversation {} into {}",
+                        imported.id, workspace.id
+                    ),
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
+
+        let imported_messages = if imported.reference_only {
+            0
+        } else {
+            let journal_result = (|| -> Result<u64, AgentError> {
+                let mut state = JournalState::open(self.store(), &session_id)?;
+                let mut writer = JournalWriter::new(self.store(), &session_id, &mut state);
+                Ok(writer.record_imported_turns(&imported.turns)?)
+            })();
+            match journal_result {
+                Ok(count) => count,
+                Err(error) => {
+                    let _ = self.store().delete_agent_session(&session_id);
+                    return Err(error);
+                }
+            }
+        };
+
+        if imported.home != "default" && imported.home != "profile" {
+            let run_dir = paths::run_dir(self.profile_dir(), &session_id);
+            if std::fs::create_dir_all(&run_dir).is_ok() {
+                let _ = resume_state::record_run_account(&run_dir, Some(&imported.home));
+            }
+        }
+
+        let fresh = self.reload(&session_id)?;
+        let session = self.view(fresh)?;
+        self.notify(Change::Updated(Box::new(session.clone())));
+        Ok(HistoryImportResult {
+            session,
+            already_imported: false,
+            imported_messages,
+            complete: imported.complete,
+        })
+    }
+
     /// Releases an exited session (decision 0090): archives the newest output of its terminal, frees the terminal, clears
     /// its retain and keeps the record, marked released. A live run is refused with `agent.busy`. When the terminal's
     /// output cannot be read, the terminal is kept and the release fails with `agent.archive_failed`. A terminal the
@@ -2665,21 +2938,159 @@ impl Agents {
     }
 
     /// The live writing session of a workspace, if any.
-    /// The instructions a run of `decl` at `depth` gets, and the note its session records when its CLI fails the
-    /// channel's support probe (decision 0161). None while the session may not delegate, or the kind has no channel.
+    /// The instructions a run of `decl` at `depth` gets, combining delegation instructions (while the session
+    /// may still delegate) and enabled extension instructions/output styles/subagents, and the note its session
+    /// records when its CLI fails the channel's support probe (decision 0161).
     fn instructions_for(
         &self,
         decl: &KindDecl,
         program: &Path,
         depth: i64,
-    ) -> Result<(Option<&'static str>, Option<String>), AgentError> {
-        if decl.instructions.is_none() || !self.may_delegate_at(depth)? {
+        extensions: Option<&AgentLaunchExtensions>,
+    ) -> Result<(Option<String>, Option<String>), AgentError> {
+        if decl.instructions.is_none() {
             return Ok((None, None));
         }
-        Ok(if instructions::channel_supported(decl, program) {
-            (Some(DELEGATION_INSTRUCTIONS), None)
+        let may_delegate = self.may_delegate_at(depth)?;
+        let has_ext = extensions.is_some_and(|ext| {
+            !ext.instructions.is_empty()
+                || !ext.output_styles.is_empty()
+                || !ext.subagents.is_empty()
+        });
+        if !may_delegate && !has_ext {
+            return Ok((None, None));
+        }
+        if !instructions::channel_supported(decl, program) {
+            let note = may_delegate.then(|| instructions::withheld_note(decl));
+            return Ok((None, note));
+        }
+        let delegation = may_delegate.then_some(DELEGATION_INSTRUCTIONS);
+        let (ext_inst, ext_styles, ext_subagents) = match extensions {
+            Some(ext) => (
+                ext.instructions.as_slice(),
+                ext.output_styles.as_slice(),
+                ext.subagents.as_slice(),
+            ),
+            None => (&[][..], &[][..], &[][..]),
+        };
+        Ok((
+            instructions::compose_instructions(delegation, ext_inst, ext_styles, ext_subagents),
+            None,
+        ))
+    }
+
+    fn launch_extensions_for(
+        &self,
+        project_id: &str,
+        grant: SecretGrant,
+    ) -> Result<Option<AgentLaunchExtensions>, AgentError> {
+        let Some(runtime) = self.inner.extension_runtime.get() else {
+            return Ok(None);
+        };
+        runtime.launch_extensions(project_id, grant).map(Some)
+    }
+
+    fn register_hook_meta(&self, session_id: &str, meta: HookRunMeta) {
+        lock(&self.inner.hook_meta).insert(session_id.to_owned(), meta);
+    }
+
+    fn take_hook_meta(&self, session_id: &str) -> Option<HookRunMeta> {
+        lock(&self.inner.hook_meta).remove(session_id)
+    }
+
+    pub(super) fn should_dispatch_prompt_hook(&self, session_id: &str) -> bool {
+        lock(&self.inner.hook_meta)
+            .get(session_id)
+            .is_some_and(|meta| meta.chat || !meta.has_vendor_prompt)
+    }
+
+    pub(super) fn dispatch_session_hook(
+        &self,
+        session_id: &str,
+        event: ExtensionHookEvent,
+        payload: Option<&str>,
+    ) {
+        let Some(runtime) = self.inner.extension_runtime.get().cloned() else {
+            return;
+        };
+        let meta = lock(&self.inner.hook_meta).get(session_id).cloned();
+        let Some(context) = self.build_hook_context(session_id, event, payload, meta) else {
+            return;
+        };
+        runtime.dispatch_hook(&context);
+    }
+
+    fn dispatch_exit_hooks_later(
+        &self,
+        session_id: &str,
+        meta: Option<HookRunMeta>,
+        told: bool,
+        is_child: bool,
+    ) {
+        if told {
+            return;
+        }
+        let Some(runtime) = self.inner.extension_runtime.get().cloned() else {
+            return;
+        };
+        let Some(stop_ctx) =
+            self.build_hook_context(session_id, ExtensionHookEvent::Stop, None, meta.clone())
+        else {
+            return;
+        };
+        let subagent_ctx = if is_child {
+            self.build_hook_context(session_id, ExtensionHookEvent::SubagentStop, None, meta)
         } else {
-            (None, Some(instructions::withheld_note(decl)))
+            None
+        };
+        let _ = thread::Builder::new()
+            .name("agent-ext-hook".to_owned())
+            .spawn(move || {
+                runtime.dispatch_hook(&stop_ctx);
+                if let Some(subagent_ctx) = subagent_ctx {
+                    runtime.dispatch_hook(&subagent_ctx);
+                }
+            });
+    }
+
+    fn build_hook_context(
+        &self,
+        session_id: &str,
+        event: ExtensionHookEvent,
+        payload: Option<&str>,
+        meta: Option<HookRunMeta>,
+    ) -> Option<HookContext> {
+        let (kind, workspace_id, workspace_path, may_access_secrets) = match meta {
+            Some(meta) => (
+                meta.kind,
+                meta.workspace_id,
+                meta.workspace_path,
+                meta.may_access_secrets,
+            ),
+            None => {
+                let row = self.store().get_agent_session(session_id).ok().flatten()?;
+                let workspace_path = self
+                    .inner
+                    .config
+                    .workspaces
+                    .show_workspace(&row.workspace_id)
+                    .ok()
+                    .map(|ws| PathBuf::from(ws.path));
+                (row.kind, row.workspace_id, workspace_path, false)
+            }
+        };
+        let bounded =
+            payload.map(|text| bound_text(text, crate::extensions::MAX_HOOK_CONTEXT_PAYLOAD_BYTES));
+        let tool_name = extract_hook_target(event, &kind, bounded.as_deref());
+        Some(HookContext {
+            event,
+            session_id: session_id.to_owned(),
+            kind,
+            workspace_id,
+            workspace_path,
+            tool_name,
+            payload: bounded,
+            may_access_secrets,
         })
     }
 
@@ -2971,12 +3382,17 @@ impl Agents {
         // A turn that ended before the exit was told to the parent then (decision 0170).
         let told = live.get(&row.id).is_some_and(|run| run.finished);
         if let Some(catalog) = &catalog {
+            let exit_meta = self.take_hook_meta(&row.id);
             live.remove(&row.id);
             self.inner.found_transcripts.clear();
             // The exit rule reads the activity and result as they are now, under the status lock.
             if let Some(fresh) = self.store().get_agent_session(&row.id)? {
                 *row = fresh;
             }
+            let is_child = exit_meta
+                .as_ref()
+                .map_or(row.parent_id.is_some(), |meta| meta.is_child);
+            self.dispatch_exit_hooks_later(&row.id, exit_meta, told, is_child);
             // A terminal run of a kind that names its conversation in a history file learns its ref as the run ends
             // (decision 0054, amended), so a resume that follows names the conversation the run made.
             if matches!(run, RunRef::Terminal(_))
@@ -3102,6 +3518,29 @@ fn keeps_one_writer(kind: WorkspaceKind) -> bool {
         WorkspaceKind::Worktree | WorkspaceKind::Unknown => true,
         WorkspaceKind::Folder => false,
     }
+}
+
+fn validate_session_title(raw: &str) -> Result<String, AgentError> {
+    let title = raw.trim();
+    let count = title.chars().count();
+    if count == 0 || count > MAX_TITLE_CHARS || title.chars().any(char::is_control) {
+        return Err(AgentError::new(
+            codes::REQUEST_INVALID_PARAMS,
+            format!(
+                "a session title is 1 to {MAX_TITLE_CHARS} characters without control characters"
+            ),
+        ));
+    }
+    Ok(title.to_owned())
+}
+
+fn sanitize_imported_title(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_TITLE_CHARS).collect())
 }
 
 /// What a resume or a fork passes again of the model and the effort `origin` names (decision 0168): the ones the kind
@@ -3520,6 +3959,25 @@ pub(crate) mod tests {
         packages: Arc<dyn KindPackages>,
         vendor_search: VendorSearch,
     ) -> (Agents, String, tempfile::TempDir) {
+        service_with_env(packages, vendor_search, None)
+    }
+
+    /// [`service`], with `vendor_env` injected for tests that verify real vendor home behaviour against a fake home.
+    pub(crate) fn service_with_vendor_env(
+        vendor_env: Option<crate::VendorEnv>,
+    ) -> (Agents, String, tempfile::TempDir) {
+        service_with_env(
+            Arc::new(crate::BuiltInPackages),
+            VendorSearch::fixed(SearchEnv::current()),
+            vendor_env,
+        )
+    }
+
+    fn service_with_env(
+        packages: Arc<dyn KindPackages>,
+        vendor_search: VendorSearch,
+        vendor_env: Option<crate::VendorEnv>,
+    ) -> (Agents, String, tempfile::TempDir) {
         let profile = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
         let project = ProjectRow {
@@ -3565,7 +4023,7 @@ pub(crate) mod tests {
             conversations_default: std::env::temp_dir().join("MassOrca").join("Conversations"),
             env_provider: None,
             kind_packages: packages,
-            vendor_env: None,
+            vendor_env,
             vendor_search,
             kind_settings: Some(crate::KindSettingsStore::in_memory()),
         });
@@ -3867,6 +4325,7 @@ pub(crate) mod tests {
             model: None,
             effort: None,
             fast: None,
+            trust_vendor_home: None,
         }
     }
 
@@ -4853,5 +5312,222 @@ mod preview_tests {
             preview_of(&wide).unwrap().chars().count(),
             MAX_PREVIEW_CHARS
         );
+    }
+}
+
+#[cfg(test)]
+mod extension_runtime_tests {
+    use super::*;
+    use crate::extensions::{ExtensionInstruction, ExtensionOutputStyle, ExtensionSubagent};
+    use crate::provided_env::ProvidedEnv;
+    use zeroize::Zeroizing;
+
+    struct FakeRuntime {
+        extensions: AgentLaunchExtensions,
+        dispatched: Mutex<Vec<HookContext>>,
+    }
+
+    impl ExtensionRuntime for FakeRuntime {
+        fn launch_extensions(
+            &self,
+            _project_id: &str,
+            grant: SecretGrant,
+        ) -> Result<AgentLaunchExtensions, AgentError> {
+            let mut out = self.extensions.clone();
+            if !matches!(grant, SecretGrant::Provide) {
+                out.provided_env = ProvidedEnv::default();
+            }
+            Ok(out)
+        }
+
+        fn subagents(&self) -> Vec<ExtensionSubagent> {
+            self.extensions.subagents.clone()
+        }
+
+        fn dispatch_hook(&self, context: &HookContext) {
+            lock(&self.dispatched).push(context.clone());
+        }
+    }
+
+    #[test]
+    fn instructions_for_includes_extensions_even_past_delegation_depth() {
+        let (agents, _, profile) = super::tests::service_with(Arc::new(crate::BuiltInPackages));
+        let decl = crate::built_ins()
+            .into_iter()
+            .find(|kind| kind.id == "claude")
+            .unwrap();
+        let mut no_probe = decl.clone();
+        no_probe.instructions.as_mut().unwrap().supported_when = None;
+        let ext = AgentLaunchExtensions {
+            instructions: vec![ExtensionInstruction {
+                id: "acme.a/rule".to_owned(),
+                package_id: "acme.a".to_owned(),
+                title: Some("Rule".to_owned()),
+                content: "Always check types.".to_owned(),
+            }],
+            output_styles: vec![ExtensionOutputStyle {
+                id: "acme.a/terse".to_owned(),
+                package_id: "acme.a".to_owned(),
+                name: "Terse".to_owned(),
+                description: None,
+                content: "Short replies.".to_owned(),
+            }],
+            subagents: vec![ExtensionSubagent {
+                id: "acme.a/rev".to_owned(),
+                package_id: "acme.a".to_owned(),
+                name: "Reviewer".to_owned(),
+                description: "Reviews diffs.".to_owned(),
+                document: PathBuf::from("subagents/rev.md"),
+                content: "Check correctness.".to_owned(),
+            }],
+            ..AgentLaunchExtensions::default()
+        };
+
+        let (at_root, withheld) = agents
+            .instructions_for(&no_probe, profile.path(), 0, Some(&ext))
+            .unwrap();
+        assert_eq!(withheld, None);
+        let at_root = at_root.unwrap();
+        assert!(at_root.contains("massorca agent delegate"));
+        assert!(at_root.contains("Always check types."));
+        assert!(at_root.contains("Short replies."));
+        assert!(at_root.contains("Reviewer (Reviews diffs.)"));
+
+        let (past_depth, withheld_past) = agents
+            .instructions_for(
+                &no_probe,
+                profile.path(),
+                DELEGATION_DEPTH_DEFAULT,
+                Some(&ext),
+            )
+            .unwrap();
+        assert_eq!(withheld_past, None);
+        let past_depth = past_depth.unwrap();
+        assert!(!past_depth.contains("massorca agent delegate"));
+        assert!(past_depth.contains("Always check types."));
+    }
+
+    #[test]
+    fn contributed_subagents_and_hook_dispatch_require_valid_token() {
+        let (agents, workspace_id, _profile) =
+            super::tests::service_with(Arc::new(crate::BuiltInPackages));
+        let runtime = Arc::new(FakeRuntime {
+            extensions: AgentLaunchExtensions {
+                subagents: vec![ExtensionSubagent {
+                    id: "acme.a/rev".to_owned(),
+                    package_id: "acme.a".to_owned(),
+                    name: "Reviewer".to_owned(),
+                    description: "Reviews.".to_owned(),
+                    document: PathBuf::from("subagents/rev.md"),
+                    content: "Review body".to_owned(),
+                }],
+                provided_env: ProvidedEnv::new(vec![(
+                    "EXT_SECRET".to_owned(),
+                    Zeroizing::new("secret-val".to_owned()),
+                )]),
+                ..AgentLaunchExtensions::default()
+            },
+            dispatched: Mutex::new(Vec::new()),
+        });
+        agents.set_extension_runtime(runtime.clone());
+        assert_eq!(agents.contributed_subagents().len(), 1);
+        assert!(
+            agents
+                .launch_extensions_for("p", SecretGrant::Withhold("no"))
+                .unwrap()
+                .unwrap()
+                .provided_env
+                .is_empty()
+        );
+        assert!(
+            !agents
+                .launch_extensions_for("p", SecretGrant::Provide)
+                .unwrap()
+                .unwrap()
+                .provided_env
+                .is_empty()
+        );
+
+        let session_id = new_id();
+        agents
+            .store()
+            .insert_agent_session(&AgentSessionRow {
+                id: session_id.clone(),
+                kind: "claude".to_owned(),
+                workspace_id: workspace_id.clone(),
+                parent_id: None,
+                title: None,
+                read_only: false,
+                agent_ref: None,
+                terminal_id: None,
+                request_id: None,
+                created_at: now_ms(),
+                exit: None,
+                activity: None,
+                result: None,
+                brought_back_at: None,
+                holds_secrets: false,
+                mode: RunMode::default(),
+                pending_permission_mode: None,
+                retained: false,
+                released_at: None,
+            })
+            .unwrap();
+        let decl = crate::built_ins()
+            .into_iter()
+            .find(|k| k.id == "claude")
+            .unwrap();
+        lock(&agents.inner.status).insert(
+            session_id.clone(),
+            LiveRun {
+                token: "good-token".to_owned(),
+                rules: HookRules::of(&decl),
+                prompt: PromptRules::of(&decl),
+                pending: None,
+                pending_switch: None,
+                typed_since_report: false,
+                settle_until: None,
+                switching: false,
+                delivering: false,
+                finished: false,
+                account: None,
+            },
+        );
+        agents.register_hook_meta(
+            &session_id,
+            HookRunMeta {
+                kind: "claude".to_owned(),
+                workspace_id,
+                workspace_path: None,
+                may_access_secrets: false,
+                is_child: false,
+                chat: false,
+                has_vendor_start: true,
+                has_vendor_prompt: true,
+            },
+        );
+
+        let refused = agents.hook(&AgentHookParams {
+            session: session_id.clone(),
+            token: "wrong-token".to_owned(),
+            event: "PostToolUse".to_owned(),
+            payload: Some(r#"{"tool_name":"Bash"}"#.to_owned()),
+        });
+        assert!(refused.is_err());
+        assert!(lock(&runtime.dispatched).is_empty());
+
+        agents
+            .hook(&AgentHookParams {
+                session: session_id,
+                token: "good-token".to_owned(),
+                event: "PostToolUse".to_owned(),
+                payload: Some(r#"{"tool_name":"Bash"}"#.to_owned()),
+            })
+            .expect("valid hook token succeeds");
+        let events = lock(&runtime.dispatched);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, ExtensionHookEvent::PostToolUse);
+        assert_eq!(events[0].tool_name.as_deref(), Some("Bash"));
+        assert!(!events[0].may_access_secrets);
     }
 }

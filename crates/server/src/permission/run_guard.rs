@@ -165,6 +165,7 @@ const READS: &[&str] = &[
     "extensions.points",
     "extensions.program_reinstall_review",
     "extensions.program_update_review",
+    "extensions.settings.get",
     "file.list",
     "file.read",
     "file.read_recorded",
@@ -369,8 +370,10 @@ const HOST_WIDE: &[&str] = &[
     "extensions.remove",
     "extensions.rollback",
     "extensions.set_enabled",
+    "extensions.settings.set",
     "extensions.update",
-    // The host user's own Claude Code and Codex conversations (decision 0157).
+    // The host user's own Claude Code and Codex conversations (decisions 0157, 0246).
+    "history.import",
     "history.list",
     "history.show",
     "host.forward",
@@ -389,6 +392,11 @@ const HOST_WIDE: &[&str] = &[
     "skills.agents",
     "skills.bundled.install",
     "skills.bundled.refresh",
+    "skills.delete",
+    "skills.delete_preview",
+    "skills.trash.list",
+    "skills.trash.purge",
+    "skills.trash.restore",
     "team.rm",
 ];
 

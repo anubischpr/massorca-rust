@@ -651,6 +651,10 @@ pub struct TeamDelegateParams {
     /// A key for this call: a repeat from the same parent task returns the child the first call made (decision 0128).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Pick the teammate bot automatically from its kind's cached `usage/1` quota headroom (`auto-route/1`, decision
+    /// 0247). Cannot be combined with `bot`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto: bool,
 }
 
 impl fmt::Debug for TeamDelegateParams {
@@ -660,6 +664,7 @@ impl fmt::Debug for TeamDelegateParams {
             .field("text", &"[redacted]")
             .field("team", &self.team)
             .field("read_only", &self.read_only)
+            .field("auto", &self.auto)
             .field("request_id", &self.request_id)
             .field("session", &self.session)
             .field(
@@ -671,13 +676,16 @@ impl fmt::Debug for TeamDelegateParams {
 }
 
 /// Result of `team.delegate`: the child task, started when its bot could start.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TeamDelegated {
     pub task: Task,
     /// The task the child is linked to: the one the delegating run works on.
     pub parent: String,
-    /// `true` when competence picked the bot because `bot` was absent.
+    /// `true` when competence or auto-routing picked the bot because `bot` was absent.
     pub picked: bool,
+    /// Automatic routing decision metadata when `auto: true` was used (`auto-route/1`, decision 0247).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<super::agents::AutoRouteDecision>,
 }
 
 /// Result of `team.delegation_tree`: a task and the children it delegated, oldest first.

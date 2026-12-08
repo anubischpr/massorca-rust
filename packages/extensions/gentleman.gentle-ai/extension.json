@@ -1,0 +1,121 @@
+{
+  "id": "gentleman.gentle-ai",
+  "name": "Gentle AI",
+  "version": "0.1.0",
+  "publisher": "gentleman",
+  "description": "Spec-Driven Development (SDD) instructions, mentor output styles, workflow skills, and subagent templates.",
+  "api": "1.0",
+  "requires": {
+    "massorca": ">=0.1.0"
+  },
+  "surfaces": ["desktop"],
+  "modes": ["workspaces"],
+  "readme": "README.md",
+  "contributes": {
+    "instructions": [
+      {
+        "id": "methodology",
+        "title": "SDD and Engineering Mentor Methodology",
+        "path": "instructions/methodology.md"
+      }
+    ],
+    "outputStyles": [
+      {
+        "id": "gentleman-teacher",
+        "name": "Gentleman Teacher",
+        "description": "Warm, direct senior-architect mentor tone with strict artifact neutrality.",
+        "path": "outputStyles/gentleman-teacher.md"
+      },
+      {
+        "id": "neutral",
+        "name": "Neutral",
+        "description": "Concise, matter-of-fact engineering style without persona flourishes.",
+        "path": "outputStyles/neutral.md"
+      }
+    ],
+    "skills": [
+      {
+        "id": "sdd-workflow",
+        "title": "SDD Workflow",
+        "path": "skills/sdd-workflow"
+      },
+      {
+        "id": "judgment-day",
+        "title": "Judgment Day Dual Review",
+        "path": "skills/judgment-day"
+      }
+    ],
+    "subagents": [
+      {
+        "id": "sdd-explorer",
+        "name": "SDD Explorer",
+        "description": "Read-only codebase explorer that maps files, symbols, and call paths.",
+        "path": "subagents/sdd-explorer.md"
+      },
+      {
+        "id": "sdd-verifier",
+        "name": "SDD Verifier",
+        "description": "Independent verifier that checks changes against specification requirements.",
+        "path": "subagents/sdd-verifier.md"
+      },
+      {
+        "id": "sdd-reviewer",
+        "name": "SDD Reviewer",
+        "description": "Adversarial reviewer focused on correctness, risk, and test evidence.",
+        "path": "subagents/sdd-reviewer.md"
+      }
+    ],
+    "settings": [
+      {
+        "key": "instructions_enabled",
+        "title": "Enable methodology instructions",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Injects SDD and engineering mentor guidelines into workspace agent runs."
+      },
+      {
+        "key": "output_styles_enabled",
+        "title": "Enable output styles",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Allows Gentle AI output style guidance to be applied to agent responses."
+      },
+      {
+        "key": "output_style",
+        "title": "Active output style",
+        "type": "enum",
+        "section": "basic",
+        "choices": ["gentleman-teacher", "neutral", "none"],
+        "default": "gentleman-teacher",
+        "help": "Selects which Gentle AI output style is active during agent runs."
+      },
+      {
+        "key": "skills_enabled",
+        "title": "Enable workflow skills",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Controls whether contributed SDD and review skills are active."
+      },
+      {
+        "key": "subagents_enabled",
+        "title": "Enable subagent templates",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Registers SDD Explorer, Verifier, and Reviewer subagent templates for runs."
+      }
+    ]
+  },
+  "listing": {
+    "logo": "media/icon.svg",
+    "category": "extensions",
+    "developer": {
+      "name": "Gentleman Programming",
+      "url": "https://github.com/Gentleman-Programming"
+    },
+    "website": "https://github.com/Gentleman-Programming/gentle-ai"
+  }
+}

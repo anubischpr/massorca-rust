@@ -12,7 +12,9 @@ use massorca_protocol::methods::agents::{
 use massorca_protocol::methods::chat::{ChatEvent, ChatHistoryPage};
 use massorca_protocol::methods::config::{ConfigValue, DEFAULT_OWNER};
 use massorca_protocol::methods::devices::{DeviceInfo, NetworkStatus};
-use massorca_protocol::methods::extensions::ExtensionItem;
+use massorca_protocol::methods::extensions::{
+    ExtensionItem, ExtensionSettingValue, ExtensionSettings,
+};
 use massorca_protocol::methods::git::log::GitLog;
 use massorca_protocol::methods::git::status::GitStatus;
 use massorca_protocol::methods::projects::Project;
@@ -101,6 +103,8 @@ pub enum StoreUpdate {
     AgentOptionsLiveOffered(bool),
     /// Whether the service keeps an agent kind's launch settings (`agent-settings/1`), read on each connect.
     AgentSettingsOffered(bool),
+    /// Whether the service keeps per-package extension settings (`extension-settings/1`), read on each connect.
+    ExtensionSettingsOffered(bool),
     /// Whether the service makes a taken workspace name unique itself (`workspace-unique-name/1`), read on each connect.
     WorkspaceUniqueNameOffered(bool),
     /// Whether the service renames a name it chose (`workspace-rename/1`), read on each connect.
@@ -111,6 +115,10 @@ pub enum StoreUpdate {
     GitProjectBranchesOffered(bool),
     /// Whether the service turns a folder project into a git project (`project-init-git/1`), read on each connect.
     ProjectInitGitOffered(bool),
+    /// Whether the service offers `history.list` and `history.show` (`history/1`), read on each connect.
+    HistoryOffered(bool),
+    /// Whether the service offers `history.import` (`history-import/1`), read on each connect.
+    HistoryImportOffered(bool),
     /// Whether the service reports usage (`usage/1`), read on each connect.
     UsageOffered(bool),
     /// The usage readings the service holds for this computer, read again after a change; replaces what was held.
@@ -133,6 +141,8 @@ pub enum StoreUpdate {
     ProgramUpdateOffered(bool),
     /// Whether the service offers host program reinstalls (`extensions-reinstall/1`, decision 0155).
     ProgramReinstallOffered(bool),
+    /// Whether the service offers automatic quota-headroom routing on delegation (`auto-route/1`, decision 0247).
+    AutoRouteOffered(bool),
     /// Each agent kind's chat support as `agent.kinds` lists it, by kind id, after a connect. Replaces what was held.
     AgentKindChatResync(BTreeMap<String, KindChat>),
     /// What the git watch and the git calls learned about one workspace.
@@ -143,6 +153,13 @@ pub enum StoreUpdate {
     TeamRoom(TeamRoomRead),
     /// What the extension reads learned: the installed packages and the catalogue, each replaced as a whole.
     Extensions(ExtensionsRead),
+    /// One installed extension package's settings, read or updated via `extension-settings/1`.
+    ExtensionSettings(ExtensionSettings),
+    /// One setting of an installed extension package updated via `extensions.settings.set`.
+    ExtensionSettingChanged {
+        id: String,
+        value: ExtensionSettingValue,
+    },
     /// What a paired host's Marketplace reads answered; the newest answer per host is kept.
     HostMarketplace(HostMarketplaceRead),
     /// What a discovery of skills answered, for This computer or a paired host; the newest answer per host is kept.
@@ -354,6 +371,8 @@ pub struct StoreState {
     pub extension_read: u64,
     /// The installed packages and the catalogue, once read; `None` while the service cannot be asked.
     pub extensions: Option<ExtensionsRead>,
+    /// Per-package settings last read or updated for installed packages, by package id.
+    pub package_settings: BTreeMap<String, ExtensionSettings>,
     /// The newest Marketplace answer of each paired host, by host name.
     pub host_listings: BTreeMap<String, HostMarketplaceRead>,
     /// The agent sessions each paired host last reported, by host name (STAT-16).
@@ -393,6 +412,8 @@ pub struct StoreState {
     pub agent_options_live: bool,
     /// Whether the service offers `agent.settings.get` and `set` (`agent-settings/1`); without it no item shows launch settings.
     pub agent_settings: bool,
+    /// Whether the service offers `extensions.settings.get` and `set` (`extension-settings/1`); without it packages have no live settings.
+    pub extension_settings: bool,
     /// Whether the service makes a taken workspace name unique itself (`workspace-unique-name/1`); without it a derived
     /// name is retried with a suffix on the client.
     pub workspace_unique_name: bool,
@@ -406,6 +427,10 @@ pub struct StoreState {
     /// Whether the service turns a folder project into a git project (`project-init-git/1`), so the No Git warning
     /// offers Initialize Git.
     pub project_init_git: bool,
+    /// Whether the service offers `history/1` (`history.list`, `history.show`).
+    pub history_offered: bool,
+    /// Whether the service offers `history-import/1` (`history.import`).
+    pub history_import_offered: bool,
     /// Whether the service reports usage (`usage/1`); without it the rail says that it needs a newer MassOrca.
     pub usage_offered: bool,
     /// The usage this computer's service last reported; `None` until the first read.
@@ -426,6 +451,8 @@ pub struct StoreState {
     pub program_update: bool,
     /// Whether the service offers `extensions-reinstall/1`; without it no installed program shows Reinstall.
     pub program_reinstall: bool,
+    /// Whether the service offers `auto-route/1` on `agent.delegate`; without it automatic routing stays hidden.
+    pub auto_route_offered: bool,
     /// Each agent kind's chat support by kind id (decision 0101, D10); a kind absent from it cannot chat.
     pub agent_kind_chat: BTreeMap<String, KindChat>,
     /// The transcript of each followed chat session, by session id (decision 0101).
@@ -468,6 +495,7 @@ impl Default for StoreState {
             secrets: SecretsState::default(),
             extension_read: 0,
             extensions: None,
+            package_settings: BTreeMap::new(),
             host_listings: BTreeMap::new(),
             host_sessions: BTreeMap::new(),
             forgotten_hosts: BTreeSet::new(),
@@ -487,11 +515,14 @@ impl Default for StoreState {
             agent_fast: false,
             agent_options_live: false,
             agent_settings: false,
+            extension_settings: false,
             workspace_unique_name: false,
             workspace_rename: false,
             workspace_in_place: false,
             git_project_branches: false,
             project_init_git: false,
+            history_offered: false,
+            history_import_offered: false,
             usage_offered: false,
             usage: None,
             tools: None,
@@ -502,6 +533,7 @@ impl Default for StoreState {
             workspace_pin: false,
             program_update: false,
             program_reinstall: false,
+            auto_route_offered: false,
             agent_kind_chat: BTreeMap::new(),
             chat: BTreeMap::new(),
             chat_refused: BTreeMap::new(),
@@ -533,6 +565,8 @@ impl StoreState {
                 if !state.is_connected() {
                     self.teams = None;
                     self.extensions = None;
+                    self.extension_settings = false;
+                    self.package_settings.clear();
                 }
                 self.connection = state;
             }
@@ -642,6 +676,7 @@ impl StoreState {
             StoreUpdate::AgentFastOffered(offered) => self.agent_fast = offered,
             StoreUpdate::AgentOptionsLiveOffered(offered) => self.agent_options_live = offered,
             StoreUpdate::AgentSettingsOffered(offered) => self.agent_settings = offered,
+            StoreUpdate::ExtensionSettingsOffered(offered) => self.extension_settings = offered,
             StoreUpdate::WorkspaceUniqueNameOffered(offered) => {
                 self.workspace_unique_name = offered;
             }
@@ -649,6 +684,8 @@ impl StoreState {
             StoreUpdate::WorkspaceInPlaceOffered(offered) => self.workspace_in_place = offered,
             StoreUpdate::GitProjectBranchesOffered(offered) => self.git_project_branches = offered,
             StoreUpdate::ProjectInitGitOffered(offered) => self.project_init_git = offered,
+            StoreUpdate::HistoryOffered(offered) => self.history_offered = offered,
+            StoreUpdate::HistoryImportOffered(offered) => self.history_import_offered = offered,
             StoreUpdate::UsageOffered(offered) => self.usage_offered = offered,
             StoreUpdate::UsageResync(list) => self.usage = Some(list),
             StoreUpdate::UsageRefreshed(list) => {
@@ -662,6 +699,7 @@ impl StoreState {
             StoreUpdate::WorkspacePinOffered(offered) => self.workspace_pin = offered,
             StoreUpdate::ProgramUpdateOffered(offered) => self.program_update = offered,
             StoreUpdate::ProgramReinstallOffered(offered) => self.program_reinstall = offered,
+            StoreUpdate::AutoRouteOffered(offered) => self.auto_route_offered = offered,
             StoreUpdate::AgentKindChatResync(chats) => self.agent_kind_chat = chats,
             StoreUpdate::Chat { session, event } => {
                 self.chat_refused.remove(&session);
@@ -695,6 +733,14 @@ impl StoreState {
             }
             StoreUpdate::TeamRoom(read) => keep_newest(&mut self.team_rooms, read),
             StoreUpdate::Extensions(read) => self.apply_extensions(read),
+            StoreUpdate::ExtensionSettings(settings) => {
+                self.package_settings.insert(settings.id.clone(), settings);
+            }
+            StoreUpdate::ExtensionSettingChanged { id, value } => {
+                if let Some(settings) = self.package_settings.get_mut(&id) {
+                    replace_by(&mut settings.settings, value, |item| item.key.clone());
+                }
+            }
             StoreUpdate::HostMarketplace(read) => self.apply_host_marketplace(read),
             StoreUpdate::HostSessions(read) => self.apply_host_sessions(read),
             StoreUpdate::Skills(read) => self.apply_skills(read),
@@ -789,6 +835,10 @@ impl StoreState {
             return;
         }
         self.extension_read = read.number;
+        if let Ok(installed) = &read.installed {
+            self.package_settings
+                .retain(|id, _| installed.iter().any(|item| &item.id == id));
+        }
         self.extensions = Some(read);
     }
 
@@ -1328,6 +1378,7 @@ pub(crate) mod fixtures {
             model: None,
             effort: None,
             fast: None,
+            auto: false,
         }
     }
 
@@ -1336,6 +1387,7 @@ pub(crate) mod fixtures {
         massorca_protocol::methods::agents::AgentDelegated {
             session: crate::service::fixtures::base_agent_session(),
             note: None,
+            routing: None,
         }
     }
 
@@ -1357,6 +1409,7 @@ pub(crate) mod fixtures {
             model: None,
             effort: None,
             fast: None,
+            trust_vendor_home: None,
         }
     }
 
@@ -2286,6 +2339,17 @@ mod tests {
         assert!(!state.agent_fast, "no read yet: Fast stays off");
         state.apply(StoreUpdate::AgentFastOffered(true), Instant::now());
         assert!(state.agent_fast);
+    }
+
+    #[test]
+    fn the_store_holds_whether_the_service_offers_auto_route() {
+        let mut state = StoreState::default();
+        assert!(
+            !state.auto_route_offered,
+            "no read yet: automatic delegation routing stays hidden"
+        );
+        state.apply(StoreUpdate::AutoRouteOffered(true), Instant::now());
+        assert!(state.auto_route_offered);
     }
 
     fn resynced() -> StoreState {

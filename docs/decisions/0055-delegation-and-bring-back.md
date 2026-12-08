@@ -82,3 +82,6 @@ worktree at once; parallel children always get their own worktree.
   (decision 0002). A host without capability `agent-delegate-options/1` would ignore them and start the child with
   defaults, so a client refuses a call that names one when the service does not offer the capability, as it refuses
   `agent.fork` without `agent-fork/1` (decision 0168). `agent delegate` takes them as `--model`, `--effort` and `--fast`.
+- *Amended 2026-12-06:* `agent.delegate` accepts `auto: true` (`--auto` on `massorca agent delegate`, capability
+  `auto-route/1`) to pick an eligible startable kind from cached `usage/1` quota headroom instead of defaulting to the
+  parent's kind (see decision 0247).

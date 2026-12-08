@@ -1,0 +1,113 @@
+{
+  "id": "gentleman.engram",
+  "name": "Engram",
+  "version": "0.1.0",
+  "publisher": "gentleman",
+  "description": "Persistent cross-session agent memory protocol, memory hygiene skill, and optional Engram MCP server.",
+  "api": "1.0",
+  "requires": {
+    "massorca": ">=0.1.0"
+  },
+  "surfaces": ["desktop"],
+  "modes": ["workspaces"],
+  "readme": "README.md",
+  "permissions": [
+    {
+      "kind": "process",
+      "scope": {
+        "programs": ["engram"]
+      },
+      "reason": "Launches the local `engram mcp` stdio server when MCP memory tools are enabled."
+    },
+    {
+      "kind": "secrets",
+      "scope": {
+        "names": ["ENGRAM_AUTH_TOKEN"]
+      },
+      "reason": "Passes an optional Vault secret reference (`ENGRAM_AUTH_TOKEN`) to the Engram MCP environment when remote mode is configured."
+    }
+  ],
+  "contributes": {
+    "instructions": [
+      {
+        "id": "memory-protocol",
+        "title": "Engram Persistent Memory Protocol",
+        "path": "instructions/memory-protocol.md"
+      }
+    ],
+    "skills": [
+      {
+        "id": "memory-hygiene",
+        "title": "Memory Hygiene",
+        "path": "skills/memory-hygiene"
+      }
+    ],
+    "mcpServers": [
+      {
+        "id": "engram-mcp",
+        "command": ["engram", "mcp"]
+      }
+    ],
+    "settings": [
+      {
+        "key": "server_url",
+        "title": "Server URL",
+        "type": "string",
+        "section": "basic",
+        "default": "",
+        "placeholder": "https://engram.example.com",
+        "help": "Optional remote Engram server URL; leave empty for local mode."
+      },
+      {
+        "key": "auth_token_ref",
+        "title": "Auth token Vault reference",
+        "type": "secret_ref",
+        "section": "basic",
+        "default": "",
+        "placeholder": "ENGRAM_AUTH_TOKEN",
+        "help": "Vault secret name holding an optional Engram auth token."
+      },
+      {
+        "key": "instructions_enabled",
+        "title": "Enable memory protocol instructions",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Inject persistent-memory save, search, and session-close guidance into agent runs."
+      },
+      {
+        "key": "skills_enabled",
+        "title": "Enable memory hygiene skill",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Expose the memory-hygiene skill for curating durable project observations."
+      },
+      {
+        "key": "mcp_enabled",
+        "title": "Enable Engram MCP server",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Launch the engram mcp server for agent sessions."
+      },
+      {
+        "key": "auto_capture_enabled",
+        "title": "Enable automatic memory capture",
+        "type": "boolean",
+        "section": "advanced",
+        "default": true,
+        "help": "Prompt agents to proactively save architectural decisions, bugfixes, and non-obvious discoveries."
+      }
+    ]
+  },
+  "listing": {
+    "logo": "media/icon.svg",
+    "category": "extensions",
+    "developer": {
+      "name": "Gentleman Programming",
+      "url": "https://github.com/Gentleman-Programming/engram"
+    },
+    "website": "https://github.com/Gentleman-Programming/engram"
+  }
+}

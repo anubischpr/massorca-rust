@@ -6,12 +6,13 @@ use super::catalogue::{ItemIcon, identity_mark, item_mark, kind_icon};
 use super::host_pick::host_picker_row;
 use super::item_images;
 use super::launch_settings::launch_section;
+use super::package_settings_view::package_settings_section;
 use crate::model::home_start::HOME_START;
 use crate::model::marketplace::{
-    AccountActivity, AccountState, AccountView, ItemState, MarketplaceItem, MarketplaceItemId,
-    PARTS, Part, ProblemAlert, ProblemTone, absent_reason, account_block, advanced_rows,
-    banner_palette_slot, banner_tag, connection_rows, information, information_links,
-    problem_alert, settings_rows, state_chip, uninstall_body,
+    AccountActivity, AccountState, AccountView, ContributionGroup, ItemState, MarketplaceItem,
+    MarketplaceItemId, PARTS, Part, ProblemAlert, ProblemTone, absent_reason, account_block,
+    advanced_rows, banner_palette_slot, banner_tag, connection_rows, contribution_groups,
+    information, information_links, problem_alert, settings_rows, state_chip, uninstall_body,
 };
 use crate::model::settings_sections::NOT_AVAILABLE;
 use crate::shell::Shell;
@@ -80,7 +81,7 @@ pub(super) fn item_page(
                 None => continue,
             },
             Part::Connection => connection(frame, item, cx),
-            Part::Information => information_section(item, cx),
+            Part::Information => information_section(frame, item, cx),
             Part::Settings => settings_section(frame, item, cx),
             Part::AdvancedOptions => advanced_section(frame, item, cx),
             Part::DangerZone => danger_section(frame, item),
@@ -460,8 +461,8 @@ pub(super) fn alert(message: &str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// Part 6: the description, then the rows: Developer, Category, and what else applies.
-fn information_section(item: &MarketplaceItem, cx: &App) -> AnyElement {
+/// Part 6: the description, then the rows: Developer, Category, Contributions, and what else applies.
+fn information_section(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &App) -> AnyElement {
     let theme = *cx.theme();
     let p = &theme.palette;
     let mut rows = div().flex().flex_col().gap(px(SPACE_2));
@@ -489,6 +490,35 @@ fn information_section(item: &MarketplaceItem, cx: &App) -> AnyElement {
                 ),
         );
     }
+    let contributions = contribution_groups(item, &frame.snapshot);
+    if !contributions.is_empty() {
+        rows = rows.child(contributions_row(&contributions, cx));
+    }
+    if let Some(problem) = frame.snapshot.point_problem_for(item) {
+        rows = rows.child(
+            div()
+                .debug_selector(|| "marketplace-contribution-problem".to_owned())
+                .flex()
+                .items_start()
+                .gap(px(SPACE_4))
+                .child(
+                    div()
+                        .w(px(160.0))
+                        .flex_none()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.text.tertiary)
+                        .child("Point status"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_style(TYPE_BODY_SM)
+                        .text_color(p.status.danger_fg)
+                        .child(format!("{} ({})", problem.message, problem.code)),
+                ),
+        );
+    }
     for (label, url) in information_links(item) {
         rows = rows.child(link_row(label, url, cx));
     }
@@ -504,6 +534,53 @@ fn information_section(item: &MarketplaceItem, cx: &App) -> AnyElement {
         )
         .child(rows);
     part_section("marketplace-part-information", "Information", body, cx)
+}
+
+/// The registered extension point badges and entry names shown in Part::Information.
+fn contributions_row(groups: &[ContributionGroup], cx: &App) -> AnyElement {
+    let theme = *cx.theme();
+    let p = &theme.palette;
+    let mut badges = div().flex().flex_wrap().gap(px(SPACE_2));
+    let mut details = div().flex().flex_col().gap(px(SPACE_1));
+    for group in groups {
+        let key = group.key;
+        let badge_label = format!("{} ({})", group.label, group.entries.len());
+        badges = badges.child(
+            div()
+                .debug_selector(move || format!("marketplace-contribution-{key}"))
+                .child(Badge::tag(badge_label)),
+        );
+        details = details.child(
+            div()
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.secondary)
+                .child(format!("{}: {}", group.label, group.entries.join(", "))),
+        );
+    }
+    div()
+        .debug_selector(|| "marketplace-contributions".to_owned())
+        .flex()
+        .items_start()
+        .gap(px(SPACE_4))
+        .child(
+            div()
+                .w(px(160.0))
+                .flex_none()
+                .text_style(TYPE_BODY_SM)
+                .text_color(p.text.tertiary)
+                .child("Contributions"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_2))
+                .child(badges)
+                .child(details),
+        )
+        .into_any_element()
 }
 
 /// One Information row whose value is a link: pressing it opens the page in the browser.
@@ -542,7 +619,13 @@ fn link_row(label: &'static str, url: String, cx: &App) -> AnyElement {
 fn settings_section(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &App) -> AnyElement {
     let theme = *cx.theme();
     let p = &theme.palette;
-    let rows = settings_rows(item);
+    let package = package_settings_section(frame, item, cx);
+    let rows: Vec<(&'static str, &'static str)> = if package.is_some() && item.agent_kind.is_none()
+    {
+        Vec::new()
+    } else {
+        settings_rows(item)
+    };
     let launch = launch_section(frame, item, cx);
     let mut body = div().flex().flex_col().gap(px(SPACE_2));
     let switch = match (&item.extension, &item.state) {
@@ -552,7 +635,7 @@ fn settings_section(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &App) 
     if let Some(enabled) = switch {
         body = body.child(enabled_row(frame, item, enabled, cx));
     }
-    if rows.is_empty() && switch.is_none() && launch.is_none() {
+    if rows.is_empty() && switch.is_none() && launch.is_none() && package.is_none() {
         let text = if item.state.is_installed() {
             "This item has no settings."
         } else {
@@ -594,6 +677,9 @@ fn settings_section(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &App) 
                 )
                 .child(Badge::text(NOT_AVAILABLE).tone(BadgeTone::Neutral)),
         );
+    }
+    if let Some(section) = package {
+        body = body.child(section);
     }
     if let Some(section) = launch {
         body = body.child(section);

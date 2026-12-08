@@ -22,13 +22,19 @@ use massorca_protocol::methods::commands::{self, CommandTable};
 use massorca_protocol::methods::config::{self, ConfigKey, ConfigList, ConfigSet, ConfigValue};
 use massorca_protocol::methods::events;
 use massorca_protocol::methods::history::{
-    self, HistoryList, HistoryListParams, HistoryShow, HistoryShowParams,
+    self, HistoryImportParams, HistoryImportResult, HistoryList, HistoryListParams, HistoryShow,
+    HistoryShowParams,
 };
 use massorca_protocol::methods::host::{self, HostMemory, HostPorts};
 use massorca_protocol::methods::projects::{
     self, Project, ProjectAddParams, ProjectCloneParams, ProjectList, ProjectRef,
 };
 use massorca_protocol::methods::service::{self, ServiceInfo, ToolList, ToolsParams};
+use massorca_protocol::methods::skill_delete::{
+    self, SkillsDeleteParams, SkillsDeletePreviewParams, SkillsDeletePreviewResult,
+    SkillsDeleteResult, SkillsTrashListParams, SkillsTrashListResult, SkillsTrashPurgeParams,
+    SkillsTrashPurgeResult, SkillsTrashRestoreParams, SkillsTrashRestoreResult,
+};
 use massorca_protocol::methods::terminals::{
     self, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalDetails,
     TerminalInputParams, TerminalKillParams, TerminalList, TerminalListParams, TerminalRef,
@@ -49,7 +55,19 @@ use crate::terminal_attach::TerminalAttachment;
 
 /// Refuses a request the service cannot read: it offers no `capability`, so the request is never sent (decision 0094). A
 /// peer that predates the capability would misread the request, so the client does not send it at all.
-fn require_offered(offered: bool, capability: &str, what: &str) -> Result<(), ClientError> {
+pub(crate) fn require_offered_pub(
+    offered: bool,
+    capability: &str,
+    what: &str,
+) -> Result<(), ClientError> {
+    require_offered(offered, capability, what)
+}
+
+pub(crate) fn require_offered(
+    offered: bool,
+    capability: &str,
+    what: &str,
+) -> Result<(), ClientError> {
     if offered {
         Ok(())
     } else {
@@ -158,6 +176,20 @@ impl Client {
             history::SHOW,
         )?;
         self.call(history::SHOW, params).await
+    }
+
+    /// `history.import`: imports a local Claude Code or Codex conversation into a workspace (capability
+    /// `history-import/1`, decision 0246).
+    pub async fn history_import(
+        &self,
+        params: &HistoryImportParams,
+    ) -> Result<HistoryImportResult, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::HISTORY_IMPORT),
+            capabilities::HISTORY_IMPORT,
+            history::IMPORT,
+        )?;
+        self.call(history::IMPORT, params).await
     }
 
     /// `events.subscribe`: the change events the service publishes.
@@ -861,11 +893,19 @@ impl Client {
     }
 
     /// `agent.delegate`: starts a child session of a parent session; the child's record and an optional note. A call that
-    /// names the child's `model`, `effort` or `fast` needs capability `agent-delegate-options/1` (decision 0055).
+    /// names the child's `model`, `effort` or `fast` needs capability `agent-delegate-options/1` (decision 0055); `auto`
+    /// needs capability `auto-route/1` (decision 0247).
     pub async fn agent_delegate(
         &self,
         params: &AgentDelegateParams,
     ) -> Result<AgentDelegated, ClientError> {
+        if params.auto {
+            require_offered(
+                self.has_capability(capabilities::AUTO_ROUTE),
+                capabilities::AUTO_ROUTE,
+                "automatic routing for a delegated child",
+            )?;
+        }
         if carries_delegate_options(params) {
             require_offered(
                 self.has_capability(capabilities::AGENT_DELEGATE_OPTIONS),
@@ -1051,6 +1091,54 @@ impl Client {
     ) -> Result<GenerateTitleResult, ClientError> {
         self.call(agents::GENERATE_TITLE, params).await
     }
+
+    async fn skill_delete_call<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::SKILLS_DELETE),
+            capabilities::SKILLS_DELETE,
+            method,
+        )?;
+        self.call(method, params).await
+    }
+
+    pub async fn skills_delete_preview(
+        &self,
+        params: &SkillsDeletePreviewParams,
+    ) -> Result<SkillsDeletePreviewResult, ClientError> {
+        self.skill_delete_call(skill_delete::PREVIEW, params).await
+    }
+
+    pub async fn skills_delete(
+        &self,
+        params: &SkillsDeleteParams,
+    ) -> Result<SkillsDeleteResult, ClientError> {
+        self.skill_delete_call(skill_delete::DELETE, params).await
+    }
+
+    pub async fn skills_trash_list(&self) -> Result<SkillsTrashListResult, ClientError> {
+        self.skill_delete_call(skill_delete::TRASH_LIST, &SkillsTrashListParams::default())
+            .await
+    }
+
+    pub async fn skills_trash_restore(
+        &self,
+        params: &SkillsTrashRestoreParams,
+    ) -> Result<SkillsTrashRestoreResult, ClientError> {
+        self.skill_delete_call(skill_delete::TRASH_RESTORE, params)
+            .await
+    }
+
+    pub async fn skills_trash_purge(
+        &self,
+        params: &SkillsTrashPurgeParams,
+    ) -> Result<SkillsTrashPurgeResult, ClientError> {
+        self.skill_delete_call(skill_delete::TRASH_PURGE, params)
+            .await
+    }
 }
 
 fn kind_ref(kind: &str) -> CredentialsKindRef {
@@ -1092,7 +1180,27 @@ mod delegate_options_tests {
             model: None,
             effort: None,
             fast: None,
+            auto: false,
         }
+    }
+
+    #[test]
+    fn a_delegate_with_auto_needs_auto_route_capability() {
+        let auto_params = AgentDelegateParams {
+            auto: true,
+            ..plain()
+        };
+        assert!(auto_params.auto);
+        let refused = super::require_offered(
+            false,
+            massorca_protocol::capabilities::AUTO_ROUTE,
+            "automatic routing for a delegated child",
+        )
+        .expect_err("auto requires auto-route/1");
+        assert!(matches!(
+            refused,
+            crate::error::ClientError::CapabilityMissing { capability, .. } if capability == "auto-route/1"
+        ));
     }
 
     #[test]

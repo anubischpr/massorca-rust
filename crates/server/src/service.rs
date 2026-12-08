@@ -12,7 +12,9 @@ use massorca_core_agents::{
     Agents, AgentsConfig, Change, EnvProvider, Listener as ChangeListener, ProvidedEnv,
     ProviderError,
 };
-use massorca_core_extensions::skills::{PlacementStore, SkillRootEnv, recover_placements};
+use massorca_core_extensions::skills::{
+    PlacementStore, SkillRootEnv, TrashStore, recover_placements, recover_skill_trash,
+};
 use massorca_core_extensions::{Extensions, HookError};
 use massorca_core_git::Git;
 use massorca_core_store::{Store, now_ms};
@@ -50,6 +52,7 @@ use crate::network::{self, NetworkConfig};
 use crate::owner_avatar::AvatarTransport;
 use crate::owner_avatar_http::UreqAvatarTransport;
 use crate::readiness::Readiness;
+use crate::server_terminals::{ServerTerminals, TerminalHostOptions};
 use crate::service_json;
 use crate::shutdown::{self, ShutdownHandle};
 use crate::start_timing::StartTimings;
@@ -275,7 +278,8 @@ impl Service {
         checked: RootAccess,
     ) -> Result<RunningService, ServiceError> {
         let (vault, discovery) = (VaultOptions::from_env(), DiscoveryOptions::from_env());
-        Self::start_inner(
+        let terminal_host = TerminalHostOptions::for_service_run()?;
+        Self::start_inner_with_options(
             config,
             network,
             vault,
@@ -284,7 +288,31 @@ impl Service {
                 history: HistoryOptions::from_env(),
             },
             Some(checked),
+            None,
             SelfUpdateOptions::from_env(),
+            terminal_host,
+        )
+        .await
+    }
+
+    /// [`Service::start`] with explicit terminal-host options (for `HostProxy` vs `Embedded`).
+    pub async fn start_with_terminal_host(
+        config: ServiceConfig,
+        terminal_host: TerminalHostOptions,
+    ) -> Result<RunningService, ServiceError> {
+        let (vault, discovery) = (VaultOptions::from_env(), DiscoveryOptions::from_env());
+        Self::start_inner_with_options(
+            config,
+            NetworkConfig::default(),
+            vault,
+            HomeOptions {
+                discovery,
+                history: HistoryOptions::from_env(),
+            },
+            None,
+            None,
+            SelfUpdateOptions::from_env(),
+            terminal_host,
         )
         .await
     }
@@ -339,6 +367,30 @@ impl Service {
         avatar: Option<Arc<dyn AvatarTransport>>,
         self_update: SelfUpdateOptions,
     ) -> Result<RunningService, ServiceError> {
+        Self::start_inner_with_options(
+            config,
+            network,
+            vault_options,
+            homes,
+            checked,
+            avatar,
+            self_update,
+            TerminalHostOptions::for_in_process(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_inner_with_options(
+        config: ServiceConfig,
+        network: NetworkConfig,
+        vault_options: VaultOptions,
+        homes: HomeOptions,
+        checked: Option<RootAccess>,
+        avatar: Option<Arc<dyn AvatarTransport>>,
+        self_update: SelfUpdateOptions,
+        terminal_host: TerminalHostOptions,
+    ) -> Result<RunningService, ServiceError> {
         let mut timings = StartTimings::new();
         let HomeOptions {
             discovery: discovery_options,
@@ -365,8 +417,6 @@ impl Service {
 
         let store = open_store(profile.store_path()).await?;
         timings.mark("store");
-        let listener = bind_endpoint_when_released(&profile).await?;
-        timings.mark("endpoint");
 
         let (network_state, acceptor) = network::prepare(&profile, &network, &server_name)?;
         let registries = Registries::default();
@@ -389,7 +439,14 @@ impl Service {
         let mut terminal_config = ManagerConfig::new(base_env, server_version.clone());
         terminal_config.massorca_home = profile.home().to_str().map(str::to_owned);
         terminal_config.massorca_profile = Some(profile.name().to_owned());
-        let terminals = TerminalManager::new(terminal_config);
+        let agent_terminals = TerminalManager::new(terminal_config);
+        let terminals = match terminal_host {
+            TerminalHostOptions::HostProxy { host_exe } => {
+                ServerTerminals::connect_or_spawn(&profile, &host_exe, agent_terminals.clone())
+                    .await?
+            }
+            TerminalHostOptions::Embedded => ServerTerminals::embedded(agent_terminals.clone()),
+        };
         let theme_store = store.clone();
         let theme =
             tokio::task::spawn_blocking(move || features::stored_terminal_theme(&theme_store))
@@ -409,7 +466,7 @@ impl Service {
         ));
         let agents = Agents::new(AgentsConfig {
             store: store.clone(),
-            terminals: terminals.clone(),
+            terminals: agent_terminals,
             workspaces: Arc::clone(&workspaces),
             profile_dir: profile.dir().to_path_buf(),
             massorca_bin: std::env::current_exe()?,
@@ -439,20 +496,29 @@ impl Service {
                 .remove_package_accounts(&removed.id, &removed.agent_kinds)
                 .map_err(|error| HookError::new(error.code, error.message))
         });
-        // An interrupted skill placement is recovered before any placement state is read (decision 0150).
+        // An interrupted skill placement or trash transaction is recovered before state is read (decisions 0150, 0245).
         let placements = PlacementStore::in_profile(profile.dir());
+        let trash = TrashStore::in_profile(profile.dir());
         let placement_home = discovery_options.home.clone();
-        let recovered = tokio::task::spawn_blocking(move || match placement_home {
-            Some(home) => recover_placements(&home, &placements),
-            None => Ok(()),
+        let recovered = tokio::task::spawn_blocking(move || {
+            let placement_res = match placement_home {
+                Some(home) => recover_placements(&home, &placements),
+                None => Ok(()),
+            };
+            let trash_res = recover_skill_trash(&trash);
+            (placement_res, trash_res)
         })
         .await;
         match recovered {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "an interrupted skill placement was not recovered")
+            Ok((placement_res, trash_res)) => {
+                if let Err(error) = placement_res {
+                    tracing::warn!(%error, "an interrupted skill placement was not recovered");
+                }
+                if let Err(error) = trash_res {
+                    tracing::warn!(%error, "an interrupted skill trash operation was not recovered");
+                }
             }
-            Err(error) => tracing::warn!(%error, "the skill placement recovery did not finish"),
+            Err(error) => tracing::warn!(%error, "the skill recovery did not finish"),
         }
         // No run survives the previous service (0051); nothing has started one yet in this service.
         let marker = agents.clone();
@@ -488,6 +554,26 @@ impl Service {
             .await
             .map_err(io::Error::other)?;
         timings.mark("extension points");
+        if terminals.is_host_proxy() {
+            let proxy_terminals = terminals.clone();
+            agents.set_extra_workspace_terminals(Arc::new(move |workspace_id| {
+                proxy_terminals
+                    .list(Some(workspace_id))
+                    .into_iter()
+                    .filter(|terminal| terminal.exit.is_none())
+                    .map(|terminal| terminal.id)
+                    .collect()
+            }));
+        }
+        agents.set_extension_runtime(Arc::new(
+            features::extension_runtime::ServerExtensionRuntime::new(
+                Arc::clone(&extensions),
+                store.clone(),
+                Arc::clone(&extension_points),
+                Arc::clone(&vault),
+                Arc::clone(&host_programs),
+            ),
+        ));
         let events = EventBus::new();
         let (agent_changes, _) = broadcast::channel(AGENT_CHANGES_CAPACITY);
         let (chat_changes, _) = broadcast::channel(CHAT_CHANGES_CAPACITY);
@@ -507,6 +593,8 @@ impl Service {
             claude_config_dir: discovery_options.env.claude_config_dir.clone(),
             codex_home: history_options.codex_home,
         };
+        let listener = bind_endpoint_when_released(&profile).await?;
+        timings.mark("endpoint");
         let state = Arc::new(AppState {
             profile: profile.clone(),
             usual_homes,
@@ -547,12 +635,13 @@ impl Service {
         service_json::write(&profile, &server_version, started_at_ms)?;
 
         // Terminals and chat runs end as soon as shutdown is requested, alongside the connections' grace period.
+        // In HostProxy mode, `shutdown_async` calls `shutdown_if_empty` so live host terminals survive restart.
         let mut terminals_signal = signal.clone();
         let chat_runs = state.agents.clone();
         let terminals_stop = tokio::spawn(async move {
             terminals_signal.wait().await;
+            terminals.shutdown_async().await;
             let _ = tokio::task::spawn_blocking(move || {
-                terminals.shutdown();
                 chat_runs.stop_chat_runs();
             })
             .await;
@@ -696,7 +785,7 @@ impl RunningService {
                 Some(Readiness::of(
                     &self.state.profile,
                     &self.state.network,
-                    self.state.terminals.live_count(),
+                    self.state.terminals.live_count_async().await,
                 ))
             }
         }

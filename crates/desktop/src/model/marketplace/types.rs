@@ -1,6 +1,9 @@
 //! The plain data of the Marketplace: catalogue items, the hosts they run on and the agent
 //! accounts they use. Only the sample source fills these with placeholder values.
 
+use massorca_protocol::methods::extension_points::{
+    ExtensionPointOwner, ExtensionPointProblem, ExtensionPointsList,
+};
 use massorca_protocol::methods::extensions::ExtensionItem;
 
 /// A catalogue item.
@@ -229,11 +232,28 @@ pub struct MarketplaceSnapshot {
     pub rollback_offered: bool,
     /// Whether the service offers `extensions.log` for This computer's packages (`extensions-log/1`).
     pub log_offered: bool,
+    /// Registered extension points by owner (`extensions.points`).
+    pub points: ExtensionPointsList,
 }
 
 impl MarketplaceSnapshot {
     pub fn item(&self, id: MarketplaceItemId) -> Option<&MarketplaceItem> {
         self.items.iter().find(|item| item.id == id)
+    }
+
+    /// The registered extension points of `item`'s package (`ext:<id>`), if any.
+    pub fn points_for(&self, item: &MarketplaceItem) -> Option<&ExtensionPointOwner> {
+        let id = item.extension.as_deref()?.id.as_str();
+        self.points
+            .owners
+            .iter()
+            .find(|owner| owner.owner.strip_prefix("ext:") == Some(id))
+    }
+
+    /// A point registration problem reported for `item`'s package, if any.
+    pub fn point_problem_for(&self, item: &MarketplaceItem) -> Option<&ExtensionPointProblem> {
+        let id = item.extension.as_deref()?.id.as_str();
+        self.points.problems.iter().find(|problem| problem.id == id)
     }
 
     pub fn host(&self, id: &HostId) -> Option<&Host> {

@@ -1003,3 +1003,268 @@ fn base_extension_update_params() -> massorca_protocol::methods::extensions::Ext
         agent_token: None,
     }
 }
+
+fn write_settings_package(root: &Path) {
+    fs::create_dir_all(root).expect("a package folder");
+    let manifest = serde_json::json!({
+        "id": PACKAGE,
+        "name": "Notes",
+        "version": "1.0.0",
+        "publisher": "acme",
+        "description": "Keeps notes beside the workspace.",
+        "api": "1.0",
+        "requires": { "massorca": ">=0.1.0" },
+        "surfaces": ["desktop"],
+        "modes": ["workspaces"],
+        "permissions": [{ "kind": "storage", "reason": "Keeps its notes." }],
+        "contributes": {
+            "settings": [
+                {
+                    "key": "enabled_flag",
+                    "title": "Auto sync",
+                    "type": "boolean",
+                    "section": "basic",
+                    "default": false
+                },
+                {
+                    "key": "mode",
+                    "title": "Mode",
+                    "type": "enum",
+                    "section": "basic",
+                    "choices": ["fast", "safe"],
+                    "default": "fast"
+                },
+                {
+                    "key": "token",
+                    "title": "Token",
+                    "type": "secret_ref",
+                    "section": "advanced",
+                    "default": null,
+                    "placeholder": "NOTES_API_TOKEN",
+                    "help": "Vault secret name."
+                }
+            ]
+        },
+        "listing": { "category": "extensions" }
+    });
+    fs::write(root.join("extension.json"), manifest.to_string()).expect("the manifest is written");
+}
+
+fn write_agent_contributions_package(root: &Path) {
+    let manifest = serde_json::json!({
+        "id": "acme.all",
+        "name": "All",
+        "version": "1.0.0",
+        "publisher": "acme",
+        "description": "Contributes agent extensions.",
+        "api": "1.0",
+        "requires": { "massorca": ">=0.1.0" },
+        "surfaces": ["desktop"],
+        "modes": ["workspaces"],
+        "main": "main.wasm",
+        "permissions": [
+            { "kind": "process", "scope": { "programs": ["fs-mcp"] }, "reason": "Runs fs-mcp." }
+        ],
+        "contributes": {
+            "mcpServers": [{ "id": "fs", "command": ["fs-mcp"] }],
+            "agentHooks": [{ "id": "guard", "event": "pre_tool_use", "command": "hooks/guard.sh" }],
+            "instructions": [{ "id": "style", "path": "instructions/style.md" }],
+            "outputStyles": [{ "id": "terse", "name": "Terse", "path": "styles/terse.md" }],
+            "subagents": [{ "id": "reviewer", "name": "Reviewer", "description": "Reviews code.", "path": "subagents/reviewer.md" }]
+        },
+        "listing": { "category": "extensions" }
+    });
+    let files = [
+        ("extension.json", manifest.to_string()),
+        ("main.wasm", String::new()),
+        ("instructions/style.md", "# Style\n".to_owned()),
+        ("styles/terse.md", "# Terse\n".to_owned()),
+        ("subagents/reviewer.md", "# Reviewer\n".to_owned()),
+    ];
+    for (path, text) in files {
+        let target = root.join(path);
+        fs::create_dir_all(target.parent().expect("a parent")).expect("the folder");
+        fs::write(target, text).expect("the file");
+    }
+}
+
+#[tokio::test]
+async fn extension_settings_get_set_validate_and_refresh_on_config_changed() {
+    use massorca_protocol::methods::extensions::ExtensionSettingsSetParams;
+
+    let home = temp_home();
+    let package = home.path().join("package");
+    write_settings_package(&package);
+    let service = start_service(home.path()).await;
+    let (_bridge, handle, mut updates) = bridge_for(home.path());
+    let mut state = StoreState::default();
+    until(
+        &mut updates,
+        &mut state,
+        "extension settings capability",
+        |state| state.extensions.is_some() && state.extension_settings,
+    )
+    .await;
+
+    let review = handle
+        .inspect_extension(source_of(&package))
+        .await
+        .expect("inspect");
+    handle
+        .install_extension(install_params(source_of(&package), Some(review.consent)))
+        .await
+        .expect("install");
+    until(&mut updates, &mut state, "installed package", |state| {
+        installed_state(state, PACKAGE) == Some(ExtensionState::Enabled)
+    })
+    .await;
+
+    let initial = handle
+        .extension_settings_get(PACKAGE.to_owned())
+        .await
+        .expect("settings get");
+    assert_eq!(initial.settings.len(), 3);
+    until(
+        &mut updates,
+        &mut state,
+        "stored package settings",
+        |state| state.package_settings.contains_key(PACKAGE),
+    )
+    .await;
+
+    let updated = handle
+        .extension_settings_set(ExtensionSettingsSetParams {
+            id: PACKAGE.to_owned(),
+            key: "mode".to_owned(),
+            value: serde_json::json!("safe"),
+        })
+        .await
+        .expect("set enum");
+    assert_eq!(updated.value, serde_json::json!("safe"));
+
+    let invalid = handle
+        .extension_settings_set(ExtensionSettingsSetParams {
+            id: PACKAGE.to_owned(),
+            key: "token".to_owned(),
+            value: serde_json::json!("sk-plaintext-secret"),
+        })
+        .await
+        .expect_err("plaintext secret refused");
+    assert_eq!(invalid.code(), Some(codes::EXTENSION_SETTING_INVALID));
+    assert!(!invalid.sentence().contains("sk-plaintext-secret"));
+
+    // Another client changes a setting; bridge handles `config.changed` for `ext:<id>/<key>`.
+    let other = Client::connect(&profile(home.path()), connect_options(None))
+        .await
+        .expect("second client connects");
+    other
+        .extension_settings_set(&ExtensionSettingsSetParams {
+            id: PACKAGE.to_owned(),
+            key: "enabled_flag".to_owned(),
+            value: serde_json::json!(true),
+        })
+        .await
+        .expect("external set succeeds");
+
+    until(
+        &mut updates,
+        &mut state,
+        "config.changed refreshes package settings",
+        |state| {
+            state
+                .package_settings
+                .get(PACKAGE)
+                .and_then(|s| s.settings.iter().find(|v| v.key == "enabled_flag"))
+                .is_some_and(|v| v.value == serde_json::json!(true))
+        },
+    )
+    .await;
+
+    handle
+        .remove_extension(ExtensionRemoveParams {
+            id: PACKAGE.to_owned(),
+            ..ExtensionRemoveParams::default()
+        })
+        .await
+        .expect("remove");
+    until(
+        &mut updates,
+        &mut state,
+        "removed clears cached settings",
+        |state| {
+            installed_state(state, PACKAGE).is_none()
+                && !state.package_settings.contains_key(PACKAGE)
+        },
+    )
+    .await;
+    stop_service(service).await;
+}
+
+#[tokio::test]
+async fn extension_points_v2_contributions_refresh_with_extension_changes() {
+    let home = temp_home();
+    let package = home.path().join("all-package");
+    write_agent_contributions_package(&package);
+    let service = start_service(home.path()).await;
+    let (_bridge, handle, mut updates) = bridge_for(home.path());
+    let mut state = StoreState::default();
+    until(&mut updates, &mut state, "initial extensions", |state| {
+        state.extensions.is_some()
+    })
+    .await;
+
+    let review = handle
+        .inspect_extension(source_of(&package))
+        .await
+        .expect("inspect");
+    handle
+        .install_extension(install_params(source_of(&package), Some(review.consent)))
+        .await
+        .expect("install");
+
+    until(&mut updates, &mut state, "extension points v2", |state| {
+        state
+            .extensions
+            .as_ref()
+            .and_then(|read| {
+                read.history
+                    .points
+                    .owners
+                    .iter()
+                    .find(|owner| owner.owner == "ext:acme.all")
+            })
+            .is_some_and(|owner| {
+                owner.mcp_servers == ["acme.all/fs"]
+                    && owner.agent_hooks == ["acme.all/guard"]
+                    && owner.instructions == ["acme.all/style"]
+                    && owner.output_styles == ["acme.all/terse"]
+                    && owner.subagents == ["acme.all/reviewer"]
+            })
+    })
+    .await;
+
+    handle
+        .set_extension_enabled(ExtensionSetEnabledParams {
+            id: "acme.all".to_owned(),
+            enabled: false,
+        })
+        .await
+        .expect("disable");
+    until(
+        &mut updates,
+        &mut state,
+        "points cleared on disable",
+        |state| {
+            state.extensions.as_ref().is_some_and(|read| {
+                read.history
+                    .points
+                    .owners
+                    .iter()
+                    .all(|owner| owner.owner != "ext:acme.all")
+            })
+        },
+    )
+    .await;
+
+    stop_service(service).await;
+}

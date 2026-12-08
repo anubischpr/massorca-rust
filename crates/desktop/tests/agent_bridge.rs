@@ -444,14 +444,19 @@ fn repo(dir: &Path) {
     git(dir, &["commit", "-q", "-m", "initial"]);
 }
 
-/// Declares kind `fake`, which runs the platform shell: the fake agent is a binary of the CLI crate, which
-/// this crate's tests cannot start, and the terminal test uses the same shell.
-fn declare_fake_kind(home: &Path) {
+/// Declares kind `id`, which runs the platform shell.
+fn declare_named_fake_kind(home: &Path, id: &str) {
     let dir = profile(home).dir().join("agents").join("kinds");
     std::fs::create_dir_all(&dir).expect("the kinds folder");
     let program = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
-    let kind = format!(r#"{{"id":"fake","name":"Fake agent","program":["{program}"]}}"#);
-    std::fs::write(dir.join("fake.json"), kind).expect("the kind file");
+    let kind = format!(r#"{{"id":"{id}","name":"Fake {id}","program":["{program}"]}}"#);
+    std::fs::write(dir.join(format!("{id}.json")), kind).expect("the kind file");
+}
+
+/// Declares kind `fake`, which runs the platform shell: the fake agent is a binary of the CLI crate, which
+/// this crate's tests cannot start, and the terminal test uses the same shell.
+fn declare_fake_kind(home: &Path) {
+    declare_named_fake_kind(home, "fake");
 }
 
 /// Declares kind `fast-fake`: the shell again, with a default model that takes fast mode and one that does not. Fast mode
@@ -1323,6 +1328,7 @@ fn base_agent_delegate_params() -> massorca_protocol::methods::agents::AgentDele
         model: None,
         effort: None,
         fast: None,
+        auto: false,
     }
 }
 
@@ -1354,6 +1360,7 @@ fn base_agent_start_params() -> massorca_protocol::methods::agents::AgentStartPa
         model: None,
         effort: None,
         fast: None,
+        trust_vendor_home: None,
     }
 }
 
@@ -1562,5 +1569,88 @@ async fn a_workspace_archives_pins_and_survives_resync_through_the_bridge() {
     assert!(!unpinned.pinned);
 
     drop(second);
+    stop_service(service).await;
+}
+
+#[tokio::test]
+async fn an_auto_routed_delegate_offers_capability_and_returns_routing_decision() {
+    let home = temp_home();
+    let repo_dir = home.path().with_file_name("repo");
+    repo(&repo_dir);
+    declare_named_fake_kind(home.path(), "fake-alpha");
+    declare_named_fake_kind(home.path(), "fake-beta");
+    let service = start_service(home.path()).await;
+
+    let mut bridge = ServiceBridge::start(profile(home.path()), connect_options(None))
+        .expect("the bridge starts");
+    let mut updates = bridge.take_updates().expect("the updates are there");
+    let mut state = StoreState::default();
+    fold_until(
+        &mut updates,
+        &mut state,
+        "auto-route capability and both fake kinds",
+        |s| {
+            s.auto_route_offered
+                && ["fake-alpha", "fake-beta"]
+                    .iter()
+                    .all(|id| s.agent_kinds.iter().any(|k| k.id == *id && k.detected))
+        },
+    )
+    .await;
+
+    let handle = bridge.handle();
+    let workspace = add_workspace(&handle, &repo_dir).await;
+    let parent = handle
+        .agent_start(AgentStartParams {
+            kind: "fake-beta".to_owned(),
+            ..fake_start_params(&workspace.id)
+        })
+        .await
+        .expect("parent session starts");
+
+    let delegated = handle
+        .agent_delegate(AgentDelegateParams {
+            parent: parent.id.clone(),
+            kind: None,
+            auto: true,
+            read_only: true,
+            ..base_agent_delegate_params()
+        })
+        .await
+        .expect("auto-routed delegation succeeds");
+    assert_eq!(delegated.session.kind, "fake-beta");
+    let routing = delegated
+        .routing
+        .as_ref()
+        .expect("auto-route decision metadata returned");
+    assert_eq!(routing.chosen_kind, "fake-beta");
+    assert_eq!(routing.utilization_pct, 60.0);
+    assert!(routing.stale_fallback);
+    assert_eq!(routing.tie_break_used.as_deref(), Some("parent_kind"));
+    assert_eq!(routing.candidates.len(), 2);
+
+    // Combining auto: true with an explicit kind is refused by the service.
+    let refused = handle
+        .agent_delegate(AgentDelegateParams {
+            parent: parent.id.clone(),
+            kind: Some("fake-alpha".to_owned()),
+            auto: true,
+            read_only: true,
+            ..base_agent_delegate_params()
+        })
+        .await
+        .expect_err("auto=true with explicit kind must be refused");
+    assert_eq!(refused.code(), Some(codes::REQUEST_INVALID_PARAMS));
+
+    for terminal in [delegated.session.terminal_id, parent.terminal_id]
+        .into_iter()
+        .flatten()
+    {
+        handle
+            .close_terminal(&terminal)
+            .await
+            .expect("session terminal closes");
+    }
+    drop(bridge);
     stop_service(service).await;
 }

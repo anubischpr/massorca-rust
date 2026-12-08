@@ -131,6 +131,12 @@ impl SkillScans {
             })?;
         }
     }
+
+    /// Drops any cached discovery scan so mutations like delete or restore reflect immediately.
+    pub(crate) fn invalidate(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.last = None;
+    }
 }
 
 /// Runs one scan on the blocking pool and records it: the running slot is freed, the result becomes the last scan and

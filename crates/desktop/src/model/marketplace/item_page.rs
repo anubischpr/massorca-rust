@@ -1,6 +1,7 @@
 //! The nine parts of a Marketplace item page in the owner's order (teams-extensions-settings.md 7.2,
 //! decision 0059): the parts in order, why a part does not apply to an item, and the rows each part shows.
 
+use massorca_protocol::methods::extension_points::ExtensionPointOwner;
 use massorca_protocol::methods::extensions::ExtensionItem;
 
 use super::extension_items::{risk_word, source_word};
@@ -139,6 +140,104 @@ pub fn information(item: &MarketplaceItem) -> Vec<(&'static str, String)> {
         rows.push(("Found on this PC", found.clone()));
     }
     rows
+}
+
+/// One category of extension contributions registered by an installed package, for Part::Information.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContributionGroup {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub singular: &'static str,
+    pub entries: Vec<String>,
+}
+
+/// The contribution groups registered on extension points for `item`, stripping the `<package_id>/` prefix.
+pub fn contribution_groups(
+    item: &MarketplaceItem,
+    snapshot: &MarketplaceSnapshot,
+) -> Vec<ContributionGroup> {
+    let Some(owner) = snapshot.points_for(item) else {
+        return Vec::new();
+    };
+    let prefix = item
+        .extension
+        .as_deref()
+        .map(|entry| format!("{}/", entry.id));
+    owner_groups(owner, prefix.as_deref())
+}
+
+/// Short card/row summaries (`"1 MCP server"`, `"2 agent hooks"`) for a package's registered points.
+pub(super) fn point_add_summaries(owner: &ExtensionPointOwner) -> Vec<String> {
+    owner_groups(owner, None)
+        .into_iter()
+        .map(|group| {
+            let count = group.entries.len();
+            let noun = if count == 1 {
+                group.singular
+            } else {
+                group.label
+            };
+            format!("{count} {}", noun.to_lowercase())
+        })
+        .collect()
+}
+
+fn owner_groups(owner: &ExtensionPointOwner, prefix: Option<&str>) -> Vec<ContributionGroup> {
+    let categories: [(&str, &str, &str, &[String]); 10] = [
+        ("tools", "Tools", "Tool", &owner.tools),
+        ("skills", "Skills", "Skill", &owner.skills),
+        ("views", "Views", "View", &owner.views),
+        ("themes", "Themes", "Theme", &owner.themes),
+        (
+            "status-rules",
+            "Status rules",
+            "Status rule",
+            &owner.status_rules,
+        ),
+        (
+            "mcp-servers",
+            "MCP servers",
+            "MCP server",
+            &owner.mcp_servers,
+        ),
+        (
+            "agent-hooks",
+            "Agent hooks",
+            "Agent hook",
+            &owner.agent_hooks,
+        ),
+        (
+            "instructions",
+            "Instructions",
+            "Instruction",
+            &owner.instructions,
+        ),
+        (
+            "output-styles",
+            "Output styles",
+            "Output style",
+            &owner.output_styles,
+        ),
+        ("subagents", "Subagents", "Subagent", &owner.subagents),
+    ];
+    categories
+        .into_iter()
+        .filter(|(_, _, _, entries)| !entries.is_empty())
+        .map(|(key, label, singular, entries)| ContributionGroup {
+            key,
+            label,
+            singular,
+            entries: entries
+                .iter()
+                .map(|entry| {
+                    prefix
+                        .and_then(|p| entry.strip_prefix(p))
+                        .unwrap_or(entry.as_str())
+                        .to_owned()
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 /// The links of the Information part: the website, privacy policy and terms the package names, each only when present.
@@ -405,5 +504,62 @@ mod tests {
     #[test]
     fn an_agent_uninstall_says_its_accounts_stay() {
         assert!(uninstall_body(&find(&sample(), 1)).contains("accounts stay"));
+    }
+
+    #[test]
+    fn contribution_groups_include_all_extension_points_and_strip_package_prefix() {
+        use massorca_protocol::methods::extension_points::{
+            ExtensionPointOwner, ExtensionPointProblem, ExtensionPointsList,
+        };
+        use massorca_protocol::methods::extensions::ExtensionState;
+
+        let pkg = super::super::extension_items::tests::package(
+            "acme.all",
+            "extensions",
+            ExtensionState::Enabled,
+        );
+        let item = super::super::extension_items::tests::items(&[pkg], &[], &[]).remove(0);
+        let snapshot = MarketplaceSnapshot {
+            items: vec![item.clone()],
+            points: ExtensionPointsList {
+                owners: vec![ExtensionPointOwner {
+                    owner: "ext:acme.all".to_owned(),
+                    tools: vec!["acme.all/search".to_owned()],
+                    skills: vec!["acme.all/review".to_owned()],
+                    views: vec!["acme.all/wall".to_owned()],
+                    themes: vec!["acme.all/dusk".to_owned()],
+                    status_rules: vec!["acme.all/waiting".to_owned()],
+                    mcp_servers: vec!["acme.all/fs".to_owned()],
+                    agent_hooks: vec!["acme.all/guard".to_owned()],
+                    instructions: vec!["acme.all/style".to_owned()],
+                    output_styles: vec!["acme.all/terse".to_owned()],
+                    subagents: vec!["acme.all/reviewer".to_owned()],
+                }],
+                problems: vec![ExtensionPointProblem {
+                    id: "acme.all".to_owned(),
+                    code: "extension.point_refused".to_owned(),
+                    message: "bad hook".to_owned(),
+                }],
+            },
+            ..MarketplaceSnapshot::default()
+        };
+        let groups = contribution_groups(&item, &snapshot);
+        assert_eq!(groups.len(), 10);
+        assert_eq!(groups[0].key, "tools");
+        assert_eq!(groups[0].entries, ["search"]);
+        assert_eq!(groups[5].key, "mcp-servers");
+        assert_eq!(groups[5].entries, ["fs"]);
+        assert_eq!(groups[6].key, "agent-hooks");
+        assert_eq!(groups[6].entries, ["guard"]);
+        assert_eq!(groups[7].key, "instructions");
+        assert_eq!(groups[7].entries, ["style"]);
+        assert_eq!(groups[8].key, "output-styles");
+        assert_eq!(groups[8].entries, ["terse"]);
+        assert_eq!(groups[9].key, "subagents");
+        assert_eq!(groups[9].entries, ["reviewer"]);
+        assert_eq!(
+            snapshot.point_problem_for(&item).map(|p| p.code.as_str()),
+            Some("extension.point_refused")
+        );
     }
 }

@@ -26,6 +26,9 @@ pub struct DelegateArgs {
     /// The teammate only reads (research, review, explanation): it works in the parent's workspace, not its own.
     #[arg(long)]
     pub reads: bool,
+    /// Pick the teammate automatically by its kind's cached `usage/1` quota headroom. Cannot be combined with --bot.
+    #[arg(long, conflicts_with = "bot")]
+    pub auto: bool,
 }
 
 /// Runs `team delegate`. Outside an agent run it refuses with `team.delegate_not_a_bot` and connects to nothing.
@@ -48,6 +51,7 @@ pub async fn run(
         args.bot.as_deref(),
         args.team.as_deref(),
         args.reads,
+        args.auto,
     );
     let client = connect(target, autostart).await?;
     let delegated = client
@@ -59,24 +63,34 @@ pub async fn run(
             session: Some(session),
             agent_token: Some(agent_token),
             request_id: Some(request_id),
+            auto: args.auto,
         })
         .await?;
     output.success(&delegated, &lines(&delegated));
     Ok(())
 }
 
-/// The key of one delegation: the same run, task, bot, team and read flag give the same key, so a retried call returns the
-/// child the first call made (decision 0128). FNV-1a, so it is the same in every build.
+/// The key of one delegation: the same run, task, bot, team, read flag and auto flag give the same key, so a retried
+/// call returns the child the first call made (decision 0128). FNV-1a, so it is the same in every build.
 fn request_id_for(
     session: &str,
     text: &str,
     bot: Option<&str>,
     team: Option<&str>,
     reads: bool,
+    auto: bool,
 ) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let reads = if reads { "reads" } else { "writes" };
-    for part in [session, text, bot.unwrap_or(""), team.unwrap_or(""), reads] {
+    let mode = if auto { "auto" } else { "manual" };
+    for part in [
+        session,
+        text,
+        bot.unwrap_or(""),
+        team.unwrap_or(""),
+        reads,
+        mode,
+    ] {
         for byte in part.bytes().chain(std::iter::once(0)) {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -89,18 +103,25 @@ fn env_value(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-/// The reply a delegation prints: the child, where it starts, and whether competence picked its bot.
+/// The reply a delegation prints: the child, where it starts, and whether competence or auto-routing picked its bot.
 fn lines(delegated: &TeamDelegated) -> Vec<String> {
+    let picked_label = if delegated.routing.is_some() {
+        ", bot picked by auto-routing"
+    } else if delegated.picked {
+        ", bot picked by competence"
+    } else {
+        ""
+    };
     let mut lines = vec![format!(
         "delegated task {} ({}){}",
-        delegated.task.id,
-        delegated.task.title,
-        if delegated.picked {
-            ", bot picked by competence"
-        } else {
-            ""
-        }
+        delegated.task.id, delegated.task.title, picked_label
     )];
+    if let Some(routing) = &delegated.routing {
+        lines.push(format!(
+            "routing: chose {} ({})",
+            routing.chosen_kind, routing.reason
+        ));
+    }
     if let Some(error) = &delegated.task.error {
         lines.push(format!("the child did not start: {error}"));
     }
@@ -113,17 +134,30 @@ mod tests {
 
     #[test]
     fn a_retried_delegation_keeps_its_key_and_a_different_one_gets_another() {
-        let key = request_id_for("s1", "Parse", Some("mara"), None, false);
+        let key = request_id_for("s1", "Parse", Some("mara"), None, false, false);
         assert_eq!(
             key,
-            request_id_for("s1", "Parse", Some("mara"), None, false)
+            request_id_for("s1", "Parse", Some("mara"), None, false, false)
         );
         assert_ne!(
             key,
-            request_id_for("s2", "Parse", Some("mara"), None, false)
+            request_id_for("s2", "Parse", Some("mara"), None, false, false)
         );
-        assert_ne!(key, request_id_for("s1", "Lex", Some("mara"), None, false));
-        assert_ne!(key, request_id_for("s1", "Parse", Some("jun"), None, false));
-        assert_ne!(key, request_id_for("s1", "Parse", Some("mara"), None, true));
+        assert_ne!(
+            key,
+            request_id_for("s1", "Lex", Some("mara"), None, false, false)
+        );
+        assert_ne!(
+            key,
+            request_id_for("s1", "Parse", Some("jun"), None, false, false)
+        );
+        assert_ne!(
+            key,
+            request_id_for("s1", "Parse", Some("mara"), None, true, false)
+        );
+        assert_ne!(
+            key,
+            request_id_for("s1", "Parse", Some("mara"), None, false, true)
+        );
     }
 }

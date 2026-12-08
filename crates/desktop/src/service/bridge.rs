@@ -63,6 +63,7 @@ use super::chat::{self, ChatCommand, ChatMirrors, ChatWatches};
 use super::connection::{Backoff, ConnectionState, after_failed_attempt, after_loss, backoff};
 use super::extensions::{self, ExtensionCommand};
 use super::git::{self, Freshness, Watches};
+use super::history::{self, HistoryCommand};
 use super::model_listings::{self, ModelListingCommand};
 use massorca_core_remote::bootstrap::RemoteMachine;
 
@@ -187,6 +188,8 @@ pub(crate) enum Command {
     Automation(AutomationCommand),
     /// A calendar call (decision 0124), answered on its oneshot.
     Calendar(CalendarCommand),
+    /// A local conversation history call (`history/1`, `history-import/1`), answered on its oneshot.
+    History(HistoryCommand),
     /// A paired host's Marketplace lists, read on the host's live connection; answered as a store update.
     HostRead {
         host: String,
@@ -213,6 +216,46 @@ pub(crate) enum Command {
     SkillPlacement {
         request: u64,
         call: skills::PlacementCall,
+    },
+    /// `skills.delete_preview` on this computer (`host: None`) or a paired host.
+    SkillDeletePreview {
+        host: Option<String>,
+        skill_ids: Vec<String>,
+        reply: oneshot::Sender<
+            Result<massorca_protocol::methods::skill_delete::SkillsDeletePreviewResult, Refusal>,
+        >,
+    },
+    /// `skills.delete` on this computer (`host: None`) or a paired host.
+    SkillDelete {
+        host: Option<String>,
+        skill_ids: Vec<String>,
+        guard_token: String,
+        reply: oneshot::Sender<
+            Result<massorca_protocol::methods::skill_delete::SkillsDeleteResult, Refusal>,
+        >,
+    },
+    /// `skills.trash.list` on this computer (`host: None`) or a paired host.
+    SkillTrashList {
+        host: Option<String>,
+        reply: oneshot::Sender<
+            Result<Option<Vec<massorca_protocol::methods::skill_delete::SkillTrashEntry>>, Refusal>,
+        >,
+    },
+    /// `skills.trash.restore` on this computer (`host: None`) or a paired host.
+    SkillTrashRestore {
+        host: Option<String>,
+        trash_id: String,
+        reply: oneshot::Sender<
+            Result<massorca_protocol::methods::skill_delete::SkillsTrashRestoreResult, Refusal>,
+        >,
+    },
+    /// `skills.trash.purge` on this computer (`host: None`) or a paired host.
+    SkillTrashPurge {
+        host: Option<String>,
+        params: massorca_protocol::methods::skill_delete::SkillsTrashPurgeParams,
+        reply: oneshot::Sender<
+            Result<massorca_protocol::methods::skill_delete::SkillsTrashPurgeResult, Refusal>,
+        >,
     },
     Secret(SecretCommand),
     /// A hosted-service call on this computer (`host: None`) or a paired host, answered on its oneshot.
@@ -1030,6 +1073,14 @@ impl Link {
                 );
                 None
             }
+            cmd @ (Command::SkillDeletePreview { host: Some(_), .. }
+            | Command::SkillDelete { host: Some(_), .. }
+            | Command::SkillTrashList { host: Some(_), .. }
+            | Command::SkillTrashRestore { host: Some(_), .. }
+            | Command::SkillTrashPurge { host: Some(_), .. }) => {
+                skills::spawn_host_delete(&self.live_hosts, cmd);
+                None
+            }
             other => Some(other),
         }
     }
@@ -1159,6 +1210,9 @@ impl Link {
         self.emit(StoreUpdate::AgentSettingsOffered(
             client.has_capability(massorca_protocol::capabilities::AGENT_SETTINGS),
         ));
+        self.emit(StoreUpdate::ExtensionSettingsOffered(
+            client.has_capability(massorca_protocol::capabilities::EXTENSION_SETTINGS),
+        ));
         self.emit(StoreUpdate::WorkspaceUniqueNameOffered(
             client.has_capability(massorca_protocol::capabilities::WORKSPACE_UNIQUE_NAME),
         ));
@@ -1174,6 +1228,12 @@ impl Link {
         self.emit(StoreUpdate::ProjectInitGitOffered(client.has_capability(
             massorca_protocol::capabilities::PROJECT_INIT_GIT,
         )));
+        self.emit(StoreUpdate::HistoryOffered(
+            client.has_capability(massorca_protocol::capabilities::HISTORY),
+        ));
+        self.emit(StoreUpdate::HistoryImportOffered(
+            client.has_capability(massorca_protocol::capabilities::HISTORY_IMPORT),
+        ));
         self.emit(StoreUpdate::UsageOffered(
             client.has_capability(massorca_protocol::capabilities::USAGE),
         ));
@@ -1194,6 +1254,9 @@ impl Link {
         self.emit(StoreUpdate::ProgramReinstallOffered(client.has_capability(
             massorca_protocol::capabilities::EXTENSIONS_REINSTALL,
         )));
+        self.emit(StoreUpdate::AutoRouteOffered(
+            client.has_capability(massorca_protocol::capabilities::AUTO_ROUTE),
+        ));
         // Usage is read from the service's cache, which never fetches (decision 0154). A failed read is left for the next
         // change to answer, so it never fails the connect.
         if client.has_capability(massorca_protocol::capabilities::USAGE)
@@ -1321,6 +1384,9 @@ impl Link {
                             Some(Command::Calendar(command)) => {
                                 calendar::spawn_call(client, command);
                             }
+                            Some(Command::History(command)) => {
+                                history::spawn_call(client, command, &self.updates);
+                            }
                             Some(Command::HostedServices { command, .. }) => {
                                 hosted_services::spawn_local(client, command);
                             }
@@ -1330,6 +1396,13 @@ impl Link {
                             Some(Command::SkillPlacement { request, call }) => {
                                 skills::spawn_placement(client, request, call, &self.updates);
                             }
+                            Some(
+                                cmd @ (Command::SkillDeletePreview { .. }
+                                | Command::SkillDelete { .. }
+                                | Command::SkillTrashList { .. }
+                                | Command::SkillTrashRestore { .. }
+                                | Command::SkillTrashPurge { .. }),
+                            ) => skills::spawn_local_delete(client, cmd),
                             Some(Command::Secret(command)) => {
                                 secrets::spawn_call(
                                     client,
@@ -1486,17 +1559,29 @@ impl Link {
                 Err(error) => Err(error),
             },
             // The event names `<owner>/<key>` and no value, so the changed setting is read again.
+            // Package settings use owner `ext:<package_id>` and are read via `extensions.settings.get`.
             TOPIC_CONFIG_CHANGED => {
                 let Some((owner, key)) = id.split_once('/') else {
                     return Outcome::Continue;
                 };
-                client
-                    .config_get(&ConfigKey {
-                        owner: Some(owner.to_owned()),
-                        key: key.to_owned(),
-                    })
-                    .await
-                    .map(StoreUpdate::ConfigChanged)
+                if let Some(package_id) = owner.strip_prefix("ext:") {
+                    if !client.has_capability(massorca_protocol::capabilities::EXTENSION_SETTINGS) {
+                        return Outcome::Continue;
+                    }
+                    match client.extension_settings_get(package_id).await {
+                        Ok(settings) => Ok(StoreUpdate::ExtensionSettings(settings)),
+                        Err(ClientError::Remote(_)) => return Outcome::Continue,
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    client
+                        .config_get(&ConfigKey {
+                            owner: Some(owner.to_owned()),
+                            key: key.to_owned(),
+                        })
+                        .await
+                        .map(StoreUpdate::ConfigChanged)
+                }
             }
             // The event names an account; its reading is read again with the rest, which the cache answers without a fetch.
             massorca_protocol::methods::usage::TOPIC_USAGE_CHANGED => client
@@ -1900,6 +1985,7 @@ fn spawn_call(
         | Command::Routine(_)
         | Command::Automation(_)
         | Command::Calendar(_)
+        | Command::History(_)
         | Command::Secret(_)
         | Command::HostedServices { .. }
         | Command::Account(_)
@@ -1976,12 +2062,18 @@ fn refuse_while_down(command: Command) {
         Command::Extension(command) => extensions::refuse_while_down(command, refusal),
         Command::Automation(command) => automations::refuse(command, refusal),
         Command::Calendar(command) => calendar::refuse(command, refusal),
+        Command::History(command) => history::refuse(command, refusal),
         Command::HostExtension { command, .. } => extensions::refuse_while_down(command, refusal),
         Command::HostRead { .. } => {}
         Command::HostAgentStop { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
         Command::Skills { .. } | Command::HostSkills { .. } | Command::SkillPlacement { .. } => {}
+        cmd @ (Command::SkillDeletePreview { .. }
+        | Command::SkillDelete { .. }
+        | Command::SkillTrashList { .. }
+        | Command::SkillTrashRestore { .. }
+        | Command::SkillTrashPurge { .. }) => skills::refuse_delete(cmd, refusal),
         Command::ListDevices { reply } => {
             let _ = reply.send(Err(refusal));
         }

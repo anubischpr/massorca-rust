@@ -88,8 +88,8 @@ async fn each_entry_names_the_capability_and_permission_of_its_method() {
     assert_eq!(stopping.method, "service.shutdown");
     assert_eq!(stopping.permission.as_deref(), Some("host-admin"));
 
-    // Local conversation history stays with host-admin callers (decision 0157).
-    for method in ["history.list", "history.show"] {
+    // Local conversation history stays with host-admin callers (decisions 0157, 0246).
+    for method in ["history.list", "history.show", "history.import"] {
         assert_eq!(
             entry(&table, method).permission.as_deref(),
             Some("host-admin"),

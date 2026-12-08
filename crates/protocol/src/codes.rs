@@ -77,6 +77,16 @@ pub const SKILL_NOT_PLACEABLE: &str = "skill.not_placeable";
 pub const SKILL_RECORD_INVALID: &str = "skill.record_invalid";
 /// Skill placement: another placement holds this host's placement lock past the wait; try again when it is done.
 pub const SKILL_PLACEMENT_BUSY: &str = "skill.placement_busy";
+/// Skill deletion (SKL-14): another deletion or trash operation holds the trash lock past the wait.
+pub const SKILL_DELETE_BUSY: &str = "skill.delete_busy";
+/// Skill deletion (SKL-14): the guard token is missing, stale, or does not match the current state on disk.
+pub const SKILL_DELETE_GUARD_MISMATCH: &str = "skill.delete_guard_mismatch";
+/// Skill deletion (SKL-14): the target is bundled, plugin, symlinked, outside allowed roots, or over the batch limit.
+pub const SKILL_DELETE_UNSAFE: &str = "skill.delete_unsafe";
+/// Skill trash (SKL-14): no trashed skill entry with that id exists.
+pub const SKILL_TRASH_NOT_FOUND: &str = "skill.trash_not_found";
+/// Skill trash (SKL-14): restoring would overwrite an existing file or folder at the original path.
+pub const SKILL_TRASH_RESTORE_CONFLICT: &str = "skill.trash_restore_conflict";
 /// A workspace has a live terminal or agent run, or is being removed: a removal whose runs did not stop stays
 /// `removing`, and a project with such a workspace cannot be forgotten.
 pub const WORKSPACE_BUSY: &str = "workspace.busy";
@@ -286,6 +296,9 @@ pub const AGENT_RESUME_NOT_FOUND: &str = "agent.resume_not_found";
 pub const AGENT_FORK_UNAVAILABLE: &str = "agent.fork_unavailable";
 pub const AGENT_HOOK_REFUSED: &str = "agent.hook_refused";
 pub const AGENT_DELEGATE_NEEDS_GIT: &str = "agent.delegate_needs_git";
+/// `agent.delegate` or `team.delegate` with `auto: true` found no eligible agent kind below the 90% utilization
+/// cutoff (decision 0247); `data.candidates` lists the evaluated candidates.
+pub const AGENT_NO_ELIGIBLE_AGENT: &str = "agent.no_eligible_agent";
 pub const AGENT_DEPTH_EXCEEDED: &str = "agent.depth_exceeded";
 pub const AGENT_PARENT_BUSY: &str = "agent.parent_busy";
 pub const AGENT_PARENT_DIRTY: &str = "agent.parent_dirty";
@@ -458,6 +471,10 @@ pub const EXTENSION_NEEDS_PERSON: &str = "extension.needs_person";
 pub const EXTENSION_UP_TO_DATE: &str = "extension.up_to_date";
 /// `extensions.rollback` found no version kept for the package: nothing changed.
 pub const EXTENSION_NO_PREVIOUS_VERSION: &str = "extension.no_previous_version";
+/// The package declares no setting with that key (`extensions.settings.set`).
+pub const EXTENSION_SETTING_UNKNOWN: &str = "extension.setting_unknown";
+/// The setting value does not match the declared setting schema (`extensions.settings.set`).
+pub const EXTENSION_SETTING_INVALID: &str = "extension.setting_invalid";
 /// No automation has the id or name given (`automation.*`, decision 0123).
 pub const AUTOMATION_NOT_FOUND: &str = "automation.not_found";
 /// An automation's cadence, time, weekday, cron expression or grace is refused, such as a cron that can never occur.

@@ -3,6 +3,7 @@
 mod agent_chat;
 mod agent_redaction;
 mod agent_restart;
+mod agent_routing;
 pub(crate) mod agent_settings;
 mod agents;
 mod automations;
@@ -15,6 +16,7 @@ mod devices;
 mod events;
 mod extension_points;
 pub(crate) mod extension_process;
+pub(crate) mod extension_runtime;
 mod extensions;
 mod files;
 pub(crate) mod first_prompt_rename;
@@ -36,6 +38,7 @@ mod secrets;
 pub(crate) mod self_update;
 mod service;
 mod skill_bundled;
+mod skill_delete;
 mod skill_placement;
 pub(crate) mod skills;
 mod teams;
@@ -111,6 +114,7 @@ const FEATURES: &[(Register, Descriptors)] = &[
     (extension_points::register, no_descriptors),
     (skills::register, skills::commands::descriptors),
     (skill_placement::register, no_descriptors),
+    (skill_delete::register, skill_delete::descriptors),
     (skill_bundled::register, no_descriptors),
     (
         hosted_services::register,

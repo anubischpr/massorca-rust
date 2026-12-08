@@ -33,7 +33,12 @@ fn write_every_point_package(dir: &Path) {
             "skills": [{ "id": "review", "title": "Review", "path": "skills/review" }],
             "views": [{ "id": "wall", "slot": "status-item", "title": "Wall", "document": "views/wall.json" }],
             "themes": [{ "id": "dusk", "title": "Dusk", "document": "themes/dusk.json" }],
-            "agentRules": [{ "id": "waiting", "document": "rules/waiting.json" }]
+            "agentRules": [{ "id": "waiting", "document": "rules/waiting.json" }],
+            "mcpServers": [{ "id": "fs", "command": ["fs-mcp"] }],
+            "agentHooks": [{ "id": "guard", "event": "pre_tool_use", "command": "hooks/guard.sh" }],
+            "instructions": [{ "id": "style", "path": "instructions/style.md" }],
+            "outputStyles": [{ "id": "terse", "name": "Terse", "path": "styles/terse.md" }],
+            "subagents": [{ "id": "reviewer", "name": "Reviewer", "description": "Reviews code.", "path": "subagents/reviewer.md" }]
         }
     });
     let files = [
@@ -47,6 +52,9 @@ fn write_every_point_package(dir: &Path) {
         ("views/wall.json", "{}".to_owned()),
         ("themes/dusk.json", "{}".to_owned()),
         ("rules/waiting.json", "{}".to_owned()),
+        ("instructions/style.md", "# Style\n".to_owned()),
+        ("styles/terse.md", "# Terse\n".to_owned()),
+        ("subagents/reviewer.md", "# Reviewer\n".to_owned()),
     ];
     for (path, text) in files {
         let target = dir.join(path);
@@ -77,6 +85,11 @@ fn every_point_owner() -> ExtensionPointOwner {
         views: keys(&["acme.all/wall"]),
         themes: keys(&["acme.all/dusk"]),
         status_rules: keys(&["acme.all/waiting"]),
+        mcp_servers: keys(&["acme.all/fs"]),
+        agent_hooks: keys(&["acme.all/guard"]),
+        instructions: keys(&["acme.all/style"]),
+        output_styles: keys(&["acme.all/terse"]),
+        subagents: keys(&["acme.all/reviewer"]),
     }
 }
 

@@ -255,6 +255,9 @@ pub struct AgentDelegateArgs {
     /// Fast mode for the child: passed to the settings its kind declares for it. Needs a kind and a model that offer it.
     #[arg(long)]
     pub fast: bool,
+    /// Pick the child's agent kind automatically by cached `usage/1` quota headroom. Cannot be combined with --kind.
+    #[arg(long, conflicts_with = "kind")]
+    pub auto: bool,
 }
 
 #[derive(Debug, Args)]
@@ -384,6 +387,9 @@ pub struct AgentStartArgs {
     /// settings`, decision 0174).
     #[arg(long = "env", value_name = "KEY=VALUE", value_parser = agent_settings::EnvParser)]
     pub env: Vec<agent_settings::EnvVar>,
+    /// Do not write folder trust into the vendor's own home when starting without a MassOrca account.
+    #[arg(long = "no-trust-vendor-home")]
+    pub no_trust_vendor_home: bool,
     /// Arguments passed to the agent after its own, given after `--`.
     #[arg(last = true, value_name = "ARGS")]
     pub args: Vec<String>,
@@ -599,6 +605,7 @@ pub async fn execute(
                 model: args.model,
                 effort: args.effort,
                 fast: args.fast.then_some(true),
+                trust_vendor_home: args.no_trust_vendor_home.then_some(false),
             };
             let started = if args.chat {
                 client.agent_chat_start(&params).await?
@@ -842,9 +849,16 @@ pub async fn execute(
                     model: args.model,
                     effort: args.effort,
                     fast: args.fast.then_some(true),
+                    auto: args.auto,
                 })
                 .await?;
             let mut lines = agent_text::session_details(&delegated.session);
+            if let Some(routing) = &delegated.routing {
+                lines.push(format!(
+                    "routing: chose {} ({})",
+                    routing.chosen_kind, routing.reason
+                ));
+            }
             if let Some(note) = &delegated.note {
                 lines.push(format!("note: {note}"));
             }

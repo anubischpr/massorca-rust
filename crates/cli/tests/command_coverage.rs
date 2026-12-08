@@ -8,11 +8,12 @@ use massorca_cli::agent_context::LOCAL_COMMANDS;
 use massorca_cli::args::Cli;
 use massorca_server::core_commands;
 
-/// The dotted path of every leaf command (`service.info`); clap's generated `help` entries are skipped.
+/// The dotted path of every leaf command (`service.info`); clap's generated `help` and hidden internal subcommands
+/// are skipped.
 fn command_paths(command: &clap::Command, prefix: &str, out: &mut Vec<String>) {
     for sub in command
         .get_subcommands()
-        .filter(|sub| sub.get_name() != "help")
+        .filter(|sub| sub.get_name() != "help" && !sub.is_hide_set())
     {
         let path = if prefix.is_empty() {
             sub.get_name().to_owned()
@@ -29,7 +30,12 @@ fn command_paths(command: &clap::Command, prefix: &str, out: &mut Vec<String>) {
 
 #[test]
 fn clap_definition_is_valid() {
-    Cli::command().debug_assert();
+    let command = Cli::command();
+    command.clone().debug_assert();
+    let hidden = command
+        .find_subcommand("terminal-host")
+        .expect("terminal-host subcommand");
+    assert!(hidden.is_hide_set(), "terminal-host must stay hidden");
 }
 
 #[test]
@@ -122,6 +128,7 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "automations.runs",
             "automations.show",
             "calendar",
+            "history.import",
             "history.list",
             "history.show",
             "settings.get",
@@ -139,6 +146,11 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "skills.bundled.install",
             "skills.bundled.refresh",
             "skills.bundled.remove",
+            "skills.delete",
+            "skills.delete-preview",
+            "skills.trash.list",
+            "skills.trash.purge",
+            "skills.trash.restore",
             "device.forget",
             "device.grant",
             "device.list",
@@ -157,6 +169,8 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "extension.list",
             "extension.remove",
             "extension.rollback",
+            "extension.settings.get",
+            "extension.settings.set",
             "extension.show",
             "extension.update",
             "file.cat",

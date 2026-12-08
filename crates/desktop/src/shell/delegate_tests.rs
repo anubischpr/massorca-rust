@@ -3,16 +3,20 @@
 //! offers the child it made.
 //! Only the agents turned on and detected on this host are offered. No service runs.
 
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px};
 use massorca_protocol::codes;
-use massorca_protocol::methods::agents::{AgentDelegated, AgentSession, PackageState};
+use massorca_protocol::methods::agents::{
+    AgentDelegated, AgentSession, AutoRouteDecision, PackageState,
+};
 use massorca_ui::components::picker::PickerEvent;
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::text_field::TextField;
 
 use super::delegate::DelegateForm;
 use super::service_tests::{Rig, click, draw, rig};
-use crate::model::agent_delegate::{PROMPT_REQUIRED, SessionDelegation, WritingChild};
+use crate::model::agent_delegate::{
+    AutoRouteSummary, PROMPT_REQUIRED, SessionDelegation, WritingChild,
+};
 use crate::model::canvas::Canvas;
 use crate::model::marketplace::ItemKind;
 use crate::model::navigation::{MarketplacePage, Page};
@@ -675,4 +679,208 @@ fn an_own_worktree_session_that_starts_no_child_keeps_delegate_off(cx: &mut Test
         rig.script.next().is_none(),
         "with Read only on, no child starts either"
     );
+}
+
+fn with_auto_route_session(cx: &mut TestAppContext) -> (Rig, &mut VisualTestContext) {
+    let (rig, cx) = with_running_session(cx);
+    rig.updates
+        .send(StoreUpdate::AutoRouteOffered(true))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    (rig, cx)
+}
+
+fn click_auto_route_track(cx: &mut VisualTestContext) {
+    draw(cx);
+    let bounds = cx
+        .debug_bounds("delegate-auto-route")
+        .expect("auto-route switch is drawn");
+    let track = point(
+        bounds.origin.x + bounds.size.width - px(8.),
+        bounds.center().y,
+    );
+    cx.simulate_click(track, Modifiers::default());
+    cx.run_until_parked();
+    draw(cx);
+}
+
+#[gpui::test]
+fn the_auto_route_toggle_is_hidden_until_the_service_offers_auto_route(cx: &mut TestAppContext) {
+    let (rig, cx) = with_running_session(cx);
+    open_form(&rig, cx);
+    assert!(
+        cx.debug_bounds("delegate-auto-route").is_none(),
+        "auto-route toggle stays hidden without auto-route/1"
+    );
+    assert!(
+        cx.debug_bounds("delegate-agent-picker").is_some(),
+        "manual picker remains visible"
+    );
+    rig.shell.read_with(cx, |shell, _| {
+        let form = shell.delegate.as_ref().expect("open");
+        assert!(!form.auto_route_offered);
+        assert!(!form.auto);
+    });
+}
+
+#[gpui::test]
+fn toggling_auto_route_collapses_the_picker_and_shows_the_helper_note(cx: &mut TestAppContext) {
+    let (rig, cx) = with_auto_route_session(cx);
+    open_form(&rig, cx);
+    assert!(cx.debug_bounds("delegate-auto-route").is_some());
+    assert!(cx.debug_bounds("delegate-agent-picker").is_some());
+    assert!(cx.debug_bounds("delegate-auto-helper").is_none());
+
+    click_auto_route_track(cx);
+    assert!(
+        cx.debug_bounds("delegate-agent-picker").is_none(),
+        "explicit picker collapses while automatic routing is active"
+    );
+    assert!(
+        cx.debug_bounds("delegate-auto-helper").is_some(),
+        "helper note explains quota routing"
+    );
+    rig.shell.read_with(cx, |shell, _| {
+        let form = shell.delegate.as_ref().expect("open");
+        assert!(form.auto);
+        assert_eq!(form.kind, Some(0), "manual selection is preserved");
+    });
+
+    click_auto_route_track(cx);
+    assert!(cx.debug_bounds("delegate-agent-picker").is_some());
+    assert!(cx.debug_bounds("delegate-auto-helper").is_none());
+    rig.shell.read_with(cx, |shell, _| {
+        let form = shell.delegate.as_ref().expect("open");
+        assert!(!form.auto);
+        assert_eq!(form.kind, Some(0));
+    });
+}
+
+#[gpui::test]
+fn auto_route_submit_omits_kind_and_displays_routing_decision_and_fallback_badge(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = with_auto_route_session(cx);
+    open_form(&rig, cx);
+    type_prompt(&rig, cx, "Audit tests");
+    click_auto_route_track(cx);
+    click(cx, "dialog-action");
+
+    let Some(Command::Delegate { params, reply }) = rig.script.next() else {
+        panic!("an agent.delegate call was expected");
+    };
+    assert!(params.auto);
+    assert_eq!(params.kind, None);
+
+    reply
+        .send(Ok(AgentDelegated {
+            routing: Some(AutoRouteDecision {
+                chosen_kind: "codex".to_owned(),
+                utilization_pct: 60.0,
+                window: None,
+                stale_fallback: true,
+                tie_break_used: Some("parent_kind".to_owned()),
+                reason: "cached usage reading is stale; tie broken by parent_kind".to_owned(),
+                candidates: Vec::new(),
+            }),
+            ..started_child()
+        }))
+        .expect("the shell waits");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("delegate-routing-summary").is_some());
+    assert!(
+        cx.debug_bounds("delegate-routing-fallback").is_some(),
+        "stale fallback badge highlights fallback decisions"
+    );
+    rig.shell.read_with(cx, |shell, _| {
+        let started = shell
+            .delegate
+            .as_ref()
+            .and_then(|form| form.started.as_ref())
+            .expect("started child shown");
+        assert_eq!(
+            started.routing,
+            Some(AutoRouteSummary {
+                chosen_agent: "Codex".to_owned(),
+                quota_label: "60.0% utilized".to_owned(),
+                stale_fallback: true,
+                reason: "cached usage reading is stale; tie broken by parent_kind".to_owned(),
+            })
+        );
+    });
+}
+
+#[gpui::test]
+fn non_fallback_auto_route_decision_omits_fallback_badge(cx: &mut TestAppContext) {
+    let (mut rig, cx) = with_auto_route_session(cx);
+    open_form(&rig, cx);
+    type_prompt(&rig, cx, "Audit tests");
+    click_auto_route_track(cx);
+    click(cx, "dialog-action");
+
+    let Some(Command::Delegate { reply, .. }) = rig.script.next() else {
+        panic!("an agent.delegate call was expected");
+    };
+    reply
+        .send(Ok(AgentDelegated {
+            routing: Some(AutoRouteDecision {
+                chosen_kind: "claude".to_owned(),
+                utilization_pct: 18.5,
+                window: Some("5h".to_owned()),
+                stale_fallback: false,
+                tie_break_used: None,
+                reason: "18.5% 5h utilized".to_owned(),
+                candidates: Vec::new(),
+            }),
+            ..started_child()
+        }))
+        .expect("the shell waits");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("delegate-routing-summary").is_some());
+    assert!(cx.debug_bounds("delegate-routing-fallback").is_none());
+}
+
+#[gpui::test]
+fn no_eligible_agent_refusal_shows_clear_error_and_lets_user_switch_to_manual(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = with_auto_route_session(cx);
+    open_form(&rig, cx);
+    type_prompt(&rig, cx, "Write the tests");
+    click_auto_route_track(cx);
+    click(cx, "dialog-action");
+
+    let Some(Command::Delegate { reply, .. }) = rig.script.next() else {
+        panic!("an agent.delegate call was expected");
+    };
+    reply
+        .send(Err(Refusal::Failed {
+            code: codes::AGENT_NO_ELIGIBLE_AGENT.to_owned(),
+            message: "every eligible agent kind is at or above 90% quota utilization; automatic routing refused rather than exceeding the guard".to_owned(),
+        }))
+        .expect("the shell waits");
+    cx.run_until_parked();
+    draw(cx);
+
+    rig.shell.read_with(cx, |shell, _| {
+        let form = shell.delegate.as_ref().expect("the form stays open");
+        let error = form.error.as_deref().expect("error shown");
+        assert!(error.contains("90%"), "{error}");
+        assert!(error.contains("Turn off Automatic"), "{error}");
+        assert!(form.started.is_none());
+    });
+
+    // Turning off automatic routing clears the error and submits explicit kind.
+    click_auto_route_track(cx);
+    click(cx, "dialog-action");
+    let Some(Command::Delegate { params, .. }) = rig.script.next() else {
+        panic!("manual fallback submit expected");
+    };
+    assert!(!params.auto);
+    assert_eq!(params.kind.as_deref(), Some("claude"));
 }

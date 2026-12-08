@@ -464,6 +464,7 @@ fn start_params_default_every_optional_field() {
             model: None,
             fast: None,
             effort: None,
+            trust_vendor_home: None,
         }
     );
 }
@@ -488,6 +489,7 @@ fn a_start_without_a_workspace_omits_the_key() {
         model: None,
         fast: None,
         effort: None,
+        trust_vendor_home: None,
     };
     assert_wire(&no_project, &json!({ "kind": "fake", "read_only": false }));
     let decoded: AgentStartParams =
@@ -514,6 +516,7 @@ fn a_start_with_a_model_and_an_effort_carries_both_keys() {
         model: Some("fast-model".to_owned()),
         fast: None,
         effort: Some("high".to_owned()),
+        trust_vendor_home: None,
     };
     assert_wire(
         &chosen,
@@ -1437,6 +1440,7 @@ fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_sess
         model: Some("opus".to_owned()),
         effort: None,
         fast: Some(true),
+        trust_vendor_home: None,
     };
     assert_wire(
         &asked,
@@ -1450,6 +1454,14 @@ fn fast_mode_is_asked_on_a_start_offered_by_kinds_and_models_and_shown_on_a_sess
     assert_wire(
         &plain,
         &json!({ "workspace": "main", "kind": "claude", "read_only": false }),
+    );
+    let no_trust = AgentStartParams {
+        trust_vendor_home: Some(false),
+        ..plain
+    };
+    assert_wire(
+        &no_trust,
+        &json!({ "workspace": "main", "kind": "claude", "read_only": false, "trust_vendor_home": false }),
     );
 
     let choices = KindModel {
@@ -1717,4 +1729,67 @@ fn a_kinds_sign_in_is_absent_when_none_is_known_and_unknown_when_newer() {
     )
     .expect("a newer sign-in decodes");
     assert_eq!(newer.sign_in, Some(agents::SignIn::Unknown));
+}
+
+#[test]
+fn delegate_auto_and_routing_roundtrip_and_stay_backwards_compatible() {
+    use massorca_protocol::methods::agents::{
+        AgentDelegateParams, AgentDelegated, AutoRouteCandidate, AutoRouteDecision,
+    };
+
+    let legacy: AgentDelegateParams = serde_json::from_value(json!({
+        "parent": "s-1",
+        "prompt": "do work"
+    }))
+    .expect("legacy delegate params decode");
+    assert!(!legacy.auto);
+    let encoded_legacy = serde_json::to_value(&legacy).unwrap();
+    assert!(encoded_legacy.get("auto").is_none());
+
+    let auto_params = AgentDelegateParams {
+        auto: true,
+        ..legacy
+    };
+    let encoded_auto = serde_json::to_value(&auto_params).unwrap();
+    assert_eq!(encoded_auto["auto"], json!(true));
+    assert_eq!(
+        serde_json::from_value::<AgentDelegateParams>(encoded_auto).unwrap(),
+        auto_params
+    );
+
+    let without_routing = AgentDelegated {
+        session: live_session(),
+        note: None,
+        routing: None,
+    };
+    let encoded_without = serde_json::to_value(&without_routing).unwrap();
+    assert!(encoded_without.get("routing").is_none());
+
+    let with_routing = AgentDelegated {
+        session: live_session(),
+        note: Some("note".to_owned()),
+        routing: Some(AutoRouteDecision {
+            chosen_kind: "codex".to_owned(),
+            utilization_pct: 12.5,
+            window: Some("5h".to_owned()),
+            stale_fallback: false,
+            tie_break_used: None,
+            reason: "lowest utilization 12.5% (5h window)".to_owned(),
+            candidates: vec![AutoRouteCandidate {
+                kind: "codex".to_owned(),
+                bot: None,
+                utilization_pct: 12.5,
+                window: Some("5h".to_owned()),
+                stale_fallback: false,
+                eligible: true,
+                reason: None,
+            }],
+        }),
+    };
+    let encoded_with = serde_json::to_value(&with_routing).unwrap();
+    assert_eq!(encoded_with["routing"]["chosen_kind"], json!("codex"));
+    assert_eq!(
+        serde_json::from_value::<AgentDelegated>(encoded_with).unwrap(),
+        with_routing
+    );
 }

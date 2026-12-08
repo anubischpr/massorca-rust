@@ -23,11 +23,30 @@ use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams, W
 use serde_json::{Value, json};
 
 use super::{AgentError, Agents, Change, LiveRuns, lock, tokens_match};
+use crate::catalog::Catalog;
+use crate::credentials;
 use crate::instructions;
+use crate::kind::{KindDecl, PromptMode};
 use crate::launch;
 use crate::modes;
 use crate::paths;
 use crate::provided_env::SecretGrant;
+use crate::run_notes;
+
+/// One startable agent kind eligible for delegation, with the account id `start_session` resolves for the parent's
+/// project (`None` when the kind uses no MassOrca account).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegableKind {
+    pub kind: String,
+    pub account: Option<String>,
+}
+
+/// The parent session's kind and every eligible candidate kind for automatic delegation routing (`auto-route/1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegationPool {
+    pub parent_kind: String,
+    pub candidates: Vec<DelegableKind>,
+}
 
 /// The delegation fields of a session view (decision 0161).
 #[derive(Debug, Clone, Default)]
@@ -133,18 +152,9 @@ impl Agents {
         }
         // A retry returns its first child, but only to the same parent: request ids are unique across sessions.
         if let Some(request_id) = &params.request_id
-            && let Some(row) = self.store().find_agent_session_by_request_id(request_id)?
+            && let Some(repeated) = self.find_repeated_delegation(&parent.id, request_id)?
         {
-            if row.parent_id.as_deref() != Some(parent.id.as_str()) {
-                return Err(AgentError::new(
-                    codes::REQUEST_INVALID_PARAMS,
-                    format!("request id {request_id} belongs to a call for another session"),
-                ));
-            }
-            return Ok(AgentDelegated {
-                session: self.view(row)?,
-                note: None,
-            });
+            return Ok(repeated);
         }
         // The child would sit one level below the parent. The limit is read on every call, so a changed setting applies
         // to the next delegation.
@@ -259,6 +269,7 @@ impl Agents {
                 model: params.model,
                 effort: params.effort,
                 fast: params.fast,
+                trust_vendor_home: None,
             },
             Some(&parent),
             grant,
@@ -268,7 +279,156 @@ impl Agents {
             (Err(error), None) => return Err(error),
             (Err(error), Some(kept)) => return Err(kept_workspace(error, &kept)),
         };
-        Ok(AgentDelegated { session, note })
+        Ok(AgentDelegated {
+            session,
+            note,
+            routing: None,
+        })
+    }
+
+    /// Returns the child made by an earlier `agent.delegate` with `request_id` for `parent_selector`, or refuses if
+    /// `request_id` belongs to another parent.
+    pub fn find_repeated_delegation(
+        &self,
+        parent_selector: &str,
+        request_id: &str,
+    ) -> Result<Option<AgentDelegated>, AgentError> {
+        let parent = self.resolve(parent_selector)?;
+        let Some(row) = self.store().find_agent_session_by_request_id(request_id)? else {
+            return Ok(None);
+        };
+        if row.parent_id.as_deref() != Some(parent.id.as_str()) {
+            return Err(AgentError::new(
+                codes::REQUEST_INVALID_PARAMS,
+                format!("request id {request_id} belongs to a call for another session"),
+            ));
+        }
+        Ok(Some(AgentDelegated {
+            session: self.view(row)?,
+            note: None,
+            routing: None,
+        }))
+    }
+
+    /// Appends one run note to `session_id`'s run directory (for example, why automatic routing picked its kind).
+    pub fn record_run_note(&self, session_id: &str, note: &str) {
+        run_notes::append(&paths::run_dir(self.profile_dir(), session_id), note);
+    }
+
+    /// Lists every startable, enabled, valid kind that satisfies `params`'s delegation constraints and has a usable
+    /// account (or needs none) for the parent's project, along with the parent's own kind.
+    pub fn delegable_kinds(
+        &self,
+        params: &AgentDelegateParams,
+    ) -> Result<DelegationPool, AgentError> {
+        let parent = self.resolve(&params.parent)?;
+        let parent_workspace = self
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&parent.workspace_id)?;
+        let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        for entry in &catalog.entries {
+            if !seen.insert(entry.id.clone()) {
+                continue;
+            }
+            let Ok((decl, _, _)) = self.installed_kind_with(&entry.id, true) else {
+                continue;
+            };
+            if !self.kind_matches_delegate_params(&decl, params) {
+                continue;
+            }
+            let Some(account) =
+                self.usable_account_for_project(&decl, Some(&parent_workspace.project_id))?
+            else {
+                continue;
+            };
+            candidates.push(DelegableKind {
+                kind: decl.id,
+                account,
+            });
+        }
+        Ok(DelegationPool {
+            parent_kind: parent.kind,
+            candidates,
+        })
+    }
+
+    /// Checks whether `kind` is startable and has a usable account for `project_id`; returns `Ok(None)` when ineligible
+    /// or `Ok(Some(account_id))` when startable (`account_id` is `None` when the kind uses no MassOrca account).
+    pub fn kind_account_if_startable(
+        &self,
+        kind: &str,
+        project_id: Option<&str>,
+    ) -> Result<Option<Option<String>>, AgentError> {
+        let Ok((decl, _, _)) = self.installed_kind_with(kind, true) else {
+            return Ok(None);
+        };
+        self.usable_account_for_project(&decl, project_id)
+    }
+
+    fn kind_matches_delegate_params(&self, decl: &KindDecl, params: &AgentDelegateParams) -> bool {
+        if params.token.is_some()
+            && let Some(mode) = params.permission_mode.as_deref()
+            && decl
+                .permission_mode(mode)
+                .is_some_and(|declared| declared.bypass)
+        {
+            return false;
+        }
+        if modes::plan_start(decl, params.permission_mode.as_deref(), None).is_err() {
+            return false;
+        }
+        if decl
+            .option_args(params.model.as_deref(), params.effort.as_deref())
+            .is_err()
+        {
+            return false;
+        }
+        if decl
+            .fast_for(params.model.as_deref(), params.fast.unwrap_or(false))
+            .is_err()
+        {
+            return false;
+        }
+        if !params.prompt.is_empty() && decl.prompt.mode == PromptMode::None && !decl.reports_idle()
+        {
+            return false;
+        }
+        true
+    }
+
+    fn usable_account_for_project(
+        &self,
+        decl: &KindDecl,
+        project_id: Option<&str>,
+    ) -> Result<Option<Option<String>>, AgentError> {
+        if let Some(host) = crate::antigravity_identity::host_use(decl, None) {
+            return Ok(Some(host.account));
+        }
+        let chosen = match project_id {
+            Some(pid) => match self.store().get_agent_account_choice(&decl.id, pid)? {
+                Some(account) => Some(account),
+                None => self.store().get_active_agent_account(&decl.id)?,
+            },
+            None => self.store().get_active_agent_account(&decl.id)?,
+        };
+        let Some(account) = chosen else {
+            if self.store().kind_has_had_account(&decl.id)? {
+                return Ok(None);
+            }
+            return Ok(Some(None));
+        };
+        if self.account_busy().removing.contains(&account) {
+            return Ok(None);
+        }
+        let _gate = credentials::lock_homes();
+        if credentials::usable_account_home(self.profile_dir(), &decl.id, &account)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Some(account)))
     }
 
     /// The delegation tree of a session (0055): its root, the session at the top of its delegation chain, and the root's
@@ -1254,6 +1414,7 @@ then report"
             model: None,
             effort: None,
             fast: None,
+            auto: false,
         }
     }
 
@@ -1369,6 +1530,7 @@ then report"
                     model: None,
                     effort: None,
                     fast: None,
+                    trust_vendor_home: None,
                 },
                 SecretGrant::Provide,
             )
@@ -1457,6 +1619,7 @@ then report"
                     model: None,
                     effort: None,
                     fast: None,
+                    trust_vendor_home: None,
                 },
                 SecretGrant::Provide,
             )

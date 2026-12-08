@@ -1,0 +1,129 @@
+{
+  "id": "poteto.poteto-guard",
+  "name": "Poteto Guard",
+  "version": "0.1.0",
+  "publisher": "poteto",
+  "description": "Engineering rigor guardrails: trust pyramid, reproduce-first verification, structural auditing, and lesson encoding.",
+  "api": "1.0",
+  "requires": {
+    "massorca": ">=0.1.0"
+  },
+  "surfaces": ["desktop"],
+  "modes": ["workspaces"],
+  "readme": "README.md",
+  "permissions": [
+    {
+      "kind": "process",
+      "scope": {
+        "programs": ["hooks/guard.sh"]
+      },
+      "reason": "Runs the optional package-local guard hook when hooks_enabled is enabled."
+    }
+  ],
+  "contributes": {
+    "instructions": [
+      {
+        "id": "engineering-rigor",
+        "title": "Poteto Guard: Engineering Rigor",
+        "path": "instructions/engineering-rigor.md"
+      }
+    ],
+    "skills": [
+      {
+        "id": "encode-lesson",
+        "title": "Encode Lesson",
+        "path": "skills/encode-lesson"
+      }
+    ],
+    "subagents": [
+      {
+        "id": "structural-auditor",
+        "name": "Structural Auditor",
+        "description": "Audits diffs and modules for structural drift, duplicated logic, and unverified assumptions.",
+        "path": "subagents/structural-auditor.md"
+      }
+    ],
+    "agentHooks": [
+      {
+        "id": "guard-pre-tool",
+        "event": "pre_tool_use",
+        "matcher": "Edit|Write|MultiEdit",
+        "command": "hooks/guard.sh",
+        "settingToggle": "hooks_enabled"
+      }
+    ],
+    "settings": [
+      {
+        "key": "instructions_enabled",
+        "title": "Enable engineering rigor instructions",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Injects trust-pyramid, reproduce-first, and zero-suppression instructions into agent launches."
+      },
+      {
+        "key": "skills_enabled",
+        "title": "Enable contributed skills",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Exposes the encode-lesson skill for capturing root causes and guardrails."
+      },
+      {
+        "key": "subagents_enabled",
+        "title": "Enable structural auditor subagent",
+        "type": "boolean",
+        "section": "basic",
+        "default": true,
+        "help": "Makes the structural-auditor subagent template available to agent sessions."
+      },
+      {
+        "key": "hooks_enabled",
+        "title": "Enable pre-tool guard hook",
+        "type": "boolean",
+        "section": "advanced",
+        "default": false,
+        "help": "Enables the package-local pre_tool_use guard script on POSIX hosts."
+      },
+      {
+        "key": "strict_guardrails",
+        "title": "Strict guardrails",
+        "type": "boolean",
+        "section": "advanced",
+        "default": false,
+        "help": "Treats advisory guardrail checks as blocking when hook checks run."
+      },
+      {
+        "key": "guard_mode",
+        "title": "Guard mode",
+        "type": "enum",
+        "section": "basic",
+        "choices": ["advisory", "strict"],
+        "default": "advisory",
+        "help": "Selects whether guard checks warn (advisory) or fail closed (strict)."
+      }
+    ]
+  },
+  "listing": {
+    "logo": "media/icon.svg",
+    "category": "extensions",
+    "developer": {
+      "name": "PickleBoxer",
+      "url": "https://github.com/PickleBoxer/claude-plugins"
+    },
+    "website": "https://github.com/PickleBoxer/claude-plugins",
+    "banner": {
+      "examples": [
+        {
+          "kind": "usage",
+          "caption": "Audit the current diff with Structural Auditor before committing"
+        },
+        {
+          "kind": "usage",
+          "caption": "Run encode-lesson after resolving a non-obvious root cause"
+        }
+      ],
+      "colors": ["#D97757", "#1F2937"]
+    }
+  }
+}

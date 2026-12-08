@@ -117,4 +117,41 @@ fn a_run_log_decodes_newer_values_as_unknown_and_omits_unset_output() {
 #[test]
 fn the_run_log_is_an_extension_method_with_its_wire_name() {
     assert_eq!(extensions::LOG, "extensions.log");
+    assert_eq!(extensions::SETTINGS_GET, "extensions.settings.get");
+    assert_eq!(extensions::SETTINGS_SET, "extensions.settings.set");
+}
+
+#[test]
+fn extension_settings_round_trip_and_decode_older_setting_items() {
+    let legacy_item: extensions::SettingItem = serde_json::from_value(json!({
+        "key": "flag",
+        "title": "Flag",
+        "type": "boolean",
+        "section": "basic",
+        "default": false
+    }))
+    .expect("legacy setting item decodes");
+    assert_eq!(legacy_item.choices, None);
+    assert_eq!(legacy_item.help, None);
+    assert_eq!(legacy_item.placeholder, None);
+
+    let reply = extensions::ExtensionSettings {
+        id: "acme.kit".to_owned(),
+        settings: vec![extensions::ExtensionSettingValue {
+            key: "mode".to_owned(),
+            title: "Mode".to_owned(),
+            value_type: "enum".to_owned(),
+            section: "basic".to_owned(),
+            value: json!("fast"),
+            default: json!("fast"),
+            is_default: true,
+            choices: Some(vec!["fast".to_owned(), "deep".to_owned()]),
+            help: Some("Pick speed".to_owned()),
+            placeholder: None,
+        }],
+    };
+    let encoded = serde_json::to_value(&reply).expect("encodes");
+    assert!(encoded["settings"][0].get("placeholder").is_none());
+    let decoded: extensions::ExtensionSettings = serde_json::from_value(encoded).expect("decodes");
+    assert_eq!(decoded, reply);
 }

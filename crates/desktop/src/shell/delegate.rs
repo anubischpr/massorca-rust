@@ -8,6 +8,7 @@ use gpui::{
     div, prelude::*, px,
 };
 use massorca_protocol::methods::agents::AgentDelegated;
+use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::dialog::{Dialog, DialogWidth};
 use massorca_ui::components::kbd::Kbd;
 use massorca_ui::components::model_picker::{
@@ -27,7 +28,8 @@ use massorca_ui::{ActiveTheme, TextStyled};
 
 use super::Shell;
 use crate::model::agent_delegate::{
-    DelegateDraft, PlacementNotice, SessionDelegation, delegate_params, delegation_of, form_notice,
+    AUTO_ROUTE_HELPER, AutoRouteSummary, DelegateDraft, PlacementNotice, SessionDelegation,
+    auto_route_summary, delegate_params, delegate_refusal, delegation_of, form_notice,
     new_request_id, same_workspace_offered, starting_kind,
 };
 use crate::model::agent_kinds::{KindChoice, session_kind_choices};
@@ -56,6 +58,10 @@ pub(super) struct DelegateForm {
     pub(super) picker: Entity<ModelPicker>,
     /// The index into `kinds` of the agent the child starts on: the parent's, or the one the person picked.
     pub(super) kind: Option<usize>,
+    /// Whether the connected service offers `auto-route/1` on `agent.delegate`.
+    pub(super) auto_route_offered: bool,
+    /// Whether the form lets the service pick the child's agent from cached `usage/1` headroom.
+    pub(super) auto: bool,
     /// The delegation the session declares, or `None` while no session declares one.
     pub(super) delegation: Option<SessionDelegation>,
     pub(super) read_only: bool,
@@ -72,12 +78,13 @@ pub(super) struct DelegateForm {
     _subscriptions: Vec<Subscription>,
 }
 
-/// The child a delegate call started: its id, its title and the note the service attached to the answer.
+/// The child a delegate call started: its id, its title, the note the service attached, and any auto-routing decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct StartedChild {
     pub(super) id: String,
     pub(super) title: String,
     pub(super) note: Option<String>,
+    pub(super) routing: Option<AutoRouteSummary>,
 }
 
 impl DelegateForm {
@@ -145,7 +152,7 @@ impl Shell {
         if self.service.is_none() {
             return;
         }
-        let (parent_kind, delegation, kinds) = {
+        let (parent_kind, delegation, kinds, auto_route_offered) = {
             let state = self.store.read(cx).state();
             let Some(parent) = state.agents.iter().find(|parent| parent.id == session) else {
                 return;
@@ -154,6 +161,7 @@ impl Shell {
                 parent.kind.clone(),
                 delegation_of(parent),
                 session_kind_choices(&state.agent_kinds),
+                state.auto_route_offered,
             )
         };
         let prompt = cx.new(|cx| {
@@ -245,6 +253,8 @@ impl Shell {
             kinds,
             picker,
             kind: starting,
+            auto_route_offered,
+            auto: false,
             delegation,
             read_only: false,
             placement,
@@ -293,6 +303,7 @@ impl Shell {
             title: form.title.read(cx).text().to_owned(),
             read_only: form.read_only,
             same_workspace: form.same_workspace,
+            auto: form.auto,
         };
         let request = form.request.clone().unwrap_or_else(new_request_id);
         let params = match delegate_params(&draft, &request) {
@@ -331,13 +342,18 @@ impl Shell {
         form.sending = false;
         match answer {
             Ok(delegated) => {
+                let routing = delegated
+                    .routing
+                    .as_ref()
+                    .map(|decision| auto_route_summary(decision, &form.kinds));
                 form.started = Some(StartedChild {
                     id: delegated.session.id,
                     title: delegated.session.title.unwrap_or_default(),
                     note: delegated.note,
+                    routing,
                 });
             }
-            Err(refusal) => form.error = Some(refusal.message()),
+            Err(refusal) => form.error = Some(delegate_refusal(&refusal)),
         }
         cx.notify();
     }
@@ -358,6 +374,15 @@ impl Shell {
         if let Some(form) = self.delegate.as_mut() {
             form.kind = Some(index);
         }
+        self.delegate_edited(cx);
+    }
+
+    /// Turns automatic quota-headroom routing on or off when the service offers `auto-route/1`.
+    pub(super) fn set_delegate_auto(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(form) = self.delegate.as_mut() else {
+            return;
+        };
+        form.auto = on && form.auto_route_offered;
         self.delegate_edited(cx);
     }
 
@@ -403,7 +428,7 @@ impl Shell {
 /// submit stays Delegate, and the refusal's reason shows in the status line above the footer.
 fn form_view(form: &DelegateForm, weak: &WeakEntity<Shell>, cx: &App) -> AnyElement {
     let can_send = !form.prompt.read(cx).text().trim().is_empty()
-        && form.kind.is_some()
+        && (form.auto || form.kind.is_some())
         && !form.sending
         && !form.blocked();
     let read_only_weak = weak.clone();
@@ -424,7 +449,7 @@ fn form_view(form: &DelegateForm, weak: &WeakEntity<Shell>, cx: &App) -> AnyElem
         .gap(px(SPACE_3))
         .children(form.notice().map(|notice| notice_view(&notice, cx)))
         .child(prompt_view(form, cx))
-        .child(agent_field(form, cx))
+        .child(agent_field(form, weak, cx))
         .child(form.name.clone())
         .child(form.title.clone())
         .children(placement)
@@ -472,6 +497,39 @@ fn started_view(started: &StartedChild, weak: &WeakEntity<Shell>, cx: &App) -> A
                 .child(note.clone()),
         );
     }
+    if let Some(routing) = &started.routing {
+        let mut badges = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(SPACE_1))
+            .child(Badge::tag(routing.chosen_agent.clone()).tone(BadgeTone::Accent))
+            .child(Badge::tag(routing.quota_label.clone()));
+        if routing.stale_fallback {
+            badges = badges.child(
+                div()
+                    .debug_selector(|| "delegate-routing-fallback".to_owned())
+                    .child(Badge::text("Stale fallback").tone(BadgeTone::Warning)),
+            );
+        }
+        body = body.child(
+            div()
+                .debug_selector(|| "delegate-routing-summary".to_owned())
+                .flex()
+                .flex_col()
+                .gap(px(SPACE_1))
+                .p(px(SPACE_2))
+                .rounded(px(RADIUS_MD))
+                .bg(theme.palette.surface.sunken)
+                .child(badges)
+                .child(
+                    div()
+                        .text_style(TYPE_CAPTION)
+                        .text_color(theme.palette.text.secondary)
+                        .child(routing.reason.clone()),
+                ),
+        );
+    }
     let (open, done) = (weak.clone(), weak.clone());
     let child = started.id.clone();
     Dialog::new("delegate", "Delegated")
@@ -499,21 +557,47 @@ fn notice_view(notice: &PlacementNotice, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// The Agent field: its label over the shared model picker's field trigger, as the Add bot form draws its picker.
-fn agent_field(form: &DelegateForm, cx: &App) -> AnyElement {
+/// The Agent field: optional automatic quota-headroom routing switch and the shared model picker.
+fn agent_field(form: &DelegateForm, weak: &WeakEntity<Shell>, cx: &App) -> AnyElement {
     let p = cx.theme().palette;
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(SPACE_1))
-        .child(
+    let mut column = div().flex().flex_col().gap(px(SPACE_1)).child(
+        div()
+            .text_style(TYPE_LABEL)
+            .text_color(p.text.secondary)
+            .child("Agent"),
+    );
+    if form.auto_route_offered {
+        let auto_weak = weak.clone();
+        column = column.child(
             div()
-                .text_style(TYPE_LABEL)
+                .debug_selector(|| "delegate-auto-route".to_owned())
+                .child(
+                    Switch::new("delegate-auto-route", form.auto)
+                        .label("Automatic (by usage quota)")
+                        .on_change(move |on, _, cx| {
+                            let _ = auto_weak.update(cx, |shell, cx| {
+                                shell.set_delegate_auto(on, cx);
+                            });
+                        }),
+                ),
+        );
+    }
+    if form.auto {
+        column = column.child(
+            div()
+                .debug_selector(|| "delegate-auto-helper".to_owned())
+                .text_style(TYPE_BODY_SM)
                 .text_color(p.text.secondary)
-                .child("Agent"),
-        )
-        .child(form.picker.clone())
-        .into_any_element()
+                .child(AUTO_ROUTE_HELPER),
+        );
+    } else {
+        column = column.child(
+            div()
+                .debug_selector(|| "delegate-agent-picker".to_owned())
+                .child(form.picker.clone()),
+        );
+    }
+    column.into_any_element()
 }
 
 /// The picker the Agent field opens. It names the agent alone, since `agent.delegate` takes no model yet: each agent

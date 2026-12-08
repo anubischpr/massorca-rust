@@ -187,6 +187,20 @@ pub struct TerminalInfo {
     pub path_source: PathSource,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalOffsets {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Live terminal inventory entry for service reattach (decision 0240).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalInventoryItem {
+    pub info: TerminalInfo,
+    pub request_id: Option<String>,
+    pub offsets: TerminalOffsets,
+}
+
 /// One terminal's process memory (`TerminalManager::memory`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalSample {
@@ -512,8 +526,7 @@ impl TerminalManager {
         Ok(terminal.info())
     }
 
-    /// Every terminal, or a workspace's, by creation time.
-    pub fn list(&self, workspace_id: Option<&str>) -> Vec<TerminalInfo> {
+    fn sorted_terminals(&self, workspace_id: Option<&str>) -> Vec<Arc<Terminal>> {
         let mut terminals: Vec<Arc<Terminal>> = lock(&self.inner.registry)
             .terminals
             .values()
@@ -521,7 +534,23 @@ impl TerminalManager {
             .cloned()
             .collect();
         terminals.sort_by_key(|terminal| terminal.seq);
-        terminals.iter().map(|terminal| terminal.info()).collect()
+        terminals
+    }
+
+    /// Every terminal, or a workspace's, by creation time.
+    pub fn list(&self, workspace_id: Option<&str>) -> Vec<TerminalInfo> {
+        self.sorted_terminals(workspace_id)
+            .iter()
+            .map(|terminal| terminal.info())
+            .collect()
+    }
+
+    /// Full live/exited inventory with `request_id` and ring offsets for service reattach.
+    pub fn inventory(&self, workspace_id: Option<&str>) -> Vec<TerminalInventoryItem> {
+        self.sorted_terminals(workspace_id)
+            .iter()
+            .map(|terminal| terminal.inventory_item())
+            .collect()
     }
 
     pub fn get(&self, id: &str) -> Result<TerminalInfo> {
@@ -1127,6 +1156,18 @@ impl Terminal {
 
     fn info(&self) -> TerminalInfo {
         self.info_locked(&lock(&self.core))
+    }
+
+    fn inventory_item(&self) -> TerminalInventoryItem {
+        let core = lock(&self.core);
+        TerminalInventoryItem {
+            info: self.info_locked(&core),
+            request_id: self.request_id.clone(),
+            offsets: TerminalOffsets {
+                start: core.ring.start_offset(),
+                end: core.ring.end_offset(),
+            },
+        }
     }
 
     fn info_locked(&self, core: &Core) -> TerminalInfo {

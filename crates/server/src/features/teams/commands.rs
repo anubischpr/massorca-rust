@@ -463,7 +463,8 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "text": { "type": "string" },
                     "bot": { "type": "string" },
                     "team": { "type": "string" },
-                    "read_only": { "type": "boolean" }
+                    "read_only": { "type": "boolean" },
+                    "auto": { "type": "boolean" }
                 }
             }),
         ),

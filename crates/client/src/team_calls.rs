@@ -131,11 +131,18 @@ impl Client {
     }
 
     /// `team.delegate`: a bot's run hands a task to a teammate as a child of its own task (decision 0128). Capability
-    /// `team-delegate/1`.
+    /// `team-delegate/1`; `auto` also needs `auto-route/1` (decision 0247).
     pub async fn team_delegate(
         &self,
         params: &TeamDelegateParams,
     ) -> Result<TeamDelegated, ClientError> {
+        if params.auto {
+            super::typed_calls::require_offered_pub(
+                self.has_capability(massorca_protocol::capabilities::AUTO_ROUTE),
+                massorca_protocol::capabilities::AUTO_ROUTE,
+                "automatic routing for a delegated child",
+            )?;
+        }
         self.call(teams::DELEGATE, params).await
     }
 
