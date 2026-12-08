@@ -1556,6 +1556,43 @@ pub struct ElectronAccount {
     pub files: Vec<String>,
 }
 
+/// One API key found in the Electron profile, as the preview judged it. Names and status only, never key values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectronApiKey {
+    /// The vault secret variable name it maps to, such as `OPENAI_API_KEY`.
+    pub name: String,
+    /// The vault scope it would be sealed into, such as `global`.
+    pub scope: String,
+    /// Where in the Electron profile it was found, without any secret value.
+    pub source: String,
+    pub importable: bool,
+    /// Why it is not importable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Outcome of importing one Electron API key into the vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiKeyImportResult {
+    Imported,
+    Skipped,
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One API key's outcome in `agent.accounts.electron_import`. Names and status only, never key values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElectronApiKeyImported {
+    pub name: String,
+    pub scope: String,
+    pub source: String,
+    pub result: ApiKeyImportResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Result of `agent.accounts.electron_preview`: what an import would do. Nothing was written anywhere.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElectronImportPreview {
@@ -1565,6 +1602,9 @@ pub struct ElectronImportPreview {
     pub source: String,
     #[serde(default)]
     pub accounts: Vec<ElectronAccount>,
+    /// Saved API keys found in the Electron profile; names and importability only, never values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_keys: Vec<ElectronApiKey>,
     /// What of the profile is never imported, and why.
     #[serde(default)]
     pub not_imported: Vec<String>,
@@ -1593,6 +1633,9 @@ pub struct ElectronImportRun {
     pub preview: ElectronImportPreview,
     #[serde(default)]
     pub imported: Vec<ElectronAccountImported>,
+    /// Outcomes for API keys found in the Electron profile (sealed into the vault, skipped, or failed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_keys: Vec<ElectronApiKeyImported>,
 }
 
 /// Params of `agent.accounts.import_candidates` (decision 0097). Without `kind`, every kind that declares credential

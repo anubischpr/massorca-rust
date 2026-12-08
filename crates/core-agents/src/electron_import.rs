@@ -7,17 +7,23 @@
 //! journal file ever appears next to the source. Login files are never read here: the preview judges them from their
 //! metadata, and the run's copy is the account store's.
 
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use massorca_core_vault::{
+    Scope, SecretValue, Vault, VaultError, is_dangerous_env_name, is_valid_name,
+};
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
-    ElectronAccount, ElectronAccountImported, ElectronImportPreview, ElectronImportRun,
-    ImportResult,
+    ApiKeyImportResult, ElectronAccount, ElectronAccountImported, ElectronApiKey,
+    ElectronApiKeyImported, ElectronImportPreview, ElectronImportRun, ImportResult,
 };
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::account_check::{MAX_TEXT_CHARS, normalized_identity};
 use crate::catalog::Catalog;
@@ -31,16 +37,66 @@ const LEGACY_FILE: &str = "orca-data.json";
 const INDEX_CAP: u64 = 1024 * 1024;
 const JSON_CAP: u64 = 64 * 1024 * 1024;
 const DATABASE_CAP: u64 = 256 * 1024 * 1024;
+const GLOBAL_SCOPE: &str = "global";
+const ENCRYPTED_REASON: &str =
+    "encrypted with Electron safeStorage; only the Electron app can decrypt it";
+const REDACTED_REASON: &str = "redacted placeholder in Electron profile";
 
 /// What of an Electron profile is never imported, and why. Shown by every preview.
 const NOT_IMPORTED: [&str; 4] = [
-    "values the Electron app encrypted with the operating system's key (integration tokens and other saved secrets): \
-     they are not agent accounts, and only the Electron app can decrypt them",
+    "values the Electron app encrypted with the operating system's key (Electron safeStorage): \
+     only the Electron app can decrypt them; re-enter those with `massorca secret set`",
     "the system default logins in ~/.claude and ~/.codex: they are not part of the Electron profile; import them with \
      `massorca agent accounts import <kind>`",
     "OpenCode and Devin data accounts: MassOrca has no such agent kind",
     "every other setting, project, workspace and session of the Electron app",
 ];
+
+/// Top-level Electron settings keys that hold a provider API key and the vault variable name they map to.
+const TOP_LEVEL_API_KEY_FIELDS: &[(&str, &str)] = &[
+    ("anthropicApiKey", "ANTHROPIC_API_KEY"),
+    ("claudeApiKey", "ANTHROPIC_API_KEY"),
+    ("openaiApiKey", "OPENAI_API_KEY"),
+    ("codexApiKey", "OPENAI_API_KEY"),
+    ("geminiApiKey", "GEMINI_API_KEY"),
+    ("googleApiKey", "GEMINI_API_KEY"),
+    ("openrouterApiKey", "OPENROUTER_API_KEY"),
+    ("opencodeGoApiKey", "OPENCODE_API_KEY"),
+    ("opencodeApiKey", "OPENCODE_API_KEY"),
+    ("minimaxApiKey", "MINIMAX_API_KEY"),
+    ("nanApiKey", "NAN_API_KEY"),
+    ("zcodeApiKey", "ZCODE_API_KEY"),
+    ("jevApiKey", "JEV_API_KEY"),
+    ("grokApiKey", "XAI_API_KEY"),
+    ("xaiApiKey", "XAI_API_KEY"),
+    ("kimiApiKey", "MOONSHOT_API_KEY"),
+    ("moonshotApiKey", "MOONSHOT_API_KEY"),
+    ("deepseekApiKey", "DEEPSEEK_API_KEY"),
+];
+
+/// API-key envelope files that may live inside an Electron profile or its `.orca` subfolder.
+const KNOWN_ENC_FILES: &[(&str, &str)] = &[
+    ("opencode-go-api-key.enc", "OPENCODE_API_KEY"),
+    ("minimax-api-key.enc", "MINIMAX_API_KEY"),
+    ("jev-api-key.enc", "JEV_API_KEY"),
+    ("nan-api-key.enc", "NAN_API_KEY"),
+    ("zcode-api-key.enc", "ZCODE_API_KEY"),
+    ("anthropic-api-key.enc", "ANTHROPIC_API_KEY"),
+    ("openai-api-key.enc", "OPENAI_API_KEY"),
+    ("gemini-api-key.enc", "GEMINI_API_KEY"),
+    ("openrouter-api-key.enc", "OPENROUTER_API_KEY"),
+];
+
+const JSON_KEY_FILES: &[&str] = &["api-keys.json", "secrets.json"];
+
+/// Where imported Electron API keys are sealed during [`Agents::electron_import_run_into_vault`].
+#[derive(Debug, Clone, Copy)]
+pub enum VaultTarget<'a> {
+    /// Seal importable keys into the profile's vault under `global` scope.
+    Vault(&'a Vault),
+    /// Withhold vault writes and record this reason for every importable key.
+    Withheld(&'static str),
+}
 
 /// One Electron provider of accounts: its settings keys and the MassOrca kind its accounts go to.
 struct Provider {
@@ -97,6 +153,12 @@ struct Planned {
     home: Option<PathBuf>,
 }
 
+/// A previewed Electron API key and its plaintext secret value when importable.
+struct PlannedApiKey {
+    key: ElectronApiKey,
+    value: Option<SecretValue>,
+}
+
 impl Agents {
     /// What an import of the Electron profile in `from` would do (decision 0156). Reads only; writes nothing anywhere.
     pub fn electron_import_preview(
@@ -107,14 +169,26 @@ impl Agents {
         Ok(self.electron_plan(from, profile)?.0)
     }
 
-    /// Imports every account the preview lists as importable, each through [`Agents::accounts_import`]. The Electron app's
-    /// active account of a kind becomes MassOrca's active one when the kind had none before.
+    /// Imports every account the preview lists as importable, each through [`Agents::accounts_import`]. Any importable
+    /// API keys are reported as skipped when no vault target is supplied; see [`Self::electron_import_run_into_vault`].
     pub fn electron_import_run(
         &self,
         from: &str,
         profile: Option<&str>,
     ) -> Result<ElectronImportRun, AgentError> {
-        let (preview, mut planned) = self.electron_plan(from, profile)?;
+        self.electron_import_run_into_vault(from, profile, None)
+    }
+
+    /// Imports every importable account through [`Agents::accounts_import`] and seals every importable API key into
+    /// `target`'s vault under `global` scope. The Electron app's active account of a kind becomes MassOrca's active one
+    /// when the kind had none before.
+    pub fn electron_import_run_into_vault(
+        &self,
+        from: &str,
+        profile: Option<&str>,
+        target: Option<VaultTarget<'_>>,
+    ) -> Result<ElectronImportRun, AgentError> {
+        let (preview, mut planned, planned_keys) = self.electron_plan(from, profile)?;
         // The active account goes first, so the account store's first-account rule already makes it active.
         planned.sort_by_key(|plan| !plan.account.active);
         let mut imported = Vec::new();
@@ -161,22 +235,39 @@ impl Agents {
                 imported.push(outcome);
             }
         }
+        let api_keys = import_api_keys(planned_keys, target);
         tracing::info!(
             accounts = imported.len(),
             kept = imported
                 .iter()
                 .filter(|outcome| outcome.result == ImportResult::Imported)
                 .count(),
-            "imported the Electron app's agent accounts"
+            api_keys_imported = api_keys
+                .iter()
+                .filter(|outcome| outcome.result == ApiKeyImportResult::Imported)
+                .count(),
+            api_keys_skipped = api_keys
+                .iter()
+                .filter(|outcome| outcome.result == ApiKeyImportResult::Skipped)
+                .count(),
+            api_keys_failed = api_keys
+                .iter()
+                .filter(|outcome| outcome.result == ApiKeyImportResult::Failed)
+                .count(),
+            "imported the Electron app's agent accounts and saved API keys"
         );
-        Ok(ElectronImportRun { preview, imported })
+        Ok(ElectronImportRun {
+            preview,
+            imported,
+            api_keys,
+        })
     }
 
     fn electron_plan(
         &self,
         from: &str,
         profile: Option<&str>,
-    ) -> Result<(ElectronImportPreview, Vec<Planned>), AgentError> {
+    ) -> Result<(ElectronImportPreview, Vec<Planned>, Vec<PlannedApiKey>), AgentError> {
         let from = Path::new(from);
         credentials::refuse_network_path(from).map_err(invalid)?;
         if !from.is_absolute() || !from.is_dir() {
@@ -188,7 +279,8 @@ impl Agents {
         let root = fs::canonicalize(from)
             .map_err(|error| invalid(format!("cannot read {}: {error}", from.display())))?;
         credentials::refuse_network_path(&root).map_err(invalid)?;
-        let (profile, source, settings) = read_settings(&root, profile, self.profile_dir())?;
+        let (profile, source, settings, profile_dir) =
+            read_settings(&root, profile, self.profile_dir())?;
         let mut planned = Vec::new();
         for provider in &PROVIDERS {
             let active = active_id(&settings, provider);
@@ -201,13 +293,15 @@ impl Agents {
                 planned.push(self.plan_account(&root, provider, entry, active.as_deref()));
             }
         }
+        let planned_keys = self.plan_api_keys(&root, &profile_dir, &settings)?;
         let preview = ElectronImportPreview {
             profile,
             source: source.to_owned(),
             accounts: planned.iter().map(|plan| plan.account.clone()).collect(),
+            api_keys: planned_keys.iter().map(|plan| plan.key.clone()).collect(),
             not_imported: NOT_IMPORTED.iter().map(|&note| note.to_owned()).collect(),
         };
-        Ok((preview, planned))
+        Ok((preview, planned, planned_keys))
     }
 
     /// Judges one Electron account: its id, where its login folder is, its declared files, and whether it was imported
@@ -377,12 +471,13 @@ fn login_folder(
     ))
 }
 
-/// The profile id read, the file its settings came from, and the settings object.
+/// The profile id read, the file its settings came from, the settings object, and the resolved folder of that
+/// profile (`root` for legacy).
 fn read_settings(
     root: &Path,
     profile: Option<&str>,
     profile_dir: &Path,
-) -> Result<(String, &'static str, Value), AgentError> {
+) -> Result<(String, &'static str, Value, PathBuf), AgentError> {
     let index = [
         root.join(INDEX_FILE),
         root.join(format!("{INDEX_FILE}.bak")),
@@ -403,7 +498,12 @@ fn read_settings(
                 root.display()
             ))
         })?;
-        return Ok(("legacy".to_owned(), LEGACY_FILE, settings_of(data)));
+        return Ok((
+            "legacy".to_owned(),
+            LEGACY_FILE,
+            settings_of(data),
+            root.to_path_buf(),
+        ));
     };
     if !valid_profile_id(&profile) {
         return Err(invalid(format!(
@@ -437,14 +537,14 @@ fn read_settings(
     let database = directory.join(DATABASE_FILE);
     if fs::symlink_metadata(&database).is_ok() {
         let settings = read_database_settings(&database, profile_dir)?;
-        return Ok((profile, DATABASE_FILE, settings));
+        return Ok((profile, DATABASE_FILE, settings, directory));
     }
     let data = read_json(&directory.join(LEGACY_FILE), JSON_CAP).map_err(|reason| {
         invalid(format!(
             "Electron profile {profile} has no {DATABASE_FILE} and no readable {LEGACY_FILE} ({reason})"
         ))
     })?;
-    Ok((profile, LEGACY_FILE, settings_of(data)))
+    Ok((profile, LEGACY_FILE, settings_of(data), directory))
 }
 
 /// The settings document of a profile database, read from a private copy of the database and its write-ahead log.
@@ -645,6 +745,562 @@ fn invalid(message: String) -> AgentError {
 
 fn internal(doing: &str, error: &io::Error) -> AgentError {
     AgentError::new(codes::INTERNAL, format!("cannot {doing}: {error}"))
+}
+
+enum SecretPayload {
+    Empty,
+    Plaintext(Zeroizing<String>),
+    Blocked(String),
+}
+
+struct ApiKeyCandidate {
+    name: String,
+    source: String,
+    payload: SecretPayload,
+}
+
+impl Agents {
+    fn plan_api_keys(
+        &self,
+        root: &Path,
+        profile_dir: &Path,
+        settings: &Value,
+    ) -> Result<Vec<PlannedApiKey>, AgentError> {
+        let mut candidates = Vec::new();
+        collect_settings_api_keys(settings, &mut candidates);
+        collect_file_api_keys(root, profile_dir, &mut candidates);
+
+        // Deduplicate by target name, preferring an importable plaintext entry over a blocked/redacted placeholder.
+        let mut deduped: Vec<ApiKeyCandidate> = Vec::new();
+        for candidate in candidates {
+            if let Some(existing) = deduped.iter_mut().find(|item| item.name == candidate.name) {
+                if !matches!(existing.payload, SecretPayload::Plaintext(_))
+                    && matches!(candidate.payload, SecretPayload::Plaintext(_))
+                {
+                    *existing = candidate;
+                }
+                continue;
+            }
+            deduped.push(candidate);
+        }
+
+        let existing_secrets = self.store().list_secrets()?;
+        let existing_links = self.store().list_secret_links()?;
+        let mut accepted_lower: Vec<(String, String)> = Vec::new();
+        let mut planned = Vec::with_capacity(deduped.len());
+
+        for candidate in deduped {
+            planned.push(plan_one_api_key(
+                candidate,
+                &existing_secrets,
+                &existing_links,
+                &mut accepted_lower,
+            ));
+        }
+        Ok(planned)
+    }
+}
+
+fn plan_one_api_key(
+    candidate: ApiKeyCandidate,
+    existing_secrets: &[massorca_core_store::SecretMeta],
+    existing_links: &[massorca_core_store::SecretLinkRow],
+    accepted_lower: &mut Vec<(String, String)>,
+) -> PlannedApiKey {
+    let name = candidate.name;
+    let source = candidate.source;
+    let blocked = |reason: String| PlannedApiKey {
+        key: ElectronApiKey {
+            name: name.clone(),
+            scope: GLOBAL_SCOPE.to_owned(),
+            source: source.clone(),
+            importable: false,
+            reason: Some(reason),
+        },
+        value: None,
+    };
+
+    let plain = match candidate.payload {
+        SecretPayload::Empty => unreachable!("empty payloads are skipped before planning"),
+        SecretPayload::Blocked(reason) => return blocked(reason),
+        SecretPayload::Plaintext(plain) => plain,
+    };
+
+    if !is_valid_name(&name) {
+        return blocked("invalid secret name".to_owned());
+    }
+    if name.to_ascii_uppercase().starts_with("MASSORCA_") || is_dangerous_env_name(&name) {
+        return blocked("reserved environment variable name".to_owned());
+    }
+    if existing_links
+        .iter()
+        .any(|link| link.scope == GLOBAL_SCOPE && link.name == name)
+    {
+        return blocked("already linked in the vault".to_owned());
+    }
+    if existing_secrets
+        .iter()
+        .any(|secret| secret.scope == GLOBAL_SCOPE && secret.name == name)
+    {
+        return blocked("already stored in the vault".to_owned());
+    }
+    if let Some((other_scope, other_name)) = existing_secrets
+        .iter()
+        .map(|secret| (secret.scope.as_str(), secret.name.as_str()))
+        .chain(
+            existing_links
+                .iter()
+                .map(|link| (link.scope.as_str(), link.name.as_str())),
+        )
+        .find(|(scope, other)| {
+            (*scope == GLOBAL_SCOPE || scope.starts_with("project:"))
+                && *other != name
+                && other.eq_ignore_ascii_case(&name)
+        })
+    {
+        return blocked(format!(
+            "differs only by case from {other_name} in {other_scope} in the vault"
+        ));
+    }
+    let lower = name.to_ascii_lowercase();
+    if let Some((_, first)) = accepted_lower.iter().find(|(seen, _)| *seen == lower) {
+        return blocked(format!(
+            "differs only by case from {first} in the Electron profile"
+        ));
+    }
+
+    let Ok(secret_value) = SecretValue::new(plain.as_str().to_owned()) else {
+        return blocked("exceeds the 64 KiB vault limit".to_owned());
+    };
+    accepted_lower.push((lower, name.clone()));
+    PlannedApiKey {
+        key: ElectronApiKey {
+            name,
+            scope: GLOBAL_SCOPE.to_owned(),
+            source,
+            importable: true,
+            reason: None,
+        },
+        value: Some(secret_value),
+    }
+}
+
+fn import_api_keys(
+    planned: Vec<PlannedApiKey>,
+    target: Option<VaultTarget<'_>>,
+) -> Vec<ElectronApiKeyImported> {
+    let mut outcomes = Vec::with_capacity(planned.len());
+    for plan in planned {
+        let key = plan.key;
+        if !key.importable {
+            outcomes.push(ElectronApiKeyImported {
+                name: key.name,
+                scope: key.scope,
+                source: key.source,
+                result: ApiKeyImportResult::Skipped,
+                reason: key.reason,
+            });
+            continue;
+        }
+        let Some(value) = plan.value else {
+            outcomes.push(ElectronApiKeyImported {
+                name: key.name,
+                scope: key.scope,
+                source: key.source,
+                result: ApiKeyImportResult::Failed,
+                reason: Some("secret value missing from plan".to_owned()),
+            });
+            continue;
+        };
+        let (result, reason) = match target {
+            Some(VaultTarget::Vault(vault)) => {
+                match vault.set(&Scope::Global, &key.name, &value, false) {
+                    Ok(_) => (ApiKeyImportResult::Imported, None),
+                    Err(VaultError::NameInUse { .. }) => (
+                        ApiKeyImportResult::Skipped,
+                        Some("already stored in the vault".to_owned()),
+                    ),
+                    Err(VaultError::Linked { owner, .. }) => (
+                        ApiKeyImportResult::Skipped,
+                        Some(format!("already linked from {owner} in the vault")),
+                    ),
+                    Err(VaultError::NameCaseClash {
+                        other, other_scope, ..
+                    }) => (
+                        ApiKeyImportResult::Skipped,
+                        Some(format!(
+                            "differs only by case from {other} in {other_scope} in the vault"
+                        )),
+                    ),
+                    Err(error) => (ApiKeyImportResult::Failed, Some(error.to_string())),
+                }
+            }
+            Some(VaultTarget::Withheld(reason)) => {
+                (ApiKeyImportResult::Skipped, Some((*reason).to_owned()))
+            }
+            None => (
+                ApiKeyImportResult::Skipped,
+                Some("no vault is available".to_owned()),
+            ),
+        };
+        drop(value);
+        outcomes.push(ElectronApiKeyImported {
+            name: key.name,
+            scope: key.scope,
+            source: key.source,
+            result,
+            reason,
+        });
+    }
+    outcomes
+}
+
+fn collect_settings_api_keys(settings: &Value, out: &mut Vec<ApiKeyCandidate>) {
+    for &(field, env_name) in TOP_LEVEL_API_KEY_FIELDS {
+        if let Some(value) = settings.get(field) {
+            push_candidate(
+                out,
+                env_name.to_owned(),
+                format!("settings:{field}"),
+                classify_json_secret(value, false),
+            );
+        }
+    }
+    if let Some(value) = settings
+        .get("jevDecisions")
+        .and_then(|jev| jev.get("apiKey"))
+    {
+        push_candidate(
+            out,
+            "JEV_API_KEY".to_owned(),
+            "settings:jevDecisions.apiKey".to_owned(),
+            classify_json_secret(value, false),
+        );
+    }
+    for section in ["apiKeys", "secrets", "providerApiKeys"] {
+        collect_settings_map(settings, section, false, out);
+    }
+    for section in ["encryptedSecrets", "sealedSecrets"] {
+        collect_settings_map(settings, section, true, out);
+    }
+}
+
+fn collect_settings_map(
+    settings: &Value,
+    section: &str,
+    encrypted_section: bool,
+    out: &mut Vec<ApiKeyCandidate>,
+) {
+    let Some(map) = settings.get(section).and_then(Value::as_object) else {
+        return;
+    };
+    let ordered: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    for (raw_key, value) in ordered {
+        let name = canonical_api_key_name(raw_key).into_owned();
+        push_candidate(
+            out,
+            name,
+            format!("settings:{section}.{raw_key}"),
+            classify_json_secret(value, encrypted_section),
+        );
+    }
+}
+
+fn collect_file_api_keys(root: &Path, profile_dir: &Path, out: &mut Vec<ApiKeyCandidate>) {
+    for (prefix, dir) in search_dirs(root, profile_dir) {
+        for &filename in JSON_KEY_FILES {
+            let path = dir.join(filename);
+            let source_label = format!("file:{prefix}{filename}");
+            let bytes = match credentials::read_exact_capped(&path, MAX_FILE_BYTES) {
+                Ok(bytes) => bytes,
+                Err(reason) if reason == credentials::MISSING => continue,
+                Err(_) => {
+                    tracing::warn!(source = %source_label, "skipped unreadable Electron API key JSON file");
+                    continue;
+                }
+            };
+            let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                tracing::warn!(source = %source_label, "skipped non-JSON Electron API key file");
+                continue;
+            };
+            if let Some(obj) = value.as_object() {
+                if obj.contains_key("apiKeys") || obj.contains_key("secrets") {
+                    for section in ["apiKeys", "secrets"] {
+                        if let Some(inner) = obj.get(section).and_then(Value::as_object) {
+                            let ordered: BTreeMap<&str, &Value> =
+                                inner.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                            for (raw_key, item) in ordered {
+                                push_candidate(
+                                    out,
+                                    canonical_api_key_name(raw_key).into_owned(),
+                                    format!("{source_label}#{section}.{raw_key}"),
+                                    classify_json_secret(item, false),
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let ordered: BTreeMap<&str, &Value> =
+                        obj.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                    for (raw_key, item) in ordered {
+                        push_candidate(
+                            out,
+                            canonical_api_key_name(raw_key).into_owned(),
+                            format!("{source_label}#{raw_key}"),
+                            classify_json_secret(item, false),
+                        );
+                    }
+                }
+            }
+        }
+        for &(filename, env_name) in KNOWN_ENC_FILES {
+            let path = dir.join(filename);
+            let source_label = format!("file:{prefix}{filename}");
+            let payload = match credentials::read_exact_capped(&path, MAX_FILE_BYTES) {
+                Ok(bytes) => classify_enc_bytes(&bytes),
+                Err(reason) if reason == credentials::MISSING => continue,
+                Err(reason) => SecretPayload::Blocked(format!("key file cannot be read: {reason}")),
+            };
+            push_candidate(out, env_name.to_owned(), source_label, payload);
+        }
+    }
+}
+
+/// Candidate directories strictly inside `root` (`profile_dir`, `profile_dir/.orca`, `root`, `root/.orca`),
+/// verifying every directory is a plain directory that resolves inside `root`.
+fn search_dirs(root: &Path, profile_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut raw = Vec::new();
+    if profile_dir != root {
+        let rel = profile_dir
+            .strip_prefix(root)
+            .map(|p| format!("{}/", p.to_string_lossy().replace('\\', "/")))
+            .unwrap_or_default();
+        raw.push((rel.clone(), profile_dir.to_path_buf()));
+        raw.push((format!("{rel}.orca/"), profile_dir.join(".orca")));
+    }
+    raw.push((String::new(), root.to_path_buf()));
+    raw.push((".orca/".to_owned(), root.join(".orca")));
+
+    let mut seen = HashSet::new();
+    let mut dirs = Vec::new();
+    for (label, path) in raw {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if credentials::is_link(&meta) || !meta.is_dir() {
+            continue;
+        }
+        let Ok(resolved) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if resolved.starts_with(root) && seen.insert(resolved.clone()) {
+            dirs.push((label, resolved));
+        }
+    }
+    dirs
+}
+
+fn push_candidate(
+    out: &mut Vec<ApiKeyCandidate>,
+    name: String,
+    source: String,
+    payload: SecretPayload,
+) {
+    if matches!(payload, SecretPayload::Empty) {
+        return;
+    }
+    out.push(ApiKeyCandidate {
+        name,
+        source,
+        payload,
+    });
+}
+
+fn canonical_api_key_name(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    let normalized: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match normalized.as_str() {
+        "anthropic" | "anthropicapikey" | "claude" | "claudeapikey" => {
+            Cow::Borrowed("ANTHROPIC_API_KEY")
+        }
+        "openai" | "openaiapikey" | "codex" | "codexapikey" => Cow::Borrowed("OPENAI_API_KEY"),
+        "gemini" | "geminiapikey" | "google" | "googleapikey" => Cow::Borrowed("GEMINI_API_KEY"),
+        "openrouter" | "openrouterapikey" => Cow::Borrowed("OPENROUTER_API_KEY"),
+        "opencode" | "opencodego" | "opencodegoapikey" | "opencodeapikey" => {
+            Cow::Borrowed("OPENCODE_API_KEY")
+        }
+        "minimax" | "minimaxapikey" => Cow::Borrowed("MINIMAX_API_KEY"),
+        "nan" | "nanapikey" => Cow::Borrowed("NAN_API_KEY"),
+        "zcode" | "zcodeapikey" => Cow::Borrowed("ZCODE_API_KEY"),
+        "jev" | "jevapikey" => Cow::Borrowed("JEV_API_KEY"),
+        "grok" | "grokapikey" | "xai" | "xaiapikey" => Cow::Borrowed("XAI_API_KEY"),
+        "kimi" | "kimiapikey" | "moonshot" | "moonshotapikey" => Cow::Borrowed("MOONSHOT_API_KEY"),
+        "deepseek" | "deepseekapikey" => Cow::Borrowed("DEEPSEEK_API_KEY"),
+        _ => Cow::Borrowed(trimmed),
+    }
+}
+
+fn classify_json_secret(value: &Value, default_encrypted: bool) -> SecretPayload {
+    match value {
+        Value::Null => SecretPayload::Empty,
+        Value::String(text) => classify_string_secret(text, default_encrypted, false),
+        Value::Object(obj) => {
+            if obj.get("redacted").and_then(Value::as_bool) == Some(true) {
+                return SecretPayload::Blocked(REDACTED_REASON.to_owned());
+            }
+            let encrypted_flag = obj.get("encrypted").and_then(Value::as_bool) == Some(true)
+                || obj
+                    .get("mode")
+                    .or_else(|| obj.get("protection"))
+                    .or_else(|| obj.get("format"))
+                    .and_then(Value::as_str)
+                    .is_some_and(is_encrypted_mode)
+                || obj.contains_key("ciphertext")
+                || obj.contains_key("safeStorage")
+                || obj.contains_key("encryptedValue")
+                || obj.contains_key("encryptedKey");
+            if encrypted_flag {
+                return SecretPayload::Blocked(ENCRYPTED_REASON.to_owned());
+            }
+            let explicitly_plain = obj.get("encrypted").and_then(Value::as_bool) == Some(false)
+                || obj
+                    .get("mode")
+                    .or_else(|| obj.get("protection"))
+                    .or_else(|| obj.get("format"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|mode| mode.eq_ignore_ascii_case("plaintext"));
+            for field in [
+                "value",
+                "apiKey",
+                "api_key",
+                "key",
+                "plaintext",
+                "secret",
+                "token",
+            ] {
+                if let Some(inner) = obj.get(field).and_then(Value::as_str) {
+                    return classify_string_secret(
+                        inner,
+                        default_encrypted && !explicitly_plain,
+                        false,
+                    );
+                }
+            }
+            if default_encrypted {
+                SecretPayload::Blocked(ENCRYPTED_REASON.to_owned())
+            } else {
+                SecretPayload::Empty
+            }
+        }
+        _ => SecretPayload::Empty,
+    }
+}
+
+fn classify_enc_bytes(bytes: &[u8]) -> SecretPayload {
+    let trimmed = trim_ascii_bytes(bytes);
+    if trimmed.is_empty() {
+        return SecretPayload::Empty;
+    }
+    let Ok(text) = std::str::from_utf8(trimmed) else {
+        return SecretPayload::Blocked(ENCRYPTED_REASON.to_owned());
+    };
+    if text.starts_with('{') {
+        return match serde_json::from_str::<Value>(text) {
+            Ok(value) => classify_json_secret(&value, true),
+            Err(_) => SecretPayload::Blocked("unreadable encrypted key file".to_owned()),
+        };
+    }
+    classify_string_secret(text, true, true)
+}
+
+fn classify_string_secret(
+    raw: &str,
+    default_encrypted: bool,
+    require_envelope: bool,
+) -> SecretPayload {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return SecretPayload::Empty;
+    }
+    if is_redacted_sentinel(trimmed) {
+        return SecretPayload::Blocked(REDACTED_REASON.to_owned());
+    }
+    if let Some((mode, rest)) = split_envelope_prefix(trimmed) {
+        if mode.eq_ignore_ascii_case("plaintext") || mode.eq_ignore_ascii_case("plain") {
+            let inner = rest.trim();
+            if inner.is_empty() {
+                return SecretPayload::Empty;
+            }
+            if is_redacted_sentinel(inner) {
+                return SecretPayload::Blocked(REDACTED_REASON.to_owned());
+            }
+            return SecretPayload::Plaintext(Zeroizing::new(inner.to_owned()));
+        }
+        return SecretPayload::Blocked(ENCRYPTED_REASON.to_owned());
+    }
+    if default_encrypted || require_envelope {
+        return SecretPayload::Blocked(ENCRYPTED_REASON.to_owned());
+    }
+    SecretPayload::Plaintext(Zeroizing::new(trimmed.to_owned()))
+}
+
+fn split_envelope_prefix(text: &str) -> Option<(&str, &str)> {
+    let (first, rest) = text.split_once(':')?;
+    if is_envelope_mode(first) {
+        return Some((first, rest));
+    }
+    // Also support `<provider>:<mode>:<payload>`, e.g. `minimax:plaintext:sk-...` or `opencode-go:safeStorage:...`.
+    if first
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && let Some((second, tail)) = rest.split_once(':')
+        && is_envelope_mode(second)
+    {
+        return Some((second, tail));
+    }
+    None
+}
+
+fn is_envelope_mode(mode: &str) -> bool {
+    mode.eq_ignore_ascii_case("plaintext")
+        || mode.eq_ignore_ascii_case("plain")
+        || is_encrypted_mode(mode)
+}
+
+fn is_encrypted_mode(mode: &str) -> bool {
+    matches!(
+        mode.to_ascii_lowercase().as_str(),
+        "safestorage" | "encrypted" | "enc" | "dpapi" | "keychain" | "secretservice"
+    )
+}
+
+fn is_redacted_sentinel(text: &str) -> bool {
+    matches!(
+        text.to_ascii_lowercase().as_str(),
+        "[redacted]" | "__orca_secret__" | "__redacted__" | "***"
+    )
+}
+
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 #[cfg(test)]

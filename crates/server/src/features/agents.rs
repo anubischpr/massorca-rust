@@ -5,7 +5,9 @@
 pub(super) mod commands;
 
 use std::path::Path;
+use std::sync::Arc;
 
+use massorca_core_agents::electron_import::VaultTarget;
 use massorca_core_agents::oneshot::{TitleRequest, title_timeout};
 use massorca_core_agents::{AgentError, Agents, Change, MergeResult, RepoOps, SecretGrant};
 use massorca_core_git::{Git, GitError, MergeOutcome};
@@ -21,12 +23,13 @@ use massorca_protocol::methods::agents::{
     AgentOptionsSet, AgentPromptParams, AgentQueueEditParams, AgentQueueItemRef, AgentQueueList,
     AgentQueueParams, AgentRenameParams, AgentResumeParams, AgentRetainParams, AgentSession,
     AgentSessionList, AgentSessionRef, AgentSetModeParams, AgentSetOptionsParams, AgentStartParams,
-    AgentStopParams, AgentTree, AgentWatchEvent, AgentWatchParams, BringBackResult,
-    CredentialsImportParams, CredentialsImported, CredentialsKindRef, CredentialsRemoved,
-    CredentialsShown, ElectronImportParams, ElectronImportPreview, ElectronImportRun,
-    GenerateTitleParams, GenerateTitleResult, ImportCandidate, ImportCandidates,
+    AgentStopParams, AgentTree, AgentWatchEvent, AgentWatchParams, ApiKeyImportResult,
+    BringBackResult, CredentialsImportParams, CredentialsImported, CredentialsKindRef,
+    CredentialsRemoved, CredentialsShown, ElectronImportParams, ElectronImportPreview,
+    ElectronImportRun, GenerateTitleParams, GenerateTitleResult, ImportCandidate, ImportCandidates,
     ImportCandidatesParams, PromptAttachment, PromptReceipt, QueuedPrompt, WorkspaceRemovalError,
 };
+use massorca_protocol::methods::events::{ChangeEvent, TOPIC_SECRET_CHANGED};
 use massorca_protocol::methods::git::status::GitOperation;
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::{ErrorBody, capabilities, codes};
@@ -1214,15 +1217,33 @@ async fn accounts_electron_preview(
     .await
 }
 
-/// Imports the Electron app's importable accounts through the account store (decision 0156).
+/// Imports the Electron app's importable accounts through the account store (decision 0156) and seals importable
+/// saved API keys into the profile's vault under `global` scope.
 async fn accounts_electron_import(
     ctx: RequestCtx,
     params: ElectronImportParams,
 ) -> Result<ElectronImportRun, ErrorBody> {
+    let vault = Arc::clone(&ctx.state.vault);
+    let allow_vault = is_host_admin(&ctx) && ctx.principal.run().is_none();
     let mut run = on_agents(&ctx, move |agents| {
-        agents.electron_import_run(&params.from, params.profile.as_deref())
+        let target = if allow_vault {
+            VaultTarget::Vault(&vault)
+        } else {
+            VaultTarget::Withheld(
+                "importing API keys into the vault requires host-admin permission",
+            )
+        };
+        agents.electron_import_run_into_vault(&params.from, params.profile.as_deref(), Some(target))
     })
     .await?;
+    for key in &run.api_keys {
+        if key.result == ApiKeyImportResult::Imported {
+            ctx.state.events.publish(ChangeEvent {
+                topic: TOPIC_SECRET_CHANGED.to_owned(),
+                id: format!("{}/{}", key.scope, key.name),
+            });
+        }
+    }
     for done in &mut run.imported {
         done.account = done
             .account
