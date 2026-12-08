@@ -5,7 +5,8 @@
 use massorca_client::{Client, ClientError};
 use massorca_protocol::capabilities;
 use massorca_protocol::methods::prototypes::{
-    PrototypeGetParams, PrototypeList, PrototypeListParams, PrototypeSet,
+    PrototypeAnnotateParams, PrototypeAnnotateResult, PrototypeGetParams, PrototypeList,
+    PrototypeListParams, PrototypeSet,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -23,6 +24,10 @@ pub(crate) enum PrototypeCommand {
     Get {
         params: PrototypeGetParams,
         reply: oneshot::Sender<Result<PrototypeSet, Refusal>>,
+    },
+    Annotate {
+        params: Box<PrototypeAnnotateParams>,
+        reply: oneshot::Sender<Result<PrototypeAnnotateResult, Refusal>>,
     },
 }
 
@@ -57,6 +62,13 @@ pub(super) fn spawn_call(
                     .map_err(|error| Refusal::from(&error));
                 let _ = reply.send(result);
             }
+            PrototypeCommand::Annotate { params, reply } => {
+                let result = client
+                    .prototype_annotate(&params)
+                    .await
+                    .map_err(|error| Refusal::from(&error));
+                let _ = reply.send(result);
+            }
         }
     });
 }
@@ -68,6 +80,9 @@ pub(super) fn refuse(command: PrototypeCommand, refusal: Refusal) {
             let _ = reply.send(Err(refusal));
         }
         PrototypeCommand::Get { reply, .. } => {
+            let _ = reply.send(Err(refusal));
+        }
+        PrototypeCommand::Annotate { reply, .. } => {
             let _ = reply.send(Err(refusal));
         }
     }
@@ -112,6 +127,20 @@ impl ServiceHandle {
         self.ask(|reply| Command::Prototypes(PrototypeCommand::Get { params, reply }))
             .await
     }
+
+    /// `prototype.annotate`: creates, updates, or deletes an element annotation pin on a prototype set.
+    pub async fn prototype_annotate(
+        &self,
+        params: PrototypeAnnotateParams,
+    ) -> Result<PrototypeAnnotateResult, Refusal> {
+        self.ask(|reply| {
+            Command::Prototypes(PrototypeCommand::Annotate {
+                params: Box::new(params),
+                reply,
+            })
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -140,6 +169,21 @@ mod tests {
                     workspace: None,
                     include_html: true,
                 },
+                reply: tx,
+            },
+            refusal.clone(),
+        );
+        assert_eq!(rx.blocking_recv().unwrap(), Err(refusal.clone()));
+
+        let (tx, rx) = oneshot::channel();
+        refuse(
+            PrototypeCommand::Annotate {
+                params: Box::new(PrototypeAnnotateParams {
+                    id: "set-1".to_owned(),
+                    direction: Some("A".to_owned()),
+                    selector: Some("button.cta".to_owned()),
+                    ..Default::default()
+                }),
                 reply: tx,
             },
             refusal.clone(),

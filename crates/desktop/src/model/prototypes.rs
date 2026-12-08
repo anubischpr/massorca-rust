@@ -3,12 +3,15 @@
 //! Free of GPUI types so grouping, agent filtering, set rows, direction cards, and selection
 //! transitions test directly as plain Rust (decision 0028).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use massorca_protocol::methods::projects::Project;
 use massorca_protocol::methods::prototypes::{
+    PrototypeAnnotateParams, PrototypeAnnotateResult, PrototypeAnnotationAction,
     PrototypeDirectionSummary, PrototypeList, PrototypePin, PrototypeSet, PrototypeSetSummary,
 };
+use serde::{Deserialize, Serialize};
 
 use super::agent_sessions::{agent_of_kind, built_in_agent_name};
 use super::project_icon::ProjectGlyph;
@@ -174,8 +177,206 @@ impl PrototypeCatalogView {
     }
 }
 
+/// Logical width in pixels used when previewing a prototype at phone size (PROTO-05).
+pub const PHONE_VIEWPORT_WIDTH: f32 = 390.0;
+
+/// Responsive viewport preset for the prototype viewer (PROTO-05).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrototypeViewport {
+    #[default]
+    Desktop,
+    Phone,
+}
+
+impl PrototypeViewport {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Phone => "phone",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Desktop",
+            Self::Phone => "Phone",
+        }
+    }
+
+    /// Fixed logical width in pixels for constrained preview containers, or `None` for full width.
+    pub fn preview_max_width(self) -> Option<f32> {
+        match self {
+            Self::Desktop => None,
+            Self::Phone => Some(PHONE_VIEWPORT_WIDTH),
+        }
+    }
+
+    pub fn from_slug(slug: Option<&str>) -> Option<Self> {
+        match slug?.trim().to_ascii_lowercase().as_str() {
+            "desktop" => Some(Self::Desktop),
+            "phone" | "mobile" => Some(Self::Phone),
+            _ => None,
+        }
+    }
+}
+
+/// Interaction mode inside the prototype viewer (PROTO-05).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrototypeViewerMode {
+    #[default]
+    Browse,
+    Annotate,
+}
+
+/// Element pick emitted by the annotate bridge or static fallback preview (PROTO-05).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrototypeElementPick {
+    pub selector: String,
+    #[serde(default)]
+    pub element_kind: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub ancestors: Vec<String>,
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+}
+
+/// In-memory annotation pin draft open in the inspector panel (PROTO-05).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrototypePinDraft {
+    pub pin_id: Option<String>,
+    pub direction: String,
+    pub version: Option<u32>,
+    pub selector: String,
+    pub element_kind: Option<String>,
+    pub label: String,
+    pub note: String,
+    pub edits: BTreeMap<String, String>,
+    pub ancestors: Vec<String>,
+    pub viewport: PrototypeViewport,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub persisted: bool,
+    pub saving: bool,
+    pub error: Option<String>,
+}
+
+impl PrototypePinDraft {
+    /// Creates an editor draft from an already-persisted pin.
+    pub fn from_pin(pin: &PrototypePin) -> Self {
+        Self {
+            pin_id: Some(pin.id.clone()),
+            direction: pin.direction.clone(),
+            version: pin.version,
+            selector: pin.selector.clone(),
+            element_kind: pin.element_kind.clone(),
+            label: pin.label.clone().unwrap_or_default(),
+            note: pin.note.clone().unwrap_or_default(),
+            edits: pin.edits.clone(),
+            ancestors: Vec::new(),
+            viewport: PrototypeViewport::from_slug(pin.viewport.as_deref()).unwrap_or_default(),
+            x: pin.x.map(clamp_unit),
+            y: pin.y.map(clamp_unit),
+            persisted: true,
+            saving: false,
+            error: None,
+        }
+    }
+
+    /// Creates an untouched draft from a live element pick.
+    pub fn from_pick(
+        direction: &str,
+        version: Option<u32>,
+        viewport: PrototypeViewport,
+        pick: PrototypeElementPick,
+    ) -> Self {
+        Self {
+            pin_id: None,
+            direction: direction.to_owned(),
+            version,
+            selector: pick.selector,
+            element_kind: pick.element_kind,
+            label: pick.label.unwrap_or_default(),
+            note: String::new(),
+            edits: BTreeMap::new(),
+            ancestors: pick.ancestors,
+            viewport,
+            x: pick.x.map(clamp_unit),
+            y: pick.y.map(clamp_unit),
+            persisted: false,
+            saving: false,
+            error: None,
+        }
+    }
+
+    /// PROTO-05: untouched drafts are dropped when selection moves or closes.
+    pub fn is_untouched(&self) -> bool {
+        !self.persisted && self.note.trim().is_empty() && self.edits.is_empty()
+    }
+
+    /// Sets or removes a style/token edit key on this draft; empty values drop the key.
+    pub fn set_edit(&mut self, key: &str, value: &str) {
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() {
+            return;
+        }
+        if value.is_empty() {
+            self.edits.remove(key);
+        } else {
+            self.edits.insert(key.to_owned(), value.to_owned());
+        }
+    }
+
+    pub fn remove_edit(&mut self, key: &str) {
+        self.edits.remove(key);
+    }
+
+    /// Builds `prototype.annotate` upsert params, sending `replace_edits: true` so cleared edits drop.
+    pub fn to_upsert_params(&self, set_key: &PrototypeSetKey) -> PrototypeAnnotateParams {
+        PrototypeAnnotateParams {
+            id: set_key.id.clone(),
+            workspace: Some(set_key.workspace_id.clone()),
+            action: PrototypeAnnotationAction::Upsert,
+            pin_id: self.pin_id.clone(),
+            direction: Some(self.direction.clone()),
+            version: self.version,
+            selector: Some(self.selector.trim().to_owned()),
+            element_kind: self.element_kind.clone(),
+            label: Some(self.label.trim().to_owned()),
+            note: Some(self.note.trim().to_owned()),
+            edits: self.edits.clone(),
+            replace_edits: true,
+            viewport: Some(self.viewport.slug().to_owned()),
+            x: self.x.map(clamp_unit),
+            y: self.y.map(clamp_unit),
+            attachment: None,
+        }
+    }
+
+    /// Builds `prototype.annotate` delete params when the pin exists on disk.
+    pub fn to_delete_params(&self, set_key: &PrototypeSetKey) -> Option<PrototypeAnnotateParams> {
+        if !self.persisted && self.pin_id.is_none() {
+            return None;
+        }
+        Some(PrototypeAnnotateParams {
+            id: set_key.id.clone(),
+            workspace: Some(set_key.workspace_id.clone()),
+            action: PrototypeAnnotationAction::Delete,
+            pin_id: self.pin_id.clone(),
+            direction: Some(self.direction.clone()),
+            version: self.version,
+            selector: Some(self.selector.clone()),
+            ..Default::default()
+        })
+    }
+}
+
 /// State backing the Prototypes full page (`Page::Prototypes`).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PrototypesPageModel {
     pub agent_filter: PrototypeAgentFilter,
     pub query: String,
@@ -186,6 +387,36 @@ pub struct PrototypesPageModel {
     pub list_error: Option<String>,
     pub loading_set: bool,
     pub set_error: Option<String>,
+    pub viewport: PrototypeViewport,
+    pub viewer_mode: PrototypeViewerMode,
+    pub inspector_open: bool,
+    pub show_all_directions: bool,
+    pub draft_pin: Option<PrototypePinDraft>,
+    pub selected_pin_id: Option<String>,
+    pub pin_fields_revision: u64,
+}
+
+impl Default for PrototypesPageModel {
+    fn default() -> Self {
+        Self {
+            agent_filter: PrototypeAgentFilter::default(),
+            query: String::new(),
+            selected_set: None,
+            selected_direction: None,
+            loaded_set: None,
+            loading_list: false,
+            list_error: None,
+            loading_set: false,
+            set_error: None,
+            viewport: PrototypeViewport::default(),
+            viewer_mode: PrototypeViewerMode::default(),
+            inspector_open: true,
+            show_all_directions: true,
+            draft_pin: None,
+            selected_pin_id: None,
+            pin_fields_revision: 0,
+        }
+    }
 }
 
 impl PrototypesPageModel {
@@ -279,6 +510,9 @@ impl PrototypesPageModel {
         summary: Option<&PrototypeSetSummary>,
     ) -> Option<PrototypeSetKey> {
         let already_selected = self.selected_set.as_ref() == Some(&key);
+        if !already_selected {
+            self.clear_pin_selection();
+        }
         self.selected_set = Some(key.clone());
         self.set_error = None;
         if let Some(summary) = summary {
@@ -303,7 +537,70 @@ impl PrototypesPageModel {
 
     /// Selects a direction letter inside the active set.
     pub fn select_direction(&mut self, letter: impl Into<String>) {
-        self.selected_direction = Some(letter.into());
+        let next = letter.into();
+        let changed = self
+            .selected_direction
+            .as_deref()
+            .is_none_or(|cur| !cur.eq_ignore_ascii_case(&next));
+        if changed {
+            self.clear_pin_selection();
+        }
+        self.selected_direction = Some(next);
+    }
+
+    /// Cycles to the next (`delta > 0`) or previous (`delta < 0`) direction in the active set.
+    pub fn step_direction(
+        &mut self,
+        summary: &PrototypeSetSummary,
+        delta: isize,
+    ) -> Option<String> {
+        if summary.directions.is_empty() {
+            return None;
+        }
+        let mut ordered: Vec<&str> = summary
+            .directions
+            .iter()
+            .map(|dir| dir.letter.as_str())
+            .collect();
+        ordered.sort();
+        let current_idx = self
+            .selected_direction
+            .as_deref()
+            .and_then(|cur| {
+                ordered
+                    .iter()
+                    .position(|letter| letter.eq_ignore_ascii_case(cur))
+            })
+            .unwrap_or(0);
+        let len = ordered.len() as isize;
+        let next_idx = (current_idx as isize + delta).rem_euclid(len) as usize;
+        let next = ordered[next_idx].to_owned();
+        self.select_direction(next.clone());
+        Some(next)
+    }
+
+    pub fn set_viewport(&mut self, viewport: PrototypeViewport) {
+        self.viewport = viewport;
+        if let Some(draft) = &mut self.draft_pin
+            && !draft.persisted
+        {
+            draft.viewport = viewport;
+        }
+    }
+
+    pub fn set_viewer_mode(&mut self, mode: PrototypeViewerMode) {
+        self.viewer_mode = mode;
+        if mode == PrototypeViewerMode::Browse {
+            self.drop_untouched_draft();
+        }
+    }
+
+    pub fn toggle_inspector(&mut self) {
+        self.inspector_open = !self.inspector_open;
+    }
+
+    pub fn toggle_show_all_directions(&mut self) {
+        self.show_all_directions = !self.show_all_directions;
     }
 
     /// Updates the agent filter and returns a set key to fetch if the visible selection changed.
@@ -434,6 +731,215 @@ impl PrototypesPageModel {
             .iter()
             .filter(|pin| pin.direction.eq_ignore_ascii_case(direction))
             .collect()
+    }
+
+    /// Returns the bounded HTML source for `(key, direction)` if loaded.
+    pub fn html_for_direction(&self, key: &PrototypeSetKey, direction: &str) -> Option<&str> {
+        let loaded = self.loaded_set.as_ref()?;
+        if loaded.set.id != key.id || loaded.set.workspace_id != key.workspace_id {
+            return None;
+        }
+        loaded
+            .direction_html
+            .get(direction)
+            .or_else(|| {
+                loaded
+                    .direction_html
+                    .iter()
+                    .find(|(letter, _)| letter.eq_ignore_ascii_case(direction))
+                    .map(|(_, html)| html)
+            })
+            .map(String::as_str)
+    }
+
+    /// Latest direction version number from `loaded_set` if available.
+    pub fn latest_version_for_direction(&self, direction: &str) -> Option<u32> {
+        self.loaded_set
+            .as_ref()?
+            .set
+            .directions
+            .iter()
+            .find(|dir| dir.letter.eq_ignore_ascii_case(direction))
+            .map(|dir| dir.latest_version)
+    }
+
+    /// Handles picking an element inside the viewer: drops untouched drafts, brings back the
+    /// side panel, and reuses an existing pin on `(direction, selector)` when one exists (PROTO-05).
+    pub fn pick_element(
+        &mut self,
+        set_key: &PrototypeSetKey,
+        direction: &str,
+        pick: PrototypeElementPick,
+    ) {
+        self.drop_untouched_draft();
+        self.inspector_open = true;
+
+        let existing = self
+            .pins_for_direction(set_key, direction)
+            .into_iter()
+            .find(|pin| pin.selector == pick.selector)
+            .cloned();
+
+        if let Some(pin) = existing {
+            self.selected_pin_id = Some(pin.id.clone());
+            let mut draft = PrototypePinDraft::from_pin(&pin);
+            draft.ancestors = pick.ancestors;
+            self.draft_pin = Some(draft);
+        } else {
+            self.selected_pin_id = None;
+            let version = self.latest_version_for_direction(direction);
+            self.draft_pin = Some(PrototypePinDraft::from_pick(
+                direction,
+                version,
+                self.viewport,
+                pick,
+            ));
+        }
+        self.pin_fields_revision = self.pin_fields_revision.wrapping_add(1);
+    }
+
+    /// Opens an existing persisted pin in the inspector panel and reveals the panel (PROTO-05).
+    pub fn select_pin(&mut self, pin: &PrototypePin) {
+        self.drop_untouched_draft();
+        self.inspector_open = true;
+        self.selected_pin_id = Some(pin.id.clone());
+        self.draft_pin = Some(PrototypePinDraft::from_pin(pin));
+        self.pin_fields_revision = self.pin_fields_revision.wrapping_add(1);
+    }
+
+    /// Starts a new manual pin draft on `direction` at optional coordinates.
+    pub fn start_new_pin(
+        &mut self,
+        direction: &str,
+        selector: impl Into<String>,
+        x: Option<f64>,
+        y: Option<f64>,
+    ) {
+        self.drop_untouched_draft();
+        self.inspector_open = true;
+        self.selected_pin_id = None;
+        let version = self.latest_version_for_direction(direction);
+        self.draft_pin = Some(PrototypePinDraft::from_pick(
+            direction,
+            version,
+            self.viewport,
+            PrototypeElementPick {
+                selector: selector.into(),
+                element_kind: Some("box".to_owned()),
+                label: None,
+                ancestors: Vec::new(),
+                x,
+                y,
+            },
+        ));
+        self.pin_fields_revision = self.pin_fields_revision.wrapping_add(1);
+    }
+
+    /// Updates editable text fields on the active draft pin.
+    pub fn update_draft_fields(&mut self, selector: &str, label: &str, note: &str) {
+        if let Some(draft) = &mut self.draft_pin {
+            draft.selector = selector.to_owned();
+            draft.label = label.to_owned();
+            draft.note = note.to_owned();
+        }
+    }
+
+    /// Sets or removes a style/token override on the active draft pin.
+    pub fn set_draft_edit(&mut self, key: &str, value: &str) {
+        if let Some(draft) = &mut self.draft_pin {
+            draft.set_edit(key, value);
+        }
+    }
+
+    pub fn remove_draft_edit(&mut self, key: &str) {
+        if let Some(draft) = &mut self.draft_pin {
+            draft.remove_edit(key);
+        }
+    }
+
+    /// Closes the pin editor, dropping any untouched draft (PROTO-05).
+    pub fn close_pin_editor(&mut self) {
+        self.clear_pin_selection();
+    }
+
+    /// Marks the active draft pin as saving before dispatching `prototype.annotate`.
+    pub fn begin_pin_mutation(&mut self) {
+        if let Some(draft) = &mut self.draft_pin {
+            draft.saving = true;
+            draft.error = None;
+        }
+    }
+
+    /// Applies the server's `prototype.annotate` response to `loaded_set` and the active draft.
+    pub fn apply_annotate_result(
+        &mut self,
+        key: &PrototypeSetKey,
+        result: Result<PrototypeAnnotateResult, Refusal>,
+    ) {
+        match result {
+            Ok(outcome) => {
+                if let Some(loaded) = &mut self.loaded_set
+                    && loaded.set.id == key.id
+                    && loaded.set.workspace_id == key.workspace_id
+                {
+                    loaded.pins = outcome.pins;
+                    loaded.set.pin_count = u32::try_from(loaded.pins.len()).unwrap_or(u32::MAX);
+                }
+                match outcome.action {
+                    PrototypeAnnotationAction::Delete => {
+                        self.clear_pin_selection();
+                    }
+                    _ => {
+                        if let Some(saved) = outcome.pin {
+                            self.selected_pin_id = Some(saved.id.clone());
+                            let ancestors = self
+                                .draft_pin
+                                .as_ref()
+                                .map(|d| d.ancestors.clone())
+                                .unwrap_or_default();
+                            let mut draft = PrototypePinDraft::from_pin(&saved);
+                            draft.ancestors = ancestors;
+                            self.draft_pin = Some(draft);
+                            self.pin_fields_revision = self.pin_fields_revision.wrapping_add(1);
+                        } else if let Some(draft) = &mut self.draft_pin {
+                            draft.saving = false;
+                            draft.persisted = true;
+                        }
+                    }
+                }
+            }
+            Err(refusal) => {
+                if let Some(draft) = &mut self.draft_pin {
+                    draft.saving = false;
+                    draft.error = Some(refusal.message());
+                }
+            }
+        }
+    }
+
+    fn drop_untouched_draft(&mut self) {
+        if self
+            .draft_pin
+            .as_ref()
+            .is_some_and(PrototypePinDraft::is_untouched)
+        {
+            self.draft_pin = None;
+            self.selected_pin_id = None;
+        }
+    }
+
+    fn clear_pin_selection(&mut self) {
+        self.draft_pin = None;
+        self.selected_pin_id = None;
+        self.pin_fields_revision = self.pin_fields_revision.wrapping_add(1);
+    }
+}
+
+fn clamp_unit(value: f64) -> f64 {
+    if !value.is_finite() {
+        0.5
+    } else {
+        value.clamp(0.0, 1.0)
     }
 }
 
@@ -787,6 +1293,247 @@ pub fn distinct_agents(sets: &[PrototypeSetSummary]) -> BTreeSet<String> {
         .collect()
 }
 
+/// Prepares prototype HTML for rendering in the viewer.
+///
+/// PROTO-05: In [`PrototypeViewerMode::Browse`], the HTML document is returned byte-identical
+/// (`Cow::Borrowed`) with zero injected script. In [`PrototypeViewerMode::Annotate`], an
+/// inspection/pick script and persisted pin highlights/overrides are injected.
+pub fn prepare_prototype_document<'a>(
+    html: &'a str,
+    mode: PrototypeViewerMode,
+    pins: &[PrototypePin],
+) -> Cow<'a, str> {
+    if mode == PrototypeViewerMode::Browse {
+        return Cow::Borrowed(html);
+    }
+    let pins_json = serde_json::to_string(pins).unwrap_or_else(|_| "[]".to_owned());
+    let injection = build_annotate_injection(&pins_json);
+    let lower = html.to_ascii_lowercase();
+    if let Some(idx) = lower.rfind("</body>").or_else(|| lower.rfind("</html>")) {
+        let mut out = String::with_capacity(html.len() + injection.len());
+        out.push_str(&html[..idx]);
+        out.push_str(&injection);
+        out.push_str(&html[idx..]);
+        Cow::Owned(out)
+    } else {
+        Cow::Owned(format!("{html}{injection}"))
+    }
+}
+
+fn build_annotate_injection(pins_json: &str) -> String {
+    let script_body = ANNOTATE_SCRIPT_TEMPLATE.replace("__MASSORCA_PINS__", pins_json);
+    format!(
+        "\n<style data-massorca-annotate=\"1\">\
+         [data-massorca-pinned=\"1\"] {{ outline: 2px solid #f59e0b !important; outline-offset: 2px; }}\
+         </style>\n<script data-massorca-annotate=\"1\">{script_body}</script>\n"
+    )
+}
+
+const ANNOTATE_SCRIPT_TEMPLATE: &str = r##"(function(){
+  var pins = __MASSORCA_PINS__;
+  function applyPins(){
+    for (var i = 0; i < pins.length; i++) {
+      var p = pins[i];
+      try {
+        var el = document.querySelector(p.selector);
+        if (!el) continue;
+        el.setAttribute("data-massorca-pinned", "1");
+        if (p.edits) {
+          if (p.edits.fill) el.style.backgroundColor = p.edits.fill;
+          if (p.edits.color) el.style.color = p.edits.color;
+          if (p.edits.border) el.style.border = p.edits.border;
+          if (p.edits.radius) el.style.borderRadius = p.edits.radius;
+          if (p.edits.font_size) el.style.fontSize = p.edits.font_size;
+          if (p.edits.padding) el.style.padding = p.edits.padding;
+        }
+      } catch (_) {}
+    }
+  }
+  function climbControl(node){
+    var inlineTags = {SPAN:1,STRONG:1,EM:1,B:1,I:1,SMALL:1,SVG:1,PATH:1,CODE:1,IMG:1};
+    var cur = node;
+    if (cur && inlineTags[cur.tagName]) {
+      var control = cur.closest("button,label,a[href],[role='button'],input,select,textarea");
+      if (control) return control;
+    }
+    return cur;
+  }
+  function selectorFor(el){
+    if (!el || !el.tagName) return "body";
+    if (el.id) return "#" + el.id;
+    var tag = el.tagName.toLowerCase();
+    var cls = (typeof el.className === "string") ? el.className.trim().split(/\s+/).filter(Boolean).slice(0,2) : [];
+    if (cls.length) return tag + "." + cls.join(".");
+    return tag;
+  }
+  function kindFor(el){
+    var tag = (el && el.tagName) ? el.tagName.toLowerCase() : "box";
+    if (tag === "button" || (el.getAttribute && el.getAttribute("role") === "button")) return "button";
+    if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "p" || tag === "span" || tag === "label") return "text";
+    return "box";
+  }
+  function ancestorsFor(el){
+    var out = [];
+    var cur = el ? el.parentElement : null;
+    while (cur && cur.tagName && cur.tagName !== "HTML" && out.length < 5) {
+      out.push(selectorFor(cur));
+      cur = cur.parentElement;
+    }
+    return out;
+  }
+  document.addEventListener("click", function(ev){
+    ev.preventDefault();
+    ev.stopPropagation();
+    var target = climbControl(ev.target);
+    if (!target) return;
+    var w = Math.max(window.innerWidth || 1, 1);
+    var h = Math.max(window.innerHeight || 1, 1);
+    var payload = {
+      selector: selectorFor(target),
+      element_kind: kindFor(target),
+      label: (target.innerText || target.getAttribute("aria-label") || "").trim().slice(0, 48) || null,
+      ancestors: ancestorsFor(target),
+      x: Math.min(1, Math.max(0, ev.clientX / w)),
+      y: Math.min(1, Math.max(0, ev.clientY / h))
+    };
+    if (window.ipc && typeof window.ipc.postMessage === "function") {
+      window.ipc.postMessage(JSON.stringify(payload));
+    }
+  }, true);
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", applyPins);
+  } else {
+    applyPins();
+  }
+})();"##;
+
+/// Interactive/structural element extracted from prototype HTML for static/headless fallback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticHtmlElement {
+    pub selector: String,
+    pub kind: String,
+    pub label: String,
+}
+
+/// Extracts a bounded list of interactive or heading elements from HTML for static preview &
+/// coordinate picking when native `wry` WebView is unavailable (headless tests / Linux).
+pub fn extract_interactive_elements(html: &str) -> Vec<StaticHtmlElement> {
+    let lower = html.to_ascii_lowercase();
+    let mut elements = Vec::new();
+    for (tag, kind) in [
+        ("button", "button"),
+        ("a", "button"),
+        ("h1", "text"),
+        ("h2", "text"),
+        ("label", "text"),
+    ] {
+        let open = format!("<{tag}");
+        let close = format!("</{tag}>");
+        let mut cursor = 0usize;
+        while let Some(rel_start) = lower[cursor..].find(&open) {
+            let start = cursor + rel_start;
+            let after_tag = start + open.len();
+            if let Some(next_char) = lower[after_tag..].chars().next()
+                && !next_char.is_whitespace()
+                && next_char != '>'
+            {
+                cursor = after_tag;
+                continue;
+            }
+            let Some(rel_open_end) = lower[start..].find('>') else {
+                break;
+            };
+            let inner_start = start + rel_open_end + 1;
+            let Some(rel_close) = lower[inner_start..].find(&close) else {
+                break;
+            };
+            let open_tag = &html[start..inner_start];
+            let inner = collapse_whitespace(&strip_html_text(
+                &html[inner_start..inner_start + rel_close],
+            ));
+            let selector = selector_from_open_tag(tag, open_tag);
+            let label = if inner.is_empty() {
+                selector.clone()
+            } else {
+                truncate_chars(&inner, 48)
+            };
+            if !elements
+                .iter()
+                .any(|item: &StaticHtmlElement| item.selector == selector && item.label == label)
+            {
+                elements.push(StaticHtmlElement {
+                    selector,
+                    kind: kind.to_owned(),
+                    label,
+                });
+            }
+            if elements.len() >= 8 {
+                return elements;
+            }
+            cursor = inner_start + rel_close + close.len();
+        }
+    }
+    elements
+}
+
+fn selector_from_open_tag(tag: &str, open_tag: &str) -> String {
+    if let Some(id) = extract_attr(open_tag, "id") {
+        return format!("#{id}");
+    }
+    if let Some(class_attr) = extract_attr(open_tag, "class")
+        && let Some(first_class) = class_attr.split_whitespace().next()
+    {
+        return format!("{tag}.{first_class}");
+    }
+    tag.to_owned()
+}
+
+fn extract_attr<'a>(open_tag: &'a str, name: &str) -> Option<&'a str> {
+    let lower = open_tag.to_ascii_lowercase();
+    for quote in ['"', '\''] {
+        let pat = format!("{name}={quote}");
+        if let Some(idx) = lower.find(&pat) {
+            let start = idx + pat.len();
+            if let Some(end) = open_tag[start..].find(quote) {
+                let val = open_tag[start..start + end].trim();
+                if !val.is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a static/headless click at normalized `(x, y)` into an element pick.
+pub fn pick_fallback_element_at(html: &str, x: f64, y: f64) -> PrototypeElementPick {
+    let x = clamp_unit(x);
+    let y = clamp_unit(y);
+    let elements = extract_interactive_elements(html);
+    if !elements.is_empty() {
+        let idx = ((y * elements.len() as f64).floor() as usize).min(elements.len() - 1);
+        let picked = &elements[idx];
+        return PrototypeElementPick {
+            selector: picked.selector.clone(),
+            element_kind: Some(picked.kind.clone()),
+            label: Some(picked.label.clone()),
+            ancestors: vec!["body".to_owned()],
+            x: Some(x),
+            y: Some(y),
+        };
+    }
+    let px_pct = (x * 100.0).round() as u32;
+    let py_pct = (y * 100.0).round() as u32;
+    PrototypeElementPick {
+        selector: format!("body[data-pin=\"{px_pct},{py_pct}\"]"),
+        element_kind: Some("box".to_owned()),
+        label: Some(format!("Element ({px_pct}%, {py_pct}%)")),
+        ancestors: vec!["html".to_owned()],
+        x: Some(x),
+        y: Some(y),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -948,5 +1695,148 @@ mod tests {
         let (title, snippet) = extract_html_summary(html);
         assert_eq!(title.as_deref(), Some("Billing Card"));
         assert_eq!(snippet.as_deref(), Some("Upgrade plan Monthly or annual"));
+    }
+
+    #[test]
+    fn browse_mode_keeps_html_byte_identical_and_annotate_mode_injects_script() {
+        let html = "<!doctype html><html><body><button class=\"cta\">Pay</button></body></html>";
+        let browse = prepare_prototype_document(html, PrototypeViewerMode::Browse, &[]);
+        assert!(matches!(browse, Cow::Borrowed(_)));
+        assert_eq!(browse.as_ref(), html);
+
+        let annotate = prepare_prototype_document(html, PrototypeViewerMode::Annotate, &[]);
+        assert!(matches!(annotate, Cow::Owned(_)));
+        assert!(annotate.contains("data-massorca-annotate=\"1\""));
+        assert!(annotate.contains("window.ipc.postMessage"));
+        assert!(annotate.contains("climbControl"));
+    }
+
+    #[test]
+    fn viewport_preserves_phone_width_and_direction_navigation_cycles() {
+        assert_eq!(PrototypeViewport::Desktop.preview_max_width(), None);
+        assert_eq!(PrototypeViewport::Phone.preview_max_width(), Some(390.0));
+        assert_eq!(
+            PrototypeViewport::from_slug(Some("phone")),
+            Some(PrototypeViewport::Phone)
+        );
+
+        let set = summary("set-1", "w1", Some("p1"), Some("claude"), false);
+        let mut model = PrototypesPageModel::new();
+        model.select_direction("A");
+        assert_eq!(model.step_direction(&set, 1).as_deref(), Some("B"));
+        assert_eq!(model.step_direction(&set, 1).as_deref(), Some("A"));
+        assert_eq!(model.step_direction(&set, -1).as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn element_pick_reuses_existing_pin_drops_untouched_drafts_and_applies_round_trip() {
+        let set_sum = summary("set-1", "w1", Some("p1"), Some("claude"), false);
+        let key = PrototypeSetKey::from_summary(&set_sum);
+        let existing_pin = PrototypePin {
+            id: "pin-1".into(),
+            direction: "B".into(),
+            version: Some(1),
+            selector: "button.pay".into(),
+            element_kind: Some("button".into()),
+            label: Some("Pay".into()),
+            note: Some("Primary".into()),
+            edits: BTreeMap::from([("fill".into(), "#1d4ed8".into())]),
+            viewport: Some("desktop".into()),
+            x: Some(0.4),
+            y: Some(0.6),
+            ..Default::default()
+        };
+        let mut model = PrototypesPageModel::new();
+        model.select_set(key.clone(), Some(&set_sum));
+        model.set_detail_result(
+            &key,
+            Ok(PrototypeSet {
+                set: set_sum.clone(),
+                captured_files: Vec::new(),
+                pins: vec![existing_pin.clone()],
+                has_merge_plan: false,
+                direction_html: BTreeMap::from([(
+                    "B".to_owned(),
+                    "<html><body><button class=\"pay\">Pay</button></body></html>".to_owned(),
+                )]),
+            }),
+        );
+        model.toggle_inspector();
+        assert!(!model.inspector_open);
+
+        // Picking a new element brings back the inspector and opens an untouched draft.
+        model.pick_element(
+            &key,
+            "B",
+            PrototypeElementPick {
+                selector: "h1.hero".into(),
+                element_kind: Some("text".into()),
+                label: Some("Hero".into()),
+                ancestors: vec!["body".into()],
+                x: Some(0.2),
+                y: Some(0.1),
+            },
+        );
+        assert!(model.inspector_open);
+        assert!(
+            model
+                .draft_pin
+                .as_ref()
+                .is_some_and(PrototypePinDraft::is_untouched)
+        );
+
+        // Moving to Browse drops the untouched draft.
+        model.set_viewer_mode(PrototypeViewerMode::Browse);
+        assert!(model.draft_pin.is_none());
+
+        // Picking the existing element reuses pin-1 instead of creating a duplicate.
+        model.set_viewer_mode(PrototypeViewerMode::Annotate);
+        model.pick_element(
+            &key,
+            "B",
+            PrototypeElementPick {
+                selector: "button.pay".into(),
+                element_kind: Some("button".into()),
+                label: Some("Pay".into()),
+                ancestors: vec!["form".into()],
+                x: Some(0.4),
+                y: Some(0.6),
+            },
+        );
+        let draft = model.draft_pin.as_ref().expect("existing pin loaded");
+        assert_eq!(draft.pin_id.as_deref(), Some("pin-1"));
+        assert!(draft.persisted);
+        assert_eq!(draft.note, "Primary");
+
+        // Apply upsert result and delete result.
+        let mut updated_pin = existing_pin;
+        updated_pin.note = Some("Updated".into());
+        model.apply_annotate_result(
+            &key,
+            Ok(PrototypeAnnotateResult {
+                id: key.id.clone(),
+                workspace_id: key.workspace_id.clone(),
+                action: PrototypeAnnotationAction::Upsert,
+                pin: Some(updated_pin.clone()),
+                pins: vec![updated_pin],
+            }),
+        );
+        assert_eq!(
+            model.draft_pin.as_ref().map(|d| d.note.as_str()),
+            Some("Updated")
+        );
+
+        model.apply_annotate_result(
+            &key,
+            Ok(PrototypeAnnotateResult {
+                id: key.id.clone(),
+                workspace_id: key.workspace_id.clone(),
+                action: PrototypeAnnotationAction::Delete,
+                pin: None,
+                pins: Vec::new(),
+            }),
+        );
+        assert!(model.draft_pin.is_none());
+        assert_eq!(model.loaded_set.as_ref().unwrap().set.pin_count, 0);
     }
 }
