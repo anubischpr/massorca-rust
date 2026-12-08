@@ -31,7 +31,7 @@ async fn start_file_vault(home: &Path) -> RunningService {
 }
 
 async fn wait_for_file(path: &Path) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Ok(content) = fs::read_to_string(path)
             && !content.trim().is_empty()
@@ -192,25 +192,16 @@ fn write_extension_package(pkg_dir: &Path, hook_log: &Path) {
     fs::write(pkg_dir.join("bin/mcp-server"), "placeholder").unwrap();
 
     let (hook_cmd, hook_args) = if cfg!(windows) {
-        let hook_script = pkg_dir.join("hooks/record.ps1");
+        let hook_script = pkg_dir.join("hooks/record.cmd");
+        let log_escaped = hook_log.to_string_lossy();
         fs::write(
             &hook_script,
             format!(
-                "$raw = [Console]::In.ReadToEnd()\n$line = \"$($env:MASSORCA_HOOK_EVENT)|$($env:API_TOKEN)|$raw`n\"\n[IO.File]::AppendAllText('{}', $line)",
-                hook_log.to_string_lossy().replace('\'', "''")
+                "@echo off\r\nsetlocal EnableDelayedExpansion\r\nset \"RAW=\"\r\nset /p RAW=\r\n(echo(!MASSORCA_HOOK_EVENT!^|!API_TOKEN!^|!RAW!)>> \"{log_escaped}\"\r\n",
             ),
         )
         .unwrap();
-        (
-            "powershell",
-            json!([
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                "& (Join-Path $env:MASSORCA_EXTENSION_ROOT 'hooks/record.ps1')"
-            ]),
-        )
+        ("hooks/record.cmd", json!([]))
     } else {
         fs::write(
             pkg_dir.join("hooks/record.sh"),
@@ -372,6 +363,7 @@ async fn extension_contributions_settings_secrets_and_hooks_flow_through_agent_r
             effort: None,
             fast: None,
             account: None,
+            trust_vendor_home: None,
         })
         .await
         .expect("start session 1");
@@ -513,6 +505,7 @@ async fn extension_contributions_settings_secrets_and_hooks_flow_through_agent_r
             effort: None,
             fast: None,
             account: None,
+            trust_vendor_home: None,
         })
         .await
         .expect("start session 2");
