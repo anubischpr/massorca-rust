@@ -1295,3 +1295,19 @@ fn a_parent_waits_on_a_child_that_writes_in_its_worktree_and_can_open_it(cx: &mu
         .read_with(cx, |shell, _| shell.model.snapshot().active_session.clone());
     assert_eq!(open.as_deref(), Some("c"), "Open child opens the child");
 }
+
+#[gpui::test]
+fn a_chat_session_omits_header_delegate_and_stop_buttons(cx: &mut TestAppContext) {
+    let (_rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    assert!(cx.debug_bounds("button:session-delegate").is_none());
+    assert!(cx.debug_bounds("button:session-stop").is_none());
+
+    let mut working = chat_s1(false);
+    working.activity = Some(massorca_protocol::methods::agents::Activity {
+        state: ActivityState::Working,
+        ..crate::service::fixtures::base_activity()
+    });
+    let (_rig, cx) = session_rig(cx, vec![kind(false)], vec![working]);
+    assert!(cx.debug_bounds("button:session-delegate").is_none());
+    assert!(cx.debug_bounds("button:session-stop").is_none());
+}
