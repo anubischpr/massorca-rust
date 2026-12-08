@@ -2,9 +2,9 @@
 //! pick asks `agent.set_options` while the service offers `agent-options-live/1`. Without the capability the session
 //! composer has no chip, as before.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use gpui::{App, Context, Entity, SharedString};
+use gpui::{App, Context, Entity};
 use massorca_protocol::methods::agents::AgentOptionsSet;
 use massorca_ui::components::composer::Composer;
 use massorca_ui::components::model_picker::Choice;
@@ -12,21 +12,13 @@ use massorca_ui::components::model_picker::Choice;
 use super::Shell;
 use super::start_page::{agent_brands, picker_agents};
 use crate::model::agent_kinds::session_kind_choices;
-use crate::model::live_options::{applied_note, options_to_set, session_choice};
+use crate::model::live_options::{options_to_set, session_choice};
 use crate::service::Refusal;
 
-/// The option changes in flight and the notes the last answers left, by session.
+/// The option changes in flight, by session.
 #[derive(Debug, Default)]
 pub(super) struct LiveOptions {
     calls: HashSet<String>,
-    notes: HashMap<String, String>,
-}
-
-impl LiveOptions {
-    /// A resume starts a run with the kept options, so the note about them is done.
-    pub(super) fn resumed(&mut self, session: &str) {
-        self.notes.remove(session);
-    }
 }
 
 impl Shell {
@@ -72,19 +64,13 @@ impl Shell {
             }
         };
         let in_flight = self.session_live_options.calls.contains(session);
-        let note = self
-            .session_live_options
-            .notes
-            .get(session)
-            .cloned()
-            .map(SharedString::from);
         composer.update(cx, |composer, cx| match offer {
             Some((agents, choice)) => {
                 composer.set_picker_agents(agents, Some(choice.model.clone()), cx);
                 if !in_flight {
                     composer.set_picker_choice(choice, cx);
                 }
-                composer.set_model_note(note, cx);
+                composer.set_model_note(None, cx);
                 composer.set_model_picker_offered(true, cx);
             }
             None => {
@@ -121,8 +107,7 @@ impl Shell {
         let (Some(params), Some(service)) = (params, self.service.clone()) else {
             return;
         };
-        self.session_notices.remove(session);
-        self.session_live_options.notes.remove(session);
+        let had_notice = self.session_notices.remove(session).is_some();
         self.session_live_options.calls.insert(session.to_owned());
         let id = session.to_owned();
         let shell = cx.entity().downgrade();
@@ -131,11 +116,13 @@ impl Shell {
             let _ = shell.update(cx, |shell, cx| shell.finish_set_options(&id, answer, cx));
         })
         .detach();
-        cx.notify();
+        if had_notice {
+            cx.notify();
+        }
     }
 
-    /// The answer to an option change: a note for each option kept for the next resume, nothing more for a live one,
-    /// and a refusal's sentence above the composer while the chip goes back to the session's options.
+    /// The answer to an option change: a refusal's sentence above the composer while the chip goes back to the
+    /// session's options; an accepted change leaves the composer in place without repainting the shell.
     fn finish_set_options(
         &mut self,
         session: &str,
@@ -143,22 +130,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.session_live_options.calls.remove(session);
-        match answer {
-            Ok(set) => {
-                if let Some(note) = applied_note(&set.applied) {
-                    self.session_live_options
-                        .notes
-                        .insert(session.to_owned(), note);
-                }
-            }
-            Err(refusal) => {
-                self.session_notices.insert(
-                    session.to_owned(),
-                    format!("Could not change the model: {}", refusal.sentence()),
-                );
-            }
+        if let Err(refusal) = answer {
+            self.session_notices.insert(
+                session.to_owned(),
+                format!("Could not change the model: {}", refusal.sentence()),
+            );
+            cx.notify();
         }
-        cx.notify();
     }
 }
 

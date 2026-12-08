@@ -624,7 +624,7 @@ impl Shell {
                         modes.selected,
                         cx,
                     );
-                    composer.set_access_note(modes.note.clone().map(SharedString::from), cx);
+                    composer.set_access_note(None, cx);
                 }
                 None => {
                     composer.set_access_modes(Vec::new(), 0, cx);
@@ -1156,7 +1156,6 @@ impl Shell {
         let Some(service) = self.begin_session_call(session, SessionCall::Resuming, cx) else {
             return;
         };
-        self.session_live_options.resumed(session);
         let mode = self.pending_bypass(session, cx);
         // A chat has no terminal, so its run starts with no grid.
         let chat = self.is_chat_session(session, cx);

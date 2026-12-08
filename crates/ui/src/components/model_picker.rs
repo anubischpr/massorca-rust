@@ -157,6 +157,8 @@ pub struct ModelPicker {
     /// renders do not advance `effect_clock`.
     animation_frame_ready: Rc<Cell<bool>>,
     trigger_bounds: TriggerBounds,
+    /// The popover origin latched while open so picking another model never jumps the panel.
+    opened_placement: Option<(Point<Pixels>, Anchor, gpui::Size<Pixels>, f32)>,
     /// The content the popover opens within, tracked by its owner; the window when none.
     area: Option<TriggerBounds>,
     search: Entity<TextField>,
@@ -220,6 +222,7 @@ impl ModelPicker {
             animation_frame_ready: Rc::new(Cell::new(false)),
             frame_intervals: frame_interval::FrameIntervals::from_env(),
             trigger_bounds: TriggerBounds::default(),
+            opened_placement: None,
             area: None,
             search,
             _search_events: search_events,
@@ -297,6 +300,8 @@ impl ModelPicker {
             return;
         }
         self.open = true;
+        self.opened_placement = None;
+        self.state.sync_highlight_to_choice();
         if self.state.no_agents_installed() {
             window.focus(&self.marketplace_focus, cx);
         } else {
@@ -319,6 +324,7 @@ impl ModelPicker {
             return;
         }
         self.open = false;
+        self.opened_placement = None;
         window.focus(&self.trigger_focus, cx);
         cx.notify();
     }
@@ -549,7 +555,11 @@ impl Render for ModelPicker {
                     this.open(window, cx);
                 }
             }))
-            .child(AgentIcon::new(kind).size(AgentIconSize::Small));
+            .child(
+                div()
+                    .flex_none()
+                    .child(AgentIcon::new(kind).size(AgentIconSize::Small)),
+            );
         let chip = if field {
             field_trigger(chip, &theme, open, false)
                 .w_full()
@@ -566,7 +576,8 @@ impl Render for ModelPicker {
                 )
                 .child(field_trigger_chevron(&theme, open))
         } else {
-            chip.flex_none()
+            chip.min_w_0()
+                .max_w_full()
                 .rounded(px(RADIUS_FULL))
                 .text_style(TYPE_LABEL)
                 .hover(move |s| s.bg(p.fill.hover_raised))
@@ -574,13 +585,15 @@ impl Render for ModelPicker {
                 .child(name)
                 .children(note)
                 .child(
-                    Icon::new(if open {
-                        IconName::ChevronUp
-                    } else {
-                        IconName::ChevronDown
-                    })
-                    .size(IconSize::XSmall)
-                    .color(p.text.tertiary),
+                    div().flex_none().child(
+                        Icon::new(if open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(IconSize::XSmall)
+                        .color(p.text.tertiary),
+                    ),
                 )
         };
 
@@ -589,10 +602,10 @@ impl Render for ModelPicker {
         let slot = if field {
             div().w_full()
         } else {
-            div().flex_none()
+            div().min_w_0().max_w_full()
         };
         let anchor = self.trigger_bounds.track(slot).child(chip);
-        let host = div().relative().flex().child(anchor);
+        let host = div().relative().flex().min_w_0().child(anchor);
         let overlay = open.then(|| self.overlay(elapsed, window, cx));
         let host = host.when_some(overlay, |host, overlay| host.child(overlay));
         if effect {
@@ -625,29 +638,35 @@ impl ModelPicker {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let panel = self.panel(elapsed, cx);
-        let layer = match self.trigger_bounds.get() {
-            Some(trigger) => {
-                let window_bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
-                let area = self
-                    .area
-                    .as_ref()
-                    .and_then(TriggerBounds::get)
-                    .unwrap_or(window_bounds);
-                let (origin, anchor) = popover_place(
-                    trigger,
-                    area,
-                    window.viewport_size().height,
-                    px(self.panel_width()),
-                );
-                anchored()
-                    .position(origin)
-                    .anchor(anchor)
-                    .snap_to_window_with_margin(px(SPACE_2))
-            }
-            None => {
-                window.request_animation_frame();
-                anchored().anchor(Anchor::BottomRight)
-            }
+        let viewport = window.viewport_size();
+        let width = self.panel_width();
+        let layer = match self
+            .opened_placement
+            .filter(|(_, _, vp, w)| *vp == viewport && (*w - width).abs() < f32::EPSILON)
+        {
+            Some((origin, anchor, _, _)) => anchored()
+                .position(origin)
+                .anchor(anchor)
+                .snap_to_window_with_margin(px(SPACE_2)),
+            None => match self.trigger_bounds.get() {
+                Some(trigger) => {
+                    let window_bounds = Bounds::new(point(px(0.), px(0.)), viewport);
+                    let area_bounds = self.area.as_ref().and_then(TriggerBounds::get);
+                    let area = area_bounds.unwrap_or(window_bounds);
+                    let (origin, anchor) = popover_place(trigger, area, viewport.height, px(width));
+                    if self.area.is_none() || area_bounds.is_some() {
+                        self.opened_placement = Some((origin, anchor, viewport, width));
+                    }
+                    anchored()
+                        .position(origin)
+                        .anchor(anchor)
+                        .snap_to_window_with_margin(px(SPACE_2))
+                }
+                None => {
+                    window.request_animation_frame();
+                    anchored().anchor(Anchor::BottomRight)
+                }
+            },
         };
         // The dialog role sits on a stateful wrapper; the animated panel is its child.
         let mut dialog = div()
@@ -715,6 +734,7 @@ impl ModelPicker {
                     .is_some_and(|bounds| bounds.contains(&event.position));
                 if !on_trigger && this.open {
                     this.open = false;
+                    this.opened_placement = None;
                     cx.notify();
                 }
             }))
@@ -1527,5 +1547,36 @@ mod tests {
                 "at {scale}x the thumb centre is {offset} px off the track axis"
             );
         }
+    }
+
+    #[gpui::test]
+    fn picking_another_model_moves_highlight_without_moving_the_open_popover(
+        cx: &mut TestAppContext,
+    ) {
+        let (picker, _area, cx) = picker_in_area(cx);
+        open_and_draw(&picker, cx);
+        draw(cx);
+        let before = cx
+            .debug_bounds("model-picker-dialog")
+            .expect("the popover is drawn");
+        assert_eq!(
+            picker.read_with(cx, |picker, _| picker.state().highlight()),
+            0
+        );
+
+        click(cx, "model-row-2");
+        draw(cx);
+        let after = cx
+            .debug_bounds("model-picker-dialog")
+            .expect("the popover stays open");
+        assert_eq!(
+            picker.read_with(cx, |picker, _| picker.state().highlight()),
+            2,
+            "the highlight moves to the newly clicked model"
+        );
+        assert_eq!(
+            after.origin, before.origin,
+            "changing the trigger chip width must not move the open popover"
+        );
     }
 }

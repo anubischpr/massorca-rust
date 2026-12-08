@@ -474,7 +474,8 @@ impl Composer {
             .track_focus(&self.access_focus)
             .focus_ring(&theme)
             .flex()
-            .flex_none()
+            .min_w_0()
+            .max_w_full()
             .items_center()
             .gap(px(SPACE_1))
             .h(px(SIZE_CONTROL_DEFAULT))
@@ -490,12 +491,18 @@ impl Composer {
             .on_click(move |_, window, cx| {
                 composer.update(cx, |this, cx| this.open_access_menu(window, cx));
             })
-            .child(Icon::new(glyph).size(IconSize::Small).color(glyph_color))
-            .child(name)
             .child(
-                Icon::new(IconName::ChevronDown)
-                    .size(IconSize::XSmall)
-                    .color(p.text.tertiary),
+                div()
+                    .flex_none()
+                    .child(Icon::new(glyph).size(IconSize::Small).color(glyph_color)),
+            )
+            .child(div().min_w_0().truncate().child(name))
+            .child(
+                div().flex_none().child(
+                    Icon::new(IconName::ChevronDown)
+                        .size(IconSize::XSmall)
+                        .color(p.text.tertiary),
+                ),
             );
         // The tooltip shows on hover and, through the focus handle, on keyboard focus.
         let chip = match detail {
@@ -505,15 +512,17 @@ impl Composer {
             None => chip.into_any_element(),
         };
         div()
-            .flex_none()
+            .min_w_0()
             .flex()
             .items_center()
             .gap(px(SPACE_2))
-            .child(self.access_trigger.track(div().child(chip)))
+            .child(self.access_trigger.track(div().min_w_0().child(chip)))
             .when_some(self.access_note.clone(), |row, note| {
                 row.child(
                     div()
                         .debug_selector(|| "composer-access-note".to_owned())
+                        .min_w_0()
+                        .truncate()
                         .text_style(TYPE_CAPTION)
                         .text_color(p.text.secondary)
                         .child(note),
@@ -623,6 +632,8 @@ impl Render for Composer {
         // No modes means the host declares none: no chip rather than an empty menu.
         let access = (!self.access.is_empty()).then(|| self.access_chip(cx));
         let mut bottom = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .items_center()
             .gap(px(SPACE_2))
@@ -630,12 +641,14 @@ impl Render for Composer {
             .when_some(attach, |row, attach| row.child(attach))
             .when_some(access, |row, chip| row.child(chip))
             .when_some(leading, |row, leading| row.child(leading))
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0())
             .when(self.model_picker_offered, |row| {
                 row.when_some(self.model_note.clone(), |row, note| {
                     row.child(
                         div()
                             .debug_selector(|| "composer-model-note".to_owned())
+                            .min_w_0()
+                            .truncate()
                             .text_style(TYPE_CAPTION)
                             .text_color(p.text.secondary)
                             .child(note),
