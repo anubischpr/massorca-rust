@@ -71,10 +71,14 @@ records apart, so no Board behaviour changes, and a later decision can join them
   - Amended 2026-11-30: no orchestration skill ships, so the message names what does: the section "Starting a child
     session" of the bundled massorca skill, then `run-create`, `task-create` and `task-update`.
 
+## Amendment 2026-12-08: Board task dispatch to supervised terminals (AUTO-16, CLI-14)
+
+While Run-scoped `orchestration.dispatch`, `orchestration.dispatch_show`, and `orchestration.worker_start` remain out of scope for `orchestration/1`, Board tasks (`task.*`, decision [0072](0072-bot-teams-core.md)) now support `task.dispatch` (`task-dispatch/1`, `massorca task dispatch`) as specified in decision [0252](0252-task-dispatch-to-terminals.md). It dispatches Board tasks to existing live supervised agent terminals or spawns new supervised worker terminals while preserving the three-failure circuit breaker (`task.circuit_broken`) and run-identity scoping (`run_guard.rs`).
+
 ## Not in this version
 
-- Dispatch to terminals, dispatch contexts and preambles (AUTO-16, CLI-14).
-- Workers and their lifecycle (AUTO-17, CLI-14).
+- Run-scoped `orchestration.dispatch` and `dispatch_show` (AUTO-16, CLI-14; Board task dispatch is covered by decision [0252](0252-task-dispatch-to-terminals.md)).
+- Workers and their lifecycle (`orchestration.worker_start`, AUTO-17, CLI-14).
 - Messages, questions and decision gates (CLI-13, AUTO-18). `reset --scope messages` clears nothing yet.
 - Group addresses that reach a Run's live dispatches (AUTO-15).
 - The legacy `orchestration.run` loop (AUTO-24), which stays a drop.

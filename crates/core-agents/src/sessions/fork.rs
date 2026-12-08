@@ -116,7 +116,7 @@ impl Agents {
             holds_secrets: source.holds_secrets,
             notes: kept.notes,
         };
-        self.start_session_as(start, None, grant, RunStart::Terminal, Some(&from))
+        self.start_session_as(start, None, grant, RunStart::Terminal, Some(&from), None)
     }
 }
 
