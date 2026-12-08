@@ -160,6 +160,10 @@ mod tests {
             Color::rgba8(0x15, 0x15, 0x17, 1.0)
         );
         assert_eq!(
+            Palette::DARK.terminal.bg,
+            Color::rgba8(0x15, 0x15, 0x17, 1.0)
+        );
+        assert_eq!(
             Palette::LIGHT.surface.frame,
             Color::rgba8(0xee, 0xee, 0xf2, 1.0)
         );
