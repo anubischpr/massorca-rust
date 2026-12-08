@@ -2,30 +2,37 @@
 //! handlers run its blocking calls on the blocking pool. `core-agents` announces every status change; the service
 //! turns each into `agent.changed` on the event bus and an item for `agent.watch` (0052).
 
+mod bring_back;
 pub(super) mod commands;
+mod launch;
+
+pub(crate) use bring_back::follow_bring_back;
 
 use std::path::Path;
 
 use massorca_core_agents::oneshot::{TitleRequest, title_timeout};
-use massorca_core_agents::{AgentError, Agents, Change, MergeResult, RepoOps, SecretGrant};
-use massorca_core_git::{Git, GitError, MergeOutcome};
+use massorca_core_agents::{
+    AgentError, Agents, Change, MergeCheckResult, MergeResult, RepoOps, SecretGrant,
+};
+use massorca_core_git::{Git, GitError, MergeCheckOutcome, MergeOutcome};
 use massorca_core_store::{Store, WorkspaceKind};
 use massorca_core_workspace::DomainError;
 use massorca_protocol::methods::agents::{
     self, AccountSummary, AccountsActivateParams, AccountsAddParams, AccountsAdded,
     AccountsCheckParams, AccountsImportParams, AccountsImported, AccountsList, AccountsListParams,
     AccountsRemoveParams, AccountsRemoved, AccountsSignInParams, AgentArchive,
-    AgentArchiveSessionParams, AgentBringBackParams, AgentDelegateParams, AgentDelegated,
-    AgentForgetParams, AgentForgetPreview, AgentForgotten, AgentForkParams, AgentHookParams,
-    AgentKinds, AgentListParams, AgentMarkSeenParams, AgentModeSet, AgentModels, AgentModelsParams,
-    AgentOptionsSet, AgentPromptParams, AgentQueueEditParams, AgentQueueItemRef, AgentQueueList,
-    AgentQueueParams, AgentRenameParams, AgentResumeParams, AgentRetainParams, AgentSession,
-    AgentSessionList, AgentSessionRef, AgentSetModeParams, AgentSetOptionsParams, AgentStartParams,
-    AgentStopParams, AgentTree, AgentWatchEvent, AgentWatchParams, BringBackResult,
-    CredentialsImportParams, CredentialsImported, CredentialsKindRef, CredentialsRemoved,
-    CredentialsShown, ElectronImportParams, ElectronImportPreview, ElectronImportRun,
-    GenerateTitleParams, GenerateTitleResult, ImportCandidate, ImportCandidates,
-    ImportCandidatesParams, PromptAttachment, PromptReceipt, QueuedPrompt, WorkspaceRemovalError,
+    AgentArchiveSessionParams, AgentBringBackRequest, AgentDelegateParams, AgentDelegateRequest,
+    AgentDelegated, AgentForgetParams, AgentForgetPreview, AgentForgotten, AgentForkParams,
+    AgentHookParams, AgentKinds, AgentListParams, AgentMarkSeenParams, AgentModeSet, AgentModels,
+    AgentModelsParams, AgentOptionsSet, AgentPromptParams, AgentQueueEditParams, AgentQueueItemRef,
+    AgentQueueList, AgentQueueParams, AgentRenameParams, AgentResumeParams, AgentRetainParams,
+    AgentSession, AgentSessionList, AgentSessionRef, AgentSetModeParams, AgentSetOptionsParams,
+    AgentStartParams, AgentStopParams, AgentTree, AgentWatchEvent, AgentWatchParams,
+    BringBackPolicy, BringBackResult, CredentialsImportParams, CredentialsImported,
+    CredentialsKindRef, CredentialsRemoved, CredentialsShown, ElectronImportParams,
+    ElectronImportPreview, ElectronImportRun, GenerateTitleParams, GenerateTitleResult,
+    ImportCandidate, ImportCandidates, ImportCandidatesParams, PromptAttachment, PromptReceipt,
+    QueuedPrompt, WorkspaceRemovalError,
 };
 use massorca_protocol::methods::git::status::GitOperation;
 use massorca_protocol::methods::terminals::TerminalState;
@@ -136,6 +143,21 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::AGENT_RUN_IDENTITY, Owner::Core)?,
+        // Unified launch intent (decision 0250): workspace lookup/create + session start + launch receipt.
+        registries
+            .capabilities
+            .register(capabilities::AGENT_LAUNCH, Owner::Core)?,
+        // Automatic bring-back policies ask/auto/full and dry-run conflict pre-check (decision 0251).
+        registries
+            .capabilities
+            .register(capabilities::AGENT_BRING_BACK_POLICY, Owner::Core)?,
+        methods.register(
+            Owner::Core,
+            agents::LAUNCH,
+            capabilities::AGENT_LAUNCH,
+            Permission::Workspace,
+            launch::launch,
+        )?,
         methods.register(
             Owner::Core,
             agents::KINDS,
@@ -792,8 +814,16 @@ async fn hook(ctx: RequestCtx, params: AgentHookParams) -> Result<(), ErrorBody>
 /// Starts a child session of a parent session (0055). The prompt is never logged.
 async fn delegate(
     ctx: RequestCtx,
-    mut params: AgentDelegateParams,
+    request: AgentDelegateRequest,
 ) -> Result<AgentDelegated, ErrorBody> {
+    let mut params = request.params;
+    let bring_back_policy = request.bring_back_policy;
+    if bring_back_policy == Some(BringBackPolicy::Unknown) {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "unknown bring_back_policy",
+        ));
+    }
     if params.auto && params.kind.is_some() {
         return Err(ErrorBody::new(
             codes::REQUEST_INVALID_PARAMS,
@@ -821,7 +851,9 @@ async fn delegate(
                 &agents, &store, &params, &snapshots, now,
             )?;
             params.kind = Some(decision.chosen_kind.clone());
-            let mut delegated = agents.delegate(params, grant).map_err(ErrorBody::from)?;
+            let mut delegated = agents
+                .delegate_with_policy(params, bring_back_policy, grant)
+                .map_err(ErrorBody::from)?;
             let note = super::agent_routing::decision_note(&decision);
             agents.record_run_note(&delegated.session.id, &note);
             delegated.session.notes.push(note);
@@ -833,7 +865,10 @@ async fn delegate(
             ErrorBody::new(codes::INTERNAL, format!("the agents task failed: {error}"))
         })??
     } else {
-        on_agents(&ctx, move |agents| agents.delegate(params, grant)).await?
+        on_agents(&ctx, move |agents| {
+            agents.delegate_with_policy(params, bring_back_policy, grant)
+        })
+        .await?
     };
     delegated.session = for_caller(&ctx, delegated.session);
     Ok(delegated)
@@ -876,11 +911,13 @@ pub(crate) fn session_tree(agents: &Agents, session: &str) -> Result<AgentTree, 
 mod scope_tests;
 
 /// Brings a finished child back into its parent (0055). The parent workspace's git mutation lock is held for the whole
-/// call, so no git command of a client interleaves with the clean check and the merge.
+/// call (unless `dry_run` is set), so no git command of a client interleaves with the clean check and the merge.
 async fn bring_back(
     ctx: RequestCtx,
-    params: AgentBringBackParams,
+    request: AgentBringBackRequest,
 ) -> Result<BringBackResult, ErrorBody> {
+    let params = request.params;
+    let dry_run = request.dry_run;
     // A bring-back reads the child's result and types into the parent's run.
     require_admin_for_session(&ctx, params.child.clone()).await?;
     let parent = on_agents(&ctx, {
@@ -895,15 +932,19 @@ async fn bring_back(
     let child = params.child.clone();
     let merge = params.merge;
     // The workspace a merge would go into: only a child with a workspace of its own is merged (0055).
-    let merge_into = on_agents(&ctx, move |agents| {
-        let child = agents.show(&child)?;
-        let Some(parent) = child.parent_id else {
-            return Ok(None);
-        };
-        let parent = agents.show(&parent)?;
-        Ok((merge && parent.workspace_id != child.workspace_id).then_some(parent.workspace_id))
-    })
-    .await?;
+    let merge_into = if dry_run {
+        None
+    } else {
+        on_agents(&ctx, move |agents| {
+            let child = agents.show(&child)?;
+            let Some(parent) = child.parent_id else {
+                return Ok(None);
+            };
+            let parent = agents.show(&parent)?;
+            Ok((merge && parent.workspace_id != child.workspace_id).then_some(parent.workspace_id))
+        })
+        .await?
+    };
     // A merge never runs unlocked: a workspace that is not a git worktree, is missing or is being removed refuses the
     // bring-back here.
     let _guard = match merge_into {
@@ -911,7 +952,10 @@ async fn bring_back(
         None => None,
     };
     let git = WorktreeGit(ctx.state.workspaces.git().clone());
-    let mut result = on_agents(&ctx, move |agents| agents.bring_back(&params, &git)).await?;
+    let mut result = on_agents(&ctx, move |agents| {
+        agents.bring_back_with_dry_run(&params, dry_run, &git)
+    })
+    .await?;
     result.child = for_caller(&ctx, result.child);
     Ok(result)
 }
@@ -937,6 +981,23 @@ impl RepoOps for WorktreeGit {
             }
             .to_owned()
         }))
+    }
+
+    fn check_merge_conflicts(
+        &self,
+        dir: &Path,
+        branch: &str,
+    ) -> Result<MergeCheckResult, AgentError> {
+        Ok(
+            match self
+                .0
+                .check_merge_conflicts(dir, branch)
+                .map_err(agent_git_error)?
+            {
+                MergeCheckOutcome::Clean => MergeCheckResult::Clean,
+                MergeCheckOutcome::Conflict { paths } => MergeCheckResult::Conflict { paths },
+            },
+        )
     }
 
     fn merge_no_ff(&self, dir: &Path, branch: &str) -> Result<MergeResult, AgentError> {

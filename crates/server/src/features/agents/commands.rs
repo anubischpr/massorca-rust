@@ -45,7 +45,53 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "model": { "type": "string" },
                     "effort": { "type": "string" },
                     "account": { "type": "string" },
-                    "trust_vendor_home": { "type": "boolean" }
+                    "trust_vendor_home": { "type": "boolean" },
+                    "bring_back_policy": { "type": "string", "enum": ["ask", "auto", "full"] }
+                }
+            }),
+        ),
+        command(
+            "agent.launch",
+            "Resolve or create a workspace and launch an agent with a structured launch receipt",
+            "agent.launch",
+            json!({
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "workspace": { "type": "string" },
+                    "project": { "type": "string" },
+                    "create_workspace": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "branch": { "type": "string" },
+                            "base": { "type": "string" },
+                            "existing_branch": { "type": "boolean" },
+                            "refresh_base": { "type": "boolean" },
+                            "path": { "type": "string" },
+                            "no_setup": { "type": "boolean" },
+                            "unique_name": { "type": "boolean" },
+                            "name_generated": { "type": "boolean" },
+                            "in_place": { "type": "boolean" }
+                        }
+                    },
+                    "create_if_missing": { "type": "boolean" },
+                    "mode": { "type": "string", "enum": ["terminal", "chat", "auto"] },
+                    "fallback": { "type": "boolean" },
+                    "prompt": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "read_only": { "type": "boolean" },
+                    "title": { "type": "string" },
+                    "request_id": { "type": "string" },
+                    "permission_mode": { "type": "string" },
+                    "model": { "type": "string" },
+                    "effort": { "type": "string" },
+                    "fast": { "type": "boolean" },
+                    "account": { "type": "string" },
+                    "trust_vendor_home": { "type": "boolean" },
+                    "bring_back_policy": { "type": "string", "enum": ["ask", "auto", "full"] }
                 }
             }),
         ),
@@ -316,7 +362,8 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "read_only": { "type": "boolean" },
                     "auto": { "type": "boolean" },
                     "request_id": { "type": "string" },
-                    "permission_mode": { "type": "string" }
+                    "permission_mode": { "type": "string" },
+                    "bring_back_policy": { "type": "string", "enum": ["ask", "auto", "full"] }
                 }
             }),
         ),
@@ -336,7 +383,8 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 "properties": {
                     "child": { "type": "string" },
                     "merge": { "type": "boolean" },
-                    "prompt": { "type": "boolean" }
+                    "prompt": { "type": "boolean" },
+                    "dry_run": { "type": "boolean" }
                 }
             }),
         ),
