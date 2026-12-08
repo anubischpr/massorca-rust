@@ -60,3 +60,6 @@ pub const TOPIC_ACCOUNTS_CHANGED: &str = "agent.accounts_changed";
 pub const TOPIC_BROWSER_TABS_CHANGED: &str = "browser.tabs_changed";
 /// A workspace's open file or diff tabs changed (`file.open`, `file.diff`); the id is the workspace id (decision 0254).
 pub const TOPIC_FILE_TABS_CHANGED: &str = "file.tabs_changed";
+/// Prototype sets or element annotation pins in a workspace changed (`prototype.annotate`); the id is the workspace id
+/// (decision 0255).
+pub const TOPIC_PROTOTYPES_CHANGED: &str = "prototypes.changed";

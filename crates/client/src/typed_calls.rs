@@ -34,6 +34,10 @@ use massorca_protocol::methods::host::{self, HostMemory, HostPorts};
 use massorca_protocol::methods::projects::{
     self, Project, ProjectAddParams, ProjectCloneParams, ProjectList, ProjectRef,
 };
+use massorca_protocol::methods::prototypes::{
+    self, PrototypeAnnotateParams, PrototypeAnnotateResult, PrototypeGetParams, PrototypeList,
+    PrototypeListParams, PrototypeSet,
+};
 use massorca_protocol::methods::service::{self, ServiceInfo, ToolList, ToolsParams};
 use massorca_protocol::methods::skill_delete::{
     self, SkillsDeleteParams, SkillsDeletePreviewParams, SkillsDeletePreviewResult,
@@ -1286,6 +1290,43 @@ impl Client {
         params: &BrowserCloseParams,
     ) -> Result<BrowserClosed, ClientError> {
         self.browser_call(browser::CLOSE, params).await
+    }
+
+    async fn prototype_call<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::PROTOTYPES),
+            capabilities::PROTOTYPES,
+            method,
+        )?;
+        self.call(method, params).await
+    }
+
+    /// `prototype.list`: lists captured prototype sets across workspaces or filtered by scope (capability `prototypes/1`, decision 0255).
+    pub async fn prototype_list(
+        &self,
+        params: &PrototypeListParams,
+    ) -> Result<PrototypeList, ClientError> {
+        self.prototype_call(prototypes::LIST, params).await
+    }
+
+    /// `prototype.get`: reads a captured prototype set, its directions, captured files, and pins (capability `prototypes/1`, decision 0255).
+    pub async fn prototype_get(
+        &self,
+        params: &PrototypeGetParams,
+    ) -> Result<PrototypeSet, ClientError> {
+        self.prototype_call(prototypes::GET, params).await
+    }
+
+    /// `prototype.annotate`: saves, updates, or deletes an element annotation pin on a prototype set (capability `prototypes/1`, decision 0255).
+    pub async fn prototype_annotate(
+        &self,
+        params: &PrototypeAnnotateParams,
+    ) -> Result<PrototypeAnnotateResult, ClientError> {
+        self.prototype_call(prototypes::ANNOTATE, params).await
     }
 }
 
