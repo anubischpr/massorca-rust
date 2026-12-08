@@ -32,6 +32,7 @@ mod marketplace_audit;
 mod orchestration;
 mod port_urls;
 mod projects;
+mod prototypes;
 mod script_trust;
 mod secret_params;
 mod secret_refusals;
@@ -135,6 +136,7 @@ const FEATURES: &[(Register, Descriptors)] = &[
     ),
     (files::register, files::commands::descriptors),
     (browser::register, browser::commands::descriptors),
+    (prototypes::register, prototypes::commands::descriptors),
     (secrets::register, secrets::commands::descriptors),
     (teams::register, teams::commands::descriptors),
     (task_dispatch::register, task_dispatch::descriptors),
