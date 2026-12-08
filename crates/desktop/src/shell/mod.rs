@@ -41,6 +41,7 @@ mod session_child_wait;
 mod session_grid;
 mod session_options;
 mod session_rename;
+mod session_summary;
 mod session_tooltip;
 mod session_view;
 mod sessions_tab;
@@ -301,6 +302,8 @@ pub struct Shell {
     session_notices: HashMap<String, String>,
     /// Each session's model chip changes in flight and the notes their answers left (decision 0171).
     session_live_options: session_options::LiveOptions,
+    /// Which cards in the Session summary panel are currently expanded.
+    session_summary_expanded: HashSet<massorca_ui::components::session_summary_card::CardKind>,
     /// The session row whose title is being edited in place (A97 Rename).
     session_rename: Option<session_rename::SessionRename>,
     /// Chat sessions' transcripts. Only a fixture fills this until the chat arm turns on with `AgentSession.run`.
@@ -792,6 +795,7 @@ impl Shell {
             session_calls: HashMap::new(),
             session_notices: HashMap::new(),
             session_live_options: session_options::LiveOptions::default(),
+            session_summary_expanded: HashSet::new(),
             session_rename: None,
             chat_transcripts: HashMap::new(),
             chat_watched: None,
@@ -1208,6 +1212,10 @@ impl Render for Shell {
             .model
             .region_visible(Region::ProjectSidebar)
             .then(|| project_sidebar::project_body(self, &shell, cx));
+        let session_summary = self
+            .model
+            .region_visible(Region::SessionSummary)
+            .then(|| session_summary::session_summary_body(self, &shell, cx));
         let marketplace = match self.model.canvas() {
             Canvas::Page(Page::Marketplace(page)) => {
                 Some(marketplace::frame(self, page, shell.clone(), cx))
@@ -1228,6 +1236,7 @@ impl Render for Shell {
                 setup_rows,
                 work_panel,
                 project,
+                session_summary,
                 diff,
                 marketplace,
                 pairing,
