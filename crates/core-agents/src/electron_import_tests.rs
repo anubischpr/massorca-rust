@@ -7,8 +7,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use massorca_core_store::{AgentAccountRow, new_id};
-use massorca_protocol::methods::agents::{ElectronAccount, ImportResult};
+use massorca_core_vault::{Scope, SecretValue, Vault};
+use massorca_protocol::methods::agents::{
+    ApiKeyImportResult, ElectronAccount, ElectronApiKey, ElectronApiKeyImported, ImportResult,
+};
 use serde_json::{Value, json};
+
+use crate::electron_import::VaultTarget;
 
 use crate::sessions::Agents;
 use crate::sessions::tests::service_searching;
@@ -567,4 +572,314 @@ fn a_network_login_folder_in_the_settings_is_refused_before_it_is_resolved() {
         "{owner:?}"
     );
     assert!(find(&preview.accounts, "c2").importable);
+}
+
+fn find_key<'a>(keys: &'a [ElectronApiKey], name: &str) -> &'a ElectronApiKey {
+    keys.iter()
+        .find(|key| key.name == name)
+        .unwrap_or_else(|| panic!("no api key {name} in {keys:?}"))
+}
+
+fn find_key_outcome<'a>(
+    keys: &'a [ElectronApiKeyImported],
+    name: &str,
+) -> &'a ElectronApiKeyImported {
+    keys.iter()
+        .find(|key| key.name == name)
+        .unwrap_or_else(|| panic!("no api key outcome {name} in {keys:?}"))
+}
+
+fn file_vault(agents: &Agents, profile_dir: &Path) -> Vault {
+    Vault::new(agents.store().clone(), profile_dir.join("vault"), true)
+}
+
+#[test]
+fn preview_and_run_seal_plaintext_api_keys_into_vault_and_never_leak_values() {
+    let (agents, profile) = service();
+    let vault = file_vault(&agents, profile.path());
+    let electron = tempfile::tempdir().unwrap();
+    let root = electron.path();
+    write(
+        &root.join("orca-profile-index.json"),
+        &json!({ "activeProfileId": "local-default", "profiles": [{ "id": "local-default", "kind": "local" }] })
+            .to_string(),
+    );
+
+    let mut cfg = json!({
+        "openaiApiKey": "fake-openai-key-111",
+        "jevApiKey": "[redacted]",
+        "apiKeys": {
+            "anthropic": "fake-anthropic-key-222",
+            "CUSTOM_TOKEN": { "mode": "plaintext", "value": "fake-custom-token-333" }
+        },
+        "secrets": {
+            "PATH": "/tmp/should-be-refused",
+            "123BAD": "bad-name-value"
+        }
+    });
+    cfg["claudeManagedAccounts"] = json!([]);
+    let _running = profile_database(root, &cfg);
+    write(
+        &root.join(".orca/minimax-api-key.enc"),
+        "minimax:plaintext:fake-minimax-key-444",
+    );
+    write(
+        &root.join(".orca/opencode-go-api-key.enc"),
+        r#"{"encrypted":true,"ciphertext":"AQAA-fake-safestorage-blob"}"#,
+    );
+    let before = snapshot(root);
+
+    let preview = agents
+        .electron_import_preview(root.to_str().unwrap(), None)
+        .expect("preview reads api keys");
+    let preview_wire = serde_json::to_string(&preview).unwrap();
+    for secret in [
+        "fake-openai-key-111",
+        "fake-anthropic-key-222",
+        "fake-custom-token-333",
+        "fake-minimax-key-444",
+        "AQAA-fake-safestorage-blob",
+        "/tmp/should-be-refused",
+    ] {
+        assert!(!preview_wire.contains(secret), "preview leaked {secret}");
+    }
+    assert!(find_key(&preview.api_keys, "OPENAI_API_KEY").importable);
+    assert!(find_key(&preview.api_keys, "ANTHROPIC_API_KEY").importable);
+    assert!(find_key(&preview.api_keys, "CUSTOM_TOKEN").importable);
+    assert!(find_key(&preview.api_keys, "MINIMAX_API_KEY").importable);
+    assert!(!find_key(&preview.api_keys, "OPENCODE_API_KEY").importable);
+    assert!(
+        find_key(&preview.api_keys, "OPENCODE_API_KEY")
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("safeStorage")
+    );
+    assert!(!find_key(&preview.api_keys, "PATH").importable);
+    assert!(!find_key(&preview.api_keys, "123BAD").importable);
+    assert!(!find_key(&preview.api_keys, "JEV_API_KEY").importable);
+    assert_eq!(vault.status().unwrap().count, 0, "preview writes nothing");
+    assert_eq!(snapshot(root), before);
+
+    let run = agents
+        .electron_import_run_into_vault(
+            root.to_str().unwrap(),
+            None,
+            Some(VaultTarget::Vault(&vault)),
+        )
+        .expect("run seals api keys");
+    let run_wire = serde_json::to_string(&run).unwrap();
+    for secret in [
+        "fake-openai-key-111",
+        "fake-anthropic-key-222",
+        "fake-custom-token-333",
+        "fake-minimax-key-444",
+    ] {
+        assert!(!run_wire.contains(secret), "run leaked {secret}");
+    }
+    for name in [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "CUSTOM_TOKEN",
+        "MINIMAX_API_KEY",
+    ] {
+        assert_eq!(
+            find_key_outcome(&run.api_keys, name).result,
+            ApiKeyImportResult::Imported,
+            "{name}: {:?}",
+            run.api_keys
+        );
+    }
+    for name in ["OPENCODE_API_KEY", "PATH", "123BAD", "JEV_API_KEY"] {
+        assert_eq!(
+            find_key_outcome(&run.api_keys, name).result,
+            ApiKeyImportResult::Skipped,
+            "{name}: {:?}",
+            run.api_keys
+        );
+    }
+
+    let env = vault
+        .environment_for("any-project")
+        .expect("vault env opens");
+    let get_env = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.expose());
+    assert_eq!(get_env("OPENAI_API_KEY"), Some("fake-openai-key-111"));
+    assert_eq!(get_env("ANTHROPIC_API_KEY"), Some("fake-anthropic-key-222"));
+    assert_eq!(get_env("CUSTOM_TOKEN"), Some("fake-custom-token-333"));
+    assert_eq!(get_env("MINIMAX_API_KEY"), Some("fake-minimax-key-444"));
+    assert_eq!(get_env("OPENCODE_API_KEY"), None);
+    assert_eq!(get_env("PATH"), None);
+
+    // Verify stored ciphertext in the store never holds plaintext and no file in profile contains plaintext.
+    let stored = agents
+        .store()
+        .find_secret("global", "OPENAI_API_KEY")
+        .unwrap()
+        .expect("secret row exists");
+    assert!(
+        !stored
+            .ciphertext
+            .windows(b"fake-openai-key-111".len())
+            .any(|w| w == b"fake-openai-key-111"),
+        "vault ciphertext must never contain plaintext"
+    );
+    for (_, bytes) in snapshot(profile.path()) {
+        assert!(
+            !bytes
+                .windows(b"fake-openai-key-111".len())
+                .any(|w| w == b"fake-openai-key-111"),
+            "profile files must never contain plaintext"
+        );
+    }
+}
+
+#[test]
+fn existing_vault_secrets_and_case_clashes_are_skipped_without_overwriting() {
+    let (agents, profile) = service();
+    let vault = file_vault(&agents, profile.path());
+    vault
+        .set(
+            &Scope::Global,
+            "OPENAI_API_KEY",
+            &SecretValue::new("keep-existing-openai".to_owned()).unwrap(),
+            false,
+        )
+        .unwrap();
+    vault
+        .set(
+            &Scope::Project("p1".to_owned()),
+            "ProjectKey",
+            &SecretValue::new("project-val".to_owned()).unwrap(),
+            false,
+        )
+        .unwrap();
+
+    let electron = tempfile::tempdir().unwrap();
+    let root = electron.path();
+    write(
+        &root.join("orca-data.json"),
+        &json!({
+            "settings": {
+                "openaiApiKey": "new-should-skip",
+                "anthropicApiKey": "fresh-anthropic",
+                "apiKeys": {
+                    "projectkey": "clash-should-skip"
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    let run = agents
+        .electron_import_run_into_vault(
+            root.to_str().unwrap(),
+            None,
+            Some(VaultTarget::Vault(&vault)),
+        )
+        .unwrap();
+    assert_eq!(
+        find_key_outcome(&run.api_keys, "OPENAI_API_KEY").result,
+        ApiKeyImportResult::Skipped
+    );
+    assert_eq!(
+        find_key_outcome(&run.api_keys, "projectkey").result,
+        ApiKeyImportResult::Skipped
+    );
+    assert_eq!(
+        find_key_outcome(&run.api_keys, "ANTHROPIC_API_KEY").result,
+        ApiKeyImportResult::Imported
+    );
+
+    let env = vault.environment_for("any-project").unwrap();
+    let get_env = |name: &str| env.iter().find(|(k, _)| k == name).map(|(_, v)| v.expose());
+    assert_eq!(get_env("OPENAI_API_KEY"), Some("keep-existing-openai"));
+    assert_eq!(get_env("ANTHROPIC_API_KEY"), Some("fresh-anthropic"));
+}
+
+#[test]
+fn locked_vault_and_withheld_target_handle_api_keys_cleanly() {
+    let (agents, profile) = service();
+    let vault = file_vault(&agents, profile.path());
+    vault
+        .set(
+            &Scope::Global,
+            "EXISTING_KEY",
+            &SecretValue::new("existing".to_owned()).unwrap(),
+            false,
+        )
+        .unwrap();
+
+    let electron = tempfile::tempdir().unwrap();
+    let root = electron.path();
+    write(
+        &root.join("orca-data.json"),
+        &json!({
+            "settings": {
+                "geminiApiKey": "fake-gemini-secret-555"
+            }
+        })
+        .to_string(),
+    );
+
+    // Withheld target skips importable keys cleanly and writes nothing.
+    let withheld = agents
+        .electron_import_run_into_vault(
+            root.to_str().unwrap(),
+            None,
+            Some(VaultTarget::Withheld("requires host-admin permission")),
+        )
+        .unwrap();
+    let outcome = find_key_outcome(&withheld.api_keys, "GEMINI_API_KEY");
+    assert_eq!(outcome.result, ApiKeyImportResult::Skipped);
+    assert_eq!(
+        outcome.reason.as_deref(),
+        Some("requires host-admin permission")
+    );
+
+    // Lock the vault by deleting its key file; import fails cleanly without leaking the secret value.
+    fs::remove_file(profile.path().join("vault/key")).unwrap();
+    let locked_vault = file_vault(&agents, profile.path());
+    let failed = agents
+        .electron_import_run_into_vault(
+            root.to_str().unwrap(),
+            None,
+            Some(VaultTarget::Vault(&locked_vault)),
+        )
+        .unwrap();
+    let outcome = find_key_outcome(&failed.api_keys, "GEMINI_API_KEY");
+    assert_eq!(outcome.result, ApiKeyImportResult::Failed);
+    assert!(
+        !serde_json::to_string(&failed)
+            .unwrap()
+            .contains("fake-gemini-secret-555")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_linked_orca_folder_outside_the_user_data_folder_is_ignored() {
+    let (agents, profile) = service();
+    let vault = file_vault(&agents, profile.path());
+    let electron = tempfile::tempdir().unwrap();
+    let root = electron.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    write(
+        &elsewhere.path().join("minimax-api-key.enc"),
+        "minimax:plaintext:must-never-be-read",
+    );
+    write(
+        &root.join("orca-data.json"),
+        &json!({ "settings": {} }).to_string(),
+    );
+    junction::create(elsewhere.path(), root.join(".orca")).unwrap();
+
+    let run = agents
+        .electron_import_run_into_vault(
+            root.to_str().unwrap(),
+            None,
+            Some(VaultTarget::Vault(&vault)),
+        )
+        .unwrap();
+    assert!(run.api_keys.is_empty(), "{:?}", run.api_keys);
+    assert_eq!(vault.status().unwrap().count, 0);
 }
