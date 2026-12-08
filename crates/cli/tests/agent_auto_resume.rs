@@ -67,6 +67,7 @@ fn start_service(sandbox: &Sandbox, env: &[(&str, &str)]) -> ChildGuard {
     let mut command = massorca_in(sandbox.home());
     command
         .args(["--profile", "default", "service", "run"])
+        .env("MASSORCA_TERMINAL_HOST", "embedded")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -284,6 +285,7 @@ fn start_listening_service(
     let mut command = massorca_in(sandbox.home());
     command
         .args(["--profile", profile, "service", "run", "--listen", listen])
+        .env("MASSORCA_TERMINAL_HOST", "embedded")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
