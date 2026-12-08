@@ -784,6 +784,8 @@ impl Shell {
                                 composer.update(cx, |composer, cx| composer.set_draft("", cx));
                                 if workspace == HOME_START {
                                     shell.start_from_home(prompt, composer.clone(), cx);
+                                } else if workspace == super::tasks::TASKS_START {
+                                    shell.start_from_tasks(prompt, composer.clone(), cx);
                                 } else {
                                     shell.start_session(&workspace, prompt, composer.clone(), cx);
                                 }
@@ -962,12 +964,13 @@ impl Shell {
             .start_pending
             .as_ref()
             .filter(|pending| pending.workspace == workspace_id);
-        let no_project = workspace_id == HOME_START
+        let no_project = (workspace_id == HOME_START
             && home_choice(
                 &self.store.read(cx).state().projects,
                 self.home_project.as_ref(),
             )
-            .is_none();
+            .is_none())
+            || (workspace_id == super::tasks::TASKS_START && !self.tasks_workspace_ready(cx));
         let reason = send_reason(connected, !choices.is_empty(), kind_chosen, starting)
             .or_else(|| no_project.then(|| ADD_A_PROJECT.to_owned()))
             .map(SharedString::from);
