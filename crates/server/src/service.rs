@@ -619,6 +619,8 @@ impl Service {
             started_at_ms,
             activity: Activity::default(),
             first_prompt_titles: Default::default(),
+            browser_tabs: Default::default(),
+            file_tabs: Default::default(),
             usage: Arc::default(),
         });
         let _ = first_prompt_state.set(Arc::downgrade(&state));

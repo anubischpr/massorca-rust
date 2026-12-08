@@ -7,6 +7,7 @@ mod agent_routing;
 pub(crate) mod agent_settings;
 mod agents;
 mod automations;
+pub(crate) mod browser;
 mod calendar;
 mod command_schema;
 mod config;
@@ -18,7 +19,7 @@ mod extension_points;
 pub(crate) mod extension_process;
 pub(crate) mod extension_runtime;
 mod extensions;
-mod files;
+pub(crate) mod files;
 pub(crate) mod first_prompt_rename;
 mod forwards;
 mod git;
@@ -133,6 +134,7 @@ const FEATURES: &[(Register, Descriptors)] = &[
         hosted_review::commands::descriptors,
     ),
     (files::register, files::commands::descriptors),
+    (browser::register, browser::commands::descriptors),
     (secrets::register, secrets::commands::descriptors),
     (teams::register, teams::commands::descriptors),
     (task_dispatch::register, task_dispatch::descriptors),

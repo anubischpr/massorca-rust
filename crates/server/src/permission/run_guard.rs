@@ -99,6 +99,10 @@ const SCOPED: &[&str] = &[
     "git.unstage",
     // Hosted reviews (pull or merge requests), by `workspace`.
     "hosted_review.create",
+    // Browser and file/diff tabs, by `workspace`.
+    "browser.open",
+    "file.diff",
+    "file.open",
     // Orchestration bindings, by `terminal`.
     "orchestration.run_use",
     // Projects, by `project`.
@@ -154,6 +158,7 @@ const READS: &[&str] = &[
     "automation.list",
     "automation.runs",
     "automation.show",
+    "browser.list",
     "calendar.occurrences",
     "commands.describe",
     "config.get",
@@ -173,6 +178,7 @@ const READS: &[&str] = &[
     "file.read",
     "file.read_recorded",
     "file.search",
+    "file.tabs",
     "git.branches",
     "git.diff",
     "git.diff_file",
@@ -267,6 +273,14 @@ const HANDLER: &[(&str, &str)] = &[
     (
         "automation.update",
         "the handler checks the automation's old and new project",
+    ),
+    (
+        "browser.close",
+        "the handler checks the tab's workspace scope",
+    ),
+    (
+        "browser.switch",
+        "the handler checks the tab's workspace scope",
     ),
     (
         "orchestration.run_create",
