@@ -198,7 +198,7 @@ fn a_stored_request_settles_into_a_row_whose_open_vault_link_opens_the_vault(
 }
 
 #[gpui::test]
-fn a_team_request_offers_decline_but_no_add_here(cx: &mut TestAppContext) {
+fn a_team_request_opens_add_with_team_scope_and_offers_decline(cx: &mut TestAppContext) {
     let team = SecretRequest {
         scope: "team:t1".to_owned(),
         ..request("r1", Some("s1"), "pending")
@@ -207,10 +207,15 @@ fn a_team_request_offers_decline_but_no_add_here(cx: &mut TestAppContext) {
 
     click(cx, "button:secret-r1-add");
 
+    assert_eq!(dialog_request(&rig, cx).as_deref(), Some("r1"));
     assert_eq!(
-        dialog_request(&rig, cx),
-        None,
-        "a team's secret is not stored here"
+        rig.shell
+            .read_with(cx, |shell, _| shell
+                .vault_dialog
+                .as_ref()
+                .map(|d| d.form.scope.clone()))
+            .as_deref(),
+        Some("team:t1")
     );
     assert!(cx.debug_bounds("button:secret-r1-decline").is_some());
 }

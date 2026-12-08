@@ -3,7 +3,7 @@
 
 use super::Shell;
 use super::change;
-use super::project_mark::decoded_image;
+use super::project_mark::project_mark;
 use super::rail::agent_kind;
 use super::session_tooltip::row_tooltip_lines;
 use super::tooltip::tooltip;
@@ -21,7 +21,7 @@ use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::button::ButtonSize;
 use massorca_ui::components::icon_button::IconButton;
 use massorca_ui::components::list_row::TREE_INDENT;
-use massorca_ui::components::project_mark::{emoji_mark, image_mark, lucide_icon};
+use massorca_ui::components::project_mark::lucide_icon;
 use massorca_ui::components::sidebar_row::{HostConnection, SidebarRow};
 use massorca_ui::style::Surface;
 use massorca_ui::tokens::{DURATION_TOOLTIP_DELAY, SPACE_1, SPACE_2};
@@ -61,11 +61,8 @@ fn project_row(id: SharedString, name: &str, icon: &ProjectGlyph) -> SidebarRow 
         ProjectGlyph::Lucide(icon_name) => {
             SidebarRow::project(id, lucide_icon(icon_name).unwrap_or(IconName::Folder), name)
         }
-        ProjectGlyph::Emoji(emoji) => {
-            SidebarRow::project_element(id, emoji_mark(emoji.clone().into()), name)
-        }
-        ProjectGlyph::Image(image) => {
-            SidebarRow::project_element(id, image_mark(decoded_image(image)), name)
+        ProjectGlyph::Emoji(_) | ProjectGlyph::Image(_) => {
+            SidebarRow::project_element(id, project_mark(icon), name)
         }
     }
 }

@@ -636,3 +636,27 @@ fn review_status_stale_indicator_and_browser_link_render_on_session_and_placehol
     assert_eq!(workspace, "w1");
     assert!(active);
 }
+
+#[gpui::test]
+fn project_row_renders_custom_project_mark(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let mut custom = crate::service::fixtures::project("p1", "alpha");
+    custom.icon = Some(massorca_protocol::methods::projects::ProjectIcon::Emoji {
+        emoji: "🚀".to_owned(),
+    });
+    rig.updates
+        .send(StoreUpdate::Resync {
+            projects: vec![custom],
+            workspaces: vec![workspace("w1", "p1", "fix-login", 1)],
+        })
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("sidebar-project-p1").is_some());
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(
+            shell.model.snapshot().projects[0].icon,
+            crate::model::project_icon::ProjectGlyph::Emoji("🚀".to_owned())
+        );
+    });
+}

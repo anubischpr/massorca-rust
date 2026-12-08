@@ -23,6 +23,7 @@ use crate::model::secret_vault::{
 use crate::model::settings_sections::SettingsSection;
 use crate::service::Refusal;
 use crate::shell::Shell;
+use crate::shell::project_mark::project_mark_small;
 
 /// The page: the header, the toolbar, the status line, then the cards of the scopes the filter keeps.
 pub(super) fn vault_page(frame: &SettingsFrame<'_>, cx: &mut App) -> Vec<AnyElement> {
@@ -89,6 +90,11 @@ fn request_card(row: &RequestRow, frame: &SettingsFrame<'_>, theme: &Theme) -> A
     let connected = frame.connection.is_connected();
     let shell = frame.shell.clone();
     let id = row.id.clone();
+    let can_store = row.can_store
+        || row
+            .scope
+            .strip_prefix("team:")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
     let mut answers = div()
         .flex()
         .flex_wrap()
@@ -97,7 +103,7 @@ fn request_card(row: &RequestRow, frame: &SettingsFrame<'_>, theme: &Theme) -> A
         .child(
             Button::new(format!("secret-request-store-{}", row.id), "Store a value")
                 .variant(ButtonVariant::Primary)
-                .disabled(!connected || !row.can_store)
+                .disabled(!connected || !can_store)
                 .on_click({
                     let (shell, id) = (shell.clone(), id.clone());
                     move |_, cx| {
@@ -292,17 +298,26 @@ fn notice_line(frame: &SettingsFrame<'_>, theme: &Theme) -> Option<AnyElement> {
 /// One scope's card: its icon and title with the count, then each name in it.
 fn scope_card(group: &ScopeGroup, frame: &SettingsFrame<'_>, theme: &Theme) -> AnyElement {
     let p = &theme.palette;
+    let mark = match &group.project_icon {
+        Some(glyph) => {
+            let scope = group.scope.clone();
+            div()
+                .debug_selector(move || format!("settings-vault-project-mark-{scope}"))
+                .child(project_mark_small(glyph, p.text.secondary))
+                .into_any_element()
+        }
+        None => Icon::new(scope_icon(&group.scope))
+            .size(IconSize::Small)
+            .color(p.text.secondary)
+            .into_any_element(),
+    };
     let header = div()
         .flex()
         .items_center()
         .gap(px(SPACE_2))
         .px(px(SPACE_3))
         .py(px(SPACE_2))
-        .child(
-            Icon::new(scope_icon(&group.scope))
-                .size(IconSize::Small)
-                .color(p.text.secondary),
-        )
+        .child(mark)
         .child(
             div()
                 .text_style(TYPE_BODY_STRONG)

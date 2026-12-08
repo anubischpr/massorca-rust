@@ -49,7 +49,7 @@ pub fn session_secret_rows(
                 reason: non_empty(&request.reason),
                 scope: scope_text(request, entries, projects).into(),
                 state,
-                storable: storable.contains(&request.scope),
+                storable: is_storable_scope(&request.scope, &storable),
                 host: host.into(),
                 focus: None,
             };
@@ -64,6 +64,14 @@ pub fn session_secret_rows(
         .collect();
     cards.sort_by_key(|card| card.at_ms);
     cards
+}
+
+/// Whether the desktop secret dialog can store a value for `scope` (projects, global, and valid `team:<id>`).
+fn is_storable_scope(scope: &str, storable: &[String]) -> bool {
+    storable.iter().any(|item| item == scope)
+        || scope
+            .strip_prefix("team:")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
 /// The state a request's card shows. A pending request whose Add dialog is open is entering, and one with a refusal
@@ -315,13 +323,17 @@ mod tests {
     }
 
     #[test]
-    fn cards_come_oldest_first_and_a_team_scope_cannot_be_stored_here() {
+    fn cards_come_oldest_first_and_a_team_scope_can_be_stored_here() {
         let team = SecretRequest {
             scope: "team:t1".to_owned(),
             ..request("r2", Some("s1"), "pending", 5)
         };
+        let bad_team = SecretRequest {
+            scope: "team:".to_owned(),
+            ..request("r3", Some("s1"), "pending", 30)
+        };
         let secrets = secrets(
-            vec![request("r1", Some("s1"), "pending", 20), team],
+            vec![request("r1", Some("s1"), "pending", 20), team, bad_team],
             Vec::new(),
         );
 
@@ -337,9 +349,10 @@ mod tests {
 
         assert_eq!(
             cards.iter().map(|card| card.at_ms).collect::<Vec<_>>(),
-            [5, 20]
+            [5, 20, 30]
         );
-        assert!(!secret_of(&cards[0]).storable);
+        assert!(secret_of(&cards[0]).storable);
         assert!(secret_of(&cards[1]).storable);
+        assert!(!secret_of(&cards[2]).storable);
     }
 }
