@@ -126,6 +126,7 @@ async fn routines_and_automations_share_one_window_and_the_kind_filter_separates
             effort: None,
             lead: false,
             skills: Vec::new(),
+            character: None,
         })
         .await
         .expect("team.bot_add");

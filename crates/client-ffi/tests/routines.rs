@@ -38,6 +38,7 @@ fn seed(test: &Runtime, home: &Path) -> (String, String, String) {
                 effort: None,
                 lead: true,
                 skills: Vec::new(),
+                character: None,
             })
             .await
             .expect("a bot");

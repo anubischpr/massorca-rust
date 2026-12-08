@@ -416,3 +416,43 @@ fn a_workspace_from_before_the_parent_step_has_no_parent() {
     assert_eq!(store.workspace_parent("w2").unwrap(), None);
     assert!(store.get_workspace("w2").unwrap().is_some());
 }
+
+#[test]
+fn bot_character_migration_backfills_deterministically_and_maps_star_to_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store_path(&dir);
+    {
+        let connection = Connection::open(&path).unwrap();
+        for step in MIGRATIONS.iter() {
+            connection.execute_batch(step.sql).unwrap();
+        }
+        connection
+            .execute_batch(&format!(
+                "PRAGMA user_version = {};
+                 INSERT INTO teams (id, name, purpose, character, access, workspaces, created_at)
+                 VALUES ('t1', 'Alpha', '', 'star', 'full', 0, 1);
+                 INSERT INTO bots (id, team_id, name, job, kind, model, effort, lead, created_at)
+                 VALUES ('b1', 't1', 'Mara', 'Lead', 'claude', NULL, NULL, 1, 10),
+                        ('b2', 't1', 'Bruno', 'API', 'codex', NULL, NULL, 0, 20),
+                        ('b3', 't1', 'Iris', 'Copy', 'claude', NULL, NULL, 0, 30);",
+                latest()
+            ))
+            .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+
+    assert_eq!(store.get_team("t1").unwrap().unwrap().character, "blob");
+    assert_eq!(
+        store.bot_character("b1").unwrap().as_deref(),
+        Some("square")
+    );
+    assert_eq!(
+        store.bot_character("b2").unwrap().as_deref(),
+        Some("circle")
+    );
+    assert_eq!(
+        store.bot_character("b3").unwrap().as_deref(),
+        Some("triangle")
+    );
+}

@@ -134,26 +134,27 @@ impl From<AccessArg> for TeamAccess {
     }
 }
 
-/// The shapes a team can take.
+/// The shapes a team or bot can take.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CharacterArg {
-    Triangle,
     Square,
     Circle,
-    Diamond,
+    Triangle,
     Hexagon,
-    Star,
+    Diamond,
+    #[value(alias = "star")]
+    Blob,
 }
 
 impl From<CharacterArg> for TeamCharacter {
     fn from(shape: CharacterArg) -> Self {
         match shape {
-            CharacterArg::Triangle => Self::Triangle,
             CharacterArg::Square => Self::Square,
             CharacterArg::Circle => Self::Circle,
-            CharacterArg::Diamond => Self::Diamond,
+            CharacterArg::Triangle => Self::Triangle,
             CharacterArg::Hexagon => Self::Hexagon,
-            CharacterArg::Star => Self::Star,
+            CharacterArg::Diamond => Self::Diamond,
+            CharacterArg::Blob => Self::Blob,
         }
     }
 }
@@ -199,6 +200,9 @@ pub struct BotAddArgs {
     /// The bot's skills, by name, separated by commas (at most 50).
     #[arg(long, value_name = "SKILLS")]
     pub skills: Option<String>,
+    /// The bot's character shape.
+    #[arg(long, value_enum, value_name = "SHAPE")]
+    pub character: Option<CharacterArg>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -413,6 +417,9 @@ pub struct BotUpdateArgs {
     /// Replaces the bot's skills with these names, separated by commas. An empty value clears them.
     #[arg(long, value_name = "SKILLS")]
     pub skills: Option<String>,
+    /// New character shape of the bot.
+    #[arg(long, value_enum, value_name = "SHAPE")]
+    pub character: Option<CharacterArg>,
 }
 
 #[derive(Debug, Args)]
@@ -608,6 +615,7 @@ async fn run_bot(client: &Client, command: BotCommand, output: Output) -> Result
                     effort: None,
                     lead: args.lead,
                     skills: args.skills.as_deref().map(skill_names).unwrap_or_default(),
+                    character: args.character.map(TeamCharacter::from),
                 })
                 .await?;
             output.success(&bot, &[text::bot_line(&bot, "added")]);
@@ -624,6 +632,7 @@ async fn run_bot(client: &Client, command: BotCommand, output: Output) -> Result
                     effort: args.effort,
                     lead: args.lead,
                     skills: args.skills.as_deref().map(skill_names),
+                    character: args.character.map(TeamCharacter::from),
                 })
                 .await?;
             output.success(&bot, &[text::bot_line(&bot, "updated")]);

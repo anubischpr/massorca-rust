@@ -88,6 +88,7 @@ fn a_run_edits_bots_and_projects_only_of_a_team_in_its_scope() {
                 effort: None,
                 lead: None,
                 skills: None,
+                character: None,
             },
         )
     };
@@ -251,6 +252,7 @@ fn a_run_adds_and_removes_bots_only_of_a_team_in_its_scope() {
                 effort: None,
                 lead: true,
                 skills: Vec::new(),
+                character: None,
             },
         )
     };
@@ -297,6 +299,7 @@ fn bot_change(team: &str, bot: &str) -> BotUpdateParams {
         effort: None,
         lead: None,
         skills: None,
+        character: None,
     }
 }
 
@@ -464,7 +467,7 @@ fn a_run_creates_no_team_and_renames_only_a_team_in_its_scope() {
     };
     assert!(super::team::update_team(&store, &in_folder_b, rename_b).is_ok());
     let shape = TeamUpdateParams {
-        character: Some(massorca_protocol::methods::teams::TeamCharacter::Star),
+        character: Some(massorca_protocol::methods::teams::TeamCharacter::Blob),
         ..team_change("a")
     };
     assert!(super::team::update_team(&store, &in_folder_b, shape).is_ok());

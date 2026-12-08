@@ -60,6 +60,7 @@ fn bot_params(team: &str, name: &str, lead: bool) -> BotAddParams {
         effort: None,
         lead,
         skills: Vec::new(),
+        character: None,
     }
 }
 
@@ -253,6 +254,7 @@ async fn bots_are_added_updated_and_removed_and_their_names_are_unique_within_a_
                 effort: Some("high".to_owned()),
                 lead: None,
                 skills: None,
+                character: None,
             },
         )
         .await
@@ -274,6 +276,7 @@ async fn bots_are_added_updated_and_removed_and_their_names_are_unique_within_a_
                 effort: None,
                 lead: None,
                 skills: None,
+                character: None,
             },
         )
         .await
@@ -298,6 +301,7 @@ async fn bots_are_added_updated_and_removed_and_their_names_are_unique_within_a_
                 effort: None,
                 lead: None,
                 skills: None,
+                character: None,
             },
         )
         .await
@@ -370,6 +374,7 @@ async fn a_team_has_one_lead_and_the_lead_moves_only_by_clearing_it_first() {
                 effort: None,
                 lead: Some(true),
                 skills: None,
+                character: None,
             },
         )
         .await
@@ -389,6 +394,7 @@ async fn a_team_has_one_lead_and_the_lead_moves_only_by_clearing_it_first() {
                 effort: None,
                 lead: Some(false),
                 skills: None,
+                character: None,
             },
         )
         .await
@@ -406,6 +412,7 @@ async fn a_team_has_one_lead_and_the_lead_moves_only_by_clearing_it_first() {
                 effort: None,
                 lead: Some(true),
                 skills: None,
+                character: None,
             },
         )
         .await
@@ -537,6 +544,7 @@ async fn unknown_teams_bots_and_projects_are_refused_with_typed_codes() {
                 effort: None,
                 lead: None,
                 skills: None,
+                character: None,
             },
         )
         .await
@@ -1256,6 +1264,7 @@ fn skills_update(skills: Option<Vec<String>>) -> BotUpdateParams {
         effort: None,
         lead: None,
         skills,
+        character: None,
     }
 }
 
@@ -1435,5 +1444,76 @@ async fn a_team_with_workspaces_off_cannot_connect_a_project_to_code_but_may_unl
         .await
         .expect("clearing a link stays open");
     assert_eq!(unlinked.source_project, None);
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn bots_receive_deterministic_default_characters_and_update_cleanly() {
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+
+    let team: Team = client
+        .call(
+            teams::CREATE,
+            &TeamCreateParams {
+                character: Some(TeamCharacter::Blob),
+                ..create_params("alpha")
+            },
+        )
+        .await
+        .expect("team.create with blob");
+    assert_eq!(team.character, TeamCharacter::Blob);
+
+    let first: Bot = client
+        .call(teams::BOT_ADD, &bot_params("alpha", "mara", true))
+        .await
+        .expect("first bot");
+    let second: Bot = client
+        .call(teams::BOT_ADD, &bot_params("alpha", "bruno", false))
+        .await
+        .expect("second bot");
+    let third: Bot = client
+        .call(
+            teams::BOT_ADD,
+            &BotAddParams {
+                character: Some(TeamCharacter::Diamond),
+                ..bot_params("alpha", "iris", false)
+            },
+        )
+        .await
+        .expect("third bot with explicit character");
+
+    assert_eq!(first.character, TeamCharacter::Square);
+    assert_eq!(second.character, TeamCharacter::Circle);
+    assert_eq!(third.character, TeamCharacter::Diamond);
+
+    let updated: Bot = client
+        .call(
+            teams::BOT_UPDATE,
+            &BotUpdateParams {
+                team: "alpha".to_owned(),
+                bot: "mara".to_owned(),
+                name: None,
+                job: None,
+                kind: None,
+                model: None,
+                effort: None,
+                lead: None,
+                skills: None,
+                character: Some(TeamCharacter::Hexagon),
+            },
+        )
+        .await
+        .expect("bot character update");
+    assert_eq!(updated.character, TeamCharacter::Hexagon);
+
+    let listed: BotList = client
+        .call(teams::BOT_LIST, &alpha_team())
+        .await
+        .expect("team.bot_list");
+    assert_eq!(listed.bots[0].character, TeamCharacter::Hexagon);
+    assert_eq!(listed.bots[1].character, TeamCharacter::Circle);
+    assert_eq!(listed.bots[2].character, TeamCharacter::Diamond);
     stop(running).await;
 }

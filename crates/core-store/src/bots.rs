@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use rusqlite::{Connection, Row, params};
 
 use crate::error::StoreError;
@@ -97,11 +99,50 @@ impl Store {
             .execute("DELETE FROM bots WHERE id = ?1", [id])?;
         Ok(removed > 0)
     }
+
+    /// Reads one bot's character name.
+    pub fn bot_character(&self, bot_id: &str) -> Result<Option<String>, StoreError> {
+        self.query_optional(
+            "SELECT character FROM bots WHERE id = ?1",
+            [bot_id],
+            |row| row.get("character"),
+        )
+    }
+
+    /// Reads the character name of every bot in `team_id`, keyed by bot id.
+    pub fn team_bot_characters(
+        &self,
+        team_id: &str,
+    ) -> Result<HashMap<String, String>, StoreError> {
+        let rows: Vec<(String, String)> = self.query_all(
+            "SELECT id, character FROM bots WHERE team_id = ?1",
+            [team_id],
+            |row| Ok((row.get("id")?, row.get("character")?)),
+        )?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Updates one bot's character name. Returns whether a row changed.
+    pub fn set_bot_character(&self, bot_id: &str, character: &str) -> Result<bool, StoreError> {
+        let changed = self.lock().execute(
+            "UPDATE bots SET character = ?2 WHERE id = ?1",
+            params![bot_id, character],
+        )?;
+        Ok(changed > 0)
+    }
 }
 
 pub(crate) fn insert_bot_row(connection: &Connection, row: &BotRow) -> Result<(), StoreError> {
+    insert_bot_row_with_character(connection, row, "triangle")
+}
+
+pub(crate) fn insert_bot_row_with_character(
+    connection: &Connection,
+    row: &BotRow,
+    character: &str,
+) -> Result<(), StoreError> {
     connection.execute(
-        "INSERT INTO bots (id, team_id, name, job, kind, model, effort, lead, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO bots (id, team_id, name, job, kind, model, effort, lead, created_at, character) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             row.id,
             row.team_id,
@@ -111,7 +152,8 @@ pub(crate) fn insert_bot_row(connection: &Connection, row: &BotRow) -> Result<()
             row.model,
             row.effort,
             row.lead,
-            row.created_at
+            row.created_at,
+            character
         ],
     )?;
     Ok(())

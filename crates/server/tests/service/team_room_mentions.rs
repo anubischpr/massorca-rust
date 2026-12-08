@@ -29,6 +29,7 @@ async fn bot(client: &Client, team: &str, name: &str, lead: bool) -> String {
             effort: None,
             lead,
             skills: Vec::new(),
+            character: None,
         })
         .await
         .expect("team.bot_add")

@@ -55,6 +55,7 @@ async fn team_with(client: &massorca_client::Client, team: &str, bots: &[(&str, 
                 effort: None,
                 lead,
                 skills: Vec::new(),
+                character: None,
             })
             .await
             .expect("team.bot_add");

@@ -70,7 +70,7 @@ pub fn bot_line(bot: &Bot, verb: &str) -> String {
     )
 }
 
-/// One bot per line: name, agent kind, lead, job, id, and its skills joined by commas or `-`.
+/// One bot per line: name, agent kind, lead, job, id, character, and its skills joined by commas or `-`.
 pub fn bot_table(bots: &[Bot]) -> Vec<String> {
     bots.iter()
         .map(|bot| {
@@ -81,8 +81,12 @@ pub fn bot_table(bots: &[Bot]) -> Vec<String> {
                 bot.skills.join(",")
             };
             format!(
-                "{}	{}	{lead}	{}	{}	{skills}",
-                bot.name, bot.kind, bot.job, bot.id
+                "{}	{}	{lead}	{}	{}	{}	{skills}",
+                bot.name,
+                bot.kind,
+                bot.job,
+                bot.id,
+                character_word(bot.character)
             )
         })
         .collect()
@@ -191,12 +195,12 @@ fn source_word(source: MemorySource) -> &'static str {
 
 fn character_word(character: TeamCharacter) -> &'static str {
     match character {
-        TeamCharacter::Triangle => "triangle",
         TeamCharacter::Square => "square",
         TeamCharacter::Circle => "circle",
-        TeamCharacter::Diamond => "diamond",
+        TeamCharacter::Triangle => "triangle",
         TeamCharacter::Hexagon => "hexagon",
-        TeamCharacter::Star => "star",
+        TeamCharacter::Diamond => "diamond",
+        TeamCharacter::Blob => "blob",
         TeamCharacter::Unknown => "unknown",
     }
 }
