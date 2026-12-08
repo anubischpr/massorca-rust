@@ -27,10 +27,12 @@ impl Agents {
         let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
         let mut ids = Vec::new();
         for row in self.store().list_agent_sessions(None)?.into_iter().rev() {
-            let stopped = row
-                .exit
-                .as_ref()
-                .is_some_and(|exit| exit.reason == RunExitReason::ServiceStopped);
+            let stopped = row.exit.as_ref().is_some_and(|exit| {
+                matches!(
+                    exit.reason,
+                    RunExitReason::ServiceStopped | RunExitReason::HostLost
+                )
+            });
             if !stopped || row.released_at.is_some() {
                 continue;
             }
@@ -84,7 +86,7 @@ mod tests {
         ProjectKind, ProjectRow, Store, WorkspaceKind, WorkspaceRow, WorkspaceState, new_id, now_ms,
     };
     use massorca_core_terminal::shell::EnvSnapshot;
-    use massorca_core_terminal::{ManagerConfig, TerminalManager};
+    use massorca_core_terminal::{ManagerConfig, TerminalBackend, TerminalManager};
     use massorca_core_workspace::Workspaces;
     use massorca_protocol::codes;
     use massorca_protocol::methods::agents::{AgentDelegateParams, AgentStartParams};
@@ -204,7 +206,7 @@ mod tests {
         let terminals = TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test"));
         let agents = Agents::new(AgentsConfig {
             store: store.clone(),
-            terminals: terminals.clone(),
+            terminals: TerminalBackend::Embedded(terminals.clone()),
             workspaces: Arc::new(Workspaces::new(
                 store,
                 Git::with_binary("git"),
@@ -333,6 +335,63 @@ mod tests {
             shown.notes
         );
 
+        terminals.shutdown();
+    }
+
+    #[test]
+    fn host_lost_session_falls_back_to_auto_resume_preserving_starts_as_admin_rule() {
+        let vault: VaultState = Arc::new(Mutex::new(Ok(vec![(
+            "DEMO_TOKEN".to_owned(),
+            "placeholder-secret-2".to_owned(),
+        )])));
+        let calls = Arc::new(Mutex::new(0_usize));
+        let (agents, terminals, workspace, log_path, _profile) = setup(vault, calls);
+        let start_params: AgentStartParams = serde_json::from_value(json!({
+            "workspace": workspace,
+            "kind": "fake",
+            "read_only": true
+        }))
+        .unwrap();
+
+        let admin = agents
+            .start(start_params.clone(), SecretGrant::Provide)
+            .unwrap();
+        let non_admin = agents
+            .start(start_params, SecretGrant::Withhold("standard device"))
+            .unwrap();
+        let admin_ref = admin.agent_ref.clone().expect("admin ref");
+        let non_admin_ref = non_admin.agent_ref.clone().expect("non_admin ref");
+        wait_for_log_line(
+            &log_path,
+            &format!("--session-id {admin_ref} DEMO_TOKEN=set"),
+        );
+        wait_for_log_line(
+            &log_path,
+            &format!("--session-id {non_admin_ref} DEMO_TOKEN=unset"),
+        );
+
+        // Simulate terminal-host loss during restart (`reattached = Some(&[])`).
+        terminals.shutdown();
+        assert_eq!(agents.reconcile_on_startup(Some(&[])).unwrap(), 2);
+        assert_eq!(
+            agents
+                .show(&admin.id)
+                .unwrap()
+                .execution
+                .exit
+                .unwrap()
+                .reason,
+            massorca_protocol::methods::terminals::ExitReason::HostLost
+        );
+        assert_eq!(agents.sessions_to_resume_after_restart().unwrap().len(), 2);
+
+        agents.resume_after_restart(&admin.id).unwrap();
+        agents.resume_after_restart(&non_admin.id).unwrap();
+        wait_for_log_line(&log_path, &format!("--resume {admin_ref} DEMO_TOKEN=set"));
+        wait_for_log_line(
+            &log_path,
+            &format!("--resume {non_admin_ref} DEMO_TOKEN=unset"),
+        );
         terminals.shutdown();
     }
 }

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use massorca_core_store::{AgentAccountRow, new_id, now_ms};
 use massorca_core_terminal::pty::PtySize;
 use massorca_core_terminal::{
-    CreateSpec, ShellChoice, TerminalManager, TerminalState as CoreState,
+    CreateSpec, ShellChoice, TerminalBackend, TerminalState as CoreState,
 };
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{AccountState, AccountsAdded};
@@ -334,7 +334,7 @@ impl Agents {
 
 /// Waits until the terminal has exited, or can no longer be found (it was closed). With a `deadline`, gives up at it and
 /// returns `false` while the terminal still runs.
-fn wait_for_exit(terminals: &TerminalManager, terminal: &str, deadline: Option<Instant>) -> bool {
+fn wait_for_exit(terminals: &TerminalBackend, terminal: &str, deadline: Option<Instant>) -> bool {
     loop {
         match terminals.get(terminal) {
             Ok(info) if !matches!(info.state, CoreState::Exited) => {

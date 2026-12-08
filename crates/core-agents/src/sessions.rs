@@ -20,8 +20,8 @@ use massorca_core_store::{
 };
 use massorca_core_terminal::pty::PtySize;
 use massorca_core_terminal::{
-    CreateSpec, ExitReason as CoreExitReason, ExitRecord, ShellChoice, TerminalError,
-    TerminalManager, TerminalState as CoreState,
+    CreateSpec, ExitReason as CoreExitReason, ExitRecord, ShellChoice, TerminalBackend,
+    TerminalError, TerminalInventoryItem, TerminalState as CoreState,
 };
 use massorca_core_workspace::{DomainError, Workspaces};
 use massorca_protocol::methods::agents::{
@@ -177,9 +177,6 @@ impl std::fmt::Debug for PromptDelivered {
 /// Receives every prompt of the person once it is written. Called outside the status lock, so it must not block.
 pub type PromptListener = Box<dyn Fn(PromptDelivered) + Send + Sync>;
 
-/// Lists live terminal IDs in a workspace owned outside `AgentsConfig::terminals`.
-pub type WorkspaceTerminalLister = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
-
 /// Shortest id prefix a session selector may be.
 pub const MIN_SELECTOR_PREFIX: usize = 8;
 
@@ -309,7 +306,7 @@ impl From<LaunchError> for AgentError {
 #[derive(Debug, Clone)]
 pub struct AgentsConfig {
     pub store: Store,
-    pub terminals: TerminalManager,
+    pub terminals: TerminalBackend,
     pub workspaces: Arc<Workspaces>,
     /// The profile directory: kinds, credential homes and run files live under it.
     pub profile_dir: PathBuf,
@@ -400,8 +397,6 @@ struct Inner {
     check_retries: Mutex<crate::check_retry::CheckRetries>,
     /// Extension runtime bridge supplying active contributions, settings, and hook execution.
     extension_runtime: OnceLock<Arc<dyn ExtensionRuntime>>,
-    /// Extra live workspace terminal lister (e.g. `HostProxy` terminals outside `config.terminals`).
-    extra_workspace_terminals: OnceLock<WorkspaceTerminalLister>,
     /// Per-live-session metadata needed to dispatch extension lifecycle hooks without holding `status`.
     hook_meta: Mutex<HashMap<String, HookRunMeta>>,
 }
@@ -506,6 +501,15 @@ impl PromptRules {
             mention: decl.prompt.mention.clone(),
         }
     }
+
+    fn fallback() -> Self {
+        Self {
+            has_status: false,
+            paste: PasteMode::Plain,
+            submit: "\r".to_owned(),
+            mention: None,
+        }
+    }
 }
 
 /// A first prompt waiting for its run's first `idle` (0054). Its text is never logged, so it has no `Debug`; it is
@@ -587,7 +591,6 @@ impl Agents {
                 check_settings: Mutex::new(crate::check_retry::CheckSettings::default()),
                 check_retries: Mutex::new(crate::check_retry::CheckRetries::default()),
                 extension_runtime: OnceLock::new(),
-                extra_workspace_terminals: OnceLock::new(),
                 hook_meta: Mutex::new(HashMap::new()),
             }),
             caller: None,
@@ -613,12 +616,6 @@ impl Agents {
     /// Only the first call takes effect.
     pub fn set_extension_runtime(&self, runtime: Arc<dyn ExtensionRuntime>) {
         let _ = self.inner.extension_runtime.set(runtime);
-    }
-
-    /// Registers an additional callback returning live terminal ids for a workspace (for standalone
-    /// `terminal-host` proxies whose PTYs are outside `AgentsConfig::terminals`). Only the first call takes effect.
-    pub fn set_extra_workspace_terminals(&self, lister: WorkspaceTerminalLister) {
-        let _ = self.inner.extra_workspace_terminals.set(lister);
     }
 
     /// Enabled subagents contributed by installed extension packages.
@@ -653,8 +650,8 @@ impl Agents {
         }
     }
 
-    /// The terminal manager the runs and sign-ins are created in.
-    pub(crate) fn terminals(&self) -> &TerminalManager {
+    /// The terminal backend the runs and sign-ins are created in.
+    pub(crate) fn terminals(&self) -> &TerminalBackend {
         &self.inner.config.terminals
     }
 
@@ -1045,6 +1042,13 @@ impl Agents {
         // What the resume state reads later (decision 0160): the account this run uses, and no resume to classify.
         resume_state::record_probe(&run_dir, &decl, None)
             .and_then(|()| resume_state::record_run_account(&run_dir, access.account.as_deref()))
+            .and_then(|()| {
+                if chat {
+                    Ok(())
+                } else {
+                    write_hook_token(&run_dir, &token)
+                }
+            })
             .inspect_err(|_| remove_dir(&run_dir))?;
         self.inner.found_transcripts.clear();
         // The run is registered before its program starts, and the status lock is held until its row exists, so the
@@ -1107,6 +1111,9 @@ impl Agents {
             live.remove(&session_id);
             remove_dir(&run_dir);
         })?;
+        if let Started::Terminal(terminal_id) = &started {
+            write_starting_terminal(&run_dir, terminal_id);
+        }
         crash_point("agent-start-spawned");
 
         let row = AgentSessionRow {
@@ -1459,6 +1466,9 @@ impl Agents {
         // directory holds the earlier run's files, so it is kept on a failure here.
         resume_state::record_probe(&run_dir, &decl, Some(&agent_ref))?;
         resume_state::record_run_account(&run_dir, access.account.as_deref())?;
+        if adapter.is_none() {
+            write_hook_token(&run_dir, &token)?;
+        }
         self.inner.found_transcripts.clear();
         let ready_switch = mode.ready_switch.clone().map(|switch| {
             (
@@ -1512,6 +1522,9 @@ impl Agents {
             live.remove(&row.id);
             remove_dir(&run_dir);
         })?;
+        if let Started::Terminal(terminal_id) = &started {
+            write_starting_terminal(&run_dir, terminal_id);
+        }
         crash_point("agent-resume-spawned");
         let restarted = match &started {
             Started::Terminal(terminal_id) => self.store().restart_agent_session(
@@ -1670,7 +1683,7 @@ impl Agents {
     pub fn run_token_matches(&self, session: &str, token: &str) -> bool {
         lock(&self.inner.status)
             .get(session)
-            .is_some_and(|run| tokens_match(&run.token, token))
+            .is_some_and(|run| !run.token.is_empty() && tokens_match(&run.token, token))
     }
 
     /// Applies one hook report (0053). An unknown session, a run that has ended, or a wrong token is refused with
@@ -1688,7 +1701,9 @@ impl Agents {
         }
         let mut live = lock(&self.inner.status);
         let rules = match live.get(&params.session) {
-            Some(run) if tokens_match(&run.token, &params.token) => run.rules.clone(),
+            Some(run) if !run.token.is_empty() && tokens_match(&run.token, &params.token) => {
+                run.rules.clone()
+            }
             _ => {
                 return Err(AgentError::new(
                     codes::AGENT_HOOK_REFUSED,
@@ -2779,33 +2794,188 @@ impl Agents {
     }
 
     /// Marks every session whose run was live when the service last stopped as exited with reason `service_stopped`
-    /// (0051). Called once at service start, before any run exists. Returns how many sessions changed.
+    /// (0051). Called when no external terminal host exists (`Embedded` backend). Returns how many sessions changed.
     /// A run that was `working` or `waiting` then is `done` with outcome `interrupted` (0052).
     pub fn mark_stale_on_startup(&self) -> Result<u64, AgentError> {
+        self.reconcile_on_startup(None)
+    }
+
+    /// Reconciles sessions whose run was live when the previous service stopped:
+    /// - In `HostProxy` mode (`reattached` is `Some(inventory)`):
+    ///   - Terminal runs whose terminal is still live or unverifiable in `inventory` are reattached
+    ///     (restoring `LiveRun`, hook token, hook metadata, and started options without marking stale).
+    ///   - Terminal runs whose terminal is in `inventory` as `Exited` record that exit.
+    ///   - Terminal runs absent from `inventory` record `host_lost` for auto-resume fallback.
+    ///   - Chat runs (`terminal_id: None`) are marked `service_stopped`.
+    /// - In `Embedded` mode (`reattached` is `None`), all previously live runs are marked `service_stopped`.
+    ///
+    /// Returns how many sessions were marked exited/stale.
+    pub fn reconcile_on_startup(
+        &self,
+        reattached: Option<&[TerminalInventoryItem]>,
+    ) -> Result<u64, AgentError> {
         self.settle_interrupted_starts()?;
         let at = now_ms();
+        // A restart pauses every waiting queued prompt, and fails the one being sent (decision 0084, D5).
+        self.store().restart_queued_prompts(at)?;
         let catalog = Catalog::load(self.kind_packages(), self.profile_dir());
+        let inventory: HashMap<&str, &TerminalInventoryItem> = reattached
+            .unwrap_or_default()
+            .iter()
+            .map(|item| (item.info.id.as_str(), item))
+            .collect();
+        let mut stale = 0_u64;
         for mut row in self.store().list_agent_sessions(None)? {
             if row.exit.is_some() {
                 continue;
             }
-            // A run the previous service never saw end: its ref comes from its history, up to now, before its exit is
-            // recorded and before an automatic resume reads the session (decision 0054, amended).
-            if let Some(decl) = catalog.find(&row.kind).and_then(|entry| entry.valid()) {
-                self.learn_ref_from_history(&mut row, decl, at);
-            }
-            if let Some(activity) = status::on_exit(row.activity.as_ref(), at) {
-                self.store().set_agent_session_status(
-                    &row.id,
-                    Some(&activity),
-                    row.result.as_deref(),
-                    None,
-                )?;
+            match (reattached, row.terminal_id.clone()) {
+                (Some(_), Some(tid)) => match inventory.get(tid.as_str()).copied() {
+                    Some(item) if item.info.state != CoreState::Exited => {
+                        self.reattach_live_run(&row, &catalog)?;
+                    }
+                    Some(item) => {
+                        let exit = item.info.exit.as_ref().map_or_else(gone, run_exit_of);
+                        let mut live = lock(&self.inner.status);
+                        self.record_exit(&mut live, &mut row, &tid, exit)?;
+                        stale += 1;
+                    }
+                    None => {
+                        remove_hook_token(&paths::run_dir(self.profile_dir(), &row.id));
+                        self.mark_interrupted_on_startup(&mut row, &catalog, true, at)?;
+                        if self
+                            .store()
+                            .set_agent_session_exit(&row.id, &tid, &host_lost_at(at))?
+                        {
+                            stale += 1;
+                        }
+                    }
+                },
+                (_, maybe_tid) => {
+                    remove_hook_token(&paths::run_dir(self.profile_dir(), &row.id));
+                    self.mark_interrupted_on_startup(&mut row, &catalog, maybe_tid.is_some(), at)?;
+                    if self.store().mark_agent_run_service_stopped(&row.id, at)? {
+                        stale += 1;
+                    }
+                }
             }
         }
-        // A restart pauses every waiting queued prompt, and fails the one being sent (decision 0084, D5).
-        self.store().restart_queued_prompts(at)?;
-        Ok(self.store().mark_agent_runs_service_stopped(at)?)
+        Ok(stale)
+    }
+
+    fn mark_interrupted_on_startup(
+        &self,
+        row: &mut AgentSessionRow,
+        catalog: &Catalog,
+        learn_history: bool,
+        at: i64,
+    ) -> Result<(), AgentError> {
+        if learn_history && let Some(decl) = catalog.find(&row.kind).and_then(|entry| entry.valid())
+        {
+            self.learn_ref_from_history(row, decl, at);
+        }
+        if let Some(activity) = status::on_exit(row.activity.as_ref(), at) {
+            self.store().set_agent_session_status(
+                &row.id,
+                Some(&activity),
+                row.result.as_deref(),
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn reattach_live_run(
+        &self,
+        row: &AgentSessionRow,
+        catalog: &Catalog,
+    ) -> Result<(), AgentError> {
+        let run_dir = paths::run_dir(self.profile_dir(), &row.id);
+        let decl = catalog.find(&row.kind).and_then(|entry| entry.valid());
+        let token = read_hook_token(&run_dir).unwrap_or_default();
+        let rules = decl.map(HookRules::of).unwrap_or_default();
+        let prompt = decl
+            .map(PromptRules::of)
+            .unwrap_or_else(PromptRules::fallback);
+        let account = resume_state::read_run_account(&run_dir);
+        let finished = row
+            .activity
+            .as_ref()
+            .is_some_and(|activity| activity.state == "done");
+        {
+            let mut live = lock(&self.inner.status);
+            live.insert(
+                row.id.clone(),
+                LiveRun {
+                    token,
+                    rules,
+                    prompt,
+                    pending: None,
+                    pending_switch: None,
+                    typed_since_report: false,
+                    settle_until: None,
+                    switching: false,
+                    delivering: false,
+                    finished,
+                    account,
+                },
+            );
+        }
+        let workspace_path = self
+            .inner
+            .config
+            .workspaces
+            .show_workspace(&row.workspace_id)
+            .ok()
+            .map(|ws| PathBuf::from(ws.path));
+        let may_access_secrets = self
+            .store()
+            .agent_session_starts_as_admin(&row.id)?
+            .unwrap_or(false);
+        let (has_vendor_start, has_vendor_prompt) = decl.map_or((false, false), |d| {
+            let has_hooks = d.status.mechanism != StatusMechanism::None;
+            (
+                has_hooks
+                    && (d.status.events.contains_key("SessionStart")
+                        || d.status.events.contains_key("start")),
+                has_hooks
+                    && (d.status.events.contains_key("UserPromptSubmit")
+                        || d.status.events.contains_key("prompt")),
+            )
+        });
+        self.register_hook_meta(
+            &row.id,
+            HookRunMeta {
+                kind: row.kind.clone(),
+                workspace_id: row.workspace_id.clone(),
+                workspace_path,
+                may_access_secrets,
+                is_child: row.parent_id.is_some(),
+                chat: false,
+                has_vendor_start,
+                has_vendor_prompt,
+            },
+        );
+        let origin = self
+            .store()
+            .agent_session_origin(&row.id)?
+            .unwrap_or_default();
+        let fast = fast_mode::of_run(&run_dir).is_some();
+        self.note_started(
+            &row.id,
+            ChosenOptions {
+                model: origin.model,
+                effort: origin.effort,
+                fast: Some(fast),
+            },
+        );
+        tracing::info!(
+            session = %row.id,
+            terminal = row.terminal_id.as_deref().unwrap_or(""),
+            holds_secrets = row.holds_secrets,
+            "reattached live agent session to terminal host"
+        );
+        Ok(())
     }
 
     /// Refuses removing, disabling or updating away package `package_id` while a session of one of its kinds is live
@@ -2870,9 +3040,17 @@ impl Agents {
             let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if self.store().get_agent_session(&id)?.is_some() {
+            if let Some(row) = self.store().get_agent_session(&id)? {
+                if let Some(orphan) = read_starting_terminal(&dir)
+                    && row.terminal_id.as_deref() != Some(orphan.as_str())
+                {
+                    let _ = self.inner.config.terminals.close(&orphan);
+                }
                 clear_starting(&dir);
             } else {
+                if let Some(orphan) = read_starting_terminal(&dir) {
+                    let _ = self.inner.config.terminals.close(&orphan);
+                }
                 tracing::warn!(session = %id, "a start the previous service did not finish is cleaned up");
                 remove_dir(&dir);
             }
@@ -3242,7 +3420,17 @@ impl Agents {
                         }
                     },
                     Err(TerminalError::NotFound) => {
-                        self.record_exit(live, row, &terminal, gone())?
+                        let exit = if self.inner.config.terminals.is_host_proxy()
+                            && !self.inner.config.terminals.has_live_host()
+                        {
+                            host_lost()
+                        } else {
+                            gone()
+                        };
+                        self.record_exit(live, row, &terminal, exit)?
+                    }
+                    Err(TerminalError::Io(_)) if self.inner.config.terminals.is_host_proxy() => {
+                        self.record_exit(live, row, &terminal, host_lost())?
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -3382,6 +3570,9 @@ impl Agents {
         // A turn that ended before the exit was told to the parent then (decision 0170).
         let told = live.get(&row.id).is_some_and(|run| run.finished);
         if let Some(catalog) = &catalog {
+            if matches!(run, RunRef::Terminal(_)) {
+                remove_hook_token(&paths::run_dir(self.profile_dir(), &row.id));
+            }
             let exit_meta = self.take_hook_meta(&row.id);
             live.remove(&row.id);
             self.inner.found_transcripts.clear();
@@ -3795,14 +3986,65 @@ fn remove_dir(dir: &Path) {
 /// The file in a run's directory that records a start or resume in progress: written before its program starts,
 /// removed once the session's row records the run (docs/architecture/agents.md, "Crash-safe start").
 const STARTING_MARK: &str = "starting";
+const STARTING_TERMINAL_MARK: &str = "starting-terminal";
+const HOOK_TOKEN_FILE: &str = "hook-token";
 
 fn mark_starting(run_dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(run_dir)?;
     std::fs::write(run_dir.join(STARTING_MARK), b"")
 }
 
+fn write_starting_terminal(run_dir: &Path, terminal_id: &str) {
+    let _ = std::fs::write(run_dir.join(STARTING_TERMINAL_MARK), terminal_id);
+}
+
+fn read_starting_terminal(run_dir: &Path) -> Option<String> {
+    let path = run_dir.join(STARTING_TERMINAL_MARK);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if crate::credentials::is_link(&meta) || !meta.is_file() || meta.len() > 256 {
+        return None;
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 fn clear_starting(run_dir: &Path) {
     let _ = std::fs::remove_file(run_dir.join(STARTING_MARK));
+    let _ = std::fs::remove_file(run_dir.join(STARTING_TERMINAL_MARK));
+}
+
+fn write_hook_token(run_dir: &Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(run_dir)?;
+    let path = run_dir.join(HOOK_TOKEN_FILE);
+    let _ = std::fs::remove_file(&path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    file.write_all(token.as_bytes())
+}
+
+fn read_hook_token(run_dir: &Path) -> Option<String> {
+    let path = run_dir.join(HOOK_TOKEN_FILE);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if crate::credentials::is_link(&meta) || !meta.is_file() || meta.len() > 256 {
+        return None;
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn remove_hook_token(run_dir: &Path) {
+    let _ = std::fs::remove_file(run_dir.join(HOOK_TOKEN_FILE));
 }
 
 /// Test-only: names a point where the service exits at once, as a crash there would. Compiled in only with the
@@ -3838,6 +4080,19 @@ fn gone() -> RunExit {
     }
 }
 
+fn host_lost() -> RunExit {
+    host_lost_at(now_ms())
+}
+
+fn host_lost_at(at: i64) -> RunExit {
+    RunExit {
+        code: None,
+        signal: None,
+        reason: RunExitReason::HostLost,
+        at,
+    }
+}
+
 fn run_exit_of(exit: &ExitRecord) -> RunExit {
     RunExit {
         code: exit.code,
@@ -3861,6 +4116,7 @@ fn exited(exit: &RunExit) -> Execution {
                 RunExitReason::Exited => ExitReason::Exited,
                 RunExitReason::Killed => ExitReason::Killed,
                 RunExitReason::ServiceStopped => ExitReason::ServiceStopped,
+                RunExitReason::HostLost => ExitReason::HostLost,
             },
             at_ms: exit.at,
         }),
@@ -3935,8 +4191,8 @@ pub(crate) mod tests {
     use massorca_core_store::{
         ProjectKind, ProjectRow, WorkspaceKind, WorkspaceRow, WorkspaceState,
     };
-    use massorca_core_terminal::ManagerConfig;
     use massorca_core_terminal::shell::EnvSnapshot;
+    use massorca_core_terminal::{ManagerConfig, TerminalManager};
     use massorca_protocol::methods::agents::MAX_PROMPT_BYTES;
 
     use super::*;
@@ -4012,7 +4268,10 @@ pub(crate) mod tests {
         store.insert_workspace(&workspace).unwrap();
         let agents = Agents::new(AgentsConfig {
             store: store.clone(),
-            terminals: TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test")),
+            terminals: TerminalBackend::Embedded(TerminalManager::new(ManagerConfig::new(
+                EnvSnapshot::current(),
+                "test",
+            ))),
             workspaces: Arc::new(Workspaces::new(
                 store,
                 Git::with_binary("git"),

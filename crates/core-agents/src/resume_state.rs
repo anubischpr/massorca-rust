@@ -83,6 +83,11 @@ pub(crate) fn record_run_account(run_dir: &Path, account: Option<&str>) -> std::
     }
 }
 
+/// Reads the account recorded for a run when it started, if any.
+pub(crate) fn read_run_account(run_dir: &Path) -> Option<String> {
+    read_mark(&run_dir.join(ACCOUNT_FILE)).filter(|account| !account.is_empty())
+}
+
 /// Records that a resumed run of `agent_ref` should be classified at its exit, when the kind declares a pattern; clears
 /// a record of an earlier run otherwise.
 ///
