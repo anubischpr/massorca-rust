@@ -761,6 +761,24 @@ impl Agents {
         })
     }
 
+    /// Resolves the vendor folder where `session_id` (of `kind`) wrote its logs, or `None` when none applies.
+    pub fn run_usage_home(
+        &self,
+        session_id: &str,
+        kind: &str,
+        usual_homes: &crate::history::UsualHomes,
+    ) -> Option<PathBuf> {
+        if let Some(account) =
+            resume_state::read_run_account(&paths::run_dir(self.profile_dir(), session_id))
+            && account != massorca_protocol::methods::usage::HOST_ACCOUNT
+        {
+            return paths::valid_account_home(self.profile_dir(), kind, &account);
+        }
+        usual_homes
+            .for_kind(kind)
+            .or_else(|| paths::valid_home(self.profile_dir(), kind).filter(|path| path.is_dir()))
+    }
+
     /// Starts a session: its first run in a new terminal in the workspace root (0051). The run receives the vault's
     /// variables only with [`SecretGrant::Provide`]; otherwise the session says why it has none.
     pub fn start(

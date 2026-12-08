@@ -29,6 +29,7 @@ pub(super) async fn run_now(
 ) -> Result<AutomationRun, ErrorBody> {
     let workspaces = for_mutation(&ctx).await?;
     let principal = ctx.principal.clone();
+    let usual_homes = ctx.state.usual_homes.clone();
     let (run, made) = blocking(&ctx, move |store, agents| {
         let row = automation(store, &params.automation)?;
         // A run starts automations of its own scope only, before anything is recorded (decision 0191).
@@ -38,7 +39,15 @@ pub(super) async fn run_now(
         })?;
         let starts = run.state == run_state::DISPATCHING;
         let made = if starts {
-            dispatch(store, agents, &workspaces, &row, &run, revision)
+            dispatch(
+                store,
+                agents,
+                &workspaces,
+                &usual_homes,
+                &row,
+                &run,
+                revision,
+            )
         } else {
             None
         };

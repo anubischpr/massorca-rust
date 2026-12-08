@@ -407,14 +407,33 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Ends the dispatched run of `session_id` as completed, with its outcome and result, when its Done at `done_at` is later
-    /// than its baseline: a reused run completes only on a Done after its prompt was recorded (AUTO-06). Returns the ended
-    /// run, or `None`. When several runs qualify, the newest ends.
+    /// Returns the dispatched run of `session_id` that a Done at `done_at` would complete (AUTO-06), or `None`.
+    /// When several runs qualify, returns the newest.
+    pub fn find_completable_automation_run(
+        &self,
+        session_id: &str,
+        done_at: i64,
+    ) -> Result<Option<AutomationRunRow>, StoreError> {
+        self.query_optional(
+            &format!(
+                "{SELECT_RUNS} WHERE session_id = ?1 AND state = 'dispatched' AND (reuse_baseline_ms IS NULL OR reuse_baseline_ms < ?2) ORDER BY created_at DESC, id DESC LIMIT 1"
+            ),
+            params![session_id, done_at],
+            run_from_row,
+        )
+    }
+
+    /// Ends the dispatched run of `session_id` as completed, with its outcome, result and optional token counts, when
+    /// its Done at `done_at` is later than its baseline: a reused run completes only on a Done after its prompt was
+    /// recorded (AUTO-06, AUTO-07). Returns the ended run, or `None`. When several runs qualify, the newest ends.
+    #[allow(clippy::too_many_arguments)]
     pub fn complete_automation_run_by_session(
         &self,
         session_id: &str,
         outcome: &str,
         result: Option<&str>,
+        input_tokens: Option<i64>,
+        output_tokens: Option<i64>,
         done_at: i64,
         ended_at: i64,
     ) -> Result<Option<AutomationRunRow>, StoreError> {
@@ -431,8 +450,16 @@ impl Store {
             return Ok(None);
         };
         transaction.execute(
-            "UPDATE automation_runs SET state = ?2, outcome = ?3, result = ?4, reason_code = NULL, reason = NULL, ended_at = ?5 WHERE id = ?1",
-            params![id, run_state::COMPLETED, outcome, result, ended_at],
+            "UPDATE automation_runs SET state = ?2, outcome = ?3, result = ?4, input_tokens = ?5, output_tokens = ?6, reason_code = NULL, reason = NULL, ended_at = ?7 WHERE id = ?1",
+            params![
+                id,
+                run_state::COMPLETED,
+                outcome,
+                result,
+                input_tokens,
+                output_tokens,
+                ended_at
+            ],
         )?;
         let ended =
             transaction.query_row(&format!("{SELECT_RUNS} WHERE id = ?1"), [&id], run_from_row)?;

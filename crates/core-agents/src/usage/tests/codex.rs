@@ -4,7 +4,7 @@ use massorca_protocol::methods::usage::WindowKind;
 use serde_json::json;
 
 use super::{NOW, iso, write_lines};
-use crate::usage::{HOUR_MS, MINUTE_MS, read};
+use crate::usage::{HOUR_MS, MINUTE_MS, RunTokenUsage, RunUsageQuery, read, read_run_usage};
 
 fn token_count(at_ms: i64, limits: serde_json::Value) -> serde_json::Value {
     json!({
@@ -100,4 +100,57 @@ fn codex_with_logs_but_no_limits_has_no_data() {
         &[json!({ "timestamp": iso(NOW), "type": "session_meta", "payload": {} })],
     );
     assert_eq!(read("codex", home.path(), NOW).unwrap(), None);
+}
+
+#[test]
+fn codex_run_usage_subtracts_prior_total_in_reused_session() {
+    let home = tempfile::tempdir().unwrap();
+    let thread_id = "0195c0de-0000-7000-8000-0000000000b2";
+    let log = home
+        .path()
+        .join("sessions/2026/01/05")
+        .join(format!("rollout-2026-01-05T12-00-00-{thread_id}.jsonl"));
+    write_lines(
+        &log,
+        &[
+            json!({
+                "timestamp": iso(NOW - 30 * MINUTE_MS),
+                "type": "session_meta",
+                "payload": { "id": thread_id, "cwd": "/work/app" }
+            }),
+            json!({
+                "timestamp": iso(NOW - 20 * MINUTE_MS),
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": { "total_token_usage": { "input_tokens": 100, "output_tokens": 30 } }
+                }
+            }),
+            json!({
+                "timestamp": iso(NOW - 2 * MINUTE_MS),
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": { "total_token_usage": { "input_tokens": 250, "output_tokens": 75 } }
+                }
+            }),
+        ],
+    );
+
+    let found = read_run_usage(&RunUsageQuery {
+        kind: "codex",
+        home: home.path(),
+        agent_ref: Some(thread_id),
+        workspace_path: None,
+        since_ms: NOW - 10 * MINUTE_MS,
+        until_ms: NOW,
+    })
+    .unwrap();
+    assert_eq!(
+        found,
+        Some(RunTokenUsage {
+            input_tokens: 150,
+            output_tokens: 45,
+        })
+    );
 }

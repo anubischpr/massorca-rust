@@ -4,13 +4,16 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use massorca_protocol::methods::usage::{UsageSource as SourceName, UsageWindow, WindowKind};
 use regex::Regex;
 
-use super::{HOUR_MS, UsageReading, UsageSource, WEEK_MS, recent_logs, scan, timestamp_ms};
+use super::{
+    HOUR_MS, RunTokenUsage, RunUsageQuery, UsageReading, UsageSource, WEEK_MS, all_logs,
+    recent_logs, same_folder, scan, timestamp_ms, tokens_to_i64,
+};
 
 pub(super) const KIND: &str = "claude";
 
@@ -73,6 +76,49 @@ fn read(home: &Path, now_ms: i64) -> io::Result<Option<UsageReading>> {
     Ok(Some(reading(&records, now_ms)))
 }
 
+struct ReplyUsage {
+    input: u64,
+    output: u64,
+}
+
+fn reply_usage(
+    line: &serde_json::Value,
+    message: &serde_json::Value,
+    seen: &mut HashSet<String>,
+) -> Option<ReplyUsage> {
+    let usage = message.get("usage")?;
+    let key = format!(
+        "{}:{}",
+        message.get("id").and_then(|id| id.as_str()).unwrap_or(""),
+        line.get("requestId")
+            .and_then(|id| id.as_str())
+            .unwrap_or("")
+    );
+    if key != ":" && !seen.insert(key) {
+        return None;
+    }
+    let input = [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .filter_map(|name| usage.get(*name).and_then(serde_json::Value::as_u64))
+    .fold(None, |acc: Option<u64>, value| {
+        Some(acc.unwrap_or(0).saturating_add(value))
+    });
+    let output = usage
+        .get("output_tokens")
+        .and_then(serde_json::Value::as_u64);
+    if input.is_none() && output.is_none() {
+        return None;
+    }
+    Some(ReplyUsage {
+        input: input.unwrap_or(0),
+        output: output.unwrap_or(0),
+    })
+}
+
 /// A reply's tokens, counted once: Claude Code writes one line per content block of a reply, each with the reply's usage.
 fn record(line: &serde_json::Value, seen: &mut HashSet<String>) -> Option<Record> {
     if line.get("type")?.as_str()? != "assistant" {
@@ -81,36 +127,119 @@ fn record(line: &serde_json::Value, seen: &mut HashSet<String>) -> Option<Record
     let at_ms = timestamp_ms(line.get("timestamp")?)?;
     let message = line.get("message")?;
     let limit = limit(message);
-    let tokens = match message.get("usage") {
-        Some(usage) => {
-            let key = format!(
-                "{}:{}",
-                message.get("id").and_then(|id| id.as_str()).unwrap_or(""),
-                line.get("requestId")
-                    .and_then(|id| id.as_str())
-                    .unwrap_or("")
-            );
-            if key != ":" && !seen.insert(key) {
-                0
-            } else {
-                [
-                    "input_tokens",
-                    "output_tokens",
-                    "cache_creation_input_tokens",
-                    "cache_read_input_tokens",
-                ]
-                .iter()
-                .filter_map(|name| usage.get(*name).and_then(serde_json::Value::as_u64))
-                .fold(0_u64, u64::saturating_add)
-            }
-        }
-        None => 0,
-    };
+    let tokens = reply_usage(line, message, seen)
+        .map_or(0, |usage| usage.input.saturating_add(usage.output));
     (tokens > 0 || limit.is_some()).then_some(Record {
         at_ms,
         tokens,
         limit,
     })
+}
+
+/// Sums input and output tokens for one run from Claude Code's session logs within `[since_ms, until_ms]`.
+pub(super) fn read_run(query: &RunUsageQuery<'_>) -> io::Result<Option<RunTokenUsage>> {
+    let Some(files) = all_logs(&query.home.join("projects"), 2)? else {
+        return Ok(None);
+    };
+    let mut seen = HashSet::new();
+    if let Some(agent_ref) = query.agent_ref {
+        let stem_matches: Vec<&Path> = files
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|path| path.file_stem().and_then(|stem| stem.to_str()) == Some(agent_ref))
+            .collect();
+        let (candidates, match_session_id) = if stem_matches.is_empty() {
+            (files.iter().map(PathBuf::as_path).collect::<Vec<_>>(), true)
+        } else {
+            (stem_matches, false)
+        };
+        let mut total_input = 0_u64;
+        let mut total_output = 0_u64;
+        let mut matched = false;
+        for file in candidates {
+            scan(file, "\"assistant\"", |line| {
+                if match_session_id
+                    && line.get("sessionId").and_then(serde_json::Value::as_str) != Some(agent_ref)
+                {
+                    return;
+                }
+                if let Some(usage) = assistant_usage_in_window(&line, query, &mut seen) {
+                    total_input = total_input.saturating_add(usage.input);
+                    total_output = total_output.saturating_add(usage.output);
+                    matched = true;
+                }
+            });
+        }
+        return Ok(matched.then(|| tokens_to_i64(total_input, total_output)));
+    }
+
+    let mut matched_sessions: Vec<(String, u64, u64)> = Vec::new();
+    for file in &files {
+        let mut cwd: Option<String> = None;
+        let mut session_id: Option<String> = None;
+        let mut total_input = 0_u64;
+        let mut total_output = 0_u64;
+        let mut matched = false;
+        scan(file, "", |line| {
+            if cwd.is_none() {
+                cwd = line
+                    .get("cwd")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned);
+            }
+            if session_id.is_none() {
+                session_id = line
+                    .get("sessionId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned);
+            }
+            if let Some(usage) = assistant_usage_in_window(&line, query, &mut seen) {
+                total_input = total_input.saturating_add(usage.input);
+                total_output = total_output.saturating_add(usage.output);
+                matched = true;
+            }
+        });
+        if !matched {
+            continue;
+        }
+        if let (Some(logged), Some(workspace)) = (cwd.as_deref(), query.workspace_path)
+            && !same_folder(logged, workspace)
+        {
+            continue;
+        }
+        let key = session_id.unwrap_or_else(|| file.to_string_lossy().into_owned());
+        if let Some(existing) = matched_sessions.iter_mut().find(|(k, _, _)| k == &key) {
+            existing.1 = existing.1.saturating_add(total_input);
+            existing.2 = existing.2.saturating_add(total_output);
+        } else {
+            matched_sessions.push((key, total_input, total_output));
+        }
+        if matched_sessions.len() > 1 {
+            return Ok(None);
+        }
+    }
+    Ok(matched_sessions
+        .into_iter()
+        .next()
+        .map(|(_, input, output)| tokens_to_i64(input, output)))
+}
+
+fn assistant_usage_in_window(
+    line: &serde_json::Value,
+    query: &RunUsageQuery<'_>,
+    seen: &mut HashSet<String>,
+) -> Option<ReplyUsage> {
+    if line.get("type")?.as_str()? != "assistant" {
+        return None;
+    }
+    let at_ms = timestamp_ms(line.get("timestamp")?)?;
+    if at_ms < query.since_ms || at_ms > query.until_ms {
+        return None;
+    }
+    let message = line.get("message")?;
+    reply_usage(line, message, seen)
 }
 
 fn limit(message: &serde_json::Value) -> Option<Limit> {

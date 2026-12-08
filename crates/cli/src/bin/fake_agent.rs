@@ -17,6 +17,7 @@
 //! Started as `app-server`, it is a stand-in for Codex's app-server (decision 0173): it answers the handshake, the thread
 //! and the turn requests itself and plays a script of JSON-RPC messages ([`codex_app_server`]).
 
+use std::cell::Cell;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -24,7 +25,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
@@ -96,6 +97,8 @@ const OFFLINE_MARK: &str = r#""offline":true"#;
 /// The identity `whoami` reports for a token that names none.
 const DEFAULT_IDENTITY: &str = "fake@example.com";
 
+/// Comma-separated `input,output` token counts written to a Claude or Codex session log on each completed turn.
+const USAGE_TOKENS_ENV: &str = "FAKE_AGENT_USAGE_TOKENS";
 /// A stdin line starting with this switches the permission mode; the rest of the line is the mode.
 const MODE_SWITCH: &str = "/mode ";
 /// A stdin line starting with this switches the model; the rest of the line is the model (decision 0171).
@@ -236,6 +239,8 @@ struct Arguments {
     instructions: Option<String>,
     /// `--settings <TEXT>`, the settings object a kind declares for fast mode (decision 0165), read as JSON.
     settings: Option<String>,
+    /// Whether `-c notify=...` was passed on the command line (Codex notify hook mechanism).
+    codex_notify: bool,
     prompt: Option<String>,
 }
 
@@ -247,6 +252,7 @@ const REASONING_EFFORT_CONFIG: &str = "model_reasoning_effort=";
 /// The `-c` setting codex reads MassOrca's instructions from, as a quoted TOML string (decision 0192); read like
 /// `--instructions`.
 const DEVELOPER_INSTRUCTIONS_CONFIG: &str = "developer_instructions=";
+const NOTIFY_CONFIG: &str = "notify=";
 
 impl Arguments {
     fn parse(mut args: impl Iterator<Item = String>) -> Self {
@@ -272,6 +278,8 @@ impl Arguments {
                     let setting = args.next().unwrap_or_default();
                     if let Some(level) = setting.strip_prefix(REASONING_EFFORT_CONFIG) {
                         parsed.effort = Some(level.to_owned());
+                    } else if setting.starts_with(NOTIFY_CONFIG) {
+                        parsed.codex_notify = true;
                     } else if let Some(text) = setting
                         .strip_prefix(DEVELOPER_INSTRUCTIONS_CONFIG)
                         .and_then(|value| value.strip_prefix('"'))
@@ -309,25 +317,67 @@ enum Flow {
     Finish(ExitCode),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HookStyle {
+    EnvCommand,
+    ClaudeSettings,
+    CodexNotify,
+}
+
+fn detect_hook_style(arguments: &Arguments) -> HookStyle {
+    if arguments.codex_notify {
+        return HookStyle::CodexNotify;
+    }
+    if let Some(path) = &arguments.settings
+        && let Ok(text) = fs::read_to_string(path)
+        && let Ok(json) = serde_json::from_str::<Value>(&text)
+        && json
+            .get("hooks")
+            .and_then(|hooks| hooks.get("Stop"))
+            .is_some()
+    {
+        return HookStyle::ClaudeSettings;
+    }
+    HookStyle::EnvCommand
+}
+
 struct Agent {
     /// The id hook payloads carry: the resumed one, else the one given at start.
     session: Option<String>,
+    /// Thread id learned by Codex notify hooks and written to rollout logs.
+    thread_id: String,
+    hook_style: HookStyle,
     /// The program that receives hook reports; `None` when `MASSORCA_BIN` is unset.
     hook_program: Option<OsString>,
     /// The working directory, where `write:<name>` creates and commits files.
     cwd: PathBuf,
+    turn_index: Cell<u64>,
+    cumulative_tokens: Cell<(u64, u64)>,
 }
 
 impl Agent {
     fn new(arguments: &Arguments) -> Self {
+        let session = arguments
+            .resume
+            .clone()
+            .or_else(|| arguments.fork.as_deref().map(forked_id))
+            .or_else(|| arguments.session_id.clone());
+        let thread_id = session
+            .clone()
+            .or_else(|| {
+                env::var("MASSORCA_AGENT_SESSION")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| format!("thr-{}", std::process::id()));
         Self {
-            session: arguments
-                .resume
-                .clone()
-                .or_else(|| arguments.fork.as_deref().map(forked_id))
-                .or_else(|| arguments.session_id.clone()),
+            session,
+            thread_id,
+            hook_style: detect_hook_style(arguments),
             hook_program: env::var_os(HOOK_PROGRAM_ENV).filter(|program| !program.is_empty()),
             cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            turn_index: Cell::new(0),
+            cumulative_tokens: Cell::new((0, 0)),
         }
     }
 
@@ -456,13 +506,107 @@ impl Agent {
             }
         }
         if text.contains("fail") {
+            self.write_usage_log();
             self.hook("fail", Some(format!("failed: {text}")));
             say(&format!("failed {text}"));
         } else {
+            self.write_usage_log();
             self.hook("stop", Some(format!("done: {text}")));
             say(&format!("done {text}"));
         }
         Flow::Next
+    }
+
+    fn write_usage_log(&self) {
+        let Some((in_tokens, out_tokens)) = parse_usage_tokens() else {
+            return;
+        };
+        let turn = self.turn_index.get() + 1;
+        self.turn_index.set(turn);
+        let (prev_in, prev_out) = self.cumulative_tokens.get();
+        let cum_in = prev_in.saturating_add(in_tokens);
+        let cum_out = prev_out.saturating_add(out_tokens);
+        self.cumulative_tokens.set((cum_in, cum_out));
+
+        let (year, month, day, timestamp) = utc_now_parts();
+        let kind = env::var("MASSORCA_AGENT_KIND").ok();
+        let is_claude = self.hook_style == HookStyle::ClaudeSettings
+            || env::var_os("CLAUDE_CONFIG_DIR").is_some_and(|v| !v.is_empty())
+            || kind.as_deref() == Some("claude");
+        let is_codex = self.hook_style == HookStyle::CodexNotify
+            || env::var_os("CODEX_HOME").is_some_and(|v| !v.is_empty())
+            || kind.as_deref() == Some("codex");
+
+        if is_claude {
+            let Some(base) = vendor_root("CLAUDE_CONFIG_DIR", ".claude") else {
+                return;
+            };
+            let log = base
+                .join("projects")
+                .join("-fake")
+                .join(format!("{}.jsonl", self.thread_id));
+            let line = serde_json::json!({
+                "type": "assistant",
+                "timestamp": timestamp,
+                "sessionId": self.thread_id,
+                "cwd": self.cwd,
+                "requestId": format!("req_{turn}"),
+                "message": {
+                    "id": format!("msg_{turn}"),
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "done" }],
+                    "usage": {
+                        "input_tokens": in_tokens,
+                        "output_tokens": out_tokens,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0
+                    }
+                }
+            });
+            append_jsonl(&log, &[line]);
+        } else if is_codex {
+            let Some(base) = vendor_root("CODEX_HOME", ".codex") else {
+                return;
+            };
+            let log = base
+                .join("sessions")
+                .join(format!("{year:04}"))
+                .join(format!("{month:02}"))
+                .join(format!("{day:02}"))
+                .join(format!(
+                    "rollout-{year:04}-{month:02}-{day:02}T00-00-00-{}.jsonl",
+                    self.thread_id
+                ));
+            let mut lines = Vec::new();
+            if !log.exists() {
+                lines.push(serde_json::json!({
+                    "timestamp": timestamp,
+                    "type": "session_meta",
+                    "payload": { "id": self.thread_id, "cwd": self.cwd }
+                }));
+            }
+            lines.push(serde_json::json!({
+                "timestamp": timestamp,
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": cum_in,
+                            "output_tokens": cum_out,
+                            "cached_input_tokens": 0,
+                            "reasoning_output_tokens": 0,
+                            "total_tokens": cum_in.saturating_add(cum_out)
+                        },
+                        "last_token_usage": {
+                            "input_tokens": in_tokens,
+                            "output_tokens": out_tokens
+                        }
+                    }
+                }
+            }));
+            append_jsonl(&log, &lines);
+        }
     }
 
     /// Writes `<cwd>/<name>` and commits that one file. A failure at either step prints `commit failed`.
@@ -506,21 +650,98 @@ impl Agent {
         let Some(program) = &self.hook_program else {
             return;
         };
+        let mapped = match (self.hook_style, event) {
+            (HookStyle::EnvCommand, _) => Some(event),
+            (HookStyle::ClaudeSettings, "start") => Some("SessionStart"),
+            (HookStyle::ClaudeSettings, "prompt") => Some("UserPromptSubmit"),
+            (HookStyle::ClaudeSettings, "ask") => Some("Notification"),
+            (HookStyle::ClaudeSettings, "stop" | "fail") => Some("Stop"),
+            (HookStyle::CodexNotify, "stop" | "fail") => Some("turn-complete"),
+            _ => None,
+        };
+        let Some(wire_event) = mapped else {
+            return;
+        };
         let mut payload = Map::new();
-        if let Some(session) = &self.session {
+        if self.hook_style == HookStyle::CodexNotify {
+            payload.insert(
+                "thread-id".to_owned(),
+                Value::String(self.thread_id.clone()),
+            );
+        } else if let Some(session) = &self.session {
             payload.insert("session_id".to_owned(), Value::String(session.clone()));
         }
         if let Some(result) = result {
             payload.insert("result".to_owned(), Value::String(result));
         }
         let _ = massorca_process::command(program)
-            .args(["agent", "hook", event])
+            .args(["agent", "hook", wire_event])
             .arg(Value::Object(payload).to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
+}
+
+fn parse_usage_tokens() -> Option<(u64, u64)> {
+    let raw = env::var(USAGE_TOKENS_ENV).ok()?;
+    let (in_str, out_str) = raw.split_once(',')?;
+    let input = in_str.trim().parse::<u64>().ok()?;
+    let output = out_str.trim().parse::<u64>().ok()?;
+    Some((input, output))
+}
+
+fn vendor_root(override_env: &str, default_dir: &str) -> Option<PathBuf> {
+    if let Some(dir) = env::var_os(override_env).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let home = ["MASSORCA_SKILL_HOME", "USERPROFILE", "HOME"]
+        .iter()
+        .find_map(|name| env::var_os(name).filter(|v| !v.is_empty()))
+        .map(PathBuf::from)?;
+    Some(home.join(default_dir))
+}
+
+fn append_jsonl(path: &Path, lines: &[Value]) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    for line in lines {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn utc_now_parts() -> (i64, u32, u32, String) {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = i64::try_from(dur.as_secs()).unwrap_or(0);
+    let millis = dur.subsec_millis();
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    let month = u32::try_from(m).unwrap_or(1);
+    let day = u32::try_from(d).unwrap_or(1);
+    let iso =
+        format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z");
+    (year, month, day, iso)
 }
 
 /// The id a fork of conversation `source` gets (decision 0168): new, and unique per run.

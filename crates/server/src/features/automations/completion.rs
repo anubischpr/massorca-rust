@@ -3,10 +3,13 @@
 //! the agents domain forgot strands it, also when its event was missed. A run whose session is unverifiable stays dispatched: loss of contact is never
 //! evidence that the agent ended.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use massorca_core_agents::Change;
-use massorca_core_store::{Store, TaskOutcome, now_ms, run_state};
+use massorca_core_agents::history::UsualHomes;
+use massorca_core_agents::usage::{RunTokenUsage, RunUsageQuery, read_run_usage};
+use massorca_core_agents::{Agents, Change};
+use massorca_core_store::{AutomationRunRow, Store, TaskOutcome, now_ms, run_state};
 use massorca_protocol::methods::agents::AgentSession;
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::{ErrorBody, codes};
@@ -36,8 +39,9 @@ pub(super) async fn follow_runs(
         };
         match received {
             Ok(Change::Updated(session)) => {
-                let ended = blocking_state(&state, move |store, _agents| {
-                    settle_session(store, &session)
+                let usual_homes = state.usual_homes.clone();
+                let ended = blocking_state(&state, move |store, agents| {
+                    settle_session(store, agents, &usual_homes, &session)
                 })
                 .await;
                 announce(&state, ended.map(|ended| ended.into_iter().collect()));
@@ -56,10 +60,11 @@ pub(super) async fn follow_runs(
 }
 
 async fn resync(state: &Arc<AppState>) {
-    let ended = blocking_state(state, |store, agents| {
+    let usual_homes = state.usual_homes.clone();
+    let ended = blocking_state(state, move |store, agents| {
         let mut ended = Vec::new();
         for session in agents.list(None).map_err(ErrorBody::from)? {
-            ended.extend(settle_session(store, &session)?);
+            ended.extend(settle_session(store, agents, &usual_homes, &session)?);
         }
         // A run whose session is gone missed its Forgotten event; one whose session exists, even unverifiable, stays.
         ended.extend(
@@ -94,8 +99,21 @@ fn announce(state: &AppState, ended: Result<Vec<String>, ErrorBody>) {
 /// prompt. Returns the automation whose run ended.
 pub(super) fn settle_session(
     store: &Store,
+    agents: &Agents,
+    usual_homes: &UsualHomes,
     session: &AgentSession,
 ) -> Result<Option<String>, ErrorBody> {
+    settle_session_with(store, session, |run, done_at, ended_at| {
+        resolve_run_usage(store, agents, usual_homes, session, run, done_at, ended_at)
+    })
+}
+
+fn settle_session_with(
+    store: &Store,
+    session: &AgentSession,
+    resolve_usage: impl FnOnce(&AutomationRunRow, i64, i64) -> Option<RunTokenUsage>,
+) -> Result<Option<String>, ErrorBody> {
+    let ended_at = now_ms();
     let completed = match observed_outcome(session).map(TaskOutcome::as_str) {
         Some(outcome) => {
             let result = session.result.as_deref().map(capped_result);
@@ -104,13 +122,23 @@ pub(super) fn settle_session(
                 .activity
                 .as_ref()
                 .map_or(0, |activity| activity.at_ms);
+            let usage = store
+                .find_completable_automation_run(&session.id, done_at)
+                .map_err(store_error)?
+                .and_then(|run| resolve_usage(&run, done_at, ended_at));
+            let (input_tokens, output_tokens) = match usage {
+                Some(usage) => (Some(usage.input_tokens), Some(usage.output_tokens)),
+                None => (None, None),
+            };
             store
                 .complete_automation_run_by_session(
                     &session.id,
                     outcome,
                     result.as_deref(),
+                    input_tokens,
+                    output_tokens,
                     done_at,
-                    now_ms(),
+                    ended_at,
                 )
                 .map_err(store_error)?
         }
@@ -125,7 +153,7 @@ pub(super) fn settle_session(
                 None,
                 None,
                 Some((codes::AUTOMATION_RUN_EXITED, EXITED)),
-                now_ms(),
+                ended_at,
             )
             .map_err(store_error)?,
         None => None,
@@ -134,6 +162,46 @@ pub(super) fn settle_session(
         prune(store, &run.automation_id);
         run.automation_id
     }))
+}
+
+fn resolve_run_usage(
+    store: &Store,
+    agents: &Agents,
+    usual_homes: &UsualHomes,
+    session: &AgentSession,
+    run: &AutomationRunRow,
+    done_at: i64,
+    ended_at: i64,
+) -> Option<RunTokenUsage> {
+    let home = agents.run_usage_home(&session.id, &session.kind, usual_homes)?;
+    let workspace_path = store
+        .get_workspace(&session.workspace_id)
+        .ok()
+        .flatten()
+        .map(|ws| PathBuf::from(ws.path));
+    let since_ms = run.reuse_baseline_ms.unwrap_or_else(|| {
+        run.started_at
+            .map_or(run.created_at, |s| s.min(run.created_at))
+    });
+    let until_ms = ended_at.max(done_at);
+    match read_run_usage(&RunUsageQuery {
+        kind: &session.kind,
+        home: &home,
+        agent_ref: session.agent_ref.as_deref(),
+        workspace_path: workspace_path.as_deref(),
+        since_ms,
+        until_ms,
+    }) {
+        Ok(usage) => usage,
+        Err(error) => {
+            tracing::warn!(
+                kind = %session.kind,
+                session = %session.id,
+                "automation run token usage could not be read: {error}"
+            );
+            None
+        }
+    }
 }
 
 /// Whether the agent reported activity after `recorded_at`, when a reusing run recorded its prompt: that activity shows the
@@ -174,7 +242,7 @@ mod tests {
     };
     use massorca_protocol::methods::terminals::TerminalState;
 
-    use super::{reported_since, settle_session};
+    use super::{reported_since, settle_session_with};
 
     /// A store with one automation and one run that reuses `session`, its prompt recorded at `prompted_at`; returns the
     /// store and the run.
@@ -245,7 +313,7 @@ mod tests {
     fn a_done_from_before_the_prompt_does_not_complete_a_reused_run() {
         let (store, run) = reused_run("s1", 1_000);
         assert_eq!(
-            settle_session(&store, &session_done_at("s1", 500)).unwrap(),
+            settle_session_with(&store, &session_done_at("s1", 500), |_, _, _| None).unwrap(),
             None
         );
         let stored = store.get_automation_run(&run).unwrap().unwrap();
@@ -256,7 +324,7 @@ mod tests {
     fn a_done_after_the_prompt_completes_a_reused_run_with_its_result() {
         let (store, run) = reused_run("s1", 1_000);
         assert!(
-            settle_session(&store, &session_done_at("s1", 1_500))
+            settle_session_with(&store, &session_done_at("s1", 1_500), |_, _, _| None)
                 .unwrap()
                 .is_some()
         );
@@ -270,7 +338,11 @@ mod tests {
         let (store, run) = reused_run("s1", 1_000);
         let mut view = session_done_at("s1", 500);
         view.execution.state = TerminalState::Exited;
-        assert!(settle_session(&store, &view).unwrap().is_some());
+        assert!(
+            settle_session_with(&store, &view, |_, _, _| None)
+                .unwrap()
+                .is_some()
+        );
         let stored = store.get_automation_run(&run).unwrap().unwrap();
         assert_eq!(stored.state, run_state::DISPATCH_FAILED);
         assert_eq!(
@@ -291,8 +363,40 @@ mod tests {
         let (store, run) = reused_run("s1", 1_000);
         let mut view = session_done_at("s1", 1_500);
         view.execution.state = TerminalState::Unverifiable;
-        assert_eq!(settle_session(&store, &view).unwrap(), None);
+        assert_eq!(
+            settle_session_with(&store, &view, |_, _, _| None).unwrap(),
+            None
+        );
         let stored = store.get_automation_run(&run).unwrap().unwrap();
         assert_eq!(stored.state, run_state::DISPATCHED);
+    }
+
+    #[test]
+    fn a_completed_run_persists_and_exposes_resolved_token_usage() {
+        let (store, run) = reused_run("s1", 1_000);
+        let view = session_done_at("s1", 1_500);
+        assert!(
+            settle_session_with(&store, &view, |_, _, _| {
+                Some(super::RunTokenUsage {
+                    input_tokens: 340,
+                    output_tokens: 85,
+                })
+            })
+            .unwrap()
+            .is_some()
+        );
+        let stored = store.get_automation_run(&run).unwrap().unwrap();
+        assert_eq!(stored.state, run_state::COMPLETED);
+        assert_eq!(stored.input_tokens, Some(340));
+        assert_eq!(stored.output_tokens, Some(85));
+
+        let exposed = super::super::runs::run_view(&stored);
+        assert_eq!(
+            exposed.usage.status,
+            massorca_protocol::methods::automations::AutomationUsageStatus::Known
+        );
+        assert_eq!(exposed.usage.reason, None);
+        assert_eq!(exposed.usage.input_tokens, Some(340));
+        assert_eq!(exposed.usage.output_tokens, Some(85));
     }
 }
