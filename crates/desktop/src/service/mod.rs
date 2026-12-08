@@ -26,6 +26,7 @@ mod live_hosts;
 mod model_listings;
 #[cfg(test)]
 pub(crate) use model_listings::ModelListingCommand;
+mod prototypes;
 mod quit;
 mod refusal;
 mod secrets;
@@ -84,6 +85,8 @@ pub(crate) use hosted_services::ServicesCommand;
 pub use hosts::{HostLoss, HostRemoval, SshAdded, SshFailed, SshHost, bundled_program};
 pub(crate) use launch::truthy;
 pub use launch::{LaunchOptions, autostart_next_to};
+#[cfg(test)]
+pub(crate) use prototypes::PrototypeCommand;
 pub use quit::{QUIT_BOUND, close_link_on_quit, close_link_within};
 pub use refusal::Refusal;
 #[cfg(test)]

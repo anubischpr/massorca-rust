@@ -20,6 +20,7 @@ use massorca_protocol::methods::files::{FileTab, FileTabsList};
 use massorca_protocol::methods::git::log::GitLog;
 use massorca_protocol::methods::git::status::GitStatus;
 use massorca_protocol::methods::projects::Project;
+use massorca_protocol::methods::prototypes::PrototypeList;
 use massorca_protocol::methods::secrets::{SecretEntry, SecretRequest, SecretStatus};
 use massorca_protocol::methods::service::GitStatus as ServiceGitStatus;
 use massorca_protocol::methods::terminals::Terminal;
@@ -129,6 +130,10 @@ pub enum StoreUpdate {
     BrowserTabsOffered(bool),
     /// Whether the service offers `file-tabs/1` (`file.open`, `file.diff`, `file.tabs`), read on each connect.
     FileTabsOffered(bool),
+    /// Whether the service offers `prototypes/1` (`prototype.list`, `prototype.get`, `prototype.annotate`), read on each connect.
+    PrototypesOffered(bool),
+    /// Captured prototype sets and active count across workspaces (`prototype.list`), after connect or change.
+    PrototypesResync(PrototypeList),
     /// Every browser tab across workspaces after a connect or overflow. Replaces what was held.
     BrowserTabsResync(Vec<BrowserTab>),
     /// Every browser tab of one workspace after `browser.tabs_changed`. Replaces that workspace's tabs.
@@ -473,6 +478,10 @@ pub struct StoreState {
     pub browser_tabs_offered: bool,
     /// Whether the service offers `file-tabs/1`.
     pub file_tabs_offered: bool,
+    /// Whether the service offers `prototypes/1`.
+    pub prototypes_offered: bool,
+    /// Captured prototype sets and active count across workspaces (`prototype.list`).
+    pub prototypes: PrototypeList,
     /// Whether the service reports usage (`usage/1`); without it the rail says that it needs a newer MassOrca.
     pub usage_offered: bool,
     /// The usage this computer's service last reported; `None` until the first read.
@@ -571,6 +580,8 @@ impl Default for StoreState {
             file_search_offered: false,
             browser_tabs_offered: false,
             file_tabs_offered: false,
+            prototypes_offered: false,
+            prototypes: PrototypeList::default(),
             usage_offered: false,
             usage: None,
             tools: None,
@@ -660,6 +671,18 @@ impl StoreState {
                 self.git.remove(&id);
                 self.browser_tabs.retain(|tab| tab.workspace_id != id);
                 self.file_tabs.retain(|tab| tab.workspace_id != id);
+                let before = self.prototypes.sets.len();
+                self.prototypes.sets.retain(|set| set.workspace_id != id);
+                if self.prototypes.sets.len() != before {
+                    self.prototypes.active_count = u32::try_from(
+                        self.prototypes
+                            .sets
+                            .iter()
+                            .filter(|set| !set.archived)
+                            .count(),
+                    )
+                    .unwrap_or(u32::MAX);
+                }
                 self.awaiting_session.remove(&id);
             }
             StoreUpdate::TerminalsResync(mut terminals) => {
@@ -744,6 +767,8 @@ impl StoreState {
             StoreUpdate::FileSearchOffered(offered) => self.file_search_offered = offered,
             StoreUpdate::BrowserTabsOffered(offered) => self.browser_tabs_offered = offered,
             StoreUpdate::FileTabsOffered(offered) => self.file_tabs_offered = offered,
+            StoreUpdate::PrototypesOffered(offered) => self.prototypes_offered = offered,
+            StoreUpdate::PrototypesResync(list) => self.prototypes = list,
             StoreUpdate::BrowserTabsResync(tabs) => self.browser_tabs = tabs,
             StoreUpdate::BrowserTabsWorkspace { workspace_id, list } => {
                 self.browser_tabs

@@ -29,9 +29,10 @@ use massorca_protocol::methods::events::{
     TOPIC_BROWSER_TABS_CHANGED, TOPIC_CONFIG_CHANGED, TOPIC_EXTENSION_DISABLED,
     TOPIC_EXTENSION_ENABLED, TOPIC_EXTENSION_INSTALLED, TOPIC_EXTENSION_REMOVED,
     TOPIC_FILE_TABS_CHANGED, TOPIC_PROJECT_ADDED, TOPIC_PROJECT_CHANGED, TOPIC_PROJECT_REMOVED,
-    TOPIC_SECRET_CHANGED, TOPIC_SECRET_REQUEST_CHANGED, TOPIC_SECRET_REQUESTED, TOPIC_TASK_CHANGED,
-    TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED, TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED,
-    TOPIC_WORKSPACE_REMOVING, TOPIC_WORKSPACE_UPDATED,
+    TOPIC_PROTOTYPES_CHANGED, TOPIC_SECRET_CHANGED, TOPIC_SECRET_REQUEST_CHANGED,
+    TOPIC_SECRET_REQUESTED, TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED,
+    TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED, TOPIC_WORKSPACE_REMOVING,
+    TOPIC_WORKSPACE_UPDATED,
 };
 use massorca_protocol::methods::git::commit::{GitCommitParams, GitCommitted};
 use massorca_protocol::methods::git::diff::{GitDiffFile, GitDiffFileParams};
@@ -67,6 +68,7 @@ use super::files::{self, FileCommand};
 use super::git::{self, Freshness, Watches};
 use super::history::{self, HistoryCommand};
 use super::model_listings::{self, ModelListingCommand};
+use super::prototypes::{self, PrototypeCommand};
 use super::tasks::{self, TaskCommand};
 use massorca_core_remote::bootstrap::RemoteMachine;
 
@@ -199,6 +201,8 @@ pub(crate) enum Command {
     Files(FileCommand),
     /// A browser tab call (`browser-tabs/1`), answered on its oneshot.
     Browser(BrowserCommand),
+    /// A prototype catalog or detail call (`prototypes/1`), answered on its oneshot.
+    Prototypes(PrototypeCommand),
     /// A paired host's Marketplace lists, read on the host's live connection; answered as a store update.
     HostRead {
         host: String,
@@ -1258,6 +1262,10 @@ impl Link {
         self.emit(StoreUpdate::BrowserTabsResync(browser_tabs));
         let file_tabs = files::list_all_tabs(client).await?;
         self.emit(StoreUpdate::FileTabsResync(file_tabs));
+        let prototypes_offered = client.has_capability(massorca_protocol::capabilities::PROTOTYPES);
+        self.emit(StoreUpdate::PrototypesOffered(prototypes_offered));
+        let prototypes = prototypes::list_all(client).await?;
+        self.emit(StoreUpdate::PrototypesResync(prototypes));
         self.emit(StoreUpdate::UsageOffered(
             client.has_capability(massorca_protocol::capabilities::USAGE),
         ));
@@ -1419,6 +1427,9 @@ impl Link {
                             }
                             Some(Command::Browser(command)) => {
                                 browser::spawn_call(client, &self.updates, command);
+                            }
+                            Some(Command::Prototypes(command)) => {
+                                prototypes::spawn_call(client, &self.updates, command);
                             }
                             Some(Command::HostedServices { command, .. }) => {
                                 hosted_services::spawn_local(client, command);
@@ -1635,6 +1646,7 @@ impl Link {
             TOPIC_AGENT_QUEUE_CHANGED => agent_queue::read_one(client, &id).await,
             TOPIC_BROWSER_TABS_CHANGED => browser::list_workspace(client, &id).await,
             TOPIC_FILE_TABS_CHANGED => files::list_workspace_tabs(client, &id).await,
+            TOPIC_PROTOTYPES_CHANGED => prototypes::refresh_for_event(client).await,
             _ => return Outcome::Continue,
         };
         match refetched {
@@ -2024,6 +2036,7 @@ fn spawn_call(
         | Command::History(_)
         | Command::Files(_)
         | Command::Browser(_)
+        | Command::Prototypes(_)
         | Command::Secret(_)
         | Command::HostedServices { .. }
         | Command::Account(_)
@@ -2104,6 +2117,7 @@ fn refuse_while_down(command: Command) {
         Command::History(command) => history::refuse(command, refusal),
         Command::Files(command) => files::refuse(command, refusal),
         Command::Browser(command) => browser::refuse(command, refusal),
+        Command::Prototypes(command) => prototypes::refuse(command, refusal),
         Command::HostExtension { command, .. } => extensions::refuse_while_down(command, refusal),
         Command::HostRead { .. } => {}
         Command::HostAgentStop { reply, .. } => {

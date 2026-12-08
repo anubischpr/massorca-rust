@@ -26,7 +26,7 @@ pub const LOCAL_HOST: &str = "This PC";
 const USAGE_SLOTS: usize = 6;
 
 /// The snapshot for a service store: projects with their workspaces under one host row, each with the
-/// agent sessions it runs, and the service's own status. Usage and prototypes do not exist in the service yet.
+/// agent sessions it runs, the service's own status, usage rings, and the active prototype count (WS-41).
 pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
     let reach = reach_of(state, now);
     let listed = |workspace: &Workspace| {
@@ -116,7 +116,7 @@ pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
         },
         session_title: None,
         active_session: None,
-        prototypes: 0,
+        prototypes: state.prototypes.active_count,
         service_status: Some(service_status(&state.connection, now)),
         service_notice: service_notice(state),
         preflight: preflight_notice(
@@ -322,7 +322,7 @@ fn remote_owner_of(_project: &Project) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::navigation::Mode;
+    use crate::model::navigation::{Mode, Page};
     use crate::model::shell::AgentState;
     use crate::model::sidebar::{SidebarContent, TreeRow, sidebar_content};
     use crate::service::{
@@ -1041,5 +1041,53 @@ mod tests {
             snapshot.projects[0].hosts[0].reach,
             HostReach::Unreachable { minutes: 5 }
         ));
+    }
+
+    #[test]
+    fn service_snapshot_and_sidebar_reflect_active_prototype_count_from_store() {
+        use massorca_protocol::methods::prototypes::{PrototypeList, PrototypeSetSummary};
+
+        let now = Instant::now();
+        let mut state = loaded(now);
+        assert_eq!(service_snapshot(&state, now).prototypes, 0);
+
+        state.apply(
+            StoreUpdate::PrototypesResync(PrototypeList {
+                sets: vec![
+                    PrototypeSetSummary {
+                        id: "set-1".into(),
+                        workspace_id: "w1".into(),
+                        ..Default::default()
+                    },
+                    PrototypeSetSummary {
+                        id: "set-2".into(),
+                        workspace_id: "w2".into(),
+                        ..Default::default()
+                    },
+                    PrototypeSetSummary {
+                        id: "set-arch".into(),
+                        workspace_id: "w2".into(),
+                        archived: true,
+                        ..Default::default()
+                    },
+                ],
+                active_count: 2,
+                truncated: false,
+            }),
+            now,
+        );
+
+        let snapshot = service_snapshot(&state, now);
+        assert_eq!(snapshot.prototypes, 2);
+        let SidebarContent::Workspaces { nav, .. } = sidebar_content(&snapshot, Mode::Workspaces)
+        else {
+            panic!("workspaces content expected");
+        };
+        assert_eq!(nav[0].count, Some(2));
+        assert_eq!(nav[0].page, Some(Page::Prototypes));
+
+        // Removing workspace w1 removes its active set and updates the count.
+        state.apply(StoreUpdate::WorkspaceGone("w1".into()), now);
+        assert_eq!(service_snapshot(&state, now).prototypes, 1);
     }
 }
