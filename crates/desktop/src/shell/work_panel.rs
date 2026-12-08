@@ -110,7 +110,7 @@ impl Shell {
     /// selected terminal.
     pub(super) fn work_frame(&self, shell: WeakEntity<Shell>, cx: &App) -> WorkFrame {
         let state = self.store.read(cx).state();
-        let workspace = self.model.selected_workspace().map(str::to_owned);
+        let workspace = self.model.current_workspace().map(str::to_owned);
         let strip = match &workspace {
             Some(id) => terminal_strip(state, id, self.model.terminal_selection()),
             None => TerminalStrip::default(),
@@ -363,7 +363,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.model.selected_workspace().map(str::to_owned) else {
+        let Some(workspace) = self.model.current_workspace().map(str::to_owned) else {
             return;
         };
         let strip = terminal_strip(
