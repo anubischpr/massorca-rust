@@ -60,7 +60,7 @@ const MARA: BotId = BotId(1);
 const BRUNO: BotId = BotId(2);
 const IRIS: BotId = BotId(3);
 
-fn bot(id: BotId, name: &str, role: &str, kind: &str) -> Bot {
+fn bot(id: BotId, name: &str, role: &str, kind: &str, character: TeamCharacter) -> Bot {
     Bot {
         id,
         name: name.into(),
@@ -71,6 +71,7 @@ fn bot(id: BotId, name: &str, role: &str, kind: &str) -> Bot {
         effort: None,
         kind_unavailable: None,
         skills: Vec::new(),
+        character,
     }
 }
 
@@ -177,9 +178,22 @@ fn desarrollo() -> Team {
                 "Mara",
                 "Leads the team. Splits a composite requirement by competence.",
                 "claude",
+                TeamCharacter::Square,
             ),
-            bot(BRUNO, "Bruno", "API and server work.", "codex"),
-            bot(IRIS, "Iris", "Copy and product text.", "antigravity"),
+            bot(
+                BRUNO,
+                "Bruno",
+                "API and server work.",
+                "codex",
+                TeamCharacter::Circle,
+            ),
+            bot(
+                IRIS,
+                "Iris",
+                "Copy and product text.",
+                "antigravity",
+                TeamCharacter::Hexagon,
+            ),
         ],
         lead: Some(MARA),
         workspaces: false,

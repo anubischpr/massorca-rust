@@ -5,6 +5,7 @@ use super::filters::keeps;
 use super::state::{TeamError, TeamsState};
 use super::types::{BoardOwner, Column, Pick, Task, TaskId};
 use crate::model::shell::HostReach;
+use massorca_protocol::methods::teams::TeamCharacter;
 
 /// One card of a Board column, as the page draws it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,6 +13,7 @@ pub struct CardView {
     pub id: TaskId,
     pub title: String,
     pub bot: Option<String>,
+    pub bot_character: Option<TeamCharacter>,
     pub time: Option<String>,
     pub note: Option<String>,
     pub reach: HostReach,
@@ -173,6 +175,10 @@ impl TeamsState {
                 .bot
                 .and_then(|id| team.bot(id))
                 .map(|bot| bot.name.clone()),
+            bot_character: task
+                .bot
+                .and_then(|id| team.bot(id))
+                .map(|bot| bot.character),
             time: task.time.clone(),
             note: task.note.clone(),
             reach: task.reach,

@@ -7,7 +7,7 @@ use std::fmt;
 
 use super::super::Shell;
 use super::room_mentions::{MentionSuggestions, suggestions_row};
-use super::{team_pill, team_shape};
+use super::{bot_character_state, team_character_state, team_pill, team_shape};
 use crate::model::canvas::Canvas;
 use crate::model::teams::{
     BotId, EMPTY_ROOM, NO_BOTS, RoomChild, RoomLine, RoomTask, RoomView, Speaker, Team, TeamId,
@@ -27,7 +27,7 @@ use massorca_ui::components::checkbox::Checkbox;
 use massorca_ui::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuView};
 use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::scroll_area::{ScrollArea, ScrollAxis};
-use massorca_ui::components::team_character::TeamCharacterMark;
+use massorca_ui::components::team_character::{CharacterState, TeamCharacterMark};
 use massorca_ui::components::text_field::{TextField, TextFieldEvent};
 use massorca_ui::tokens::{
     RADIUS_LG, SIZE_AVATAR_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, TYPE_BODY,
@@ -468,6 +468,7 @@ pub(in crate::shell) fn conference_page(
             TeamPage::Conference(team_id),
             &frame.team.name,
             frame.team.character,
+            team_character_state(&frame.team),
             &frame.shell,
             window,
             cx,
@@ -518,11 +519,12 @@ fn bots_row(team: &Team, theme: &Theme) -> impl IntoElement {
         .flex()
         .items_center()
         .gap(px(SPACE_1))
-        .children(
-            team.bots
-                .iter()
-                .map(|bot| TeamCharacterMark::new(team_shape(team.character), bot.name.clone())),
-        )
+        .children(team.bots.iter().map(|bot| {
+            TeamCharacterMark::new(team_shape(bot.character), bot.name.clone())
+                .id(format!("room-header-bot-char-{}", bot.id.0))
+                .size(22.0)
+                .state(bot_character_state(team, bot.id))
+        }))
         .child(
             div()
                 .ml(px(SPACE_1))
@@ -556,10 +558,14 @@ fn line_view(line: &RoomLine, frame: &RoomFrame, theme: &Theme) -> AnyElement {
             )
             .into_any_element(),
         speaker => {
-            let (name, lead) = match speaker {
-                Speaker::Bot { name, lead } => (name.clone(), *lead),
-                Speaker::Room => (ROOM_SPEAKER.to_owned(), false),
-                _ => ("A removed bot".to_owned(), false),
+            let (name, lead, character) = match speaker {
+                Speaker::Bot {
+                    name,
+                    lead,
+                    character,
+                } => (name.clone(), *lead, *character),
+                Speaker::Room => (ROOM_SPEAKER.to_owned(), false, team.character),
+                _ => ("A removed bot".to_owned(), false, team.character),
             };
             let meta = div()
                 .flex()
@@ -642,7 +648,14 @@ fn line_view(line: &RoomLine, frame: &RoomFrame, theme: &Theme) -> AnyElement {
                 .gap(px(SPACE_3))
                 .debug_selector(|| "room-bot-line".to_owned())
                 .child(
-                    TeamCharacterMark::new(team_shape(team.character), name).size(SIZE_AVATAR_MD),
+                    TeamCharacterMark::new(team_shape(character), name)
+                        .id(format!("room-line-char-{}", line.id))
+                        .size(SIZE_AVATAR_MD)
+                        .state(if matches!(speaker, Speaker::Bot { .. }) {
+                            CharacterState::Idle
+                        } else {
+                            CharacterState::Unreachable
+                        }),
                 )
                 .child(body)
                 .into_any_element()
@@ -963,6 +976,7 @@ mod tests {
             lead,
             created_at_ms: 1,
             skills: Vec::new(),
+            character: massorca_protocol::methods::teams::TeamCharacter::Triangle,
         }
     }
 

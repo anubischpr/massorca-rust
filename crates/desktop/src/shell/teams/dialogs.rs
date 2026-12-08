@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::super::Shell;
 use super::bot_choice::{BotPickerCatalog, OpenedBotChoice, bot_picker, kind_id, sent_values};
 use super::bot_skills::{SkillChips, skills_view};
+use super::character_picker::character_picker;
 use super::new_project::{NewProjectDialog, new_project_view};
 use super::team_bots::bots_section;
 use crate::model::agent_kinds::{
@@ -16,9 +17,8 @@ use crate::model::agent_models::{featured_rows, listing_reasons};
 use crate::model::marketplace::MarketplaceItemId;
 use crate::model::navigation::MarketplacePage;
 use crate::model::teams::{
-    Bot, BotChange, BotForm, BotId, CHARACTER_CHOICES, MemoryId, NewBot, NewTeam, ProjectId,
-    TeamChange, TeamError, TeamForm, TeamId, TeamPage, TeamsState, check_name,
-    new_team_access_hint,
+    Bot, BotChange, BotForm, BotId, MemoryId, NewBot, NewTeam, ProjectId, TeamChange, TeamError,
+    TeamForm, TeamId, TeamPage, TeamsState, check_name, new_team_access_hint,
 };
 use crate::service::ServiceHandle;
 use crate::shell::start_page::agent_brands;
@@ -39,7 +39,7 @@ use massorca_ui::components::select::{SelectEvent, SelectView};
 use massorca_ui::components::switch::Switch;
 use massorca_ui::components::text_field::{TextField, TextFieldEvent};
 use massorca_ui::tokens::{SPACE_1, SPACE_3, TYPE_BODY_SM, TYPE_LABEL};
-use massorca_ui::{ActiveTheme, TextStyled};
+use massorca_ui::{ActiveTheme, TextStyled, Theme};
 
 /// Why an Add bot form cannot be sent when the service lists no kind a bot can run on.
 const NO_AGENT_KIND: &str = "No agent kind is installed on this service.";
@@ -68,7 +68,6 @@ pub(in crate::shell) enum TeamFormMode {
     },
     Edit {
         team: TeamId,
-        shape: Entity<SelectView>,
         character: TeamCharacter,
         /// The values the form opened with; the edit sends only what differs from them.
         opened: TeamForm,
@@ -104,6 +103,7 @@ pub(in crate::shell) struct AddBotDialog {
     team: TeamId,
     /// Set on the Edit bot form: the bot it changes and the values it opened with.
     edit: Option<BotEdit>,
+    character: TeamCharacter,
     name: Entity<TextField>,
     role: Entity<TextField>,
     /// The kinds the service lists, the ones this host cannot run included: those keep their Marketplace links.
@@ -140,6 +140,7 @@ impl AddBotDialog {
             model,
             effort,
             skills: self.skills.chosen.clone(),
+            character: self.character,
         }
     }
 
@@ -417,13 +418,31 @@ impl Shell {
             cx,
         );
         self.ask_skills_once(cx);
-        let edit = bot.map(|current| BotEdit {
+        let edit = bot.as_ref().map(|current| BotEdit {
             bot: current.id,
-            opened: BotForm::of(&current),
+            opened: BotForm::of(current),
         });
+        let character = bot.as_ref().map_or_else(
+            || {
+                let team_bots = self
+                    .model
+                    .teams()
+                    .team(team)
+                    .map(|t| t.bots.as_slice())
+                    .unwrap_or_default();
+                TeamCharacter::ALL
+                    .into_iter()
+                    .find(|candidate| !team_bots.iter().any(|b| b.character == *candidate))
+                    .unwrap_or_else(|| {
+                        TeamCharacter::ALL[team_bots.len() % TeamCharacter::ALL.len()]
+                    })
+            },
+            |current| current.character,
+        );
         self.team_dialog = Some(TeamDialog::AddBot(Box::new(AddBotDialog {
             team,
             edit,
+            character,
             name,
             role,
             kinds,
@@ -457,15 +476,22 @@ impl Shell {
         cx.notify();
     }
 
-    /// Chooses the shape at `index` on the Edit team form; an index the form does not offer keeps the shape.
-    pub(super) fn set_edit_team_shape(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// Chooses the character on the Edit team form.
+    pub(super) fn set_edit_team_character(&mut self, next: TeamCharacter, cx: &mut Context<Self>) {
         if let Some(TeamDialog::Team(TeamFormDialog {
             mode: TeamFormMode::Edit { character, .. },
             ..
         })) = &mut self.team_dialog
-            && let Some(&(shape, _)) = CHARACTER_CHOICES.get(index)
         {
-            *character = shape;
+            *character = next;
+        }
+        cx.notify();
+    }
+
+    /// Chooses the character on the Add/Edit bot form.
+    pub(super) fn set_bot_character(&mut self, next: TeamCharacter, cx: &mut Context<Self>) {
+        if let Some(TeamDialog::AddBot(dialog)) = &mut self.team_dialog {
+            dialog.character = next;
         }
         cx.notify();
     }
@@ -667,6 +693,7 @@ impl Shell {
                         kind: form.kind,
                         model: form.model,
                         effort: form.effort,
+                        character: Some(form.character),
                     },
                 )
                 .map(|_| ()),
@@ -694,7 +721,8 @@ impl Shell {
         let job = dialog.role.read(cx).text().trim().to_owned();
         let kind = dialog.kind(cx);
         let form = dialog.form(cx);
-        let (model, effort, skills) = (form.model, form.effort, form.skills);
+        let (model, effort, skills, character) =
+            (form.model, form.effort, form.skills, form.character);
         let no_kinds = dialog.kinds.is_empty();
         let team = self.team_key(dialog.team, cx);
         let form = TeamDialog::AddBot(Box::new(dialog));
@@ -724,6 +752,7 @@ impl Shell {
             effort,
             lead: false,
             skills,
+            character: Some(character),
         };
         cx.spawn(async move |this, cx| {
             let answer = service.add_bot(params).await;
@@ -774,6 +803,7 @@ impl Shell {
             effort: change.effort,
             lead: None,
             skills: change.skills,
+            character: change.character,
         };
         cx.spawn(async move |this, cx| {
             let answer = service.update_bot(params).await;
@@ -1053,35 +1083,17 @@ impl Shell {
         let (purpose, purpose_events) =
             watched_field("Purpose", "What the team is for (optional)", window, cx);
         purpose.update(cx, |field, cx| field.set_text(&current.purpose, window, cx));
-        let shape_index = CHARACTER_CHOICES
-            .iter()
-            .position(|(shape, _)| *shape == current.character)
-            .unwrap_or(0);
-        let shape = cx.new(|cx| {
-            SelectView::new(CHARACTER_CHOICES.iter().map(|(_, label)| *label), cx)
-                .label("Shape")
-                .selected(Some(shape_index))
-                .layer(OverlayLayer::Dialog)
-        });
-        let shape_events = cx.subscribe_in(
-            &shape,
-            window,
-            |shell, _, event: &SelectEvent, _, cx| match event {
-                SelectEvent::Changed(index) => shell.set_edit_team_shape(*index, cx),
-            },
-        );
         self.team_dialog = Some(TeamDialog::Team(TeamFormDialog {
             name,
             purpose,
             mode: TeamFormMode::Edit {
                 team,
-                shape,
                 character: current.character,
                 opened: TeamForm::of(&current),
             },
             workspaces: current.workspaces,
             error: None,
-            _subscriptions: vec![name_events, purpose_events, shape_events],
+            _subscriptions: vec![name_events, purpose_events],
         }));
         cx.notify();
     }
@@ -1205,10 +1217,25 @@ fn team_form_view(
     body = match &form.mode {
         TeamFormMode::New {
             lead, host_select, ..
-        } => body.child(lead.clone()).child(host_select.clone()),
-        TeamFormMode::Edit { team, shape, .. } => body
-            .child(shape.clone())
-            .child(bots_section(*team, teams, shell, cx)),
+        } => body
+            .child(labeled_field("Lead bot", lead.clone(), &theme))
+            .child(labeled_field("Host", host_select.clone(), &theme)),
+        TeamFormMode::Edit {
+            team, character, ..
+        } => {
+            let pick_shell = shell.clone();
+            body.child(character_picker(
+                "edit-team",
+                *character,
+                move |next, cx| {
+                    let _ = pick_shell.update(cx, |shell, cx| {
+                        shell.set_edit_team_character(next, cx);
+                    });
+                },
+                cx,
+            ))
+            .child(bots_section(*team, teams, shell, cx))
+        }
     };
     body = body.child(
         div()
@@ -1250,27 +1277,53 @@ fn team_form_view(
     dialog
 }
 
-fn add_bot_view(form: &AddBotDialog, shell: &WeakEntity<Shell>, cx: &App) -> Dialog {
-    let theme = *cx.theme();
-    let agent_and_model = div()
+fn labeled_field(
+    label: &'static str,
+    control: impl IntoElement,
+    theme: &Theme,
+) -> impl IntoElement {
+    let selector = format!(
+        "{}-field-label",
+        label.to_ascii_lowercase().replace(' ', "-")
+    );
+    div()
         .flex()
         .flex_col()
         .gap(px(SPACE_1))
         .child(
             div()
+                .debug_selector(move || selector.clone())
                 .text_style(TYPE_LABEL)
                 .text_color(theme.palette.text.secondary)
-                .child("Agent and model"),
+                .child(label),
         )
-        .child(form.picker.clone());
+        .child(control)
+}
+
+fn add_bot_view(form: &AddBotDialog, shell: &WeakEntity<Shell>, cx: &App) -> Dialog {
+    let theme = *cx.theme();
+    let pick_shell = shell.clone();
+    let character = character_picker(
+        "add-bot",
+        form.character,
+        move |next, cx| {
+            let _ = pick_shell.update(cx, |shell, cx| shell.set_bot_character(next, cx));
+        },
+        cx,
+    );
     let body = div()
         .flex()
         .flex_col()
         .gap(px(SPACE_3))
+        .child(character)
         .child(form.name.clone())
         .child(form.role.clone())
-        .child(agent_and_model)
-        .child(form.host_select.clone())
+        .child(labeled_field(
+            "Agent and model",
+            form.picker.clone(),
+            &theme,
+        ))
+        .child(labeled_field("Host", form.host_select.clone(), &theme))
         .children(
             form.unavailable
                 .iter()
@@ -1882,6 +1935,7 @@ mod tests {
             lead: true,
             created_at_ms: 1,
             skills: Vec::new(),
+            character: TeamCharacter::Triangle,
         });
         record
     }
@@ -2003,8 +2057,9 @@ mod tests {
             shell.open_team_edit(TeamId(1), window, cx);
         });
         cx.run_until_parked();
+        draw(cx);
+        click(cx, "char-option-square");
         rig.shell.update(cx, |shell, cx| {
-            shell.set_edit_team_shape(1, cx);
             shell.set_team_workspaces(true, cx);
         });
         rig.shell
@@ -2545,5 +2600,73 @@ mod tests {
             panic!("the edit goes to the service");
         };
         assert_eq!(params.skills, Some(vec!["deploy".to_owned()]));
+    }
+
+    #[gpui::test]
+    fn add_bot_renders_character_picker_host_label_and_skill_chips_and_sends_character(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        connect(&rig, vec![claude_options()], team("t1", "Desarrollo"), cx);
+        rig.shell.update_in(cx, |shell, window, cx| {
+            shell.open_add_bot(TeamId(1), window, cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+
+        for selector in [
+            "char-option-square",
+            "char-option-circle",
+            "char-option-triangle",
+            "char-option-hexagon",
+            "char-option-diamond",
+            "char-option-blob",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_some(),
+                "character option {selector} must render"
+            );
+        }
+        assert!(
+            cx.debug_bounds("host-field-label").is_some(),
+            "Host label must be visible above host selector"
+        );
+        assert!(
+            cx.debug_bounds("bot-skill-chips").is_some(),
+            "Skills chip container must render"
+        );
+
+        click(cx, "char-option-blob");
+        let name = bot_form(&rig.shell, cx, |form| form.name.clone());
+        name.update_in(cx, |field, window, cx| field.set_text("Ada", window, cx));
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
+        cx.run_until_parked();
+        let Some(Command::Team(TeamCommand::AddBot { params, .. })) = next_call(&mut rig) else {
+            panic!("the bot goes to the service");
+        };
+        assert_eq!(params.character, Some(TeamCharacter::Blob));
+    }
+
+    #[gpui::test]
+    fn edit_bot_prefills_and_updates_character(cx: &mut TestAppContext) {
+        let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+        let mut record = team_with_nora();
+        record.bots[0].character = TeamCharacter::Hexagon;
+        connect(&rig, vec![claude_options()], record, cx);
+        open_first_bot_edit(&rig.shell, cx);
+
+        assert_eq!(
+            bot_form(&rig.shell, cx, |form| form.character),
+            TeamCharacter::Hexagon
+        );
+        click(cx, "char-option-diamond");
+        rig.shell
+            .update(cx, |shell, cx| shell.submit_team_dialog(cx));
+        cx.run_until_parked();
+        let Some(Command::Team(TeamCommand::UpdateBot { params, .. })) = next_call(&mut rig) else {
+            panic!("the edit goes to the service");
+        };
+        assert_eq!(params.character, Some(TeamCharacter::Diamond));
     }
 }

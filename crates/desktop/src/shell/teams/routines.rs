@@ -4,7 +4,7 @@
 
 use super::super::Shell;
 use super::routine_service::ROUTINE_GONE;
-use super::team_pill;
+use super::{team_character_state, team_pill};
 use crate::model::shell::HostReach;
 use crate::model::shell_state::ShellModel;
 use crate::model::teams::{
@@ -56,6 +56,7 @@ pub(in crate::shell) fn routines_page(
                     TeamPage::Routines(team),
                     &team_data.name,
                     team_data.character,
+                    team_character_state(team_data),
                     shell,
                     window,
                     cx,

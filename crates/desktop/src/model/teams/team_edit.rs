@@ -58,12 +58,12 @@ impl TeamChange {
 
 /// The shapes an edit offers, in the order the form lists them, with the words it shows.
 pub const CHARACTER_CHOICES: [(TeamCharacter, &str); 6] = [
-    (TeamCharacter::Triangle, "Triangle"),
     (TeamCharacter::Square, "Square"),
     (TeamCharacter::Circle, "Circle"),
-    (TeamCharacter::Diamond, "Diamond"),
+    (TeamCharacter::Triangle, "Triangle"),
     (TeamCharacter::Hexagon, "Hexagon"),
-    (TeamCharacter::Star, "Star"),
+    (TeamCharacter::Diamond, "Diamond"),
+    (TeamCharacter::Blob, "Blob"),
 ];
 
 #[cfg(test)]
@@ -132,14 +132,14 @@ mod tests {
     fn a_shape_and_the_workspaces_flag_are_sent_when_they_change() {
         let team = desarrollo();
         let form = TeamForm {
-            character: TeamCharacter::Star,
+            character: TeamCharacter::Blob,
             workspaces: !team.workspaces,
             ..form_of(&team)
         };
         assert_eq!(
             TeamChange::between(&form_of(&team), &form),
             Ok(TeamChange {
-                character: Some(TeamCharacter::Star),
+                character: Some(TeamCharacter::Blob),
                 workspaces: Some(!team.workspaces),
                 ..TeamChange::default()
             })

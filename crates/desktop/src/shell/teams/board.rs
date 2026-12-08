@@ -6,7 +6,7 @@ use super::super::Shell;
 use super::super::sidebar::row_focus;
 use super::access::access_control;
 use super::filters::board_filter_button;
-use super::team_pill;
+use super::{team_character_state, team_pill, team_shape};
 use crate::model::shell::HostReach;
 use crate::model::shell_state::ShellModel;
 use crate::model::teams::{
@@ -23,6 +23,7 @@ use massorca_protocol::methods::teams::TeamCharacter;
 use massorca_ui::components::agent_status::AgentState as GlyphState;
 use massorca_ui::components::board_column::{BoardCard, BoardColumn};
 use massorca_ui::components::scroll_area::{ScrollArea, ScrollAxis};
+use massorca_ui::components::team_character::CharacterState;
 use massorca_ui::tokens::{SPACE_3, SPACE_4, SPACE_5, TYPE_BODY_SM, TYPE_CAPTION, TYPE_TITLE_SM};
 use massorca_ui::{ActiveTheme, TextStyled, Theme};
 use std::future::Future;
@@ -50,6 +51,7 @@ pub(in crate::shell) fn board_page(
     let team_data = state.team(team);
     let team_name = team_data.map_or("", |team| team.name.as_str());
     let character = team_data.map_or(TeamCharacter::Unknown, |team| team.character);
+    let character_state = team_data.map_or(CharacterState::Idle, team_character_state);
     // One row holds the title, the team pill and the note, with the Filter button at the end and a
     // rule under them (bt-board `.head`).
     let header = div()
@@ -68,7 +70,15 @@ pub(in crate::shell) fn board_page(
                 .text_color(theme.palette.text.primary)
                 .child("Board"),
         )
-        .child(team_pill(page, team_name, character, shell, window, cx))
+        .child(team_pill(
+            page,
+            team_name,
+            character,
+            character_state,
+            shell,
+            window,
+            cx,
+        ))
         .children(team_data.map(|team| {
             access_control(
                 team,
@@ -165,7 +175,15 @@ fn board_card(
     let built = BoardCard::new(format!("task-{}", card.id.0), card.title.clone(), focus)
         .lifted(card.lifted);
     let mut built = match card.bot.as_deref() {
-        Some(bot) => built.bot(bot),
+        Some(bot) => {
+            let built = built.bot(bot);
+            match card.bot_character {
+                Some(character) => {
+                    built.bot_character(team_shape(character), card_character_state(card, column))
+                }
+                None => built,
+            }
+        }
         None => built.unassigned(),
     };
     if let Some((state, word)) = status_of(column) {
@@ -196,6 +214,19 @@ fn board_card(
             window.prevent_default();
         }
     })
+}
+
+/// Character state for a Board card's assigned bot.
+fn card_character_state(card: &CardView, column: Column) -> CharacterState {
+    if matches!(card.reach, HostReach::Unreachable { .. }) {
+        return CharacterState::Unreachable;
+    }
+    match column {
+        Column::Open => CharacterState::Idle,
+        Column::Running => CharacterState::Working,
+        Column::Waiting => CharacterState::Waiting,
+        Column::Done => CharacterState::Done,
+    }
 }
 
 /// The status a card shows in each column. Open cards are unassigned and show none.

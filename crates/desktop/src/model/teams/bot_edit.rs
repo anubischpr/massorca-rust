@@ -1,6 +1,8 @@
 //! The Edit bot form: a bot's name, job, agent kind, skills and Advanced options, and the fields an edit sends
 //! (`team.bot_update`).
 
+use massorca_protocol::methods::teams::TeamCharacter;
+
 use super::state::{TeamError, check_name};
 use super::types::Bot;
 
@@ -17,6 +19,8 @@ pub struct BotForm {
     pub effort: Option<String>,
     /// The skill names the bot keeps, in order.
     pub skills: Vec<String>,
+    /// The bot's character shape.
+    pub character: TeamCharacter,
 }
 
 /// The fields an edit changes; `None` leaves a field as it is.
@@ -31,6 +35,8 @@ pub struct BotChange {
     pub effort: Option<String>,
     /// The whole new list when the skills changed; an empty list clears them.
     pub skills: Option<Vec<String>>,
+    /// The bot's character shape when changed.
+    pub character: Option<TeamCharacter>,
 }
 
 impl BotForm {
@@ -43,6 +49,7 @@ impl BotForm {
             model: bot.model.clone(),
             effort: bot.effort.clone(),
             skills: bot.skills.clone(),
+            character: bot.character,
         }
     }
 }
@@ -60,6 +67,7 @@ impl BotChange {
             model: changed_option(&opened.model, &form.model),
             effort: changed_option(&opened.effort, &form.effort),
             skills: (form.skills != opened.skills).then(|| form.skills.clone()),
+            character: (form.character != opened.character).then_some(form.character),
         })
     }
 
@@ -87,6 +95,7 @@ mod tests {
             model: None,
             effort: None,
             skills: Vec::new(),
+            character: TeamCharacter::Triangle,
         }
     }
 
@@ -208,6 +217,7 @@ mod tests {
             agent: None,
             kind_unavailable: None,
             skills: vec!["review".into()],
+            character: TeamCharacter::Triangle,
         };
         assert_eq!(
             BotForm::of(&bot),
