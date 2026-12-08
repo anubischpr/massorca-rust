@@ -85,6 +85,9 @@ pub const AGENT_ARCHIVE: &str = "agent-archive/1";
 /// `agent.start` without a `workspace`: the session runs in the conversations folder, in a folder of its own (decision
 /// 0094).
 pub const AGENT_NO_PROJECT: &str = "agent-no-project/1";
+/// Unified launch intent (`agent.launch`, decision 0250): combines workspace lookup or creation with starting a
+/// terminal or structured chat session and returns a structured launch receipt with placement and delivery details.
+pub const AGENT_LAUNCH: &str = "agent-launch/1";
 /// `model` and `effort` on `agent.start` (decision 0094): passed to the flags the kind declares for them.
 pub const AGENT_OPTIONS: &str = "agent-options/1";
 /// `attachments` on `agent.prompt` and `agent.queue` (decision 0172): files of the session's workspace sent with a prompt,

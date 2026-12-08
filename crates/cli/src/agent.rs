@@ -3,6 +3,7 @@
 //! Each call connects on its own; a session keeps running after the command that started it exits.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -10,13 +11,16 @@ use clap::{Args, Subcommand, ValueEnum};
 use massorca_client::{Client, ClientError, Subscription};
 use massorca_protocol::methods::agents::{
     ActivityState, AgentBringBackParams, AgentDelegateParams, AgentForgetParams, AgentForkParams,
-    AgentKind, AgentListParams, AgentModels, AgentModelsParams, AgentPromptParams,
-    AgentResumeParams, AgentSession, AgentSessionList, AgentSetModeParams, AgentSetOptionsParams,
-    AgentStartParams, AgentWatchEvent, AgentWatchParams, KindEffort, KindModel, ModelSource,
-    PromptAttachment,
+    AgentKind, AgentLaunchParams, AgentLaunchReceipt, AgentListParams, AgentModels,
+    AgentModelsParams, AgentPromptParams, AgentResumeParams, AgentSession, AgentSessionList,
+    AgentSetModeParams, AgentSetOptionsParams, AgentStartParams, AgentWatchEvent, AgentWatchParams,
+    KindEffort, KindModel, LaunchDeliveryStatus, LaunchMode, LaunchPlacementKind,
+    LaunchWorkspaceCreate, ModelSource, PromptAttachment,
 };
 use massorca_protocol::methods::agents::{AgentQueueEditParams, AgentQueueParams};
+use massorca_protocol::methods::chat::RunType;
 use massorca_protocol::methods::terminals::TerminalState;
+use massorca_protocol::methods::workspaces::{BaseRefresh, WorkspaceSetup};
 
 use crate::agent_accounts::{self, AccountsCommand};
 use crate::agent_credentials::{self, CredentialsCommand};
@@ -25,6 +29,7 @@ use crate::agent_settings::{self, SettingsCommand};
 use crate::agent_text;
 use crate::agent_title::{self, AgentTitleArgs};
 use crate::connect::connect;
+use crate::cwd_path::PathRules;
 use crate::error::{CliError, exit};
 use crate::output::Output;
 use crate::stream_reconnect;
@@ -39,6 +44,8 @@ pub enum AgentCommand {
     Models(ModelsArgs),
     /// Starts an agent in a workspace. The agent keeps running after this command exits.
     Start(AgentStartArgs),
+    /// Resolves or creates a workspace and launches an agent with a structured launch receipt (decision 0250).
+    Launch(Box<AgentLaunchArgs>),
     /// Lists agent sessions, newest first: every session, or those of one workspace.
     List(AgentListArgs),
     /// Shows one session's execution and activity, or every session's when none is named.
@@ -395,6 +402,102 @@ pub struct AgentStartArgs {
     pub args: Vec<String>,
 }
 
+/// Execution surface preference for `agent launch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LaunchSurface {
+    Terminal,
+    Chat,
+    Auto,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentLaunchArgs {
+    /// Agent kind, for example claude.
+    pub kind: String,
+    /// Existing workspace id, name or path. With --project and --create-if-missing, finds the workspace in that
+    /// project or creates one named by it if missing.
+    #[arg(long, value_name = "WORKSPACE")]
+    pub workspace: Option<String>,
+    /// Project id, name or path. Creates a new workspace there unless --workspace selects an existing one.
+    #[arg(long, value_name = "PROJECT")]
+    pub project: Option<String>,
+    /// Name of the workspace to create in --project; generated when omitted.
+    #[arg(long, value_name = "NAME", requires = "project")]
+    pub name: Option<String>,
+    /// Branch to create or check out when creating a worktree in --project.
+    #[arg(long, value_name = "BRANCH", requires = "project")]
+    pub branch: Option<String>,
+    /// Base ref for the new branch when creating a worktree in --project.
+    #[arg(long, value_name = "REF", requires = "project")]
+    pub base: Option<String>,
+    /// Check out an existing local branch when creating a worktree in --project.
+    #[arg(long, requires = "project")]
+    pub existing_branch: bool,
+    /// Fetch the base from its remote first when creating a worktree in --project.
+    #[arg(long, requires = "project")]
+    pub refresh_base: bool,
+    /// Directory of the worktree to create in --project.
+    #[arg(long, value_name = "DIR", requires = "project")]
+    pub path: Option<PathBuf>,
+    /// Do not run the setup script of the new worktree's `orca.yaml`.
+    #[arg(long, requires = "project")]
+    pub no_setup: bool,
+    /// Move on to `NAME-2` .. `NAME-100` if the created workspace name, branch or folder is taken.
+    #[arg(long, requires = "project")]
+    pub unique: bool,
+    /// Register the project's own checkout as its workspace without creating a worktree or branch.
+    #[arg(long, requires = "project")]
+    pub in_place: bool,
+    /// When both --project and --workspace are given, create the workspace in --project if it does not exist yet.
+    #[arg(long, requires_all = ["project", "workspace"])]
+    pub create_if_missing: bool,
+    /// Preferred execution surface: `terminal` (default), `chat`, or `auto` (chat with terminal fallback).
+    #[arg(long, value_enum, value_name = "SURFACE")]
+    pub surface: Option<LaunchSurface>,
+    /// Shorthand for `--surface chat`.
+    #[arg(long, conflicts_with = "surface")]
+    pub chat: bool,
+    /// Allow `--surface chat` / `--chat` to fall back to a terminal session when chat is unsupported.
+    #[arg(long)]
+    pub fallback: bool,
+    /// The first prompt, at most 8 KiB.
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    pub prompt: Option<String>,
+    /// Declare that the agent does not write; it does not hold the workspace's single writing slot.
+    #[arg(long)]
+    pub read_only: bool,
+    /// Title of the session.
+    #[arg(long, value_name = "TITLE")]
+    pub title: Option<String>,
+    /// The permission mode, one the kind lists in `agent kinds`; the kind's default otherwise.
+    #[arg(long, value_name = "MODE")]
+    pub mode: Option<String>,
+    /// The model, passed to the kind's model flag.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// The reasoning effort, passed to the kind's effort flag.
+    #[arg(long, value_name = "EFFORT")]
+    pub effort: Option<String>,
+    /// Fast mode: passed to the settings the kind declares for it.
+    #[arg(long)]
+    pub fast: bool,
+    /// Account to run under, instead of the project's choice or the kind's active account.
+    #[arg(long, value_name = "ACCOUNT")]
+    pub account: Option<String>,
+    /// Idempotency key: repeating the call returns the stored launch receipt without starting another run.
+    #[arg(long, value_name = "ID")]
+    pub request_id: Option<String>,
+    /// A variable set in the run, repeatable.
+    #[arg(long = "env", value_name = "KEY=VALUE", value_parser = agent_settings::EnvParser)]
+    pub env: Vec<agent_settings::EnvVar>,
+    /// Do not write folder trust into the vendor's own home when starting without a MassOrca account.
+    #[arg(long = "no-trust-vendor-home")]
+    pub no_trust_vendor_home: bool,
+    /// Arguments passed to the agent after its own, given after `--`.
+    #[arg(last = true, value_name = "ARGS")]
+    pub args: Vec<String>,
+}
+
 #[derive(Debug, Args)]
 pub struct AgentPromptArgs {
     /// Session id, or a unique prefix of at least 8 characters.
@@ -613,6 +716,12 @@ pub async fn execute(
                 client.agent_start(&params).await?
             };
             output.success(&started, &agent_text::session_details(&started));
+        }
+        AgentCommand::Launch(args) => {
+            let paths = PathRules::for_target(target);
+            let params = launch_params(*args, paths)?;
+            let receipt = client.agent_launch(&params).await?;
+            output.success(&receipt, &launch_receipt_lines(&receipt));
         }
         AgentCommand::List(args) => {
             let list = client
@@ -1054,4 +1163,164 @@ async fn live_terminal(client: &Client, selector: &str) -> Result<String, CliErr
         ));
     }
     Ok(terminal)
+}
+
+fn launch_params(args: AgentLaunchArgs, paths: PathRules) -> Result<AgentLaunchParams, CliError> {
+    let workspace = args
+        .workspace
+        .as_deref()
+        .map(|selector| paths.selector(selector))
+        .transpose()?;
+    let project = args
+        .project
+        .as_deref()
+        .map(|selector| paths.selector(selector))
+        .transpose()?;
+    let path = args
+        .path
+        .as_deref()
+        .map(|dir| paths.path(dir))
+        .transpose()?;
+    let has_create_options = args.name.is_some()
+        || args.branch.is_some()
+        || args.base.is_some()
+        || args.existing_branch
+        || args.refresh_base
+        || path.is_some()
+        || args.no_setup
+        || args.unique
+        || args.in_place;
+    let create_workspace = has_create_options.then_some(LaunchWorkspaceCreate {
+        name: args.name,
+        branch: args.branch,
+        base: args.base,
+        existing_branch: args.existing_branch,
+        refresh_base: args.refresh_base,
+        path,
+        no_setup: args.no_setup,
+        unique_name: args.unique,
+        name_generated: false,
+        in_place: args.in_place,
+    });
+    let mode = if args.chat {
+        LaunchMode::Chat
+    } else {
+        match args.surface {
+            Some(LaunchSurface::Chat) => LaunchMode::Chat,
+            Some(LaunchSurface::Auto) => LaunchMode::Auto,
+            Some(LaunchSurface::Terminal) | None => LaunchMode::Terminal,
+        }
+    };
+    Ok(AgentLaunchParams {
+        kind: args.kind,
+        workspace,
+        project,
+        create_workspace,
+        create_if_missing: args.create_if_missing,
+        mode,
+        fallback: args.fallback,
+        prompt: args.prompt,
+        args: args.args,
+        env: agent_settings::env_map(args.env),
+        read_only: args.read_only,
+        title: args.title,
+        cols: None,
+        rows: None,
+        request_id: args.request_id,
+        permission_mode: args.mode,
+        model: args.model,
+        effort: args.effort,
+        fast: args.fast.then_some(true),
+        account: args.account,
+        trust_vendor_home: args.no_trust_vendor_home.then_some(false),
+    })
+}
+
+fn launch_receipt_lines(receipt: &AgentLaunchReceipt) -> Vec<String> {
+    let mut lines = agent_text::session_details(&receipt.session);
+    let placement_kind = match receipt.placement.kind {
+        LaunchPlacementKind::Existing => "existing",
+        LaunchPlacementKind::Created => "created",
+        LaunchPlacementKind::Conversation => "conversation",
+        LaunchPlacementKind::Unknown => "unknown",
+    };
+    let reused =
+        if receipt.placement.reused && receipt.placement.kind != LaunchPlacementKind::Existing {
+            ", reused"
+        } else {
+            ""
+        };
+    lines.push(format!(
+        "placement: {placement_kind} ({}, {}{reused})",
+        receipt.placement.workspace_name, receipt.placement.workspace_id
+    ));
+    if let Some(BaseRefresh::Failed { reason }) = &receipt.placement.base_refresh {
+        lines.push(format!(
+            "base not refreshed, started from the local copy: {reason}"
+        ));
+    }
+    match &receipt.placement.setup {
+        Some(WorkspaceSetup::Started { terminal }) => {
+            lines.push(format!("setup running in terminal {terminal}"));
+        }
+        Some(WorkspaceSetup::Skipped) => lines.push("setup skipped (--no-setup)".to_owned()),
+        Some(WorkspaceSetup::Untrusted { reason, hash }) => {
+            lines.push(format!("setup skipped: {reason} ({hash})"));
+        }
+        Some(WorkspaceSetup::Failed { reason }) => {
+            lines.push(format!("setup not started: {reason}"));
+        }
+        Some(WorkspaceSetup::Unknown) | None => {}
+    }
+    let actual_mode = match receipt.mode.actual {
+        RunType::Terminal => "terminal",
+        RunType::Chat => "chat",
+        RunType::Unknown => "unknown",
+    };
+    let preferred_mode = match receipt.mode.preferred {
+        LaunchMode::Terminal => "terminal",
+        LaunchMode::Chat => "chat",
+        LaunchMode::Auto => "auto",
+        LaunchMode::Unknown => "unknown",
+    };
+    let fallback_note = if receipt.mode.fallback {
+        ", fallback"
+    } else {
+        ""
+    };
+    lines.push(format!(
+        "launch mode: {actual_mode} (preferred: {preferred_mode}{fallback_note}): {}",
+        receipt.mode.reason
+    ));
+    let delivery_status = match receipt.delivery.status {
+        LaunchDeliveryStatus::None => "none",
+        LaunchDeliveryStatus::HandedToTerminal => "handed_to_terminal",
+        LaunchDeliveryStatus::SentToChat => "sent_to_chat",
+        LaunchDeliveryStatus::NotDelivered => "not_delivered",
+        LaunchDeliveryStatus::Unconfirmed => "unconfirmed",
+        LaunchDeliveryStatus::Unknown => "unknown",
+    };
+    match (receipt.delivery.bytes, receipt.delivery.detail.as_deref()) {
+        (Some(bytes), Some(detail)) => {
+            lines.push(format!(
+                "delivery: {delivery_status} ({bytes} bytes; {detail})"
+            ));
+        }
+        (Some(bytes), None) => {
+            lines.push(format!("delivery: {delivery_status} ({bytes} bytes)"));
+        }
+        (None, Some(detail)) => {
+            lines.push(format!("delivery: {delivery_status} ({detail})"));
+        }
+        (None, None) => {
+            lines.push(format!("delivery: {delivery_status}"));
+        }
+    }
+    if receipt.replayed {
+        lines.push("replayed: yes".to_owned());
+    }
+    for warning in &receipt.warnings {
+        lines.push(format!("warning: {warning}"));
+    }
+    lines
 }

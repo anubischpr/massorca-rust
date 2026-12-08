@@ -7,15 +7,15 @@ use massorca_protocol::methods::agents::{
     AccountsRemoveParams, AccountsRemoved, AccountsSignInParams, AgentArchive,
     AgentArchiveSessionParams, AgentBringBackParams, AgentDelegateParams, AgentDelegated,
     AgentForgetParams, AgentForgetPreview, AgentForgotten, AgentForkParams, AgentHookParams,
-    AgentKinds, AgentListParams, AgentMarkSeenParams, AgentModeSet, AgentModels, AgentModelsParams,
-    AgentOptionsSet, AgentPromptParams, AgentQueueEditParams, AgentQueueItemRef, AgentQueueList,
-    AgentQueueParams, AgentRenameParams, AgentResumeParams, AgentRetainParams, AgentSession,
-    AgentSessionList, AgentSessionRef, AgentSetModeParams, AgentSetOptionsParams, AgentStartParams,
-    AgentStopParams, AgentTree, AgentWatchParams, BringBackResult, CredentialsImportParams,
-    CredentialsImported, CredentialsKindRef, CredentialsRemoved, CredentialsShown,
-    GenerateTitleParams, GenerateTitleResult, ImportCandidates, ImportCandidatesParams,
-    KindSettings, KindSettingsCleared, KindSettingsRef, KindSettingsSetParams, PromptReceipt,
-    QueuedPrompt,
+    AgentKinds, AgentLaunchParams, AgentLaunchReceipt, AgentListParams, AgentMarkSeenParams,
+    AgentModeSet, AgentModels, AgentModelsParams, AgentOptionsSet, AgentPromptParams,
+    AgentQueueEditParams, AgentQueueItemRef, AgentQueueList, AgentQueueParams, AgentRenameParams,
+    AgentResumeParams, AgentRetainParams, AgentSession, AgentSessionList, AgentSessionRef,
+    AgentSetModeParams, AgentSetOptionsParams, AgentStartParams, AgentStopParams, AgentTree,
+    AgentWatchParams, BringBackResult, CredentialsImportParams, CredentialsImported,
+    CredentialsKindRef, CredentialsRemoved, CredentialsShown, GenerateTitleParams,
+    GenerateTitleResult, ImportCandidates, ImportCandidatesParams, KindSettings,
+    KindSettingsCleared, KindSettingsRef, KindSettingsSetParams, PromptReceipt, QueuedPrompt,
 };
 use massorca_protocol::methods::chat;
 use massorca_protocol::methods::commands::{self, CommandTable};
@@ -581,6 +581,20 @@ impl Client {
             )?;
         }
         self.call(agents::START, params).await
+    }
+
+    /// `agent.launch`: resolves or creates a workspace and launches an agent session, returning a launch receipt with
+    /// placement, mode resolution, and prompt delivery details (capability `agent-launch/1`, decision 0250).
+    pub async fn agent_launch(
+        &self,
+        params: &AgentLaunchParams,
+    ) -> Result<AgentLaunchReceipt, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::AGENT_LAUNCH),
+            capabilities::AGENT_LAUNCH,
+            "launching an agent",
+        )?;
+        self.call(agents::LAUNCH, params).await
     }
 
     /// `agent.chat.start`: starts an agent session whose run is a structured chat (decision 0101). Needs capability

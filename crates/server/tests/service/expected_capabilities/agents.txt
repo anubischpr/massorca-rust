@@ -16,3 +16,4 @@ agent-models/1
 agent-title/1
 agent-prompt-attachments/1
 agent-run-identity/1
+agent-launch/1
