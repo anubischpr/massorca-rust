@@ -15,13 +15,14 @@ use massorca_core_store::{
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
     ActivityState, AgentBringBackParams, AgentDelegateParams, AgentDelegated, AgentSession,
-    AgentStartParams, AgentTree, BringBackResult, DelegationOptions, MAX_QUEUED_PROMPTS,
-    QUEUE_REASON_PAUSED_STOPPED, WritingChild,
+    AgentStartParams, AgentTree, BringBackPolicy, BringBackResult, BringBackState,
+    DelegationOptions, MAX_QUEUED_PROMPTS, QUEUE_REASON_PAUSED_STOPPED, WritingChild,
 };
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams, WorkspaceKind};
 use serde_json::{Value, json};
 
+use super::chat::RunStart;
 use super::{AgentError, Agents, Change, LiveRuns, lock, tokens_match};
 use crate::catalog::Catalog;
 use crate::credentials;
@@ -56,6 +57,31 @@ pub(super) struct DelegationView {
     pub(super) notes: Vec<String>,
 }
 
+/// What a dry-run merge conflict pre-check found without touching the worktree or index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeCheckResult {
+    /// Merging the child's branch into the parent's HEAD has no predicted conflicts.
+    Clean,
+    /// Merging the child's branch into the parent's HEAD would conflict in `paths`.
+    Conflict { paths: Vec<String> },
+}
+
+/// What an automatic bring-back attempt did for a finished child under `auto` or `full` (decision 0251).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoBringBackOutcome {
+    /// Nothing to do (already brought back, not pending, or policy is `ask`).
+    NoOp,
+    /// Child was brought back (merged when in a separate worktree) and the parent was notified.
+    BroughtBack(Box<BringBackResult>),
+    /// Under `full`, the parent or its workspace is currently busy; keep `pending` and retry once idle.
+    WaitForParent,
+    /// Aborted cleanly on conflict or blocker; state persisted and the parent was notified.
+    Aborted {
+        state: BringBackState,
+        message: String,
+    },
+}
+
 /// What a merge into the parent's worktree did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeResult {
@@ -71,6 +97,12 @@ pub trait RepoOps {
     fn is_dirty(&self, dir: &Path) -> Result<bool, AgentError>;
     /// The operation git stopped in the middle of in the work tree at `dir` (`a rebase`, `a merge`...), if any.
     fn operation_in_progress(&self, dir: &Path) -> Result<Option<String>, AgentError>;
+    /// Dry-run conflict pre-check for merging `branch` into HEAD in `dir` without dirtying the tree.
+    fn check_merge_conflicts(
+        &self,
+        dir: &Path,
+        branch: &str,
+    ) -> Result<MergeCheckResult, AgentError>;
     /// `git merge --no-ff --no-edit <branch>` in `dir`, aborted when it stops on conflicts.
     fn merge_no_ff(&self, dir: &Path, branch: &str) -> Result<MergeResult, AgentError>;
 }
@@ -145,6 +177,24 @@ impl Agents {
         params: AgentDelegateParams,
         grant: SecretGrant,
     ) -> Result<AgentDelegated, AgentError> {
+        self.delegate_with_policy(params, None, grant)
+    }
+
+    /// Starts a child session of `params.parent` with an optional `bring_back_policy` override
+    /// (decision 0251). When `bring_back_policy` is `None`, the child inherits the parent's
+    /// configured policy or defaults to `ask`.
+    pub fn delegate_with_policy(
+        &self,
+        params: AgentDelegateParams,
+        bring_back_policy: Option<BringBackPolicy>,
+        grant: SecretGrant,
+    ) -> Result<AgentDelegated, AgentError> {
+        if bring_back_policy == Some(BringBackPolicy::Unknown) {
+            return Err(AgentError::new(
+                codes::REQUEST_INVALID_PARAMS,
+                "unknown bring_back_policy",
+            ));
+        }
         launch::check_prompt(&params.prompt)?;
         let parent = self.resolve(&params.parent)?;
         if let Some(token) = &params.token {
@@ -252,7 +302,18 @@ impl Agents {
                 Some(child),
             )
         };
-        let started = self.start_session(
+        let parent_policy = self
+            .store()
+            .agent_session_bring_back_info(&parent.id)?
+            .and_then(|info| {
+                info.policy
+                    .as_deref()
+                    .and_then(BringBackPolicy::from_stored)
+            });
+        let resolved_policy = bring_back_policy
+            .or(parent_policy)
+            .unwrap_or(BringBackPolicy::Ask);
+        let started = self.start_session_as(
             AgentStartParams {
                 account: None,
                 workspace: Some(workspace),
@@ -273,6 +334,9 @@ impl Agents {
             },
             Some(&parent),
             grant,
+            RunStart::Terminal,
+            None,
+            Some(resolved_policy),
         );
         let session = match (started, kept) {
             (Ok(session), _) => session,
@@ -464,7 +528,230 @@ impl Agents {
         params: &AgentBringBackParams,
         repo: &dyn RepoOps,
     ) -> Result<BringBackResult, AgentError> {
+        self.bring_back_with_dry_run(params, false, repo)
+    }
+
+    /// [`Self::bring_back`], with optional `dry_run` mode that runs the conflict pre-check without
+    /// modifying the parent's worktree, marking the child brought back, or prompting the parent
+    /// (decision 0251).
+    pub fn bring_back_with_dry_run(
+        &self,
+        params: &AgentBringBackParams,
+        dry_run: bool,
+        repo: &dyn RepoOps,
+    ) -> Result<BringBackResult, AgentError> {
         let _gate = lock(&self.inner.bring_back_gate);
+        if dry_run {
+            return self.bring_back_dry_run_locked(params, repo);
+        }
+        self.bring_back_locked(params, repo)
+    }
+
+    /// Executes an automatic bring-back for a finished child whose `bring_back_state` is `pending`
+    /// under policy `auto` or `full` (decision 0251).
+    pub fn run_auto_bring_back(
+        &self,
+        child_id: &str,
+        repo: &dyn RepoOps,
+    ) -> Result<AutoBringBackOutcome, AgentError> {
+        let _gate = lock(&self.inner.bring_back_gate);
+        let Some(row) = self.store().get_agent_session(child_id)? else {
+            return Ok(AutoBringBackOutcome::NoOp);
+        };
+        let Some(parent_id) = row.parent_id.clone() else {
+            return Ok(AutoBringBackOutcome::NoOp);
+        };
+        if row.brought_back_at.is_some() {
+            return Ok(AutoBringBackOutcome::NoOp);
+        }
+        let info = self
+            .store()
+            .agent_session_bring_back_info(child_id)?
+            .unwrap_or_default();
+        if info.state.as_deref() != Some("pending") {
+            return Ok(AutoBringBackOutcome::NoOp);
+        }
+        let policy = info
+            .policy
+            .as_deref()
+            .and_then(BringBackPolicy::from_stored)
+            .unwrap_or(BringBackPolicy::Ask);
+        if policy == BringBackPolicy::Ask {
+            return Ok(AutoBringBackOutcome::NoOp);
+        }
+        let params = AgentBringBackParams {
+            child: child_id.to_owned(),
+            merge: true,
+            prompt: true,
+            token: None,
+        };
+        match self.bring_back_locked(&params, repo) {
+            Ok(result) => Ok(AutoBringBackOutcome::BroughtBack(Box::new(result))),
+            Err(error) => {
+                if policy == BringBackPolicy::Full
+                    && matches!(
+                        error.code,
+                        codes::AGENT_PARENT_BUSY | codes::AGENT_WORKSPACE_BUSY
+                    )
+                    && self.parent_has_live_run(&parent_id)?
+                {
+                    return Ok(AutoBringBackOutcome::WaitForParent);
+                }
+                let (state, conflicts) = if error.code == codes::AGENT_MERGE_CONFLICT {
+                    let paths = error
+                        .data
+                        .as_ref()
+                        .and_then(|data| data.get("paths"))
+                        .and_then(|value| value.as_array())
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| item.as_str().map(str::to_owned))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    (BringBackState::Conflict, paths)
+                } else {
+                    (BringBackState::Blocked, Vec::new())
+                };
+                let state_str = state.as_str();
+                let conflicts_json = if conflicts.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&conflicts).ok()
+                };
+                self.store().set_agent_session_bring_back_status(
+                    child_id,
+                    state_str,
+                    conflicts_json.as_deref(),
+                    Some(&error.message),
+                )?;
+                {
+                    let mut live = lock(&self.inner.status);
+                    if let Ok(reloaded) = self.reload(child_id)
+                        && let Ok(mut session) = self.view_with(&mut live, reloaded)
+                    {
+                        self.attach_bring_back_info(&mut session);
+                        self.notify(Change::Updated(Box::new(session)));
+                    }
+                }
+                let notice = auto_bring_back_failure_notice(
+                    child_id,
+                    policy,
+                    state,
+                    &conflicts,
+                    &error.message,
+                );
+                self.deliver_auto_notice(&parent_id, child_id, &notice);
+                Ok(AutoBringBackOutcome::Aborted {
+                    state,
+                    message: error.message,
+                })
+            }
+        }
+    }
+
+    fn parent_has_live_run(&self, parent_id: &str) -> Result<bool, AgentError> {
+        let Some(row) = self.store().get_agent_session(parent_id)? else {
+            return Ok(false);
+        };
+        let parent = self.view(row)?;
+        Ok(parent.execution.state != TerminalState::Exited
+            || (parent.terminal_id.is_none() && lock(&self.inner.status).contains_key(parent_id)))
+    }
+
+    fn bring_back_dry_run_locked(
+        &self,
+        params: &AgentBringBackParams,
+        repo: &dyn RepoOps,
+    ) -> Result<BringBackResult, AgentError> {
+        let row = self.resolve(&params.child)?;
+        let Some(parent_id) = row.parent_id.clone() else {
+            return Err(AgentError::new(
+                codes::REQUEST_INVALID_PARAMS,
+                format!(
+                    "session {} was not delegated, so it has no parent to come back to",
+                    row.id
+                ),
+            ));
+        };
+        if let Some(token) = &params.token {
+            self.check_run_token(&parent_id, token)?;
+        }
+        let child = self.view(row)?;
+        if child.brought_back_at_ms.is_some() {
+            return Err(already_brought_back(&child.id));
+        }
+        if !self.finished(&child) {
+            return Err(AgentError::new(
+                codes::AGENT_BUSY,
+                format!(
+                    "session {} has not finished: wait until it is done or exited",
+                    child.id
+                ),
+            ));
+        }
+        let parent = self.view(self.reload(&parent_id)?)?;
+        let workspaces = &self.inner.config.workspaces;
+        let child_workspace = workspaces.show_workspace(&child.workspace_id)?;
+        let note = if params.merge && child.workspace_id != parent.workspace_id {
+            let branch = child_workspace.branch.as_deref().ok_or_else(|| {
+                AgentError::new(
+                    codes::AGENT_DELEGATE_NEEDS_GIT,
+                    format!(
+                        "the child workspace {} has no branch to merge",
+                        child_workspace.name
+                    ),
+                )
+            })?;
+            let parent_workspace = workspaces.show_workspace(&parent.workspace_id)?;
+            if parent_workspace.missing {
+                return Err(AgentError::new(
+                    codes::PATH_NOT_FOUND,
+                    format!(
+                        "the workspace directory is missing: {}",
+                        parent_workspace.path
+                    ),
+                ));
+            }
+            let dir = Path::new(&parent_workspace.path);
+            match repo.check_merge_conflicts(dir, branch)? {
+                MergeCheckResult::Clean => {
+                    if let Some(op) = repo.operation_in_progress(dir)? {
+                        format!(
+                            "dry-run conflict pre-check clean (note: {op} is in progress in parent workspace {}); nothing merged",
+                            parent_workspace.name
+                        )
+                    } else if repo.is_dirty(dir)? {
+                        format!(
+                            "dry-run conflict pre-check clean (note: parent workspace {} has uncommitted changes); nothing merged",
+                            parent_workspace.name
+                        )
+                    } else {
+                        "dry-run conflict pre-check clean; nothing merged".to_owned()
+                    }
+                }
+                MergeCheckResult::Conflict { paths } => {
+                    return Err(merge_conflict_error(branch, &parent_workspace.name, paths));
+                }
+            }
+        } else {
+            "dry-run clean; no separate branch merge required".to_owned()
+        };
+        Ok(BringBackResult {
+            child,
+            merged: false,
+            merge_commit: None,
+            prompt_delivered: false,
+            note: Some(note),
+        })
+    }
+
+    fn bring_back_locked(
+        &self,
+        params: &AgentBringBackParams,
+        repo: &dyn RepoOps,
+    ) -> Result<BringBackResult, AgentError> {
         let row = self.resolve(&params.child)?;
         let Some(parent_id) = row.parent_id.clone() else {
             return Err(AgentError::new(
@@ -522,9 +809,13 @@ impl Agents {
                 return Err(with_merge_commit(error.into(), merge_commit.as_deref()));
             }
         }
+        let _ =
+            self.store()
+                .set_agent_session_bring_back_status(&child.id, Some("merged"), None, None);
         let child = {
             let mut live = lock(&self.inner.status);
-            let session = self.view_with(&mut live, self.reload(&child.id)?)?;
+            let mut session = self.view_with(&mut live, self.reload(&child.id)?)?;
+            self.attach_bring_back_info(&mut session);
             self.notify(Change::Updated(Box::new(session.clone())));
             session
         };
@@ -611,18 +902,13 @@ impl Agents {
                 ),
             ));
         }
+        if let MergeCheckResult::Conflict { paths } = repo.check_merge_conflicts(dir, branch)? {
+            return Err(merge_conflict_error(branch, &parent_workspace.name, paths));
+        }
         match repo.merge_no_ff(dir, branch)? {
             MergeResult::Merged { commit } => Ok(commit),
             MergeResult::Conflict { paths } => {
-                let mut error = AgentError::new(
-                    codes::AGENT_MERGE_CONFLICT,
-                    format!(
-                        "merging {branch} into {} stopped on conflicts; the merge was aborted",
-                        parent_workspace.name
-                    ),
-                );
-                error.data = Some(json!({ "paths": paths }));
-                Err(error)
+                Err(merge_conflict_error(branch, &parent_workspace.name, paths))
             }
         }
     }
@@ -1098,43 +1384,105 @@ impl Agents {
     ) -> Option<String> {
         let parent_id = child.parent_id.clone()?;
         let parent = self.store().get_agent_session(&parent_id).ok().flatten()?;
+        let policy = self
+            .store()
+            .agent_session_bring_back_info(&child.id)
+            .ok()
+            .flatten()
+            .and_then(|info| {
+                info.policy
+                    .as_deref()
+                    .and_then(BringBackPolicy::from_stored)
+            })
+            .unwrap_or(BringBackPolicy::Ask);
+        if policy != BringBackPolicy::Ask {
+            if child.brought_back_at.is_some() {
+                return None;
+            }
+            if is_clean_completion(outcome) {
+                let _ = self.store().set_agent_session_bring_back_status(
+                    &child.id,
+                    Some("pending"),
+                    None,
+                    None,
+                );
+                return None;
+            }
+            let reason = format!("automatic bring-back skipped: child finished as {outcome}");
+            let _ = self.store().set_agent_session_bring_back_status(
+                &child.id,
+                Some("blocked"),
+                None,
+                Some(&reason),
+            );
+            let request_id = format!("delegation-notice:{}:{key}", child.id);
+            let text = child_notice_with_note(child, outcome, &reason);
+            self.enqueue_parent_notice(live, &parent, &child.id, &request_id, text);
+            return Some(parent.id);
+        }
+        if child.brought_back_at.is_none() {
+            let _ = self.store().set_agent_session_bring_back_status(
+                &child.id,
+                Some("ready"),
+                None,
+                None,
+            );
+        }
         let request_id = format!("delegation-notice:{}:{key}", child.id);
+        self.enqueue_parent_notice(
+            live,
+            &parent,
+            &child.id,
+            &request_id,
+            child_notice(child, outcome),
+        );
+        Some(parent.id)
+    }
+
+    fn enqueue_parent_notice(
+        &self,
+        live: &LiveRuns,
+        parent: &AgentSessionRow,
+        child_id: &str,
+        request_id: &str,
+        text: String,
+    ) {
         let seen = self
             .store()
-            .find_queued_prompt_by_request_id(&parent.id, &request_id)
+            .find_queued_prompt_by_request_id(&parent.id, request_id)
             .map(|row| row.is_some())
             .and_then(|queued| {
                 Ok(queued
                     || self
                         .store()
-                        .find_delivered_request(&parent.id, &request_id)?
+                        .find_delivered_request(&parent.id, request_id)?
                         .is_some())
             });
         match seen {
             Ok(false) => {}
-            Ok(true) => return Some(parent.id),
+            Ok(true) => return,
             Err(error) => {
-                tracing::warn!(parent = %parent.id, child = %child.id, %error, "a child finished; whether its parent was told could not be read, so it is not told");
-                return Some(parent.id);
+                tracing::warn!(parent = %parent.id, child = %child_id, %error, "a child finished; whether its parent was told could not be read, so it is not told");
+                return;
             }
         }
         if self.require_queue_kind(&parent.kind).is_err() {
-            tracing::info!(parent = %parent.id, child = %child.id, "a child finished; its parent's kind has no queue to tell it");
-            return Some(parent.id);
+            tracing::info!(parent = %parent.id, child = %child_id, "a child finished; its parent's kind has no queue to tell it");
+            return;
         }
         let full = self
             .store()
             .list_queued_prompts(&parent.id)
             .map_or(true, |rows| rows.len() >= MAX_QUEUED_PROMPTS);
         if full {
-            tracing::warn!(parent = %parent.id, child = %child.id, "a child finished; its parent's queue is full or unreadable, so it is not told");
-            return Some(parent.id);
+            tracing::warn!(parent = %parent.id, child = %child_id, "a child finished; its parent's queue is full or unreadable, so it is not told");
+            return;
         }
         let stored = self.store().insert_queued_prompt(&NewQueuedPrompt {
             id: new_id(),
             session_id: parent.id.clone(),
-            text: child_notice(child, outcome),
-            request_id: Some(request_id),
+            text,
+            request_id: Some(request_id.to_owned()),
             at: now_ms(),
             // The service writes it and it holds no secret, so a parent run that holds vault secrets still takes it.
             host_admin: true,
@@ -1155,10 +1503,21 @@ impl Agents {
                 self.notify(Change::Queue(parent.id.clone()));
             }
             Err(error) => {
-                tracing::warn!(parent = %parent.id, child = %child.id, %error, "a child's notice could not be queued");
+                tracing::warn!(parent = %parent.id, child = %child_id, %error, "a child's notice could not be queued");
             }
         }
-        Some(parent.id)
+    }
+
+    fn deliver_auto_notice(&self, parent_id: &str, child_id: &str, text: &str) {
+        let Ok(Some(parent)) = self.store().get_agent_session(parent_id) else {
+            return;
+        };
+        let request_id = format!("auto-bring-back:{child_id}:{}", now_ms());
+        {
+            let live = lock(&self.inner.status);
+            self.enqueue_parent_notice(&live, &parent, child_id, &request_id, text.to_owned());
+        }
+        self.drain_queue(parent_id);
     }
 
     /// Drains `parent`'s queue on a thread of its own, for a caller that holds the status lock (decision 0170).
@@ -1198,11 +1557,65 @@ pub(super) fn exit_outcome(exit: &RunExit, interrupted: bool) -> String {
 /// The prompt a parent receives when its child finishes (decision 0170): the child's id, the outcome and how to read the
 /// result, all written by the service. It carries no text a caller chose (no title, no result), because it is typed into
 /// the parent as host-admin, and a parent run may hold vault secrets.
+fn merge_conflict_error(branch: &str, workspace_name: &str, paths: Vec<String>) -> AgentError {
+    let mut error = AgentError::new(
+        codes::AGENT_MERGE_CONFLICT,
+        format!(
+            "merging {branch} into {workspace_name} stopped on conflicts; the merge was aborted"
+        ),
+    );
+    error.data = Some(json!({ "paths": paths }));
+    error
+}
+
+fn is_clean_completion(outcome: &str) -> bool {
+    matches!(outcome, "done" | "exited")
+}
+
 fn child_notice(child: &AgentSessionRow, outcome: &str) -> String {
     format!(
         "MassOrca: child session {id} finished: {outcome}. Read its result with massorca agent status {id} --json, or bring it back with massorca agent bring-back {id}.",
         id = child.id
     )
+}
+
+fn child_notice_with_note(child: &AgentSessionRow, outcome: &str, note: &str) -> String {
+    let note = one_line(note, 512);
+    format!(
+        "MassOrca: child session {id} finished: {outcome} ({note}). Read its result with massorca agent status {id} --json, or bring it back with massorca agent bring-back {id}.",
+        id = child.id
+    )
+}
+
+fn auto_bring_back_failure_notice(
+    child_id: &str,
+    policy: BringBackPolicy,
+    state: BringBackState,
+    conflicts: &[String],
+    reason: &str,
+) -> String {
+    let detail = if state == BringBackState::Conflict {
+        let joined = if conflicts.is_empty() {
+            "unknown paths".to_owned()
+        } else {
+            one_line(&conflicts.join(", "), 1024)
+        };
+        if policy == BringBackPolicy::Full {
+            format!(
+                "automatic bring-back (full) aborted cleanly on conflicts in [{joined}]; resolve the conflicts and run massorca agent bring-back {child_id}"
+            )
+        } else {
+            format!(
+                "automatic bring-back (auto) aborted cleanly on conflicts in [{joined}]; resolve them or run massorca agent bring-back {child_id}"
+            )
+        }
+    } else {
+        let clean_reason = one_line(reason, 512);
+        format!(
+            "automatic bring-back could not merge ({clean_reason}); bring it back manually with massorca agent bring-back {child_id}"
+        )
+    };
+    format!("MassOrca: child session {child_id} finished: {detail}.")
 }
 
 /// Drains a session's queue when it goes out of scope, so a bring-back drains the parent however it ends.
@@ -1325,7 +1738,7 @@ then report"
 
     use super::super::tests::service;
     use super::super::{LiveRun, PromptRules, lock};
-    use super::{AgentError, MergeResult, RepoOps, SecretGrant};
+    use super::{AgentError, MergeCheckResult, MergeResult, RepoOps, SecretGrant};
     use crate::kind::PasteMode;
     use crate::status::HookRules;
 
@@ -1337,6 +1750,13 @@ then report"
             unreachable!("no git work in this test")
         }
         fn operation_in_progress(&self, _dir: &Path) -> Result<Option<String>, AgentError> {
+            unreachable!("no git work in this test")
+        }
+        fn check_merge_conflicts(
+            &self,
+            _dir: &Path,
+            _branch: &str,
+        ) -> Result<MergeCheckResult, AgentError> {
             unreachable!("no git work in this test")
         }
         fn merge_no_ff(&self, _dir: &Path, _branch: &str) -> Result<MergeResult, AgentError> {
@@ -2138,4 +2558,5 @@ then report"
             "{list:?}"
         );
     }
+
 }
