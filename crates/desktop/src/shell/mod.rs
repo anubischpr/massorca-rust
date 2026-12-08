@@ -434,6 +434,8 @@ pub struct Shell {
     terminal_views: BTreeMap<String, work_panel::TerminalView>,
     /// The Work panel's browser tabs and their `wry` child WebView hosts.
     browser: work_panel::BrowserTabsState,
+    /// The Work panel's file and diff tabs synced from `file-tabs/1`.
+    file_tabs: work_panel::FileTabsState,
     /// The terminal of the open remote session, attached over its paired host's own connection (STAT-16).
     remote_terminal: Option<remote_terminal::RemoteTerminal>,
     /// The Work panel's terminal pane size in pixels as it last painted, for the grid a new terminal opens at.
@@ -571,6 +573,7 @@ impl Shell {
                 shell.settings.folder.forget_read_failure();
             }
             shell.prune_terminal_views(store.read(cx).state());
+            shell.sync_store_work_tabs(store.read(cx).state());
             shell.model.set_snapshot(snapshot);
             let hosts =
                 crate::model::hosts::host_rows(&store.read(cx).state().hosts, Instant::now());
@@ -881,6 +884,7 @@ impl Shell {
             marketplace_placement_review: None,
             terminal_views: BTreeMap::new(),
             browser: work_panel::BrowserTabsState::default(),
+            file_tabs: work_panel::FileTabsState::default(),
             remote_terminal: None,
             work_panel_size: Rc::default(),
             work_panel_applied: None,
@@ -1113,6 +1117,7 @@ impl Render for Shell {
         self.sync_folder_field(window, cx);
         self.sync_pairing_field(window, cx);
         self.sync_source_control(window, cx);
+        self.sync_work_panel_tabs(window, cx);
         let connected = self.store.read(cx).state().connection.is_connected();
         let history_import_offered = {
             let state = self.store.read(cx).state();

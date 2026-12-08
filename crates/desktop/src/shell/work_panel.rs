@@ -15,11 +15,19 @@ use gpui::{
     WeakEntity, Window, div, px,
 };
 use massorca_client::AttachUpdate;
+use massorca_protocol::methods::browser::{
+    BrowserCloseParams, BrowserOpenParams, BrowserSwitchParams, BrowserTab,
+};
+use massorca_protocol::methods::files::{FileRead, FileReadParams, FileTabKind};
+use massorca_protocol::methods::git::diff::{GitDiffFile, GitDiffFileParams};
 use massorca_protocol::methods::terminals::Terminal;
+use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::banner::{Banner, BannerVariant};
 use massorca_ui::components::browser_chrome::{BrowserAction, BrowserChrome, resolve_address};
-use massorca_ui::components::button::{Button, ButtonVariant};
+use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::dialog::{Dialog, DialogVariant};
+use massorca_ui::components::diff_view::{DiffAction, DiffModel, DiffStatus, DiffView, FileStatus};
+use massorca_ui::components::scroll_area::{ScrollArea, ScrollAxis};
 use massorca_ui::components::terminal_surface::TerminalSurface;
 use massorca_ui::components::terminal_surface::feed::FeedOutcome;
 use massorca_ui::components::terminal_surface::grid_paint;
@@ -27,8 +35,11 @@ use massorca_ui::components::text_field::{TextField, TextFieldEvent};
 use massorca_ui::components::work_panel_tabs::{
     WorkPanelTabs, WorkTab, WorkTabKind, WorkTabsAction,
 };
-use massorca_ui::tokens::{LAYOUT_WORKPANEL_DEFAULT, SIZE_CONTROL_DEFAULT, SPACE_2, TYPE_BODY_SM};
-use massorca_ui::{ActiveTheme, TextStyled, Theme};
+use massorca_ui::tokens::{
+    LAYOUT_WORKPANEL_DEFAULT, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, SPACE_3, TYPE_BODY_SM,
+    TYPE_BODY_STRONG, TYPE_CAPTION, TYPE_MONO_SM,
+};
+use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 
@@ -36,16 +47,19 @@ use super::Shell;
 use super::session_grid::pane_grid;
 use crate::model::regions::Region;
 use crate::model::session_ended::is_agent_run_terminal;
+use crate::model::source_control_diff::{diff_status, parse_patch};
 use crate::model::terminals::{new_terminal_params, shell_setting};
 #[cfg(target_os = "macos")]
 use crate::model::work_panel::profile_data_store_id;
 use crate::model::work_panel::{
-    BrowserTabModel, CloseStep, LogicalRect, MARKDOWN_LATER, MOBILE_LATER, NEW_TERMINAL_COLS,
-    NEW_TERMINAL_ROWS, PhysicalRect, TerminalStrip, WebViewVisibility, WebViewVisibilityInput,
-    WorkPanelTab, WorkTabId, close_step, detached_text, is_allowed_webview_navigation,
-    navigation_url, new_terminal_grid, next_selection_after_browser_close, popup_target_url,
-    reorder_browser_tabs, resolve_webview_visibility, scale_rect_to_physical, site_security,
-    status_banner, terminal_strip, terminal_unavailable, work_panel_strip,
+    BrowserTabModel, CloseStep, FileTabModel, LogicalRect, MARKDOWN_LATER, MOBILE_LATER,
+    NEW_TERMINAL_COLS, NEW_TERMINAL_ROWS, PhysicalRect, TerminalStrip, WebViewVisibility,
+    WebViewVisibilityInput, WorkPanelTab, WorkTabId, active_service_browser_tab_id,
+    active_service_file_tab_id, close_step, detached_text, is_allowed_webview_navigation,
+    navigation_url, new_terminal_grid, next_selection_after_browser_close,
+    next_selection_after_file_close, popup_target_url, reorder_browser_tabs,
+    resolve_webview_visibility, scale_rect_to_physical, site_security, status_banner,
+    terminal_strip, terminal_unavailable, work_panel_strip_with_files, workspace_file_tabs,
 };
 use crate::service::{
     AttachRole, ConnectionState, Refusal, ServiceHandle, StoreState, StreamEnd, TerminalStream,
@@ -228,12 +242,44 @@ pub(super) struct BrowserTabsState {
     next_id: u64,
     pub(super) tabs_by_workspace: BTreeMap<String, Vec<BrowserTabModel>>,
     pub(super) selected_by_workspace: BTreeMap<String, WorkTabId>,
+    pub(super) last_service_active: BTreeMap<String, String>,
+    pub(super) pending_closes: std::collections::BTreeSet<String>,
     pub(super) views: BTreeMap<String, BrowserView>,
     pub(super) active_page_rect: Rc<Cell<Option<LogicalRect>>>,
     pub(super) active_browser_id: Option<String>,
     pub(super) data_directory: Option<PathBuf>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub(super) web_context: Rc<RefCell<Option<wry::WebContext>>>,
+}
+
+/// Per-workspace file and diff tabs synced from `file-tabs/1` and their loaded bodies.
+#[derive(Debug, Default)]
+pub(super) struct FileTabsState {
+    pub(super) tabs_by_workspace: BTreeMap<String, Vec<FileTabModel>>,
+    pub(super) last_service_active: BTreeMap<String, String>,
+    /// Tabs closed locally in the Work panel (`tab_id -> updated_at_ms`), so re-opening surfaces them.
+    pub(super) dismissed: BTreeMap<String, i64>,
+    pub(super) contents: BTreeMap<String, LoadedFileTab>,
+    request_seq: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct LoadedFileTab {
+    pub(super) updated_at_ms: i64,
+    pub(super) request_id: u64,
+    pub(super) state: FileTabLoad,
+}
+
+#[derive(Debug)]
+pub(super) enum FileTabLoad {
+    Loading,
+    FileReady(FileRead),
+    DiffReady {
+        model: Rc<DiffModel>,
+        status: DiffStatus,
+        truncated: bool,
+    },
+    Failed(String),
 }
 
 impl BrowserTabsState {
@@ -299,6 +345,28 @@ enum WorkBody {
         page_rect: Rc<Cell<Option<LogicalRect>>>,
         pane_size: Rc<Cell<Option<(f32, f32)>>>,
     },
+    /// The selected file or diff tab from `file-tabs/1`.
+    File {
+        tab: FileTabModel,
+        body: FileTabBody,
+    },
+}
+
+enum FileTabBody {
+    Loading,
+    FileText {
+        lines: Vec<String>,
+        binary: bool,
+        too_large: bool,
+        size: u64,
+    },
+    Diff {
+        model: Rc<DiffModel>,
+        status: DiffStatus,
+        truncated: bool,
+        connected: bool,
+    },
+    Failed(String),
 }
 
 /// What one attach update left to do.
@@ -330,9 +398,16 @@ impl Shell {
             .get(workspace)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let strip = work_panel_strip(
+        let files = self
+            .file_tabs
+            .tabs_by_workspace
+            .get(workspace)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let strip = work_panel_strip_with_files(
             &terminals,
             browsers,
+            files,
             self.browser.selected_by_workspace.get(workspace),
         );
         match strip.selected.and_then(|idx| strip.tabs.get(idx)) {
@@ -418,10 +493,15 @@ impl Shell {
             .and_then(|id| self.browser.tabs_by_workspace.get(id))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let files = workspace
+            .as_deref()
+            .and_then(|id| self.file_tabs.tabs_by_workspace.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let selected_id = workspace
             .as_deref()
             .and_then(|id| self.browser.selected_by_workspace.get(id));
-        let strip = work_panel_strip(&terminals, browsers, selected_id);
+        let strip = work_panel_strip_with_files(&terminals, browsers, files, selected_id);
         let mut unavailable = Vec::new();
         if let Some(reason) =
             terminal_unavailable(workspace.is_some(), state.connection.is_connected())
@@ -492,6 +572,13 @@ impl Shell {
                         None => WorkBody::Empty,
                     }
                 }
+                (Some(_), Some(WorkPanelTab::File(tab))) => {
+                    let body = self.file_tab_body(tab, state.connection.is_connected());
+                    WorkBody::File {
+                        tab: tab.clone(),
+                        body,
+                    }
+                }
                 _ => WorkBody::Empty,
             }
         };
@@ -505,7 +592,13 @@ impl Shell {
                         WorkTab::new(WorkTabKind::Terminal, tab.title.clone())
                     }
                     WorkPanelTab::Browser(tab) => {
-                        WorkTab::new(WorkTabKind::Browser, tab.title.clone()).loading(tab.loading)
+                        WorkTab::new(WorkTabKind::Browser, tab.title.clone())
+                            .loading(tab.loading)
+                            .path(tab.tooltip_text())
+                    }
+                    WorkPanelTab::File(tab) => {
+                        WorkTab::new(WorkTabKind::Markdown, tab.title.clone())
+                            .path(tab.tooltip_text())
                     }
                 })
                 .collect(),
@@ -729,9 +822,16 @@ impl Shell {
             .get(&workspace)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let strip = work_panel_strip(
+        let files = self
+            .file_tabs
+            .tabs_by_workspace
+            .get(&workspace)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let strip = work_panel_strip_with_files(
             &terminals,
             browsers,
+            files,
             self.browser.selected_by_workspace.get(&workspace),
         );
         match action {
@@ -741,10 +841,23 @@ impl Shell {
                     self.select_terminal(&workspace, &terminal, window, cx);
                 }
                 Some(WorkPanelTab::Browser(tab)) => {
+                    let tab_id = tab.id.clone();
+                    let service_synced = tab.service_synced;
                     self.browser
                         .selected_by_workspace
-                        .insert(workspace, WorkTabId::Browser(tab.id.clone()));
+                        .insert(workspace.clone(), WorkTabId::Browser(tab_id.clone()));
                     self.terminal_notice = None;
+                    if service_synced {
+                        self.switch_service_browser_tab(&workspace, &tab_id, cx);
+                    }
+                }
+                Some(WorkPanelTab::File(tab)) => {
+                    let tab_model = tab.clone();
+                    self.browser
+                        .selected_by_workspace
+                        .insert(workspace, WorkTabId::File(tab_model.id.clone()));
+                    self.terminal_notice = None;
+                    self.ensure_file_tab_loaded(&tab_model, cx);
                 }
                 None => {}
             },
@@ -755,6 +868,9 @@ impl Shell {
                 },
                 Some(WorkPanelTab::Browser(tab)) => {
                     self.close_browser_tab(&workspace, &tab.id, cx);
+                }
+                Some(WorkPanelTab::File(tab)) => {
+                    self.close_file_tab(&workspace, &tab.id, tab.updated_at_ms, cx);
                 }
                 None => {}
             },
@@ -772,6 +888,332 @@ impl Shell {
             WorkTabsAction::New(_) => {}
         }
         cx.notify();
+    }
+
+    /// Synchronizes service-reported browser, file, and diff tabs into the Work panel model.
+    pub(super) fn sync_store_work_tabs(&mut self, state: &StoreState) {
+        let workspaces: std::collections::BTreeSet<String> = state
+            .workspaces
+            .iter()
+            .map(|w| w.id.clone())
+            .chain(state.browser_tabs.iter().map(|t| t.workspace_id.clone()))
+            .chain(state.file_tabs.iter().map(|t| t.workspace_id.clone()))
+            .chain(self.browser.tabs_by_workspace.keys().cloned())
+            .chain(self.file_tabs.tabs_by_workspace.keys().cloned())
+            .collect();
+        let selected_workspace = self.model.selected_workspace().map(str::to_owned);
+        let mut reveal_work_panel = false;
+
+        for workspace in workspaces {
+            let service_browsers: Vec<&BrowserTab> = state
+                .browser_tabs
+                .iter()
+                .filter(|tab| {
+                    tab.workspace_id == workspace && !self.browser.pending_closes.contains(&tab.id)
+                })
+                .collect();
+            if state.browser_tabs_offered || !service_browsers.is_empty() {
+                let entry = self
+                    .browser
+                    .tabs_by_workspace
+                    .entry(workspace.clone())
+                    .or_default();
+                entry.retain(|tab| {
+                    !tab.service_synced || service_browsers.iter().any(|svc| svc.id == tab.id)
+                });
+                for svc in &service_browsers {
+                    if let Some(existing) = entry.iter_mut().find(|tab| tab.id == svc.id) {
+                        existing.sync_from_service(svc);
+                    } else {
+                        entry.push(BrowserTabModel::from_service(svc));
+                    }
+                }
+                if entry.is_empty() {
+                    self.browser.tabs_by_workspace.remove(&workspace);
+                }
+            }
+            let valid_browser_ids: std::collections::BTreeSet<String> = self
+                .browser
+                .tabs_by_workspace
+                .get(&workspace)
+                .into_iter()
+                .flatten()
+                .map(|tab| tab.id.clone())
+                .collect();
+
+            let next_browser_active =
+                active_service_browser_tab_id(state, &workspace).map(str::to_owned);
+            let prev_browser_active = self.browser.last_service_active.get(&workspace).cloned();
+            if next_browser_active != prev_browser_active {
+                match &next_browser_active {
+                    Some(id) if !self.browser.pending_closes.contains(id) => {
+                        self.browser
+                            .last_service_active
+                            .insert(workspace.clone(), id.clone());
+                        self.browser
+                            .selected_by_workspace
+                            .insert(workspace.clone(), WorkTabId::Browser(id.clone()));
+                        if selected_workspace.as_deref() == Some(workspace.as_str()) {
+                            reveal_work_panel = true;
+                        }
+                    }
+                    _ => {
+                        self.browser.last_service_active.remove(&workspace);
+                    }
+                }
+            }
+
+            let files: Vec<FileTabModel> = workspace_file_tabs(state, &workspace)
+                .into_iter()
+                .filter(|tab| self.file_tabs.dismissed.get(&tab.id) != Some(&tab.updated_at_ms))
+                .collect();
+            if files.is_empty() {
+                self.file_tabs.tabs_by_workspace.remove(&workspace);
+            } else {
+                self.file_tabs
+                    .tabs_by_workspace
+                    .insert(workspace.clone(), files);
+            }
+
+            let next_file_active = active_service_file_tab_id(state, &workspace).map(str::to_owned);
+            let prev_file_active = self.file_tabs.last_service_active.get(&workspace).cloned();
+            if next_file_active != prev_file_active {
+                match &next_file_active {
+                    Some(id) => {
+                        self.file_tabs
+                            .last_service_active
+                            .insert(workspace.clone(), id.clone());
+                        if let Some(tab) = self
+                            .file_tabs
+                            .tabs_by_workspace
+                            .get(&workspace)
+                            .and_then(|tabs| tabs.iter().find(|t| t.id == *id))
+                        {
+                            let linked_active = tab
+                                .browser_tab_id
+                                .as_deref()
+                                .filter(|_| tab.preview)
+                                .filter(|btab_id| {
+                                    next_browser_active.as_deref() == Some(*btab_id)
+                                        || valid_browser_ids.contains(*btab_id)
+                                });
+                            if let Some(btab_id) = linked_active {
+                                self.browser.selected_by_workspace.insert(
+                                    workspace.clone(),
+                                    WorkTabId::Browser(btab_id.to_owned()),
+                                );
+                            } else {
+                                self.browser
+                                    .selected_by_workspace
+                                    .insert(workspace.clone(), WorkTabId::File(id.clone()));
+                            }
+                            if selected_workspace.as_deref() == Some(workspace.as_str()) {
+                                reveal_work_panel = true;
+                            }
+                        }
+                    }
+                    None => {
+                        self.file_tabs.last_service_active.remove(&workspace);
+                    }
+                }
+            }
+
+            if let Some(WorkTabId::Browser(sel_id)) =
+                self.browser.selected_by_workspace.get(&workspace)
+                && !valid_browser_ids.contains(sel_id)
+            {
+                if let Some(active_id) = &next_browser_active
+                    && valid_browser_ids.contains(active_id)
+                {
+                    self.browser
+                        .selected_by_workspace
+                        .insert(workspace.clone(), WorkTabId::Browser(active_id.clone()));
+                } else {
+                    self.browser.selected_by_workspace.remove(&workspace);
+                }
+            }
+            if let Some(WorkTabId::File(sel_id)) =
+                self.browser.selected_by_workspace.get(&workspace)
+                && !self
+                    .file_tabs
+                    .tabs_by_workspace
+                    .get(&workspace)
+                    .is_some_and(|tabs| tabs.iter().any(|t| t.id == *sel_id))
+            {
+                self.browser.selected_by_workspace.remove(&workspace);
+            }
+        }
+
+        let live_browser_ids: std::collections::BTreeSet<String> = self
+            .browser
+            .tabs_by_workspace
+            .values()
+            .flatten()
+            .map(|tab| tab.id.clone())
+            .collect();
+        let gone_views: Vec<String> = self
+            .browser
+            .views
+            .keys()
+            .filter(|id| !live_browser_ids.contains(*id))
+            .cloned()
+            .collect();
+        for id in gone_views {
+            if let Some(view) = self.browser.views.remove(&id) {
+                view.host_sync.borrow_mut().hide_and_return_focus();
+            }
+            if self.browser.active_browser_id.as_deref() == Some(id.as_str()) {
+                self.browser.active_browser_id = None;
+                self.browser.active_page_rect.set(None);
+            }
+        }
+
+        let live_file_ids: std::collections::BTreeSet<String> =
+            state.file_tabs.iter().map(|tab| tab.id.clone()).collect();
+        self.file_tabs
+            .contents
+            .retain(|id, _| live_file_ids.contains(id));
+        self.file_tabs
+            .dismissed
+            .retain(|id, _| live_file_ids.contains(id));
+
+        if reveal_work_panel {
+            self.model.show_region(Region::WorkPanel);
+        }
+    }
+
+    /// Materializes `BrowserView`s for synced browser tabs and starts loading the selected file or
+    /// diff tab's content when needed.
+    pub(super) fn sync_work_panel_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_browser_web_context(cx);
+        let missing_views: Vec<(String, String)> = self
+            .browser
+            .tabs_by_workspace
+            .values()
+            .flatten()
+            .filter(|tab| !self.browser.views.contains_key(&tab.id))
+            .map(|tab| (tab.id.clone(), tab.url.clone()))
+            .collect();
+        for (id, url) in missing_views {
+            let view = self.create_browser_view(&id, &url, false, window, cx);
+            self.browser.views.insert(id, view);
+        }
+
+        for tab in self.browser.tabs_by_workspace.values().flatten() {
+            if let Some(view) = self.browser.views.get(&tab.id)
+                && !tab.url.is_empty()
+                && !tab.url.eq_ignore_ascii_case("about:blank")
+            {
+                let mut sync = view.host_sync.borrow_mut();
+                if sync.loaded_urls.last().map(String::as_str) != Some(tab.url.as_str()) {
+                    sync.load_url(&tab.url);
+                    drop(sync);
+                    let is_focused = view.address.read(cx).focus_handle(cx).is_focused(window);
+                    if !is_focused {
+                        view.address
+                            .update(cx, |field, cx| field.set_text(&tab.url, window, cx));
+                    }
+                }
+            }
+        }
+
+        let Some(workspace) = self.model.selected_workspace().map(str::to_owned) else {
+            return;
+        };
+        let terminals = terminal_strip(
+            self.store.read(cx).state(),
+            &workspace,
+            self.model.terminal_selection(),
+        );
+        let browsers = self
+            .browser
+            .tabs_by_workspace
+            .get(&workspace)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let files = self
+            .file_tabs
+            .tabs_by_workspace
+            .get(&workspace)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let strip = work_panel_strip_with_files(
+            &terminals,
+            browsers,
+            files,
+            self.browser.selected_by_workspace.get(&workspace),
+        );
+        if let Some(WorkPanelTab::File(tab)) = strip.selected.and_then(|idx| strip.tabs.get(idx)) {
+            let tab = tab.clone();
+            self.ensure_file_tab_loaded(&tab, cx);
+        }
+    }
+
+    fn create_browser_view(
+        &self,
+        id: &str,
+        url: &str,
+        focus_when_empty: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BrowserView {
+        let mut host_sync = BrowserHostSync::default();
+        let trimmed = url.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("about:blank") {
+            host_sync.loaded_urls.push(trimmed.to_owned());
+        }
+        let address = cx.new(|cx| {
+            let mut field = TextField::new(cx).placeholder("Search or enter an address");
+            if !trimmed.is_empty() {
+                field.set_text(trimmed, window, cx);
+            }
+            field
+        });
+        if focus_when_empty && trimmed.is_empty() {
+            let focus = address.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+        let submit_tab_id = id.to_owned();
+        let address_sub = cx.subscribe_in(
+            &address,
+            window,
+            move |shell, field, event: &TextFieldEvent, window, cx| {
+                if matches!(event, TextFieldEvent::Submitted)
+                    && let Some(intent) = resolve_address(field.read(cx).text())
+                {
+                    shell.browser_action(
+                        &submit_tab_id,
+                        BrowserAction::Navigate(intent),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        );
+        let (events_tx, mut events_rx) = unbounded_channel();
+        let tab_id = id.to_owned();
+        let window_handle = window.window_handle();
+        let events_task = cx.spawn(async move |shell, cx| {
+            while let Some(event) = events_rx.recv().await {
+                let updated = cx
+                    .update_window(window_handle, |_, window, cx| {
+                        shell.update(cx, |shell, cx| {
+                            shell.apply_browser_event(&tab_id, event, window, cx);
+                        })
+                    })
+                    .is_ok_and(|inner| inner.is_ok());
+                if !updated {
+                    break;
+                }
+            }
+        });
+        BrowserView {
+            address,
+            host_sync: Rc::new(RefCell::new(host_sync)),
+            events_tx,
+            _address_sub: address_sub,
+            _events_task: events_task,
+        }
     }
 
     fn ensure_browser_web_context(&mut self, cx: &App) {
@@ -800,66 +1242,11 @@ impl Shell {
         self.browser.next_id += 1;
         let id = format!("browser-{}", self.browser.next_id);
         let mut model = BrowserTabModel::new(id.clone());
-        let mut host_sync = BrowserHostSync::default();
         if let Some(url) = initial_url.filter(|u| !u.trim().is_empty()) {
             model.navigate(url);
-            host_sync.loaded_urls.push(model.url.clone());
         }
-        let address = cx.new(|cx| {
-            let mut field = TextField::new(cx).placeholder("Search or enter an address");
-            if !model.url.is_empty() {
-                field.set_text(&model.url, window, cx);
-            }
-            field
-        });
-        if model.url.is_empty() {
-            let focus = address.read(cx).focus_handle(cx);
-            window.focus(&focus, cx);
-        }
-        let submit_tab_id = id.clone();
-        let address_sub = cx.subscribe_in(
-            &address,
-            window,
-            move |shell, field, event: &TextFieldEvent, window, cx| {
-                if matches!(event, TextFieldEvent::Submitted)
-                    && let Some(intent) = resolve_address(field.read(cx).text())
-                {
-                    shell.browser_action(
-                        &submit_tab_id,
-                        BrowserAction::Navigate(intent),
-                        window,
-                        cx,
-                    );
-                }
-            },
-        );
-        let (events_tx, mut events_rx) = unbounded_channel();
-        let tab_id = id.clone();
-        let window_handle = window.window_handle();
-        let events_task = cx.spawn(async move |shell, cx| {
-            while let Some(event) = events_rx.recv().await {
-                let updated = cx
-                    .update_window(window_handle, |_, window, cx| {
-                        shell.update(cx, |shell, cx| {
-                            shell.apply_browser_event(&tab_id, event, window, cx);
-                        })
-                    })
-                    .is_ok_and(|inner| inner.is_ok());
-                if !updated {
-                    break;
-                }
-            }
-        });
-        self.browser.views.insert(
-            id.clone(),
-            BrowserView {
-                address,
-                host_sync: Rc::new(RefCell::new(host_sync)),
-                events_tx,
-                _address_sub: address_sub,
-                _events_task: events_task,
-            },
-        );
+        let view = self.create_browser_view(&id, &model.url, true, window, cx);
+        self.browser.views.insert(id.clone(), view);
         self.browser
             .tabs_by_workspace
             .entry(workspace.to_owned())
@@ -867,17 +1254,113 @@ impl Shell {
             .push(model);
         self.browser
             .selected_by_workspace
-            .insert(workspace.to_owned(), WorkTabId::Browser(id));
+            .insert(workspace.to_owned(), WorkTabId::Browser(id.clone()));
         self.terminal_notice = None;
+        if let Some(service) = self.service.clone()
+            && self.store.read(cx).state().browser_tabs_offered
+        {
+            let workspace_owned = workspace.to_owned();
+            let url = initial_url
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(str::to_owned);
+            let provisional_id = id;
+            cx.spawn(async move |shell, cx| {
+                let answer = service
+                    .browser_open(BrowserOpenParams {
+                        workspace: workspace_owned.clone(),
+                        url,
+                        title: None,
+                        preview: false,
+                        port: None,
+                        activate: true,
+                    })
+                    .await;
+                if let Ok(tab) = answer {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.promote_provisional_browser_tab(&provisional_id, &tab);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
         cx.notify();
     }
 
+    fn promote_provisional_browser_tab(&mut self, provisional_id: &str, tab: &BrowserTab) {
+        let already_synced = self
+            .browser
+            .tabs_by_workspace
+            .get(&tab.workspace_id)
+            .is_some_and(|tabs| tabs.iter().any(|existing| existing.id == tab.id));
+        if already_synced {
+            if let Some(tabs) = self.browser.tabs_by_workspace.get_mut(&tab.workspace_id) {
+                tabs.retain(|existing| existing.id != provisional_id);
+            }
+            if let Some(view) = self.browser.views.remove(provisional_id) {
+                if !self.browser.views.contains_key(&tab.id) {
+                    self.browser.views.insert(tab.id.clone(), view);
+                } else {
+                    view.host_sync.borrow_mut().hide_and_return_focus();
+                }
+            }
+        } else {
+            if let Some(tabs) = self.browser.tabs_by_workspace.get_mut(&tab.workspace_id)
+                && let Some(model) = tabs
+                    .iter_mut()
+                    .find(|existing| existing.id == provisional_id)
+            {
+                model.id = tab.id.clone();
+                model.sync_from_service(tab);
+            }
+            if let Some(view) = self.browser.views.remove(provisional_id) {
+                self.browser.views.insert(tab.id.clone(), view);
+            }
+        }
+        if self
+            .browser
+            .selected_by_workspace
+            .get(&tab.workspace_id)
+            .is_some_and(|sel| matches!(sel, WorkTabId::Browser(id) if id == provisional_id))
+        {
+            self.browser
+                .selected_by_workspace
+                .insert(tab.workspace_id.clone(), WorkTabId::Browser(tab.id.clone()));
+        }
+        if self.browser.active_browser_id.as_deref() == Some(provisional_id) {
+            self.browser.active_browser_id = Some(tab.id.clone());
+        }
+        self.browser
+            .last_service_active
+            .insert(tab.workspace_id.clone(), tab.id.clone());
+    }
+
+    fn switch_service_browser_tab(&self, workspace: &str, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        if !self.store.read(cx).state().browser_tabs_offered {
+            return;
+        }
+        let params = BrowserSwitchParams {
+            tab: tab_id.to_owned(),
+            workspace: Some(workspace.to_owned()),
+        };
+        cx.spawn(async move |_, _| {
+            let _ = service.browser_switch(params).await;
+        })
+        .detach();
+    }
+
     fn close_browser_tab(&mut self, workspace: &str, tab_id: &str, cx: &mut Context<Self>) {
+        let mut was_service_synced = false;
         let mut next_selected = None;
         let mut remove_workspace = false;
         if let Some(tabs) = self.browser.tabs_by_workspace.get_mut(workspace)
             && let Some(closed_idx) = tabs.iter().position(|tab| tab.id == tab_id)
         {
+            was_service_synced = tabs[closed_idx].service_synced;
             tabs.remove(closed_idx);
             next_selected = next_selection_after_browser_close(tabs, closed_idx);
             remove_workspace = tabs.is_empty();
@@ -909,7 +1392,260 @@ impl Shell {
                 }
             }
         }
+        if was_service_synced
+            && self.store.read(cx).state().browser_tabs_offered
+            && let Some(service) = self.service.clone()
+        {
+            let closed_id = tab_id.to_owned();
+            let ws = workspace.to_owned();
+            self.browser.pending_closes.insert(closed_id.clone());
+            cx.spawn(async move |shell, cx| {
+                let _ = service
+                    .browser_close(BrowserCloseParams {
+                        tab: closed_id.clone(),
+                        workspace: Some(ws),
+                    })
+                    .await;
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.browser.pending_closes.remove(&closed_id);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         cx.notify();
+    }
+
+    fn close_file_tab(
+        &mut self,
+        workspace: &str,
+        tab_id: &str,
+        updated_at_ms: i64,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_tabs
+            .dismissed
+            .insert(tab_id.to_owned(), updated_at_ms);
+        self.file_tabs.contents.remove(tab_id);
+        let mut next_selected = None;
+        let mut remove_workspace = false;
+        if let Some(tabs) = self.file_tabs.tabs_by_workspace.get_mut(workspace)
+            && let Some(closed_idx) = tabs.iter().position(|tab| tab.id == tab_id)
+        {
+            tabs.remove(closed_idx);
+            next_selected = next_selection_after_file_close(tabs, closed_idx);
+            remove_workspace = tabs.is_empty();
+        }
+        if remove_workspace {
+            self.file_tabs.tabs_by_workspace.remove(workspace);
+        }
+        if self
+            .browser
+            .selected_by_workspace
+            .get(workspace)
+            .is_some_and(|sel| matches!(sel, WorkTabId::File(id) if id == tab_id))
+        {
+            match next_selected {
+                Some(next) => {
+                    self.browser
+                        .selected_by_workspace
+                        .insert(workspace.to_owned(), next);
+                }
+                None => {
+                    self.browser.selected_by_workspace.remove(workspace);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_linked_browser_preview(
+        &mut self,
+        workspace: &str,
+        browser_tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.browser.selected_by_workspace.insert(
+            workspace.to_owned(),
+            WorkTabId::Browser(browser_tab_id.to_owned()),
+        );
+        self.switch_service_browser_tab(workspace, browser_tab_id, cx);
+        cx.notify();
+    }
+
+    fn ensure_file_tab_loaded(&mut self, tab: &FileTabModel, cx: &mut Context<Self>) {
+        if let Some(loaded) = self.file_tabs.contents.get(&tab.id)
+            && loaded.updated_at_ms == tab.updated_at_ms
+        {
+            return;
+        }
+        self.reload_file_tab(tab, cx);
+    }
+
+    fn reload_file_tab(&mut self, tab: &FileTabModel, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        self.file_tabs.request_seq += 1;
+        let request_id = self.file_tabs.request_seq;
+        let updated_at_ms = tab.updated_at_ms;
+        self.file_tabs.contents.insert(
+            tab.id.clone(),
+            LoadedFileTab {
+                updated_at_ms,
+                request_id,
+                state: FileTabLoad::Loading,
+            },
+        );
+        let tab_id = tab.id.clone();
+        let workspace = tab.workspace_id.clone();
+        let path = tab.path.clone();
+        match tab.kind {
+            FileTabKind::File => {
+                cx.spawn(async move |shell, cx| {
+                    let answer = service
+                        .file_read(FileReadParams {
+                            workspace,
+                            path,
+                            offset: None,
+                            length: None,
+                        })
+                        .await;
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.finish_file_tab_read(&tab_id, request_id, answer, cx);
+                    });
+                })
+                .detach();
+            }
+            FileTabKind::Diff => {
+                let Some(target) = tab.git_diff_target() else {
+                    self.file_tabs.contents.insert(
+                        tab.id.clone(),
+                        LoadedFileTab {
+                            updated_at_ms,
+                            request_id,
+                            state: FileTabLoad::Failed("Unsupported diff target.".to_owned()),
+                        },
+                    );
+                    return;
+                };
+                cx.spawn(async move |shell, cx| {
+                    let answer = service
+                        .git_diff_file(GitDiffFileParams {
+                            workspace,
+                            target,
+                            path: path.clone(),
+                            original_path: None,
+                            max_bytes: None,
+                        })
+                        .await;
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.finish_file_tab_diff(&tab_id, &path, request_id, answer, cx);
+                    });
+                })
+                .detach();
+            }
+            FileTabKind::Unknown => {
+                self.file_tabs.contents.insert(
+                    tab.id.clone(),
+                    LoadedFileTab {
+                        updated_at_ms,
+                        request_id,
+                        state: FileTabLoad::Failed("Unsupported tab kind.".to_owned()),
+                    },
+                );
+            }
+        }
+    }
+
+    fn finish_file_tab_read(
+        &mut self,
+        tab_id: &str,
+        request_id: u64,
+        answer: Result<FileRead, Refusal>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.file_tabs.contents.get_mut(tab_id) else {
+            return;
+        };
+        if entry.request_id != request_id {
+            return;
+        }
+        entry.state = match answer {
+            Ok(read) => FileTabLoad::FileReady(read),
+            Err(refusal) => FileTabLoad::Failed(refusal.message()),
+        };
+        cx.notify();
+    }
+
+    fn finish_file_tab_diff(
+        &mut self,
+        tab_id: &str,
+        path: &str,
+        request_id: u64,
+        answer: Result<GitDiffFile, Refusal>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.file_tabs.contents.get_mut(tab_id) else {
+            return;
+        };
+        if entry.request_id != request_id {
+            return;
+        }
+        entry.state = match answer {
+            Ok(diff) => {
+                let status = diff_status(&diff);
+                let file_status = match (diff.old_size, diff.new_size) {
+                    (None, Some(_)) => FileStatus::Added,
+                    (Some(_), None) => FileStatus::Deleted,
+                    _ => FileStatus::Modified,
+                };
+                let patch = diff.patch.as_deref().unwrap_or_default();
+                let model = Rc::new(DiffModel::new(parse_patch(path, file_status, patch)));
+                FileTabLoad::DiffReady {
+                    model,
+                    status,
+                    truncated: diff.truncated,
+                }
+            }
+            Err(refusal) => FileTabLoad::Failed(refusal.message()),
+        };
+        cx.notify();
+    }
+
+    fn file_tab_body(&self, tab: &FileTabModel, connected: bool) -> FileTabBody {
+        let Some(loaded) = self.file_tabs.contents.get(&tab.id) else {
+            return FileTabBody::Loading;
+        };
+        match &loaded.state {
+            FileTabLoad::Loading => FileTabBody::Loading,
+            FileTabLoad::Failed(message) => FileTabBody::Failed(message.clone()),
+            FileTabLoad::FileReady(read) => {
+                let lines = if read.too_large || read.binary {
+                    Vec::new()
+                } else {
+                    let bytes = read.decoded().unwrap_or_default();
+                    let text = String::from_utf8_lossy(&bytes);
+                    text.lines().map(str::to_owned).collect()
+                };
+                FileTabBody::FileText {
+                    lines,
+                    binary: read.binary,
+                    too_large: read.too_large,
+                    size: read.size,
+                }
+            }
+            FileTabLoad::DiffReady {
+                model,
+                status,
+                truncated,
+            } => FileTabBody::Diff {
+                model: Rc::clone(model),
+                status: status.clone(),
+                truncated: *truncated,
+                connected,
+            },
+        }
     }
 
     pub(super) fn browser_action(
@@ -1534,9 +2270,244 @@ fn body_element(body: WorkBody, shell: &WeakEntity<Shell>, theme: &Theme) -> Any
                     shell.browser_action(&tab_id, action, window, cx);
                 });
             });
+            let mut pane = pane;
+            if let Some(badge_label) = tab.preview_badge_text() {
+                pane = pane.child(browser_preview_bar(
+                    &badge_label,
+                    tab.target_url.as_deref(),
+                    tab.source_path.as_deref(),
+                    theme,
+                ));
+            }
             pane.child(chrome).into_any_element()
         }
+        WorkBody::File { tab, body } => file_tab_element(tab, body, shell, theme),
     }
+}
+
+fn browser_preview_bar(
+    badge_label: &str,
+    target_url: Option<&str>,
+    source_path: Option<&str>,
+    theme: &Theme,
+) -> AnyElement {
+    let detail = target_url
+        .map(|url| format!("-> {url}"))
+        .or_else(|| source_path.map(str::to_owned));
+    div()
+        .debug_selector(|| "browser-preview-badge".to_owned())
+        .flex()
+        .items_center()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_2))
+        .py(px(SPACE_1))
+        .border_b_1()
+        .border_color(theme.palette.border.subtle)
+        .bg(theme.palette.surface.sunken)
+        .child(
+            Badge::tag(badge_label.to_owned())
+                .tone(BadgeTone::Accent)
+                .glyph(IconName::Globe),
+        )
+        .when_some(detail, |bar, text| {
+            bar.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_style(TYPE_CAPTION)
+                    .text_color(theme.palette.text.secondary)
+                    .child(text),
+            )
+        })
+        .into_any_element()
+}
+
+fn file_tab_element(
+    tab: FileTabModel,
+    body: FileTabBody,
+    shell: &WeakEntity<Shell>,
+    theme: &Theme,
+) -> AnyElement {
+    let mut header = div()
+        .debug_selector(|| "work-file-header".to_owned())
+        .flex()
+        .items_center()
+        .gap(px(SPACE_2))
+        .px(px(SPACE_3))
+        .py(px(SPACE_2))
+        .border_b_1()
+        .border_color(theme.palette.border.subtle)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_style(TYPE_BODY_STRONG)
+                .text_color(theme.palette.text.primary)
+                .child(tab.path.clone()),
+        );
+    if let Some(mode) = tab.diff_mode_label() {
+        header = header.child(Badge::tag(mode).tone(BadgeTone::Neutral));
+    }
+    if tab.preview {
+        header = header.child(Badge::tag("Preview").tone(BadgeTone::Accent));
+    }
+    if let Some(btab_id) = tab.browser_tab_id.clone() {
+        let open_shell = shell.clone();
+        let workspace = tab.workspace_id.clone();
+        header = header.child(
+            Button::new("work-file-open-preview", "Open preview")
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Compact)
+                .on_click(move |_, cx| {
+                    let _ = open_shell.update(cx, |shell, cx| {
+                        shell.select_linked_browser_preview(&workspace, &btab_id, cx);
+                    });
+                }),
+        );
+    }
+
+    let content = match body {
+        FileTabBody::Loading => div()
+            .debug_selector(|| "work-file-loading".to_owned())
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_style(TYPE_BODY_SM)
+            .text_color(theme.palette.text.tertiary)
+            .child("Loading…")
+            .into_any_element(),
+        FileTabBody::Failed(detail) => {
+            let retry_shell = shell.clone();
+            let retry_tab = tab.clone();
+            div()
+                .debug_selector(|| "work-file-failed".to_owned())
+                .p(px(SPACE_3))
+                .child(
+                    Banner::new(
+                        "work-file-failed-banner",
+                        BannerVariant::Danger,
+                        "Could not load this tab.",
+                    )
+                    .detail(detail)
+                    .action(
+                        Button::new("work-file-retry", "Retry")
+                            .variant(ButtonVariant::Secondary)
+                            .on_click(move |_, cx| {
+                                let _ = retry_shell.update(cx, |shell, cx| {
+                                    shell.reload_file_tab(&retry_tab, cx);
+                                });
+                            }),
+                    ),
+                )
+                .into_any_element()
+        }
+        FileTabBody::FileText {
+            lines,
+            binary,
+            too_large,
+            size,
+        } => {
+            if too_large {
+                div()
+                    .debug_selector(|| "work-file-too-large".to_owned())
+                    .p(px(SPACE_3))
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(theme.palette.text.secondary)
+                    .child(format!(
+                        "This file is {size} bytes, over the read limit for inline preview."
+                    ))
+                    .into_any_element()
+            } else if binary {
+                div()
+                    .debug_selector(|| "work-file-binary".to_owned())
+                    .p(px(SPACE_3))
+                    .text_style(TYPE_BODY_SM)
+                    .text_color(theme.palette.text.secondary)
+                    .child(format!(
+                        "Binary file ({size} bytes) cannot be rendered as text."
+                    ))
+                    .into_any_element()
+            } else {
+                let mut rows = div()
+                    .debug_selector(|| "work-file-content".to_owned())
+                    .flex()
+                    .flex_col()
+                    .p(px(SPACE_2))
+                    .text_style(TYPE_MONO_SM)
+                    .text_color(theme.palette.text.primary);
+                for (idx, line) in lines.into_iter().enumerate() {
+                    rows = rows.child(
+                        div()
+                            .flex()
+                            .gap(px(SPACE_3))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(36.0))
+                                    .text_color(theme.palette.text.tertiary)
+                                    .child(format!("{}", idx + 1)),
+                            )
+                            .child(div().min_w_0().child(line)),
+                    );
+                }
+                ScrollArea::new(ElementId::Name(
+                    format!("work-file-scroll-{}", tab.id).into(),
+                ))
+                .axis(ScrollAxis::Both)
+                .child(rows)
+                .into_any_element()
+            }
+        }
+        FileTabBody::Diff {
+            model,
+            status,
+            truncated,
+            connected,
+        } => {
+            let retry_shell = shell.clone();
+            let retry_tab = tab.clone();
+            let view = DiffView::new(
+                ElementId::Name(format!("work-diff-{}", tab.id).into()),
+                model,
+            )
+            .status(status)
+            .disconnected(!connected)
+            .on_action(move |action, _, cx| {
+                if action == DiffAction::Retry {
+                    let _ = retry_shell.update(cx, |shell, cx| {
+                        shell.reload_file_tab(&retry_tab, cx);
+                    });
+                }
+            });
+            div()
+                .debug_selector(|| "work-diff-content".to_owned())
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .when(truncated, |el| {
+                    el.child(Banner::new(
+                        "work-diff-truncated",
+                        BannerVariant::Warning,
+                        "This diff is cut at the size limit.",
+                    ))
+                })
+                .child(view)
+                .into_any_element()
+        }
+    };
+
+    div()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(div().flex_1().min_h_0().flex().flex_col().child(content))
+        .into_any_element()
 }
 
 /// The page rectangle below `BrowserChrome`: syncs bounds, DPI scale, and visibility on every prepaint,
