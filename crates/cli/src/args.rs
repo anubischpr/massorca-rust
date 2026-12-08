@@ -175,6 +175,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: BrowserCommand,
     },
+    /// Lists, inspects and annotates captured prototype sets in workspaces.
+    Prototype {
+        #[command(subcommand)]
+        command: crate::prototype::PrototypeCommand,
+    },
     /// Stores secrets for agents and lists them by name. Values are never printed.
     Secret {
         #[command(subcommand)]
