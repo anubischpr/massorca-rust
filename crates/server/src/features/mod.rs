@@ -41,6 +41,8 @@ mod skill_bundled;
 mod skill_delete;
 mod skill_placement;
 pub(crate) mod skills;
+#[path = "teams/task_dispatch.rs"]
+mod task_dispatch;
 mod teams;
 mod terminal_attach;
 mod terminals;
@@ -133,6 +135,7 @@ const FEATURES: &[(Register, Descriptors)] = &[
     (files::register, files::commands::descriptors),
     (secrets::register, secrets::commands::descriptors),
     (teams::register, teams::commands::descriptors),
+    (task_dispatch::register, task_dispatch::descriptors),
     (automations::register, automations::commands::descriptors),
     (calendar::register, calendar::commands::descriptors),
     (

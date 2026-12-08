@@ -28,7 +28,7 @@ pub(crate) enum RunGuard {
 }
 
 /// Writes into a terminal: a run may write only into an agent run's terminal in its scope, never the owner's own shell.
-const TERMINAL_WRITES: &[&str] = &["terminal.input", "terminal.attach"];
+const TERMINAL_WRITES: &[&str] = &["terminal.input", "terminal.attach", "task.dispatch"];
 
 /// The run guard of a core method; `None` for one nobody classified (the test lists them). An unlisted method, such as an
 /// extension's, is scoped by its params, and refused for a run when it names no place.
@@ -109,6 +109,8 @@ const SCOPED: &[&str] = &[
     // Skills placed into a workspace, by `workspace_id`; a global placement names none and is refused.
     "skills.place",
     "skills.unplace",
+    // Board task dispatch, by `task`, plus `terminal` or `session` when targeting an existing run.
+    "task.dispatch",
     // Teams delegation, by the run's own `session`.
     "team.delegate",
     // Terminals, by `terminal` or `workspace`; writes only into an agent run's terminal.
@@ -1217,6 +1219,30 @@ mod tests {
         assert_eq!(
             refused("agent.launch", serde_json::json!({ "kind": "claude" })).code,
             codes::PERMISSION_RUN_SCOPE
+        );
+    }
+
+    #[test]
+    fn task_dispatch_is_scoped_and_refuses_owner_shells() {
+        assert_eq!(run_guard("task.dispatch"), Some(RunGuard::Scoped));
+        assert!(
+            guard(
+                "task.dispatch",
+                serde_json::json!({ "task": "k1", "terminal": "agent-term" })
+            )
+            .is_err(),
+            "unresolved task k1 fails closed"
+        );
+        // Existing out-of-scope terminal or owner shell terminal is refused.
+        let shell = refused(
+            "task.dispatch",
+            serde_json::json!({ "workspace": "ws-1", "terminal": "shell" }),
+        );
+        assert_eq!(shell.code, codes::PERMISSION_RUN_SCOPE);
+        assert!(
+            shell.message.contains("shell terminal of the owner"),
+            "{}",
+            shell.message
         );
     }
 
