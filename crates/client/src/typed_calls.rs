@@ -5,17 +5,22 @@ use massorca_protocol::methods::agents::{
     self, AccountSummary, AccountsActivateParams, AccountsAddParams, AccountsAdded,
     AccountsCheckParams, AccountsImportParams, AccountsImported, AccountsList, AccountsListParams,
     AccountsRemoveParams, AccountsRemoved, AccountsSignInParams, AgentArchive,
-    AgentArchiveSessionParams, AgentBringBackParams, AgentDelegateParams, AgentDelegated,
-    AgentForgetParams, AgentForgetPreview, AgentForgotten, AgentForkParams, AgentHookParams,
-    AgentKinds, AgentListParams, AgentMarkSeenParams, AgentModeSet, AgentModels, AgentModelsParams,
+    AgentArchiveSessionParams, AgentBringBackParams, AgentBringBackRequest, AgentDelegateParams,
+    AgentDelegateRequest, AgentDelegated, AgentForgetParams, AgentForgetPreview, AgentForgotten,
+    AgentForkParams, AgentHookParams, AgentKinds, AgentLaunchParams, AgentLaunchReceipt,
+    AgentListParams, AgentMarkSeenParams, AgentModeSet, AgentModels, AgentModelsParams,
     AgentOptionsSet, AgentPromptParams, AgentQueueEditParams, AgentQueueItemRef, AgentQueueList,
     AgentQueueParams, AgentRenameParams, AgentResumeParams, AgentRetainParams, AgentSession,
     AgentSessionList, AgentSessionRef, AgentSetModeParams, AgentSetOptionsParams, AgentStartParams,
-    AgentStopParams, AgentTree, AgentWatchParams, BringBackResult, CredentialsImportParams,
-    CredentialsImported, CredentialsKindRef, CredentialsRemoved, CredentialsShown,
-    GenerateTitleParams, GenerateTitleResult, ImportCandidates, ImportCandidatesParams,
-    KindSettings, KindSettingsCleared, KindSettingsRef, KindSettingsSetParams, PromptReceipt,
-    QueuedPrompt,
+    AgentStopParams, AgentTree, AgentWatchParams, BringBackPolicy, BringBackResult,
+    CredentialsImportParams, CredentialsImported, CredentialsKindRef, CredentialsRemoved,
+    CredentialsShown, GenerateTitleParams, GenerateTitleResult, ImportCandidates,
+    ImportCandidatesParams, KindSettings, KindSettingsCleared, KindSettingsRef,
+    KindSettingsSetParams, PromptReceipt, QueuedPrompt,
+};
+use massorca_protocol::methods::browser::{
+    self, BrowserCloseParams, BrowserClosed, BrowserList, BrowserListParams, BrowserOpenParams,
+    BrowserSwitchParams, BrowserTab,
 };
 use massorca_protocol::methods::chat;
 use massorca_protocol::methods::commands::{self, CommandTable};
@@ -35,13 +40,18 @@ use massorca_protocol::methods::skill_delete::{
     SkillsDeleteResult, SkillsTrashListParams, SkillsTrashListResult, SkillsTrashPurgeParams,
     SkillsTrashPurgeResult, SkillsTrashRestoreParams, SkillsTrashRestoreResult,
 };
+use massorca_protocol::methods::tasks::{
+    self as task_methods, TaskDispatchParams, TaskDispatchResult,
+};
 use massorca_protocol::methods::terminals::{
     self, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalDetails,
     TerminalInputParams, TerminalKillParams, TerminalList, TerminalListParams, TerminalRef,
     TerminalRefRemoved, TerminalRefTargetParams, TerminalReference, TerminalResizeParams,
     TerminalWait, TerminalWaitParams,
 };
-use massorca_protocol::methods::usage::{self, UsageList, UsageParams};
+use massorca_protocol::methods::usage::{
+    self, CodexResetCreditParams, CodexResetCreditResult, UsageList, UsageParams,
+};
 use massorca_protocol::methods::workspaces::{
     self, Workspace, WorkspaceCheck, WorkspaceCreateParams, WorkspaceCurrentParams, WorkspaceList,
     WorkspaceListParams, WorkspaceRef, WorkspaceRemoveParams, WorkspaceRemoved,
@@ -149,6 +159,20 @@ impl Client {
             usage::REFRESH,
         )?;
         self.call(usage::REFRESH, params).await
+    }
+
+    /// `usage.codex_reset_credit`: spends one Codex rate-limit reset credit for the selected or active Codex account
+    /// (capability `usage-codex-reset-credit/1`, decision 0253). Refuses hosts without the capability before sending.
+    pub async fn usage_codex_reset_credit(
+        &self,
+        params: &CodexResetCreditParams,
+    ) -> Result<CodexResetCreditResult, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::USAGE_CODEX_RESET_CREDIT),
+            capabilities::USAGE_CODEX_RESET_CREDIT,
+            usage::CODEX_RESET_CREDIT,
+        )?;
+        self.call(usage::CODEX_RESET_CREDIT, params).await
     }
 
     /// `history.list`: the Claude Code and Codex conversations this host kept, newest first (capability `history/1`,
@@ -583,6 +607,27 @@ impl Client {
         self.call(agents::START, params).await
     }
 
+    /// `agent.launch`: resolves or creates a workspace and launches an agent session, returning a launch receipt with
+    /// placement, mode resolution, and prompt delivery details (capability `agent-launch/1`, decision 0250).
+    pub async fn agent_launch(
+        &self,
+        params: &AgentLaunchParams,
+    ) -> Result<AgentLaunchReceipt, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::AGENT_LAUNCH),
+            capabilities::AGENT_LAUNCH,
+            "launching an agent",
+        )?;
+        if params.bring_back_policy.is_some() {
+            require_offered(
+                self.has_capability(capabilities::AGENT_BRING_BACK_POLICY),
+                capabilities::AGENT_BRING_BACK_POLICY,
+                "a bring-back policy on launch",
+            )?;
+        }
+        self.call(agents::LAUNCH, params).await
+    }
+
     /// `agent.chat.start`: starts an agent session whose run is a structured chat (decision 0101). Needs capability
     /// `agent-chat/1`; a service that does not offer it is refused before anything is sent. A kind that cannot run as a
     /// chat is refused with `agent.chat_unsupported`, and the caller may start it with [`Self::agent_start`] instead.
@@ -899,6 +944,16 @@ impl Client {
         &self,
         params: &AgentDelegateParams,
     ) -> Result<AgentDelegated, ClientError> {
+        self.agent_delegate_with_policy(params, None).await
+    }
+
+    /// `agent.delegate` with an explicit `bring_back_policy` (`ask`, `auto`, or `full`; capability
+    /// `agent-bring-back-policy/1`, decision 0251).
+    pub async fn agent_delegate_with_policy(
+        &self,
+        params: &AgentDelegateParams,
+        bring_back_policy: Option<BringBackPolicy>,
+    ) -> Result<AgentDelegated, ClientError> {
         if params.auto {
             require_offered(
                 self.has_capability(capabilities::AUTO_ROUTE),
@@ -913,6 +968,18 @@ impl Client {
                 "a model, effort or fast mode for a delegated child",
             )?;
         }
+        if let Some(policy) = bring_back_policy {
+            require_offered(
+                self.has_capability(capabilities::AGENT_BRING_BACK_POLICY),
+                capabilities::AGENT_BRING_BACK_POLICY,
+                "a bring-back policy for a delegated child",
+            )?;
+            let request = AgentDelegateRequest {
+                params: params.clone(),
+                bring_back_policy: Some(policy),
+            };
+            return self.call(agents::DELEGATE, &request).await;
+        }
         self.call(agents::DELEGATE, params).await
     }
 
@@ -926,6 +993,28 @@ impl Client {
         &self,
         params: &AgentBringBackParams,
     ) -> Result<BringBackResult, ClientError> {
+        self.agent_bring_back_dry_run(params, false).await
+    }
+
+    /// `agent.bring_back`, optionally running only the dry-run conflict pre-check (`dry_run: true`,
+    /// capability `agent-bring-back-policy/1`, decision 0251).
+    pub async fn agent_bring_back_dry_run(
+        &self,
+        params: &AgentBringBackParams,
+        dry_run: bool,
+    ) -> Result<BringBackResult, ClientError> {
+        if dry_run {
+            require_offered(
+                self.has_capability(capabilities::AGENT_BRING_BACK_POLICY),
+                capabilities::AGENT_BRING_BACK_POLICY,
+                "a dry-run conflict pre-check on bring-back",
+            )?;
+            let request = AgentBringBackRequest {
+                params: params.clone(),
+                dry_run: true,
+            };
+            return self.call(agents::BRING_BACK, &request).await;
+        }
         self.call(agents::BRING_BACK, params).await
     }
 
@@ -1138,6 +1227,65 @@ impl Client {
     ) -> Result<SkillsTrashPurgeResult, ClientError> {
         self.skill_delete_call(skill_delete::TRASH_PURGE, params)
             .await
+    }
+
+    /// `task.dispatch`: dispatches a Board task to an existing supervised terminal or spawns a new worker terminal
+    /// (capability `task-dispatch/1`, decision 0252).
+    pub async fn task_dispatch(
+        &self,
+        params: &TaskDispatchParams,
+    ) -> Result<TaskDispatchResult, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::TASK_DISPATCH),
+            capabilities::TASK_DISPATCH,
+            task_methods::DISPATCH,
+        )?;
+        self.call(task_methods::DISPATCH, params).await
+    }
+
+    async fn browser_call<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::BROWSER_TABS),
+            capabilities::BROWSER_TABS,
+            method,
+        )?;
+        self.call(method, params).await
+    }
+
+    /// `browser.open`: opens a browser tab in a workspace (capability `browser-tabs/1`, decision 0254).
+    pub async fn browser_open(
+        &self,
+        params: &BrowserOpenParams,
+    ) -> Result<BrowserTab, ClientError> {
+        self.browser_call(browser::OPEN, params).await
+    }
+
+    /// `browser.list`: lists browser tabs in a workspace or across workspaces (capability `browser-tabs/1`, decision 0254).
+    pub async fn browser_list(
+        &self,
+        params: &BrowserListParams,
+    ) -> Result<BrowserList, ClientError> {
+        self.browser_call(browser::LIST, params).await
+    }
+
+    /// `browser.switch`: switches the active browser tab in its workspace (capability `browser-tabs/1`, decision 0254).
+    pub async fn browser_switch(
+        &self,
+        params: &BrowserSwitchParams,
+    ) -> Result<BrowserTab, ClientError> {
+        self.browser_call(browser::SWITCH, params).await
+    }
+
+    /// `browser.close`: closes a browser tab in its workspace (capability `browser-tabs/1`, decision 0254).
+    pub async fn browser_close(
+        &self,
+        params: &BrowserCloseParams,
+    ) -> Result<BrowserClosed, ClientError> {
+        self.browser_call(browser::CLOSE, params).await
     }
 }
 
@@ -1360,5 +1508,44 @@ mod require_offered_tests {
             }
             assert!(require_offered(true, capabilities::TERMINAL_REFERENCE, what).is_ok());
         }
+    }
+
+    #[test]
+    fn task_dispatch_needs_task_dispatch_capability() {
+        let refused = require_offered(false, capabilities::TASK_DISPATCH, "task.dispatch")
+            .expect_err("refused without task-dispatch/1");
+        match refused {
+            ClientError::CapabilityMissing { what, capability } => {
+                assert_eq!(what, "task.dispatch");
+                assert_eq!(capability, "task-dispatch/1");
+            }
+            other => panic!("unexpected refusal: {other}"),
+        }
+        assert!(require_offered(true, capabilities::TASK_DISPATCH, "task.dispatch").is_ok());
+    }
+
+    #[test]
+    fn codex_reset_credit_needs_usage_codex_reset_credit_capability() {
+        let refused = require_offered(
+            false,
+            capabilities::USAGE_CODEX_RESET_CREDIT,
+            massorca_protocol::methods::usage::CODEX_RESET_CREDIT,
+        )
+        .expect_err("refused without usage-codex-reset-credit/1");
+        match refused {
+            ClientError::CapabilityMissing { what, capability } => {
+                assert_eq!(what, "usage.codex_reset_credit");
+                assert_eq!(capability, "usage-codex-reset-credit/1");
+            }
+            other => panic!("unexpected refusal: {other}"),
+        }
+        assert!(
+            require_offered(
+                true,
+                capabilities::USAGE_CODEX_RESET_CREDIT,
+                massorca_protocol::methods::usage::CODEX_RESET_CREDIT,
+            )
+            .is_ok()
+        );
     }
 }

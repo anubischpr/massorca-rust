@@ -1,13 +1,15 @@
-//! `massorca usage`: each agent account's usage and limits, read by the host that runs the agents (decision 0154). With
-//! `--host` it reads that paired host; `--refresh` reads the accounts again first.
+//! `massorca usage`: each agent account's usage and limits, read by the host that runs the agents (decision 0154),
+//! plus `massorca usage codex-reset-credit` to spend one Codex rate-limit reset credit (decision 0253). With `--host`
+//! it addresses that paired host; `--refresh` reads the accounts again first.
 
-use clap::Args;
+use clap::{Args, Subcommand};
 use massorca_protocol::methods::usage::{
-    AccountUsage, Collection, UsageList, UsageParams, UsageState, UsageWindow, WindowKind,
+    AccountUsage, CodexResetCreditParams, CodexResetCreditResult, Collection, UsageList,
+    UsageParams, UsageState, UsageWindow, WindowKind,
 };
 
 use crate::connect::connect;
-use crate::error::CliError;
+use crate::error::{CliError, exit};
 use crate::output::Output;
 use crate::target::Target;
 use crate::time_text::utc_minute;
@@ -24,8 +26,13 @@ the NAN_API_KEY your own shell has.";
 
 /// Options of `massorca usage`.
 #[derive(Debug, Args)]
-#[command(after_long_help = NOT_REPORTED_HELP)]
+#[command(
+    after_long_help = NOT_REPORTED_HELP,
+    args_conflicts_with_subcommands = true
+)]
 pub struct UsageArgs {
+    #[command(subcommand)]
+    pub command: Option<UsageCommand>,
     /// Only accounts of this agent kind, such as claude or codex.
     #[arg(long, value_name = "KIND")]
     pub kind: Option<String>,
@@ -37,6 +44,26 @@ pub struct UsageArgs {
     pub refresh: bool,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum UsageCommand {
+    /// Spends one Codex rate-limit reset credit on the selected or active Codex account.
+    /// Requires `--confirm` to spend; without it, refuses without spending.
+    CodexResetCredit(CodexResetCreditArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CodexResetCreditArgs {
+    /// Codex account id; defaults to the active Codex account on this host.
+    #[arg(long, value_name = "ID")]
+    pub account: Option<String>,
+    /// Confirms spending one irreversible Codex rate-limit reset credit.
+    #[arg(long)]
+    pub confirm: bool,
+    /// Previews the target Codex account and remaining credits without spending.
+    #[arg(long, alias = "preview")]
+    pub dry_run: bool,
+}
+
 /// Runs `usage` against the service `target` names.
 pub async fn execute(
     target: &Target,
@@ -44,6 +71,13 @@ pub async fn execute(
     args: UsageArgs,
     output: Output,
 ) -> Result<(), CliError> {
+    if let Some(command) = args.command {
+        return match command {
+            UsageCommand::CodexResetCredit(spend_args) => {
+                spend_codex_reset_credit(target, autostart, spend_args, output).await
+            }
+        };
+    }
     let client = connect(target, autostart).await?;
     let params = UsageParams {
         kind: args.kind,
@@ -56,6 +90,58 @@ pub async fn execute(
     };
     output.success(&list, &lines(&list));
     Ok(())
+}
+
+async fn spend_codex_reset_credit(
+    target: &Target,
+    autostart: bool,
+    args: CodexResetCreditArgs,
+    output: Output,
+) -> Result<(), CliError> {
+    if !args.dry_run && !args.confirm {
+        return Err(CliError::new(
+            "usage.confirmation_required",
+            "spending a Codex reset credit is irreversible and requires --confirm; nothing was spent (pass --dry-run to preview)",
+            exit::ERROR,
+        ));
+    }
+    let client = connect(target, autostart).await?;
+    let result = client
+        .usage_codex_reset_credit(&CodexResetCreditParams {
+            account: args.account,
+            confirm: args.confirm,
+            dry_run: args.dry_run,
+        })
+        .await?;
+    output.success(&result, &codex_reset_credit_lines(&result));
+    Ok(())
+}
+
+fn codex_reset_credit_lines(result: &CodexResetCreditResult) -> Vec<String> {
+    let credits = result
+        .reset_credits_available
+        .map_or_else(|| "unknown".to_owned(), |count| count.to_string());
+    if result.dry_run {
+        let mut lines = vec![
+            "dry-run: no Codex reset credit was spent".to_owned(),
+            format!("account: {} ({})", result.label, result.account),
+            format!("reset credits available: {credits}"),
+        ];
+        if result.reset_credits_available == Some(0) {
+            lines
+                .push("spending would be refused because 0 reset credits are available".to_owned());
+        } else {
+            lines.push(
+                "re-run with --confirm (and without --dry-run) to spend 1 reset credit".to_owned(),
+            );
+        }
+        return lines;
+    }
+    vec![
+        "spent 1 Codex reset credit".to_owned(),
+        format!("account: {} ({})", result.label, result.account),
+        format!("reset credits remaining: {credits}"),
+    ]
 }
 
 /// The text answer: a line for an older host whose collection is off, otherwise one row per account.

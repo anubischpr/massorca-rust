@@ -9,10 +9,12 @@ mod agent_queue;
 mod agents;
 mod automations;
 mod bridge;
+mod browser;
 mod calendar;
 mod chat;
 mod connection;
 mod extensions;
+mod files;
 mod git;
 mod history;
 mod host_sessions;
@@ -28,6 +30,7 @@ mod quit;
 mod refusal;
 mod secrets;
 mod skills;
+mod tasks;
 mod team_room;
 mod team_routines;
 mod teams;
@@ -53,6 +56,8 @@ pub(crate) use agent_queue::QueueCommand;
 #[cfg(test)]
 pub(crate) use bridge::{Command, Script};
 pub use bridge::{LinkCloser, ServiceBridge, ServiceHandle, connect_options};
+#[cfg(test)]
+pub(crate) use browser::BrowserCommand;
 pub use calendar::CAPABILITY_MISSING;
 #[cfg(test)]
 pub(crate) use chat::ChatCommand;
@@ -66,6 +71,8 @@ pub(crate) use extensions::ExtensionCommand;
 pub use extensions::{
     ExtensionHistory, ExtensionsRead, HostListing, HostLists, HostMarketplaceRead, RollbackAnswer,
 };
+#[cfg(test)]
+pub(crate) use files::FileCommand;
 #[cfg(test)]
 pub(crate) use history::HistoryCommand;
 pub use host_sessions::{HostAgents, HostSessions, HostSessionsRead};
@@ -82,6 +89,8 @@ pub use refusal::Refusal;
 #[cfg(test)]
 pub(crate) use secrets::SecretCommand;
 pub use skills::{PlacementAnswer, PlacementCall, PlacementOutcome, SkillsListing, SkillsRead};
+#[cfg(test)]
+pub(crate) use tasks::TaskCommand;
 #[cfg(test)]
 pub(crate) use team_room::RoomCommand;
 pub use team_room::{NO_CARDS, NO_ROOM, TeamRoomRead, TeamRooms};

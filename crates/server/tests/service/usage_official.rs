@@ -16,8 +16,11 @@ use std::time::Duration;
 
 use massorca_core_agents::paths::valid_account_home;
 use massorca_core_agents::vendor_endpoint::test_hooks;
+use massorca_protocol::codes;
+use massorca_protocol::methods::events::ChangeEvent;
 use massorca_protocol::methods::usage::{
-    self, AccountUsage, ExtraUsage, UsageParams, UsageSource, UsageState, WindowKind,
+    self, AccountUsage, CodexResetCreditParams, ExtraUsage, TOPIC_USAGE_CHANGED, UsageParams,
+    UsageSource, UsageState, WindowKind,
 };
 use serde_json::json;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
@@ -423,5 +426,192 @@ async fn a_codex_answer_without_a_plan_type_falls_back_to_the_logs() {
         !requests[0].contains("chatgpt-account-id"),
         "no account id, no header"
     );
+    stop(running).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_reset_credit_spend_requires_confirm_checks_cache_and_updates_usage() {
+    let _serial = serial().await;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let consume_reply = Arc::new(Mutex::new(reply(
+        "200 OK",
+        r#"{"rate_limit_reset_credits":{"available_count":1}}"#,
+    )));
+    let usage_body = json!({
+        "plan_type": "plus",
+        "rate_limit": {
+            "primary_window": { "used_percent": 100.0, "limit_window_seconds": 18_000, "reset_at": 1_795_964_400 }
+        },
+        "rate_limit_reset_credits": { "available_count": 2 }
+    })
+    .to_string();
+    let seen = Arc::clone(&requests);
+    let consume = Arc::clone(&consume_reply);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && head.len() < 65_536 {
+                match stream.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    _ => break,
+                }
+            }
+            let head_str = String::from_utf8_lossy(&head).into_owned();
+            seen.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(head_str.clone());
+            let first = head_str.lines().next().unwrap_or_default();
+            let resp =
+                if first.starts_with("POST /backend-api/wham/rate-limit-reset-credits/consume") {
+                    consume
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                } else {
+                    reply("200 OK", &usage_body)
+                };
+            let _ = stream.write_all(&resp);
+        }
+    });
+
+    let _fake = test_hooks::override_origin("codex", &origin);
+    let home = temp_home();
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let mut events = client.subscribe_events().await.unwrap();
+
+    let file = json!({ "tokens": {
+        "access_token": CODEX_TOKEN, "refresh_token": "fake-refresh", "account_id": CODEX_ACCOUNT_ID
+    } });
+    write_credential(home.path(), "codex", CODEX, "auth.json", &file.to_string());
+    insert_account_in(home.path(), "codex", CODEX, 1, "signed_in");
+    insert_account_in(home.path(), "claude", CLAUDE, 2, "signed_in");
+    massorca_core_store::Store::open(profile(home.path(), "default").store_path())
+        .unwrap()
+        .set_active_agent_account("codex", CODEX)
+        .unwrap();
+
+    // Refresh usage first so UsageBook caches reset_credits_available = 2.
+    let listed = call(
+        &client,
+        usage::REFRESH,
+        &UsageParams {
+            kind: Some("codex".to_owned()),
+            account: Some(CODEX.to_owned()),
+        },
+    )
+    .await;
+    assert_eq!(listed.accounts[0].reset_credits_available, Some(2));
+
+    // Confirm=false without dry_run is refused with 0 POSTs.
+    let err = client
+        .usage_codex_reset_credit(&CodexResetCreditParams {
+            account: None,
+            confirm: false,
+            dry_run: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        super::common::remote_code(&err),
+        codes::REQUEST_INVALID_PARAMS
+    );
+
+    // Non-codex account is refused with 0 POSTs.
+    let err = client
+        .usage_codex_reset_credit(&CodexResetCreditParams {
+            account: Some(CLAUDE.to_owned()),
+            confirm: true,
+            dry_run: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        super::common::remote_code(&err),
+        codes::REQUEST_INVALID_PARAMS
+    );
+
+    // Dry run succeeds without spending and sends 0 POSTs.
+    let preview = client
+        .usage_codex_reset_credit(&CodexResetCreditParams {
+            account: None,
+            confirm: true,
+            dry_run: true,
+        })
+        .await
+        .expect("dry-run succeeds");
+    assert!(preview.dry_run);
+    assert!(!preview.spent);
+    assert_eq!(preview.account, CODEX);
+    assert_eq!(preview.reset_credits_available, Some(2));
+
+    let post_count = || {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|h| h.starts_with("POST "))
+            .count()
+    };
+    assert_eq!(post_count(), 0);
+
+    // Real spend with confirm=true sends 1 POST and updates cached count + publishes event.
+    let spent = client
+        .usage_codex_reset_credit(&CodexResetCreditParams {
+            account: None,
+            confirm: true,
+            dry_run: false,
+        })
+        .await
+        .expect("spend succeeds");
+    assert!(spent.spent);
+    assert!(!spent.dry_run);
+    assert_eq!(spent.account, CODEX);
+    assert_eq!(spent.reset_credits_available, Some(1));
+    assert_eq!(post_count(), 1);
+
+    let after = call(
+        &client,
+        usage::LIST,
+        &UsageParams {
+            kind: Some("codex".to_owned()),
+            account: Some(CODEX.to_owned()),
+        },
+    )
+    .await;
+    assert_eq!(after.accounts[0].reset_credits_available, Some(1));
+
+    // Verify usage.changed event was published for codex/<CODEX>.
+    let mut saw_event = false;
+    for _ in 0..10 {
+        let ev: ChangeEvent = tokio::time::timeout(Duration::from_secs(2), events.next_as())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if ev.topic == TOPIC_USAGE_CHANGED && ev.id == format!("codex/{CODEX}") {
+            saw_event = true;
+            break;
+        }
+    }
+    assert!(saw_event, "expected usage.changed event");
+
+    // Next spend hits 0 on vendor -> 409 Conflict, never leaks token.
+    *consume_reply.lock().unwrap() = reply("409 Conflict", CODEX_TOKEN);
+    let err = client
+        .usage_codex_reset_credit(&CodexResetCreditParams {
+            account: Some(CODEX.to_owned()),
+            confirm: true,
+            dry_run: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().contains(CODEX_TOKEN));
+    assert_eq!(post_count(), 2);
+
     stop(running).await;
 }

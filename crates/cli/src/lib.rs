@@ -15,6 +15,7 @@ pub mod app;
 pub mod args;
 pub mod askpass_helper;
 pub mod automations;
+pub mod browser;
 pub mod calendar;
 pub mod cli_install;
 pub mod config;

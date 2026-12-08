@@ -7,6 +7,7 @@ mod agent_routing;
 pub(crate) mod agent_settings;
 mod agents;
 mod automations;
+pub(crate) mod browser;
 mod calendar;
 mod command_schema;
 mod config;
@@ -18,7 +19,7 @@ mod extension_points;
 pub(crate) mod extension_process;
 pub(crate) mod extension_runtime;
 mod extensions;
-mod files;
+pub(crate) mod files;
 pub(crate) mod first_prompt_rename;
 mod forwards;
 mod git;
@@ -41,6 +42,8 @@ mod skill_bundled;
 mod skill_delete;
 mod skill_placement;
 pub(crate) mod skills;
+#[path = "teams/task_dispatch.rs"]
+mod task_dispatch;
 mod teams;
 mod terminal_attach;
 mod terminals;
@@ -53,6 +56,7 @@ mod workspace_startup_agent;
 mod workspaces;
 
 pub(crate) use agent_restart::resume_after_restart;
+pub(crate) use agents::follow_bring_back;
 pub(crate) use automations::follow_automations;
 pub(crate) use config::{default_workspace_root, stored_terminal_theme};
 pub(crate) use hosted_review::follow_review_refresh;
@@ -130,8 +134,10 @@ const FEATURES: &[(Register, Descriptors)] = &[
         hosted_review::commands::descriptors,
     ),
     (files::register, files::commands::descriptors),
+    (browser::register, browser::commands::descriptors),
     (secrets::register, secrets::commands::descriptors),
     (teams::register, teams::commands::descriptors),
+    (task_dispatch::register, task_dispatch::descriptors),
     (automations::register, automations::commands::descriptors),
     (calendar::register, calendar::commands::descriptors),
     (

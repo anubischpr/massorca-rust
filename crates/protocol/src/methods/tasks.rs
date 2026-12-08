@@ -19,6 +19,9 @@ pub const DONE: &str = "task.done";
 /// Params: [`TaskRef`]. Result: [`Task`], linked to the agent session that runs it. A failed start keeps the task
 /// Open with the reason in `error`.
 pub const START: &str = "task.start";
+/// Params: [`TaskDispatchParams`]. Result: [`TaskDispatchResult`]. Dispatches a Board task to an existing supervised
+/// terminal or spawns a new supervised worker terminal (capability `task-dispatch/1`, decision 0252).
+pub const DISPATCH: &str = "task.dispatch";
 /// Params: [`TaskRef`]. Result: [`Task`]. Clears the outcome and error; refused while the agent session runs.
 pub const REOPEN: &str = "task.reopen";
 /// Params: [`TaskStopParams`]. Result: [`Task`]. Stops the agent session the task runs in; the task keeps the session
@@ -205,13 +208,87 @@ pub struct Task {
     pub updated_at_ms: i64,
 }
 
+/// Params of `task.dispatch` (capability `task-dispatch/1`, decision 0252).
+///
+/// Dispatches a Board task to an existing live supervised terminal (`terminal` or `session`), or spawns a new
+/// supervised worker terminal for the task when neither is given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDispatchParams {
+    /// Board task id.
+    pub task: String,
+    /// Existing live supervised terminal id to dispatch the task into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+    /// Existing live agent session id to dispatch the task into (alternative to `terminal`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Agent kind override when spawning a new supervised terminal (defaults to the task's bot kind).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Optional model override when spawning a new supervised terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional effort override when spawning a new supervised terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Optional permission mode override when spawning a new supervised terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// Optional extra preamble prepended to the dispatch instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preamble: Option<String>,
+    /// Force delivery into an existing supervised terminal even when the agent is busy or waiting.
+    #[serde(default)]
+    pub force: bool,
+    /// Preview the dispatch target and rendered preamble without mutating state or sending input.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Optional idempotency request id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// How `task.dispatch` delivers (or would deliver, for `dry_run`) a Board task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchTargetKind {
+    /// Delivered to an existing live supervised terminal.
+    ExistingTerminal,
+    /// Spawned a new supervised worker terminal for the task.
+    SpawnedTerminal,
+    /// A value from a newer peer that this build does not know; never sent by this build.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Result of `task.dispatch` (capability `task-dispatch/1`, decision 0252).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDispatchResult {
+    pub task: Task,
+    pub target: DispatchTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// Rendered dispatch prompt / preamble sent (or previewed on `dry_run`).
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replayed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Column;
+    use super::{Column, DispatchTargetKind, TaskDispatchParams, TaskDispatchResult};
 
     #[test]
     fn the_board_columns_keep_their_ids_and_take_the_owner_labels() {
@@ -223,5 +300,63 @@ mod tests {
             Column::ALL.map(Column::label),
             ["To do", "Running", "Waiting for you", "Done"]
         );
+    }
+
+    #[test]
+    fn task_dispatch_params_default_optional_fields_and_round_trip() {
+        let minimal: TaskDispatchParams =
+            serde_json::from_str(r#"{"task":"task-1"}"#).expect("minimal dispatch params decode");
+        assert_eq!(minimal.task, "task-1");
+        assert_eq!(minimal.terminal, None);
+        assert_eq!(minimal.session, None);
+        assert!(!minimal.force);
+        assert!(!minimal.dry_run);
+        assert_eq!(minimal.request_id, None);
+
+        let full = TaskDispatchParams {
+            task: "task-1".to_owned(),
+            terminal: Some("term-1".to_owned()),
+            session: None,
+            kind: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            preamble: Some("focus on parser".to_owned()),
+            force: true,
+            dry_run: true,
+            request_id: Some("req-1".to_owned()),
+        };
+        let encoded = serde_json::to_string(&full).expect("encode");
+        let decoded: TaskDispatchParams = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded, full);
+    }
+
+    #[test]
+    fn dispatch_target_kind_decodes_unknown_variants_safely() {
+        let decoded: DispatchTargetKind =
+            serde_json::from_str(r#""future_target""#).expect("unknown target decodes");
+        assert_eq!(decoded, DispatchTargetKind::Unknown);
+
+        let result_json = serde_json::json!({
+            "task": {
+                "id": "t1",
+                "team_id": "team1",
+                "title": "Parse",
+                "body": "",
+                "origin": "cli",
+                "column": "open",
+                "state": "not_started",
+                "created_at_ms": 1,
+                "updated_at_ms": 1
+            },
+            "target": "existing_terminal",
+            "prompt": "hello"
+        });
+        let result: TaskDispatchResult =
+            serde_json::from_value(result_json).expect("result defaults optional fields");
+        assert_eq!(result.target, DispatchTargetKind::ExistingTerminal);
+        assert!(!result.dry_run);
+        assert!(!result.replayed);
+        assert!(result.warnings.is_empty());
     }
 }

@@ -26,10 +26,10 @@ use massorca_core_terminal::{
 use massorca_core_workspace::{DomainError, Workspaces};
 use massorca_protocol::methods::agents::{
     AccountsChanged, Activity, ActivityState, AgentHookParams, AgentKinds, AgentModeSet,
-    AgentOptionsSet, AgentSession, AgentSetOptionsParams, AgentStartParams, Execution,
-    MAX_HOOK_PAYLOAD_BYTES, MAX_PREVIEW_CHARS, MAX_TITLE_CHARS, ModeApplied, ModeSource,
-    OptionApplied, OptionsApplied, PromptReceipt, ReceiptKind, ResumeState, SessionFast,
-    SessionMeta,
+    AgentOptionsSet, AgentSession, AgentSetOptionsParams, AgentStartParams, BringBackPolicy,
+    BringBackState, Execution, MAX_HOOK_PAYLOAD_BYTES, MAX_PREVIEW_CHARS, MAX_TITLE_CHARS,
+    ModeApplied, ModeSource, OptionApplied, OptionsApplied, PromptReceipt, ReceiptKind,
+    ResumeState, SessionFast, SessionMeta,
 };
 use massorca_protocol::methods::chat::RunType;
 use massorca_protocol::methods::history::HistoryImportResult;
@@ -81,8 +81,9 @@ use delegation::DelegationView;
 use fork::ForkFrom;
 
 pub use delegation::{
-    DELEGATION_DEPTH_DEFAULT, DELEGATION_DEPTH_MAX, DELEGATION_DEPTH_MIN, DELEGATION_DEPTH_SETTING,
-    DelegableKind, DelegationPool, MergeResult, RepoOps,
+    AutoBringBackOutcome, DELEGATION_DEPTH_DEFAULT, DELEGATION_DEPTH_MAX, DELEGATION_DEPTH_MIN,
+    DELEGATION_DEPTH_SETTING, DelegableKind, DelegationPool, MergeCheckResult, MergeResult,
+    RepoOps,
 };
 
 /// How often the terminals of live runs are checked for an exit (0052).
@@ -768,12 +769,43 @@ impl Agents {
         params: AgentStartParams,
         grant: SecretGrant,
     ) -> Result<AgentSession, AgentError> {
+        self.start_with_policy(params, None, grant)
+    }
+
+    /// [`Self::start`] with an optional default `bring_back_policy` persisted on the session
+    /// for children delegated from it (decision 0251).
+    pub fn start_with_policy(
+        &self,
+        params: AgentStartParams,
+        bring_back_policy: Option<BringBackPolicy>,
+        grant: SecretGrant,
+    ) -> Result<AgentSession, AgentError> {
+        if bring_back_policy == Some(BringBackPolicy::Unknown) {
+            return Err(AgentError::new(
+                codes::REQUEST_INVALID_PARAMS,
+                "unknown bring_back_policy",
+            ));
+        }
         // A test service may start a fake kind as a chat run (decision 0101); a release build never does.
         #[cfg(feature = "test-hooks")]
         if crate::chat::is_test_chat_kind(&params.kind) {
-            return self.start_chat(params, grant, Box::new(crate::chat::TestAdapter::default()));
+            return self.start_session_as(
+                params,
+                None,
+                grant,
+                RunStart::Chat(Box::new(crate::chat::TestAdapter::default())),
+                None,
+                bring_back_policy,
+            );
         }
-        self.start_session(params, None, grant)
+        self.start_session_as(
+            params,
+            None,
+            grant,
+            RunStart::Terminal,
+            None,
+            bring_back_policy,
+        )
     }
 
     /// The workspace a start that names one runs in, once the start may use it: not being removed, not merged into, and
@@ -848,26 +880,18 @@ impl Agents {
         requested.unwrap_or_else(|| self.trust_vendor_homes_enabled())
     }
 
-    /// Starts a session, delegated from `parent` when one is given (0055); a child of a run holding secrets is marked
-    /// as holding them too.
-    pub(crate) fn start_session(
-        &self,
-        params: AgentStartParams,
-        parent: Option<&AgentSessionRow>,
-        grant: SecretGrant,
-    ) -> Result<AgentSession, AgentError> {
-        self.start_session_as(params, parent, grant, RunStart::Terminal, None)
-    }
-
-    /// [`Self::start_session`], with the run in a terminal or as a chat (decision 0101). A chat's first prompt goes to
-    /// its standard input once the session exists, never to its arguments.
-    fn start_session_as(
+    /// Starts a session, delegated from `parent` when one is given (0055), with the run in a
+    /// terminal or as a chat (decision 0101). A child of a run holding secrets is marked as holding
+    /// them too; a chat's first prompt goes to its standard input once the session exists, never to
+    /// its arguments.
+    pub(super) fn start_session_as(
         &self,
         params: AgentStartParams,
         parent: Option<&AgentSessionRow>,
         grant: SecretGrant,
         run: RunStart,
         fork: Option<&ForkFrom>,
+        bring_back_policy: Option<BringBackPolicy>,
     ) -> Result<AgentSession, AgentError> {
         let chat = matches!(run, RunStart::Chat(_));
         // A fork's conversation is a copy of its source's, so it holds what the source holds (decision 0168).
@@ -1145,9 +1169,16 @@ impl Agents {
             Started::Chat(chat_run) => Some(chat_run.run_id.as_str()),
         };
         let starts_as_admin = matches!(grant, SecretGrant::Provide);
-        let inserted =
-            self.store()
-                .insert_agent_session_started(&row, &origin, chat_run, starts_as_admin);
+        let inserted = self
+            .store()
+            .insert_agent_session_started(&row, &origin, chat_run, starts_as_admin)
+            .and_then(|()| {
+                if let Some(policy) = bring_back_policy.and_then(BringBackPolicy::as_str) {
+                    self.store()
+                        .set_agent_session_bring_back_policy(&row.id, Some(policy))?;
+                }
+                Ok(())
+            });
         if let Err(error) = inserted {
             live.remove(&session_id);
             // Closed once the status lock is released: a close can wait for the terminal's kill grace.
@@ -1166,8 +1197,9 @@ impl Agents {
         if let Some(made) = made.as_mut() {
             made.keep();
         }
-        let viewed = self.view_with(&mut live, row);
-        if let Ok(session) = &viewed {
+        let mut viewed = self.view_with(&mut live, row);
+        if let Ok(session) = &mut viewed {
+            self.attach_bring_back_info(session);
             self.notify(Change::Updated(Box::new(session.clone())));
         }
         drop(live);
@@ -1771,7 +1803,8 @@ impl Agents {
             }
             _ => None,
         };
-        let session = self.view_with(&mut live, row)?;
+        let mut session = self.view_with(&mut live, row)?;
+        self.attach_bring_back_info(&mut session);
         // The run's first `idle` sends the first prompt it was given at launch (0054). The text leaves the run under the
         // lock and is written after the lock is released; taking it counts as typing it (decision 0058).
         // A mode's live switch held for this idle goes first, so the prompt runs in the mode (decision 0083, D3). While it
@@ -1919,7 +1952,8 @@ impl Agents {
         let (session_id, terminal, bytes) = {
             let mut live = lock(&self.inner.status);
             let row = self.reload(&row.id)?;
-            let session = self.view_with(&mut live, row)?;
+            let mut session = self.view_with(&mut live, row)?;
+            self.attach_bring_back_info(&mut session);
             // A bring-back merging into the workspace holds it until the merge ends (0055); `force` does not override
             // this, because a prompt could make the agent write into the worktree while git merges into it.
             self.refuse_while_merging(&session.workspace_id)?;
@@ -2001,7 +2035,8 @@ impl Agents {
         let (typed, watched) = {
             let mut live = lock(&self.inner.status);
             let row = self.reload(&row.id)?;
-            let session = self.view_with(&mut live, row)?;
+            let mut session = self.view_with(&mut live, row)?;
+            self.attach_bring_back_info(&mut session);
             let switchable = live.contains_key(&session.id) && session.terminal_id.is_some();
             match (switchable, live_text) {
                 (true, Some(text)) => {
@@ -2108,7 +2143,8 @@ impl Agents {
         // the same toggle. The text is typed outside the lock, as a prompt is, because the write can wait for the agent.
         let mut live = lock(&self.inner.status);
         let row = self.reload(&row.id)?;
-        let session = self.view_with(&mut live, row)?;
+        let mut session = self.view_with(&mut live, row)?;
+        self.attach_bring_back_info(&mut session);
         let running = live.contains_key(&session.id) && session.terminal_id.is_some();
         let recorded_fast = fast_mode::of_run(&run_dir).is_some();
         let chosen = self.chosen_of(&session.id)?;
@@ -2490,7 +2526,8 @@ impl Agents {
         let mut live = lock(&self.inner.status);
         let marked = self.store().mark_agent_session_seen(&id, saw, now_ms())?;
         let row = self.reload(&id)?;
-        let session = self.view_with(&mut live, row)?;
+        let mut session = self.view_with(&mut live, row)?;
+        self.attach_bring_back_info(&mut session);
         if marked {
             self.notify(Change::Updated(Box::new(session.clone())));
         }
@@ -2542,7 +2579,8 @@ impl Agents {
         let id = self.resolve(selector)?.id;
         let mut live = lock(&self.inner.status);
         let row = self.reload(&id)?;
-        let session = self.view_with(&mut live, row)?;
+        let mut session = self.view_with(&mut live, row)?;
+        self.attach_bring_back_info(&mut session);
         if session.execution.state != TerminalState::Exited {
             return Err(AgentError::new(
                 codes::AGENT_BUSY,
@@ -2770,7 +2808,8 @@ impl Agents {
         }
         self.store().set_agent_session_retained(&id, retained)?;
         let row = self.reload(&id)?;
-        let session = self.view_with(&mut live, row)?;
+        let mut session = self.view_with(&mut live, row)?;
+        self.attach_bring_back_info(&mut session);
         self.notify(Change::Updated(Box::new(session.clone())));
         Ok(session)
     }
@@ -3377,6 +3416,7 @@ impl Agents {
             session.notes.extend(run_notes::read(&run_dir));
             let details = self.store().agent_session_details(&session.id)?;
             with_details(&mut session, details.unwrap_or_default());
+            self.attach_bring_back_info(&mut session);
         }
         Ok(session)
     }
@@ -3636,7 +3676,7 @@ impl Agents {
             };
             let archived = self.store().agent_session_archived_at(&row.id)?.is_some();
             let fast = self.fast_of(&row.id);
-            self.notify(Change::Updated(Box::new(record(
+            let mut session = record(
                 row.clone(),
                 execution.clone(),
                 resume,
@@ -3644,7 +3684,9 @@ impl Agents {
                 run_type,
                 archived,
                 fast,
-            ))));
+            );
+            self.attach_bring_back_info(&mut session);
+            self.notify(Change::Updated(Box::new(session)));
         }
         Ok(execution)
     }
@@ -3793,13 +3835,38 @@ fn with_details(session: &mut AgentSession, details: SessionDetails) {
         RunType::Chat => details.last_message,
         _ => session.result.clone(),
     };
+    let existing = std::mem::take(&mut session.meta);
     session.meta = SessionMeta {
         model: details.origin.model,
         effort: details.origin.effort,
         branch: details.branch,
         preview: source.as_deref().and_then(preview_of),
         forked_from: details.origin.forked_from,
+        bring_back_policy: existing.bring_back_policy,
+        bring_back_state: existing.bring_back_state,
+        bring_back_conflicts: existing.bring_back_conflicts,
+        bring_back_error: existing.bring_back_error,
     };
+}
+
+impl Agents {
+    /// Reads and attaches bring-back policy and automatic bring-back state onto `session.meta` (decision 0251).
+    pub(super) fn attach_bring_back_info(&self, session: &mut AgentSession) {
+        let Ok(Some(info)) = self.store().agent_session_bring_back_info(&session.id) else {
+            return;
+        };
+        session.meta.bring_back_policy = info
+            .policy
+            .as_deref()
+            .and_then(BringBackPolicy::from_stored);
+        session.meta.bring_back_state = info.state.as_deref().and_then(BringBackState::from_stored);
+        session.meta.bring_back_conflicts = info
+            .conflicts_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .unwrap_or_default();
+        session.meta.bring_back_error = info.error;
+    }
 }
 
 /// At most [`MAX_PREVIEW_CHARS`] characters of `text`, its line breaks and runs of white space made single spaces;

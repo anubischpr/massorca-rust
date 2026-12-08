@@ -418,6 +418,26 @@ impl RenderOnce for WorkPanelTabs {
                 &theme,
             ));
         }
+        let browser_button = match self
+            .unavailable
+            .iter()
+            .find(|(kind, _)| *kind == WorkTabKind::Browser)
+        {
+            Some((_, reason)) => {
+                IconButton::new((id.clone(), "new-browser"), IconName::Globe, reason.clone())
+                    .variant(IconButtonVariant::Ghost)
+                    .size(ButtonSize::Default)
+                    .disabled(true)
+            }
+            None => IconButton::new(
+                (id.clone(), "new-browser"),
+                IconName::Globe,
+                "New browser tab",
+            )
+            .variant(IconButtonVariant::Ghost)
+            .size(ButtonSize::Default)
+            .on_click(emit(&handler, WorkTabsAction::New(WorkTabKind::Browser))),
+        };
         let add = IconButton::new((id.clone(), "add"), IconName::Plus, "New tab")
             .variant(IconButtonVariant::Ghost)
             .size(ButtonSize::Default)
@@ -434,6 +454,11 @@ impl RenderOnce for WorkPanelTabs {
             .border_color(p.border.subtle)
             .bg(p.surface.canvas)
             .child(row)
+            .child(
+                div()
+                    .debug_selector(|| "work-new-browser".into())
+                    .child(browser_button),
+            )
             .child(add)
             .into_any_element()
     }
@@ -537,6 +562,27 @@ mod tests {
             *seen.borrow(),
             vec![WorkTabsAction::New(WorkTabKind::Terminal)],
             "the disabled kind sends nothing; the enabled one still does"
+        );
+    }
+
+    #[gpui::test]
+    fn strip_browser_button_requests_new_browser_tab_when_available(cx: &mut gpui::TestAppContext) {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| StripHarness {
+            seen: seen.clone(),
+            tabs: 1,
+            unavailable: Vec::new(),
+        });
+        cx.run_until_parked();
+
+        let new_browser = cx
+            .debug_bounds("work-new-browser")
+            .expect("browser button is drawn in strip")
+            .center();
+        cx.simulate_click(new_browser, gpui::Modifiers::none());
+        assert_eq!(
+            *seen.borrow(),
+            vec![WorkTabsAction::New(WorkTabKind::Browser)]
         );
     }
 

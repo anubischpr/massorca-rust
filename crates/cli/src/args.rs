@@ -6,6 +6,7 @@ use clap::builder::FalseyValueParser;
 use clap::{ArgAction, Args, Parser, Subcommand};
 
 use crate::agent::AgentCommand;
+use crate::browser::BrowserCommand;
 use crate::extension::ExtensionCommand;
 use crate::history::{HistoryImportArgs, HistoryListArgs, HistoryShowArgs};
 use crate::marketplace::MarketplaceCommand;
@@ -133,7 +134,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: ServerCommand,
     },
-    /// Shows each agent account's usage and limits, read on the host that runs the agents. Works with --host.
+    /// Shows each agent account's usage and limits, or spends a Codex reset credit. Works with --host.
     Usage(UsageArgs),
     /// Lists the Claude Code and Codex conversations this host kept, or shows one page of a conversation's messages.
     /// Read-only; works with --host.
@@ -169,6 +170,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: crate::file::FileCommand,
     },
+    /// Opens, lists, switches and closes per-workspace browser tabs and worktree preview URLs.
+    Browser {
+        #[command(subcommand)]
+        command: BrowserCommand,
+    },
     /// Stores secrets for agents and lists them by name. Values are never printed.
     Secret {
         #[command(subcommand)]
@@ -179,7 +185,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: TeamCommand,
     },
-    /// Creates, lists, shows, finishes and removes the tasks on a team's Board.
+    /// Creates, lists, shows, starts, dispatches, finishes and removes the tasks on a team's Board.
     Task {
         #[command(subcommand)]
         command: TaskCommand,

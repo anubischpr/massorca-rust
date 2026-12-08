@@ -9,20 +9,29 @@ pub(super) mod commands;
 mod search;
 
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use massorca_core_files::{
     Bounded, ContainedRoot, Containment, DirItem, EntryDetails, EntryKind, Located, PathRefusal,
     PinnedDir, Refusal, Spelling, is_absent, read_bounded, spell,
 };
-use massorca_protocol::methods::files::{
-    self, DEFAULT_LIST_LIMIT, DEFAULT_SEARCH_LIMIT, FileEntry, FileKind, FileList, FileListParams,
-    FileRead, FileReadParams, FileReadRecordedParams, FileSearch, FileSearchParams, MAX_LIST_LIMIT,
-    MAX_RANGE_BYTES, MAX_READ_BYTES, MAX_SEARCH_LIMIT, looks_binary,
+use massorca_core_store::now_ms;
+use massorca_protocol::methods::events::{
+    ChangeEvent, TOPIC_BROWSER_TABS_CHANGED, TOPIC_FILE_TABS_CHANGED,
 };
-use massorca_protocol::methods::workspaces::WorkspaceState;
+use massorca_protocol::methods::files::{
+    self, DEFAULT_LIST_LIMIT, DEFAULT_SEARCH_LIMIT, FileDiffTabParams, FileDiffTarget, FileEntry,
+    FileKind, FileList, FileListParams, FileOpenParams, FileRead, FileReadParams,
+    FileReadRecordedParams, FileSearch, FileSearchParams, FileTab, FileTabKind, FileTabsList,
+    FileTabsParams, MAX_LIST_LIMIT, MAX_RANGE_BYTES, MAX_READ_BYTES, MAX_SEARCH_LIMIT,
+    MAX_TABS_PER_WORKSPACE as MAX_FILE_TABS_PER_WORKSPACE, looks_binary,
+};
+use massorca_protocol::methods::workspaces::{Workspace, WorkspaceKind, WorkspaceState};
 use massorca_protocol::{ErrorBody, capabilities, codes};
 
 use crate::context::{Registries, RequestCtx};
@@ -30,7 +39,7 @@ use crate::error::ServiceError;
 use crate::features::agents::{on_agents, require_admin_for_session};
 use crate::features::workspace_domain::{self, shared};
 use crate::owner::Owner;
-use crate::permission::Permission;
+use crate::permission::{Permission, require_run_scope};
 use crate::registry::RegistrationHandle;
 
 /// Reads, like `git.file_content`: a device with `read` may call them (decision 0136).
@@ -72,6 +81,30 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             capabilities::FILE_SEARCH,
             Permission::Read,
             search,
+        )?,
+        registries
+            .capabilities
+            .register(capabilities::FILE_TABS, Owner::Core)?,
+        registries.methods.register(
+            Owner::Core,
+            files::OPEN,
+            capabilities::FILE_TABS,
+            Permission::Workspace,
+            open_tab,
+        )?,
+        registries.methods.register(
+            Owner::Core,
+            files::DIFF,
+            capabilities::FILE_TABS,
+            Permission::Workspace,
+            diff_tab,
+        )?,
+        registries.methods.register(
+            Owner::Core,
+            files::TABS,
+            capabilities::FILE_TABS,
+            Permission::Read,
+            list_tabs,
         )?,
     ])
 }
@@ -481,6 +514,411 @@ where
     tokio::task::spawn_blocking(call)
         .await
         .unwrap_or_else(|_| Err(ErrorBody::new(codes::INTERNAL, "the file task failed")))
+}
+
+/// In-memory per-workspace registry of opened file and diff tabs (`file-tabs/1`, decision 0254).
+#[derive(Debug, Default)]
+pub(crate) struct FileTabBook {
+    next_id: AtomicU64,
+    inner: Mutex<FileTabState>,
+}
+
+#[derive(Debug, Default)]
+struct FileTabState {
+    workspaces: BTreeMap<String, WorkspaceFileTabs>,
+}
+
+#[derive(Debug, Default)]
+struct WorkspaceFileTabs {
+    tabs: Vec<FileTab>,
+    active_tab_id: Option<String>,
+}
+
+struct FileTabSpec<'a> {
+    workspace_id: &'a str,
+    kind: FileTabKind,
+    path: &'a str,
+    diff_target: Option<FileDiffTarget>,
+    preview: bool,
+    focus: bool,
+    browser_link: Option<(String, String)>,
+}
+
+impl FileTabBook {
+    fn next_tab_id(&self) -> String {
+        let seq = self.next_id.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        format!("ftab-{seq}")
+    }
+
+    fn upsert(&self, spec: FileTabSpec<'_>) -> Result<FileTab, ErrorBody> {
+        let FileTabSpec {
+            workspace_id,
+            kind,
+            path,
+            diff_target,
+            preview,
+            focus,
+            browser_link,
+        } = spec;
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = now_ms();
+        let ws = guard.workspaces.entry(workspace_id.to_owned()).or_default();
+        let existing_idx = ws.tabs.iter().position(|tab| {
+            tab.kind == kind
+                && tab.path == path
+                && tab.preview == preview
+                && tab.diff_target == diff_target
+        });
+        if let Some(idx) = existing_idx {
+            let tab_id = ws.tabs[idx].id.clone();
+            if focus {
+                for other in &mut ws.tabs {
+                    other.active = other.id == tab_id;
+                }
+                ws.active_tab_id = Some(tab_id);
+            }
+            let tab = &mut ws.tabs[idx];
+            tab.focus = focus;
+            tab.updated_at_ms = now;
+            if let Some((btab_id, preview_url)) = browser_link {
+                tab.browser_tab_id = Some(btab_id);
+                tab.preview_url = Some(preview_url);
+            }
+            return Ok(tab.clone());
+        }
+
+        if ws.tabs.len() >= MAX_FILE_TABS_PER_WORKSPACE {
+            return Err(ErrorBody::new(
+                codes::REQUEST_INVALID_PARAMS,
+                format!(
+                    "workspace already has {MAX_FILE_TABS_PER_WORKSPACE} open file tabs; close one first"
+                ),
+            ));
+        }
+        let id = self.next_tab_id();
+        if focus {
+            for other in &mut ws.tabs {
+                other.active = false;
+            }
+            ws.active_tab_id = Some(id.clone());
+        }
+        let (browser_tab_id, preview_url) = match browser_link {
+            Some((btab_id, url)) => (Some(btab_id), Some(url)),
+            None => (None, None),
+        };
+        let tab = FileTab {
+            id,
+            workspace_id: workspace_id.to_owned(),
+            kind,
+            path: path.to_owned(),
+            title: file_title(path),
+            preview,
+            focus,
+            active: focus,
+            diff_target,
+            browser_tab_id,
+            preview_url,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        ws.tabs.push(tab.clone());
+        Ok(tab)
+    }
+
+    fn list_workspace(&self, workspace_id: &str) -> FileTabsList {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.workspaces.get(workspace_id) {
+            Some(ws) => FileTabsList {
+                tabs: ws.tabs.clone(),
+                active_tab_id: ws.active_tab_id.clone(),
+            },
+            None => FileTabsList::default(),
+        }
+    }
+
+    fn list_all(&self) -> Vec<FileTab> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .workspaces
+            .values()
+            .flat_map(|ws| ws.tabs.iter().cloned())
+            .collect()
+    }
+
+    /// Removes all file and diff tabs belonging to `workspace_id`. Returns `true` if any were removed.
+    pub(crate) fn remove_workspace(&self, workspace_id: &str) -> bool {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .workspaces
+            .remove(workspace_id)
+            .is_some_and(|ws| !ws.tabs.is_empty())
+    }
+}
+
+async fn ready_workspace(ctx: &RequestCtx, selector: String) -> Result<Workspace, ErrorBody> {
+    let domain = shared(ctx);
+    let workspace = workspace_domain::blocking(move || domain.show_workspace(&selector)).await?;
+    if workspace.state == WorkspaceState::Removing {
+        return Err(ErrorBody::new(
+            codes::WORKSPACE_NOT_FOUND,
+            format!("workspace `{}` is being removed", workspace.name),
+        ));
+    }
+    if workspace.missing {
+        return Err(ErrorBody::new(
+            codes::PATH_NOT_FOUND,
+            format!("the directory of workspace `{}` is missing", workspace.name),
+        ));
+    }
+    Ok(workspace)
+}
+
+async fn open_tab(ctx: RequestCtx, params: FileOpenParams) -> Result<FileTab, ErrorBody> {
+    let spelled = spelled(&params.path)?;
+    if spelled.is_empty() {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "a workspace-relative file path is required",
+        ));
+    }
+    let workspace = ready_workspace(&ctx, params.workspace).await?;
+    require_run_scope(
+        &ctx.principal,
+        files::OPEN,
+        Some(&workspace.id),
+        Some(&workspace.project_id),
+    )?;
+    let dir = PathBuf::from(&workspace.path);
+    let requested = params.path;
+    let verify_spelled = spelled.clone();
+    let canonical = on_pool(move || {
+        let (root, located) = locate(&dir, &verify_spelled, &requested)?;
+        let _opened = root
+            .open_file(&[], &located)
+            .map_err(|error| containment_error(&requested, error))?
+            .ok_or_else(|| not_found(&requested))?;
+        let joined = dir.join(&verify_spelled);
+        Ok(dunce::canonicalize(&joined).unwrap_or(joined))
+    })
+    .await?;
+
+    let browser_link = if params.preview && is_html_path(&spelled) {
+        let file_url = path_to_file_url(&canonical);
+        let btab = ctx.state.browser_tabs.upsert_file_preview(
+            &workspace.id,
+            &spelled,
+            &file_url,
+            file_title(&spelled),
+            params.focus,
+        )?;
+        ctx.state.events.publish(ChangeEvent {
+            topic: TOPIC_BROWSER_TABS_CHANGED.to_owned(),
+            id: workspace.id.clone(),
+        });
+        Some((btab.id, btab.url))
+    } else {
+        None
+    };
+
+    let tab = ctx.state.file_tabs.upsert(FileTabSpec {
+        workspace_id: &workspace.id,
+        kind: FileTabKind::File,
+        path: &spelled,
+        diff_target: None,
+        preview: params.preview,
+        focus: params.focus,
+        browser_link,
+    })?;
+    ctx.state.events.publish(ChangeEvent {
+        topic: TOPIC_FILE_TABS_CHANGED.to_owned(),
+        id: workspace.id,
+    });
+    Ok(tab)
+}
+
+async fn diff_tab(ctx: RequestCtx, params: FileDiffTabParams) -> Result<FileTab, ErrorBody> {
+    let spelled = spelled(&params.path)?;
+    if spelled.is_empty() {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "a workspace-relative file path is required",
+        ));
+    }
+    let diff_target = validate_diff_target(&params)?;
+    let workspace = ready_workspace(&ctx, params.workspace).await?;
+    require_run_scope(
+        &ctx.principal,
+        files::DIFF,
+        Some(&workspace.id),
+        Some(&workspace.project_id),
+    )?;
+    if workspace.kind != WorkspaceKind::Worktree {
+        return Err(ErrorBody::new(
+            codes::GIT_NOT_A_REPOSITORY,
+            format!(
+                "workspace `{}` is a folder, not a git worktree",
+                workspace.name
+            ),
+        ));
+    }
+    let tab = ctx.state.file_tabs.upsert(FileTabSpec {
+        workspace_id: &workspace.id,
+        kind: FileTabKind::Diff,
+        path: &spelled,
+        diff_target: Some(diff_target),
+        preview: params.preview,
+        focus: params.focus,
+        browser_link: None,
+    })?;
+    ctx.state.events.publish(ChangeEvent {
+        topic: TOPIC_FILE_TABS_CHANGED.to_owned(),
+        id: workspace.id,
+    });
+    Ok(tab)
+}
+
+async fn list_tabs(ctx: RequestCtx, params: FileTabsParams) -> Result<FileTabsList, ErrorBody> {
+    if let Some(selector) = params.workspace {
+        let domain = shared(&ctx);
+        let workspace =
+            workspace_domain::blocking(move || domain.show_workspace(&selector)).await?;
+        require_run_scope(
+            &ctx.principal,
+            files::TABS,
+            Some(&workspace.id),
+            Some(&workspace.project_id),
+        )?;
+        return Ok(ctx.state.file_tabs.list_workspace(&workspace.id));
+    }
+    let mut tabs = ctx.state.file_tabs.list_all();
+    if ctx.principal.run().is_some() {
+        let domain = shared(&ctx);
+        let mut allowed_ws: HashMap<String, bool> = HashMap::new();
+        let mut filtered = Vec::with_capacity(tabs.len());
+        for tab in tabs {
+            let ok = if let Some(&cached) = allowed_ws.get(&tab.workspace_id) {
+                cached
+            } else {
+                let ws_id = tab.workspace_id.clone();
+                let d = domain.clone();
+                let project_id = workspace_domain::blocking(move || d.show_workspace(&ws_id))
+                    .await
+                    .ok()
+                    .map(|ws| ws.project_id);
+                let ok = require_run_scope(
+                    &ctx.principal,
+                    files::TABS,
+                    Some(&tab.workspace_id),
+                    project_id.as_deref(),
+                )
+                .is_ok();
+                allowed_ws.insert(tab.workspace_id.clone(), ok);
+                ok
+            };
+            if ok {
+                filtered.push(tab);
+            }
+        }
+        tabs = filtered;
+    }
+    Ok(FileTabsList {
+        tabs,
+        active_tab_id: None,
+    })
+}
+
+fn validate_diff_target(params: &FileDiffTabParams) -> Result<FileDiffTarget, ErrorBody> {
+    let modes =
+        usize::from(params.staged) + usize::from(params.head) + usize::from(params.from.is_some());
+    if modes > 1 {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "specify at most one of staged, head, or from",
+        ));
+    }
+    if params.to.is_some() && params.from.is_none() {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "`to` requires `from`",
+        ));
+    }
+    if let Some(from) = &params.from {
+        let from = validate_revision(from, "from")?;
+        let to = params
+            .to
+            .as_deref()
+            .map(|value| validate_revision(value, "to"))
+            .transpose()?;
+        return Ok(FileDiffTarget::Range { from, to });
+    }
+    if params.staged {
+        Ok(FileDiffTarget::Staged)
+    } else if params.head {
+        Ok(FileDiffTarget::Head)
+    } else {
+        Ok(FileDiffTarget::Unstaged)
+    }
+}
+
+fn validate_revision(rev: &str, field: &str) -> Result<String, ErrorBody> {
+    let trimmed = rev.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            format!("invalid `{field}` revision"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn is_html_path(path: &str) -> bool {
+    path.rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+fn file_title(path: &str) -> Option<String> {
+    path.rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+fn path_to_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 8);
+    encoded.push_str("file://");
+    if !raw.starts_with('/') {
+        encoded.push('/');
+    }
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => {
+                encoded.push('%');
+                encoded.push_str(&format!("{byte:02X}"));
+            }
+        }
+    }
+    encoded
 }
 
 #[cfg(test)]

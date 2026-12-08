@@ -61,7 +61,7 @@ pub fn bind_keys(cx: &mut App) {
     key_table::bind_group(cx, KeyGroup::TextArea);
 }
 
-/// A key the owner decides about: sending, queueing or leaving the editor.
+/// A key the owner decides about: sending, queueing, leaving the editor, or driving an open popup menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextAreaKey {
     /// Plain Enter.
@@ -70,6 +70,12 @@ pub enum TextAreaKey {
     ModifiedEnter,
     /// Escape.
     Escape,
+    /// Up arrow while `intercept_menu_keys` is enabled.
+    Up,
+    /// Down arrow while `intercept_menu_keys` is enabled.
+    Down,
+    /// Tab while `intercept_menu_keys` is enabled.
+    Tab,
 }
 
 /// What a [`TextArea`] emits; subscribe with `cx.subscribe`.
@@ -103,6 +109,8 @@ pub struct TextArea {
     /// Scroll so the caret row is in view on the next paint; set by edits and caret moves.
     ensure_caret: bool,
     selecting: bool,
+    /// When true, Up/Down/Tab emit [`TextAreaKey`] events instead of moving the caret or tabbing away.
+    intercept_menu_keys: bool,
 }
 
 impl EventEmitter<TextAreaEvent> for TextArea {}
@@ -129,7 +137,13 @@ impl TextArea {
             scroll: px(0.),
             ensure_caret: false,
             selecting: false,
+            intercept_menu_keys: false,
         }
+    }
+
+    /// Enables or disables intercepting Up, Down, and Tab as [`TextAreaKey`] events for an open menu.
+    pub fn set_intercept_menu_keys(&mut self, intercept: bool) {
+        self.intercept_menu_keys = intercept;
     }
 
     /// The element id; an owner with several areas gives each its own.
@@ -193,6 +207,17 @@ impl TextArea {
     /// Writes a line break at the caret without a window (Enter in the newline setting).
     pub fn insert_newline(&mut self, cx: &mut Context<Self>) {
         self.edit_in_place(|buffer| buffer.insert("\n"), cx);
+    }
+
+    /// Replaces UTF-8 byte `range` with `replacement` without a window, moving the caret after it.
+    pub fn replace_range_in_place(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let replacement = normalize_line_breaks(replacement);
+        self.edit_in_place(|buffer| buffer.replace_byte_range(range, &replacement), cx);
     }
 
     /// Applies a change without a window, as the owner's clear and line break do.
