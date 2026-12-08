@@ -154,7 +154,7 @@ impl PickerState {
                     .any(|model| model.holds(choice.model.as_ref()))
             })
             .map_or(PickerView::Favourites, PickerView::Agent);
-        Self {
+        let mut state = Self {
             agents,
             choice,
             favourites: Vec::new(),
@@ -169,7 +169,9 @@ impl PickerState {
             unset: None,
             agent: None,
             tooltip: None,
-        }
+        };
+        state.sync_highlight_to_choice();
+        state
     }
 
     /// Offers a choice that leaves model and effort unset, shown on the trigger as `label`. A model chosen
@@ -308,6 +310,11 @@ impl PickerState {
         self.choice = choice;
         if sync_view && let Some(row) = self.locate(self.choice.model.as_ref()) {
             self.view = PickerView::Agent(row.agent);
+        }
+        if sync_view {
+            self.sync_highlight_to_choice();
+        } else if let Some(row) = self.locate(self.choice.model.as_ref()) {
+            self.highlight_row(row);
         }
     }
 
@@ -527,11 +534,26 @@ impl PickerState {
         self.highlight = (self.highlight as isize + delta).clamp(0, last as isize) as usize;
     }
 
+    fn highlight_row(&mut self, row: RowRef) {
+        if let Some(position) = self.rows().iter().position(|candidate| *candidate == row) {
+            self.highlight = position;
+            self.unset_highlighted = false;
+        }
+    }
+
+    /// Syncs the list highlight to the row matching the current choice, or `0` when absent.
+    pub fn sync_highlight_to_choice(&mut self) {
+        self.unset_highlighted = false;
+        self.highlight = self
+            .locate(self.choice.model.as_ref())
+            .and_then(|row| self.rows().iter().position(|candidate| *candidate == row))
+            .unwrap_or(0);
+    }
+
     pub fn select_view(&mut self, view: PickerView) {
         self.view = view;
         self.expanded = false;
-        self.highlight = 0;
-        self.unset_highlighted = false;
+        self.sync_highlight_to_choice();
     }
 
     pub fn set_query(&mut self, query: &str) {
@@ -584,6 +606,7 @@ impl PickerState {
         if self.unset.is_some() {
             self.agent = Some(row.agent);
         }
+        self.highlight_row(row);
         true
     }
 
@@ -605,6 +628,7 @@ impl PickerState {
         if self.unset.is_some() {
             self.agent = Some(row.agent);
         }
+        self.highlight_row(row);
         true
     }
 
@@ -1248,5 +1272,93 @@ mod tests {
             state.tooltip(),
             Some(&SharedString::from("Agent, model and effort"))
         );
+    }
+
+    #[test]
+    fn highlight_starts_on_and_follows_the_chosen_model_across_agents_and_views() {
+        let claude = agent(
+            AgentKind::Claude,
+            vec![
+                model("opus", "Opus 5.5", &["Low", "Max"], 0, true),
+                model("sonnet", "Sonnet 5", &["Low", "High"], 0, false),
+                model("haiku", "Haiku 5.5", &[], 0, false),
+            ],
+        );
+        let gentle = agent(
+            AgentKind::Gemini,
+            vec![
+                model("deepseek-flash", "deepseek-v4 flash", &[], 0, false),
+                model("deepseek-pro", "deepseek-v4 pro", &[], 0, false),
+                model("gemma4", "gemma4", &["Off", "Max"], 0, false),
+            ],
+        );
+        let mut state = PickerState::new(
+            vec![claude, gentle],
+            Choice {
+                model: "sonnet".into(),
+                effort: Some(0),
+                fast: false,
+            },
+        );
+        assert_eq!(state.highlight(), 1, "initial highlight lands on sonnet");
+
+        let gemma = state.locate("gemma4").unwrap();
+        state.select_view(PickerView::Agent(1));
+        assert_eq!(
+            state.highlight(),
+            0,
+            "other agent without choice starts at 0"
+        );
+        assert!(state.select_model(gemma));
+        assert_eq!(
+            state.highlight(),
+            2,
+            "selecting gemma4 moves highlight to row 2"
+        );
+
+        state.select_view(PickerView::Agent(0));
+        assert_eq!(state.highlight(), 0, "unrelated agent starts at 0");
+        state.select_view(PickerView::Agent(1));
+        assert_eq!(
+            state.highlight(),
+            2,
+            "returning restores highlight onto gemma4"
+        );
+
+        state.toggle_favourite("sonnet");
+        state.toggle_favourite("gemma4");
+        state.select_view(PickerView::Favourites);
+        assert_eq!(state.highlight(), 1, "favourites highlight lands on gemma4");
+
+        let haiku = state.locate("haiku").unwrap();
+        state.select_view(PickerView::Agent(0));
+        assert!(state.select_model(haiku));
+        assert_eq!(
+            state.highlight(),
+            2,
+            "selecting haiku on Claude moves highlight to row 2"
+        );
+    }
+
+    #[test]
+    fn selecting_a_variant_moves_the_highlight_to_its_grouped_row() {
+        let mut state = PickerState::new(
+            vec![agent(
+                AgentKind::Claude,
+                vec![
+                    model("sonnet", "Sonnet 5", &["Low"], 0, false),
+                    orchestrator_row(),
+                ],
+            )],
+            Choice {
+                model: "sonnet".into(),
+                effort: Some(0),
+                fast: false,
+            },
+        );
+        assert_eq!(state.highlight(), 0);
+        let grouped = RowRef { agent: 0, model: 1 };
+        assert!(state.select_variant(grouped, 1));
+        assert_eq!(state.highlight(), 1);
     }
 }

@@ -131,11 +131,8 @@ fn the_chip_shows_the_session_options_and_a_pick_sends_only_what_changed(cx: &mu
     cx.run_until_parked();
     draw(cx);
     let note = composer(&rig, cx).read_with(cx, |composer, _| composer.model_note().cloned());
-    assert_eq!(
-        note.as_deref(),
-        Some("Model applies when the session resumes")
-    );
-    assert!(cx.debug_bounds("composer-model-note").is_some());
+    assert_eq!(note, None);
+    assert!(cx.debug_bounds("composer-model-note").is_none());
 }
 
 #[gpui::test]

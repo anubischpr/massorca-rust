@@ -1443,4 +1443,43 @@ mod tests {
             "updating the choice while open must keep the picker open"
         );
     }
+
+    #[gpui::test]
+    fn narrow_bottom_row_with_long_access_and_model_stays_inside_composer(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let long_access = vec![AccessMode {
+            name: "The CLI's default (Auto)".into(),
+            icon: IconName::Shield,
+            bypass: false,
+        }];
+        for width in [320.0_f32, 360.0, 480.0] {
+            let modes = long_access.clone();
+            let (view, cx) = cx.add_window_view(move |_, cx| AtWidth {
+                composer: cx.new(|cx| Composer::new(picker_state(), modes, cx).voice(true)),
+                width: gpui::px(width),
+            });
+            let composer = view.read_with(cx, |view, _| view.composer.clone());
+            composer.update(cx, |composer, cx| {
+                composer.set_access_details(vec![Some("Uses the agent default".into())], cx);
+            });
+            cx.run_until_parked();
+            let column = cx
+                .debug_bounds("composer-column")
+                .expect("the composer is drawn");
+            let primary = cx
+                .debug_bounds("composer-primary")
+                .expect("the primary button is drawn");
+            let model = cx
+                .debug_bounds("model-picker-trigger")
+                .expect("the model chip is drawn");
+            assert!(
+                primary.right() <= column.right() + gpui::px(0.5),
+                "primary button stays inside composer at {width} px: {primary:?} vs {column:?}"
+            );
+            assert!(
+                model.right() <= column.right() + gpui::px(0.5),
+                "model chip stays inside composer at {width} px: {model:?} vs {column:?}"
+            );
+        }
+    }
 }
