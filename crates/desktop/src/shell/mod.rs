@@ -1172,8 +1172,6 @@ impl Render for Shell {
             .then(|| self.tasks_frame(&shell, cx));
         let history_browser = (self.model.canvas() == Canvas::Page(Page::History))
             .then(|| self.history_browser_frame(&shell, cx));
-        let prototypes = (self.model.canvas() == Canvas::Page(Page::Prototypes))
-            .then(|| self.prototypes_frame(&shell, cx));
         let session = self.session_frame(cx);
         let remote_session = self.remote_session_frame(cx);
         let room = self.room_frame(window, cx);
@@ -1392,6 +1390,7 @@ impl Render for Shell {
             Some(Region::ProjectSidebar | Region::SessionSummary)
         );
         let active_browser_id = self.has_active_browser_tab(cx);
+        let active_prototype_webview = self.has_active_prototype_webview();
         let browser_occluded =
             palette_open || modal_dialog_open || popover_over_page || occluding_region_overlay;
         Self::sync_browser_visibility(
@@ -1399,16 +1398,29 @@ impl Render for Shell {
             active_browser_id.as_deref(),
             browser_occluded,
         );
+        Self::sync_prototype_webview_visibility(
+            &mut self.prototypes,
+            active_prototype_webview,
+            browser_occluded,
+        );
 
-        let left_clearance = if self.model.overlay() == Some(Region::WorkPanel) {
-            self.conversation_size
-                .get()
-                .map(|(w, _)| (w - massorca_ui::tokens::LAYOUT_WORKPANEL_DEFAULT).max(0.0))
+        let left_clearance = if active_browser_id.is_some() {
+            if self.model.overlay() == Some(Region::WorkPanel) {
+                self.conversation_size
+                    .get()
+                    .map(|(w, _)| (w - massorca_ui::tokens::LAYOUT_WORKPANEL_DEFAULT).max(0.0))
+            } else {
+                self.conversation_size.get().map(|(w, _)| w)
+            }
+        } else if active_prototype_webview {
+            Some(260.0)
         } else {
             self.conversation_size.get().map(|(w, _)| w)
         };
         let toast_placement = crate::model::work_panel::toast_placement(
-            active_browser_id.is_some() && !palette_open && !modal_dialog_open,
+            (active_browser_id.is_some() || active_prototype_webview)
+                && !palette_open
+                && !modal_dialog_open,
             left_clearance,
             massorca_ui::tokens::LAYOUT_TOAST_WIDTH_DEFAULT,
             massorca_ui::tokens::LAYOUT_TOAST_WIDTH_MIN,
@@ -1424,6 +1436,9 @@ impl Render for Shell {
             toast_overlaps_page: false,
             bounds_non_empty: true,
         };
+        Self::sync_prototype_pin_fields(&mut self.prototypes, window, cx);
+        let prototypes = (self.model.canvas() == Canvas::Page(Page::Prototypes))
+            .then(|| self.prototypes_frame(&shell, overlay_visibility, cx));
         let work_panel = self
             .model
             .region_visible(Region::WorkPanel)

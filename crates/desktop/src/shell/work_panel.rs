@@ -444,34 +444,32 @@ impl Shell {
         for view in self.browser.views.values() {
             view.host_sync.borrow_mut().hide_and_return_focus();
         }
+        self.hide_prototype_webview_for_overlay();
     }
 
-    /// Hands native and GPUI focus back when a pointer down lands outside the active browser page rectangle.
+    /// Hands native and GPUI focus back when a pointer down lands outside the active child WebView rectangle.
     pub(super) fn handle_window_mouse_down(
         &mut self,
         position: gpui::Point<gpui::Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active_id) = self.browser.active_browser_id.as_deref() else {
-            return;
-        };
-        let Some(page_rect) = self.browser.active_page_rect.get() else {
-            return;
-        };
         let (x, y) = (f32::from(position.x), f32::from(position.y));
-        if page_rect.contains(x, y) {
-            return;
-        }
-        if let Some(view) = self.browser.views.get(active_id) {
-            let mut sync = view.host_sync.borrow_mut();
-            if sync.visible {
-                sync.return_focus_to_parent();
+        if let Some(active_id) = self.browser.active_browser_id.as_deref()
+            && let Some(page_rect) = self.browser.active_page_rect.get()
+            && !page_rect.contains(x, y)
+        {
+            if let Some(view) = self.browser.views.get(active_id) {
+                let mut sync = view.host_sync.borrow_mut();
+                if sync.visible {
+                    sync.return_focus_to_parent();
+                }
+            }
+            if window.focused(cx).is_none() {
+                window.focus(&self.focus, cx);
             }
         }
-        if window.focused(cx).is_none() {
-            window.focus(&self.focus, cx);
-        }
+        self.handle_prototype_window_mouse_down(x, y, window, cx);
     }
 
     /// The Work panel as this frame draws it: the selected workspace's strip, and the body of its
@@ -2603,12 +2601,6 @@ fn sync_webview_in_prepaint(
     >,
     window: &Window,
 ) {
-    let bounds_or_dpi_changed =
-        sync.last_physical_bounds != Some(physical) || sync.last_scale_factor != Some(scale_factor);
-    sync.last_logical_bounds = Some(logical);
-    sync.last_physical_bounds = Some(physical);
-    sync.last_scale_factor = Some(scale_factor);
-
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         if sync.webview.is_none()
@@ -2637,48 +2629,88 @@ fn sync_webview_in_prepaint(
                     sync.mount_error = Some(error);
                 }
             }
-        } else if let Some(webview) = &sync.webview
-            && bounds_or_dpi_changed
-        {
+        }
+        sync_child_webview_geometry_and_visibility(
+            sync.webview.as_ref(),
+            logical,
+            physical,
+            scale_factor,
+            should_show,
+            &mut sync.last_logical_bounds,
+            &mut sync.last_physical_bounds,
+            &mut sync.last_scale_factor,
+            &mut sync.visible,
+            &mut sync.focus_returned_count,
+        );
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (initial_url, events_tx, data_directory, window);
+        sync_child_webview_geometry_and_visibility(
+            logical,
+            physical,
+            scale_factor,
+            should_show,
+            &mut sync.last_logical_bounds,
+            &mut sync.last_physical_bounds,
+            &mut sync.last_scale_factor,
+            &mut sync.visible,
+            &mut sync.focus_returned_count,
+        );
+    }
+}
+
+/// Shared child WebView bounds, DPI, visibility, and focus-return synchronization (ADR 0026 / 0258).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sync_child_webview_geometry_and_visibility(
+    #[cfg(any(target_os = "windows", target_os = "macos"))] webview: Option<&wry::WebView>,
+    logical: LogicalRect,
+    physical: PhysicalRect,
+    scale_factor: f32,
+    should_show: bool,
+    last_logical_bounds: &mut Option<LogicalRect>,
+    last_physical_bounds: &mut Option<PhysicalRect>,
+    last_scale_factor: &mut Option<f32>,
+    visible: &mut bool,
+    focus_returned_count: &mut u32,
+) {
+    let bounds_or_dpi_changed =
+        *last_physical_bounds != Some(physical) || *last_scale_factor != Some(scale_factor);
+    *last_logical_bounds = Some(logical);
+    *last_physical_bounds = Some(physical);
+    *last_scale_factor = Some(scale_factor);
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    if let Some(webview) = webview {
+        if bounds_or_dpi_changed {
             let _ = webview.set_bounds(to_wry_rect(physical));
         }
-
-        if let Some(webview) = &sync.webview
-            && sync.visible != should_show
-        {
+        if *visible != should_show {
             let _ = webview.set_visible(should_show);
             if !should_show {
                 let _ = webview.focus_parent();
-                sync.focus_returned_count += 1;
+                *focus_returned_count += 1;
             }
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = (
-            bounds_or_dpi_changed,
-            initial_url,
-            events_tx,
-            data_directory,
-            window,
-        );
-    }
+    let _ = bounds_or_dpi_changed;
 
-    if !should_show && sync.visible {
+    if !should_show && *visible {
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
-            sync.focus_returned_count += 1;
+            *focus_returned_count += 1;
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if sync.webview.is_none() {
-            sync.focus_returned_count += 1;
+        if webview.is_none() {
+            *focus_returned_count += 1;
         }
     }
-    sync.visible = should_show;
+    *visible = should_show;
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-fn to_wry_rect(physical: PhysicalRect) -> wry::Rect {
+pub(super) fn to_wry_rect(physical: PhysicalRect) -> wry::Rect {
     wry::Rect {
         position: wry::dpi::PhysicalPosition::new(physical.x, physical.y).into(),
         size: wry::dpi::PhysicalSize::new(physical.width, physical.height).into(),
