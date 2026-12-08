@@ -371,7 +371,9 @@ fn region_column(
         .flex_col()
         .border_l_1()
         .border_color(theme.palette.border.subtle)
-        .child(region_header(region, theme))
+        .when(region != Region::SessionSummary, |el| {
+            el.child(region_header(region, theme))
+        })
         .children(body)
 }
 
@@ -400,12 +402,16 @@ fn overlay_panel(
         .rounded_l(px(RADIUS_LG))
         .shadow(box_shadows(theme.shadows.e2))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(region_header(region, theme))
+        .when(region != Region::SessionSummary, |el| {
+            el.child(region_header(region, theme))
+        })
         .children(body)
 }
 
 fn region_header(region: Region, theme: &Theme) -> impl IntoElement {
+    let selector = format!("region-header-{}", region.name());
     div()
+        .debug_selector(move || selector)
         .flex()
         .items_center()
         .h(px(SIZE_TOOLBAR))

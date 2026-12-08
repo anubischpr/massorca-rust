@@ -423,7 +423,7 @@ pub(super) fn session_summary_body(
         &HashSet::new(),
         Some(on_action),
     );
-    let content = div().px(px(SPACE_3)).pb(px(SPACE_3)).child(column);
+    let content = div().p(px(SPACE_3)).child(column);
     ScrollArea::new("session-summary-scroll")
         .child(content)
         .into_any_element()
@@ -703,6 +703,10 @@ mod tests {
             cx.notify();
         });
         super::super::app_theme_tests::draw(cx);
+        assert!(
+            cx.debug_bounds("region-header-Session summary").is_none(),
+            "Session summary omits the region header row so only cards render"
+        );
         assert!(
             cx.debug_bounds("summary-empty").is_some(),
             "with no open session, the Session summary region renders the empty state text"
