@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use massorca_client::{Client, ClientError, HostRecord, Hosts, SshInstall, Welcome};
 use massorca_core_remote::bootstrap::UNIT_NAME;
+use massorca_core_remote::ssh_askpass::ANSWER_WAIT;
 use massorca_net::Pin;
 use massorca_profile::Profile;
 use massorca_profile::local_socket_name;
@@ -17,6 +18,7 @@ use serde_json::Value;
 
 use crate::connect::{connect_local, peer};
 use crate::error::{CliError, exit};
+use crate::host::ssh_terminal_prompt::route_prompts_for_terminal;
 use crate::output::Output;
 
 /// The checks, in the order they run. A failing check skips the rest.
@@ -332,13 +334,22 @@ async fn connect(
     checks: &mut Vec<Check>,
 ) -> Option<Client> {
     let me = peer();
-    let attempt = tokio::time::timeout(CONNECT_TIMEOUT, Client::connect_host(hosts, name, &me));
+    let prompts = route_prompts_for_terminal(hosts, name).await;
+    let timeout = if prompts.is_some() {
+        ANSWER_WAIT + CONNECT_TIMEOUT
+    } else {
+        CONNECT_TIMEOUT
+    };
+    let attempt = tokio::time::timeout(
+        timeout,
+        Client::connect_host_with_prompts(hosts, name, &me, prompts.as_ref()),
+    );
     let outcome = match attempt.await {
         Ok(outcome) => outcome,
         Err(_) => {
             checks.push(fail(
                 "identity",
-                format!("no answer within {} seconds", CONNECT_TIMEOUT.as_secs()),
+                format!("no answer within {} seconds", timeout.as_secs()),
                 "check that the service on the host is running and reachable, then run the self-test again".to_owned(),
             ));
             return None;

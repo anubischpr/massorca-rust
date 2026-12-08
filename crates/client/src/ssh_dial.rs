@@ -9,13 +9,18 @@ use std::process::{Child, Stdio};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use massorca_core_remote::ssh::{find_system_ssh, stdio_forward_arguments};
+use massorca_core_remote::ssh::{
+    SshMode, find_system_ssh, interactive_prompt_wiring, stdio_forward_arguments_in,
+};
+use massorca_core_remote::ssh_askpass::ANSWER_WAIT;
+use massorca_core_remote::ssh_prompt_broker::{PromptBroker, PromptWiring};
 use massorca_net::{ClientWsOver, NetError, Pin, TlsIdentity};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::task::JoinHandle;
 
 use crate::host_storage::SshRoute;
+use crate::remote::RouteDialOptions;
 
 /// ssh's own `ConnectTimeout` is 15 s per hop, so a route through one jump host still fits.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(40);
@@ -36,12 +41,15 @@ pub(crate) enum DialFailure {
     Unreachable(String),
 }
 
-/// Dials the host through `route` and runs TLS with `pin` and the WebSocket upgrade over it.
+/// Dials the host through `route` and runs TLS with `pin` and the WebSocket upgrade over it. When `prompts` is given,
+/// omits `BatchMode=yes` and runs a per-dial [`PromptBroker`] so OpenSSH can ask for passwords, passphrases or
+/// confirmations through `SSH_ASKPASS` (decision 0139). The broker stops as soon as the tunnel connects or fails.
 pub(crate) async fn dial(
     route: &SshRoute,
     addresses: &[String],
     pin: Pin,
     identity: &TlsIdentity,
+    options: &RouteDialOptions<'_>,
 ) -> Result<SshWs, DialFailure> {
     let unreachable = |reason: &str| DialFailure::Unreachable(failure_sentence(route, reason));
     let forward = route
@@ -49,13 +57,30 @@ pub(crate) async fn dial(
         .as_deref()
         .or_else(|| addresses.first().map(String::as_str))
         .ok_or_else(|| unreachable("the host has no address for ssh to forward to"))?;
-    let args = stdio_forward_arguments(&route.ssh_target, &route.ssh_args, forward)
+    let mode = if options.prompts.is_some() {
+        SshMode::Interactive
+    } else {
+        SshMode::Batch
+    };
+    let args = stdio_forward_arguments_in(mode, &route.ssh_target, &route.ssh_args, forward)
         .map_err(|error| unreachable(&error.to_string()))?;
-    let program = find_system_ssh().map_err(|error| unreachable(&error.to_string()))?;
-    let (tunnel, stderr) = SshTunnel::spawn(&program, &args)
-        .map_err(|error| unreachable(&format!("ssh did not start: {error}")))?;
+    let program = match options.ssh_program {
+        Some(program) => program.to_path_buf(),
+        None => find_system_ssh().map_err(|error| unreachable(&error.to_string()))?,
+    };
+    let _broker =
+        match options.prompts {
+            Some(setup) => Some(PromptBroker::start(setup).map_err(|error| {
+                unreachable(&format!("the askpass broker did not start: {error}"))
+            })?),
+            None => None,
+        };
+    let (tunnel, stderr) =
+        SshTunnel::spawn(&program, &args, _broker.as_ref().map(PromptBroker::wiring))
+            .map_err(|error| unreachable(&format!("ssh did not start: {error}")))?;
+    let timeout = dial_timeout(options.prompts.is_some());
     let attempt = tokio::time::timeout(
-        DIAL_TIMEOUT,
+        timeout,
         massorca_net::connect_stream(tunnel, forward, pin, identity),
     );
     match attempt.await {
@@ -67,8 +92,16 @@ pub(crate) async fn dial(
         Ok(Err(error)) => Err(unreachable(&stderr.reason_or(error.to_string()).await)),
         Err(_) => Err(unreachable(&format!(
             "ssh did not reach the server within {} s",
-            DIAL_TIMEOUT.as_secs()
+            timeout.as_secs()
         ))),
+    }
+}
+
+fn dial_timeout(interactive: bool) -> Duration {
+    if interactive {
+        ANSWER_WAIT + DIAL_TIMEOUT
+    } else {
+        DIAL_TIMEOUT
     }
 }
 
@@ -89,13 +122,18 @@ pub(crate) struct SshTunnel {
 }
 
 impl SshTunnel {
-    fn spawn(program: &Path, args: &[String]) -> io::Result<(Self, StderrTail)> {
+    fn spawn(
+        program: &Path,
+        args: &[String],
+        wiring: Option<&PromptWiring>,
+    ) -> io::Result<(Self, StderrTail)> {
         let mut command = massorca_process::command(program);
         command
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        interactive_prompt_wiring(&mut command, wiring);
         #[cfg(windows)]
         let (mut child, job) = massorca_core_remote::windows_job::spawn_in_job(&mut command, 0)?;
         #[cfg(not(windows))]
@@ -254,7 +292,13 @@ mod tests {
     #[tokio::test]
     async fn an_ssh_program_that_cannot_start_is_an_io_error() {
         let missing = std::env::temp_dir().join("massorca-no-such-ssh-for-this-test");
-        assert!(SshTunnel::spawn(&missing, &["vps".to_owned()]).is_err());
+        assert!(SshTunnel::spawn(&missing, &["vps".to_owned()], None).is_err());
+    }
+
+    #[test]
+    fn an_interactive_dial_allows_the_prompt_wait_on_top_of_the_connect_timeout() {
+        assert_eq!(dial_timeout(false), DIAL_TIMEOUT);
+        assert_eq!(dial_timeout(true), ANSWER_WAIT + DIAL_TIMEOUT);
     }
 
     #[tokio::test]
@@ -263,7 +307,7 @@ mod tests {
         let pin: Pin = "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             .parse()
             .expect("a pin");
-        match dial(&route(), &[], pin, &identity).await {
+        match dial(&route(), &[], pin, &identity, &RouteDialOptions::default()).await {
             Err(DialFailure::Unreachable(sentence)) => {
                 assert!(
                     sentence.contains("ssh -J bastion deploy@vps.example.ts.net"),

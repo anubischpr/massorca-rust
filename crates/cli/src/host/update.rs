@@ -23,6 +23,7 @@ use crate::args::HostUpdateArgs;
 use crate::connect::peer;
 use crate::cwd_path;
 use crate::error::{CliError, exit};
+use crate::host::ssh_terminal_prompt::route_prompts_for_terminal;
 use crate::output::Output;
 
 /// How long the CLI waits for the restarted service to answer with the new version.
@@ -74,7 +75,9 @@ pub async fn execute(
         return rollback(&hosts, args, output).await;
     }
     let candidate = prepare(args).await?;
-    let client = Client::connect_host(&hosts, &args.name, &peer()).await?;
+    let prompts = route_prompts_for_terminal(&hosts, &args.name).await;
+    let client =
+        Client::connect_host_with_prompts(&hosts, &args.name, &peer(), prompts.as_ref()).await?;
     require_self_update(&client.welcome().capabilities)?;
     let current = client.welcome().server.version.clone();
     let change = version_change(&current, &candidate.version, args)?;
@@ -142,7 +145,9 @@ pub async fn execute(
 
 /// Asks the host which version its kept binary is, confirms it, then puts it back.
 async fn rollback(hosts: &Hosts, args: &HostUpdateArgs, output: Output) -> Result<(), CliError> {
-    let client = Client::connect_host(hosts, &args.name, &peer()).await?;
+    let prompts = route_prompts_for_terminal(hosts, &args.name).await;
+    let client =
+        Client::connect_host_with_prompts(hosts, &args.name, &peer(), prompts.as_ref()).await?;
     require_self_update(&client.welcome().capabilities)?;
     let named: UpdateInstalled = client
         .call(
