@@ -1,10 +1,11 @@
-//! The close confirm on a service store: a close while a session runs or waits asks first, Cancel keeps the window,
-//! and Close window goes without a call to the service. With nothing at stake the window closes at once.
+//! The close confirm on a service store: a close while a session runs or waits, or while files have unsaved
+//! changes, asks first; Cancel keeps the window, and Close window goes without a call to the service. With nothing
+//! at stake the window closes at once.
 
 use gpui::{TestAppContext, VisualContext, VisualTestContext};
 use massorca_protocol::methods::agents::{Activity, AgentSession};
 
-use super::close_confirm::sessions_line;
+use super::close_confirm::{sessions_line, unsaved_files_line};
 use super::service_tests::{Rig, click, draw, rig};
 use super::tests::press_key;
 use crate::model::close_confirm::CloseRisk;
@@ -56,7 +57,8 @@ fn a_close_with_a_running_session_asks_and_cancel_keeps_the_window(cx: &mut Test
         assert_eq!(
             shell.close_confirm,
             Some(CloseRisk {
-                running_sessions: 1
+                running_sessions: 1,
+                unsaved_files: 0,
             })
         );
     });
@@ -84,7 +86,8 @@ fn close_window_removes_the_window_and_sends_the_service_no_call(cx: &mut TestAp
         assert_eq!(
             shell.close_confirm,
             Some(CloseRisk {
-                running_sessions: 2
+                running_sessions: 2,
+                unsaved_files: 0,
             })
         );
     });
@@ -166,7 +169,8 @@ fn the_os_close_request_waits_on_the_confirm_while_a_session_runs(cx: &mut TestA
         assert_eq!(
             shell.close_confirm,
             Some(CloseRisk {
-                running_sessions: 1
+                running_sessions: 1,
+                unsaved_files: 0,
             })
         );
     });
@@ -184,11 +188,81 @@ fn the_os_close_request_goes_ahead_with_nothing_running(cx: &mut TestAppContext)
     });
 }
 
+#[gpui::test]
+fn a_close_with_unsaved_files_asks_and_saving_them_lets_close_go_ahead(cx: &mut TestAppContext) {
+    let (rig, cx) = shell_with(cx, Vec::new());
+    let window = cx.window_handle();
+    rig.shell.update(cx, |shell, _| {
+        shell.model.mark_file_unsaved("README.md");
+        shell.model.mark_file_unsaved("src/main.rs");
+    });
+
+    assert!(
+        !cx.simulate_close(),
+        "unsaved files hold back the OS close request"
+    );
+    draw(cx);
+    assert!(cx.debug_bounds("dialog-panel").is_some());
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(
+            shell.close_confirm,
+            Some(CloseRisk {
+                running_sessions: 0,
+                unsaved_files: 2,
+            })
+        );
+    });
+
+    click(cx, "dialog-cancel");
+    assert!(cx.windows().contains(&window));
+
+    rig.shell.update(cx, |shell, _| {
+        shell.model.mark_file_saved("README.md");
+        shell.model.mark_file_saved("src/main.rs");
+    });
+    assert!(
+        cx.simulate_close(),
+        "saving every file lets the close proceed without a confirm"
+    );
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(shell.close_confirm.is_none());
+    });
+}
+
+#[gpui::test]
+fn a_close_with_both_running_sessions_and_unsaved_files_records_both_and_can_confirm(
+    cx: &mut TestAppContext,
+) {
+    let (rig, cx) = shell_with(cx, vec![working("s1")]);
+    let window = cx.window_handle();
+    rig.shell.update(cx, |shell, _| {
+        shell.model.mark_file_unsaved("notes.md");
+    });
+
+    press_close(&rig, cx);
+    draw(cx);
+    assert!(cx.debug_bounds("dialog-panel").is_some());
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(
+            shell.close_confirm,
+            Some(CloseRisk {
+                running_sessions: 1,
+                unsaved_files: 1,
+            })
+        );
+    });
+
+    click(cx, "dialog-action");
+    assert!(!cx.windows().contains(&window));
+}
+
 #[test]
-fn the_confirm_counts_its_sessions_in_plain_words() {
+fn the_confirm_counts_its_sessions_and_unsaved_files_in_plain_words() {
     assert_eq!(sessions_line(1), "1 session is running or waiting for you.");
     assert_eq!(
         sessions_line(3),
         "3 sessions are running or waiting for you."
     );
+    assert_eq!(unsaved_files_line(1), "1 file has unsaved changes.");
+    assert_eq!(unsaved_files_line(3), "3 files have unsaved changes.");
 }

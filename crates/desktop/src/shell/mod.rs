@@ -54,6 +54,7 @@ mod sidebar_rows;
 mod source_control;
 mod source_control_dialogs;
 mod source_control_sync;
+mod ssh_prompt_dialog;
 mod start_page;
 mod start_placement;
 mod status_bar;
@@ -191,6 +192,8 @@ mod source_control_sync_tests;
 #[cfg(test)]
 mod source_control_tests;
 #[cfg(test)]
+mod ssh_prompt_dialog_tests;
+#[cfg(test)]
 mod start_page_tests;
 #[cfg(test)]
 mod status_bar_tests;
@@ -255,6 +258,10 @@ pub struct Shell {
     host_remove: Option<host_remove::HostRemoveFlow>,
     /// What the last host removal left behind, until dismissed.
     host_remove_notice: Option<String>,
+    /// Active SSH askpass modal dialog, if a route dial is asking the user (REM-03).
+    ssh_prompt: Option<ssh_prompt_dialog::SshPromptDialog>,
+    /// The id of the SSH notice banner the user already dismissed, if any.
+    dismissed_ssh_notice: Option<u64>,
     /// The `.ssh` folder whose key files the Add host dialog lists.
     ssh_dir: std::path::PathBuf,
     _settings_folder_changes: Subscription,
@@ -552,6 +559,8 @@ impl Shell {
                 shell.settings.folder.forget_read_failure();
             }
             shell.prune_terminal_views(store.read(cx).state());
+            let ssh_prompt_request = store.read(cx).state().ssh_prompt.clone();
+            shell.sync_ssh_prompt(ssh_prompt_request.as_ref(), cx);
             shell.model.set_snapshot(snapshot);
             let hosts =
                 crate::model::hosts::host_rows(&store.read(cx).state().hosts, Instant::now());
@@ -767,6 +776,8 @@ impl Shell {
             add_host: None,
             host_remove: None,
             host_remove_notice: None,
+            ssh_prompt: None,
+            dismissed_ssh_notice: None,
             ssh_dir: add_host::default_ssh_dir(),
             _settings_folder_changes: folder_changes,
             _settings_folder_blur: folder_blur,
@@ -1272,6 +1283,7 @@ impl Render for Shell {
             .host_remove_notice
             .as_deref()
             .map(|notice| host_remove::removal_banner(notice, &shell));
+        let ssh_notice_banner = ssh_prompt_dialog::notice_banner(self, &shell, cx);
         // Inline Sidebar, canvas, then an overlay Sidebar on top. A click on the body outside
         // an overlay closes it; the overlays stop their own clicks from reaching the body.
         let archive = {
@@ -1313,6 +1325,7 @@ impl Render for Shell {
                     .when_some(preflight, |el, banner| el.child(banner))
                     .when_some(theme_banner, |el, banner| el.child(banner))
                     .when_some(host_remove_banner, |el, banner| el.child(banner))
+                    .when_some(ssh_notice_banner, |el, banner| el.child(banner))
                     .child(canvas)
                     .child(status),
             )
@@ -1456,6 +1469,7 @@ impl Render for Shell {
             .stop_prompt
             .is_some()
             .then(|| work_panel::stop_dialog(&shell, cx));
+        let ssh_prompt = ssh_prompt_dialog::dialog(self, &shell, cx);
         div()
             .size_full()
             .flex()
@@ -1567,6 +1581,7 @@ impl Render for Shell {
             .when_some(bring_back_dialog, |el, dialog| el.child(dialog))
             .when_some(delegate_dialog, |el, dialog| el.child(dialog))
             .when_some(stop_terminal, |el, dialog| el.child(dialog))
+            .when_some(ssh_prompt, |el, dialog| el.child(dialog))
             .when_some(close_dialog, |el, dialog| el.child(dialog))
     }
 }

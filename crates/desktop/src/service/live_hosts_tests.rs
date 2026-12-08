@@ -288,3 +288,54 @@ async fn report_git_stops_without_sending_when_the_link_stops() {
     assert_eq!(result, Some(false));
     assert!(rx.try_recv().is_err());
 }
+
+/// Simulates a dialer that declines prompts on its first attempt, marking `suppressed_retry`,
+/// and records whether interactive prompting was armed on each attempt.
+struct PromptGateDial {
+    suppressed_retry: Arc<AtomicBool>,
+    armed_log: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Connect for PromptGateDial {
+    async fn connect(&mut self) -> Result<Client, ClientError> {
+        let armed = !self.suppressed_retry.load(Ordering::SeqCst);
+        self.armed_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(armed);
+        if armed {
+            // Simulate user declining the askpass prompt during this attempt.
+            self.suppressed_retry.store(true, Ordering::SeqCst);
+        }
+        Err(ClientError::HostUnreachable("refused".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn reconnect_rearms_interactive_prompts_after_a_declined_attempt() {
+    let armed_log = Arc::new(Mutex::new(Vec::new()));
+    let log_for_start = Arc::clone(&armed_log);
+    let start: StartWithGate = Arc::new(move |_name, suppressed_retry| {
+        let hour = Duration::from_secs(3600);
+        LiveHost::start(
+            PromptGateDial {
+                suppressed_retry,
+                armed_log: Arc::clone(&log_for_start),
+            },
+            Backoff::new(hour, hour),
+        )
+    });
+    let (updates, mut rx) = mpsc::unbounded_channel();
+    let live = LiveHosts::with_gated_start(start, updates);
+    live.follow(["vps".to_owned()]);
+    let _ = next_link(&mut rx).await;
+
+    assert!(live.reconnect("vps"));
+    let _ = next_link(&mut rx).await;
+
+    let attempts = armed_log
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(attempts, vec![true, true]);
+}

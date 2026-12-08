@@ -11,18 +11,22 @@ use gpui::{
 };
 use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::empty_state::EmptyState;
+use massorca_ui::components::kbd::Kbd;
 use massorca_ui::components::list_row::{ListRow, RowLeading};
 use massorca_ui::components::search_field::SearchField;
 use massorca_ui::components::segmented_control::{Segment, SegmentedControl};
 use massorca_ui::components::settings_row::RowStatus;
 use massorca_ui::components::settings_row::{SettingsRow, SettingsSection as SettingsGroup};
 use massorca_ui::components::text_field::TextField;
+use massorca_ui::key_table::KeyGroup;
 use massorca_ui::tokens::{
-    LAYOUT_PAGE_SETTINGS, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_6, SPACE_8, TYPE_BODY_SM,
+    LAYOUT_PAGE_SETTINGS, LAYOUT_SETTINGS_CONTROL_MIN, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3,
+    SPACE_4, SPACE_6, SPACE_8, TYPE_BODY_SM, TYPE_CAPTION,
 };
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 
 use super::Shell;
+use super::key_table::all_entries;
 use super::path_field::{PickKind, path_field};
 use super::setting_rows::{LiveFrame, live_row};
 use crate::model::app_theme::ThemeChoice;
@@ -40,6 +44,7 @@ use crate::model::settings_sections::{
     CONVERSATIONS_FOLDER, Hit, NOT_AVAILABLE, RowBody, RowSpec, SettingsSection,
     WORKSPACE_FOLDER_KEY, hidden, hit_line, rows, search,
 };
+use crate::model::shortcut_list::kbd_spelling;
 use crate::service::{ConnectionState, StoreState};
 use massorca_protocol::methods::config::{ConfigSet, ConfigValue};
 
@@ -467,6 +472,7 @@ fn row(
                 frame,
             )),
         ),
+        RowBody::KeyboardShortcuts => (row.stacked(true), Some(keyboard_shortcuts_table(&theme))),
     };
     match control {
         Some(control) => row.control(control).into_any_element(),
@@ -623,6 +629,116 @@ fn app_theme_row(row: SettingsRow, frame: &SettingsFrame<'_>) -> (SettingsRow, A
         })
         .into_any_element();
     (row, control)
+}
+
+/// Active v1 keyboard shortcuts for this platform from the single key table (SET-11).
+fn keyboard_shortcuts_table(theme: &Theme) -> AnyElement {
+    let p = &theme.palette;
+    let mac = cfg!(target_os = "macos");
+    let entries: Vec<_> = all_entries()
+        .into_iter()
+        .filter_map(|entry| {
+            let keys = entry.keys.form(mac)?;
+            Some((
+                entry.label,
+                key_group_label(entry.group),
+                kbd_spelling(keys),
+            ))
+        })
+        .collect();
+    let header = div()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_4))
+        .w_full()
+        .pb(px(SPACE_1))
+        .border_b_1()
+        .border_color(p.border.subtle)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_style(TYPE_CAPTION)
+                .text_color(p.text.tertiary)
+                .child("Action"),
+        )
+        .child(
+            div()
+                .w(px(LAYOUT_SETTINGS_CONTROL_MIN))
+                .text_style(TYPE_CAPTION)
+                .text_color(p.text.tertiary)
+                .child("From"),
+        )
+        .child(
+            div()
+                .w(px(LAYOUT_SETTINGS_CONTROL_MIN))
+                .text_style(TYPE_CAPTION)
+                .text_color(p.text.tertiary)
+                .child("Shortcut"),
+        );
+
+    div()
+        .debug_selector(|| "settings-keyboard-shortcuts".to_owned())
+        .flex()
+        .flex_col()
+        .w_full()
+        .child(header)
+        .children(
+            entries
+                .into_iter()
+                .enumerate()
+                .map(|(index, (label, from, keys))| {
+                    let mut row = div()
+                        .debug_selector(move || format!("settings-keyboard-shortcut-{index}"))
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_4))
+                        .w_full()
+                        .py(px(SPACE_1))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_style(TYPE_BODY_SM)
+                                .text_color(p.text.primary)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .w(px(LAYOUT_SETTINGS_CONTROL_MIN))
+                                .truncate()
+                                .text_style(TYPE_CAPTION)
+                                .text_color(p.text.secondary)
+                                .child(from),
+                        )
+                        .child(
+                            div()
+                                .w(px(LAYOUT_SETTINGS_CONTROL_MIN))
+                                .flex()
+                                .items_center()
+                                .child(Kbd::new(keys)),
+                        );
+                    if index > 0 {
+                        row = row.border_t_1().border_color(p.border.subtle);
+                    }
+                    row
+                }),
+        )
+        .into_any_element()
+}
+
+fn key_group_label(group: KeyGroup) -> &'static str {
+    match group {
+        KeyGroup::TextArea
+        | KeyGroup::Composer
+        | KeyGroup::ModelPicker
+        | KeyGroup::ReasoningSlider => "Composer",
+        KeyGroup::Shell => "General",
+        KeyGroup::TextField => "Text fields",
+        KeyGroup::Rail => "Navigation",
+        KeyGroup::Palette => "Command palette",
+    }
 }
 
 /// How long "Saved" stays on the row (SettingsRow.md: about two seconds).

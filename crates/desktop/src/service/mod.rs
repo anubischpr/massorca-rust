@@ -17,6 +17,7 @@ mod git;
 mod history;
 mod host_sessions;
 mod host_terminal;
+mod hosted_review;
 mod hosted_services;
 mod hosts;
 mod launch;
@@ -28,6 +29,7 @@ mod quit;
 mod refusal;
 mod secrets;
 mod skills;
+mod ssh_prompt;
 mod team_room;
 mod team_routines;
 mod teams;
@@ -73,6 +75,8 @@ pub use host_sessions::{HostAgents, HostSessions, HostSessionsRead};
 pub(crate) use host_terminal::{HostAttach, HostWrite};
 pub use host_terminal::{HostTerminal, HostTerminalItem, HostWriter};
 #[cfg(test)]
+pub(crate) use hosted_review::HostedReviewCommand;
+#[cfg(test)]
 pub(crate) use hosted_services::ServicesCommand;
 pub use hosts::{HostLoss, HostRemoval, SshAdded, SshFailed, SshHost, bundled_program};
 pub(crate) use launch::truthy;
@@ -82,6 +86,9 @@ pub use refusal::Refusal;
 #[cfg(test)]
 pub(crate) use secrets::SecretCommand;
 pub use skills::{PlacementAnswer, PlacementCall, PlacementOutcome, SkillsListing, SkillsRead};
+#[cfg(test)]
+pub(crate) use ssh_prompt::SshPromptCoordinator;
+pub use ssh_prompt::{SshPromptNotice, SshPromptRequest, SshPromptResponse};
 #[cfg(test)]
 pub(crate) use team_room::RoomCommand;
 pub use team_room::{NO_CARDS, NO_ROOM, TeamRoomRead, TeamRooms};

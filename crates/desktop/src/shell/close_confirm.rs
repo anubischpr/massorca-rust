@@ -1,6 +1,6 @@
 //! The confirm before the main window closes (PLAT-10). A close asks first while a session runs or waits for the
-//! person, because only the window goes: the service keeps every session running. Closing sends no call to the
-//! service. `massorca agent list` shows what keeps running.
+//! person, or while files have unsaved changes, because only the window goes: the service keeps every session running,
+//! while unsaved editor changes in the window would be lost. Closing sends no call to the service.
 
 use gpui::{
     AnyElement, App, Context, IntoElement, ParentElement, Styled, WeakEntity, Window, div, px,
@@ -15,6 +15,9 @@ use crate::model::close_confirm::{CloseRisk, close_check};
 /// Says what happens to the sessions when the window goes.
 const KEEP_RUNNING: &str = "The service keeps running; sessions continue.";
 
+/// Says what happens to unsaved files when the window goes.
+const DISCARD_UNSAVED: &str = "Unsaved changes will be lost if you close without saving.";
+
 /// The confirm on screen, if a close is waiting for it.
 pub(in crate::shell) fn dialog(
     shell: &Shell,
@@ -23,14 +26,22 @@ pub(in crate::shell) fn dialog(
 ) -> Option<AnyElement> {
     let risk = shell.close_confirm?;
     let theme = *cx.theme();
-    let body = div()
+    let mut body = div()
         .flex()
         .flex_col()
         .gap(px(SPACE_2))
         .text_style(TYPE_BODY_SM)
-        .text_color(theme.palette.text.secondary)
-        .child(sessions_line(risk.running_sessions))
-        .child(KEEP_RUNNING);
+        .text_color(theme.palette.text.secondary);
+    if risk.running_sessions > 0 {
+        body = body
+            .child(sessions_line(risk.running_sessions))
+            .child(KEEP_RUNNING);
+    }
+    if risk.unsaved_files > 0 {
+        body = body
+            .child(unsaved_files_line(risk.unsaved_files))
+            .child(DISCARD_UNSAVED);
+    }
     let (close, cancel) = (weak.clone(), weak.clone());
     Some(
         Dialog::new("close-window", "Close window?")
@@ -49,11 +60,19 @@ pub(in crate::shell) fn dialog(
     )
 }
 
-/// What the confirm says first: how many sessions are running or waiting for the person.
+/// What the confirm says first for sessions: how many sessions are running or waiting for the person.
 pub(super) fn sessions_line(count: usize) -> String {
     match count {
         1 => "1 session is running or waiting for you.".to_owned(),
         _ => format!("{count} sessions are running or waiting for you."),
+    }
+}
+
+/// What the confirm says for unsaved files: how many open files have unsaved changes.
+pub(super) fn unsaved_files_line(count: usize) -> String {
+    match count {
+        1 => "1 file has unsaved changes.".to_owned(),
+        _ => format!("{count} files have unsaved changes."),
     }
 }
 
@@ -94,6 +113,9 @@ impl Shell {
     }
 
     fn close_risk(&self, cx: &App) -> Option<CloseRisk> {
-        close_check(&self.store.read(cx).state().agents)
+        close_check(
+            &self.store.read(cx).state().agents,
+            self.model.unsaved_files_count(),
+        )
     }
 }

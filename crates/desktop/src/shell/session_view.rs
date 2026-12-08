@@ -7,7 +7,10 @@
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, SharedString, Subscription, WeakEntity, div, px};
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Entity, Global, SharedString, Subscription,
+    WeakEntity, div, px,
+};
 use massorca_protocol::methods::agents::{
     AgentKind, AgentModeSet, AgentPromptParams, AgentQueueEditParams, AgentQueueParams,
     AgentSession, AgentSetModeParams, QueuedPrompt,
@@ -28,9 +31,10 @@ use massorca_ui::components::model_picker::frame_interval::{
 use massorca_ui::components::model_picker::{Choice, PickerState};
 use massorca_ui::components::queued_message::{QueuedMessages, QueuedMessagesEvent};
 use massorca_ui::components::select::{SelectEvent, SelectView};
+use massorca_ui::components::session_summary_card::SummaryAction;
 use massorca_ui::components::terminal_surface::TerminalSurface;
 use massorca_ui::components::transcript::{
-    ApprovalAnswer, TranscriptAction, TranscriptRow, TranscriptView,
+    ApprovalAnswer, ChecklistAction, TranscriptAction, TranscriptRow, TranscriptView,
 };
 use massorca_ui::tokens::{
     LAYOUT_CONVERSATION_READING, SIZE_TOOLBAR, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
@@ -38,11 +42,27 @@ use massorca_ui::tokens::{
 };
 use massorca_ui::{ActiveTheme, TextStyled};
 
+use crate::model::chat_cards::{
+    SessionCardsModel, attach_checklist_updates, format_question_answer, latest_checklist_in_items,
+};
+
+#[derive(Default)]
+struct SessionCardsGlobal(SessionCardsModel);
+
+impl Global for SessionCardsGlobal {}
+
+fn ensure_session_cards(cx: &mut App) -> &mut SessionCardsGlobal {
+    if !cx.has_global::<SessionCardsGlobal>() {
+        cx.set_global(SessionCardsGlobal::default());
+    }
+    cx.global_mut::<SessionCardsGlobal>()
+}
+
 use super::Shell;
 use super::remote_session_view::RemoteSessionFrame;
 use super::session_child_wait::{ChildWaitStrip, child_wait_strip};
 use super::sidebar_rows::glyph_state;
-use super::transcript_rows::transcript_rows;
+use super::transcript_rows::transcript_rows_with_cards;
 use super::work_panel::{SESSION_ATTACH_FAILED, attach_failed_banner};
 use crate::model::agent_queue::{prompt_id, queued_items};
 use crate::model::agent_sessions::{agent_of_kind, session_state};
@@ -571,17 +591,47 @@ impl Shell {
             .find(|kind| kind.id == session.kind)
             .map_or("The agent", |kind| kind.name.as_str());
         let secrets = self.session_secret_cards(&id, agent, cx);
-        let held = {
+        let latest_checklist = {
             let state = self.store.read(cx).state();
             self.chat_transcripts
                 .get(&id)
                 .or_else(|| state.chat.get(&id))
-                .map(|transcript| transcript_rows(transcript, &secrets))
+                .and_then(|transcript| latest_checklist_in_items(transcript.items()))
+        };
+        if let Some((item_id, parsed)) = latest_checklist {
+            ensure_session_cards(cx)
+                .0
+                .checklist_mut(&id)
+                .sync_from_source(&item_id, &parsed);
+        }
+        let held = {
+            let cards = cx
+                .try_global::<SessionCardsGlobal>()
+                .map(|global| &global.0);
+            let checklist = cards.and_then(|model| model.checklist(&id));
+            let answered = cards.and_then(|model| model.answered_questions.get(&id));
+            let state = self.store.read(cx).state();
+            self.chat_transcripts
+                .get(&id)
+                .or_else(|| state.chat.get(&id))
+                .map(|transcript| {
+                    transcript_rows_with_cards(transcript, &secrets, checklist, answered)
+                })
         };
         let transcript = match held {
             Some(rows) => Some(rows),
             None if !is_terminal_arm(&session) => {
-                Some(transcript_rows(&ChatTranscript::default(), &secrets))
+                let cards = cx
+                    .try_global::<SessionCardsGlobal>()
+                    .map(|global| &global.0);
+                let checklist = cards.and_then(|model| model.checklist(&id));
+                let answered = cards.and_then(|model| model.answered_questions.get(&id));
+                Some(transcript_rows_with_cards(
+                    &ChatTranscript::default(),
+                    &secrets,
+                    checklist,
+                    answered,
+                ))
             }
             None => None,
         };
@@ -899,6 +949,17 @@ impl Shell {
         let Some(service) = self.begin_session_call(session, SessionCall::Sending, cx) else {
             return;
         };
+        let (sent_updates, unseen_block) = cx
+            .try_global::<SessionCardsGlobal>()
+            .and_then(|global| global.0.checklist(session))
+            .map(|checklist| {
+                (
+                    checklist.unseen_update_count(),
+                    checklist.unseen_update_block(),
+                )
+            })
+            .unwrap_or((0, None));
+        let text = attach_checklist_updates(text, unseen_block);
         let params = AgentPromptParams {
             session: session.to_owned(),
             text,
@@ -910,7 +971,7 @@ impl Shell {
         cx.spawn(async move |_, cx| {
             let answer = service.agent_prompt(params).await;
             let _ = shell.update(cx, |shell, cx| {
-                shell.finish_prompt(&id, composer, answer, cx);
+                shell.finish_prompt_with_checklist(&id, composer, sent_updates, answer, cx);
             });
         })
         .detach();
@@ -918,14 +979,21 @@ impl Shell {
 
     /// The service's answer to a prompt or a queued prompt: an accepted one clears the draft; a refused one keeps it
     /// with the sentence.
-    fn finish_prompt<T>(
+    fn finish_prompt_with_checklist<T>(
         &mut self,
         session: &str,
         composer: Entity<Composer>,
+        sent_updates: usize,
         answer: Result<T, Refusal>,
         cx: &mut Context<Self>,
     ) {
         self.session_calls.remove(session);
+        if answer.is_ok() && sent_updates > 0 {
+            ensure_session_cards(cx)
+                .0
+                .checklist_mut(session)
+                .ack_sent(sent_updates);
+        }
         composer.update(cx, |composer, cx| match answer {
             Ok(_) => {
                 composer.set_disabled_reason(None, cx);
@@ -948,6 +1016,17 @@ impl Shell {
         let Some(service) = self.begin_session_call(session, SessionCall::Queueing, cx) else {
             return;
         };
+        let (sent_updates, unseen_block) = cx
+            .try_global::<SessionCardsGlobal>()
+            .and_then(|global| global.0.checklist(session))
+            .map(|checklist| {
+                (
+                    checklist.unseen_update_count(),
+                    checklist.unseen_update_block(),
+                )
+            })
+            .unwrap_or((0, None));
+        let text = attach_checklist_updates(text, unseen_block);
         let params = AgentQueueParams {
             session: session.to_owned(),
             text,
@@ -959,7 +1038,7 @@ impl Shell {
         cx.spawn(async move |_, cx| {
             let answer = service.agent_queue(params).await;
             let _ = shell.update(cx, |shell, cx| {
-                shell.finish_prompt(&id, composer, answer, cx);
+                shell.finish_prompt_with_checklist(&id, composer, sent_updates, answer, cx);
             });
         })
         .detach();
@@ -1048,6 +1127,120 @@ impl Shell {
             TranscriptAction::Answer { request_id, answer } => (request_id, answer),
             TranscriptAction::Secret { request_id, action } => {
                 return self.secret_card_action(&request_id, action, cx);
+            }
+            TranscriptAction::Summary(summary_action) => {
+                match summary_action {
+                    SummaryAction::OpenUrl(url) => cx.open_url(&url),
+                    SummaryAction::CopyUrl(url) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(url.to_string()));
+                    }
+                    SummaryAction::OpenFile(path) | SummaryAction::OpenArtifact(path) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(path.to_string()));
+                    }
+                    SummaryAction::Toggle(_) | SummaryAction::OpenPlan | SummaryAction::Tree(_) => {
+                    }
+                }
+                return;
+            }
+            TranscriptAction::Checklist { action, .. } => {
+                match action {
+                    ChecklistAction::Toggle { entry_id, done } => {
+                        ensure_session_cards(cx)
+                            .0
+                            .checklist_mut(session)
+                            .toggle(&entry_id, done);
+                        cx.notify();
+                    }
+                    ChecklistAction::SetNote { entry_id, note } => {
+                        ensure_session_cards(cx)
+                            .0
+                            .checklist_mut(session)
+                            .set_note(&entry_id, note.to_string());
+                        cx.notify();
+                    }
+                    ChecklistAction::AddItem { text } => {
+                        ensure_session_cards(cx)
+                            .0
+                            .checklist_mut(session)
+                            .add_item(text.to_string());
+                        cx.notify();
+                    }
+                    ChecklistAction::RemoveItem { entry_id } => {
+                        ensure_session_cards(cx)
+                            .0
+                            .checklist_mut(session)
+                            .remove_item(&entry_id);
+                        cx.notify();
+                    }
+                    ChecklistAction::SendUpdates => {
+                        let (sent_updates, text) = {
+                            let cards = ensure_session_cards(cx);
+                            let checklist = cards.0.checklist_mut(session);
+                            (
+                                checklist.unseen_update_count(),
+                                checklist.unseen_update_block(),
+                            )
+                        };
+                        let Some(text) = text else {
+                            return;
+                        };
+                        let Some(service) = self.service.clone() else {
+                            return;
+                        };
+                        let id = session.to_owned();
+                        let shell = cx.entity().downgrade();
+                        let params = AgentPromptParams {
+                            session: session.to_owned(),
+                            text,
+                            force: false,
+                            attachments: Vec::new(),
+                        };
+                        cx.spawn(async move |_, cx| {
+                            let result = service.agent_prompt(params).await;
+                            let _ = shell.update(cx, |_, cx| {
+                                if result.is_ok() {
+                                    ensure_session_cards(cx)
+                                        .0
+                                        .checklist_mut(&id)
+                                        .ack_sent(sent_updates);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                }
+                return;
+            }
+            TranscriptAction::Question { request_id, answer } => {
+                let selected: Vec<String> = answer
+                    .selected
+                    .iter()
+                    .map(|item| item.to_string())
+                    .collect();
+                let summary = format_question_answer(&selected, answer.free_text.as_deref());
+                if summary.is_empty() {
+                    return;
+                }
+                ensure_session_cards(cx).0.record_question_answer(
+                    session,
+                    &request_id,
+                    summary.clone(),
+                );
+                if let Some(service) = self.service.clone() {
+                    let params = AgentPromptParams {
+                        session: session.to_owned(),
+                        text: format!("[Question {request_id}] {summary}"),
+                        force: false,
+                        attachments: Vec::new(),
+                    };
+                    cx.spawn(async move |_, _| {
+                        let _ = service.agent_prompt(params).await;
+                    })
+                    .detach();
+                }
+                cx.notify();
+                return;
             }
         };
         let request_id = request_id.to_string();

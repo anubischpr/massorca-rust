@@ -92,6 +92,13 @@ fn main() -> ExitCode {
         say("denied@bastion: Permission denied (publickey).");
         return ExitCode::from(SSH_OWN_FAILURE);
     }
+    if args
+        .last()
+        .is_some_and(|target| target.starts_with("askpass@"))
+        && let Err(code) = ask_tunnel(&args, &prompts)
+    {
+        return code;
+    }
     let Ok(stream) = TcpStream::connect(forward) else {
         say("channel 0: open failed: connect failed: Connection refused");
         return ExitCode::from(SSH_OWN_FAILURE);
@@ -202,6 +209,67 @@ fn pipe_to_stdout(mut stream: TcpStream) {
 
 fn say(text: &str) {
     let _ = writeln!(io::stderr().lock(), "{text}");
+}
+
+/// Runs askpass prompts during a `-W` route dial (`askpass@`), failing with exit 255 if batch mode is set,
+/// `SSH_ASKPASS` is missing, any prompt is refused, or a host-key/confirm answer is not `yes`. Never writes prompt
+/// answers to stdout because stdout carries the `-W` stream.
+fn ask_tunnel(args: &[String], prompts: &[FakePrompt]) -> Result<(), ExitCode> {
+    if args.iter().any(|arg| arg == "BatchMode=yes") {
+        return Err(refused(
+            "askpass@vps: Permission denied (publickey,password).",
+        ));
+    }
+    let Some(askpass) = env::var_os("SSH_ASKPASS") else {
+        return Err(refused("fake ssh: SSH_ASKPASS is not set"));
+    };
+    if env::var("SSH_ASKPASS_REQUIRE").as_deref() != Ok("force") {
+        return Err(refused("fake ssh: SSH_ASKPASS_REQUIRE is not force"));
+    }
+    for prompt in prompts {
+        let mut command = massorca_process::command(&askpass);
+        command.arg(&prompt.text);
+        match &prompt.prompt_type {
+            Some(kind) => command.env("SSH_ASKPASS_PROMPT", kind),
+            None => command.env_remove("SSH_ASKPASS_PROMPT"),
+        };
+        let Ok(output) = command.output() else {
+            return Err(refused("fake ssh: the askpass program did not start"));
+        };
+        let _ = io::stderr().write_all(&output.stderr);
+        if prompt.prompt_type.as_deref() == Some("none") {
+            if !output.status.success() {
+                return Err(refused("fake ssh: notice prompt failed"));
+            }
+            continue;
+        }
+        if !output.status.success() {
+            return Err(refused(
+                "askpass@vps: Permission denied (publickey,password).",
+            ));
+        }
+        let answer = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        if prompt.text.contains("continue connecting") && prompt.text.contains("(yes/no") {
+            if answer != "yes" {
+                return Err(refused("Host key verification failed."));
+            }
+            continue;
+        }
+        if prompt.prompt_type.is_some() {
+            if answer != "yes" {
+                return Err(refused("askpass@vps: Permission denied (confirm refused)."));
+            }
+            continue;
+        }
+        if answer.is_empty() {
+            return Err(refused("askpass@vps: Permission denied (empty password)."));
+        }
+    }
+    Ok(())
 }
 
 /// Asks each prompt through the program in `SSH_ASKPASS`, as OpenSSH does: the prompt is its only argument, its type

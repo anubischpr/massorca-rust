@@ -5,6 +5,7 @@
 pub mod attach;
 pub mod backend;
 pub mod credential_guard;
+pub mod git_bash;
 pub mod host;
 pub mod manager;
 pub mod process_tree;

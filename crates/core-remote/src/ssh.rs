@@ -185,7 +185,10 @@ impl RemoteShell for SystemSsh {
 /// the user's own `SSH_ASKPASS` and `SSH_ASKPASS_REQUIRE`, if any, pass through, and OpenSSH asks on the terminal. With
 /// a broker, ssh runs the `massorca` helper as its askpass program, forced on, and the helper finds the run's endpoint
 /// and nonce in the environment. The nonce is an environment value only: never an argument, never logged.
-fn interactive_prompt_wiring(command: &mut std::process::Command, wiring: Option<&PromptWiring>) {
+pub fn interactive_prompt_wiring(
+    command: &mut std::process::Command,
+    wiring: Option<&PromptWiring>,
+) {
     let Some(wiring) = wiring else {
         return;
     };
@@ -209,10 +212,21 @@ pub fn stdio_forward_arguments(
     extra_args: &[String],
     forward: &str,
 ) -> Result<Vec<String>, SshError> {
+    stdio_forward_arguments_in(SshMode::Batch, destination, extra_args, forward)
+}
+
+/// As [`stdio_forward_arguments`], in `mode`: [`SshMode::Interactive`] omits `BatchMode=yes` so `SSH_ASKPASS` can
+/// answer prompts on demand during a route dial (decision 0139).
+pub fn stdio_forward_arguments_in(
+    mode: SshMode,
+    destination: &str,
+    extra_args: &[String],
+    forward: &str,
+) -> Result<Vec<String>, SshError> {
     check_destination(destination)?;
     check_forward(forward)?;
     check_route_options(extra_args)?;
-    let mut args: Vec<String> = mode_options(SshMode::Batch)
+    let mut args: Vec<String> = mode_options(mode)
         .iter()
         .map(|option| (*option).to_owned())
         .collect();
@@ -379,11 +393,16 @@ mod tests {
 
     #[test]
     fn no_mode_names_an_authentication_method_so_gssapi_and_security_keys_stay_the_configs() {
-        let forward = stdio_forward_arguments("vps", &[], "127.0.0.1:7347").expect("a route");
+        let forward_batch =
+            stdio_forward_arguments("vps", &[], "127.0.0.1:7347").expect("a batch route");
+        let forward_interactive =
+            stdio_forward_arguments_in(SshMode::Interactive, "vps", &[], "127.0.0.1:7347")
+                .expect("an interactive route");
         let lists = [
             mode_options(SshMode::Batch).to_vec(),
             mode_options(SshMode::Interactive).to_vec(),
-            forward.iter().map(String::as_str).collect(),
+            forward_batch.iter().map(String::as_str).collect(),
+            forward_interactive.iter().map(String::as_str).collect(),
         ];
         for args in lists {
             for arg in &args {
@@ -459,6 +478,31 @@ mod tests {
         );
         let bracketed = stdio_forward_arguments("vps", &[], "[::1]:7347").expect("an IPv6 forward");
         assert_eq!(bracketed[bracketed.len() - 3], "[::1]:7347");
+    }
+
+    #[test]
+    fn an_interactive_stdio_forward_omits_batch_mode_and_keeps_the_timeout_and_options() {
+        let route_args = ["-J", "bastion"].map(str::to_owned);
+        let args = stdio_forward_arguments_in(
+            SshMode::Interactive,
+            "deploy@vps.example.ts.net",
+            &route_args,
+            "100.64.0.10:7347",
+        )
+        .expect("a valid interactive route");
+        assert_eq!(
+            args,
+            [
+                "-o",
+                "ConnectTimeout=15",
+                "-J",
+                "bastion",
+                "-W",
+                "100.64.0.10:7347",
+                "--",
+                "deploy@vps.example.ts.net",
+            ]
+        );
     }
 
     #[test]

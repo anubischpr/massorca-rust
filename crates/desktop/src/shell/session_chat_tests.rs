@@ -605,3 +605,138 @@ fn resume_in_an_ended_terminal_session_still_sizes_its_terminal(cx: &mut TestApp
     let (cols, rows) = grid.expect("Resume asks the service for a new run");
     assert!(cols.is_some() && rows.is_some());
 }
+
+fn click_selector(cx: &mut VisualTestContext, selector: &'static str) {
+    let center = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is not drawn"))
+        .center();
+    cx.simulate_click(center, gpui::Modifiers::default());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn structured_cards_render_and_checklist_updates_attach_to_next_prompt(cx: &mut TestAppContext) {
+    let (mut rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+
+    push(
+        &rig,
+        cx,
+        snapshot(
+            "s1",
+            vec![message(
+                "m1",
+                1,
+                "Preview http://localhost:4173/\n```orca-checklist\ntitle: QA\n- [ ] Check preview\n```",
+            )],
+            false,
+        ),
+    );
+
+    assert!(
+        cx.debug_bounds("transcript-results-session-results")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("transcript-checklist-m1-checklist")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("button:checklist-send-m1-checklist")
+            .is_none()
+    );
+
+    click_selector(cx, "checklist-check-m1-checklist-item-1");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("button:checklist-send-m1-checklist")
+            .is_some()
+    );
+
+    emit(&rig, cx, "Proceed", ComposerEvent::Send);
+
+    let mut sent = None;
+    while let Some(command) = rig.script.next() {
+        if let Command::AgentPrompt { params, reply } = command {
+            sent = Some((params, reply));
+        }
+    }
+    let (params, reply) = sent.expect("prompt includes checklist updates");
+    assert!(params.text.contains("Proceed"));
+    assert!(params.text.contains("[Checklist updates]"));
+    assert!(params.text.contains("- [x] Check preview"));
+
+    reply
+        .send(Ok(PromptReceipt {
+            ..crate::service::fixtures::base_prompt_receipt()
+        }))
+        .expect("receipt channel open");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("button:checklist-send-m1-checklist")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+fn question_card_submits_answer_and_settles_in_chat_view(cx: &mut TestAppContext) {
+    use massorca_protocol::methods::chat::{Question, QuestionOption, QuestionState};
+
+    let (mut rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    let q_item = ChatItem {
+        id: "q-item".to_owned(),
+        position: 1,
+        seq: 1,
+        body: ChatItemBody::QuestionCard(Question {
+            request_id: "q1".to_owned(),
+            question: "Target environment?".to_owned(),
+            options: vec![
+                QuestionOption {
+                    label: "Staging".to_owned(),
+                    description: Some("Preview".to_owned()),
+                },
+                QuestionOption {
+                    label: "Production".to_owned(),
+                    description: None,
+                },
+            ],
+            multi_select: false,
+            allow_free_text: false,
+            state: QuestionState::Pending,
+            answer_summary: None,
+            settled_at_ms: None,
+        }),
+        ..crate::service::fixtures::base_chat_item()
+    };
+
+    push(&rig, cx, snapshot("s1", vec![q_item], false));
+    assert!(cx.debug_bounds("transcript-question-q1").is_some());
+    assert!(cx.debug_bounds("button:question-submit-q1").is_some());
+
+    let radio_bounds = cx
+        .debug_bounds("question-radio-q1")
+        .expect("radio group drawn");
+    cx.simulate_click(
+        gpui::point(
+            radio_bounds.origin.x + gpui::px(16.),
+            radio_bounds.origin.y + gpui::px(10.),
+        ),
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    draw(cx);
+    click_selector(cx, "button:question-submit-q1");
+    draw(cx);
+
+    let mut sent = None;
+    while let Some(command) = rig.script.next() {
+        if let Command::AgentPrompt { params, reply } = command {
+            sent = Some((params, reply));
+        }
+    }
+    let (params, _reply) = sent.expect("question answer goes out as prompt");
+    assert_eq!(params.session, "s1");
+    assert!(params.text.starts_with("[Question q1] "));
+    assert!(cx.debug_bounds("button:question-submit-q1").is_none());
+}

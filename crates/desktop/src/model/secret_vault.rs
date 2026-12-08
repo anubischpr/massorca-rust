@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use massorca_protocol::methods::projects::Project;
 use massorca_protocol::methods::secrets::{SecretEntry, SecretStatus};
 
+use super::project_icon::ProjectGlyph;
 use crate::service::SecretsState;
 
 /// What the vault section shows, drawn from the store's vault state.
@@ -35,6 +36,7 @@ pub struct VaultListing {
 pub struct ScopeGroup {
     pub scope: String,
     pub title: String,
+    pub project_icon: Option<ProjectGlyph>,
     pub rows: Vec<SecretRow>,
 }
 
@@ -112,9 +114,17 @@ fn groups(entries: &[SecretEntry], projects: &[Project]) -> Vec<ScopeGroup> {
         .into_iter()
         .map(|(scope, mut rows)| {
             rows.sort_by(|a, b| a.name.cmp(&b.name));
+            let project_icon = scope.strip_prefix("project:").map(|id| {
+                let icon = projects
+                    .iter()
+                    .find(|project| project.id == id)
+                    .and_then(|project| project.icon.as_ref());
+                ProjectGlyph::of(icon)
+            });
             ScopeGroup {
                 scope: scope.to_owned(),
                 title: scope_title(scope, projects),
+                project_icon,
                 rows,
             }
         })
@@ -257,6 +267,7 @@ pub fn filtered_groups(
             (!rows.is_empty()).then(|| ScopeGroup {
                 scope: group.scope.clone(),
                 title: group.title.clone(),
+                project_icon: group.project_icon.clone(),
                 rows,
             })
         })
@@ -482,6 +493,9 @@ mod filter_tests {
         ScopeGroup {
             scope: scope.into(),
             title: title.into(),
+            project_icon: scope
+                .starts_with("project:")
+                .then_some(ProjectGlyph::Folder),
             rows,
         }
     }

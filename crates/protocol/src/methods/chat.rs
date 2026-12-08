@@ -287,6 +287,16 @@ pub enum ChatItemBody {
     },
     /// A permission request from the agent (decision 0101, D6).
     Approval(Approval),
+    /// A question raised for the person to answer (AG-34).
+    QuestionCard(Question),
+    /// A shared interactive checklist emitted in the transcript (AG-32).
+    Checklist {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        entries: Vec<ChecklistEntry>,
+    },
+    /// Reported environment URLs, opened files, and artifacts (AG-35).
+    Results { items: Vec<ReportedResult> },
     /// A line from the service or the CLI that is not part of the conversation (a retry, a refusal, a failure).
     Notice { level: NoticeLevel, text: String },
     /// One turn: a prompt and everything the agent did for it. The item's `id` is the turn id.
@@ -467,6 +477,80 @@ pub enum ApprovalScope {
     Once,
     /// This call, and the rules the CLI offered with the request (only when the item says `can_always`).
     Always,
+    /// A value from a newer peer that this build does not know; never sent by this build.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A multiple-choice or free-text question presented to the person (AG-34).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub request_id: String,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<QuestionOption>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multi_select: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_free_text: bool,
+    pub state: QuestionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at_ms: Option<i64>,
+}
+
+/// One selectable option in a [`Question`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Lifecycle state of a [`Question`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionState {
+    Pending,
+    Answered,
+    Cancelled,
+    /// A value from a newer peer that this build does not know; never sent by this build.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One item in a shared interactive checklist (AG-32).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecklistEntry {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+}
+
+/// One reported entry for a session's Results card (AG-35).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReportedResult {
+    Url {
+        url: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remote: bool,
+    },
+    File {
+        path: String,
+    },
+    Artifact {
+        name: String,
+        artifact_kind: String,
+    },
     /// A value from a newer peer that this build does not know; never sent by this build.
     #[serde(other)]
     Unknown,

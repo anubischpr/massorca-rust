@@ -27,11 +27,11 @@ use massorca_protocol::methods::devices::{
 use massorca_protocol::methods::events::{
     ChangeEvent, TOPIC_ACCOUNTS_CHANGED, TOPIC_AGENT_CHANGED, TOPIC_AGENT_QUEUE_CHANGED,
     TOPIC_CONFIG_CHANGED, TOPIC_EXTENSION_DISABLED, TOPIC_EXTENSION_ENABLED,
-    TOPIC_EXTENSION_INSTALLED, TOPIC_EXTENSION_REMOVED, TOPIC_PROJECT_ADDED, TOPIC_PROJECT_CHANGED,
-    TOPIC_PROJECT_REMOVED, TOPIC_SECRET_CHANGED, TOPIC_SECRET_REQUEST_CHANGED,
-    TOPIC_SECRET_REQUESTED, TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED,
-    TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED, TOPIC_WORKSPACE_REMOVING,
-    TOPIC_WORKSPACE_UPDATED,
+    TOPIC_EXTENSION_INSTALLED, TOPIC_EXTENSION_REMOVED, TOPIC_HOSTED_REVIEW_CHANGED,
+    TOPIC_PROJECT_ADDED, TOPIC_PROJECT_CHANGED, TOPIC_PROJECT_REMOVED, TOPIC_SECRET_CHANGED,
+    TOPIC_SECRET_REQUEST_CHANGED, TOPIC_SECRET_REQUESTED, TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED,
+    TOPIC_TEAM_ROOM_CHANGED, TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED,
+    TOPIC_WORKSPACE_REMOVING, TOPIC_WORKSPACE_UPDATED,
 };
 use massorca_protocol::methods::git::commit::{GitCommitParams, GitCommitted};
 use massorca_protocol::methods::git::diff::{GitDiffFile, GitDiffFileParams};
@@ -69,12 +69,14 @@ use massorca_core_remote::bootstrap::RemoteMachine;
 
 use super::host_sessions;
 use super::host_terminal::{self, HostAttach};
+use super::hosted_review::{self, HostedReviewCommand, HostedReviewFreshness};
 use super::hosted_services::{self, ServicesCommand};
 use super::hosts::{self, HostLoss, HostRemoval, SshAdded, SshFailed, SshHost};
 use super::live_hosts::LiveHosts;
 use super::refusal::Refusal;
 use super::secrets::{self, SecretCommand, SecretsFreshness};
 use super::skills;
+use super::ssh_prompt::{SshPromptCoordinator, SshPromptResponse};
 use super::team_room::{self, RoomCommand};
 use super::team_routines::{self, RoutineCommand};
 use super::teams::{self, Sequence, TeamCommand};
@@ -258,6 +260,8 @@ pub(crate) enum Command {
         >,
     },
     Secret(SecretCommand),
+    /// A hosted-review call (`hosted_review.*`, decisions 0186, 0189, 0200).
+    HostedReview(HostedReviewCommand),
     /// A hosted-service call on this computer (`host: None`) or a paired host, answered on its oneshot.
     HostedServices {
         host: Option<String>,
@@ -427,6 +431,11 @@ pub(crate) enum Command {
         offer: String,
         name: Option<String>,
         reply: oneshot::Sender<Result<HostRecord, Refusal>>,
+    },
+    /// Answers or declines the active SSH askpass prompt `id`. Needs no connection to this computer's service.
+    RespondSshPrompt {
+        id: u64,
+        response: SshPromptResponse,
     },
     ListDevices {
         reply: oneshot::Sender<Result<DeviceList, Refusal>>,
@@ -776,6 +785,11 @@ impl ServiceHandle {
         self.ask(|reply| Command::NetworkStatus { reply }).await
     }
 
+    /// Sends the user's answer (or decline) for the active SSH askpass prompt `id`.
+    pub fn respond_ssh_prompt(&self, id: u64, response: SshPromptResponse) {
+        self.send(Command::RespondSshPrompt { id, response });
+    }
+
     /// Sends one command without waiting for an answer. A bridge that has stopped takes it nowhere.
     pub(super) fn send(&self, command: Command) {
         let _ = self.commands.send(command);
@@ -816,7 +830,9 @@ impl ServiceBridge {
         let (connection_tx, connection) = watch::channel(ConnectionState::Connecting);
         let (closing, _) = watch::channel(false);
         let (finished_tx, finished) = watch::channel(false);
-        let live_hosts = LiveHosts::new(&profile, updates_tx.clone());
+        let ssh_prompts = SshPromptCoordinator::new(updates_tx.clone());
+        let live_hosts =
+            LiveHosts::with_prompts(&profile, updates_tx.clone(), Some(ssh_prompts.clone()));
         let link = Link {
             profile,
             options,
@@ -832,8 +848,10 @@ impl ServiceBridge {
             extension_reads: Arc::new(Sequence::default()),
             secrets_order: Arc::new(SecretsFreshness::default()),
             accounts_order: Arc::new(AccountsFreshness::default()),
+            hosted_review_order: Arc::new(HostedReviewFreshness::default()),
             closing: closing.subscribe(),
             live_hosts,
+            ssh_prompts,
         };
         thread::Builder::new()
             .name("massorca-service".to_owned())
@@ -943,10 +961,14 @@ struct Link {
     secrets_order: Arc<SecretsFreshness>,
     /// Orders the account reads, per kind, across the connections of this bridge.
     accounts_order: Arc<AccountsFreshness>,
+    /// Orders the hosted-review reads, per workspace, across the connections of this bridge.
+    hosted_review_order: Arc<HostedReviewFreshness>,
     /// Turns to `true` when the bridge is closed or dropped; every loop then stops.
     closing: watch::Receiver<bool>,
     /// One live link per paired host, kept whatever this computer's service is doing (REM-07).
     live_hosts: LiveHosts,
+    /// Coordinates interactive SSH askpass prompts across route dials (REM-03).
+    ssh_prompts: SshPromptCoordinator,
 }
 
 impl Link {
@@ -1014,7 +1036,12 @@ impl Link {
                     command,
                     self.updates.clone(),
                     &self.live_hosts,
+                    &self.ssh_prompts,
                 );
+                None
+            }
+            Command::RespondSshPrompt { id, response } => {
+                self.ssh_prompts.resolve(id, response);
                 None
             }
             Command::HostAgentStop {
@@ -1168,6 +1195,7 @@ impl Link {
             })
             .await?
             .workspaces;
+        let review_workspaces = workspaces.clone();
         self.emit(StoreUpdate::Resync {
             projects,
             workspaces,
@@ -1178,6 +1206,7 @@ impl Link {
         self.emit(StoreUpdate::TerminalsResync(terminals));
         let sessions = agents::list_sessions(client).await?;
         let queues = agent_queue::read_all(client, &sessions).await?;
+        hosted_review::enqueue_resync(client, &review_workspaces, &sessions);
         self.emit(StoreUpdate::AgentsResync(sessions));
         self.emit(StoreUpdate::AgentQueuesResync(queues));
         self.emit(StoreUpdate::AgentSeenOffered(
@@ -1256,6 +1285,12 @@ impl Link {
         )));
         self.emit(StoreUpdate::AutoRouteOffered(
             client.has_capability(massorca_protocol::capabilities::AUTO_ROUTE),
+        ));
+        self.emit(StoreUpdate::HostedReviewOffered(
+            client.has_capability(massorca_protocol::capabilities::HOSTED_REVIEW),
+        ));
+        self.emit(StoreUpdate::HostedReviewRefreshOffered(
+            client.has_capability(massorca_protocol::capabilities::HOSTED_REVIEW_REFRESH),
         ));
         // Usage is read from the service's cache, which never fetches (decision 0154). A failed read is left for the next
         // change to answer, so it never fails the connect.
@@ -1387,6 +1422,14 @@ impl Link {
                             Some(Command::History(command)) => {
                                 history::spawn_call(client, command, &self.updates);
                             }
+                            Some(Command::HostedReview(command)) => {
+                                hosted_review::spawn_call(
+                                    client,
+                                    command,
+                                    &self.updates,
+                                    &self.hosted_review_order,
+                                );
+                            }
                             Some(Command::HostedServices { command, .. }) => {
                                 hosted_services::spawn_local(client, command);
                             }
@@ -1500,12 +1543,26 @@ impl Link {
                     workspace: id.clone(),
                 })
                 .await
-                .map(StoreUpdate::WorkspaceChanged)
+                .map(|workspace| {
+                    if topic != TOPIC_WORKSPACE_REMOVING {
+                        hosted_review::enqueue_workspace(client, &workspace, true);
+                    }
+                    StoreUpdate::WorkspaceChanged(workspace)
+                })
                 .or_else(|error| {
                     gone_if_missing(error, codes::WORKSPACE_NOT_FOUND, || {
                         StoreUpdate::WorkspaceGone(id.clone())
                     })
                 }),
+            TOPIC_HOSTED_REVIEW_CHANGED => {
+                hosted_review::read_in_background(
+                    client,
+                    &id,
+                    &self.updates,
+                    &self.hosted_review_order,
+                );
+                return Outcome::Continue;
+            }
             TOPIC_PROJECT_ADDED | TOPIC_PROJECT_CHANGED => client
                 .project_show(&ProjectRef {
                     project: id.clone(),
@@ -1987,6 +2044,7 @@ fn spawn_call(
         | Command::Calendar(_)
         | Command::History(_)
         | Command::Secret(_)
+        | Command::HostedReview(_)
         | Command::HostedServices { .. }
         | Command::Account(_)
         | Command::AgentModels(_)
@@ -2125,6 +2183,7 @@ fn refuse_while_down(command: Command) {
         }
         Command::Terminal(command) => terminals::refuse_while_down(command),
         Command::Secret(command) => secrets::refuse_while_down(command, refusal),
+        Command::HostedReview(command) => hosted_review::refuse_while_down(command, refusal),
         Command::HostedServices { command, .. } => {
             hosted_services::refuse_while_down(command, refusal);
         }

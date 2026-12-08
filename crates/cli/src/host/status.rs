@@ -3,6 +3,8 @@
 use std::time::Duration;
 
 use massorca_client::{Client, ClientError, HostRecord, Hosts};
+use massorca_core_remote::ssh_askpass::ANSWER_WAIT;
+use massorca_core_remote::ssh_prompt::PromptSetup;
 use massorca_profile::Profile;
 use massorca_protocol::methods::devices::{self, WhoAmI};
 use serde::Serialize;
@@ -10,6 +12,7 @@ use tokio::task::JoinSet;
 
 use crate::connect::peer;
 use crate::error::CliError;
+use crate::host::ssh_terminal_prompt::route_prompts_for_terminal;
 use crate::output::Output;
 
 /// How long one host may take to answer a status check, end to end.
@@ -53,7 +56,8 @@ pub async fn execute(
     match name {
         Some(name) => {
             hosts.get(name)?;
-            let connected = check(&hosts, name).await?;
+            let prompts = route_prompts_for_terminal(&hosts, name).await;
+            let connected = check_with_prompts(&hosts, name, prompts.as_ref()).await?;
             let status = status_of(name, Ok(connected));
             let line = status_line(&status);
             output.success(&status, &[line]);
@@ -75,18 +79,36 @@ pub async fn execute(
 
 /// Connects to `name` as this device and reads its scopes, within `STATUS_TIMEOUT`.
 pub async fn check(hosts: &Hosts, name: &str) -> Result<Connected, ClientError> {
-    tokio::time::timeout(STATUS_TIMEOUT, probe(hosts, name))
+    check_with_prompts(hosts, name, None).await
+}
+
+/// As [`check`], answering any SSH route prompts through `prompts` and allowing [`ANSWER_WAIT`] for user input.
+pub async fn check_with_prompts(
+    hosts: &Hosts,
+    name: &str,
+    prompts: Option<&PromptSetup>,
+) -> Result<Connected, ClientError> {
+    let timeout = if prompts.is_some() {
+        ANSWER_WAIT + STATUS_TIMEOUT
+    } else {
+        STATUS_TIMEOUT
+    };
+    tokio::time::timeout(timeout, probe(hosts, name, prompts))
         .await
         .unwrap_or_else(|_| {
             Err(ClientError::HostUnreachable(format!(
                 "no answer within {} seconds",
-                STATUS_TIMEOUT.as_secs()
+                timeout.as_secs()
             )))
         })
 }
 
-async fn probe(hosts: &Hosts, name: &str) -> Result<Connected, ClientError> {
-    let client = Client::connect_host(hosts, name, &peer()).await?;
+async fn probe(
+    hosts: &Hosts,
+    name: &str,
+    prompts: Option<&PromptSetup>,
+) -> Result<Connected, ClientError> {
+    let client = Client::connect_host_with_prompts(hosts, name, &peer(), prompts).await?;
     let me: WhoAmI = client.call(devices::WHOAMI, &()).await?;
     Ok(Connected {
         server_version: client.welcome().server.version.clone(),

@@ -45,6 +45,10 @@ pub(super) struct VaultDialog {
     pub(super) project_select: Option<Entity<SelectView>>,
     /// The project scopes in the select's order, so a choice maps to the scope it names.
     pub(super) project_scopes: Vec<String>,
+    /// The team select of an add: every team, with the one the form stores to chosen. Only a team shows it.
+    pub(super) team_select: Option<Entity<SelectView>>,
+    /// The team scopes in the select's order, so a choice maps to the scope it names.
+    pub(super) team_scopes: Vec<String>,
     /// Whether the scope is fixed: a rotation's is, and so is a request's, so no scope control can change it.
     pub(super) scope_locked: bool,
     /// The request this add answers, by id, when it was opened for one: the transcript card shows it as entering.
@@ -53,8 +57,10 @@ pub(super) struct VaultDialog {
     pub(super) saved: bool,
     /// The link mode of an add: the secrets its name can link to, and the one chosen. None while the dialog enters.
     pub(super) link: Option<LinkMode>,
-    /// Keeps the select's choices reaching the dialog.
+    /// Keeps the project select's choices reaching the dialog.
     _project_events: Option<Subscription>,
+    /// Keeps the team select's choices reaching the dialog.
+    _team_events: Option<Subscription>,
 }
 
 /// The link mode of an add: the secrets its name can link to, and the one the person chose from them.
@@ -96,9 +102,76 @@ fn value_entry(cx: &mut Context<Shell>) -> (Entity<TextField>, Subscription) {
     (field, changes)
 }
 
-/// The name a project's scope title carries: "Project oppm" names "oppm".
-fn project_name(title: &str) -> &str {
-    title.strip_prefix("Project ").unwrap_or(title)
+/// The name a project or team scope title carries: "Project oppm" -> "oppm", "Team core" -> "core".
+fn scope_display_name(title: &str) -> &str {
+    title
+        .strip_prefix("Project ")
+        .or_else(|| title.strip_prefix("Team "))
+        .unwrap_or(title)
+}
+
+fn is_valid_team_scope(scope: &str) -> bool {
+    scope
+        .strip_prefix("team:")
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+fn scope_select(
+    scopes: &[(String, String)],
+    prefix: &str,
+    label: &'static str,
+    first: &str,
+    locked: bool,
+    on_change: fn(&mut Shell, usize, &mut Context<Shell>),
+    cx: &mut Context<Shell>,
+) -> (
+    Option<Entity<SelectView>>,
+    Vec<String>,
+    Option<Subscription>,
+) {
+    let matching: Vec<(String, String)> = scopes
+        .iter()
+        .filter(|(scope, _)| scope.starts_with(prefix))
+        .cloned()
+        .collect();
+    let scope_ids: Vec<String> = matching.iter().map(|(scope, _)| scope.clone()).collect();
+    if matching.is_empty() {
+        return (None, scope_ids, None);
+    }
+    let names = matching
+        .iter()
+        .map(|(_, title)| scope_display_name(title).to_owned());
+    let select = cx.new(|cx| {
+        SelectView::new(names, cx)
+            .label(label)
+            .selected(Some(
+                scope_ids
+                    .iter()
+                    .position(|scope| scope == first)
+                    .unwrap_or(0),
+            ))
+            .disabled(locked)
+            .layer(OverlayLayer::Dialog)
+    });
+    let events = cx.subscribe(
+        &select,
+        move |shell, _, event: &SelectEvent, cx| match event {
+            SelectEvent::Changed(index) => on_change(shell, *index, cx),
+        },
+    );
+    (Some(select), scope_ids, Some(events))
+}
+
+fn sync_scope_select(
+    select: &Option<Entity<SelectView>>,
+    scopes: &[String],
+    current_scope: &str,
+    cx: &mut Context<Shell>,
+) {
+    let index = scopes.iter().position(|scope| scope == current_scope);
+    if let Some(select) = select.clone() {
+        select.update(cx, |select, cx| select.set_selected(index, cx));
+    }
 }
 
 impl Shell {
@@ -113,16 +186,36 @@ impl Shell {
     }
 
     fn open_add(&mut self, request: Option<&RequestRow>, cx: &mut Context<Self>) {
-        let scopes: Vec<(String, String)> = {
+        let mut scopes: Vec<(String, String)> = {
             let state = self.store.read(cx).state();
-            scope_choices(&state.projects)
+            let mut list: Vec<(String, String)> = scope_choices(&state.projects)
                 .into_iter()
                 .map(|scope| {
                     let title = scope_title(&scope, &state.projects);
                     (scope, title)
                 })
-                .collect()
+                .collect();
+            let mut teams: Vec<_> = state.teams.iter().flatten().collect();
+            teams.sort_by(|a, b| {
+                a.team
+                    .name
+                    .cmp(&b.team.name)
+                    .then_with(|| a.team.id.cmp(&b.team.id))
+            });
+            for record in teams {
+                list.push((
+                    format!("team:{}", record.team.id),
+                    format!("Team {}", record.team.name),
+                ));
+            }
+            list
         };
+        if let Some(request) = request
+            && is_valid_team_scope(&request.scope)
+            && !scopes.iter().any(|(scope, _)| *scope == request.scope)
+        {
+            scopes.push((request.scope.clone(), request.scope_title.clone()));
+        }
         let first = match request {
             Some(request) => request.scope.clone(),
             None => match scopes.first() {
@@ -149,35 +242,24 @@ impl Shell {
         }
         let name_changes = cx.observe(&name_field, |_, _, cx| cx.notify());
         let (value_field, value_changes) = value_entry(cx);
-        let projects: Vec<(String, String)> = scopes
-            .iter()
-            .filter(|(scope, _)| scope.starts_with("project:"))
-            .cloned()
-            .collect();
-        let project_scopes: Vec<String> = projects.iter().map(|(scope, _)| scope.clone()).collect();
-        let (project_select, project_events) = if projects.is_empty() {
-            (None, None)
-        } else {
-            let names = projects
-                .iter()
-                .map(|(_, title)| project_name(title).to_owned());
-            let select = cx.new(|cx| {
-                SelectView::new(names, cx)
-                    .label("Project")
-                    .selected(Some(
-                        project_scopes
-                            .iter()
-                            .position(|scope| *scope == first)
-                            .unwrap_or(0),
-                    ))
-                    .disabled(request.is_some())
-                    .layer(OverlayLayer::Dialog)
-            });
-            let events = cx.subscribe(&select, |shell, _, event: &SelectEvent, cx| match event {
-                SelectEvent::Changed(index) => shell.choose_secret_project(*index, cx),
-            });
-            (Some(select), Some(events))
-        };
+        let (project_select, project_scopes, project_events) = scope_select(
+            &scopes,
+            "project:",
+            "Project",
+            &first,
+            request.is_some(),
+            Self::choose_secret_project,
+            cx,
+        );
+        let (team_select, team_scopes, team_events) = scope_select(
+            &scopes,
+            "team:",
+            "Team",
+            &first,
+            request.is_some(),
+            Self::choose_secret_team,
+            cx,
+        );
         self.vault_dialog = Some(VaultDialog {
             form: SecretForm::add(first),
             name_field: Some(name_field),
@@ -187,11 +269,14 @@ impl Shell {
             scopes,
             project_select,
             project_scopes,
+            team_select,
+            team_scopes,
             scope_locked: request.is_some(),
             request: request.map(|request| request.id.clone()),
             saved: false,
             link: None,
             _project_events: project_events,
+            _team_events: team_events,
         });
         cx.notify();
     }
@@ -214,11 +299,14 @@ impl Shell {
             scopes: vec![(scope, title)],
             project_select: None,
             project_scopes: Vec::new(),
+            team_select: None,
+            team_scopes: Vec::new(),
             scope_locked: true,
             request: None,
             saved: false,
             link: None,
             _project_events: None,
+            _team_events: None,
         });
         cx.notify();
     }
@@ -236,8 +324,22 @@ impl Shell {
         cx.notify();
     }
 
+    /// Chooses the team an add stores to, by the row the team select chose.
+    pub(super) fn choose_secret_team(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(dialog) = self
+            .vault_dialog
+            .as_mut()
+            .filter(|dialog| !dialog.scope_locked)
+            && let Some(scope) = dialog.team_scopes.get(index).cloned()
+        {
+            dialog.form.scope = scope;
+        }
+        cx.notify();
+    }
+
     /// Chooses a segment of the scope control. Project keeps a project already chosen and takes the first one
-    /// otherwise; Global stores to Global. The project select then shows the scope the form holds.
+    /// otherwise; Team keeps a team already chosen and takes the first one otherwise; Global stores to Global.
+    /// The scope selects then show the scope the form holds.
     pub(super) fn choose_secret_segment(&mut self, segment: usize, cx: &mut Context<Self>) {
         let Some(dialog) = self
             .vault_dialog
@@ -252,16 +354,21 @@ impl Shell {
                     dialog.form.scope = first;
                 }
             }
+            1 if scope_segment(&dialog.form.scope) != 1 => {
+                if let Some(first) = dialog.team_scopes.first().cloned() {
+                    dialog.form.scope = first;
+                }
+            }
             2 => dialog.form.scope = "global".to_owned(),
             _ => {}
         }
-        let index = dialog
-            .project_scopes
-            .iter()
-            .position(|scope| *scope == dialog.form.scope);
-        if let Some(select) = dialog.project_select.clone() {
-            select.update(cx, |select, cx| select.set_selected(index, cx));
-        }
+        let current = dialog.form.scope.clone();
+        let project_select = dialog.project_select.clone();
+        let project_scopes = dialog.project_scopes.clone();
+        let team_select = dialog.team_select.clone();
+        let team_scopes = dialog.team_scopes.clone();
+        sync_scope_select(&project_select, &project_scopes, &current, cx);
+        sync_scope_select(&team_select, &team_scopes, &current, cx);
         cx.notify();
     }
 
@@ -560,16 +667,17 @@ fn scope_field(dialog: &VaultDialog, shell: &WeakEntity<Shell>, theme: &Theme) -
     match dialog.form.mode {
         FormMode::Add => {
             let has_projects = !dialog.project_scopes.is_empty();
+            let has_teams = !dialog.team_scopes.is_empty();
             let name = dialog
                 .scopes
                 .iter()
                 .find(|(scope, _)| *scope == dialog.form.scope)
-                .map(|(_, title)| project_name(title).to_owned())
+                .map(|(_, title)| scope_display_name(title).to_owned())
                 .unwrap_or_default();
             let caption = scope_caption(&dialog.form.scope, &name);
             let segments = vec![
                 Segment::text("Project").disabled(!has_projects),
-                Segment::text("Team").disabled(true),
+                Segment::text("Team").disabled(!has_teams),
                 Segment::text("Global"),
             ];
             let shell = shell.clone();
@@ -580,10 +688,18 @@ fn scope_field(dialog: &VaultDialog, shell: &WeakEntity<Shell>, theme: &Theme) -
                     let _ = shell.update(cx, |shell, cx| shell.choose_secret_segment(index, cx));
                 });
             let mut column = div().flex().flex_col().gap(px(SPACE_1)).child(control);
-            if scope_segment(&dialog.form.scope) == 0
-                && let Some(select) = &dialog.project_select
-            {
-                column = column.child(select.clone());
+            match scope_segment(&dialog.form.scope) {
+                0 => {
+                    if let Some(select) = &dialog.project_select {
+                        column = column.child(select.clone());
+                    }
+                }
+                1 => {
+                    if let Some(select) = &dialog.team_select {
+                        column = column.child(select.clone());
+                    }
+                }
+                _ => {}
             }
             column
                 .child(
@@ -695,7 +811,8 @@ mod tests {
     use gpui::{ClipboardItem, TestAppContext, VisualTestContext};
 
     use crate::model::secret_requests::RequestRow;
-    use crate::service::fixtures::{project, workspace};
+    use crate::service::TeamsRead;
+    use crate::service::fixtures::{project, team, workspace};
     use crate::service::{Command, SecretCommand, StoreUpdate};
     use crate::shell::settings_tests::{Rig, settings_rig};
 
@@ -757,5 +874,38 @@ mod tests {
         };
         assert_eq!(params.scope, "project:p1", "the request's scope is sent");
         assert_eq!(params.name, "OPENAI_API_KEY");
+    }
+
+    #[gpui::test]
+    fn add_dialog_enables_team_segment_and_select_when_teams_exist(cx: &mut TestAppContext) {
+        let (rig, cx) = settings_rig(cx);
+        rig._updates
+            .send(StoreUpdate::Resync {
+                projects: vec![project("p1", "alpha")],
+                workspaces: vec![workspace("w1", "p1", "fix-login", 1)],
+            })
+            .expect("the store listens");
+        rig._updates
+            .send(StoreUpdate::Teams(TeamsRead {
+                number: 1,
+                teams: Ok(vec![team("t2", "Beta"), team("t1", "Alpha")]),
+            }))
+            .expect("the store listens");
+        cx.run_until_parked();
+
+        rig.shell.update(cx, |shell, cx| shell.open_add_secret(cx));
+        assert_eq!(scope_of_dialog(&rig, cx), "project:p1");
+
+        rig.shell
+            .update(cx, |shell, cx| shell.choose_secret_segment(1, cx));
+        assert_eq!(
+            scope_of_dialog(&rig, cx),
+            "team:t1",
+            "Team segment selects the first team sorted by name"
+        );
+
+        rig.shell
+            .update(cx, |shell, cx| shell.choose_secret_team(1, cx));
+        assert_eq!(scope_of_dialog(&rig, cx), "team:t2");
     }
 }

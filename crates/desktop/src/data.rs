@@ -54,6 +54,7 @@ fn workspace(ws: Ws, name: &str, usage_slot: u8) -> WorkspaceRow {
         usage_slot,
         archived: false,
         pinned: false,
+        review: None,
     }
 }
 

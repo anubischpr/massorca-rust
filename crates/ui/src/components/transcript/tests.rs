@@ -514,3 +514,138 @@ fn a_file_change_in_a_fold_opens_to_its_diff(cx: &mut TestAppContext) {
     click(cx, "edit-toggle");
     assert!(cx.debug_bounds("edit-toggle").is_some());
 }
+
+#[gpui::test]
+fn results_checklist_and_question_cards_render_and_emit_actions(cx: &mut TestAppContext) {
+    use crate::components::session_summary_card::{ResultItem, SessionSummary, SummaryAction};
+
+    let summary = Rc::new(SessionSummary {
+        results: vec![
+            ResultItem::Url {
+                url: "https://example.test/app".into(),
+                remote: false,
+            },
+            ResultItem::File {
+                path: "src/lib.rs".into(),
+            },
+        ],
+        ..SessionSummary::default()
+    });
+
+    let rows = vec![
+        TranscriptRow::Results {
+            id: "results".into(),
+            summary,
+        },
+        TranscriptRow::Checklist {
+            id: "cl-1".into(),
+            checklist: ChecklistRow {
+                title: Some("Release".into()),
+                entries: vec![ChecklistEntryRow {
+                    id: "c1".into(),
+                    text: "Verify build".into(),
+                    done: false,
+                    note: Some("Pending".into()),
+                    updated_by: Some("user".into()),
+                    updated_at: None,
+                }],
+                unseen_updates: 1,
+            },
+        },
+        TranscriptRow::Question {
+            id: "q-row-1".into(),
+            question: QuestionRow {
+                request_id: "q-1".into(),
+                question: "Target environment?".into(),
+                options: vec![
+                    QuestionOptionRow {
+                        label: "Staging".into(),
+                        description: Some("Preview".into()),
+                    },
+                    QuestionOptionRow {
+                        label: "Production".into(),
+                        description: None,
+                    },
+                ],
+                multi_select: false,
+                allow_free_text: false,
+                state: QuestionRowState::Pending,
+                answer_summary: None,
+            },
+        },
+        TranscriptRow::Question {
+            id: "q-row-2".into(),
+            question: QuestionRow {
+                request_id: "q-2".into(),
+                question: "Done earlier?".into(),
+                options: Vec::new(),
+                multi_select: false,
+                allow_free_text: false,
+                state: QuestionRowState::Answered,
+                answer_summary: Some("Yes".into()),
+            },
+        },
+    ];
+
+    let (_view, asked, cx) = open(cx, rows, None);
+    assert!(cx.debug_bounds("transcript-results-results").is_some());
+    assert!(cx.debug_bounds("transcript-checklist-cl-1").is_some());
+    assert!(cx.debug_bounds("transcript-question-q-1").is_some());
+    assert!(cx.debug_bounds("transcript-question-q-2").is_some());
+
+    click(cx, "checklist-check-cl-1-c1");
+    click(cx, "button:checklist-remove-cl-1-c1");
+    click(cx, "button:checklist-send-cl-1");
+    let radio_bounds = cx
+        .debug_bounds("question-radio-q-1")
+        .expect("question radio group drawn");
+    cx.simulate_click(
+        gpui::point(
+            radio_bounds.origin.x + px(16.),
+            radio_bounds.origin.y + px(10.),
+        ),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    click(cx, "button:question-submit-q-1");
+    if cx.debug_bounds("button:summary-copy-0").is_some() {
+        click(cx, "button:summary-copy-0");
+    } else if cx.debug_bounds("button:summary-copy:0").is_some() {
+        click(cx, "button:summary-copy:0");
+    } else {
+        panic!("expected summary-copy button debug selector");
+    }
+
+    let recorded = asked.borrow();
+    assert!(recorded.iter().any(|a| matches!(
+        a,
+        TranscriptAction::Checklist {
+            row_id,
+            action: ChecklistAction::Toggle { entry_id, done: true }
+        } if row_id == "cl-1" && entry_id == "c1"
+    )));
+    assert!(recorded.iter().any(|a| matches!(
+        a,
+        TranscriptAction::Checklist {
+            row_id,
+            action: ChecklistAction::RemoveItem { entry_id }
+        } if row_id == "cl-1" && entry_id == "c1"
+    )));
+    assert!(recorded.iter().any(|a| matches!(
+        a,
+        TranscriptAction::Checklist {
+            row_id,
+            action: ChecklistAction::SendUpdates
+        } if row_id == "cl-1"
+    )));
+    assert!(recorded.iter().any(|a| matches!(
+        a,
+        TranscriptAction::Question { request_id, answer }
+            if request_id == "q-1" && !answer.selected.is_empty()
+    )));
+    assert!(recorded.iter().any(|a| matches!(
+        a,
+        TranscriptAction::Summary(SummaryAction::CopyUrl(url))
+            if url == "https://example.test/app"
+    )));
+}
