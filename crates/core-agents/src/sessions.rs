@@ -177,6 +177,9 @@ impl std::fmt::Debug for PromptDelivered {
 /// Receives every prompt of the person once it is written. Called outside the status lock, so it must not block.
 pub type PromptListener = Box<dyn Fn(PromptDelivered) + Send + Sync>;
 
+/// Lists live terminal IDs in a workspace owned outside `AgentsConfig::terminals`.
+pub type WorkspaceTerminalLister = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+
 /// Shortest id prefix a session selector may be.
 pub const MIN_SELECTOR_PREFIX: usize = 8;
 
@@ -398,7 +401,7 @@ struct Inner {
     /// Extension runtime bridge supplying active contributions, settings, and hook execution.
     extension_runtime: OnceLock<Arc<dyn ExtensionRuntime>>,
     /// Extra live workspace terminal lister (e.g. `HostProxy` terminals outside `config.terminals`).
-    extra_workspace_terminals: OnceLock<Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>>,
+    extra_workspace_terminals: OnceLock<WorkspaceTerminalLister>,
     /// Per-live-session metadata needed to dispatch extension lifecycle hooks without holding `status`.
     hook_meta: Mutex<HashMap<String, HookRunMeta>>,
 }
@@ -614,10 +617,7 @@ impl Agents {
 
     /// Registers an additional callback returning live terminal ids for a workspace (for standalone
     /// `terminal-host` proxies whose PTYs are outside `AgentsConfig::terminals`). Only the first call takes effect.
-    pub fn set_extra_workspace_terminals(
-        &self,
-        lister: Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>,
-    ) {
+    pub fn set_extra_workspace_terminals(&self, lister: WorkspaceTerminalLister) {
         let _ = self.inner.extra_workspace_terminals.set(lister);
     }
 
