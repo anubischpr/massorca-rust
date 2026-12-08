@@ -1793,3 +1793,53 @@ fn delegate_auto_and_routing_roundtrip_and_stay_backwards_compatible() {
         with_routing
     );
 }
+
+#[test]
+fn electron_import_api_keys_omit_when_empty_and_decode_unknown_outcomes() {
+    use massorca_protocol::methods::agents::{
+        ApiKeyImportResult, ElectronApiKey, ElectronApiKeyImported, ElectronImportPreview,
+        ElectronImportRun,
+    };
+
+    let legacy_preview: ElectronImportPreview = serde_json::from_value(json!({
+        "profile": "local-default",
+        "source": "orca-data.json",
+        "accounts": [],
+        "not_imported": []
+    }))
+    .expect("legacy preview decodes");
+    assert!(legacy_preview.api_keys.is_empty());
+    let encoded_legacy = serde_json::to_value(&legacy_preview).unwrap();
+    assert!(encoded_legacy.get("api_keys").is_none());
+
+    let preview = ElectronImportPreview {
+        api_keys: vec![ElectronApiKey {
+            name: "OPENAI_API_KEY".to_owned(),
+            scope: "global".to_owned(),
+            source: "settings:openaiApiKey".to_owned(),
+            importable: true,
+            reason: None,
+        }],
+        ..legacy_preview
+    };
+    let run = ElectronImportRun {
+        preview,
+        imported: Vec::new(),
+        api_keys: vec![ElectronApiKeyImported {
+            name: "OPENAI_API_KEY".to_owned(),
+            scope: "global".to_owned(),
+            source: "settings:openaiApiKey".to_owned(),
+            result: ApiKeyImportResult::Imported,
+            reason: None,
+        }],
+    };
+    let encoded_run = serde_json::to_value(&run).unwrap();
+    assert_eq!(encoded_run["api_keys"][0]["result"], json!("imported"));
+    assert_eq!(
+        serde_json::from_value::<ElectronImportRun>(encoded_run).unwrap(),
+        run
+    );
+
+    let future: ApiKeyImportResult = serde_json::from_value(json!("rotated")).unwrap();
+    assert_eq!(future, ApiKeyImportResult::Unknown);
+}
