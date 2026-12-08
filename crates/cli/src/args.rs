@@ -6,6 +6,7 @@ use clap::builder::FalseyValueParser;
 use clap::{ArgAction, Args, Parser, Subcommand};
 
 use crate::agent::AgentCommand;
+use crate::browser::BrowserCommand;
 use crate::extension::ExtensionCommand;
 use crate::history::{HistoryImportArgs, HistoryListArgs, HistoryShowArgs};
 use crate::marketplace::MarketplaceCommand;
@@ -168,6 +169,11 @@ pub enum Commands {
     File {
         #[command(subcommand)]
         command: crate::file::FileCommand,
+    },
+    /// Opens, lists, switches and closes per-workspace browser tabs and worktree preview URLs.
+    Browser {
+        #[command(subcommand)]
+        command: BrowserCommand,
     },
     /// Stores secrets for agents and lists them by name. Values are never printed.
     Secret {
