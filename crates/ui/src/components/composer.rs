@@ -8,6 +8,7 @@ pub mod policy;
 
 mod chrome;
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,14 +29,15 @@ use crate::key_table::{self, KeyGroup};
 use crate::tokens::{SIZE_COMPOSER_MAX_HEIGHT, SIZE_COMPOSER_MIN_HEIGHT};
 
 use self::policy::{
-    EnterAction, EscapeAction, PrimaryAction, SentHistory, Situation, enter_action, escape_action,
-    primary_action,
+    EnterAction, EscapeAction, PrimaryAction, SentHistory, Situation, compose_prompt_with_mentions,
+    enter_action, escape_action, mention_query_at, primary_action,
 };
+pub use self::policy::{MentionChip, MentionItem, MentionKind};
 
 actions!(composer, [OpenModelPicker]);
 
 pub(crate) const KEY_CONTEXT: &str = "Composer";
-const PLACEHOLDER: &str = "Ask anything, @ to mention files, / for commands";
+const PLACEHOLDER: &str = "Ask anything, @ to mention agents, files, or sessions, / for commands";
 const HINT_DURATION: Duration = Duration::from_secs(3);
 
 /// Builds the control shown after the access chip in the bottom row, on each render.
@@ -98,6 +100,12 @@ pub enum ComposerEvent {
     ListingOpened(AgentKind),
     /// Files dropped on the composer.
     DroppedFiles(Vec<PathBuf>),
+    /// Active `@` mention query changed (`Some(query)` while open, `None` when closed).
+    MentionQuery(Option<String>),
+    /// A typed mention chip (agent, file, or session) was inserted from the `@` menu.
+    MentionInserted(MentionChip),
+    /// A typed mention chip was removed from the composer.
+    MentionRemoved(u64),
 }
 
 /// The session composer. The owner keeps the session state and tells the composer about it
@@ -156,6 +164,14 @@ pub struct Composer {
     access_menu: Option<(Entity<MenuView>, Subscription)>,
     attach_trigger: TriggerBounds,
     attach_menu: Option<(Entity<MenuView>, Subscription)>,
+    mention_trigger: TriggerBounds,
+    mention_chips: Vec<MentionChip>,
+    next_mention_id: u64,
+    mention_suggestions: Vec<MentionItem>,
+    mention_active: usize,
+    mention_query: Option<(Range<usize>, String)>,
+    mention_dismissed: Option<(Range<usize>, String)>,
+    mention_loading: bool,
     _subscriptions: Vec<Subscription>,
     /// The picker's events, kept apart because the owner can rebuild the picker.
     _picker_events: Vec<Subscription>,
@@ -224,6 +240,14 @@ impl Composer {
             access_menu: None,
             attach_trigger: TriggerBounds::default(),
             attach_menu: None,
+            mention_trigger: TriggerBounds::default(),
+            mention_chips: Vec::new(),
+            next_mention_id: 1,
+            mention_suggestions: Vec::new(),
+            mention_active: 0,
+            mention_query: None,
+            mention_dismissed: None,
+            mention_loading: false,
             _subscriptions: vec![text_events],
             _picker_events: picker_events,
         }
@@ -276,9 +300,60 @@ impl Composer {
     }
 
     /// Replaces the draft, for example when the user returns to a session.
+    /// Clearing the draft (`""`) also clears inserted mention chips and closes the `@` menu.
     pub fn set_draft(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            self.mention_chips.clear();
+        }
+        self.close_mention_menu(false, cx);
         self.text
             .update(cx, |area, cx| area.set_text_in_place(text, cx));
+    }
+
+    /// Replaces the `@` mention suggestions offered while the mention menu is open.
+    pub fn set_mention_suggestions(&mut self, items: Vec<MentionItem>, cx: &mut Context<Self>) {
+        self.mention_suggestions = items;
+        if self.mention_active >= self.mention_suggestions.len() {
+            self.mention_active = 0;
+        }
+        self.sync_menu_key_intercept(cx);
+        cx.notify();
+    }
+
+    /// Marks whether mention suggestions are still loading from the service.
+    pub fn set_mention_loading(&mut self, loading: bool, cx: &mut Context<Self>) {
+        if self.mention_loading != loading {
+            self.mention_loading = loading;
+            cx.notify();
+        }
+    }
+
+    /// The typed mention chips currently attached to the composer.
+    pub fn mention_chips(&self) -> &[MentionChip] {
+        &self.mention_chips
+    }
+
+    /// Whether the `@` mention menu is open.
+    pub fn mention_menu_open(&self) -> bool {
+        self.mention_query.is_some() && self.disabled_reason.is_none()
+    }
+
+    /// Removes a typed mention chip by id.
+    pub fn remove_mention_chip(&mut self, id: u64, cx: &mut Context<Self>) {
+        let before = self.mention_chips.len();
+        self.mention_chips.retain(|chip| chip.id != id);
+        if self.mention_chips.len() != before {
+            cx.emit(ComposerEvent::MentionRemoved(id));
+            cx.notify();
+        }
+    }
+
+    /// Clears all typed mention chips from the composer.
+    pub fn clear_mention_chips(&mut self, cx: &mut Context<Self>) {
+        if !self.mention_chips.is_empty() {
+            self.mention_chips.clear();
+            cx.notify();
+        }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -447,7 +522,9 @@ impl Composer {
             disabled: self.disabled_reason.is_some()
                 || self.send_unavailable.is_some()
                 || self.no_agents_installed(cx),
-            text_empty: area.text().is_empty() && !self.sends_empty,
+            text_empty: area.text().is_empty()
+                && self.mention_chips.is_empty()
+                && !self.sends_empty,
             composing: area.is_composing(),
             queueing: self.queueing_offered,
         }
@@ -462,12 +539,32 @@ impl Composer {
         match event {
             TextAreaEvent::Changed => {
                 self.clear_hint();
+                self.sync_mention_query(cx);
                 cx.emit(ComposerEvent::DraftChanged);
                 cx.notify();
             }
-            TextAreaEvent::Key(TextAreaKey::Enter) => self.enter(false, cx),
+            TextAreaEvent::Key(TextAreaKey::Enter) => {
+                if self.mention_menu_open() && !self.mention_suggestions.is_empty() {
+                    self.pick_mention(self.mention_active, cx);
+                } else {
+                    self.enter(false, cx);
+                }
+            }
             TextAreaEvent::Key(TextAreaKey::ModifiedEnter) => self.enter(true, cx),
-            TextAreaEvent::Key(TextAreaKey::Escape) => self.escape(cx),
+            TextAreaEvent::Key(TextAreaKey::Escape) => {
+                if self.mention_menu_open() {
+                    self.dismiss_mention_menu(cx);
+                } else {
+                    self.escape(cx);
+                }
+            }
+            TextAreaEvent::Key(TextAreaKey::Up) => self.step_mention(-1, cx),
+            TextAreaEvent::Key(TextAreaKey::Down) => self.step_mention(1, cx),
+            TextAreaEvent::Key(TextAreaKey::Tab) => {
+                if self.mention_menu_open() && !self.mention_suggestions.is_empty() {
+                    self.pick_mention(self.mention_active, cx);
+                }
+            }
             TextAreaEvent::HistoryPrevious => {
                 if let Some(text) = self.history.older() {
                     self.set_draft(&text, cx);
@@ -479,6 +576,100 @@ impl Composer {
                 }
             }
         }
+    }
+
+    fn sync_menu_key_intercept(&mut self, cx: &mut Context<Self>) {
+        let intercept = self.mention_menu_open() && !self.mention_suggestions.is_empty();
+        self.text
+            .update(cx, |area, _| area.set_intercept_menu_keys(intercept));
+    }
+
+    fn step_mention(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.mention_menu_open() || self.mention_suggestions.is_empty() {
+            return;
+        }
+        let len = self.mention_suggestions.len() as isize;
+        self.mention_active = (self.mention_active as isize + delta).rem_euclid(len) as usize;
+        cx.notify();
+    }
+
+    fn sync_mention_query(&mut self, cx: &mut Context<Self>) {
+        let next = {
+            let area = self.text.read(cx);
+            mention_query_at(area.text(), area.cursor())
+                .map(|(range, query)| (range, query.to_owned()))
+        };
+        if next.as_ref() == self.mention_dismissed.as_ref() && next.is_some() {
+            return;
+        }
+        self.mention_dismissed = None;
+        let query_changed =
+            self.mention_query.as_ref().map(|(_, q)| q) != next.as_ref().map(|(_, q)| q);
+        self.mention_query = next.clone();
+        if self.mention_query.is_none() {
+            self.mention_suggestions.clear();
+            self.mention_active = 0;
+            self.mention_loading = false;
+        }
+        self.sync_menu_key_intercept(cx);
+        if query_changed {
+            self.mention_active = 0;
+            cx.emit(ComposerEvent::MentionQuery(next.map(|(_, q)| q)));
+        }
+    }
+
+    pub(super) fn dismiss_mention_menu(&mut self, cx: &mut Context<Self>) {
+        self.mention_dismissed = self.mention_query.clone();
+        self.close_mention_menu(true, cx);
+    }
+
+    fn close_mention_menu(&mut self, emit_close: bool, cx: &mut Context<Self>) {
+        let was_open = self.mention_query.take().is_some();
+        self.mention_suggestions.clear();
+        self.mention_active = 0;
+        self.mention_loading = false;
+        self.sync_menu_key_intercept(cx);
+        if emit_close && was_open {
+            cx.emit(ComposerEvent::MentionQuery(None));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn pick_mention(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(item) = self.mention_suggestions.get(index).cloned() else {
+            return;
+        };
+        if let Some((range, _)) = self.mention_query.take() {
+            self.text.update(cx, |area, cx| {
+                area.replace_range_in_place(range, "", cx);
+            });
+        }
+        self.mention_dismissed = None;
+        self.mention_suggestions.clear();
+        self.mention_active = 0;
+        self.mention_loading = false;
+        self.sync_menu_key_intercept(cx);
+        cx.emit(ComposerEvent::MentionQuery(None));
+
+        let key = item.id.clone();
+        if !self
+            .mention_chips
+            .iter()
+            .any(|existing| existing.kind == item.kind && existing.key == key)
+        {
+            let id = self.next_mention_id;
+            self.next_mention_id += 1;
+            let chip = MentionChip {
+                id,
+                kind: item.kind,
+                key,
+                label: item.label,
+                insert: item.insert,
+            };
+            self.mention_chips.push(chip.clone());
+            cx.emit(ComposerEvent::MentionInserted(chip));
+        }
+        cx.notify();
     }
 
     fn enter(&mut self, modified: bool, cx: &mut Context<Self>) {
@@ -493,10 +684,11 @@ impl Composer {
 
     /// Sends or queues the draft, clears it and remembers it for Up.
     fn submit(&mut self, queue: bool, cx: &mut Context<Self>) {
-        let text = self.draft(cx);
-        if text.trim().is_empty() && !self.sends_empty {
+        let raw_text = self.draft(cx);
+        if raw_text.trim().is_empty() && self.mention_chips.is_empty() && !self.sends_empty {
             return;
         }
+        let text = compose_prompt_with_mentions(&raw_text, &self.mention_chips);
         self.history.push(&text);
         self.error = None;
         self.clear_hint();
@@ -1442,5 +1634,113 @@ mod tests {
             composer.read_with(cx, |composer, cx| composer.picker().read(cx).is_open()),
             "updating the choice while open must keep the picker open"
         );
+    }
+
+    fn sample_mentions() -> Vec<MentionItem> {
+        vec![
+            MentionItem {
+                id: "claude".into(),
+                kind: MentionKind::Agent,
+                label: "Claude".into(),
+                detail: Some("Ready".into()),
+                insert: "@agent:claude".into(),
+            },
+            MentionItem {
+                id: "src/main.rs".into(),
+                kind: MentionKind::File,
+                label: "src/main.rs".into(),
+                detail: Some("Workspace file".into()),
+                insert: "@file:src/main.rs".into(),
+            },
+            MentionItem {
+                id: "s-1".into(),
+                kind: MentionKind::Session,
+                label: "Fix auth".into(),
+                detail: Some("Session · Claude".into()),
+                insert: "@session:s-1".into(),
+            },
+        ]
+    }
+
+    #[gpui::test]
+    fn typing_at_opens_mention_menu_inserts_typed_chips_and_prefixes_sent_prompt(
+        cx: &mut TestAppContext,
+    ) {
+        let (composer, cx) = composer_in(cx);
+        let events = record(&composer, cx);
+        focus_and_draw(&composer, cx);
+
+        cx.simulate_input("review @");
+        cx.run_until_parked();
+        assert!(composer.read_with(cx, |composer, _| composer.mention_menu_open()));
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|event| *event == ComposerEvent::MentionQuery(Some(String::new())))
+        );
+
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_suggestions(sample_mentions(), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("composer-mention-menu").is_some());
+
+        // Move down to File (`src/main.rs`) and pick with Enter.
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        assert!(!composer.read_with(cx, |composer, _| composer.mention_menu_open()));
+        assert_eq!(draft_of(&composer, cx), "review ");
+        let chips = composer.read_with(cx, |composer, _| composer.mention_chips().to_vec());
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].kind, MentionKind::File);
+        assert_eq!(chips[0].label, "src/main.rs");
+        assert!(cx.debug_bounds("composer-mention-chip-1").is_some());
+
+        // Insert a Session chip via click as well.
+        cx.simulate_input("@fix");
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_suggestions(vec![sample_mentions()[2].clone()], cx);
+        });
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("composer-mention-row-0")
+            .expect("session row drawn")
+            .center();
+        cx.simulate_click(row, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            composer.read_with(cx, |composer, _| composer.mention_chips().len()),
+            2
+        );
+
+        // Sending combines typed chips and draft text.
+        cx.simulate_keystrokes("enter");
+        assert!(events.borrow().iter().any(|event| {
+            *event == ComposerEvent::Send("@file:src/main.rs @session:s-1 review".to_owned())
+        }));
+
+        // Clearing the draft removes chips.
+        composer.update(cx, |composer, cx| composer.set_draft("", cx));
+        assert!(composer.read_with(cx, |composer, _| composer.mention_chips().is_empty()));
+    }
+
+    #[gpui::test]
+    fn escape_dismisses_open_mention_menu_without_clearing_text(cx: &mut TestAppContext) {
+        let (composer, cx) = composer_in(cx);
+        focus_and_draw(&composer, cx);
+
+        cx.simulate_input("ask @cl");
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_suggestions(sample_mentions(), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("composer-mention-menu").is_some());
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!composer.read_with(cx, |composer, _| composer.mention_menu_open()));
+        assert!(cx.debug_bounds("composer-mention-menu").is_none());
+        assert_eq!(draft_of(&composer, cx), "ask @cl");
     }
 }
