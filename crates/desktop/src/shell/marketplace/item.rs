@@ -522,6 +522,9 @@ fn information_section(frame: &MarketplaceFrame, item: &MarketplaceItem, cx: &Ap
     for (label, url) in information_links(item) {
         rows = rows.child(link_row(label, url, cx));
     }
+    if let Some(url) = install_docs_url(item) {
+        rows = rows.child(link_row("Install docs", url, cx));
+    }
     let body = div()
         .flex()
         .flex_col()
@@ -581,6 +584,45 @@ fn contributions_row(groups: &[ContributionGroup], cx: &App) -> AnyElement {
                 .child(details),
         )
         .into_any_element()
+}
+
+/// Official install documentation URL for an agent item (AG-02): uses the adapter's declared
+/// `cli.source` when present, falling back to built-in agent docs.
+fn install_docs_url(item: &MarketplaceItem) -> Option<String> {
+    if let Some(extension) = item.extension.as_deref() {
+        let preferred = item.agent_kind.as_deref();
+        let adapter = extension
+            .agents
+            .iter()
+            .find(|agent| preferred.is_some_and(|kind| agent.id == kind))
+            .or_else(|| extension.agents.first());
+        if let Some(source) = adapter
+            .and_then(|agent| agent.cli.as_ref())
+            .map(|cli| cli.source.trim())
+            .filter(|source| !source.is_empty())
+        {
+            return Some(source.to_owned());
+        }
+    }
+    let kind = item.agent_kind.as_deref().or_else(|| {
+        item.extension
+            .as_deref()
+            .and_then(|ext| ext.agents.first())
+            .map(|agent| agent.id.as_str())
+    })?;
+    builtin_install_docs(kind).map(str::to_owned)
+}
+
+fn builtin_install_docs(agent_id: &str) -> Option<&'static str> {
+    match agent_id {
+        "claude" => Some("https://code.claude.com/docs/en/setup"),
+        "codex" => Some("https://github.com/openai/codex"),
+        "antigravity" => Some("https://antigravity.google/docs/getting-started?tab=cli"),
+        "gentle-shell" => Some(
+            "https://github.com/Gentleman-Programming/gentle-shell/blob/main/docs/readme-reference.md",
+        ),
+        _ => None,
+    }
 }
 
 /// One Information row whose value is a link: pressing it opens the page in the browser.
