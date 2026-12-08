@@ -14,7 +14,7 @@ use massorca_protocol::methods::agents::{
     AgentKind, AgentLaunchParams, AgentLaunchReceipt, AgentListParams, AgentModels,
     AgentModelsParams, AgentPromptParams, AgentResumeParams, AgentSession, AgentSessionList,
     AgentSetModeParams, AgentSetOptionsParams, AgentStartParams, AgentWatchEvent, AgentWatchParams,
-    KindEffort, KindModel, LaunchDeliveryStatus, LaunchMode, LaunchPlacementKind,
+    BringBackPolicy, KindEffort, KindModel, LaunchDeliveryStatus, LaunchMode, LaunchPlacementKind,
     LaunchWorkspaceCreate, ModelSource, PromptAttachment,
 };
 use massorca_protocol::methods::agents::{AgentQueueEditParams, AgentQueueParams};
@@ -224,6 +224,24 @@ pub enum AgentCommand {
     Title(AgentTitleArgs),
 }
 
+/// Automatic bring-back policy when a delegated child finishes (`ask`, `auto`, or `full`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliBringBackPolicy {
+    Ask,
+    Auto,
+    Full,
+}
+
+impl From<CliBringBackPolicy> for BringBackPolicy {
+    fn from(value: CliBringBackPolicy) -> Self {
+        match value {
+            CliBringBackPolicy::Ask => Self::Ask,
+            CliBringBackPolicy::Auto => Self::Auto,
+            CliBringBackPolicy::Full => Self::Full,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct AgentDelegateArgs {
     /// The parent session. Inside an agent run it defaults to that run's session.
@@ -265,6 +283,9 @@ pub struct AgentDelegateArgs {
     /// Pick the child's agent kind automatically by cached `usage/1` quota headroom. Cannot be combined with --kind.
     #[arg(long, conflicts_with = "kind")]
     pub auto: bool,
+    /// Automatic bring-back policy when the child finishes: `ask` (default), `auto`, or `full`.
+    #[arg(long, value_enum, value_name = "POLICY")]
+    pub bring_back_policy: Option<CliBringBackPolicy>,
 }
 
 #[derive(Debug, Args)]
@@ -277,6 +298,9 @@ pub struct AgentBringBackArgs {
     /// Do not send the parent's run a prompt about the child.
     #[arg(long)]
     pub no_prompt: bool,
+    /// Run a dry-run conflict pre-check only without merging, dirtying the worktree, or marking brought back.
+    #[arg(long, alias = "check")]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -397,6 +421,9 @@ pub struct AgentStartArgs {
     /// Do not write folder trust into the vendor's own home when starting without a MassOrca account.
     #[arg(long = "no-trust-vendor-home")]
     pub no_trust_vendor_home: bool,
+    /// Default automatic bring-back policy (`ask`, `auto`, or `full`) for children delegated from this session.
+    #[arg(long, value_enum, value_name = "POLICY")]
+    pub bring_back_policy: Option<CliBringBackPolicy>,
     /// Arguments passed to the agent after its own, given after `--`.
     #[arg(last = true, value_name = "ARGS")]
     pub args: Vec<String>,
@@ -493,6 +520,9 @@ pub struct AgentLaunchArgs {
     /// Do not write folder trust into the vendor's own home when starting without a MassOrca account.
     #[arg(long = "no-trust-vendor-home")]
     pub no_trust_vendor_home: bool,
+    /// Default automatic bring-back policy (`ask`, `auto`, or `full`) for children delegated from this session.
+    #[arg(long, value_enum, value_name = "POLICY")]
+    pub bring_back_policy: Option<CliBringBackPolicy>,
     /// Arguments passed to the agent after its own, given after `--`.
     #[arg(last = true, value_name = "ARGS")]
     pub args: Vec<String>,
@@ -943,23 +973,24 @@ pub async fn execute(
                         exit::USAGE,
                     )
                 })?;
+            let params = AgentDelegateParams {
+                token: inside.as_ref().map(|(_, token)| token.clone()),
+                parent,
+                prompt: args.prompt,
+                kind: args.kind,
+                name: args.name,
+                title: args.title,
+                read_only: args.read_only,
+                same_workspace: args.same_workspace,
+                request_id: None,
+                permission_mode: args.mode,
+                model: args.model,
+                effort: args.effort,
+                fast: args.fast.then_some(true),
+                auto: args.auto,
+            };
             let delegated = client
-                .agent_delegate(&AgentDelegateParams {
-                    token: inside.as_ref().map(|(_, token)| token.clone()),
-                    parent,
-                    prompt: args.prompt,
-                    kind: args.kind,
-                    name: args.name,
-                    title: args.title,
-                    read_only: args.read_only,
-                    same_workspace: args.same_workspace,
-                    request_id: None,
-                    permission_mode: args.mode,
-                    model: args.model,
-                    effort: args.effort,
-                    fast: args.fast.then_some(true),
-                    auto: args.auto,
-                })
+                .agent_delegate_with_policy(&params, args.bring_back_policy.map(Into::into))
                 .await?;
             let mut lines = agent_text::session_details(&delegated.session);
             if let Some(routing) = &delegated.routing {
@@ -980,13 +1011,14 @@ pub async fn execute(
         AgentCommand::BringBack(args) => {
             // Inside a run the run's own token always goes with the call; the service accepts only the parent's (0055).
             let token = run_identity().map(|(_, token)| token);
+            let params = AgentBringBackParams {
+                child: args.child,
+                merge: !args.no_merge,
+                prompt: !args.no_prompt,
+                token,
+            };
             let brought = client
-                .agent_bring_back(&AgentBringBackParams {
-                    child: args.child,
-                    merge: !args.no_merge,
-                    prompt: !args.no_prompt,
-                    token,
-                })
+                .agent_bring_back_dry_run(&params, args.dry_run)
                 .await?;
             output.success(&brought, &agent_text::bring_back_lines(&brought));
         }
@@ -1233,6 +1265,7 @@ fn launch_params(args: AgentLaunchArgs, paths: PathRules) -> Result<AgentLaunchP
         fast: args.fast.then_some(true),
         account: args.account,
         trust_vendor_home: args.no_trust_vendor_home.then_some(false),
+        bring_back_policy: args.bring_back_policy.map(Into::into),
     })
 }
 

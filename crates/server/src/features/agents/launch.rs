@@ -5,7 +5,7 @@
 use massorca_core_agents::{AgentError, SecretGrant, launch as core_launch};
 use massorca_core_store::TASK_WORKTREE_REQUEST_PREFIX;
 use massorca_protocol::methods::agents::{
-    self, AgentLaunchParams, AgentLaunchReceipt, AgentSession, AgentStartParams,
+    self, AgentLaunchParams, AgentLaunchReceipt, AgentSession, AgentStartParams, BringBackPolicy,
     LaunchDeliveryReceipt, LaunchDeliveryStatus, LaunchMode, LaunchModeReceipt, LaunchPlacement,
     LaunchPlacementKind, LaunchWorkspaceCreate, PackageState,
 };
@@ -48,8 +48,15 @@ pub(super) async fn launch(
     let (start_params, prompt_len) = build_start_params(&params, placement.workspace_id());
     let (model_for_rename, prompt_for_rename) = (params.model.clone(), params.prompt.clone());
 
-    let (session, mode_receipt) =
-        start_with_mode(&ctx, params.mode, params.fallback, start_params, grant).await?;
+    let (session, mode_receipt) = start_with_mode(
+        &ctx,
+        params.mode,
+        params.fallback,
+        params.bring_back_policy,
+        start_params,
+        grant,
+    )
+    .await?;
     first_prompt_rename::note_started(
         &ctx.state,
         &session,
@@ -87,6 +94,12 @@ async fn validate_params(ctx: &RequestCtx, params: &AgentLaunchParams) -> Result
         return Err(ErrorBody::new(
             codes::REQUEST_INVALID_PARAMS,
             "unknown launch mode",
+        ));
+    }
+    if params.bring_back_policy == Some(BringBackPolicy::Unknown) {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "unknown bring_back_policy",
         ));
     }
     if let Some(prompt) = &params.prompt {
@@ -426,12 +439,16 @@ async fn start_with_mode(
     ctx: &RequestCtx,
     preferred: LaunchMode,
     allow_fallback: bool,
+    bring_back_policy: Option<BringBackPolicy>,
     mut start_params: AgentStartParams,
     grant: SecretGrant,
 ) -> Result<(AgentSession, LaunchModeReceipt), ErrorBody> {
     match preferred {
         LaunchMode::Terminal => {
-            let session = on_agents(ctx, move |agents| agents.start(start_params, grant)).await?;
+            let session = on_agents(ctx, move |agents| {
+                agents.start_with_policy(start_params, bring_back_policy, grant)
+            })
+            .await?;
             let actual = session.run;
             let receipt = LaunchModeReceipt {
                 actual,
@@ -459,8 +476,10 @@ async fn start_with_mode(
                         "cols, rows and args do not apply to a chat session",
                     ));
                 }
-                let session =
-                    on_agents(ctx, move |agents| agents.start(start_params, grant)).await?;
+                let session = on_agents(ctx, move |agents| {
+                    agents.start_with_policy(start_params, bring_back_policy, grant)
+                })
+                .await?;
                 let actual = session.run;
                 let receipt = LaunchModeReceipt {
                     actual,
@@ -474,7 +493,9 @@ async fn start_with_mode(
 
             let chat_attempt = on_agents(ctx, {
                 let params = start_params.clone();
-                move |agents| agents.start_chat_session(params, grant)
+                move |agents| {
+                    agents.start_chat_session_with_policy(params, bring_back_policy, grant)
+                }
             })
             .await;
 
@@ -502,8 +523,10 @@ async fn start_with_mode(
                 Err(error) if error.code == codes::AGENT_CHAT_UNSUPPORTED && can_fallback => {
                     start_params.args = Vec::new();
                     let kind = start_params.kind.clone();
-                    let session =
-                        on_agents(ctx, move |agents| agents.start(start_params, grant)).await?;
+                    let session = on_agents(ctx, move |agents| {
+                        agents.start_with_policy(start_params, bring_back_policy, grant)
+                    })
+                    .await?;
                     let actual = session.run;
                     let receipt = LaunchModeReceipt {
                         actual,

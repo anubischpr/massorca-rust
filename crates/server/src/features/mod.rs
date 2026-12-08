@@ -53,6 +53,7 @@ mod workspace_startup_agent;
 mod workspaces;
 
 pub(crate) use agent_restart::resume_after_restart;
+pub(crate) use agents::follow_bring_back;
 pub(crate) use automations::follow_automations;
 pub(crate) use config::{default_workspace_root, stored_terminal_theme};
 pub(crate) use hosted_review::follow_review_refresh;

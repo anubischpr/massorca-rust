@@ -45,7 +45,8 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "model": { "type": "string" },
                     "effort": { "type": "string" },
                     "account": { "type": "string" },
-                    "trust_vendor_home": { "type": "boolean" }
+                    "trust_vendor_home": { "type": "boolean" },
+                    "bring_back_policy": { "type": "string", "enum": ["ask", "auto", "full"] }
                 }
             }),
         ),
@@ -89,7 +90,8 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "effort": { "type": "string" },
                     "fast": { "type": "boolean" },
                     "account": { "type": "string" },
-                    "trust_vendor_home": { "type": "boolean" }
+                    "trust_vendor_home": { "type": "boolean" },
+                    "bring_back_policy": { "type": "string", "enum": ["ask", "auto", "full"] }
                 }
             }),
         ),
@@ -360,7 +362,8 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                     "read_only": { "type": "boolean" },
                     "auto": { "type": "boolean" },
                     "request_id": { "type": "string" },
-                    "permission_mode": { "type": "string" }
+                    "permission_mode": { "type": "string" },
+                    "bring_back_policy": { "type": "string", "enum": ["ask", "auto", "full"] }
                 }
             }),
         ),
@@ -380,7 +383,8 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
                 "properties": {
                     "child": { "type": "string" },
                     "merge": { "type": "boolean" },
-                    "prompt": { "type": "boolean" }
+                    "prompt": { "type": "boolean" },
+                    "dry_run": { "type": "boolean" }
                 }
             }),
         ),
