@@ -14,6 +14,7 @@ use super::session_view::{self, SessionFrame};
 use super::settings::{self, SettingsFrame};
 use super::setup;
 use super::start_page::{self, StartFrame};
+use super::tasks::{self, TasksFrame};
 use super::teams;
 use super::work_panel::{self, WorkFrame};
 use super::zones::{ZoneFocus, region_focus_ring};
@@ -57,6 +58,8 @@ pub(super) struct PageFrames<'a> {
     pub automations: Option<AutomationsFrame>,
     /// The Calendar page's frame, while the Canvas shows that page (decision 0124).
     pub calendar: Option<CalendarFrame>,
+    /// The Tasks page's frame, while the Canvas shows that page (SCM-22, STAT-15).
+    pub tasks: Option<TasksFrame>,
     /// The Pairing page's state and fields (D-PR-01).
     pub pairing: PairingFrame,
     /// The open session's view, while the Canvas shows a session.
@@ -253,6 +256,10 @@ fn conversation(
             None => {
                 placeholder("Calendar", "This page is not built yet.", theme).into_any_element()
             }
+        },
+        Canvas::Page(Page::Tasks) => match pages.tasks {
+            Some(frame) => tasks::page(&frame, cx),
+            None => placeholder("Tasks", "This page is not built yet.", theme).into_any_element(),
         },
         Canvas::Page(page) => {
             placeholder(page.title(), "This page is not built yet.", theme).into_any_element()

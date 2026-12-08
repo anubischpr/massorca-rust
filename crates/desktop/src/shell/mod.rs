@@ -57,6 +57,7 @@ mod source_control_sync;
 mod start_page;
 mod start_placement;
 mod status_bar;
+mod tasks;
 mod teams;
 mod title_bar;
 mod tooltip;
@@ -194,6 +195,8 @@ mod source_control_tests;
 mod start_page_tests;
 #[cfg(test)]
 mod status_bar_tests;
+#[cfg(test)]
+mod tasks_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -402,6 +405,8 @@ pub struct Shell {
     calendar: crate::model::calendar::CalendarState,
     /// Whether the Calendar was on screen at the last render, so opening it reads the week again.
     calendar_on_screen: bool,
+    /// The Tasks page's composer switches, selects, open tasks table, and review state.
+    tasks: tasks::TasksPageState,
     /// The Marketplace's host picker, and the subscription that picks the host chosen in it.
     marketplace_host_select: Entity<SelectView>,
     _marketplace_host_changes: Subscription,
@@ -850,6 +855,7 @@ impl Shell {
                 calendar
             },
             calendar_on_screen: false,
+            tasks: tasks::TasksPageState::new(cx),
             marketplace_host_select,
             _marketplace_host_changes: marketplace_host_changes,
             marketplace_skills_request: 0,
@@ -1061,6 +1067,7 @@ impl Render for Shell {
         self.ensure_package_settings(cx);
         self.sync_package_settings(window, cx);
         self.ensure_calendar_loaded(cx);
+        self.ensure_tasks_loaded(cx);
         self.focus_started_terminal(window, cx);
         self.focus_started_chat(window, cx);
         self.focus_session_rename(window, cx);
@@ -1128,6 +1135,8 @@ impl Render for Shell {
         .then(|| self.home_frame(cx))
         .flatten();
         self.sync_chat_watch(cx);
+        let tasks = (self.model.canvas() == Canvas::Page(Page::Tasks))
+            .then(|| self.tasks_frame(&shell, cx));
         let session = self.session_frame(cx);
         let remote_session = self.remote_session_frame(cx);
         let room = self.room_frame(window, cx);
@@ -1223,6 +1232,7 @@ impl Render for Shell {
                     .then(|| self.automations_frame(&shell)),
                 calendar: (self.model.canvas() == Canvas::Page(Page::Calendar))
                     .then(|| self.calendar_frame(&shell)),
+                tasks,
                 start,
                 home,
                 setup_rows,

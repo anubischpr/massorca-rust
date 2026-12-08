@@ -1038,7 +1038,7 @@ impl Shell {
 
     /// Sends the person's answer to a permission request of a chat session, with the `seq` of the item they saw, so an
     /// answer to a request the CLI sent again since is refused (decision 0101, D6). The item changes through the stream.
-    fn answer_transcript(
+    pub(super) fn answer_transcript(
         &mut self,
         session: &str,
         action: TranscriptAction,
