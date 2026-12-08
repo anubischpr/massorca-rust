@@ -141,6 +141,8 @@ mod display_settings_tests;
 #[cfg(test)]
 mod git_install_tests;
 #[cfg(test)]
+mod history_browser_tests;
+#[cfg(test)]
 mod history_import_tests;
 #[cfg(test)]
 mod home_start_tests;

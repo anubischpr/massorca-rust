@@ -666,6 +666,21 @@ fn import_history_button(frame: &StartFrame) -> impl IntoElement {
         .child(button)
 }
 
+fn browse_history_button(frame: &StartFrame) -> impl IntoElement {
+    let shell = frame.shell.clone();
+    let button = Button::new("start-session-history", "Past sessions")
+        .variant(ButtonVariant::Secondary)
+        .leading_icon(IconName::History)
+        .on_click(move |_, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                shell.open_history_browser(cx);
+            });
+        });
+    div()
+        .debug_selector(|| "start-session-history".to_owned())
+        .child(button)
+}
+
 /// The actions the page will have. Removing the workspace uses the existing flow; the rest wait
 /// for the layer they need.
 fn actions(frame: &StartFrame) -> AnyElement {
@@ -678,6 +693,7 @@ fn actions(frame: &StartFrame) -> AnyElement {
         .gap(px(SPACE_2))
         .child(open_terminal_button(frame))
         .child(import_history_button(frame))
+        .child(browse_history_button(frame))
         .child({
             let shell = shell.clone();
             Button::new("start-source-control", "Source control")
