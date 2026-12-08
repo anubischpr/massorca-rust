@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use massorca_host_stats::{MemorySample, Metric, ProcessMemory};
@@ -19,6 +20,7 @@ use crate::manager::{
 };
 use crate::pty::PtySize;
 use crate::queries::TerminalTheme;
+use crate::readiness::{ReadinessState, ReadySignal, ReadyWait, StartupBarrier, StartupSpec};
 use crate::terminal_path::PathSource;
 
 pub const METHOD_CREATE: &str = "create";
@@ -31,6 +33,8 @@ pub const METHOD_RESIZE: &str = "resize";
 pub const METHOD_KILL: &str = "kill";
 pub const METHOD_CLOSE: &str = "close";
 pub const METHOD_WAIT_EXIT: &str = "wait_exit";
+pub const METHOD_READINESS: &str = "readiness";
+pub const METHOD_WAIT_READY: &str = "wait_ready";
 pub const METHOD_THEME: &str = "theme";
 pub const METHOD_SET_THEME: &str = "set_theme";
 pub const METHOD_PIN: &str = "pin";
@@ -73,6 +77,76 @@ pub struct WireCreateSpec {
     pub request_id: Option<String>,
     #[serde(default)]
     pub holds_secrets: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_command: Option<WireStartupSpec>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WireStartupSpec {
+    pub data: String,
+    #[serde(default)]
+    pub barrier: WireStartupBarrier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+impl fmt::Debug for WireStartupSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireStartupSpec")
+            .field("data_b64_len", &self.data.len())
+            .field("barrier", &self.barrier)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireStartupBarrier {
+    #[default]
+    Auto,
+    WaitForSignal,
+    Immediate,
+}
+
+impl From<StartupBarrier> for WireStartupBarrier {
+    fn from(v: StartupBarrier) -> Self {
+        match v {
+            StartupBarrier::Auto => Self::Auto,
+            StartupBarrier::WaitForSignal => Self::WaitForSignal,
+            StartupBarrier::Immediate => Self::Immediate,
+        }
+    }
+}
+
+impl From<WireStartupBarrier> for StartupBarrier {
+    fn from(v: WireStartupBarrier) -> Self {
+        match v {
+            WireStartupBarrier::Auto => Self::Auto,
+            WireStartupBarrier::WaitForSignal => Self::WaitForSignal,
+            WireStartupBarrier::Immediate => Self::Immediate,
+        }
+    }
+}
+
+impl WireStartupSpec {
+    pub fn from_domain(cmd: &StartupSpec) -> Self {
+        Self {
+            data: encode_bytes(&cmd.bytes),
+            barrier: cmd.barrier.into(),
+            timeout_ms: cmd
+                .timeout
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        }
+    }
+
+    pub fn try_into_domain(&self) -> Result<StartupSpec, ErrorBody> {
+        Ok(StartupSpec {
+            bytes: decode_bytes(&self.data)?,
+            barrier: self.barrier.into(),
+            timeout: self.timeout_ms.map(Duration::from_millis),
+        })
+    }
 }
 
 impl fmt::Debug for WireCreateSpec {
@@ -87,12 +161,13 @@ impl fmt::Debug for WireCreateSpec {
             .field("title", &self.title)
             .field("request_id", &self.request_id)
             .field("holds_secrets", &self.holds_secrets)
+            .field("startup_command", &self.startup_command)
             .finish()
     }
 }
 
-impl From<&CreateSpec> for WireCreateSpec {
-    fn from(spec: &CreateSpec) -> Self {
+impl WireCreateSpec {
+    pub fn with_startup(spec: &CreateSpec, startup: Option<&StartupSpec>) -> Self {
         Self {
             workspace_id: spec.workspace_id.clone(),
             cwd: spec.cwd.clone(),
@@ -110,7 +185,14 @@ impl From<&CreateSpec> for WireCreateSpec {
             title: spec.title.clone(),
             request_id: spec.request_id.clone(),
             holds_secrets: spec.holds_secrets,
+            startup_command: startup.map(WireStartupSpec::from_domain),
         }
+    }
+}
+
+impl From<&CreateSpec> for WireCreateSpec {
+    fn from(spec: &CreateSpec) -> Self {
+        Self::with_startup(spec, None)
     }
 }
 
@@ -165,6 +247,82 @@ wire_enum!(WirePathSource <-> PathSource { Registry, Inherited });
 wire_enum!(WireTheme <-> TerminalTheme { Dark, Light });
 wire_enum!(WireMetric <-> Metric { WorkingSet, Resident });
 wire_enum!(WireAttachMode <-> AttachMode { Resume, Snapshot });
+wire_enum!(WireReadySignal <-> ReadySignal { PromptMarker, BracketedPaste, MetaMode });
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireReadinessState {
+    Pending,
+    Ready { signal: WireReadySignal },
+    TimedOut,
+    Unsupported,
+    Exited,
+}
+
+impl From<ReadinessState> for WireReadinessState {
+    fn from(v: ReadinessState) -> Self {
+        match v {
+            ReadinessState::Pending => Self::Pending,
+            ReadinessState::Ready(signal) => Self::Ready {
+                signal: signal.into(),
+            },
+            ReadinessState::TimedOut => Self::TimedOut,
+            ReadinessState::Unsupported => Self::Unsupported,
+            ReadinessState::Exited => Self::Exited,
+        }
+    }
+}
+
+impl From<WireReadinessState> for ReadinessState {
+    fn from(v: WireReadinessState) -> Self {
+        match v {
+            WireReadinessState::Pending => Self::Pending,
+            WireReadinessState::Ready { signal } => Self::Ready(signal.into()),
+            WireReadinessState::TimedOut => Self::TimedOut,
+            WireReadinessState::Unsupported => Self::Unsupported,
+            WireReadinessState::Exited => Self::Exited,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireReadyWait {
+    Ready { signal: WireReadySignal },
+    Unsupported,
+    TimedOut,
+    Exited,
+    Gone,
+    TooManyWaits,
+}
+
+impl From<ReadyWait> for WireReadyWait {
+    fn from(v: ReadyWait) -> Self {
+        match v {
+            ReadyWait::Ready(signal) => Self::Ready {
+                signal: signal.into(),
+            },
+            ReadyWait::Unsupported => Self::Unsupported,
+            ReadyWait::TimedOut => Self::TimedOut,
+            ReadyWait::Exited => Self::Exited,
+            ReadyWait::Gone => Self::Gone,
+            ReadyWait::TooManyWaits => Self::TooManyWaits,
+        }
+    }
+}
+
+impl From<WireReadyWait> for ReadyWait {
+    fn from(v: WireReadyWait) -> Self {
+        match v {
+            WireReadyWait::Ready { signal } => Self::Ready(signal.into()),
+            WireReadyWait::Unsupported => Self::Unsupported,
+            WireReadyWait::TimedOut => Self::TimedOut,
+            WireReadyWait::Exited => Self::Exited,
+            WireReadyWait::Gone => Self::Gone,
+            WireReadyWait::TooManyWaits => Self::TooManyWaits,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireExitRecord {

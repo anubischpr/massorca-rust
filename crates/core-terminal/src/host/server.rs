@@ -27,9 +27,9 @@ use super::manifest::{HOST_PROTOCOL_NAME, HostManifest, write_manifest};
 use super::unix_socket::EndpointGuard;
 use super::wire::{
     self, WireAttachEvent, WireAttachParams, WireCreateSpec, WireExitWait, WireInputParams,
-    WireInventoryItem, WireKillParams, WirePinParams, WireResizeParams, WireStillMembersParams,
-    WireTerminalInfo, WireTerminalMembers, WireTerminalSample, WireTextParams, WireTheme,
-    WireWaitExitParams, decode_bytes, error_to_body,
+    WireInventoryItem, WireKillParams, WirePinParams, WireReadinessState, WireReadyWait,
+    WireResizeParams, WireStillMembersParams, WireTerminalInfo, WireTerminalMembers,
+    WireTerminalSample, WireTextParams, WireTheme, WireWaitExitParams, decode_bytes, error_to_body,
 };
 use super::{HostError, endpoint_string, local_socket_name};
 use crate::{
@@ -297,9 +297,14 @@ async fn dispatch_inner(
             Ok(json!({ "shutting_down": shut, "live_terminals": live }))
         }
         wire::METHOD_CREATE => {
-            let spec: WireCreateSpec = parse_params(params)?;
+            let mut spec: WireCreateSpec = parse_params(params)?;
+            let startup = spec
+                .startup_command
+                .take()
+                .map(|cmd| cmd.try_into_domain())
+                .transpose()?;
             let m = mgr.clone();
-            let info = run_blocking(move || m.create(spec.into())).await?;
+            let info = run_blocking(move || m.create_with_startup(spec.into(), startup)).await?;
             to_json(WireTerminalInfo::from(info))
         }
         wire::METHOD_LIST => {
@@ -366,6 +371,19 @@ async fn dispatch_inner(
             let timeout = Duration::from_millis(p.timeout_ms);
             let wait = run_blocking(move || m.wait_for_exit(&p.id, timeout)).await?;
             to_json(WireExitWait::from(wait))
+        }
+        wire::METHOD_READINESS => {
+            let id = str_field(&params, "id")?;
+            let m = mgr.clone();
+            let state = run_blocking(move || m.readiness(&id)).await?;
+            to_json(WireReadinessState::from(state))
+        }
+        wire::METHOD_WAIT_READY => {
+            let p: WireWaitExitParams = parse_params(params)?;
+            let m = mgr.clone();
+            let timeout = Duration::from_millis(p.timeout_ms);
+            let wait = run_blocking(move || m.wait_for_ready(&p.id, timeout)).await?;
+            to_json(WireReadyWait::from(wait))
         }
         wire::METHOD_THEME => to_json(WireTheme::from(mgr.theme())),
         wire::METHOD_SET_THEME => {

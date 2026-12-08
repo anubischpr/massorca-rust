@@ -185,3 +185,56 @@ async fn unix_host_refuses_symlink_at_socket_path() {
         .expect_err("connect_authenticated must refuse symlink");
     assert_eq!(conn_err.kind(), std::io::ErrorKind::InvalidData);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_host_relocates_socket_to_private_tmp_when_profile_dir_is_long() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let deep = dir.path().join("long-segment-".repeat(10)).join("h");
+    std::fs::create_dir_all(&deep).expect("mkdir deep");
+    create_home(&deep).expect("home");
+    let profile = Profile::resolve_with(Some(deep), Some("long-prof".into()), |_| None).expect("p");
+    assert!(
+        profile
+            .dir()
+            .join("terminal-host.sock")
+            .as_os_str()
+            .as_bytes()
+            .len()
+            >= 104
+    );
+
+    let sock_path = massorca_core_terminal::host::socket_path(&profile);
+    assert_ne!(sock_path.parent(), Some(profile.dir()));
+    assert!(sock_path.as_os_str().as_bytes().len() < 104);
+
+    let cfg = ManagerConfig::new(EnvSnapshot::current(), "0.1.0");
+    let host = start_host(profile.clone(), cfg)
+        .await
+        .expect("start_host succeeds with long profile path");
+
+    let parent_meta = std::fs::symlink_metadata(sock_path.parent().expect("parent")).expect("dir");
+    assert!(!parent_meta.file_type().is_symlink());
+    assert!(parent_meta.is_dir());
+    assert_eq!(parent_meta.mode() & 0o777, 0o700);
+    assert_eq!(parent_meta.uid(), massorca_profile::current_uid());
+
+    let sock_meta = std::fs::symlink_metadata(&sock_path).expect("sock");
+    assert!(sock_meta.file_type().is_socket());
+    assert_eq!(sock_meta.mode() & 0o777, 0o600);
+
+    let mut c = connect_authenticated(&profile).await.expect("connect");
+    let empty = send_request(&mut c, "shutdown_if_empty")
+        .await
+        .expect("shutdown_if_empty");
+    assert_eq!(empty["shutting_down"], true);
+    drop(c);
+    tokio::time::timeout(Duration::from_secs(5), host.wait())
+        .await
+        .expect("wait")
+        .expect("ok");
+    assert!(std::fs::symlink_metadata(&sock_path).is_err());
+}

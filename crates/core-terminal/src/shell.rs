@@ -5,6 +5,111 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::credential_guard::{self, CREDENTIAL_GUARD_ENV};
+use crate::long_path;
+
+/// Known shell kinds, used to choose readiness-barrier policy (TERM-11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShellKind {
+    Zsh,
+    Bash,
+    Fish,
+    Pwsh,
+    PowerShell,
+    Cmd,
+    Sh,
+    Other,
+}
+
+impl ShellKind {
+    /// Recognizes the shell kind from `program`'s file name (including `.exe` and versioned names).
+    #[must_use]
+    pub fn from_program(program: &Path) -> Self {
+        let Some(file_name) = program.file_name().and_then(|name| name.to_str()) else {
+            return Self::Other;
+        };
+        let lower = file_name.to_ascii_lowercase();
+        let stem = lower
+            .strip_suffix(".exe")
+            .or_else(|| lower.strip_suffix(".cmd"))
+            .or_else(|| lower.strip_suffix(".bat"))
+            .unwrap_or(&lower);
+
+        if matches_shell_name(stem, "zsh") {
+            Self::Zsh
+        } else if matches_shell_name(stem, "bash") || matches_shell_name(stem, "rbash") {
+            Self::Bash
+        } else if matches_shell_name(stem, "fish") {
+            Self::Fish
+        } else if matches_shell_name(stem, "pwsh") {
+            Self::Pwsh
+        } else if matches_shell_name(stem, "powershell") {
+            Self::PowerShell
+        } else if matches_shell_name(stem, "cmd") {
+            Self::Cmd
+        } else if matches_shell_name(stem, "sh")
+            || matches_shell_name(stem, "dash")
+            || matches_shell_name(stem, "ash")
+        {
+            Self::Sh
+        } else {
+            Self::Other
+        }
+    }
+
+    /// Whether `args` start an interactive shell rather than a one-shot `-c` / `/c` command.
+    #[must_use]
+    pub fn is_interactive_invocation(self, args: &[String]) -> bool {
+        match self {
+            Self::Zsh | Self::Bash | Self::Fish | Self::Sh => !args.iter().any(|arg| {
+                if arg == "--command" {
+                    return true;
+                }
+                arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg.bytes().skip(1).any(|b| b == b'c')
+            }),
+            Self::Pwsh | Self::PowerShell => !args.iter().any(|arg| {
+                let lower = arg.to_ascii_lowercase();
+                matches!(
+                    lower.as_str(),
+                    "-c" | "-command"
+                        | "-f"
+                        | "-file"
+                        | "-e"
+                        | "-ec"
+                        | "-encodedcommand"
+                        | "/c"
+                        | "/command"
+                        | "/file"
+                )
+            }),
+            Self::Cmd => !args
+                .iter()
+                .any(|arg| arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k")),
+            Self::Other => false,
+        }
+    }
+
+    /// Whether interactive launches of this shell support the startup readiness barrier (TERM-11).
+    #[must_use]
+    pub const fn supports_readiness_barrier(self) -> bool {
+        matches!(
+            self,
+            Self::Zsh | Self::Bash | Self::Fish | Self::Pwsh | Self::PowerShell
+        )
+    }
+}
+
+fn matches_shell_name(stem: &str, expected: &str) -> bool {
+    let Some(rest) = stem.strip_prefix(expected) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest
+            .strip_prefix('-')
+            .is_some_and(|suffix| !suffix.is_empty())
+        || rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
 
 /// A copy of environment variables. `Debug` shows names only: values can be secrets.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -150,14 +255,12 @@ fn candidate_names(name: &str, env: &EnvSnapshot) -> Vec<String> {
 }
 
 fn is_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+    long_path::is_file(path)
 }
 
 #[cfg(not(windows))]
 fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    long_path::is_executable(path)
 }
 
 /// What a terminal knows about itself, for its environment.
@@ -233,5 +336,69 @@ pub(crate) fn key(name: &str) -> String {
         name.to_ascii_uppercase()
     } else {
         name.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::ShellKind;
+
+    #[test]
+    fn shell_kind_recognizes_common_versioned_and_nix_shells() {
+        assert_eq!(
+            ShellKind::from_program(Path::new("/bin/zsh")),
+            ShellKind::Zsh
+        );
+        assert_eq!(
+            ShellKind::from_program(Path::new("/nix/store/abc-bash-5.2/bin/bash-5.2")),
+            ShellKind::Bash
+        );
+        assert_eq!(
+            ShellKind::from_program(Path::new("/usr/local/bin/fish")),
+            ShellKind::Fish
+        );
+        assert_eq!(
+            ShellKind::from_program(Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe")),
+            ShellKind::Pwsh
+        );
+        assert_eq!(
+            ShellKind::from_program(Path::new(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+            )),
+            ShellKind::PowerShell
+        );
+        assert_eq!(
+            ShellKind::from_program(Path::new(r"C:\Windows\System32\cmd.exe")),
+            ShellKind::Cmd
+        );
+        assert_eq!(ShellKind::from_program(Path::new("/bin/sh")), ShellKind::Sh);
+        assert_eq!(
+            ShellKind::from_program(Path::new("/usr/bin/ssh")),
+            ShellKind::Other
+        );
+    }
+
+    #[test]
+    fn interactive_invocation_distinguishes_one_shot_command_flags() {
+        assert!(ShellKind::Bash.is_interactive_invocation(&["-l".to_owned()]));
+        assert!(
+            !ShellKind::Bash.is_interactive_invocation(&["-c".to_owned(), "echo hi".to_owned()])
+        );
+        assert!(!ShellKind::Zsh.is_interactive_invocation(&["-lc".to_owned(), "pwd".to_owned()]));
+        assert!(ShellKind::Pwsh.is_interactive_invocation(&["-NoLogo".to_owned()]));
+        assert!(
+            !ShellKind::Pwsh.is_interactive_invocation(&["-Command".to_owned(), "1".to_owned()])
+        );
+        assert!(ShellKind::Cmd.is_interactive_invocation(&["/d".to_owned()]));
+        assert!(!ShellKind::Cmd.is_interactive_invocation(&[
+            "/d".to_owned(),
+            "/c".to_owned(),
+            "dir".to_owned()
+        ]));
+        assert!(ShellKind::Bash.supports_readiness_barrier());
+        assert!(!ShellKind::Cmd.supports_readiness_barrier());
+        assert!(!ShellKind::Sh.supports_readiness_barrier());
     }
 }

@@ -45,7 +45,19 @@ pub enum HostError {
 
 #[must_use]
 pub fn socket_path(p: &Profile) -> PathBuf {
-    p.dir().join("terminal-host.sock")
+    #[cfg(unix)]
+    {
+        unix_socket_policy::unix_socket_location(
+            p.dir(),
+            massorca_profile::current_uid(),
+            std::path::Path::new("/tmp"),
+        )
+        .canonical
+    }
+    #[cfg(not(unix))]
+    {
+        p.dir().join(unix_socket_policy::DEFAULT_SOCKET_NAME)
+    }
 }
 
 #[must_use]

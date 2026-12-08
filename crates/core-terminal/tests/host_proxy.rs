@@ -5,14 +5,15 @@ mod manager_support;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use manager_support::{SIZE, TIMEOUT, marker_command, script_shell, shell, visible};
+use manager_support::{SIZE, TIMEOUT, line, marker_command, script_shell, shell, visible};
 use massorca_core_terminal::host::wire::{WireCreateSpec, WireInputParams};
 use massorca_core_terminal::host::{HostTerminalClient, connect_authenticated, start_host};
 use massorca_core_terminal::pty::PtySize;
 use massorca_core_terminal::shell::EnvSnapshot;
 use massorca_core_terminal::{
     AttachItem, AttachMode, BackendAttachment, CreateSpec, EnvValue, ExitWait, ManagerConfig,
-    QueryAnswers, TerminalBackend, TerminalError, TerminalManager, TerminalState, TerminalTheme,
+    QueryAnswers, ReadinessState, ReadySignal, ReadyWait, ShellChoice, StartupBarrier, StartupSpec,
+    TerminalBackend, TerminalError, TerminalManager, TerminalState, TerminalTheme,
 };
 use massorca_profile::{Profile, create_home};
 use massorca_protocol::methods::terminals::decode_chunk;
@@ -323,6 +324,7 @@ async fn raw_binary_frames_redacted_debug_and_embedded_parity() {
         title: None,
         request_id: None,
         holds_secrets: true,
+        startup_command: None,
     };
     let spec_dbg = format!("{wire_spec:?}");
     assert!(spec_dbg.contains("VAULT_TOKEN"));
@@ -430,6 +432,113 @@ async fn raw_binary_frames_redacted_debug_and_embedded_parity() {
     embedded.shutdown();
 
     let _ = host.shutdown.send(true);
+    tokio::time::timeout(Duration::from_secs(5), host.wait())
+        .await
+        .expect("host wait")
+        .expect("host ok");
+}
+
+#[tokio::test]
+async fn host_proxy_propagates_startup_readiness_and_osc7_cwd() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let target_dir = dir.path().join("tracked");
+    std::fs::create_dir_all(&target_dir).expect("tracked dir");
+    let raw_target = target_dir.to_string_lossy().replace('\\', "/");
+    let osc7_uri = if raw_target.starts_with('/') {
+        format!("file://localhost{raw_target}")
+    } else {
+        format!("file:///{raw_target}")
+    };
+    let payload_file = dir.path().join("proxy_ready.bin");
+    std::fs::write(&payload_file, format!("\x1b[?2004h\x1b]7;{osc7_uri}\x07"))
+        .expect("write payload");
+
+    let shell_choice = if cfg!(windows) {
+        let script = dir.path().join("proxy_ready.cmd");
+        let body = format!(
+            "@echo off\r\ntype \"{}\"\r\nset /p cmd=\r\necho PROXY_GOT:%cmd%\r\n",
+            payload_file.display()
+        );
+        std::fs::write(&script, body).expect("write cmd");
+        ShellChoice {
+            program: "cmd.exe".to_owned(),
+            args: vec![
+                "/d".to_owned(),
+                "/c".to_owned(),
+                script.display().to_string(),
+            ],
+        }
+    } else {
+        let script = dir.path().join("proxy_ready.sh");
+        let body = format!(
+            "cat '{}'\nIFS= read -r cmd\nprintf 'PROXY_GOT:%s\\n' \"$cmd\"\n",
+            payload_file.display()
+        );
+        std::fs::write(&script, body).expect("write sh");
+        ShellChoice {
+            program: "sh".to_owned(),
+            args: vec![script.display().to_string()],
+        }
+    };
+
+    let profile = test_profile(dir.path());
+    let cfg = ManagerConfig::new(EnvSnapshot::current(), "0.1.0-test");
+    let host = start_host(profile.clone(), cfg).await.expect("start_host");
+    let client = HostTerminalClient::connect(profile)
+        .await
+        .expect("connect HostTerminalClient");
+    let backend = TerminalBackend::HostProxy(client.clone());
+
+    let startup = StartupSpec {
+        bytes: line("hello-proxy"),
+        barrier: StartupBarrier::WaitForSignal,
+        timeout: Some(Duration::from_secs(10)),
+    };
+    let created = backend
+        .create_with_startup_async(
+            CreateSpec {
+                workspace_id: "ws-proxy-ready".into(),
+                cwd: dir.path().into(),
+                shell: Some(shell_choice),
+                env: BTreeMap::new(),
+                size: SIZE,
+                title: None,
+                request_id: None,
+                holds_secrets: false,
+            },
+            Some(startup),
+        )
+        .await
+        .expect("create_with_startup_async");
+
+    let mut att = backend
+        .attach_async(&created.id, Some(0), QueryAnswers::Service)
+        .await
+        .expect("attach");
+    assert_eq!(
+        backend
+            .wait_for_ready_async(&created.id, TIMEOUT)
+            .await
+            .expect("wait_for_ready_async"),
+        ReadyWait::Ready(ReadySignal::BracketedPaste)
+    );
+    assert_eq!(
+        backend
+            .readiness_async(&created.id)
+            .await
+            .expect("readiness_async"),
+        ReadinessState::Ready(ReadySignal::BracketedPaste)
+    );
+    wait_for_output(&mut att, "PROXY_GOT:hello-proxy").await;
+    assert_eq!(
+        backend.get_async(&created.id).await.expect("get").cwd,
+        target_dir.display().to_string()
+    );
+
+    drop(att);
+    let _ = backend.close_async(&created.id).await;
+    let _ = client.shutdown_host().await;
+    drop(client);
     tokio::time::timeout(Duration::from_secs(5), host.wait())
         .await
         .expect("host wait")

@@ -90,3 +90,24 @@ This amendment replaces the Windows PATH bullet above. Nothing else in this deci
   so a `pwsh` installed after the service started is preferred.
 - **Visibility.** `terminal.show` returns `path_source` (decision 0035, amendment of the same
   date). `massorca terminal show` prints `path source: registry` or `path source: inherited`.
+
+## Amendment, 2026-12-08: OSC 7 working directory and startup readiness barrier (TERM-11, Q2)
+
+This amendment closes the `TERM-11` working-directory tracking and startup readiness barrier
+deferrals while preserving the core rule of this decision: the shell itself remains the program
+the terminal spawns (`shell { program, args }`), with no `cmd.exe /c` or login-shell wrapper.
+
+- **Working directory tracking (OSC 7).** `core-terminal` incrementally parses `OSC 7`
+  (`ESC ] 7 ; file://<host>/<path> BEL/ST`) from the PTY output stream, percent-decodes and
+  validates `file://` URIs (supporting POSIX paths beyond `PATH_MAX` and Windows drive URIs),
+  and updates the terminal's reported `cwd` in `TerminalInfo` (`get`, `list`, `inventory`,
+  `attach`, and `terminal-host/1`).
+- **Startup readiness barrier (`create_with_startup`, `wait_for_ready`).** Callers supplying a
+  `StartupSpec` use an event-driven readiness barrier rather than sleep-based timeouts.
+  Interactive shells that advertise line-editor or prompt readiness (`zsh`, `bash`, `fish`,
+  `pwsh`, `powershell`, recognized by `ShellKind`) start in `Pending` and flush the queued
+  startup command (plus any user input typed after it) as soon as `OSC 133;A/B`, `CSI ?2004h`,
+  or `CSI ?1034h` appears in PTY output, or when the bounded deadline (default 15 s) expires.
+  Cursor-position query replies (`ESC [ row ; col R`) always pass through immediately so
+  ConPTY and startup probes never deadlock behind the barrier. `cmd`, `sh`, non-interactive
+  invocations, and `StartupBarrier::Immediate` deliver immediately without waiting.

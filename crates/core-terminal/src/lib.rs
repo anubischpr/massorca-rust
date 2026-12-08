@@ -6,10 +6,13 @@ pub mod attach;
 pub mod backend;
 pub mod credential_guard;
 pub mod host;
+mod long_path;
 pub mod manager;
+mod osc7;
 pub mod process_tree;
 pub mod pty;
 pub mod queries;
+pub mod readiness;
 pub mod ring;
 pub mod screen;
 pub mod shell;
@@ -27,3 +30,7 @@ pub use manager::{
     TerminalInfo, TerminalInventoryItem, TerminalManager, TerminalMembers, TerminalOffsets,
     TerminalSample, TerminalState, TerminalTheme,
 };
+pub use readiness::{
+    DEFAULT_READINESS_TIMEOUT, ReadinessState, ReadySignal, ReadyWait, StartupBarrier, StartupSpec,
+};
+pub use shell::ShellKind;
