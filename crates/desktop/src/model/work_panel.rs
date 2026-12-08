@@ -272,6 +272,8 @@ pub struct BrowserTabModel {
     pub can_forward: bool,
     pub zoom_percent: u32,
     pub error: Option<String>,
+    history: Vec<String>,
+    history_index: Option<usize>,
 }
 
 impl BrowserTabModel {
@@ -285,7 +287,110 @@ impl BrowserTabModel {
             can_forward: false,
             zoom_percent: 100,
             error: None,
+            history: Vec::new(),
+            history_index: None,
         }
+    }
+
+    /// Starts navigating to `url`, truncating any forward history entries beyond the active entry.
+    pub fn navigate(&mut self, url: impl Into<String>) {
+        let url = url.into();
+        let trimmed = url.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+            return;
+        }
+        let target = trimmed.to_owned();
+        self.push_history(&target);
+        self.url = target.clone();
+        self.title = target;
+        self.loading = true;
+        self.error = None;
+        self.sync_history_flags();
+    }
+
+    /// Records a URL reported by the WebView engine (link click, redirect, or history step).
+    pub fn record_engine_navigation(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+            return;
+        }
+        let prev_url = self.url.clone();
+        if let Some(idx) = self.history_index {
+            if idx > 0 && self.history[idx - 1] == trimmed {
+                self.history_index = Some(idx - 1);
+            } else if idx + 1 < self.history.len() && self.history[idx + 1] == trimmed {
+                self.history_index = Some(idx + 1);
+            } else if self.history[idx] != trimmed {
+                self.push_history(trimmed);
+            }
+        } else {
+            self.push_history(trimmed);
+        }
+        self.url = trimmed.to_owned();
+        if self.title == "New browser tab" || self.title.is_empty() || self.title == prev_url {
+            self.title = trimmed.to_owned();
+        }
+        self.sync_history_flags();
+    }
+
+    /// Steps back in the tab's recorded history, returning the target URL when available.
+    pub fn go_back(&mut self) -> Option<String> {
+        let idx = self.history_index?;
+        if idx == 0 {
+            return None;
+        }
+        let next = idx - 1;
+        self.history_index = Some(next);
+        let target = self.history[next].clone();
+        let prev_url = std::mem::replace(&mut self.url, target.clone());
+        if self.title == prev_url || self.title.is_empty() {
+            self.title = target.clone();
+        }
+        self.error = None;
+        self.sync_history_flags();
+        Some(target)
+    }
+
+    /// Steps forward in the tab's recorded history, returning the target URL when available.
+    pub fn go_forward(&mut self) -> Option<String> {
+        let idx = self.history_index?;
+        if idx + 1 >= self.history.len() {
+            return None;
+        }
+        let next = idx + 1;
+        self.history_index = Some(next);
+        let target = self.history[next].clone();
+        let prev_url = std::mem::replace(&mut self.url, target.clone());
+        if self.title == prev_url || self.title.is_empty() {
+            self.title = target.clone();
+        }
+        self.error = None;
+        self.sync_history_flags();
+        Some(target)
+    }
+
+    /// Applies authoritative back/forward availability reported by the native WebView.
+    pub fn apply_engine_history_flags(&mut self, can_back: bool, can_forward: bool) {
+        self.can_back = can_back;
+        self.can_forward = can_forward;
+    }
+
+    fn push_history(&mut self, url: &str) {
+        if let Some(idx) = self.history_index {
+            self.history.truncate(idx + 1);
+            if self.history.last().map(String::as_str) == Some(url) {
+                return;
+            }
+        }
+        self.history.push(url.to_owned());
+        self.history_index = Some(self.history.len() - 1);
+    }
+
+    fn sync_history_flags(&mut self) {
+        self.can_back = self.history_index.is_some_and(|idx| idx > 0);
+        self.can_forward = self
+            .history_index
+            .is_some_and(|idx| idx + 1 < self.history.len());
     }
 }
 
@@ -394,6 +499,89 @@ fn hex_upper(nibble: u8) -> char {
         10..=15 => (b'A' + (nibble - 10)) as char,
         _ => '0',
     }
+}
+
+/// Filters `window.open` / external-target URLs before opening a new browser tab in the Work panel.
+/// Only `http://` and `https://` destinations open new tabs; `about:blank`, empty, and script schemes are denied.
+pub fn popup_target_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Whether a top-level WebView navigation URL may load inside a Work panel browser tab.
+pub fn is_allowed_webview_navigation(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "about:blank"
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:")
+}
+
+/// Chooses the browser tab to keep selected after closing the selected browser tab at `closed_index`.
+pub fn next_selection_after_browser_close(
+    remaining_browsers: &[BrowserTabModel],
+    closed_index: usize,
+) -> Option<WorkTabId> {
+    if remaining_browsers.is_empty() {
+        return None;
+    }
+    let next_index = closed_index.min(remaining_browsers.len() - 1);
+    Some(WorkTabId::Browser(
+        remaining_browsers[next_index].id.clone(),
+    ))
+}
+
+/// Reorders a browser tab inside `browsers` when both strip indices `from` and `to` fall in the browser slice.
+pub fn reorder_browser_tabs(
+    browsers: &mut Vec<BrowserTabModel>,
+    terminal_count: usize,
+    from: usize,
+    to: usize,
+) -> bool {
+    let Some(from_idx) = from.checked_sub(terminal_count) else {
+        return false;
+    };
+    let Some(to_idx) = to.checked_sub(terminal_count) else {
+        return false;
+    };
+    if from_idx >= browsers.len() || to_idx >= browsers.len() || from_idx == to_idx {
+        return false;
+    }
+    let tab = browsers.remove(from_idx);
+    browsers.insert(to_idx, tab);
+    true
+}
+
+/// Derives a deterministic 16-byte identifier from `browser_dir` for WebView data-store isolation on macOS.
+pub fn profile_data_store_id(browser_dir: &std::path::Path) -> [u8; 16] {
+    let bytes = browser_dir.to_string_lossy();
+    let lo = fnv1a_64(0xcbf2_9ce4_8422_2325, bytes.as_bytes());
+    let hi = fnv1a_64(0xaf63_bd4c_8601_b7df, bytes.as_bytes());
+    let mut id = [0_u8; 16];
+    id[..8].copy_from_slice(&lo.to_le_bytes());
+    id[8..].copy_from_slice(&hi.to_le_bytes());
+    id
+}
+
+fn fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 #[cfg(test)]
@@ -723,5 +911,94 @@ mod tests {
             navigation_url(&AddressIntent::Search("rust wry".into())),
             "https://duckduckgo.com/?q=rust+wry"
         );
+    }
+
+    #[test]
+    fn browser_tab_history_tracks_back_forward_and_truncates_on_new_navigation() {
+        let mut tab = BrowserTabModel::new("b1");
+        assert!(!tab.can_back);
+        assert!(!tab.can_forward);
+
+        tab.navigate("https://example.com");
+        assert_eq!(tab.url, "https://example.com");
+        assert!(!tab.can_back);
+        assert!(!tab.can_forward);
+
+        tab.navigate("https://example.com/docs");
+        assert!(tab.can_back);
+        assert!(!tab.can_forward);
+
+        assert_eq!(tab.go_back().as_deref(), Some("https://example.com"));
+        assert!(!tab.can_back);
+        assert!(tab.can_forward);
+
+        assert_eq!(
+            tab.go_forward().as_deref(),
+            Some("https://example.com/docs")
+        );
+        assert!(tab.can_back);
+        assert!(!tab.can_forward);
+
+        // Stepping back then navigating to a new page drops the forward entry.
+        assert_eq!(tab.go_back().as_deref(), Some("https://example.com"));
+        tab.navigate("https://example.com/other");
+        assert!(tab.can_back);
+        assert!(!tab.can_forward);
+        assert_eq!(tab.go_forward(), None);
+    }
+
+    #[test]
+    fn popup_and_navigation_filters_allow_web_urls_and_reject_unsafe_schemes() {
+        assert_eq!(
+            popup_target_url(" https://example.com/oauth "),
+            Some("https://example.com/oauth".to_owned())
+        );
+        assert_eq!(
+            popup_target_url("http://localhost:3000/callback"),
+            Some("http://localhost:3000/callback".to_owned())
+        );
+        assert_eq!(popup_target_url(""), None);
+        assert_eq!(popup_target_url("about:blank"), None);
+        assert_eq!(popup_target_url("javascript:alert(1)"), None);
+
+        assert!(is_allowed_webview_navigation("https://example.com"));
+        assert!(is_allowed_webview_navigation("about:blank"));
+        assert!(is_allowed_webview_navigation("data:text/html,hi"));
+        assert!(!is_allowed_webview_navigation("javascript:alert(1)"));
+        assert!(!is_allowed_webview_navigation("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn closing_and_reordering_browser_tabs_preserve_expected_order_and_selection() {
+        let mut browsers = vec![
+            BrowserTabModel::new("b1"),
+            BrowserTabModel::new("b2"),
+            BrowserTabModel::new("b3"),
+        ];
+        assert!(!reorder_browser_tabs(&mut browsers, 1, 0, 2));
+        assert!(reorder_browser_tabs(&mut browsers, 1, 1, 3));
+        let ids: Vec<&str> = browsers.iter().map(|tab| tab.id.as_str()).collect();
+        assert_eq!(ids, vec!["b2", "b3", "b1"]);
+
+        browsers.remove(1);
+        assert_eq!(
+            next_selection_after_browser_close(&browsers, 1),
+            Some(WorkTabId::Browser("b1".to_owned()))
+        );
+        browsers.remove(1);
+        assert_eq!(
+            next_selection_after_browser_close(&browsers, 1),
+            Some(WorkTabId::Browser("b2".to_owned()))
+        );
+        browsers.clear();
+        assert_eq!(next_selection_after_browser_close(&browsers, 0), None);
+    }
+
+    #[test]
+    fn profile_data_store_id_is_deterministic_and_distinct_per_directory() {
+        let a = std::path::Path::new("/tmp/profiles/default/desktop/browser");
+        let b = std::path::Path::new("/tmp/profiles/work/desktop/browser");
+        assert_eq!(profile_data_store_id(a), profile_data_store_id(a));
+        assert_ne!(profile_data_store_id(a), profile_data_store_id(b));
     }
 }
