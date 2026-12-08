@@ -740,3 +740,154 @@ fn question_card_submits_answer_and_settles_in_chat_view(cx: &mut TestAppContext
     assert!(params.text.starts_with("[Question q1] "));
     assert!(cx.debug_bounds("button:question-submit-q1").is_none());
 }
+
+#[gpui::test]
+fn prototype_request_in_chat_composer_shows_count_card_writes_manifest_and_wires_results(
+    cx: &mut TestAppContext,
+) {
+    use crate::service::fixtures::{project, workspace};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut ws = workspace("w1", "p1", "fix-login", 1);
+    ws.path = dir.path().to_string_lossy().to_string();
+
+    let (mut rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+    rig.updates
+        .send(StoreUpdate::Resync {
+            projects: vec![project("p1", "alpha")],
+            workspaces: vec![ws],
+        })
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    emit(
+        &rig,
+        cx,
+        "Create a prototype for the login screen",
+        ComposerEvent::Send,
+    );
+    draw(cx);
+
+    // Count card holds the prompt until the user selects a direction count.
+    assert!(cx.debug_bounds("session-prototype-card").is_some());
+    assert!(cx.debug_bounds("session-prototype-count-3").is_some());
+    assert!(cx.debug_bounds("session-prototype-dismiss").is_some());
+
+    let mut early_prompt = false;
+    while let Some(command) = rig.script.next() {
+        if matches!(command, Command::AgentPrompt { .. }) {
+            early_prompt = true;
+        }
+    }
+    assert!(
+        !early_prompt,
+        "prompt must be held until direction count is picked"
+    );
+
+    click_selector(cx, "session-prototype-count-3");
+    draw(cx);
+    assert!(cx.debug_bounds("session-prototype-card").is_none());
+
+    let mut sent = None;
+    while let Some(command) = rig.script.next() {
+        if let Command::AgentPrompt { params, reply } = command {
+            sent = Some((params, reply));
+        }
+    }
+    let (params, reply) = sent.expect("prompt dispatches after count pick");
+    assert_eq!(params.session, "s1");
+    assert!(
+        params
+            .text
+            .contains("Create a prototype for the login screen")
+    );
+    assert!(params.text.contains("Produce 3 distinct design directions"));
+    assert_eq!(params.attachments.len(), 1);
+    let manifest_rel = &params.attachments[0].path;
+    assert!(manifest_rel.starts_with("prototypes/"));
+    assert!(manifest_rel.ends_with("/request.json"));
+
+    let manifest_path = dir.path().join(manifest_rel);
+    assert!(manifest_path.is_file());
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["count"], 3);
+    assert_eq!(manifest["session_id"], "s1");
+
+    reply
+        .send(Ok(PromptReceipt {
+            ..crate::service::fixtures::base_prompt_receipt()
+        }))
+        .expect("receipt channel open");
+
+    // Simulate agent writing captured HTML directions + directions.json and emitting UserMessage.
+    let set_dir = manifest_path.parent().expect("set dir");
+    std::fs::write(
+        set_dir.join("directions.json"),
+        r#"{"A":{"name":"Minimal","tradeoff":"Fast scan"}}"#,
+    )
+    .expect("directions.json");
+    std::fs::write(set_dir.join("A.html"), "<html><body>A</body></html>").expect("A.html");
+    std::fs::write(set_dir.join("B.html"), "<html><body>B</body></html>").expect("B.html");
+
+    let user_item = ChatItem {
+        id: "u1".to_owned(),
+        position: 1,
+        seq: 1,
+        body: ChatItemBody::UserMessage {
+            text: params.text.clone(),
+        },
+        ..crate::service::fixtures::base_chat_item()
+    };
+    push(&rig, cx, snapshot("s1", vec![user_item], false));
+
+    // User bubble shows clean typed text, and Results card surfaces captured prototype artifacts.
+    assert!(
+        cx.debug_bounds("transcript-results-session-results")
+            .is_some()
+    );
+    let frame = rig
+        .shell
+        .update(cx, |shell, cx| shell.session_frame(cx))
+        .expect("session frame");
+    let rows = frame.transcript.expect("transcript rows");
+    let results_row = rows
+        .iter()
+        .find_map(|row| match row {
+            massorca_ui::components::transcript::TranscriptRow::Results { summary, .. } => {
+                Some(summary)
+            }
+            _ => None,
+        })
+        .expect("Results row in transcript");
+    assert_eq!(results_row.results.len(), 2);
+}
+
+#[gpui::test]
+fn dismissing_prototype_count_card_sends_raw_prompt_unchanged(cx: &mut TestAppContext) {
+    let (mut rig, cx) = session_rig(cx, vec![kind(false)], vec![chat_s1(false)]);
+
+    emit(
+        &rig,
+        cx,
+        "Build a prototype for settings",
+        ComposerEvent::Send,
+    );
+    draw(cx);
+    assert!(cx.debug_bounds("session-prototype-card").is_some());
+
+    click_selector(cx, "session-prototype-dismiss");
+    draw(cx);
+    assert!(cx.debug_bounds("session-prototype-card").is_none());
+
+    let mut sent = None;
+    while let Some(command) = rig.script.next() {
+        if let Command::AgentPrompt { params, reply } = command {
+            sent = Some((params, reply));
+        }
+    }
+    let (params, _reply) = sent.expect("raw prompt sent on dismiss");
+    assert_eq!(params.text, "Build a prototype for settings");
+    assert!(params.attachments.is_empty());
+}

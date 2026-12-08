@@ -13,8 +13,10 @@ use massorca_ui::components::transcript::{
     QuestionRow, QuestionRowState, StepRow, StepState, TranscriptRow, TurnState,
 };
 
+use super::session_view::composer_mentions::strip_hidden_prototype_instruction;
 use crate::model::chat_cards::{
-    ExtractedResult, SharedChecklistState, extract_session_results, latest_checklist_in_items,
+    CapturedPrototypeArtifact, ExtractedResult, SharedChecklistState,
+    extract_session_results_with_prototypes, latest_checklist_in_items,
 };
 use crate::model::chat_transcript::ChatTranscript;
 use crate::model::source_control_diff::parse_patch;
@@ -33,11 +35,24 @@ pub(super) fn transcript_rows(
 
 /// Maps a transcript into [`TranscriptRow`]s while merging host-side shared checklist edits,
 /// locally answered questions, and live Results items.
+#[cfg(test)]
 pub(super) fn transcript_rows_with_cards(
     transcript: &ChatTranscript,
     secrets: &[SecretCard],
     checklist: Option<&SharedChecklistState>,
     answered_questions: Option<&HashMap<String, String>>,
+) -> Vec<TranscriptRow> {
+    transcript_rows_with_session_cards(transcript, secrets, checklist, answered_questions, &[])
+}
+
+/// Maps a transcript into [`TranscriptRow`]s while merging host-side shared checklist edits,
+/// locally answered questions, and captured prototype artifacts in the live Results card.
+pub(super) fn transcript_rows_with_session_cards(
+    transcript: &ChatTranscript,
+    secrets: &[SecretCard],
+    checklist: Option<&SharedChecklistState>,
+    answered_questions: Option<&HashMap<String, String>>,
+    captured_prototypes: &[CapturedPrototypeArtifact],
 ) -> Vec<TranscriptRow> {
     let mut cards = secrets.iter().peekable();
     let checklist_anchor = latest_checklist_in_items(transcript.items());
@@ -70,7 +85,7 @@ pub(super) fn transcript_rows_with_cards(
         rows.extend(item_row(turn, answered_questions));
     }
 
-    let results = extract_session_results(transcript.items());
+    let results = extract_session_results_with_prototypes(transcript.items(), captured_prototypes);
     if !results.is_empty() {
         let summary_row = results_row(results);
         if matches!(rows.last(), Some(TranscriptRow::Turn { .. })) {
@@ -137,7 +152,7 @@ fn item_row(
     Some(match &item.body {
         wire::ChatItemBody::UserMessage { text } => TranscriptRow::UserMessage {
             id,
-            text: text.clone().into(),
+            text: strip_hidden_prototype_instruction(text).into(),
         },
         wire::ChatItemBody::AssistantMessage { text, .. } => TranscriptRow::Prose {
             id,
@@ -1042,5 +1057,59 @@ mod tests {
         };
         assert_eq!(question.state, QuestionRowState::Answered);
         assert_eq!(question.answer_summary.as_deref(), Some("Staging"));
+    }
+
+    #[test]
+    fn strips_hidden_prototype_instructions_from_user_bubbles_and_attaches_captured_artifacts() {
+        let transcript = transcript(
+            vec![
+                item(
+                    "u-1",
+                    1,
+                    wire::ChatItemBody::UserMessage {
+                        text: "Build a login prototype\n\n[massorca-prototype-request]\nProduce 2 distinct design directions."
+                            .to_owned(),
+                    },
+                ),
+                item(
+                    "d-1",
+                    2,
+                    wire::ChatItemBody::Diff {
+                        path: "prototypes/20261208-031619-k3f9q2/A.html".to_owned(),
+                        status: wire::DiffStatus::Added,
+                        old_path: None,
+                        patch: String::new(),
+                        truncated: false,
+                    },
+                ),
+            ],
+            Some(turn("t-1", 3, wire::TurnState::Running)),
+        );
+        let captured = vec![CapturedPrototypeArtifact {
+            set_id: "20261208-031619-k3f9q2".to_owned(),
+            set_title: "Build a login prototype".to_owned(),
+            direction: "A".to_owned(),
+            version: 1,
+            name: Some("Minimal".to_owned()),
+            tradeoff: Some("Clean layout".to_owned()),
+            workspace_path: "prototypes/20261208-031619-k3f9q2/A.html".to_owned(),
+        }];
+
+        let rows = transcript_rows_with_session_cards(&transcript, &[], None, None, &captured);
+        assert_eq!(ids(&rows), ["u-1", "d-1", "session-results", "t-1"]);
+        let TranscriptRow::UserMessage { text, .. } = &rows[0] else {
+            panic!("expected user message row");
+        };
+        assert_eq!(text.as_ref(), "Build a login prototype");
+        let TranscriptRow::Results { summary, .. } = &rows[2] else {
+            panic!("expected results row");
+        };
+        assert_eq!(summary.results.len(), 1);
+        assert!(matches!(
+            &summary.results[0],
+            ResultItem::Artifact { name, kind }
+                if name.as_ref() == "prototypes/20261208-031619-k3f9q2/A.html"
+                    && kind.as_ref() == "Prototype · Direction A · Minimal (v1) — Clean layout"
+        ));
     }
 }
