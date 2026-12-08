@@ -59,3 +59,14 @@ the start. The exit code is 0 when the workspace was created, as with a setup th
 - The literal sites of those three types gained `startup_agent: None` or `account: None`.
 - Follow-ups: the start does not wait for the setup script; `agent start --account`; the desktop start page could make
   one call instead of two.
+
+## Amendment (2026-12-08): Superseded for unified launch intent by ADR 0250 (`agent.launch`)
+
+Decision [0250](0250-agent-launch-receipt.md) introduces `agent.launch` (capability `agent-launch/1`) as the unified
+launch intent RPC combining existing workspace lookup, workspace find-or-create, or no-project placement with
+terminal/chat mode negotiation (including explicit fallback) and a structured `AgentLaunchReceipt` (`placement`, `mode`,
+and `delivery`).
+
+`workspace.create` with `startup_agent` remains supported as specified in D1–D8 for workspace-first callers and existing
+clients, while callers seeking unified launch routing and launch receipts should use `agent.launch` (`massorca agent
+launch`).

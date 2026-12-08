@@ -21,6 +21,9 @@ fn command_paths(command: &clap::Command, prefix: &str, out: &mut Vec<String>) {
             format!("{prefix}.{}", sub.get_name())
         };
         if sub.has_subcommands() {
+            if sub.is_args_conflicts_with_subcommands_set() {
+                out.push(path.clone());
+            }
             command_paths(sub, &path, out);
         } else {
             out.push(path);
@@ -94,6 +97,7 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "agent.hide",
             "agent.hook",
             "agent.kinds",
+            "agent.launch",
             "agent.list",
             "agent.mode",
             "agent.models",
@@ -127,6 +131,10 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "automations.run",
             "automations.runs",
             "automations.show",
+            "browser.close",
+            "browser.list",
+            "browser.open",
+            "browser.switch",
             "calendar",
             "history.import",
             "history.list",
@@ -174,9 +182,12 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "extension.show",
             "extension.update",
             "file.cat",
+            "file.diff",
             "file.ls",
+            "file.open",
             "file.recorded",
             "file.search",
+            "file.tabs",
             "git.abort",
             "git.commit",
             "git.branch-create",
@@ -254,6 +265,7 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "service.stop",
             "service.tools",
             "usage",
+            "usage.codex-reset-credit",
             "workspace.archive",
             "workspace.check",
             "workspace.create",
@@ -317,6 +329,7 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "team.update",
             "team.show",
             "task.create",
+            "task.dispatch",
             "task.done",
             "task.start",
             "task.list",

@@ -55,3 +55,8 @@ pub struct ChangeEvent {
 }
 /// Topic of `agent.accounts_changed`, the account change of decision 0059; its id is the kind.
 pub const TOPIC_ACCOUNTS_CHANGED: &str = "agent.accounts_changed";
+/// A workspace's browser tabs changed (`browser.open`, `browser.switch`, `browser.close`, or `file.open --preview`);
+/// the id is the workspace id (decision 0254).
+pub const TOPIC_BROWSER_TABS_CHANGED: &str = "browser.tabs_changed";
+/// A workspace's open file or diff tabs changed (`file.open`, `file.diff`); the id is the workspace id (decision 0254).
+pub const TOPIC_FILE_TABS_CHANGED: &str = "file.tabs_changed";

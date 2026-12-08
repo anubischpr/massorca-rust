@@ -28,7 +28,7 @@ pub(crate) enum RunGuard {
 }
 
 /// Writes into a terminal: a run may write only into an agent run's terminal in its scope, never the owner's own shell.
-const TERMINAL_WRITES: &[&str] = &["terminal.input", "terminal.attach"];
+const TERMINAL_WRITES: &[&str] = &["terminal.input", "terminal.attach", "task.dispatch"];
 
 /// The run guard of a core method; `None` for one nobody classified (the test lists them). An unlisted method, such as an
 /// extension's, is scoped by its params, and refused for a run when it names no place.
@@ -67,6 +67,7 @@ const SCOPED: &[&str] = &[
     "agent.forget",
     "agent.fork",
     "agent.hook",
+    "agent.launch",
     "agent.mark_seen",
     "agent.prompt",
     "agent.queue",
@@ -98,6 +99,10 @@ const SCOPED: &[&str] = &[
     "git.unstage",
     // Hosted reviews (pull or merge requests), by `workspace`.
     "hosted_review.create",
+    // Browser and file/diff tabs, by `workspace`.
+    "browser.open",
+    "file.diff",
+    "file.open",
     // Orchestration bindings, by `terminal`.
     "orchestration.run_use",
     // Projects, by `project`.
@@ -108,6 +113,8 @@ const SCOPED: &[&str] = &[
     // Skills placed into a workspace, by `workspace_id`; a global placement names none and is refused.
     "skills.place",
     "skills.unplace",
+    // Board task dispatch, by `task`, plus `terminal` or `session` when targeting an existing run.
+    "task.dispatch",
     // Teams delegation, by the run's own `session`.
     "team.delegate",
     // Terminals, by `terminal` or `workspace`; writes only into an agent run's terminal.
@@ -151,6 +158,7 @@ const READS: &[&str] = &[
     "automation.list",
     "automation.runs",
     "automation.show",
+    "browser.list",
     "calendar.occurrences",
     "commands.describe",
     "config.get",
@@ -170,6 +178,7 @@ const READS: &[&str] = &[
     "file.read",
     "file.read_recorded",
     "file.search",
+    "file.tabs",
     "git.branches",
     "git.diff",
     "git.diff_file",
@@ -264,6 +273,14 @@ const HANDLER: &[(&str, &str)] = &[
     (
         "automation.update",
         "the handler checks the automation's old and new project",
+    ),
+    (
+        "browser.close",
+        "the handler checks the tab's workspace scope",
+    ),
+    (
+        "browser.switch",
+        "the handler checks the tab's workspace scope",
     ),
     (
         "orchestration.run_create",
@@ -398,6 +415,7 @@ const HOST_WIDE: &[&str] = &[
     "skills.trash.purge",
     "skills.trash.restore",
     "team.rm",
+    "usage.codex_reset_credit",
 ];
 
 /// Methods that touch nothing of another scope, with the reason.
@@ -696,11 +714,23 @@ fn guard_with_member(
         }
         return Err(no_place(run, method));
     }
+    let may_create_workspace = method == "agent.launch"
+        && params
+            .get("create_if_missing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        && places
+            .iter()
+            .any(|place| matches!(place, Place::Project(_)));
     for place in &places {
         if MEMBER_READS.contains(&method) && own_team(place) {
             continue;
         }
         let Some(located) = locate(place) else {
+            // `agent.launch` with `create_if_missing` may name a workspace to create inside a verified-in-scope project.
+            if may_create_workspace && matches!(place, Place::Workspace(_)) {
+                continue;
+            }
             return Err(no_place(run, method));
         };
         require_run_scope(
@@ -1107,6 +1137,7 @@ mod tests {
             "device.revoke",
             "device.grant",
             "pairing.create",
+            "usage.codex_reset_credit",
         ] {
             assert_eq!(run_guard(method), Some(RunGuard::Refused), "{method}");
         }
@@ -1148,6 +1179,87 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    #[test]
+    fn agent_launch_is_scoped_by_workspace_and_project() {
+        assert_eq!(run_guard("agent.launch"), Some(RunGuard::Scoped));
+        assert!(
+            guard(
+                "agent.launch",
+                serde_json::json!({ "kind": "claude", "workspace": "ws-9" })
+            )
+            .is_ok()
+        );
+        assert!(
+            guard(
+                "agent.launch",
+                serde_json::json!({ "kind": "claude", "project": "proj-1" })
+            )
+            .is_ok()
+        );
+        assert!(
+            guard(
+                "agent.launch",
+                serde_json::json!({
+                    "kind": "claude",
+                    "project": "proj-1",
+                    "workspace": "future-ws",
+                    "create_if_missing": true
+                })
+            )
+            .is_ok()
+        );
+        // Existing out-of-scope workspace is still refused even with create_if_missing.
+        assert_eq!(
+            refused(
+                "agent.launch",
+                serde_json::json!({
+                    "kind": "claude",
+                    "project": "proj-1",
+                    "workspace": "ws-2",
+                    "create_if_missing": true
+                })
+            )
+            .code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+        assert_eq!(
+            refused(
+                "agent.launch",
+                serde_json::json!({ "kind": "claude", "project": "proj-2" })
+            )
+            .code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+        assert_eq!(
+            refused("agent.launch", serde_json::json!({ "kind": "claude" })).code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+    }
+
+    #[test]
+    fn task_dispatch_is_scoped_and_refuses_owner_shells() {
+        assert_eq!(run_guard("task.dispatch"), Some(RunGuard::Scoped));
+        assert!(
+            guard(
+                "task.dispatch",
+                serde_json::json!({ "task": "k1", "terminal": "agent-term" })
+            )
+            .is_err(),
+            "unresolved task k1 fails closed"
+        );
+        // Existing out-of-scope terminal or owner shell terminal is refused.
+        let shell = refused(
+            "task.dispatch",
+            serde_json::json!({ "workspace": "ws-1", "terminal": "shell" }),
+        );
+        assert_eq!(shell.code, codes::PERMISSION_RUN_SCOPE);
+        assert!(
+            shell.message.contains("shell terminal of the owner"),
+            "{}",
+            shell.message
+        );
     }
 
     /// Every core method, reads included, is classified: scoped by its params, checked by its handler, refused, or open

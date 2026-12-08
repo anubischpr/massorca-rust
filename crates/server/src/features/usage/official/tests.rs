@@ -12,7 +12,9 @@ use zeroize::Zeroizing;
 use super::super::Reading;
 use super::super::fake_endpoint::{Captured, Fake, reply};
 use super::super::host;
-use super::{Header, UNAUTHORIZED, epoch_ms, get, read};
+use super::{
+    ConsumeFailure, Header, UNAUTHORIZED, consume_codex_reset_credit, epoch_ms, get, read,
+};
 
 const TOKEN: &str = "fake-token-official-7c1e";
 
@@ -262,4 +264,81 @@ fn the_subscription_type_is_in_no_log_line() {
     );
     assert!(!logs.contains(PLAN_MARKER), "{logs}");
     assert!(!logs.contains(CLAUDE_TOKEN), "{logs}");
+}
+
+#[test]
+fn consume_codex_reset_credit_posts_with_headers_and_never_leaks_token() {
+    const CODEX_ACCOUNT: &str = "0195c0de-0000-7000-8000-0000000000b2";
+    const CODEX_TOKEN: &str = "fake-codex-consume-token";
+    const CODEX_ACCOUNT_ID: &str = "fake-codex-acct-id";
+
+    let profile = tempfile::tempdir().expect("a temporary folder");
+    let store = massorca_core_store::Store::open_in_memory().expect("an in-memory store");
+    store
+        .insert_agent_account(&AgentAccountRow {
+            id: CODEX_ACCOUNT.to_owned(),
+            kind: "codex".to_owned(),
+            label: "work".to_owned(),
+            created_at: now_ms(),
+            identity: None,
+            state: "signed_in".to_owned(),
+            origin: "import".to_owned(),
+        })
+        .expect("the account is stored");
+    let home = valid_account_home(profile.path(), "codex", CODEX_ACCOUNT).expect("a valid home");
+    fs::create_dir_all(&home).expect("the account home");
+    fs::write(
+        home.join("auth.json"),
+        serde_json::json!({
+            "tokens": { "access_token": CODEX_TOKEN, "account_id": CODEX_ACCOUNT_ID }
+        })
+        .to_string(),
+    )
+    .expect("auth.json");
+    let agents = host::test_agents_with_store(profile.path(), store);
+
+    let _origin_lock = crate::features::usage::fake_endpoint::origin_lock();
+    // Without override, refuses before any network.
+    assert!(matches!(
+        consume_codex_reset_credit(&agents, CODEX_ACCOUNT, 0),
+        Err(ConsumeFailure::Other(ref msg)) if msg.contains("not reachable")
+    ));
+
+    let fake = Fake::serve(reply(
+        "200 OK",
+        "",
+        br#"{"rate_limit_reset_credits":{"available_count":1}}"#,
+    ));
+    let _override = test_hooks::override_origin("codex", &fake.origin);
+    let remaining = consume_codex_reset_credit(&agents, CODEX_ACCOUNT, 0).expect("consumed");
+    assert_eq!(remaining, Some(1));
+    let heads = fake.heads();
+    assert_eq!(heads.len(), 1);
+    let head = heads[0].to_ascii_lowercase();
+    assert!(
+        head.starts_with("post /backend-api/wham/rate-limit-reset-credits/consume http/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.contains(&format!("authorization: bearer {CODEX_TOKEN}")),
+        "{head}"
+    );
+    assert!(
+        head.contains(&format!("chatgpt-account-id: {CODEX_ACCOUNT_ID}\r\n")),
+        "{head}"
+    );
+    assert!(head.contains("user-agent: codex-cli\r\n"), "{head}");
+    assert!(
+        head.contains("content-type: application/json\r\n"),
+        "{head}"
+    );
+
+    let conflict = Fake::serve(reply("409 Conflict", "", CODEX_TOKEN.as_bytes()));
+    drop(_override);
+    let _override = test_hooks::override_origin("codex", &conflict.origin);
+    let err = consume_codex_reset_credit(&agents, CODEX_ACCOUNT, 0).unwrap_err();
+    assert!(
+        matches!(err, ConsumeFailure::Refused(ref msg) if msg.contains("HTTP 409") && !msg.contains(CODEX_TOKEN)),
+        "{err:?}"
+    );
 }
