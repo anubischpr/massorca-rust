@@ -18,6 +18,9 @@ async fn service_tools_is_offered_and_reports_git_and_the_forge_clis() {
     assert!(ids.contains(&"git"), "{ids:?}");
     assert!(ids.contains(&"gh"), "{ids:?}");
     assert!(ids.contains(&"glab"), "{ids:?}");
+    if cfg!(windows) {
+        assert!(ids.contains(&"git-bash"), "{ids:?}");
+    }
     assert!(ids.iter().all(|id| !id.contains("wsl")), "{ids:?}");
     let git = list
         .tools

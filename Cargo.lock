@@ -3727,6 +3727,8 @@ dependencies = [
  "dunce",
  "libc",
  "massorca-process",
+ "serde",
+ "serde_json",
  "tempfile",
  "windows-sys 0.61.2",
 ]
@@ -3913,6 +3915,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "zeroize",
  "zip",
 ]
 

@@ -2405,3 +2405,50 @@ fn an_on_demand_listing_being_read_is_loading_under_its_agent() {
         "a listing that runs in the background shows no progress row"
     );
 }
+
+#[gpui::test]
+fn prototype_request_on_start_page_prompts_for_count_and_creates_manifest(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut ws = workspace("w1", "p1", "fix-login", 1);
+    ws.path = dir.path().to_string_lossy().to_string();
+
+    let (mut rig, cx) = rig(cx, vec![project("p1", "alpha")], vec![ws]);
+    rig._updates
+        .send(StoreUpdate::AgentKindsResync(vec![agent_kind(
+            "claude",
+            "Claude",
+            PackageState::Enabled,
+        )]))
+        .expect("the store listens");
+    offer_chat(&rig, cx);
+
+    rig.shell
+        .update(cx, |shell, _| shell.model.open_workspace("w1"));
+    cx.run_until_parked();
+    draw(cx);
+
+    type_and_send(&rig, cx, "Create a mockup for onboarding");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("start-prototype-card").is_some());
+    assert!(chat_start_call(&mut rig._script).is_none());
+
+    click(cx, "start-prototype-count-2");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("start-prototype-card").is_none());
+    let (params, _reply) =
+        chat_start_call(&mut rig._script).expect("chat start dispatches after count pick");
+    let prompt = params.prompt.expect("prompt set");
+    assert!(prompt.contains("Create a mockup for onboarding"));
+    assert!(prompt.contains("Produce 2 distinct design directions"));
+
+    let entries: Vec<_> = std::fs::read_dir(dir.path().join("prototypes"))
+        .expect("prototypes folder created")
+        .flatten()
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].path().join("request.json").is_file());
+}

@@ -728,3 +728,134 @@ fn an_approval_lists_what_always_writes_and_an_answer_may_name_the_seq_it_saw() 
     );
     assert_eq!(chat::APPROVAL_CHANGED, "agent.approval_changed");
 }
+
+#[test]
+fn structured_cards_round_trip_and_tolerate_unknown_variants() {
+    use massorca_protocol::methods::chat::{
+        ChecklistEntry, Question, QuestionOption, QuestionState, ReportedResult,
+    };
+
+    assert_wire(
+        &ChatItemBody::QuestionCard(Question {
+            request_id: "q-1".to_owned(),
+            question: "Pick deployment target".to_owned(),
+            options: vec![
+                QuestionOption {
+                    label: "Staging".to_owned(),
+                    description: Some("Shared preview cluster".to_owned()),
+                },
+                QuestionOption {
+                    label: "Production".to_owned(),
+                    description: None,
+                },
+            ],
+            multi_select: false,
+            allow_free_text: true,
+            state: QuestionState::Pending,
+            answer_summary: None,
+            settled_at_ms: None,
+        }),
+        &json!({
+            "type": "question_card",
+            "request_id": "q-1",
+            "question": "Pick deployment target",
+            "options": [
+                { "label": "Staging", "description": "Shared preview cluster" },
+                { "label": "Production" }
+            ],
+            "allow_free_text": true,
+            "state": "pending"
+        }),
+    );
+
+    assert_wire(
+        &ChatItemBody::Checklist {
+            title: Some("Release checks".to_owned()),
+            entries: vec![
+                ChecklistEntry {
+                    id: "c-1".to_owned(),
+                    text: "Run migrations".to_owned(),
+                    done: true,
+                    note: Some("Verified locally".to_owned()),
+                    updated_by: Some("user".to_owned()),
+                    updated_at_ms: Some(42),
+                },
+                ChecklistEntry {
+                    id: "c-2".to_owned(),
+                    text: "Tag release".to_owned(),
+                    done: false,
+                    note: None,
+                    updated_by: None,
+                    updated_at_ms: None,
+                },
+            ],
+        },
+        &json!({
+            "type": "checklist",
+            "title": "Release checks",
+            "entries": [
+                {
+                    "id": "c-1",
+                    "text": "Run migrations",
+                    "done": true,
+                    "note": "Verified locally",
+                    "updated_by": "user",
+                    "updated_at_ms": 42
+                },
+                {
+                    "id": "c-2",
+                    "text": "Tag release",
+                    "done": false
+                }
+            ]
+        }),
+    );
+
+    assert_wire(
+        &ChatItemBody::Results {
+            items: vec![
+                ReportedResult::Url {
+                    url: "https://example.test/preview".to_owned(),
+                    remote: true,
+                },
+                ReportedResult::File {
+                    path: "src/main.rs".to_owned(),
+                },
+                ReportedResult::Artifact {
+                    name: "Summary".to_owned(),
+                    artifact_kind: "report".to_owned(),
+                },
+            ],
+        },
+        &json!({
+            "type": "results",
+            "items": [
+                { "kind": "url", "url": "https://example.test/preview", "remote": true },
+                { "kind": "file", "path": "src/main.rs" },
+                { "kind": "artifact", "name": "Summary", "artifact_kind": "report" }
+            ]
+        }),
+    );
+
+    let future_question: ChatItemBody = serde_json::from_value(json!({
+        "type": "question_card",
+        "request_id": "q-future",
+        "question": "Future?",
+        "state": "escalated"
+    }))
+    .expect("unknown question state decodes");
+    assert!(matches!(
+        future_question,
+        ChatItemBody::QuestionCard(Question {
+            state: QuestionState::Unknown,
+            ..
+        })
+    ));
+
+    let future_result: ReportedResult = serde_json::from_value(json!({
+        "kind": "video_clip",
+        "url": "https://example.test/clip.mp4"
+    }))
+    .expect("unknown reported result decodes");
+    assert_eq!(future_result, ReportedResult::Unknown);
+}

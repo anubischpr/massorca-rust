@@ -13,17 +13,24 @@ use gpui::{
 use crate::components::diff_view::DiffModel;
 use crate::components::plan_view::Plan;
 use crate::components::secret_request_card::{SecretAction, SecretFocus, SecretState};
+use crate::components::session_summary_card::{
+    CardKind, SessionSummary, SessionSummaryCard, SummaryAction,
+};
 use crate::theme::ActiveTheme;
 use crate::tokens::{LAYOUT_CONVERSATION_READING, Palette, SPACE_1, SPACE_3, SPACE_4, SPACE_12};
 
 use cards::ThinkingToggle;
+pub use checklist::{ChecklistAction, ChecklistEntryRow, ChecklistRow};
 use fold::{Entry, Fold};
 use markdown::ProseCache;
+pub use question::{QuestionAnswer, QuestionOptionRow, QuestionRow, QuestionRowState};
 
 pub mod approval;
 pub mod cards;
+pub mod checklist;
 mod fold;
 mod markdown;
+pub mod question;
 pub mod secret;
 #[cfg(test)]
 mod tests;
@@ -81,6 +88,21 @@ pub enum TranscriptRow {
         /// The token counts the CLI reported, worded by the owner; a quiet line under the state.
         usage: Option<SharedString>,
     },
+    /// Live session Results card (environment URLs, files, artifacts; AG-35).
+    Results {
+        id: SharedString,
+        summary: Rc<SessionSummary>,
+    },
+    /// Interactive shared checklist card (AG-32).
+    Checklist {
+        id: SharedString,
+        checklist: ChecklistRow,
+    },
+    /// Interactive multiple-choice or free-text question card (AG-34).
+    Question {
+        id: SharedString,
+        question: QuestionRow,
+    },
 }
 
 impl TranscriptRow {
@@ -95,7 +117,10 @@ impl TranscriptRow {
             | Self::Approval { id, .. }
             | Self::Secret { id, .. }
             | Self::Notice { id, .. }
-            | Self::Turn { id, .. } => id,
+            | Self::Turn { id, .. }
+            | Self::Results { id, .. }
+            | Self::Checklist { id, .. }
+            | Self::Question { id, .. } => id,
         }
     }
 }
@@ -200,6 +225,18 @@ pub enum TranscriptAction {
         request_id: SharedString,
         action: SecretAction,
     },
+    /// An action on a Results summary card (open/copy URL, open file/artifact, toggle).
+    Summary(SummaryAction),
+    /// An interactive edit or sync request on a shared checklist card.
+    Checklist {
+        row_id: SharedString,
+        action: ChecklistAction,
+    },
+    /// A person's submitted answer to a question card.
+    Question {
+        request_id: SharedString,
+        answer: QuestionAnswer,
+    },
 }
 
 pub type TranscriptActionHandler = Rc<dyn Fn(TranscriptAction, &mut Window, &mut App)>;
@@ -214,6 +251,7 @@ const OVERDRAW: f32 = SPACE_12;
 struct TranscriptUi {
     list: ListState,
     expanded: HashSet<SharedString>,
+    collapsed_results: HashSet<SharedString>,
     /// The id of the first row the list last placed, to tell rows added above it from rows added below.
     first: Option<SharedString>,
     /// The parsed blocks of each prose row, so a frame parses only the rows whose text changed.
@@ -282,6 +320,7 @@ impl RenderOnce for TranscriptView {
             TranscriptUi {
                 list,
                 expanded: HashSet::new(),
+                collapsed_results: HashSet::new(),
                 first: None,
                 prose: ProseCache::default(),
             }
@@ -320,14 +359,23 @@ impl RenderOnce for TranscriptView {
             .debug_selector(|| "transcript-list".to_owned())
             .size_full()
             .child(
-                list(list_state, move |ix, _window, cx| {
+                list(list_state, move |ix, window, cx| {
                     let entry = &entries[ix];
                     let key = entry.id().clone();
                     let body = match entry {
-                        Entry::Row(row) => {
-                            render_row(row, ix, cx, &ui, host.as_ref(), on_action.clone(), p)
-                        }
-                        Entry::Fold(fold) => render_fold(fold, ix, &ui, p, cx),
+                        Entry::Row(row) => render_row(
+                            row,
+                            ix,
+                            window,
+                            cx,
+                            RowContext {
+                                ui: &ui,
+                                host: host.as_ref(),
+                                on_action: on_action.clone(),
+                                p,
+                            },
+                        ),
+                        Entry::Fold(fold) => render_fold(fold, ix, window, cx, &ui, p),
                     };
                     div()
                         .debug_selector(move || format!("transcript-row-{key}"))
@@ -353,24 +401,27 @@ impl RenderOnce for TranscriptView {
 fn render_fold(
     fold: &Fold,
     ix: usize,
+    window: &mut Window,
+    cx: &mut App,
     ui: &Entity<TranscriptUi>,
     p: Palette,
-    cx: &App,
 ) -> AnyElement {
     let open = ui.read(cx).expanded.contains(&fold.id);
     let header = cards::fold_header(&fold.id, fold, open, toggle_at(ui, fold.id.clone(), ix), p);
+    let steps: Vec<AnyElement> = if open {
+        fold.steps
+            .iter()
+            .map(|row| render_fold_step(row, ix, window, cx, ui, p))
+            .collect()
+    } else {
+        Vec::new()
+    };
     div()
         .flex()
         .flex_col()
         .gap(px(SPACE_1))
         .child(header)
-        .when(open, |column| {
-            column.children(
-                fold.steps
-                    .iter()
-                    .map(|row| render_fold_step(row, ix, ui, p, cx)),
-            )
-        })
+        .when(open, |column| column.children(steps))
         .into_any_element()
 }
 
@@ -378,9 +429,10 @@ fn render_fold(
 fn render_fold_step(
     row: &TranscriptRow,
     ix: usize,
+    window: &mut Window,
+    cx: &mut App,
     ui: &Entity<TranscriptUi>,
     p: Palette,
-    cx: &App,
 ) -> AnyElement {
     let open = ui.read(cx).expanded.contains(row.id());
     let toggle = toggle_at(ui, row.id().clone(), ix);
@@ -411,7 +463,18 @@ fn render_fold_step(
                 open.then(|| cards::diff(id, diff, *truncated, p)),
             )
         }
-        other => render_row(other, ix, cx, ui, None, None, p),
+        other => render_row(
+            other,
+            ix,
+            window,
+            cx,
+            RowContext {
+                ui,
+                host: None,
+                on_action: None,
+                p,
+            },
+        ),
     }
 }
 
@@ -441,15 +504,26 @@ fn toggle_at(ui: &Entity<TranscriptUi>, id: SharedString, ix: usize) -> Thinking
     toggle
 }
 
+struct RowContext<'a> {
+    ui: &'a Entity<TranscriptUi>,
+    host: Option<&'a SharedString>,
+    on_action: Option<TranscriptActionHandler>,
+    p: Palette,
+}
+
 fn render_row(
     row: &TranscriptRow,
     ix: usize,
-    cx: &App,
-    ui: &Entity<TranscriptUi>,
-    host: Option<&SharedString>,
-    on_action: Option<TranscriptActionHandler>,
-    p: Palette,
+    window: &mut Window,
+    cx: &mut App,
+    ctx: RowContext<'_>,
 ) -> AnyElement {
+    let RowContext {
+        ui,
+        host,
+        on_action,
+        p,
+    } = ctx;
     let expanded = ui.read(cx).expanded.contains(row.id());
     match row {
         TranscriptRow::UserMessage { text, .. } => cards::user_message(text, p),
@@ -488,5 +562,41 @@ fn render_row(
         }
         TranscriptRow::Notice { level, text, .. } => cards::notice(*level, text, p),
         TranscriptRow::Turn { state, usage, .. } => cards::turn_footer(*state, usage.as_ref(), p),
+        TranscriptRow::Results { id, summary } => {
+            let results_open = !ui.read(cx).collapsed_results.contains(id);
+            let debug_id = id.clone();
+            let toggle_id = id.clone();
+            let ui_ref = ui.clone();
+            let handler = on_action;
+            div()
+                .w_full()
+                .max_w(px(LAYOUT_CONVERSATION_READING))
+                .debug_selector(move || format!("transcript-results-{debug_id}"))
+                .child(
+                    SessionSummaryCard::new(CardKind::Results, summary.clone())
+                        .expanded(results_open)
+                        .on_action(move |action, window, cx| {
+                            if let SummaryAction::Toggle(_) = action {
+                                ui_ref.update(cx, |ui, _| {
+                                    if !ui.collapsed_results.remove(&toggle_id) {
+                                        ui.collapsed_results.insert(toggle_id.clone());
+                                    }
+                                    ui.list.remeasure_items(ix..ix + 1);
+                                });
+                                window.refresh();
+                            }
+                            if let Some(handler) = handler.as_ref() {
+                                handler(TranscriptAction::Summary(action), window, cx);
+                            }
+                        }),
+                )
+                .into_any_element()
+        }
+        TranscriptRow::Checklist { id, checklist } => {
+            checklist::checklist_card(id, checklist, host, on_action, window, cx, p)
+        }
+        TranscriptRow::Question { id, question } => {
+            question::question_card(id, question, host, on_action, window, cx, p)
+        }
     }
 }

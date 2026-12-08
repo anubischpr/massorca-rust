@@ -3,9 +3,11 @@
 //! words are the Git row's (GIT-01).
 
 use super::service_tests::{Rig, connected, draw, rig};
+use crate::service::fixtures::agent_kind;
 use crate::service::{ConnectionState, Refusal, StoreUpdate};
 use gpui::{Modifiers, TestAppContext, VisualTestContext};
-use massorca_protocol::methods::service::GitStatus;
+use massorca_protocol::methods::agents::PackageState;
+use massorca_protocol::methods::service::{GitStatus, ToolInfo, ToolKind, ToolList, ToolState};
 use std::time::Instant;
 
 /// The service answers this computer's git, and the window draws the answer.
@@ -131,4 +133,90 @@ fn a_fixed_git_on_reconnect_clears_the_notice(cx: &mut TestAppContext) {
         cx.debug_bounds("preflight-banner").is_none(),
         "gone once fixed on reconnect"
     );
+}
+
+#[gpui::test]
+fn missing_agent_cli_or_missing_shells_draw_a_preflight_notice(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    rig.updates
+        .send(StoreUpdate::ToolsResync(ToolList {
+            tools: vec![
+                ToolInfo {
+                    id: "git".to_owned(),
+                    kind: ToolKind::Vcs,
+                    state: ToolState::Present,
+                    version: Some("2.49.0".to_owned()),
+                    path: Some("/usr/bin/git".to_owned()),
+                },
+                ToolInfo {
+                    id: "gh".to_owned(),
+                    kind: ToolKind::Forge,
+                    state: ToolState::Present,
+                    version: Some("2.65.0".to_owned()),
+                    path: Some("/usr/bin/gh".to_owned()),
+                },
+                ToolInfo {
+                    id: "glab".to_owned(),
+                    kind: ToolKind::Forge,
+                    state: ToolState::Missing,
+                    version: None,
+                    path: None,
+                },
+                ToolInfo {
+                    id: "pwsh".to_owned(),
+                    kind: ToolKind::Shell,
+                    state: ToolState::Present,
+                    version: None,
+                    path: Some("/usr/bin/pwsh".to_owned()),
+                },
+            ],
+        }))
+        .expect("the store listens");
+    let mut missing_claude = agent_kind("claude", "Claude", PackageState::Enabled);
+    missing_claude.detected = false;
+    rig.updates
+        .send(StoreUpdate::AgentKindsResync(vec![missing_claude]))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("preflight-banner").is_some());
+    let (title, _) = notice(&rig, cx).expect("missing agent notice");
+    assert_eq!(title, "No agent CLI found");
+
+    rig.updates
+        .send(StoreUpdate::AgentKindsResync(vec![agent_kind(
+            "claude",
+            "Claude",
+            PackageState::Enabled,
+        )]))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("preflight-banner").is_none());
+
+    rig.updates
+        .send(StoreUpdate::ToolsResync(ToolList {
+            tools: vec![
+                ToolInfo {
+                    id: "git".to_owned(),
+                    kind: ToolKind::Vcs,
+                    state: ToolState::Present,
+                    version: Some("2.49.0".to_owned()),
+                    path: Some("/usr/bin/git".to_owned()),
+                },
+                ToolInfo {
+                    id: "pwsh".to_owned(),
+                    kind: ToolKind::Shell,
+                    state: ToolState::Missing,
+                    version: None,
+                    path: None,
+                },
+            ],
+        }))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("preflight-banner").is_some());
+    let (title, _) = notice(&rig, cx).expect("missing shell notice");
+    assert_eq!(title, "No terminal shell found");
 }

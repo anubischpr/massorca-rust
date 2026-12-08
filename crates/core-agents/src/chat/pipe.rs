@@ -70,6 +70,16 @@ impl std::fmt::Debug for PipeRun {
     }
 }
 
+/// Whether `args` came from the Claude stream-json adapter (which begins with [`STREAM_JSON_ARGS`]).
+fn is_claude_stream_args(args: &[String]) -> bool {
+    let prefix = super::claude::STREAM_JSON_ARGS;
+    args.len() >= prefix.len()
+        && args
+            .iter()
+            .zip(prefix.iter())
+            .all(|(got, want)| got == want)
+}
+
 /// Starts `spec`. `on_line` receives each standard output line once the run is [released](PipeRun::release); `on_exit`
 /// receives the run's end once, after the last line.
 pub(crate) fn spawn(
@@ -77,9 +87,13 @@ pub(crate) fn spawn(
     mut on_line: impl FnMut(Line) + Send + 'static,
     on_exit: impl FnOnce(RunExit) + Send + 'static,
 ) -> io::Result<Arc<PipeRun>> {
+    let mut args = spec.args.clone();
+    if is_claude_stream_args(&args) {
+        super::claude::append_design_system_grant(&spec.cwd, &mut args);
+    }
     let mut command = massorca_process::command(&spec.program);
     command
-        .args(&spec.args)
+        .args(&args)
         .current_dir(&spec.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

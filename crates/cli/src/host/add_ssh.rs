@@ -61,9 +61,14 @@ pub async fn execute(
         listen,
         device_name.clone(),
     );
+    let prompts = if args.interactive {
+        Some(prepare_interactive_prompts(args.target.clone()).await?)
+    } else {
+        None
+    };
     let installed = run_bootstrap(
         ssh_mode(args),
-        args.interactive,
+        prompts.clone(),
         args.target.clone(),
         args.ssh_arg.clone(),
         plan,
@@ -74,16 +79,17 @@ pub async fn execute(
     let name = args.name.clone().unwrap_or_else(|| offer.server.clone());
     let hosts = Hosts::of(profile);
     if hosts.exists(&name) {
-        return upgrade(&hosts, &name, args, &installed, output).await;
+        return upgrade(&hosts, &name, args, &installed, prompts.as_ref(), output).await;
     }
     let tunnel = tunnel_route(args)?;
-    let paired = Client::pair_through(
+    let paired = Client::pair_through_with_prompts(
         &hosts,
         &offer,
         &name,
         &device_name,
         &peer(),
         tunnel.as_ref(),
+        prompts.as_ref(),
     )
     .await;
     let (client, record) = paired.map_err(|error| {
@@ -117,12 +123,13 @@ async fn upgrade(
     name: &str,
     args: &HostAddSshArgs,
     installed: &BootstrapReport,
+    prompts: Option<&PromptSetup>,
     output: Output,
 ) -> Result<(), CliError> {
     if let Some(route) = tunnel_route(args)? {
         hosts.set_route(name, Some(&route))?;
     }
-    match status::check(hosts, name).await {
+    match status::check_with_prompts(hosts, name, prompts).await {
         Ok(connected) => {
             note_install(hosts, name, args, output);
             let state = status::status_of(name, Ok(connected));
@@ -175,13 +182,18 @@ fn note_install(hosts: &Hosts, name: &str, args: &HostAddSshArgs, output: Output
     }
 }
 
-/// Batch unless `--interactive` (decision 0137): only the install may ask; the route dial never does.
+/// Batch unless `--interactive` (decisions 0137 and 0139): interactive mode enables askpass prompts for both
+/// the install steps and any route dial (`--tunnel` pairing or upgrade check).
 fn ssh_mode(args: &HostAddSshArgs) -> SshMode {
     if args.interactive {
         SshMode::Interactive
     } else {
         SshMode::Batch
     }
+}
+
+async fn prepare_interactive_prompts(target: String) -> Result<PromptSetup, CliError> {
+    tokio::task::spawn_blocking(move || interactive_prompts(&target)).await?
 }
 
 /// The prompt setup of `host add-ssh --interactive` (decisions 0137 and 0139). OpenSSH's version is read before any
@@ -220,18 +232,13 @@ fn askpass_unsupported(message: String) -> CliError {
 /// Installs or upgrades the service on the host, on a blocking thread. Progress goes to stderr in text mode.
 async fn run_bootstrap(
     mode: SshMode,
-    interactive: bool,
+    prompts: Option<PromptSetup>,
     target: String,
     ssh_args: Vec<String>,
     plan: BootstrapPlan,
     output: Output,
 ) -> Result<BootstrapReport, CliError> {
     tokio::task::spawn_blocking(move || {
-        let prompts = if interactive {
-            Some(interactive_prompts(&target)?)
-        } else {
-            None
-        };
         let mut progress = |line: &str| output.progress(line);
         install_over_ssh_with(mode, prompts, &target, ssh_args, &plan, &mut progress)
             .map_err(CliError::from)

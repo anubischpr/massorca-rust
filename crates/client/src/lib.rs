@@ -68,6 +68,8 @@ pub use reconnect::{
     Reopen, Resilient, ResilientAttach, ResilientSubscription, is_transient, jittered,
 };
 #[cfg(feature = "local")]
+pub use remote::RouteDialOptions;
+#[cfg(feature = "local")]
 pub use saved_forward::{RefusedForward, SavedForward, SavedForwardError, SavedForwards};
 pub use subscription::{StreamItem, Subscription};
 pub use terminal_attach::{AttachUpdate, TerminalAttachment};

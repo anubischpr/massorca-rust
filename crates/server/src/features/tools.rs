@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use massorca_core_git::{Git, GitAvailability};
 use massorca_core_terminal::shell::{EnvSnapshot, resolve_program};
+use massorca_core_terminal::terminal_path::start_environment;
 use massorca_core_tools::catalog::host_tool_specs;
 use massorca_core_tools::probe::probe_tools;
 use massorca_core_tools::tool_cache::ToolCache;
@@ -65,7 +66,8 @@ async fn tools(
 
 /// Git first, which core-git answers, then the forge CLIs and shells the catalog lists.
 fn detect(git: &Git) -> Vec<ToolInfo> {
-    let env = EnvSnapshot::current();
+    let current = EnvSnapshot::current();
+    let (env, _) = start_environment(&current);
     let mut tools = vec![git_tool(git, &env)];
     tools.extend(probe_tools(&host_tool_specs(), &env, PROBE_TIMEOUT));
     tools

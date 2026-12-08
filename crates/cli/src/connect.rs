@@ -14,6 +14,7 @@ use massorca_protocol::{Auth, PeerInfo};
 
 use crate::agent_hook::{ENV_SESSION, ENV_TOKEN};
 use crate::error::{CliError, exit};
+use crate::host::ssh_terminal_prompt::route_prompts_for_terminal;
 use crate::orchestration::terminal_for;
 use crate::target::Target;
 
@@ -28,7 +29,11 @@ pub fn peer() -> PeerInfo {
 /// Connects to the service `target` names. A host is reached over the network and never started.
 pub async fn connect(target: &Target, autostart: bool) -> Result<Client, CliError> {
     match &target.host {
-        Some(name) => Ok(Client::connect_host(&Hosts::of(&target.profile), name, &peer()).await?),
+        Some(name) => {
+            let hosts = Hosts::of(&target.profile);
+            let prompts = route_prompts_for_terminal(&hosts, name).await;
+            Ok(Client::connect_host_with_prompts(&hosts, name, &peer(), prompts.as_ref()).await?)
+        }
         None => connect_local(&target.profile, autostart).await,
     }
 }

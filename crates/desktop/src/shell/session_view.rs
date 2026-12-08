@@ -4,13 +4,20 @@
 //! keeps a prompt queue (decision 0084), Send while the agent is busy queues the text, and the dock above the
 //! composer draws the session's queue from the store.
 
+#[path = "composer_mentions.rs"]
+pub(super) mod composer_mentions;
+
+use std::path::Path;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, SharedString, Subscription, WeakEntity, div, px};
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Entity, Global, SharedString, Subscription,
+    WeakEntity, div, px,
+};
 use massorca_protocol::methods::agents::{
     AgentKind, AgentModeSet, AgentPromptParams, AgentQueueEditParams, AgentQueueParams,
-    AgentSession, AgentSetModeParams, QueuedPrompt,
+    AgentSession, AgentSetModeParams, PromptAttachment, QueuedPrompt,
 };
 use massorca_protocol::methods::chat::{
     self, ApprovalDecision, ApprovalScope, ApprovalState, ChatApprovalAnswerParams,
@@ -28,9 +35,10 @@ use massorca_ui::components::model_picker::frame_interval::{
 use massorca_ui::components::model_picker::{Choice, PickerState};
 use massorca_ui::components::queued_message::{QueuedMessages, QueuedMessagesEvent};
 use massorca_ui::components::select::{SelectEvent, SelectView};
+use massorca_ui::components::session_summary_card::SummaryAction;
 use massorca_ui::components::terminal_surface::TerminalSurface;
 use massorca_ui::components::transcript::{
-    ApprovalAnswer, TranscriptAction, TranscriptRow, TranscriptView,
+    ApprovalAnswer, ChecklistAction, TranscriptAction, TranscriptRow, TranscriptView,
 };
 use massorca_ui::tokens::{
     LAYOUT_CONVERSATION_READING, SIZE_TOOLBAR, SPACE_2, SPACE_3, SPACE_4, TYPE_BODY_SM,
@@ -38,11 +46,45 @@ use massorca_ui::tokens::{
 };
 use massorca_ui::{ActiveTheme, TextStyled};
 
+use crate::model::chat_cards::{
+    SessionCardsModel, attach_checklist_updates, discover_session_prototype_artifacts,
+    format_question_answer, latest_checklist_in_items, resolve_prototype_artifact_url,
+};
+use composer_mentions::{
+    PendingPrototypeRequest, PrototypeManifestInput, build_prototype_agent_prompt,
+    create_prototype_request_folder, detect_prototype_request, generate_request_id,
+    needs_count_card, prototype_count_card, prototype_count_settings,
+};
+
+#[derive(Default)]
+struct SessionCardsGlobal(SessionCardsModel);
+
+impl Global for SessionCardsGlobal {}
+
+fn ensure_session_cards(cx: &mut App) -> &mut SessionCardsGlobal {
+    if !cx.has_global::<SessionCardsGlobal>() {
+        cx.set_global(SessionCardsGlobal::default());
+    }
+    cx.global_mut::<SessionCardsGlobal>()
+}
+
+#[derive(Default)]
+struct PendingSessionPrototypes(std::collections::HashMap<String, PendingPrototypeRequest>);
+
+impl Global for PendingSessionPrototypes {}
+
+fn ensure_pending_prototypes(cx: &mut App) -> &mut PendingSessionPrototypes {
+    if !cx.has_global::<PendingSessionPrototypes>() {
+        cx.set_global(PendingSessionPrototypes::default());
+    }
+    cx.global_mut::<PendingSessionPrototypes>()
+}
+
 use super::Shell;
 use super::remote_session_view::RemoteSessionFrame;
 use super::session_child_wait::{ChildWaitStrip, child_wait_strip};
 use super::sidebar_rows::glyph_state;
-use super::transcript_rows::transcript_rows;
+use super::transcript_rows::transcript_rows_with_session_cards;
 use super::work_panel::{SESSION_ATTACH_FAILED, attach_failed_banner};
 use crate::model::agent_queue::{prompt_id, queued_items};
 use crate::model::agent_sessions::{agent_of_kind, session_state};
@@ -206,6 +248,8 @@ pub(super) struct SessionFrame {
     pub host_label: String,
     /// A chat session's transcript rows; a session with rows shows them in place of the terminal.
     pub transcript: Option<Vec<TranscriptRow>>,
+    /// Pending prototype direction-count prompt held above the composer.
+    pub pending_prototype: Option<PendingPrototypeRequest>,
 }
 
 /// The height of the session view's header, the band above the terminal's pane (`start_grid` fits the pane below it).
@@ -252,6 +296,7 @@ pub(super) fn session_page(frame: SessionFrame, cx: &mut App) -> AnyElement {
     let theme = *cx.theme();
     let p = theme.palette;
     let wait_shell = frame.shell.clone();
+    let prototype_shell = frame.shell.clone();
     let ended_bar = frame.ended.map(|ended| {
         let (resume_shell, resume_session) = (frame.shell.clone(), frame.session.clone());
         let (start_shell, start_session) = (frame.shell.clone(), frame.session.clone());
@@ -452,6 +497,27 @@ pub(super) fn session_page(frame: SessionFrame, cx: &mut App) -> AnyElement {
         .when_some(frame.child_wait, |page, wait| {
             page.child(child_wait_strip(&wait, wait_shell, &theme))
         })
+        .when_some(frame.pending_prototype, |page, pending| {
+            let pick_shell = prototype_shell.clone();
+            let pick_session = frame.session.clone();
+            let dismiss_shell = prototype_shell;
+            let dismiss_session = frame.session.clone();
+            page.child(prototype_count_card(
+                "session-prototype",
+                &pending,
+                move |count, cx| {
+                    let _ = pick_shell.update(cx, |shell, cx| {
+                        shell.confirm_session_prototype(&pick_session, count, cx);
+                    });
+                },
+                move |cx| {
+                    let _ = dismiss_shell.update(cx, |shell, cx| {
+                        shell.dismiss_session_prototype(&dismiss_session, cx);
+                    });
+                },
+                cx,
+            ))
+        })
         .when(!frame.terminal_arm, |page| {
             page.child(div().flex_none().pb(px(SPACE_3)).child(frame.composer))
         })
@@ -571,17 +637,73 @@ impl Shell {
             .find(|kind| kind.id == session.kind)
             .map_or("The agent", |kind| kind.name.as_str());
         let secrets = self.session_secret_cards(&id, agent, cx);
-        let held = {
+        let latest_checklist = {
             let state = self.store.read(cx).state();
             self.chat_transcripts
                 .get(&id)
                 .or_else(|| state.chat.get(&id))
-                .map(|transcript| transcript_rows(transcript, &secrets))
+                .and_then(|transcript| latest_checklist_in_items(transcript.items()))
+        };
+        if let Some((item_id, parsed)) = latest_checklist {
+            ensure_session_cards(cx)
+                .0
+                .checklist_mut(&id)
+                .sync_from_source(&item_id, &parsed);
+        }
+        let workspace_path = {
+            let state = self.store.read(cx).state();
+            state
+                .workspace(&session.workspace_id)
+                .map(|ws| ws.path.clone())
+        };
+        let captured_prototypes = {
+            let state = self.store.read(cx).state();
+            let items = self
+                .chat_transcripts
+                .get(&id)
+                .or_else(|| state.chat.get(&id))
+                .map(|transcript| transcript.items())
+                .unwrap_or(&[]);
+            workspace_path
+                .as_deref()
+                .map(|ws_path| discover_session_prototype_artifacts(Path::new(ws_path), &id, items))
+                .unwrap_or_default()
+        };
+        let held = {
+            let cards = cx
+                .try_global::<SessionCardsGlobal>()
+                .map(|global| &global.0);
+            let checklist = cards.and_then(|model| model.checklist(&id));
+            let answered = cards.and_then(|model| model.answered_questions.get(&id));
+            let state = self.store.read(cx).state();
+            self.chat_transcripts
+                .get(&id)
+                .or_else(|| state.chat.get(&id))
+                .map(|transcript| {
+                    transcript_rows_with_session_cards(
+                        transcript,
+                        &secrets,
+                        checklist,
+                        answered,
+                        &captured_prototypes,
+                    )
+                })
         };
         let transcript = match held {
             Some(rows) => Some(rows),
             None if !is_terminal_arm(&session) => {
-                Some(transcript_rows(&ChatTranscript::default(), &secrets))
+                let cards = cx
+                    .try_global::<SessionCardsGlobal>()
+                    .map(|global| &global.0);
+                let checklist = cards.and_then(|model| model.checklist(&id));
+                let answered = cards.and_then(|model| model.answered_questions.get(&id));
+                Some(transcript_rows_with_session_cards(
+                    &ChatTranscript::default(),
+                    &secrets,
+                    checklist,
+                    answered,
+                    &captured_prototypes,
+                ))
             }
             None => None,
         };
@@ -681,6 +803,9 @@ impl Shell {
             elapsed: elapsed_words(wait.started_at_ms, now_ms()),
             child: wait.child,
         });
+        let pending_prototype = cx
+            .try_global::<PendingSessionPrototypes>()
+            .and_then(|pending| pending.0.get(&id).cloned());
         Some(SessionFrame {
             child_wait: wait_strip,
             stop_aside: stop_aside.then_some(call.is_some()),
@@ -706,6 +831,7 @@ impl Shell {
             host_unreachable: self.service.is_none(),
             host_label: host_label_of_session(self.store.read(cx).state(), &id),
             transcript,
+            pending_prototype,
         })
     }
 
@@ -896,36 +1022,208 @@ impl Shell {
         composer: Entity<Composer>,
         cx: &mut Context<Self>,
     ) {
+        if self.intercept_prototype_prompt(session, &text, false, composer.clone(), cx) {
+            return;
+        }
+        self.send_prompt_with_attachments(session, text, Vec::new(), composer, cx);
+    }
+
+    fn send_prompt_with_attachments(
+        &mut self,
+        session: &str,
+        text: String,
+        attachments: Vec<PromptAttachment>,
+        composer: Entity<Composer>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(service) = self.begin_session_call(session, SessionCall::Sending, cx) else {
             return;
         };
+        let (sent_updates, unseen_block) = cx
+            .try_global::<SessionCardsGlobal>()
+            .and_then(|global| global.0.checklist(session))
+            .map(|checklist| {
+                (
+                    checklist.unseen_update_count(),
+                    checklist.unseen_update_block(),
+                )
+            })
+            .unwrap_or((0, None));
+        let text = attach_checklist_updates(text, unseen_block);
         let params = AgentPromptParams {
             session: session.to_owned(),
             text,
             force: false,
-            attachments: Vec::new(),
+            attachments,
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let answer = service.agent_prompt(params).await;
             let _ = shell.update(cx, |shell, cx| {
-                shell.finish_prompt(&id, composer, answer, cx);
+                shell.finish_prompt_with_checklist(&id, composer, sent_updates, answer, cx);
             });
         })
         .detach();
     }
 
+    /// Intercepts prototype requests in the composer, holding the prompt for count selection when needed.
+    fn intercept_prototype_prompt(
+        &mut self,
+        session: &str,
+        text: &str,
+        queueing: bool,
+        composer: Entity<Composer>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.session_calls.contains_key(session) || self.service.is_none() {
+            return false;
+        }
+        let Some(matched) = detect_prototype_request(text) else {
+            return false;
+        };
+        let (mode, default_count) = prototype_count_settings(&self.store.read(cx).state().config);
+        if needs_count_card(&matched, mode) {
+            ensure_pending_prototypes(cx).0.insert(
+                session.to_owned(),
+                PendingPrototypeRequest {
+                    matched,
+                    queueing,
+                    default_count,
+                },
+            );
+            cx.notify();
+            return true;
+        }
+        let count = matched.explicit_count.unwrap_or(default_count);
+        self.dispatch_prototype_prompt(session, matched, count, queueing, composer, cx);
+        true
+    }
+
+    fn confirm_session_prototype(&mut self, session: &str, count: u32, cx: &mut Context<Self>) {
+        let Some(pending) = ensure_pending_prototypes(cx).0.remove(session) else {
+            return;
+        };
+        let composer = self.session_composer(session, cx);
+        self.dispatch_prototype_prompt(
+            session,
+            pending.matched,
+            count,
+            pending.queueing,
+            composer,
+            cx,
+        );
+    }
+
+    fn dismiss_session_prototype(&mut self, session: &str, cx: &mut Context<Self>) {
+        let Some(pending) = ensure_pending_prototypes(cx).0.remove(session) else {
+            return;
+        };
+        let composer = self.session_composer(session, cx);
+        if pending.queueing {
+            self.queue_prompt_with_attachments(
+                session,
+                pending.matched.raw_prompt,
+                Vec::new(),
+                composer,
+                cx,
+            );
+        } else {
+            self.send_prompt_with_attachments(
+                session,
+                pending.matched.raw_prompt,
+                Vec::new(),
+                composer,
+                cx,
+            );
+        }
+    }
+
+    fn dispatch_prototype_prompt(
+        &mut self,
+        session: &str,
+        matched: composer_mentions::PrototypeRequestMatch,
+        count: u32,
+        queueing: bool,
+        composer: Entity<Composer>,
+        cx: &mut Context<Self>,
+    ) {
+        let (agent_kind, workspace_id, workspace_path, project_id, project_name) = {
+            let state = self.store.read(cx).state();
+            let record = state.agents.iter().find(|s| s.id == session);
+            let ws = record.and_then(|s| state.workspace(&s.workspace_id));
+            let project = ws.and_then(|w| state.projects.iter().find(|p| p.id == w.project_id));
+            (
+                record.map(|s| s.kind.clone()),
+                record.map(|s| s.workspace_id.clone()),
+                ws.map(|w| w.path.clone()),
+                ws.map(|w| w.project_id.clone()),
+                project.map(|p| p.name.clone()),
+            )
+        };
+        let ts = now_ms();
+        let request_id = generate_request_id(ts);
+        let mut folder_rel = format!("prototypes/{request_id}");
+        let mut attachments = Vec::new();
+        if let Some(ws_path) = workspace_path.as_deref()
+            && Path::new(ws_path).is_dir()
+        {
+            match create_prototype_request_folder(
+                Path::new(ws_path),
+                &PrototypeManifestInput {
+                    request_id: &request_id,
+                    prompt: &matched.clean_prompt,
+                    agent: agent_kind.as_deref(),
+                    session_id: Some(session),
+                    project_id: project_id.as_deref(),
+                    project_name: project_name.as_deref(),
+                    workspace_id: workspace_id.as_deref(),
+                    count,
+                    now_ms: ts,
+                },
+            ) {
+                Ok(created) => {
+                    folder_rel = created.folder_rel;
+                    if created.wrote_to_disk {
+                        attachments.push(PromptAttachment {
+                            path: created.manifest_rel,
+                        });
+                    }
+                }
+                Err(reason) => {
+                    self.session_notices.insert(
+                        session.to_owned(),
+                        format!("Could not prepare prototype folder: {reason}"),
+                    );
+                }
+            }
+        }
+        let text =
+            build_prototype_agent_prompt(&matched, &folder_rel, count, agent_kind.as_deref());
+        if queueing {
+            self.queue_prompt_with_attachments(session, text, attachments, composer, cx);
+        } else {
+            self.send_prompt_with_attachments(session, text, attachments, composer, cx);
+        }
+    }
+
     /// The service's answer to a prompt or a queued prompt: an accepted one clears the draft; a refused one keeps it
     /// with the sentence.
-    fn finish_prompt<T>(
+    fn finish_prompt_with_checklist<T>(
         &mut self,
         session: &str,
         composer: Entity<Composer>,
+        sent_updates: usize,
         answer: Result<T, Refusal>,
         cx: &mut Context<Self>,
     ) {
         self.session_calls.remove(session);
+        if answer.is_ok() && sent_updates > 0 {
+            ensure_session_cards(cx)
+                .0
+                .checklist_mut(session)
+                .ack_sent(sent_updates);
+        }
         composer.update(cx, |composer, cx| match answer {
             Ok(_) => {
                 composer.set_disabled_reason(None, cx);
@@ -945,21 +1243,46 @@ impl Shell {
         composer: Entity<Composer>,
         cx: &mut Context<Self>,
     ) {
+        if self.intercept_prototype_prompt(session, &text, true, composer.clone(), cx) {
+            return;
+        }
+        self.queue_prompt_with_attachments(session, text, Vec::new(), composer, cx);
+    }
+
+    fn queue_prompt_with_attachments(
+        &mut self,
+        session: &str,
+        text: String,
+        attachments: Vec<PromptAttachment>,
+        composer: Entity<Composer>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(service) = self.begin_session_call(session, SessionCall::Queueing, cx) else {
             return;
         };
+        let (sent_updates, unseen_block) = cx
+            .try_global::<SessionCardsGlobal>()
+            .and_then(|global| global.0.checklist(session))
+            .map(|checklist| {
+                (
+                    checklist.unseen_update_count(),
+                    checklist.unseen_update_block(),
+                )
+            })
+            .unwrap_or((0, None));
+        let text = attach_checklist_updates(text, unseen_block);
         let params = AgentQueueParams {
             session: session.to_owned(),
             text,
             request_id: None,
-            attachments: Vec::new(),
+            attachments,
         };
         let id = session.to_owned();
         let shell = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let answer = service.agent_queue(params).await;
             let _ = shell.update(cx, |shell, cx| {
-                shell.finish_prompt(&id, composer, answer, cx);
+                shell.finish_prompt_with_checklist(&id, composer, sent_updates, answer, cx);
             });
         })
         .detach();
@@ -1048,6 +1371,138 @@ impl Shell {
             TranscriptAction::Answer { request_id, answer } => (request_id, answer),
             TranscriptAction::Secret { request_id, action } => {
                 return self.secret_card_action(&request_id, action, cx);
+            }
+            TranscriptAction::Summary(summary_action) => {
+                match summary_action {
+                    SummaryAction::OpenUrl(url) => cx.open_url(&url),
+                    SummaryAction::CopyUrl(url) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(url.to_string()));
+                    }
+                    SummaryAction::OpenFile(path) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(path.to_string()));
+                    }
+                    SummaryAction::OpenArtifact(path) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(path.to_string()));
+                        let ws_path = {
+                            let state = self.store.read(cx).state();
+                            state
+                                .agents
+                                .iter()
+                                .find(|record| record.id == session)
+                                .and_then(|record| state.workspace(&record.workspace_id))
+                                .map(|ws| ws.path.clone())
+                        };
+                        if let Some(url) = ws_path
+                            .as_deref()
+                            .and_then(|ws| resolve_prototype_artifact_url(Path::new(ws), &path))
+                        {
+                            cx.open_url(&url);
+                        }
+                    }
+                    SummaryAction::Toggle(_) | SummaryAction::OpenPlan | SummaryAction::Tree(_) => {
+                    }
+                }
+                return;
+            }
+            TranscriptAction::Checklist { action, .. } => {
+                match action {
+                    ChecklistAction::Toggle { entry_id, done } => {
+                        ensure_session_cards(cx)
+                            .0
+                            .checklist_mut(session)
+                            .toggle(&entry_id, done);
+                        cx.notify();
+                    }
+                    ChecklistAction::SetNote { entry_id, note } => {
+                        ensure_session_cards(cx)
+                            .0
+                            .checklist_mut(session)
+                            .set_note(&entry_id, note.to_string());
+                        cx.notify();
+                    }
+                    ChecklistAction::AddItem { text } => {
+                        ensure_session_cards(cx)
+                            .0
+                            .checklist_mut(session)
+                            .add_item(text.to_string());
+                        cx.notify();
+                    }
+                    ChecklistAction::RemoveItem { entry_id } => {
+                        ensure_session_cards(cx)
+                            .0
+                            .checklist_mut(session)
+                            .remove_item(&entry_id);
+                        cx.notify();
+                    }
+                    ChecklistAction::SendUpdates => {
+                        let (sent_updates, text) = {
+                            let cards = ensure_session_cards(cx);
+                            let checklist = cards.0.checklist_mut(session);
+                            (
+                                checklist.unseen_update_count(),
+                                checklist.unseen_update_block(),
+                            )
+                        };
+                        let Some(text) = text else {
+                            return;
+                        };
+                        let Some(service) = self.service.clone() else {
+                            return;
+                        };
+                        let id = session.to_owned();
+                        let shell = cx.entity().downgrade();
+                        let params = AgentPromptParams {
+                            session: session.to_owned(),
+                            text,
+                            force: false,
+                            attachments: Vec::new(),
+                        };
+                        cx.spawn(async move |_, cx| {
+                            let result = service.agent_prompt(params).await;
+                            let _ = shell.update(cx, |_, cx| {
+                                if result.is_ok() {
+                                    ensure_session_cards(cx)
+                                        .0
+                                        .checklist_mut(&id)
+                                        .ack_sent(sent_updates);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                }
+                return;
+            }
+            TranscriptAction::Question { request_id, answer } => {
+                let selected: Vec<String> = answer
+                    .selected
+                    .iter()
+                    .map(|item| item.to_string())
+                    .collect();
+                let summary = format_question_answer(&selected, answer.free_text.as_deref());
+                if summary.is_empty() {
+                    return;
+                }
+                ensure_session_cards(cx).0.record_question_answer(
+                    session,
+                    &request_id,
+                    summary.clone(),
+                );
+                if let Some(service) = self.service.clone() {
+                    let params = AgentPromptParams {
+                        session: session.to_owned(),
+                        text: format!("[Question {request_id}] {summary}"),
+                        force: false,
+                        attachments: Vec::new(),
+                    };
+                    cx.spawn(async move |_, _| {
+                        let _ = service.agent_prompt(params).await;
+                    })
+                    .detach();
+                }
+                cx.notify();
+                return;
             }
         };
         let request_id = request_id.to_string();

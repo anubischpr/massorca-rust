@@ -178,6 +178,25 @@ pub fn session_details(session: &AgentSession) -> Vec<String> {
     if let Some(parent) = &session.parent_id {
         lines.push(format!("parent: {parent}"));
     }
+    if let Some(policy) = session.meta.bring_back_policy
+        && let Some(name) = policy.as_str()
+    {
+        lines.push(format!("bring-back policy: {name}"));
+    }
+    if let Some(state) = session.meta.bring_back_state
+        && let Some(name) = state.as_str()
+    {
+        lines.push(format!("bring-back state: {name}"));
+    }
+    if !session.meta.bring_back_conflicts.is_empty() {
+        lines.push(format!(
+            "bring-back conflicts: {}",
+            session.meta.bring_back_conflicts.join(", ")
+        ));
+    }
+    if let Some(error) = &session.meta.bring_back_error {
+        lines.push(format!("bring-back error: {error}"));
+    }
     if session.brought_back_at_ms.is_some() {
         lines.push("brought back: yes".to_owned());
     }
@@ -257,6 +276,15 @@ fn tree_line(session: &AgentSession, indent: &str) -> String {
 
 /// What a bring-back did: the merge, the prompt and its note.
 pub fn bring_back_lines(result: &BringBackResult) -> Vec<String> {
+    if !result.merged
+        && result.child.brought_back_at_ms.is_none()
+        && let Some(note) = &result.note
+    {
+        return vec![
+            format!("dry-run check for session {}", result.child.id),
+            format!("note: {note}"),
+        ];
+    }
     let mut lines = vec![format!("brought back session {}", result.child.id)];
     lines.push(match &result.merge_commit {
         Some(commit) => format!("merged: {commit}"),

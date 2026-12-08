@@ -143,3 +143,63 @@ fn output_without_a_dotted_number_has_no_version() {
     assert_eq!(parse_version_output("released in 2024"), None);
     assert_eq!(parse_version_output(""), None);
 }
+
+#[cfg(windows)]
+#[test]
+fn git_bash_is_detected_from_git_for_windows_and_ignores_system_root_wsl_launcher() {
+    use massorca_core_terminal::shell::EnvSnapshot;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let git_root = dir.path().join("Git");
+    let bash = git_root.join("bin").join("bash.exe");
+    let cmd_dir = git_root.join("cmd");
+    std::fs::create_dir_all(bash.parent().expect("bin dir")).expect("mkdir bin");
+    std::fs::create_dir_all(&cmd_dir).expect("mkdir cmd");
+    std::fs::write(&bash, b"").expect("write bash.exe");
+    std::fs::write(cmd_dir.join("git.exe"), b"").expect("write git.exe");
+
+    let system_root = dir.path().join("Windows");
+    let wsl_bash = system_root.join("System32").join("bash.exe");
+    std::fs::create_dir_all(wsl_bash.parent().expect("system32")).expect("mkdir system32");
+    std::fs::write(&wsl_bash, b"").expect("write wsl bash");
+
+    let spec = ToolSpec {
+        id: "git-bash",
+        kind: ToolKind::Shell,
+        program: "git-bash",
+        version_args: None,
+    };
+    let env = EnvSnapshot::from_pairs([
+        (
+            "PATH",
+            wsl_bash
+                .parent()
+                .expect("system32")
+                .to_string_lossy()
+                .as_ref(),
+        ),
+        ("SystemRoot", system_root.to_string_lossy().as_ref()),
+        ("ProgramFiles", dir.path().to_string_lossy().as_ref()),
+    ]);
+
+    let found = probe_tool(&spec, &env, SECOND);
+    assert_eq!(found.kind, ToolKind::Shell);
+    assert_eq!(found.state, ToolState::Present);
+    assert_eq!(found.version, None);
+    assert_eq!(found.path.as_deref(), Some(bash.to_string_lossy().as_ref()));
+
+    let without_git_for_windows = EnvSnapshot::from_pairs([
+        (
+            "PATH",
+            wsl_bash
+                .parent()
+                .expect("system32")
+                .to_string_lossy()
+                .as_ref(),
+        ),
+        ("SystemRoot", system_root.to_string_lossy().as_ref()),
+    ]);
+    let missing = probe_tool(&spec, &without_git_for_windows, SECOND);
+    assert_eq!(missing.state, ToolState::Missing);
+    assert_eq!(missing.path, None);
+}

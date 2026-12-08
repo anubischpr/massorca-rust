@@ -2,10 +2,14 @@
 //! echo, a host-key or confirm question as an explicit yes whose default is no, and a notice shown without waiting.
 
 use std::io::{self, IsTerminal, Write};
+use std::sync::Arc;
 
+use massorca_client::Hosts;
+use massorca_core_remote::ssh::find_system_ssh;
 use massorca_core_remote::ssh_prompt::{
-    AnswerCancel, AnswerError, Prompt, PromptAnswerer, PromptKind, escape_for_display,
+    AnswerCancel, AnswerError, Prompt, PromptAnswerer, PromptKind, PromptSetup, escape_for_display,
 };
+use massorca_core_remote::ssh_version::{AskpassBrokering, probe};
 use zeroize::Zeroizing;
 
 use crate::secret_input::{Echo, prompt_line};
@@ -82,6 +86,42 @@ fn failed(error: io::Error) -> AnswerError {
     AnswerError::Failed(error.to_string())
 }
 
+/// Returns terminal askpass prompts when stdin is a terminal, `name` dials through an SSH route, and the system
+/// OpenSSH supports `SSH_ASKPASS_REQUIRE=force`. Direct hosts, non-terminal runs, and older or unreadable ssh return
+/// `None` so batch mode and ssh-agent auth continue working unchanged.
+pub async fn route_prompts_for_terminal(hosts: &Hosts, name: &str) -> Option<PromptSetup> {
+    if !io::stdin().is_terminal() {
+        return None;
+    }
+    let route = hosts.route(name).ok().flatten()?;
+    let target = route.ssh_target;
+    tokio::task::spawn_blocking(move || terminal_prompts_if_supported(target))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn terminal_prompts_if_supported(target: String) -> Option<PromptSetup> {
+    let program = find_system_ssh().ok()?;
+    let report = probe(&program).ok()?;
+    let helper = std::env::current_exe().ok()?;
+    terminal_prompts_for_report(target, &report, helper)
+}
+
+fn terminal_prompts_for_report(
+    target: String,
+    report: &massorca_core_remote::ssh_version::VersionReport,
+    helper: std::path::PathBuf,
+) -> Option<PromptSetup> {
+    if report.brokering != AskpassBrokering::Available {
+        return None;
+    }
+    Some(PromptSetup {
+        helper,
+        answerer: Arc::new(TerminalPrompts { host: target }),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +161,40 @@ mod tests {
             labelled_prompt("vps\u{1b}[2J", "first\nsecond"),
             "[vps\\u{1b}[2J] first\\u{a}second"
         );
+    }
+
+    #[test]
+    fn terminal_route_prompts_require_openssh_8_4_or_later() {
+        use massorca_core_remote::ssh_version::{SshVersion, VersionReport};
+        let helper = std::path::PathBuf::from("massorca");
+        let available = VersionReport {
+            banner: "OpenSSH_9.6p1".to_owned(),
+            version: Some(SshVersion { major: 9, minor: 6 }),
+            brokering: AskpassBrokering::Available,
+        };
+        assert!(
+            terminal_prompts_for_report(
+                "deploy@vps.example".to_owned(),
+                &available,
+                helper.clone()
+            )
+            .is_some()
+        );
+        for brokering in [AskpassBrokering::TooOld, AskpassBrokering::Unknown] {
+            let unsupported = VersionReport {
+                banner: "OpenSSH_8.3p1".to_owned(),
+                version: None,
+                brokering,
+            };
+            assert!(
+                terminal_prompts_for_report(
+                    "deploy@vps.example".to_owned(),
+                    &unsupported,
+                    helper.clone()
+                )
+                .is_none(),
+                "{brokering:?}"
+            );
+        }
     }
 }

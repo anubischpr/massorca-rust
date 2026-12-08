@@ -562,6 +562,14 @@ pub const FILE_UNREADABLE: &str = "file.unreadable";
 pub const FILE_NOT_RECORDED: &str = "file.not_recorded";
 /// `file.read_recorded` named a path that is not an absolute local path: a relative, UNC or device spelling.
 pub const FILE_PATH_REFUSED: &str = "file.path_refused";
+/// No browser tab with the given id exists in the service's registry (decision 0254).
+pub const BROWSER_TAB_NOT_FOUND: &str = "browser.tab_not_found";
+/// No prototype set with the given id was found in scope (decision 0255).
+pub const PROTOTYPE_NOT_FOUND: &str = "prototype.not_found";
+/// No annotation pin with the given id or selector exists on the prototype set (decision 0255).
+pub const PROTOTYPE_PIN_NOT_FOUND: &str = "prototype.pin_not_found";
+/// A prototype request manifest or annotations file could not be parsed (decision 0255).
+pub const PROTOTYPE_INVALID_MANIFEST: &str = "prototype.invalid_manifest";
 /// No orchestration Run has the id given (decision 0190).
 pub const ORCHESTRATION_RUN_NOT_FOUND: &str = "orchestration.run_not_found";
 /// No task of an orchestration Run has the id given (decision 0190).
