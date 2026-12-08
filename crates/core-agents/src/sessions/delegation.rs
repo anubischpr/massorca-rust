@@ -22,7 +22,7 @@ use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::{Workspace, WorkspaceCreateParams, WorkspaceKind};
 use serde_json::{Value, json};
 
-use super::{AgentError, Agents, Change, LiveRuns, lock, tokens_match};
+use super::{AgentError, Agents, Change, LiveRuns, lock};
 use crate::catalog::Catalog;
 use crate::credentials;
 use crate::instructions;
@@ -925,10 +925,7 @@ impl Agents {
 
     /// Refuses a call that carries a token unless it is the token of `session`'s live run (0055).
     fn check_run_token(&self, session: &str, token: &str) -> Result<(), AgentError> {
-        let matches = lock(&self.inner.status)
-            .get(session)
-            .is_some_and(|run| tokens_match(&run.token, token));
-        if matches {
+        if self.run_token_matches(session, token) {
             Ok(())
         } else {
             Err(AgentError::new(
@@ -2137,5 +2134,255 @@ then report"
             list.items[0].text.contains("finished: interrupted."),
             "{list:?}"
         );
+    }
+
+    fn declare_chat_fake_kind(profile: &Path, dir: &Path, id: &str, token_file: Option<&Path>) {
+        use massorca_process::test_executable::write_executable;
+
+        #[cfg(windows)]
+        let (program, body) = {
+            let program = dir.join(format!("{id}.cmd"));
+            let write_token = token_file.map_or_else(String::new, |file| {
+                let tmp = file.with_extension("tmp");
+                format!(
+                    "> \"{}\" echo %MASSORCA_AGENT_TOKEN%\r\nmove /y \"{}\" \"{}\" >nul\r\n",
+                    tmp.display(),
+                    tmp.display(),
+                    file.display()
+                )
+            });
+            let body = format!(
+                "@echo off\r\nif \"%1\"==\"--version\" (\r\n    echo 2.0.0\r\n    exit /b 0\r\n)\r\n{write_token}findstr \"^\"\r\n"
+            );
+            (program, body)
+        };
+        #[cfg(not(windows))]
+        let (program, body) = {
+            let program = dir.join(id);
+            let write_token = token_file.map_or_else(String::new, |file| {
+                let tmp = file.with_extension("tmp");
+                format!(
+                    "printf '%s' \"$MASSORCA_AGENT_TOKEN\" > \"{}\"\nmv \"{}\" \"{}\"\n",
+                    tmp.display(),
+                    tmp.display(),
+                    file.display()
+                )
+            });
+            let body = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n    echo \"2.0.0\"\n    exit 0\nfi\n{write_token}cat\n"
+            );
+            (program, body)
+        };
+        write_executable(&program, &body);
+        let kinds = profile.join("agents").join("kinds");
+        std::fs::create_dir_all(&kinds).unwrap();
+        let prompt_mode = if token_file.is_some() { "none" } else { "argv" };
+        let kind = serde_json::json!({
+            "id": id,
+            "name": id,
+            "program": [program.to_string_lossy()],
+            "prompt": { "mode": prompt_mode },
+            "status": { "mechanism": "none" },
+            "session_ref": { "assign": ["--session-id", "{ref}"] },
+            "resume": ["resume", "{ref}"],
+            "chat": { "adapter": "claude-stream-json", "min_version": "1.0.0", "max_major": 2 }
+        });
+        std::fs::write(kinds.join(format!("{id}.json")), kind.to_string()).unwrap();
+    }
+
+    fn wait_for_token(token_file: &Path) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(token_file) {
+                let token = raw.trim().to_owned();
+                if !token.is_empty() {
+                    return token;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!(
+            "timed out waiting for chat run token at {}",
+            token_file.display()
+        );
+    }
+
+    #[test]
+    fn a_live_chat_run_token_passes_validation_until_the_run_exits() {
+        use massorca_protocol::methods::agents::AgentHookParams;
+        use std::sync::Arc;
+
+        let (agents, _workspace_id, profile) = service();
+        let root = tempfile::tempdir().unwrap();
+        let work_dir = root.path().join("chat-app");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let token_file = root.path().join("chat-token.txt");
+        declare_chat_fake_kind(profile.path(), root.path(), "chat-fake", Some(&token_file));
+        declare_chat_fake_kind(profile.path(), root.path(), "child-fake", None);
+
+        let workspaces = &agents.inner.config.workspaces;
+        let project = workspaces
+            .add_project(ProjectAddParams {
+                icon: None,
+                path: work_dir.to_string_lossy().into_owned(),
+                name: Some("chat-app".to_owned()),
+                kind: None,
+                workspaces_root: None,
+            })
+            .unwrap();
+        let workspace = workspaces
+            .create_workspace(WorkspaceCreateParams {
+                startup_agent: None,
+                in_place: false,
+                project: project.id.clone(),
+                name: "main".to_owned(),
+                branch: None,
+                base: None,
+                existing_branch: false,
+                refresh_base: false,
+                path: None,
+                request_id: None,
+                no_setup: false,
+                unique_name: false,
+                name_generated: false,
+            })
+            .unwrap();
+
+        let parent = agents
+            .start_chat(
+                AgentStartParams {
+                    account: None,
+                    workspace: Some(workspace.id.clone()),
+                    kind: "chat-fake".to_owned(),
+                    prompt: None,
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    read_only: false,
+                    title: None,
+                    cols: None,
+                    rows: None,
+                    request_id: None,
+                    permission_mode: None,
+                    model: None,
+                    effort: None,
+                    fast: None,
+                    trust_vendor_home: None,
+                },
+                SecretGrant::Provide,
+                Box::new(crate::chat::TestAdapter::default()),
+            )
+            .unwrap();
+        struct StopOnDrop<'a>(&'a super::Agents, String);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.stop(&self.1, true);
+            }
+        }
+        let _stop_parent = StopOnDrop(&agents, parent.id.clone());
+        let token = wait_for_token(&token_file);
+
+        // (a) Live chat run token passes run_token_matches, check_run_token, run_identity, and delegate.
+        assert!(agents.run_token_matches(&parent.id, &token));
+        agents.check_run_token(&parent.id, &token).unwrap();
+        let identity = agents
+            .run_identity(&parent.id, &token)
+            .unwrap()
+            .expect("live chat run should resolve run_identity");
+        assert_eq!(identity.session, parent.id);
+        assert_eq!(identity.workspace, workspace.id);
+        assert_eq!(identity.project, project.id);
+
+        let delegated = agents
+            .for_caller(Some(Arc::new(identity)))
+            .delegate(
+                AgentDelegateParams {
+                    kind: Some("child-fake".to_owned()),
+                    token: Some(token.clone()),
+                    ..delegate_params(&parent.id, &new_id())
+                },
+                SecretGrant::Provide,
+            )
+            .unwrap();
+        let _ = agents.stop(&delegated.session.id, true);
+
+        // (b) Wrong or empty token is refused with AGENT_HOOK_REFUSED, and hook() remains closed to chat runs.
+        for bad in ["wrong-token", ""] {
+            assert!(!agents.run_token_matches(&parent.id, bad));
+            let err = agents.check_run_token(&parent.id, bad).unwrap_err();
+            assert_eq!(err.code, codes::AGENT_HOOK_REFUSED);
+            assert_eq!(agents.run_identity(&parent.id, bad).unwrap(), None);
+            let delegate_err = agents
+                .delegate(
+                    AgentDelegateParams {
+                        kind: Some("child-fake".to_owned()),
+                        token: Some(bad.to_owned()),
+                        ..delegate_params(&parent.id, &new_id())
+                    },
+                    SecretGrant::Provide,
+                )
+                .unwrap_err();
+            assert_eq!(delegate_err.code, codes::AGENT_HOOK_REFUSED);
+        }
+        let hook_err = agents
+            .hook(&AgentHookParams {
+                session: parent.id.clone(),
+                token: token.clone(),
+                event: "Stop".to_owned(),
+                payload: None,
+            })
+            .unwrap_err();
+        assert_eq!(hook_err.code, codes::AGENT_HOOK_REFUSED);
+
+        // (c) After the chat run exits, the token is refused (both when removed and if an exited run remains).
+        let run = agents.chat_run(&parent.id).expect("live chat run");
+        agents.stop(&parent.id, true).unwrap();
+        assert!(run.pipe.has_exited());
+        assert_eq!(
+            agents.show(&parent.id).unwrap().execution.state,
+            super::TerminalState::Exited
+        );
+        assert!(!agents.run_token_matches(&parent.id, &token));
+        assert_eq!(
+            agents.check_run_token(&parent.id, &token).unwrap_err().code,
+            codes::AGENT_HOOK_REFUSED
+        );
+        assert_eq!(agents.run_identity(&parent.id, &token).unwrap(), None);
+
+        lock(&agents.inner.chat_runs).insert(parent.id.clone(), run);
+        assert!(!agents.run_token_matches(&parent.id, &token));
+        assert_eq!(
+            agents.check_run_token(&parent.id, &token).unwrap_err().code,
+            codes::AGENT_HOOK_REFUSED
+        );
+        assert_eq!(agents.run_identity(&parent.id, &token).unwrap(), None);
+        lock(&agents.inner.chat_runs).remove(&parent.id);
+
+        // Resuming the chat session registers a fresh token while the previous token stays refused.
+        agents.set_check_settings(crate::check_retry::CheckSettings {
+            runner: Some(Arc::new(|_, _| crate::account_check::CheckRun {
+                run: crate::account_check::RunOutput {
+                    exit: Some(0),
+                    output: "2.0.0".to_owned(),
+                },
+                timed_out: false,
+            })),
+            ..crate::check_retry::CheckSettings::default()
+        });
+        std::fs::remove_file(&token_file).unwrap();
+        agents
+            .resume(&parent.id, None, SecretGrant::Provide)
+            .unwrap();
+        let resumed_token = wait_for_token(&token_file);
+        assert_ne!(resumed_token, token);
+        assert!(!agents.run_token_matches(&parent.id, &token));
+        assert!(agents.run_token_matches(&parent.id, &resumed_token));
+        agents.check_run_token(&parent.id, &resumed_token).unwrap();
+        assert!(
+            agents
+                .run_identity(&parent.id, &resumed_token)
+                .unwrap()
+                .is_some()
+        );
+        agents.stop(&parent.id, true).unwrap();
     }
 }

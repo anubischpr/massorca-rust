@@ -1067,7 +1067,7 @@ impl Agents {
             live.insert(
                 session_id.clone(),
                 LiveRun {
-                    token,
+                    token: token.clone(),
                     rules: HookRules::of(&decl),
                     prompt: PromptRules::of(&decl),
                     pending: plan.pending_prompt.as_deref().map(PendingPrompt::new),
@@ -1100,8 +1100,8 @@ impl Agents {
                 .spawn_chat_run(
                     &session_id,
                     plan,
-                    &workspace.id,
-                    &workspace.path,
+                    token,
+                    &workspace,
                     adapter,
                     decl.prompt.mention.clone(),
                 )
@@ -1484,7 +1484,7 @@ impl Agents {
             live.insert(
                 row.id.clone(),
                 LiveRun {
-                    token,
+                    token: token.clone(),
                     rules: HookRules::of(&decl),
                     prompt: PromptRules::of(&decl),
                     pending: None,
@@ -1511,8 +1511,8 @@ impl Agents {
                 .spawn_chat_run(
                     &row.id,
                     plan,
-                    &workspace.id,
-                    &workspace.path,
+                    token,
+                    &workspace,
                     adapter,
                     decl.prompt.mention.clone(),
                 )
@@ -1681,9 +1681,15 @@ impl Agents {
 
     /// Whether `token` is the run token of a live run of `session`, compared in constant time.
     pub fn run_token_matches(&self, session: &str, token: &str) -> bool {
-        lock(&self.inner.status)
+        let matched = lock(&self.inner.status)
             .get(session)
-            .is_some_and(|run| !run.token.is_empty() && tokens_match(&run.token, token))
+            .is_some_and(|run| !run.token.is_empty() && tokens_match(&run.token, token));
+        if matched {
+            return true;
+        }
+        lock(&self.inner.chat_runs).get(session).is_some_and(|run| {
+            !run.pipe.has_exited() && !run.token.is_empty() && tokens_match(&run.token, token)
+        })
     }
 
     /// Applies one hook report (0053). An unknown session, a run that has ended, or a wrong token is refused with

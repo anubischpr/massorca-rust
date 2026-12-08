@@ -20,6 +20,7 @@ use massorca_protocol::methods::chat::{
     ChatSnapshot, DEFAULT_PAGE_ITEMS, KindChat, MAX_PAGE_ITEMS, NoticeLevel, RunType, TurnState,
 };
 use massorca_protocol::methods::terminals::TerminalState;
+use massorca_protocol::methods::workspaces::Workspace;
 
 use super::{
     AgentError, Agents, Change, LiveRuns, RunRef, activity_of, gone, lock, not_live, running,
@@ -54,7 +55,8 @@ pub(super) enum Started {
 pub(crate) struct ChatRun {
     /// Names the run in the session row, as a terminal id names a terminal run (decision 0058).
     pub(crate) run_id: String,
-    pipe: Arc<pipe::PipeRun>,
+    pub(crate) token: String,
+    pub(super) pipe: Arc<pipe::PipeRun>,
     adapter: Mutex<Box<dyn ChatAdapter>>,
     /// A queued prompt is being sent (decision 0084).
     pub(crate) delivering: AtomicBool,
@@ -186,8 +188,8 @@ impl Agents {
         &self,
         session: &str,
         plan: LaunchPlan,
-        workspace_id: &str,
-        cwd: &str,
+        token: String,
+        workspace: &Workspace,
         mut adapter: Box<dyn ChatAdapter>,
         mention: Option<String>,
     ) -> Result<Arc<ChatRun>, AgentError> {
@@ -198,12 +200,12 @@ impl Agents {
         let mut env: Vec<_> = plan.env.into_iter().collect();
         env.push((
             "MASSORCA_WORKSPACE_ID".to_owned(),
-            massorca_core_terminal::EnvValue::new(workspace_id.to_owned()),
+            massorca_core_terminal::EnvValue::new(workspace.id.clone()),
         ));
         let spec = PipeSpec {
             program: plan.program,
             args: adapter.launch_args(plan.args),
-            cwd: cwd.into(),
+            cwd: (&workspace.path).into(),
             env,
             remove_env: plan.remove_env,
         };
@@ -228,6 +230,7 @@ impl Agents {
         let pipe = pipe::spawn(&spec, on_line, on_exit)?;
         let run = Arc::new(ChatRun {
             run_id,
+            token,
             pipe,
             adapter: Mutex::new(adapter),
             delivering: AtomicBool::new(false),
