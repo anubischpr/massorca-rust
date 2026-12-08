@@ -8,6 +8,7 @@ mod handle_path;
 mod location;
 mod open;
 mod pinned_dir;
+pub mod prototypes;
 mod spelling;
 
 pub use location::{Refusal, check_location, is_within};
