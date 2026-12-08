@@ -4,11 +4,13 @@
 
 use std::time::Instant;
 
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{Modifiers, TestAppContext, VisualTestContext, px};
 use massorca_client::AttachUpdate;
 use massorca_protocol::methods::terminals::{
     AttachMode, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalExit, TerminalState,
 };
+use massorca_ui::components::browser_chrome::BrowserAction;
+use massorca_ui::components::toast::{ToastKind, ToastSpec, Toasts};
 use massorca_ui::components::work_panel_tabs::WorkTabsAction;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -16,7 +18,9 @@ use tokio::sync::oneshot;
 use super::service_tests::{Rig, click, connected, draw, rig};
 use super::work_panel::PANE_WAIT_FRAMES;
 use super::*;
-use crate::model::work_panel::{NEW_TERMINAL_COLS, NEW_TERMINAL_ROWS};
+use crate::model::work_panel::{
+    LogicalRect, NEW_TERMINAL_COLS, NEW_TERMINAL_ROWS, rects_overlap, scale_rect_to_physical,
+};
 use crate::service::{
     Command, ConnectionState, Refusal, Script, StoreUpdate, StreamEnd, TerminalCommand,
     TerminalStreamItem, TerminalWrite,
@@ -626,5 +630,226 @@ fn a_new_terminal_starts_the_shell_the_settings_name_and_the_host_default_when_e
             program: "pwsh".into(),
             args: Vec::new(),
         })
+    );
+}
+
+fn open_browser_in_work_panel(rig: &mut Rig, cx: &mut VisualTestContext) -> String {
+    rig.shell.update(cx, |shell, cx| {
+        shell.model.show_region(Region::WorkPanel);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    draw(cx);
+    click(cx, "New browser tab");
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        shell
+            .browser
+            .active_browser_id
+            .clone()
+            .expect("browser tab is active")
+    })
+}
+
+fn to_logical_rect(bounds: gpui::Bounds<gpui::Pixels>) -> LogicalRect {
+    LogicalRect {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+    }
+}
+
+#[gpui::test]
+fn opening_a_browser_tab_syncs_bounds_dpi_and_visibility(cx: &mut TestAppContext) {
+    let (mut rig, cx) = start_page(cx);
+    let browser_id = open_browser_in_work_panel(&mut rig, cx);
+
+    assert!(cx.debug_bounds("work-tab-0").is_some());
+    assert!(cx.debug_bounds("browser-content").is_some());
+    assert!(cx.debug_bounds("browser-webview-host").is_some());
+    assert!(cx.debug_bounds("browser-placeholder").is_none());
+
+    let scale = cx.update(|window, _| window.scale_factor());
+    rig.shell.read_with(cx, |shell, _| {
+        let view = shell.browser.views.get(&browser_id).expect("browser view");
+        let sync = view.host_sync.borrow();
+        assert!(sync.visible);
+        let logical = sync.last_logical_bounds.expect("logical bounds recorded");
+        assert!(logical.is_non_empty());
+        assert_eq!(sync.last_scale_factor, Some(scale));
+        assert_eq!(
+            sync.last_physical_bounds,
+            Some(scale_rect_to_physical(logical, scale))
+        );
+    });
+}
+
+#[gpui::test]
+fn opening_command_palette_hides_browser_webview_behind_sunken_placeholder(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = start_page(cx);
+    let browser_id = open_browser_in_work_panel(&mut rig, cx);
+
+    cx.update(|window, cx| {
+        rig.shell
+            .update(cx, |shell, cx| shell.toggle_palette(window, cx));
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("command-palette").is_some());
+    assert!(cx.debug_bounds("browser-placeholder").is_some());
+    assert!(cx.debug_bounds("browser-webview-host").is_none());
+    rig.shell.read_with(cx, |shell, _| {
+        let sync = shell.browser.views[&browser_id].host_sync.borrow();
+        assert!(!sync.visible);
+        assert!(sync.focus_returned_count >= 1);
+    });
+
+    cx.update(|window, cx| {
+        rig.shell
+            .update(cx, |shell, cx| shell.toggle_palette(window, cx));
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("browser-placeholder").is_none());
+    assert!(cx.debug_bounds("browser-webview-host").is_some());
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(shell.browser.views[&browser_id].host_sync.borrow().visible);
+    });
+}
+
+#[gpui::test]
+fn opening_a_modal_dialog_hides_browser_webview_behind_sunken_placeholder(cx: &mut TestAppContext) {
+    let (mut rig, cx) = start_page(cx);
+    let browser_id = open_browser_in_work_panel(&mut rig, cx);
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.stop_prompt = Some("t1".to_owned());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("browser-placeholder").is_some());
+    assert!(cx.debug_bounds("browser-webview-host").is_none());
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(!shell.browser.views[&browser_id].host_sync.borrow().visible);
+    });
+
+    click(cx, "dialog-cancel");
+    draw(cx);
+
+    assert!(cx.debug_bounds("browser-placeholder").is_none());
+    assert!(cx.debug_bounds("browser-webview-host").is_some());
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(shell.browser.views[&browser_id].host_sync.borrow().visible);
+    });
+}
+
+#[gpui::test]
+fn switching_between_browser_and_terminal_tabs_toggles_webview_visibility(cx: &mut TestAppContext) {
+    let (mut rig, cx) = start_page(cx);
+    let _items = open_and_show(&mut rig, cx);
+
+    cx.update(|window, cx| {
+        rig.shell.update(cx, |shell, cx| {
+            shell.open_browser_tab("w1", Some("https://example.com"), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    let browser_id = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .browser
+            .active_browser_id
+            .clone()
+            .expect("browser tab active")
+    });
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(shell.browser.views[&browser_id].host_sync.borrow().visible);
+    });
+
+    click(cx, "work-tab-0");
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(!shell.browser.views[&browser_id].host_sync.borrow().visible);
+    });
+
+    click(cx, "work-tab-1");
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(shell.browser.views[&browser_id].host_sync.borrow().visible);
+    });
+}
+
+#[gpui::test]
+fn clicking_outside_browser_page_hands_focus_back_to_gpui(cx: &mut TestAppContext) {
+    let (mut rig, cx) = start_page(cx);
+    let browser_id = open_browser_in_work_panel(&mut rig, cx);
+
+    let before = rig.shell.read_with(cx, |shell, _| {
+        shell.browser.views[&browser_id]
+            .host_sync
+            .borrow()
+            .focus_returned_count
+    });
+    let outside =
+        cx.debug_bounds("canvas").expect("canvas drawn").origin + gpui::point(px(24.0), px(24.0));
+    cx.simulate_click(outside, Modifiers::none());
+    cx.run_until_parked();
+
+    rig.shell.read_with(cx, |shell, _| {
+        let sync = shell.browser.views[&browser_id].host_sync.borrow();
+        assert!(sync.focus_returned_count > before);
+    });
+
+    cx.update(|window, cx| {
+        rig.shell.update(cx, |shell, cx| {
+            shell.browser_action(&browser_id, BrowserAction::FocusPage, window, cx);
+        });
+    });
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(
+            shell.browser.views[&browser_id]
+                .host_sync
+                .borrow()
+                .focus_page_count,
+            1
+        );
+    });
+}
+
+#[gpui::test]
+fn toasts_move_away_from_browser_page_rectangle_when_browser_tab_is_visible(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = start_page(cx);
+    cx.update(|_, cx| {
+        Toasts::show(cx, ToastSpec::new(ToastKind::Info, "Workspace ready"));
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("toast-host-right").is_some());
+    assert!(cx.debug_bounds("toast-host-left").is_none());
+
+    let _browser_id = open_browser_in_work_panel(&mut rig, cx);
+    let left_host = cx
+        .debug_bounds("toast-host-left")
+        .expect("toast moves to the left lane away from the browser tab");
+    assert!(cx.debug_bounds("toast-host-right").is_none());
+    let browser_rect = to_logical_rect(
+        cx.debug_bounds("browser-content")
+            .expect("browser page bounds"),
+    );
+    let toast_rect = to_logical_rect(left_host);
+    assert!(
+        !rects_overlap(toast_rect, browser_rect),
+        "left toast lane must not overlap the browser page rectangle"
     );
 }

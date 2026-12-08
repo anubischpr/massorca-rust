@@ -26,12 +26,14 @@ use crate::model::regions::Region;
 use crate::model::shell::{ServiceNotice, ServiceTone};
 use crate::model::shell_state::ShellModel;
 use crate::model::teams::{BoardOwner, TeamPage};
+use crate::model::work_panel::ToastPlacement;
 use gpui::{
     AnyElement, App, Context, Div, FocusHandle, IntoElement, MouseButton, WeakEntity, Window, div,
     prelude::*, px,
 };
 use massorca_ui::components::error_state::{ErrorState, ErrorStateVariant};
 use massorca_ui::components::rose_logo::rose_logo;
+use massorca_ui::components::toast::Toasts;
 use massorca_ui::theme::box_shadows;
 use massorca_ui::tokens::{
     LAYOUT_CONVERSATION_MIN, LAYOUT_CONVERSATION_READING, RADIUS_CANVAS, RADIUS_LG, SIZE_TOOLBAR,
@@ -73,6 +75,8 @@ pub(super) struct PageFrames<'a> {
     pub room: Option<teams::RoomFrame>,
     /// The New or Edit routine form, while the Canvas shows that page.
     pub routine_form: Option<&'a teams::RoutineForm>,
+    /// Where the Canvas toast stack anchors to stay clear of any active browser tab.
+    pub toast_placement: ToastPlacement,
 }
 
 pub(super) fn canvas(
@@ -88,6 +92,7 @@ pub(super) fn canvas(
     let shell = cx.entity().downgrade();
     let mut work = pages.work_panel.take();
     let mut project = pages.project.take();
+    let toast_placement = pages.toast_placement;
     let surface = div()
         .debug_selector(|| "canvas".to_owned())
         .track_focus(zones.get(Zone::Conversation))
@@ -119,15 +124,32 @@ pub(super) fn canvas(
                 body,
             )
         }));
-    surface.children(overlay.map(|region| {
-        let body = region_body(region, &mut work, &mut project, cx);
-        overlay_panel(
-            region,
-            zones.get(Zone::of_region(region)).clone(),
-            &theme,
-            body,
-        )
-    }))
+    let toast_host = match toast_placement {
+        ToastPlacement::BottomRight => div()
+            .debug_selector(|| "toast-host-right".to_owned())
+            .absolute()
+            .inset_0()
+            .child(Toasts::stack(cx)),
+        ToastPlacement::BottomLeft { lane_width, .. } => div()
+            .debug_selector(|| "toast-host-left".to_owned())
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(px(lane_width))
+            .child(Toasts::stack(cx)),
+    };
+    surface
+        .children(overlay.map(|region| {
+            let body = region_body(region, &mut work, &mut project, cx);
+            overlay_panel(
+                region,
+                zones.get(Zone::of_region(region)).clone(),
+                &theme,
+                body,
+            )
+        }))
+        .child(toast_host)
 }
 
 /// The body of a region, taken once: the Work panel's pane or the Project sidebar's body, and
