@@ -7,6 +7,13 @@ use std::time::Instant;
 use gpui::{Modifiers, TestAppContext, VisualTestContext, px};
 use massorca_client::AttachUpdate;
 use massorca_profile::Profile;
+use massorca_protocol::methods::browser::{
+    BrowserCloseParams, BrowserClosed, BrowserList, BrowserSwitchParams, BrowserTab,
+};
+use massorca_protocol::methods::files::{
+    FileDiffTarget, FileRead, FileReadParams, FileTab, FileTabKind,
+};
+use massorca_protocol::methods::git::diff::{DiffTarget, GitDiffFile, GitDiffFileParams};
 use massorca_protocol::methods::terminals::{
     AttachMode, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalExit, TerminalState,
 };
@@ -24,8 +31,8 @@ use crate::model::work_panel::{
     scale_rect_to_physical,
 };
 use crate::service::{
-    Command, ConnectionState, Refusal, Script, StoreUpdate, StreamEnd, TerminalCommand,
-    TerminalStreamItem, TerminalWrite,
+    BrowserCommand, Command, ConnectionState, FileCommand, Refusal, Script, StoreUpdate, StreamEnd,
+    TerminalCommand, TerminalStreamItem, TerminalWrite,
 };
 
 type TerminalReply = oneshot::Sender<Result<Terminal, Refusal>>;
@@ -1146,5 +1153,293 @@ fn browser_webview_storage_uses_isolated_profile_directory_from_temp_home(cx: &m
             Some(&expected_work_dir)
         );
         assert!(expected_work_dir.is_dir());
+    });
+}
+
+fn browser_switch_call(
+    script: &mut Script,
+) -> Option<(
+    BrowserSwitchParams,
+    oneshot::Sender<Result<BrowserTab, Refusal>>,
+)> {
+    find_call(script, |command| match command {
+        Command::Browser(BrowserCommand::Switch { params, reply }) => Some((params, reply)),
+        _ => None,
+    })
+}
+
+fn browser_close_call(
+    script: &mut Script,
+) -> Option<(
+    BrowserCloseParams,
+    oneshot::Sender<Result<BrowserClosed, Refusal>>,
+)> {
+    find_call(script, |command| match command {
+        Command::Browser(BrowserCommand::Close { params, reply }) => Some((params, reply)),
+        _ => None,
+    })
+}
+
+fn file_read_call(
+    script: &mut Script,
+) -> Option<(FileReadParams, oneshot::Sender<Result<FileRead, Refusal>>)> {
+    find_call(script, |command| match command {
+        Command::Files(FileCommand::Read { params, reply }) => Some((params, reply)),
+        _ => None,
+    })
+}
+
+fn git_diff_file_call(
+    script: &mut Script,
+) -> Option<(
+    GitDiffFileParams,
+    oneshot::Sender<Result<GitDiffFile, Refusal>>,
+)> {
+    find_call(script, |command| match command {
+        Command::GitDiffFile { params, reply } => Some((params, reply)),
+        _ => None,
+    })
+}
+
+#[gpui::test]
+fn service_browser_tabs_sync_open_switch_close_and_preview_badge_in_work_panel(
+    cx: &mut TestAppContext,
+) {
+    let (mut rig, cx) = start_page(cx);
+    rig.updates
+        .send(StoreUpdate::BrowserTabsOffered(true))
+        .expect("the store listens");
+    let preview_tab = BrowserTab {
+        id: "btab-1".to_owned(),
+        workspace_id: "w1".to_owned(),
+        url: "http://fix-login.orca.localhost:5173/".to_owned(),
+        title: Some("App Preview".to_owned()),
+        active: true,
+        preview: true,
+        target_url: Some("http://localhost:5173/".to_owned()),
+        preview_host: Some("fix-login.orca.localhost".to_owned()),
+        source_path: None,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    rig.updates
+        .send(StoreUpdate::BrowserTabChanged(preview_tab.clone()))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("work-tab-0").is_some());
+    assert!(cx.debug_bounds("browser-preview-badge").is_some());
+    assert!(cx.debug_bounds("browser-webview-host").is_some());
+    rig.shell.read_with(cx, |shell, cx| {
+        assert!(shell.model().region_visible(Region::WorkPanel));
+        assert_eq!(shell.browser.active_browser_id.as_deref(), Some("btab-1"));
+        assert_eq!(
+            shell.browser.views["btab-1"].address.read(cx).text(),
+            "http://fix-login.orca.localhost:5173/"
+        );
+    });
+
+    // A second tab becomes active via browser.tabs_changed list sync.
+    let second_tab = BrowserTab {
+        id: "btab-2".to_owned(),
+        workspace_id: "w1".to_owned(),
+        url: "https://example.com/docs".to_owned(),
+        title: Some("Docs".to_owned()),
+        active: true,
+        preview: false,
+        target_url: None,
+        preview_host: None,
+        source_path: None,
+        created_at_ms: 2,
+        updated_at_ms: 2,
+    };
+    let mut first_inactive = preview_tab;
+    first_inactive.active = false;
+    rig.updates
+        .send(StoreUpdate::BrowserTabsWorkspace {
+            workspace_id: "w1".to_owned(),
+            list: BrowserList {
+                tabs: vec![first_inactive, second_tab],
+                active_tab_id: Some("btab-2".to_owned()),
+            },
+        })
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.browser.active_browser_id.as_deref(), Some("btab-2"));
+        assert!(!shell.browser.views["btab-1"].host_sync.borrow().visible);
+        assert!(shell.browser.views["btab-2"].host_sync.borrow().visible);
+    });
+    assert!(cx.debug_bounds("browser-preview-badge").is_none());
+
+    // Clicking tab 0 sends browser.switch to the service and brings back the preview badge.
+    click(cx, "work-tab-0");
+    let (switch_params, switch_reply) =
+        browser_switch_call(&mut rig.script).expect("browser.switch call");
+    assert_eq!(switch_params.tab, "btab-1");
+    assert_eq!(switch_params.workspace.as_deref(), Some("w1"));
+    let _ = switch_reply;
+    draw(cx);
+    assert!(cx.debug_bounds("browser-preview-badge").is_some());
+
+    // Closing tab 0 sends browser.close and removes it cleanly.
+    click(cx, "close-0");
+    let (close_params, close_reply) =
+        browser_close_call(&mut rig.script).expect("browser.close call");
+    assert_eq!(close_params.tab, "btab-1");
+    let _ = close_reply.send(Ok(BrowserClosed {
+        tab_id: "btab-1".to_owned(),
+        workspace_id: "w1".to_owned(),
+        active_tab_id: Some("btab-2".to_owned()),
+    }));
+    cx.run_until_parked();
+    draw(cx);
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(!shell.browser.views.contains_key("btab-1"));
+        assert_eq!(shell.browser.active_browser_id.as_deref(), Some("btab-2"));
+    });
+}
+
+#[gpui::test]
+fn service_file_open_and_diff_tabs_sync_and_render_in_work_panel(cx: &mut TestAppContext) {
+    use base64::Engine as _;
+
+    let (mut rig, cx) = start_page(cx);
+    rig.updates
+        .send(StoreUpdate::BrowserTabsOffered(true))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::FileTabsOffered(true))
+        .expect("the store listens");
+
+    let file_tab = FileTab {
+        id: "ftab-1".to_owned(),
+        workspace_id: "w1".to_owned(),
+        kind: FileTabKind::File,
+        path: "README.md".to_owned(),
+        title: Some("README.md".to_owned()),
+        preview: false,
+        focus: true,
+        active: true,
+        diff_target: None,
+        browser_tab_id: None,
+        preview_url: None,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    rig.updates
+        .send(StoreUpdate::FileTabChanged(file_tab))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    let (read_params, read_reply) = file_read_call(&mut rig.script).expect("file.read call");
+    assert_eq!(read_params.workspace, "w1");
+    assert_eq!(read_params.path, "README.md");
+    read_reply
+        .send(Ok(FileRead {
+            path: "README.md".to_owned(),
+            size: 12,
+            offset: 0,
+            content_base64: Some(
+                base64::engine::general_purpose::STANDARD.encode(b"# Hello\nline"),
+            ),
+            binary: false,
+            too_large: false,
+        }))
+        .expect("file tab waits");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("work-file-header").is_some());
+    assert!(cx.debug_bounds("work-file-content").is_some());
+
+    // Open a diff tab with --staged --preview and focus.
+    let diff_tab = FileTab {
+        id: "ftab-2".to_owned(),
+        workspace_id: "w1".to_owned(),
+        kind: FileTabKind::Diff,
+        path: "src/lib.rs".to_owned(),
+        title: Some("lib.rs".to_owned()),
+        preview: true,
+        focus: true,
+        active: true,
+        diff_target: Some(FileDiffTarget::Staged),
+        browser_tab_id: None,
+        preview_url: None,
+        created_at_ms: 2,
+        updated_at_ms: 2,
+    };
+    rig.updates
+        .send(StoreUpdate::FileTabChanged(diff_tab))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    let (diff_params, diff_reply) =
+        git_diff_file_call(&mut rig.script).expect("git.diff_file call");
+    assert_eq!(diff_params.workspace, "w1");
+    assert_eq!(diff_params.path, "src/lib.rs");
+    assert_eq!(diff_params.target, DiffTarget::Staged);
+    diff_reply
+        .send(Ok(GitDiffFile {
+            path: "src/lib.rs".to_owned(),
+            binary: false,
+            old_size: Some(10),
+            new_size: Some(20),
+            patch: Some("@@ -1,1 +1,1 @@\n-old\n+new\n".to_owned()),
+            truncated: false,
+            submodule: None,
+        }))
+        .expect("diff tab waits");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("work-diff-content").is_some());
+
+    // HTML file.open --preview links to a browser preview tab and opens it in the Work panel.
+    let html_browser = BrowserTab {
+        id: "btab-html".to_owned(),
+        workspace_id: "w1".to_owned(),
+        url: "file:///tmp/out/report.html".to_owned(),
+        title: Some("report.html".to_owned()),
+        active: true,
+        preview: true,
+        target_url: None,
+        preview_host: None,
+        source_path: Some("out/report.html".to_owned()),
+        created_at_ms: 3,
+        updated_at_ms: 3,
+    };
+    let html_file = FileTab {
+        id: "ftab-3".to_owned(),
+        workspace_id: "w1".to_owned(),
+        kind: FileTabKind::File,
+        path: "out/report.html".to_owned(),
+        title: Some("report.html".to_owned()),
+        preview: true,
+        focus: true,
+        active: true,
+        diff_target: None,
+        browser_tab_id: Some("btab-html".to_owned()),
+        preview_url: Some("file:///tmp/out/report.html".to_owned()),
+        created_at_ms: 3,
+        updated_at_ms: 3,
+    };
+    rig.updates
+        .send(StoreUpdate::BrowserTabChanged(html_browser))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::FileTabChanged(html_file))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("browser-preview-badge").is_some());
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(
+            shell.browser.active_browser_id.as_deref(),
+            Some("btab-html")
+        );
     });
 }
