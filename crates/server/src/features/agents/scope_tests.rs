@@ -13,7 +13,7 @@ use massorca_core_store::{
     WorkspaceState, now_ms,
 };
 use massorca_core_terminal::shell::EnvSnapshot;
-use massorca_core_terminal::{ManagerConfig, TerminalManager};
+use massorca_core_terminal::{ManagerConfig, TerminalBackend, TerminalManager};
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{AgentDelegateParams, AgentSession, AgentWatchEvent};
@@ -110,7 +110,10 @@ fn fixture() -> Fixture {
     ));
     let agents = Agents::new(AgentsConfig {
         store,
-        terminals: TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test")),
+        terminals: TerminalBackend::Embedded(TerminalManager::new(ManagerConfig::new(
+            EnvSnapshot::current(),
+            "test",
+        ))),
         workspaces,
         profile_dir: profile.path().to_path_buf(),
         massorca_bin: PathBuf::from("massorca"),

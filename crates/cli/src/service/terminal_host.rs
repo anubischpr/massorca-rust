@@ -16,11 +16,7 @@ pub fn run(profile: &Profile, output: Output) -> Result<(), CliError> {
     let _logging = init_service_logging(profile, false)?;
     let env = EnvSnapshot::from_pairs(std::env::vars_os().filter_map(|(k, v)| {
         let n = k.into_string().ok()?;
-        let skip = n.starts_with("MASSORCA_AGENT_")
-            || matches!(
-                n.as_str(),
-                "MASSORCA_TERMINAL_ID" | "CLAUDECODE" | "CLAUDE_CODE_CHILD_SESSION"
-            );
+        let skip = is_stripped_env(&n);
         (!skip).then(|| Some((n, v.into_string().ok()?)))?
     }));
     let mut cfg = ManagerConfig::new(env, env!("CARGO_PKG_VERSION"));
@@ -63,4 +59,25 @@ pub fn run(profile: &Profile, output: Output) -> Result<(), CliError> {
         running.wait().await?;
         Ok(())
     })
+}
+
+fn is_stripped_env(name: &str) -> bool {
+    let matches_ci = |target: &str| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(target)
+        } else {
+            name == target
+        }
+    };
+    name.starts_with("MASSORCA_AGENT_")
+        || (cfg!(windows) && name.to_ascii_uppercase().starts_with("MASSORCA_AGENT_"))
+        || [
+            "MASSORCA_TERMINAL_ID",
+            "CLAUDECODE",
+            "CLAUDE_CODE_CHILD_SESSION",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_BRIDGE_SESSION_ID",
+        ]
+        .into_iter()
+        .any(matches_ci)
 }

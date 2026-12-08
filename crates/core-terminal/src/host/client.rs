@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,6 +43,7 @@ struct ClientInner {
     pending: PendingMap,
     next_id: Mutex<u64>,
     theme_cache: Mutex<TerminalTheme>,
+    disconnected: Arc<AtomicBool>,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
 }
@@ -76,7 +78,9 @@ impl HostTerminalClient {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let handle = Handle::current();
 
+        let disconnected = Arc::new(AtomicBool::new(false));
         let w_stream = Arc::clone(&stream);
+        let w_disc = Arc::clone(&disconnected);
         let writer_task = handle.spawn(async move {
             let mut w = w_stream.get();
             while let Some(frame) = write_rx.recv().await {
@@ -84,6 +88,7 @@ impl HostTerminalClient {
                     .await
                     .is_err()
                 {
+                    w_disc.store(true, Ordering::Release);
                     break;
                 }
             }
@@ -91,8 +96,9 @@ impl HostTerminalClient {
 
         let r_stream = Arc::clone(&stream);
         let r_pending = Arc::clone(&pending);
+        let r_disc = Arc::clone(&disconnected);
         let reader_task = handle.spawn(async move {
-            read_loop(r_stream, r_pending).await;
+            read_loop(r_stream, r_pending, r_disc).await;
         });
 
         Ok(Self {
@@ -103,6 +109,7 @@ impl HostTerminalClient {
                 pending,
                 next_id: Mutex::new(1),
                 theme_cache: Mutex::new(TerminalTheme::Dark),
+                disconnected,
                 reader_task,
                 writer_task,
             }),
@@ -111,6 +118,10 @@ impl HostTerminalClient {
 
     pub fn profile(&self) -> &Profile {
         &self.inner.profile
+    }
+
+    pub fn is_connected(&self) -> bool {
+        !self.inner.disconnected.load(Ordering::Acquire)
     }
 
     pub fn cached_theme(&self) -> TerminalTheme {
@@ -415,7 +426,7 @@ impl HostTerminalClient {
     }
 }
 
-async fn read_loop(stream: Arc<LocalStream>, pending: PendingMap) {
+async fn read_loop(stream: Arc<LocalStream>, pending: PendingMap, disconnected: Arc<AtomicBool>) {
     let mut r = stream.get();
     while let Ok(Some(frame)) = read_frame(&mut r, MAX_FRAME_LEN_LOCAL).await {
         if let Frame::Message(Message::Response { id, result, error }) = frame
@@ -432,5 +443,6 @@ async fn read_loop(stream: Arc<LocalStream>, pending: PendingMap) {
             let _ = tx.send(reply);
         }
     }
+    disconnected.store(true, Ordering::Release);
     pending.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }

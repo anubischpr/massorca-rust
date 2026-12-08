@@ -1449,7 +1449,9 @@ pub(super) mod run_scope_tests {
     };
     use massorca_core_git::Git;
     use massorca_core_store::{TaskOrigin, TeamProjectRow};
-    use massorca_core_terminal::{ManagerConfig, TerminalManager, shell::EnvSnapshot};
+    use massorca_core_terminal::{
+        ManagerConfig, TerminalBackend, TerminalManager, shell::EnvSnapshot,
+    };
 
     use super::*;
 
@@ -1584,7 +1586,10 @@ pub(super) mod run_scope_tests {
     pub(in crate::features::teams) fn agents_over(store: &Store, root: &Path) -> Agents {
         Agents::new(AgentsConfig {
             store: store.clone(),
-            terminals: TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test")),
+            terminals: TerminalBackend::Embedded(TerminalManager::new(ManagerConfig::new(
+                EnvSnapshot::current(),
+                "test",
+            ))),
             workspaces: Arc::new(Workspaces::new(
                 store.clone(),
                 Git::with_binary("git"),

@@ -290,12 +290,15 @@ pub(super) fn test_agents_with_store(profile: &Path, store: massorca_core_store:
     use massorca_core_agents::{AgentsConfig, BuiltInPackages};
     use massorca_core_git::Git;
     use massorca_core_terminal::shell::EnvSnapshot;
-    use massorca_core_terminal::{ManagerConfig, TerminalManager};
+    use massorca_core_terminal::{ManagerConfig, TerminalBackend, TerminalManager};
     use massorca_core_workspace::Workspaces;
 
     Agents::new(AgentsConfig {
         store: store.clone(),
-        terminals: TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test")),
+        terminals: TerminalBackend::Embedded(TerminalManager::new(ManagerConfig::new(
+            EnvSnapshot::current(),
+            "test",
+        ))),
         workspaces: Arc::new(Workspaces::new(
             store,
             Git::with_binary("git"),

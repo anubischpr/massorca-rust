@@ -21,7 +21,7 @@ mod windows_registry;
 pub type EnvValue = zeroize::Zeroizing<String>;
 
 pub use attach::{AttachItem, AttachMode, Attachment, QueryAnswers};
-pub use backend::{BackendAttachment, TerminalBackend};
+pub use backend::{BackendAttachment, LazyHostBackend, TerminalBackend};
 pub use manager::{
     CreateSpec, ExitReason, ExitRecord, ExitWait, ManagerConfig, ShellChoice, TerminalError,
     TerminalInfo, TerminalInventoryItem, TerminalManager, TerminalMembers, TerminalOffsets,

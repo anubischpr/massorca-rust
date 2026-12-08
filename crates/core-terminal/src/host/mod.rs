@@ -28,7 +28,10 @@ pub use manifest::{
     HOST_PROTOCOL_NAME, HostManifest, manifest_path, read_manifest, write_manifest,
 };
 pub use proxy::HostAttachment;
-pub use server::{RunningHost, connect_authenticated, send_request, start_host};
+pub use server::{
+    RunningHost, connect_authenticated, connect_authenticated_any_protocol, send_request,
+    start_host,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {

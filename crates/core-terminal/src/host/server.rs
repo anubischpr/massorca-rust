@@ -649,6 +649,19 @@ async fn auth_conn(io: &mut &Stream, st: &State) -> bool {
 }
 
 pub async fn connect_authenticated(profile: &Profile) -> io::Result<LocalStream> {
+    connect_authenticated_inner(profile, true).await
+}
+
+/// Connects and authenticates without requiring the `terminal-host/1` capability so an incompatible
+/// host can still be asked to shut down cleanly (Q7).
+pub async fn connect_authenticated_any_protocol(profile: &Profile) -> io::Result<LocalStream> {
+    connect_authenticated_inner(profile, false).await
+}
+
+async fn connect_authenticated_inner(
+    profile: &Profile,
+    require_protocol: bool,
+) -> io::Result<LocalStream> {
     #[cfg(unix)]
     super::unix_socket::verify_unix_endpoint_before_connect(profile)?;
     let token = read_token(profile)?;
@@ -671,7 +684,7 @@ pub async fn connect_authenticated(profile: &Profile) -> io::Result<LocalStream>
     tx(&mut io, &hello).await?;
     match rx(&mut io).await? {
         Some(Message::Welcome { capabilities, .. }) => {
-            if capabilities.iter().any(|c| c == HOST_PROTOCOL_NAME) {
+            if !require_protocol || capabilities.iter().any(|c| c == HOST_PROTOCOL_NAME) {
                 Ok(local)
             } else {
                 Err(io::Error::new(
