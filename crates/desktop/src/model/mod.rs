@@ -15,6 +15,7 @@ pub mod close_confirm;
 pub mod devices;
 pub mod display_settings;
 pub mod git_availability;
+pub mod history_browser;
 pub mod history_import;
 pub mod home_start;
 pub mod hosts;
