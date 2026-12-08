@@ -389,9 +389,11 @@ pub fn validate_prototype_rel_path(path: &str) -> Result<String, PrototypeContra
         Err(PathRefusal::GitPart) => Err(PrototypeContractError::GitFolder {
             path: path.to_owned(),
         }),
-        Err(PathRefusal::Nul | PathRefusal::Outside) => Err(PrototypeContractError::OutsideWorkspace {
-            path: path.to_owned(),
-        }),
+        Err(PathRefusal::Nul | PathRefusal::Outside) => {
+            Err(PrototypeContractError::OutsideWorkspace {
+                path: path.to_owned(),
+            })
+        }
     }
 }
 
@@ -521,10 +523,8 @@ pub fn annotate_prototype_set(
     let set_dir = root.canonical().join(&folder_rel);
     let annotations_rel = format!("{folder_rel}/{ANNOTATIONS_FILE}");
 
-    let mut doc = match read_json_optional::<PrototypeAnnotationsFile>(&root, &annotations_rel)? {
-        Some(existing) => existing,
-        None => PrototypeAnnotationsFile::default(),
-    };
+    let mut doc = read_json_optional::<PrototypeAnnotationsFile>(&root, &annotations_rel)?
+        .unwrap_or_default();
 
     if let Some(attachment) = input.attachment.as_deref() {
         validate_prototype_rel_path(attachment)?;
@@ -565,9 +565,7 @@ fn locate_set_folder(
 }
 
 fn has_file(root: &ContainedRoot, rel: &str) -> Result<bool, PrototypeContractError> {
-    let located = root
-        .locate(rel)
-        .map_err(|err| io_err_str(rel, err))?;
+    let located = root.locate(rel).map_err(|err| io_err_str(rel, err))?;
     let Some(located) = located else {
         return Ok(false);
     };
@@ -604,9 +602,7 @@ fn apply_upsert(
         doc.pins.iter().position(|pin| pin.id == *pid)
     } else {
         doc.pins.iter().position(|pin| {
-            pin.direction == direction
-                && pin.version == input.version
-                && pin.selector == selector
+            pin.direction == direction && pin.version == input.version && pin.selector == selector
         })
     };
 
@@ -707,8 +703,9 @@ fn apply_delete(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| PrototypeContractError::InvalidParams {
-                message: "either pin_id or both direction and selector are required to delete a pin"
-                    .to_owned(),
+                message:
+                    "either pin_id or both direction and selector are required to delete a pin"
+                        .to_owned(),
             })?;
         doc.pins
             .iter()
@@ -775,19 +772,17 @@ fn write_json_atomic<T: Serialize>(
     dest: &Path,
     value: &T,
 ) -> Result<(), PrototypeContractError> {
-    let mut json = serde_json::to_string_pretty(value).map_err(|err| PrototypeContractError::Io {
-        path: dest.display().to_string(),
-        message: err.to_string(),
-    })?;
+    let mut json =
+        serde_json::to_string_pretty(value).map_err(|err| PrototypeContractError::Io {
+            path: dest.display().to_string(),
+            message: err.to_string(),
+        })?;
     json.push('\n');
     let mut temp = NamedTempFile::new_in(dir).map_err(|err| io_err(dest, err))?;
     temp.write_all(json.as_bytes())
         .map_err(|err| io_err(dest, err))?;
-    temp.as_file()
-        .sync_all()
-        .map_err(|err| io_err(dest, err))?;
-    temp.persist(dest)
-        .map_err(|err| io_err(dest, err.error))?;
+    temp.as_file().sync_all().map_err(|err| io_err(dest, err))?;
+    temp.persist(dest).map_err(|err| io_err(dest, err.error))?;
     Ok(())
 }
 
@@ -814,8 +809,8 @@ fn read_set_at(
     let directions_doc: Option<DirectionsDocument> = read_json_optional(root, &directions_rel)?;
 
     let annotations_rel = format!("{folder_rel}/{ANNOTATIONS_FILE}");
-    let mut annotations = read_json_optional::<PrototypeAnnotationsFile>(root, &annotations_rel)?
-        .unwrap_or_default();
+    let mut annotations =
+        read_json_optional::<PrototypeAnnotationsFile>(root, &annotations_rel)?.unwrap_or_default();
     sort_pins(&mut annotations.pins);
 
     let mut captured_files = Vec::new();
@@ -859,11 +854,7 @@ fn read_set_at(
         .iter()
         .any(|file| file.path == MERGE_PLAN_FILE);
 
-    let directions = build_directions(
-        &meta,
-        directions_doc,
-        &captured_files,
-    )?;
+    let directions = build_directions(&meta, directions_doc, &captured_files)?;
 
     let mut direction_html = BTreeMap::new();
     if include_html {
@@ -1052,7 +1043,10 @@ fn build_directions(
     }
     if let Some(doc) = directions_doc {
         match doc {
-            DirectionsDocument::List(entries) | DirectionsDocument::Wrapped { directions: entries } => {
+            DirectionsDocument::List(entries)
+            | DirectionsDocument::Wrapped {
+                directions: entries,
+            } => {
                 for entry in entries {
                     apply_entry(entry)?;
                 }
@@ -1276,10 +1270,11 @@ fn read_json_optional<T: for<'de> Deserialize<'de>>(
     let Some(text) = read_utf8_bounded_optional(root, rel, MAX_JSON_BYTES)? else {
         return Ok(None);
     };
-    let parsed = serde_json::from_str(&text).map_err(|err| PrototypeContractError::InvalidManifest {
-        path: rel.to_owned(),
-        message: err.to_string(),
-    })?;
+    let parsed =
+        serde_json::from_str(&text).map_err(|err| PrototypeContractError::InvalidManifest {
+            path: rel.to_owned(),
+            message: err.to_string(),
+        })?;
     Ok(Some(parsed))
 }
 
@@ -1394,10 +1389,7 @@ mod tests {
             assert!(validate_request_id(bad).is_err(), "{bad:?}");
         }
 
-        assert_eq!(
-            validate_prototype_rel_path("A.html").unwrap(),
-            "A.html"
-        );
+        assert_eq!(validate_prototype_rel_path("A.html").unwrap(), "A.html");
         assert_eq!(
             validate_prototype_rel_path("attachments/note-1.png").unwrap(),
             "attachments/note-1.png"
@@ -1446,7 +1438,11 @@ mod tests {
             "A.htm",
             "index.html",
         ] {
-            assert_eq!(parse_direction_filename(non_direction), None, "{non_direction}");
+            assert_eq!(
+                parse_direction_filename(non_direction),
+                None,
+                "{non_direction}"
+            );
         }
     }
 
@@ -1534,7 +1530,13 @@ mod tests {
                 .iter()
                 .map(|f| f.path.as_str())
                 .collect::<Vec<_>>(),
-            vec!["A.html", "B-v2.html", "B.html", "directions.json", "request.json"]
+            vec![
+                "A.html",
+                "B-v2.html",
+                "B.html",
+                "directions.json",
+                "request.json"
+            ]
         );
     }
 
@@ -1547,7 +1549,10 @@ mod tests {
             &set_dir.join("request.json"),
             &json!({ "title": "Landing", "agent": "claude" }).to_string(),
         );
-        write_file(&set_dir.join("A.html"), "<html><button class='cta'>Go</button></html>");
+        write_file(
+            &set_dir.join("A.html"),
+            "<html><button class='cta'>Go</button></html>",
+        );
 
         // Create pin without explicit id -> gets pin-1.
         let mut edits = BTreeMap::new();
@@ -1606,8 +1611,14 @@ mod tests {
         assert_eq!(updated.pin.created_at_ms, 1_000);
         assert_eq!(updated.pin.updated_at_ms, 2_000);
         assert_eq!(updated.pin.note.as_deref(), Some("Updated note"));
-        assert_eq!(updated.pin.edits.get("fill").map(String::as_str), Some("#2563eb"));
-        assert_eq!(updated.pin.edits.get("radius").map(String::as_str), Some("8px"));
+        assert_eq!(
+            updated.pin.edits.get("fill").map(String::as_str),
+            Some("#2563eb")
+        );
+        assert_eq!(
+            updated.pin.edits.get("radius").map(String::as_str),
+            Some("8px")
+        );
 
         // Read back from disk and verify round-trip.
         let loaded = read_prototype_set(root, "20261028-201500-k3f9q2", false).expect("reload");

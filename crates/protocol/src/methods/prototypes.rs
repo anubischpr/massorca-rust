@@ -314,8 +314,7 @@ mod tests {
             serde_json::from_value(json!("future_action")).unwrap();
         assert_eq!(unknown_action, PrototypeAnnotationAction::Unknown);
 
-        let unknown_kind: PrototypeFileKind =
-            serde_json::from_value(json!("future_kind")).unwrap();
+        let unknown_kind: PrototypeFileKind = serde_json::from_value(json!("future_kind")).unwrap();
         assert_eq!(unknown_kind, PrototypeFileKind::Unknown);
 
         let result = PrototypeAnnotateResult {
