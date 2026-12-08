@@ -401,6 +401,7 @@ const HOST_WIDE: &[&str] = &[
     "skills.trash.purge",
     "skills.trash.restore",
     "team.rm",
+    "usage.codex_reset_credit",
 ];
 
 /// Methods that touch nothing of another scope, with the reason.
@@ -1122,6 +1123,7 @@ mod tests {
             "device.revoke",
             "device.grant",
             "pairing.create",
+            "usage.codex_reset_credit",
         ] {
             assert_eq!(run_guard(method), Some(RunGuard::Refused), "{method}");
         }

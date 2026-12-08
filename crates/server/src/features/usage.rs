@@ -18,8 +18,8 @@ use massorca_core_agents::usage;
 use massorca_core_store::{AgentAccountRow, now_ms};
 use massorca_protocol::methods::events::{ChangeEvent, TOPIC_ACCOUNTS_CHANGED};
 use massorca_protocol::methods::usage::{
-    self as wire, AccountUsage, ExtraUsage, TOPIC_USAGE_CHANGED, UsageList, UsageParams,
-    UsageSource, UsageState, UsageWindow,
+    self as wire, AccountUsage, CodexResetCreditParams, CodexResetCreditResult, ExtraUsage,
+    TOPIC_USAGE_CHANGED, UsageList, UsageParams, UsageSource, UsageState, UsageWindow,
 };
 use massorca_protocol::{ErrorBody, capabilities, codes};
 use tokio::sync::Notify;
@@ -274,6 +274,36 @@ impl UsageBook {
             }
         }
         changed
+    }
+
+    /// Returns the cached `reset_credits_available` for `(kind, account)` without mutating the cache.
+    fn cached_reset_credits(&self, kind: &str, account: &str) -> Option<u32> {
+        self.entries()
+            .get(&(kind.to_owned(), account.to_owned()))
+            .and_then(|entry| entry.usage.reset_credits_available)
+    }
+
+    /// Updates the cached `reset_credits_available` after a spend, returning `(updated_count, changed)`.
+    fn record_reset_credit_spend(
+        &self,
+        kind: &str,
+        account: &str,
+        remaining: Option<u32>,
+    ) -> (Option<u32>, bool) {
+        let key = (kind.to_owned(), account.to_owned());
+        let mut entries = self.entries();
+        let Some(entry) = entries.get_mut(&key) else {
+            return (remaining, false);
+        };
+        let next = remaining.or_else(|| {
+            entry
+                .usage
+                .reset_credits_available
+                .map(|count| count.saturating_sub(1))
+        });
+        let changed = entry.usage.reset_credits_available != next;
+        entry.usage.reset_credits_available = next;
+        (next, changed)
     }
 
     /// What is known of `key`'s sign-in from its reads.
@@ -535,6 +565,9 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::USAGE, Owner::Core)?,
+        registries
+            .capabilities
+            .register(capabilities::USAGE_CODEX_RESET_CREDIT, Owner::Core)?,
         registries.methods.register(
             Owner::Core,
             wire::LIST,
@@ -551,6 +584,15 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
             Permission::Read,
             |ctx: RequestCtx, params: Option<UsageParams>| async move {
                 refresh(&ctx.state, &params.unwrap_or_default()).await
+            },
+        )?,
+        registries.methods.register(
+            Owner::Core,
+            wire::CODEX_RESET_CREDIT,
+            capabilities::USAGE_CODEX_RESET_CREDIT,
+            Permission::HostAdmin,
+            |ctx: RequestCtx, params: Option<CodexResetCreditParams>| async move {
+                spend_codex_reset_credit(&ctx.state, params.unwrap_or_default()).await
             },
         )?,
     ])
@@ -572,6 +614,134 @@ async fn refresh(state: &Arc<AppState>, params: &UsageParams) -> Result<UsageLis
         fetch_for(state, &row, MIN_GAP_MS, true).await;
     }
     list(state, params).await
+}
+
+/// Spends one Codex rate-limit reset credit when `confirm` is true and `dry_run` is false (decision 0253).
+async fn spend_codex_reset_credit(
+    state: &Arc<AppState>,
+    params: CodexResetCreditParams,
+) -> Result<CodexResetCreditResult, ErrorBody> {
+    if !params.dry_run && !params.confirm {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            "spending a Codex reset credit requires confirm: true; nothing was spent",
+        ));
+    }
+    let requested = params.account.clone();
+    let row = store_blocking::run(state, move |store| match requested.as_deref() {
+        Some(id) => store.get_agent_account(id),
+        None => match store.get_active_agent_account("codex")? {
+            Some(id) => store.get_agent_account(&id),
+            None => Ok(None),
+        },
+    })
+    .await?;
+    let Some(row) = row else {
+        let message = match params.account.as_deref() {
+            Some(id) => format!("no codex account {id} found"),
+            None => "no active codex account; pass --account <ID> or activate a codex account"
+                .to_owned(),
+        };
+        return Err(ErrorBody::new(codes::AGENT_ACCOUNT_NOT_FOUND, message));
+    };
+    if row.kind != "codex" {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            format!(
+                "account {} ({}) is of kind {}, not codex; reset credits apply to codex accounts only",
+                row.label, row.id, row.kind
+            ),
+        ));
+    }
+    if signed_out(&row) {
+        return Err(ErrorBody::new(
+            codes::AGENT_CREDENTIALS_INVALID,
+            format!(
+                "codex account {} ({}) is signed out; nothing was spent",
+                row.label, row.id
+            ),
+        ));
+    }
+    let cached = state.usage.cached_reset_credits(&row.kind, &row.id);
+    if params.dry_run {
+        let message = match cached {
+            Some(0) => format!(
+                "dry-run: codex account {} ({}) has 0 reset credits available; spending would be refused",
+                row.label, row.id
+            ),
+            Some(count) => format!(
+                "dry-run: would spend 1 of {count} Codex reset credits on account {} ({}); nothing was spent",
+                row.label, row.id
+            ),
+            None => format!(
+                "dry-run: would spend 1 Codex reset credit on account {} ({}); nothing was spent",
+                row.label, row.id
+            ),
+        };
+        return Ok(CodexResetCreditResult {
+            account: row.id,
+            label: row.label,
+            spent: false,
+            dry_run: true,
+            reset_credits_available: cached,
+            message: Some(message),
+        });
+    }
+    if cached == Some(0) {
+        return Err(ErrorBody::new(
+            codes::REQUEST_INVALID_PARAMS,
+            format!(
+                "codex account {} ({}) has 0 reset credits available; nothing was spent",
+                row.label, row.id
+            ),
+        ));
+    }
+    let key = (row.kind.clone(), row.id.clone());
+    let gate = state.usage.gate(&key);
+    let _held = gate.lock().await;
+    let agents = state.agents.clone();
+    let account_id = row.id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        official::consume_codex_reset_credit(&agents, &account_id, now_ms())
+    })
+    .await
+    .map_err(|_| {
+        ErrorBody::new(
+            codes::INTERNAL,
+            "the codex reset-credit spend did not finish",
+        )
+    })?;
+    let remaining = result.map_err(consume_error_body)?;
+    let (updated, changed) = state
+        .usage
+        .record_reset_credit_spend(&row.kind, &row.id, remaining);
+    if changed {
+        publish(state, format!("{}/{}", row.kind, row.id));
+    }
+    Ok(CodexResetCreditResult {
+        account: row.id.clone(),
+        label: row.label.clone(),
+        spent: true,
+        dry_run: false,
+        reset_credits_available: updated,
+        message: Some(format!(
+            "spent 1 Codex reset credit on account {} ({})",
+            row.label, row.id
+        )),
+    })
+}
+
+fn consume_error_body(failure: official::ConsumeFailure) -> ErrorBody {
+    match failure {
+        official::ConsumeFailure::SignIn(reason) => {
+            ErrorBody::new(codes::AGENT_CREDENTIALS_INVALID, reason)
+        }
+        official::ConsumeFailure::Refused(reason) => {
+            ErrorBody::new(codes::REQUEST_INVALID_PARAMS, reason)
+        }
+        official::ConsumeFailure::Credentials { code, message } => ErrorBody::new(code, message),
+        official::ConsumeFailure::Other(reason) => ErrorBody::new(codes::INTERNAL, reason),
+    }
 }
 
 /// The accounts of kinds with a usage reader, filtered by `params`; an account asked for by id must exist.
@@ -1480,5 +1650,37 @@ mod tests {
         assert!(expired_copy[0].windows.is_empty());
         // Original entry stays untouched until refresher sweeps/expires it.
         assert_eq!(book.entries().len(), 1);
+    }
+
+    #[test]
+    fn spending_a_reset_credit_updates_cached_count_and_detects_change() {
+        let book = UsageBook::default();
+        let codex = AgentAccountRow {
+            id: ACCOUNT.to_owned(),
+            kind: "codex".to_owned(),
+            label: "work".to_owned(),
+            created_at: 1,
+            identity: None,
+            state: "signed_in".to_owned(),
+            origin: "import".to_owned(),
+        };
+        let mut initial = reading(UsageSource::OfficialApi, 95.0, false);
+        initial.reset_credits_available = Some(2);
+        book.record(&codex, Outcome::Read(Some(initial)), READ_AT);
+        assert_eq!(book.cached_reset_credits("codex", ACCOUNT), Some(2));
+
+        let (updated, changed) = book.record_reset_credit_spend("codex", ACCOUNT, None);
+        assert_eq!(updated, Some(1));
+        assert!(changed);
+        assert_eq!(book.cached_reset_credits("codex", ACCOUNT), Some(1));
+
+        let (updated, changed) = book.record_reset_credit_spend("codex", ACCOUNT, Some(0));
+        assert_eq!(updated, Some(0));
+        assert!(changed);
+        assert_eq!(book.cached_reset_credits("codex", ACCOUNT), Some(0));
+
+        let (updated, changed) = book.record_reset_credit_spend("codex", ACCOUNT, Some(0));
+        assert_eq!(updated, Some(0));
+        assert!(!changed);
     }
 }
