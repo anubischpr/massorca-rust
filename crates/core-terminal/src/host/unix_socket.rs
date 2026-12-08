@@ -192,11 +192,26 @@ mod unix_impl {
         }
     }
 
+    fn ensure_private_socket_dir(dir: &Path, uid: u32) -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let meta = fs::symlink_metadata(dir)?;
+        validate_unix_dir_meta(entry_meta_from_fs(&meta), uid)
+    }
+
     pub(crate) fn verify_unix_endpoint_before_connect(profile: &Profile) -> io::Result<()> {
         let uid = massorca_profile::current_uid();
         let dir_meta = fs::symlink_metadata(profile.dir())?;
         validate_unix_dir_meta(entry_meta_from_fs(&dir_meta), uid)?;
         let path = socket_path(profile);
+        if let Some(parent) = path.parent().filter(|parent| *parent != profile.dir()) {
+            let parent_meta = fs::symlink_metadata(parent)?;
+            validate_unix_dir_meta(entry_meta_from_fs(&parent_meta), uid)?;
+        }
         validate_sun_path_len(&path)?;
         let sock_meta = fs::symlink_metadata(&path)?;
         validate_unix_socket_meta(entry_meta_from_fs(&sock_meta), uid)?;
@@ -225,6 +240,9 @@ mod unix_impl {
         validate_unix_dir_meta(entry_meta_from_fs(&dir_meta), uid)?;
 
         let canonical = socket_path(profile);
+        if let Some(parent) = canonical.parent().filter(|parent| *parent != profile.dir()) {
+            ensure_private_socket_dir(parent, uid)?;
+        }
         validate_sun_path_len(&canonical)?;
 
         let (kind, owned, _, probe) = inspect_existing(&canonical, uid);

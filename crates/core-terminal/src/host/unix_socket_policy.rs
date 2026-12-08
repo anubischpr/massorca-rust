@@ -9,9 +9,24 @@ use std::path::{Path, PathBuf};
 /// `sockaddr_un.sun_path` is 104 bytes on the strictest Unix platforms (leaving room for NUL).
 pub(crate) const MAX_UNIX_SOCKET_PATH_BYTES: usize = 104;
 
+/// Socket filename inside the profile directory when it fits within `sun_path`.
+pub(crate) const DEFAULT_SOCKET_NAME: &str = "terminal-host.sock";
+
 /// Number of random bytes encoded into `.p<hex>` temporary bind names (12 hex chars = 14 bytes,
 /// strictly shorter than `terminal-host.sock` at 18 bytes).
 const TEMP_SOCKET_RANDOM_BYTES: usize = 6;
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Resolved Unix socket path for a profile, relocating under a short private per-user directory
+/// when `<profile>/terminal-host.sock` would exceed `sun_path` (TERM-18).
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SocketLocation {
+    pub canonical: PathBuf,
+    pub relocated: bool,
+}
 
 /// Directory entry identity (`dev + ino`) used to verify socket ownership across publish/cleanup.
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -82,6 +97,49 @@ pub(crate) fn path_byte_len(path: &Path) -> usize {
     #[cfg(not(unix))]
     {
         path.as_os_str().to_string_lossy().len()
+    }
+}
+
+fn os_str_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.as_os_str().to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(FNV_OFFSET_BASIS, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
+    })
+}
+
+/// Chooses `<profile_dir>/terminal-host.sock` when it fits `sun_path`, else relocates to
+/// `<short_tmp_root>/massorca-<uid>/<hash16>.sock` (TERM-18).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn unix_socket_location(
+    profile_dir: &Path,
+    uid: u32,
+    short_tmp_root: &Path,
+) -> SocketLocation {
+    let direct = profile_dir.join(DEFAULT_SOCKET_NAME);
+    if validate_sun_path_len(&direct).is_ok() {
+        return SocketLocation {
+            canonical: direct,
+            relocated: false,
+        };
+    }
+    let hash = fnv1a_64(&os_str_bytes(profile_dir));
+    let relocated = short_tmp_root
+        .join(format!("massorca-{uid}"))
+        .join(format!("{hash:016x}.sock"));
+    SocketLocation {
+        canonical: relocated,
+        relocated: true,
     }
 }
 
@@ -475,5 +533,27 @@ mod tests {
         assert!(!remove_path.exists());
 
         cleanup_owned_socket_with(&remove_path, owned, |_| None);
+    }
+
+    #[test]
+    fn long_profile_dirs_relocate_unix_socket_to_short_private_tmp_folder() {
+        let short_profile = PathBuf::from("/tmp/p");
+        let direct = unix_socket_location(&short_profile, 1000, Path::new("/tmp"));
+        assert!(!direct.relocated);
+        assert_eq!(direct.canonical, PathBuf::from("/tmp/p/terminal-host.sock"));
+
+        let long_profile = PathBuf::from(format!("/home/example/{}/profile", "nested/".repeat(20)));
+        assert!(
+            path_byte_len(&long_profile.join(DEFAULT_SOCKET_NAME)) >= MAX_UNIX_SOCKET_PATH_BYTES
+        );
+        let relocated = unix_socket_location(&long_profile, 1000, Path::new("/tmp"));
+        assert!(relocated.relocated);
+        assert!(path_byte_len(&relocated.canonical) < MAX_UNIX_SOCKET_PATH_BYTES);
+        let parent = relocated.canonical.parent().expect("parent");
+        assert_eq!(parent, Path::new("/tmp/massorca-1000"));
+        assert!(
+            temp_socket_path_from_bytes(&relocated.canonical, [0xaa; 6]).is_ok(),
+            "relocated socket keeps room for .p<hex> staging"
+        );
     }
 }

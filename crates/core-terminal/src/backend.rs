@@ -14,6 +14,7 @@ use crate::manager::{
     TerminalManager, TerminalMembers, TerminalSample, TerminalTheme,
 };
 use crate::pty::PtySize;
+use crate::readiness::{ReadinessState, ReadyWait, StartupSpec};
 
 /// Lazy host proxy connector used by [`TerminalBackend::LazyHost`] so `terminal-host` is
 /// attached eagerly when already live and spawned lazily on the first `create`.
@@ -167,12 +168,20 @@ impl TerminalBackend {
     }
 
     pub fn create(&self, spec: CreateSpec) -> Result<TerminalInfo> {
+        self.create_with_startup(spec, None)
+    }
+
+    pub fn create_with_startup(
+        &self,
+        spec: CreateSpec,
+        startup: Option<StartupSpec>,
+    ) -> Result<TerminalInfo> {
         match self.ensure_host_client()? {
             None => match self {
-                Self::Embedded(m) => m.create(spec),
+                Self::Embedded(m) => m.create_with_startup(spec, startup),
                 _ => Err(TerminalError::NotFound),
             },
-            Some(c) => c.block_on(c.create(&spec)),
+            Some(c) => c.block_on(c.create_with_startup(&spec, startup.as_ref())),
         }
     }
 
@@ -280,6 +289,22 @@ impl TerminalBackend {
         }
     }
 
+    pub fn readiness(&self, id: &str) -> Result<ReadinessState> {
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.readiness(id),
+            ResolvedBackend::Host(c) => c.block_on(c.readiness(id)),
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
+        }
+    }
+
+    pub fn wait_for_ready(&self, id: &str, timeout: Duration) -> Result<ReadyWait> {
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.wait_for_ready(id, timeout),
+            ResolvedBackend::Host(c) => c.block_on(c.wait_for_ready(id, timeout)),
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
+        }
+    }
+
     pub fn attach(
         &self,
         id: &str,
@@ -341,16 +366,24 @@ impl TerminalBackend {
     // ---- Async API (non-blocking on async runtime threads) ----
 
     pub async fn create_async(&self, spec: CreateSpec) -> Result<TerminalInfo> {
+        self.create_with_startup_async(spec, None).await
+    }
+
+    pub async fn create_with_startup_async(
+        &self,
+        spec: CreateSpec,
+        startup: Option<StartupSpec>,
+    ) -> Result<TerminalInfo> {
         match self {
             Self::Embedded(m) => {
                 let m = m.clone();
-                on_blocking(move || m.create(spec)).await
+                on_blocking(move || m.create_with_startup(spec, startup)).await
             }
-            Self::HostProxy(c) => c.create(&spec).await,
+            Self::HostProxy(c) => c.create_with_startup(&spec, startup.as_ref()).await,
             Self::LazyHost(l) => {
                 let l = Arc::clone(l);
                 let c = on_blocking(move || l.ensure_connected()).await?;
-                c.create(&spec).await
+                c.create_with_startup(&spec, startup.as_ref()).await
             }
         }
     }
@@ -444,6 +477,25 @@ impl TerminalBackend {
                 on_blocking(move || m.wait_for_exit(&id, timeout)).await
             }
             ResolvedBackend::Host(c) => c.wait_for_exit(id, timeout).await,
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
+        }
+    }
+
+    pub async fn readiness_async(&self, id: &str) -> Result<ReadinessState> {
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.readiness(id),
+            ResolvedBackend::Host(c) => c.readiness(id).await,
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
+        }
+    }
+
+    pub async fn wait_for_ready_async(&self, id: &str, timeout: Duration) -> Result<ReadyWait> {
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => {
+                let (m, id) = (m.clone(), id.to_owned());
+                on_blocking(move || m.wait_for_ready(&id, timeout)).await
+            }
+            ResolvedBackend::Host(c) => c.wait_for_ready(id, timeout).await,
             ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }

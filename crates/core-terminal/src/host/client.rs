@@ -22,13 +22,14 @@ use super::server::connect_authenticated;
 use super::wire::{
     METHOD_CLOSE, METHOD_CREATE, METHOD_INPUT, METHOD_INVENTORY, METHOD_KILL, METHOD_LIST,
     METHOD_LIVE_COUNT, METHOD_MEMBER_PIDS, METHOD_MEMORY, METHOD_PIN, METHOD_QUERY_REPLY,
-    METHOD_RESIZE, METHOD_SET_THEME, METHOD_SHOW, METHOD_STILL_MEMBERS, METHOD_TEXT, METHOD_THEME,
-    METHOD_WAIT_EXIT, WireCreateSpec, WireExitWait, WireInputParams, WireInventoryItem,
-    WireKillParams, WirePinParams, WireResizeParams, WireStillMembersParams, WireTerminalInfo,
-    WireTerminalMembers, WireTerminalSample, WireTextParams, WireTheme, WireWaitExitParams,
-    body_to_error, encode_bytes,
+    METHOD_READINESS, METHOD_RESIZE, METHOD_SET_THEME, METHOD_SHOW, METHOD_STILL_MEMBERS,
+    METHOD_TEXT, METHOD_THEME, METHOD_WAIT_EXIT, METHOD_WAIT_READY, WireCreateSpec, WireExitWait,
+    WireInputParams, WireInventoryItem, WireKillParams, WirePinParams, WireReadinessState,
+    WireReadyWait, WireResizeParams, WireStillMembersParams, WireTerminalInfo, WireTerminalMembers,
+    WireTerminalSample, WireTextParams, WireTheme, WireWaitExitParams, body_to_error, encode_bytes,
 };
 use crate::pty::PtySize;
+use crate::readiness::{ReadinessState, ReadyWait, StartupSpec};
 use crate::{
     CreateSpec, ExitWait, QueryAnswers, TerminalError, TerminalInfo, TerminalInventoryItem,
     TerminalMembers, TerminalSample, TerminalTheme,
@@ -219,8 +220,16 @@ impl HostTerminalClient {
     }
 
     pub async fn create(&self, spec: &CreateSpec) -> Result<TerminalInfo, TerminalError> {
+        self.create_with_startup(spec, None).await
+    }
+
+    pub async fn create_with_startup(
+        &self,
+        spec: &CreateSpec,
+        startup: Option<&StartupSpec>,
+    ) -> Result<TerminalInfo, TerminalError> {
         let wire: WireTerminalInfo = self
-            .call(METHOD_CREATE, &WireCreateSpec::from(spec))
+            .call(METHOD_CREATE, &WireCreateSpec::with_startup(spec, startup))
             .await?;
         Ok(wire.into())
     }
@@ -316,6 +325,28 @@ impl HostTerminalClient {
         let wire: WireExitWait = self
             .call(
                 METHOD_WAIT_EXIT,
+                &WireWaitExitParams {
+                    id: id.to_owned(),
+                    timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                },
+            )
+            .await?;
+        Ok(wire.into())
+    }
+
+    pub async fn readiness(&self, id: &str) -> Result<ReadinessState, TerminalError> {
+        let wire: WireReadinessState = self.call(METHOD_READINESS, &json!({ "id": id })).await?;
+        Ok(wire.into())
+    }
+
+    pub async fn wait_for_ready(
+        &self,
+        id: &str,
+        timeout: Duration,
+    ) -> Result<ReadyWait, TerminalError> {
+        let wire: WireReadyWait = self
+            .call(
+                METHOD_WAIT_READY,
                 &WireWaitExitParams {
                     id: id.to_owned(),
                     timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
