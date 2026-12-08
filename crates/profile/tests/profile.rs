@@ -357,3 +357,50 @@ fn the_socket_file_is_readable_only_by_its_owner() {
         .mode();
     assert_eq!(mode & 0o777, 0o600);
 }
+
+#[test]
+fn desktop_browser_dir_is_isolated_per_profile_and_restart_safe() {
+    let home = tempfile::tempdir().expect("a temporary home");
+    let default_profile = resolve_in(home.path(), None);
+    let work_profile = resolve_in(home.path(), Some("work"));
+
+    assert_ne!(
+        default_profile.desktop_browser_dir(),
+        work_profile.desktop_browser_dir()
+    );
+    assert_eq!(
+        work_profile.desktop_browser_dir(),
+        work_profile.desktop_dir().join("browser")
+    );
+
+    let first = massorca_profile::ensure_desktop_browser_dir(&work_profile)
+        .expect("browser directory is created");
+    assert!(first.is_dir());
+
+    // Simulate WebView engine files persisted across restarts.
+    let marker = first.join("Cookies");
+    std::fs::write(&marker, b"session=abc").expect("cookie file written");
+
+    let second = massorca_profile::ensure_desktop_browser_dir(&work_profile)
+        .expect("re-opening an existing browser directory succeeds");
+    assert_eq!(first, second);
+    assert_eq!(
+        std::fs::read(&marker).expect("cookie file preserved"),
+        b"session=abc"
+    );
+}
+
+#[test]
+fn ensure_desktop_browser_dir_rejects_non_directory_at_browser_path() {
+    let home = tempfile::tempdir().expect("a temporary home");
+    let profile = resolve_in(home.path(), Some("work"));
+    massorca_profile::open_desktop_dir(&profile).expect("desktop directory created");
+    std::fs::write(profile.desktop_browser_dir(), b"not-a-dir").expect("file placed");
+
+    let err = massorca_profile::ensure_desktop_browser_dir(&profile)
+        .expect_err("a file at the browser data path must be rejected");
+    assert!(matches!(
+        err,
+        massorca_profile::RootAccessError::UnsafeLocation { .. }
+    ));
+}

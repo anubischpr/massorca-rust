@@ -151,7 +151,7 @@ fn session_terminal_of(session: &SessionRow) -> Option<SessionTerminal> {
 /// pages draw one icon Back, as their artboards do.
 fn full_page_back(page: Page) -> BackControl {
     match page {
-        Page::Tasks | Page::Automations => BackControl::Labelled,
+        Page::Tasks | Page::Automations | Page::History | Page::Prototypes => BackControl::Labelled,
         _ => BackControl::Icon,
     }
 }

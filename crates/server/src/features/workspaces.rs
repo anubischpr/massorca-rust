@@ -12,8 +12,8 @@ pub(super) mod commands;
 use std::sync::Arc;
 
 use massorca_protocol::methods::events::{
-    TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED, TOPIC_WORKSPACE_REMOVING,
-    TOPIC_WORKSPACE_UPDATED,
+    TOPIC_BROWSER_TABS_CHANGED, TOPIC_FILE_TABS_CHANGED, TOPIC_WORKSPACE_CREATED,
+    TOPIC_WORKSPACE_REMOVED, TOPIC_WORKSPACE_REMOVING, TOPIC_WORKSPACE_UPDATED,
 };
 use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::{
@@ -451,6 +451,12 @@ pub(crate) async fn finish_begun_removal(
         _ => None,
     };
     forget_terminals(ctx, &begun.id, archive_terminal).await;
+    if ctx.state.browser_tabs.remove_workspace(&begun.id) {
+        publish(ctx, TOPIC_BROWSER_TABS_CHANGED, &begun.id);
+    }
+    if ctx.state.file_tabs.remove_workspace(&begun.id) {
+        publish(ctx, TOPIC_FILE_TABS_CHANGED, &begun.id);
+    }
     removed.archive = archive;
     publish(ctx, TOPIC_WORKSPACE_REMOVED, &removed.workspace.id);
     Ok(removed)
@@ -508,6 +514,12 @@ pub(crate) async fn remove_workspace(
         _ => None,
     };
     forget_terminals(ctx, &begun.id, archive_terminal).await;
+    if ctx.state.browser_tabs.remove_workspace(&begun.id) {
+        publish(ctx, TOPIC_BROWSER_TABS_CHANGED, &begun.id);
+    }
+    if ctx.state.file_tabs.remove_workspace(&begun.id) {
+        publish(ctx, TOPIC_FILE_TABS_CHANGED, &begun.id);
+    }
     removed.archive = archive;
     publish(ctx, TOPIC_WORKSPACE_REMOVED, &removed.workspace.id);
     Ok(removed)

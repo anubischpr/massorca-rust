@@ -10,7 +10,9 @@ use super::teams;
 use super::tooltip::with_tooltip;
 use crate::model::morph::ease;
 use crate::model::shell_state::ShellModel;
-use crate::model::sidebar::{NavRow, SidebarContent, TreeRow, collapse_projects, session_indent};
+use crate::model::sidebar::{
+    NavKind, NavRow, SidebarContent, TreeRow, collapse_projects, session_indent,
+};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Context, Div, Entity, FocusHandle, IntoElement,
     MouseButton, SharedString, Stateful, Window, div, prelude::*, px,
@@ -131,7 +133,17 @@ fn nav_rows(
     let mut column = column;
     for (index, row) in rows.iter().enumerate() {
         let focus = row_focus(window, cx, format!("{key}-{index}"));
-        column = column.child(nav_row(row, &focus, shell));
+        let selector = match row.kind {
+            NavKind::Prototypes => "sidebar-nav-prototypes",
+            NavKind::Tasks => "sidebar-nav-tasks",
+            NavKind::Automations => "sidebar-nav-automations",
+            NavKind::Mobile => "sidebar-nav-mobile",
+        };
+        column = column.child(
+            div()
+                .debug_selector(move || selector.to_owned())
+                .child(nav_row(row, &focus, shell)),
+        );
     }
     column
 }

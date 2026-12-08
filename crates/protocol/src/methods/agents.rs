@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::methods::chat::{KindChat, RunType};
 use crate::methods::terminals::{TerminalExit, TerminalState};
-use crate::methods::workspaces::{WorkspaceKind, WorkspaceRemoved};
+use crate::methods::workspaces::{BaseRefresh, WorkspaceKind, WorkspaceRemoved, WorkspaceSetup};
 
 /// Params: none. Result: [`AgentKinds`].
 pub const KINDS: &str = "agent.kinds";
@@ -17,6 +17,8 @@ pub const KINDS: &str = "agent.kinds";
 pub const MODELS: &str = "agent.models";
 /// Params: [`AgentStartParams`]. Result: [`AgentSession`].
 pub const START: &str = "agent.start";
+/// Params: [`AgentLaunchParams`]. Result: [`AgentLaunchReceipt`]. Capability `agent-launch/1` (decision 0250).
+pub const LAUNCH: &str = "agent.launch";
 /// Params: [`AgentListParams`]. Result: [`AgentSessionList`], newest first.
 pub const LIST: &str = "agent.list";
 /// Params: [`AgentSessionRef`]. Result: [`AgentSession`].
@@ -953,6 +955,105 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Automatic bring-back policy for a delegated child session (AUTO-32, decision 0251).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BringBackPolicy {
+    /// Record readiness and notify parent when the child finishes; bring-back stays explicit.
+    #[default]
+    Ask,
+    /// Run dry-run conflict pre-check and merge automatically when clean and parent is idle/clean;
+    /// otherwise abort cleanly and notify the parent.
+    Auto,
+    /// Run dry-run conflict pre-check and merge automatically when the child finishes, waiting for
+    /// the parent's current turn to finish if busy; on conflicts, abort cleanly and notify parent.
+    Full,
+    /// A value from a newer peer that this build does not know; treated like `ask` by clients.
+    #[serde(other)]
+    Unknown,
+}
+
+impl BringBackPolicy {
+    /// Wire / storage string name (`ask`, `auto`, `full`), or `None` for `Unknown`.
+    #[must_use]
+    pub const fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Ask => Some("ask"),
+            Self::Auto => Some("auto"),
+            Self::Full => Some("full"),
+            Self::Unknown => None,
+        }
+    }
+
+    /// Parses a stored policy name; returns `None` for unrecognized values.
+    #[must_use]
+    pub fn from_stored(raw: &str) -> Option<Self> {
+        match raw {
+            "ask" => Some(Self::Ask),
+            "auto" => Some(Self::Auto),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle state of a delegated child's bring-back (decision 0251).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BringBackState {
+    /// Child completed under `ask`; ready for explicit `agent.bring_back`.
+    Ready,
+    /// Child completed under `auto`/`full`; automatic bring-back is pending execution or parent idle.
+    Pending,
+    /// Child was brought back (merged or marked brought back).
+    Merged,
+    /// Automatic bring-back stopped on dry-run or merge conflicts; `bring_back_conflicts` lists paths.
+    Conflict,
+    /// Automatic bring-back did not merge (parent busy/dirty, child failed/stopped, etc.).
+    Blocked,
+    /// A value from a newer peer that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl BringBackState {
+    /// Wire / storage string name.
+    #[must_use]
+    pub const fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Ready => Some("ready"),
+            Self::Pending => Some("pending"),
+            Self::Merged => Some("merged"),
+            Self::Conflict => Some("conflict"),
+            Self::Blocked => Some("blocked"),
+            Self::Unknown => None,
+        }
+    }
+
+    /// Parses a stored state name.
+    #[must_use]
+    pub fn from_stored(raw: &str) -> Option<Self> {
+        match raw {
+            "ready" => Some(Self::Ready),
+            "pending" => Some(Self::Pending),
+            "merged" => Some(Self::Merged),
+            "conflict" => Some(Self::Conflict),
+            "blocked" => Some(Self::Blocked),
+            _ => None,
+        }
+    }
+}
+
+/// Wire request envelope for `agent.delegate` carrying additive `bring_back_policy` (decision 0251).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDelegateRequest {
+    #[serde(flatten)]
+    pub params: AgentDelegateParams,
+    /// Automatic bring-back policy (`ask`, `auto`, or `full`) for the delegated child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bring_back_policy: Option<BringBackPolicy>,
+}
+
 /// Params of `agent.bring_back`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentBringBackParams {
@@ -965,6 +1066,16 @@ pub struct AgentBringBackParams {
     pub prompt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+}
+
+/// Wire request envelope for `agent.bring_back` carrying additive `dry_run` (decision 0251).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentBringBackRequest {
+    #[serde(flatten)]
+    pub params: AgentBringBackParams,
+    /// Run conflict pre-check only without merging, dirtying the worktree, or marking brought back.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dry_run: bool,
 }
 
 /// Result of `agent.bring_back`.
@@ -1325,6 +1436,18 @@ pub struct SessionMeta {
     /// The session this one was forked from with `agent.fork` (decision 0168).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<String>,
+    /// Automatic bring-back policy for this session or inherited by its delegated children (decision 0251).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bring_back_policy: Option<BringBackPolicy>,
+    /// Current automatic/readiness bring-back state of a delegated child (decision 0251).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bring_back_state: Option<BringBackState>,
+    /// Conflicting paths from the last automatic bring-back conflict pre-check/merge (decision 0251).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bring_back_conflicts: Vec<String>,
+    /// Plain-language reason when automatic bring-back was blocked or aborted (decision 0251).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bring_back_error: Option<String>,
 }
 
 /// The children a session could delegate now (decision 0161).
@@ -2014,4 +2137,328 @@ pub struct ForgetPreviewWorkspace {
 pub struct AgentRenameParams {
     pub session: String,
     pub title: String,
+}
+
+/// Preferred execution surface for `agent.launch` (capability `agent-launch/1`, decision 0250).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchMode {
+    /// Start in a terminal PTY (`agent.start`).
+    #[default]
+    Terminal,
+    /// Start as a structured chat (`agent.chat.start`); falls back to a terminal only when `fallback` is true.
+    Chat,
+    /// Prefer structured chat when the kind supports it and no terminal-only options are set; otherwise fall back to a
+    /// terminal session and record why in the launch receipt.
+    Auto,
+    /// A value from a newer peer that this build does not know; never sent by this build.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Workspace creation options used when `agent.launch` creates a new workspace in `project` (decision 0250).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchWorkspaceCreate {
+    /// Name of the new workspace; blank or omitted asks the service for a generated name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Branch to create or check out (git projects only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Commit or ref the new branch starts from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Check out an existing local branch instead of creating one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub existing_branch: bool,
+    /// Fetch the base's remote-tracking ref first; a failed fetch creates from the local copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh_base: bool,
+    /// Directory of the new worktree; absolute path on the service's host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Do not run the project's `orca.yaml` setup script in the new worktree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_setup: bool,
+    /// Move on to `name-2` .. `name-100` when the name, branch or folder is taken.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unique_name: bool,
+    /// Mark the created workspace name as derived rather than typed (`workspace.rename --from-generated`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_generated: bool,
+    /// Register the project's own checkout as its workspace without creating a worktree or branch (decision 0112).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_place: bool,
+}
+
+/// Params of `agent.launch` (capability `agent-launch/1`, decision 0250). `Debug` never prints `env` values or `prompt`
+/// text, which may carry secrets or sensitive task content.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLaunchParams {
+    /// Agent kind id, for example `claude`.
+    pub kind: String,
+    /// Existing workspace selector (id, exact name, or path). When paired with `project` and `create_if_missing`, finds
+    /// a matching workspace in `project` or creates one named by it if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Project selector (id, name, or path). When given without `workspace`, creates a new workspace in this project;
+    /// when given with `workspace`, scopes the workspace lookup (and optional creation) to this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Options for creating a workspace when `project` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_workspace: Option<LaunchWorkspaceCreate>,
+    /// When both `project` and `workspace` are set, create the workspace in `project` if no workspace matches
+    /// `workspace` instead of failing with `workspace.not_found`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create_if_missing: bool,
+    /// Preferred execution surface (`terminal`, `chat`, or `auto`). Defaults to `terminal`.
+    #[serde(default)]
+    pub mode: LaunchMode,
+    /// When `mode` is `chat`, allow falling back to a terminal session if chat is unsupported or terminal-only options
+    /// are given. `mode: auto` always allows fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback: bool,
+    /// The first prompt, at most [`MAX_PROMPT_BYTES`] and without NUL or disallowed control characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Extra arguments added after the kind's own launch arguments (terminal runs only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Environment variables applied last to the run's environment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Declares that the session does not write; it is not counted by the one-writer rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    /// Idempotency key: repeating `agent.launch` with the same `request_id` returns the stored launch receipt without
+    /// creating another workspace or starting another agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_vendor_home: Option<bool>,
+    /// Default automatic bring-back policy (`ask`, `auto`, or `full`) for children delegated from this session
+    /// (capability `agent-bring-back-policy/1`, decision 0251).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bring_back_policy: Option<BringBackPolicy>,
+}
+
+impl std::fmt::Debug for AgentLaunchParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentLaunchParams")
+            .field("kind", &self.kind)
+            .field("workspace", &self.workspace)
+            .field("project", &self.project)
+            .field("create_workspace", &self.create_workspace)
+            .field("create_if_missing", &self.create_if_missing)
+            .field("mode", &self.mode)
+            .field("fallback", &self.fallback)
+            .field("prompt_bytes", &self.prompt.as_ref().map(String::len))
+            .field("args", &self.args)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("read_only", &self.read_only)
+            .field("title", &self.title)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("request_id", &self.request_id)
+            .field("permission_mode", &self.permission_mode)
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("fast", &self.fast)
+            .field("account", &self.account)
+            .field("trust_vendor_home", &self.trust_vendor_home)
+            .field("bring_back_policy", &self.bring_back_policy)
+            .finish()
+    }
+}
+
+/// How `agent.launch` placed the session's workspace (decision 0250).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchPlacementKind {
+    /// Matched an existing workspace.
+    #[default]
+    Existing,
+    /// Created a new workspace (worktree, folder, or in-place) in a project.
+    Created,
+    /// Started with no project in a dedicated folder under the conversations folder (decision 0094).
+    Conversation,
+    /// A value from a newer peer that this build does not know; never sent by this build.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Workspace placement details in [`AgentLaunchReceipt`] (decision 0250).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchPlacement {
+    #[serde(default)]
+    pub kind: LaunchPlacementKind,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub workspace_kind: WorkspaceKind,
+    /// Owning project id for `existing` and `created` placements; absent for `conversation` (no-project) launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_refresh: Option<BaseRefresh>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<WorkspaceSetup>,
+    /// True when the workspace already existed (an `existing` match or a repeated workspace `request_id`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reused: bool,
+}
+
+/// Mode resolution details in [`AgentLaunchReceipt`] (decision 0250), so a fallback from chat to terminal is never
+/// silent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchModeReceipt {
+    #[serde(default)]
+    pub actual: RunType,
+    #[serde(default)]
+    pub preferred: LaunchMode,
+    /// True when the launch wanted a structured chat (`chat` with `fallback`, or `auto`) and landed on a terminal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Initial prompt delivery outcome in [`AgentLaunchReceipt`] (decision 0250).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchDeliveryStatus {
+    /// No initial prompt was supplied.
+    #[default]
+    None,
+    /// The initial prompt was handed to a terminal run (argv, launch flag, or queued for first idle).
+    HandedToTerminal,
+    /// The initial prompt was sent as the opening user message of a structured chat.
+    SentToChat,
+    /// The initial prompt could not be delivered.
+    NotDelivered,
+    /// This call replayed an earlier `agent.launch` with the same `request_id`; the prompt was already submitted once
+    /// and the caller must not resend it.
+    Unconfirmed,
+    /// A value from a newer peer that this build does not know; never sent by this build.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Prompt delivery details in [`AgentLaunchReceipt`] (decision 0250).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchDeliveryReceipt {
+    #[serde(default)]
+    pub status: LaunchDeliveryStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Result of `agent.launch` (capability `agent-launch/1`, decision 0250).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLaunchReceipt {
+    pub session: AgentSession,
+    pub placement: LaunchPlacement,
+    #[serde(default)]
+    pub mode: LaunchModeReceipt,
+    #[serde(default)]
+    pub delivery: LaunchDeliveryReceipt,
+    /// True when `request_id` matched an earlier `agent.launch` call and returned the stored session idempotently.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn launch_params_defaults_and_debug_redacts_secrets_and_prompt() {
+        let minimal: AgentLaunchParams =
+            serde_json::from_value(json!({ "kind": "fake" })).expect("minimal params decode");
+        assert_eq!(minimal.kind, "fake");
+        assert_eq!(minimal.mode, LaunchMode::Terminal);
+        assert!(!minimal.fallback);
+        assert!(!minimal.create_if_missing);
+        assert!(!minimal.read_only);
+        assert!(minimal.args.is_empty());
+        assert!(minimal.env.is_empty());
+
+        let mut env = BTreeMap::new();
+        env.insert("API_TOKEN".to_owned(), "super-secret-value".to_owned());
+        let params = AgentLaunchParams {
+            kind: "fake".to_owned(),
+            prompt: Some("private prompt body".to_owned()),
+            env,
+            ..AgentLaunchParams::default()
+        };
+        let debug = format!("{params:?}");
+        assert!(debug.contains("API_TOKEN"));
+        assert!(!debug.contains("super-secret-value"));
+        assert!(!debug.contains("private prompt body"));
+        assert!(debug.contains("prompt_bytes: Some(19)"));
+    }
+
+    #[test]
+    fn launch_enums_decode_unknown_from_newer_peer() {
+        let mode: LaunchMode = serde_json::from_value(json!("future_mode")).expect("mode decodes");
+        assert_eq!(mode, LaunchMode::Unknown);
+        let placement: LaunchPlacementKind =
+            serde_json::from_value(json!("future_place")).expect("placement decodes");
+        assert_eq!(placement, LaunchPlacementKind::Unknown);
+        let delivery: LaunchDeliveryStatus =
+            serde_json::from_value(json!("future_delivery")).expect("delivery decodes");
+        assert_eq!(delivery, LaunchDeliveryStatus::Unknown);
+    }
+
+    #[test]
+    fn launch_receipt_decodes_minimal_peer_payload() {
+        let receipt: AgentLaunchReceipt = serde_json::from_value(json!({
+            "session": {
+                "id": "s1",
+                "kind": "fake",
+                "workspace_id": "w1",
+                "read_only": false,
+                "created_at_ms": 1,
+                "execution": { "state": "live" }
+            },
+            "placement": {
+                "workspace_id": "w1",
+                "workspace_name": "main",
+                "workspace_kind": "folder"
+            }
+        }))
+        .expect("minimal receipt decodes with defaults");
+        assert_eq!(receipt.placement.kind, LaunchPlacementKind::Existing);
+        assert!(!receipt.placement.reused);
+        assert_eq!(receipt.mode.actual, RunType::Terminal);
+        assert_eq!(receipt.mode.preferred, LaunchMode::Terminal);
+        assert_eq!(receipt.delivery.status, LaunchDeliveryStatus::None);
+        assert!(!receipt.replayed);
+        assert!(receipt.warnings.is_empty());
+    }
 }

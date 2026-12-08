@@ -4,15 +4,18 @@
 use clap::{Args, Subcommand};
 use massorca_client::Client;
 use massorca_protocol::methods::files::{
-    FileEntry, FileKind, FileList, FileListParams, FileRead, FileReadParams,
-    FileReadRecordedParams, FileSearch, FileSearchParams, MAX_RANGE_BYTES, MAX_READ_BYTES,
+    FileDiffTabParams, FileDiffTarget, FileEntry, FileKind, FileList, FileListParams,
+    FileOpenParams, FileRead, FileReadParams, FileReadRecordedParams, FileSearch, FileSearchParams,
+    FileTab, FileTabKind, FileTabsList, FileTabsParams, MAX_RANGE_BYTES, MAX_READ_BYTES,
 };
 
+use crate::browser::resolve_workspace_selector;
 use crate::connect::connect;
 use crate::cwd_path::PathRules;
 use crate::error::CliError;
 use crate::output::Output;
 use crate::target::Target;
+use crate::workspace_text;
 
 #[derive(Debug, Subcommand)]
 pub enum FileCommand {
@@ -27,6 +30,12 @@ pub enum FileCommand {
     /// Finds files and folders whose name or path holds QUERY, without case, best first. Skips git directories,
     /// `node_modules`, `target` and other build folders, and never follows links.
     Search(SearchArgs),
+    /// Opens a workspace file tab, or previews an HTML file in the browser pane with `--preview`.
+    Open(OpenArgs),
+    /// Opens a workspace file diff tab, optionally in preview mode with `--preview`.
+    Diff(DiffArgs),
+    /// Lists open file and diff tabs for a workspace or across workspaces.
+    Tabs(TabsArgs),
 }
 
 /// The workspace whose files are read.
@@ -82,6 +91,55 @@ pub struct SearchArgs {
     pub limit: Option<u32>,
 }
 
+#[derive(Debug, Args)]
+pub struct OpenArgs {
+    /// The file, relative to the workspace root, with `/` separators.
+    pub path: String,
+    /// Workspace id, name or path; defaults to the workspace containing the current directory on local runs.
+    #[arg(short = 'w', long = "workspace")]
+    pub workspace: Option<String>,
+    /// Open in preview mode (HTML files also open a browser preview tab).
+    #[arg(long)]
+    pub preview: bool,
+    /// Activate and focus the tab in the UI.
+    #[arg(long)]
+    pub focus: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    /// The file, relative to the workspace root, with `/` separators.
+    pub path: String,
+    /// Workspace id, name or path; defaults to the workspace containing the current directory on local runs.
+    #[arg(short = 'w', long = "workspace")]
+    pub workspace: Option<String>,
+    /// Show staged index changes against HEAD.
+    #[arg(long, conflicts_with_all = ["head", "from"])]
+    pub staged: bool,
+    /// Show working tree and staged changes combined against HEAD.
+    #[arg(long, conflicts_with_all = ["staged", "from"])]
+    pub head: bool,
+    /// Compare from revision REV (and optionally `--to REV2`).
+    #[arg(long, value_name = "REV", conflicts_with_all = ["staged", "head"])]
+    pub from: Option<String>,
+    /// End revision for `--from REV`.
+    #[arg(long, value_name = "REV", requires = "from")]
+    pub to: Option<String>,
+    /// Open the diff in preview mode.
+    #[arg(long)]
+    pub preview: bool,
+    /// Activate and focus the diff tab in the UI.
+    #[arg(long)]
+    pub focus: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TabsArgs {
+    /// Filter to one workspace (id, name or path).
+    #[arg(short = 'w', long = "workspace")]
+    pub workspace: Option<String>,
+}
+
 /// Runs one `file` subcommand against the service `target` names.
 pub async fn execute(
     target: &Target,
@@ -96,6 +154,9 @@ pub async fn execute(
         FileCommand::Cat(args) => run_cat(&client, rules, args, output).await,
         FileCommand::Recorded(args) => run_recorded(&client, args, output).await,
         FileCommand::Search(args) => run_search(&client, rules, args, output).await,
+        FileCommand::Open(args) => run_open(&client, rules, args, output).await,
+        FileCommand::Diff(args) => run_diff(&client, rules, args, output).await,
+        FileCommand::Tabs(args) => run_tabs(&client, rules, args, output).await,
     }
 }
 
@@ -160,6 +221,144 @@ async fn run_search(
         .await?;
     output.success(&found, &search_lines(&found));
     Ok(())
+}
+
+async fn run_open(
+    client: &Client,
+    rules: PathRules,
+    args: OpenArgs,
+    output: Output,
+) -> Result<(), CliError> {
+    let workspace = resolve_workspace_selector(client, rules, args.workspace.as_deref()).await?;
+    let tab = client
+        .file_open(&FileOpenParams {
+            workspace,
+            path: args.path,
+            preview: args.preview,
+            focus: args.focus,
+        })
+        .await?;
+    output.success(&tab, &file_tab_lines(&tab));
+    Ok(())
+}
+
+async fn run_diff(
+    client: &Client,
+    rules: PathRules,
+    args: DiffArgs,
+    output: Output,
+) -> Result<(), CliError> {
+    let workspace = resolve_workspace_selector(client, rules, args.workspace.as_deref()).await?;
+    let tab = client
+        .file_diff(&FileDiffTabParams {
+            workspace,
+            path: args.path,
+            staged: args.staged,
+            head: args.head,
+            from: args.from,
+            to: args.to,
+            preview: args.preview,
+            focus: args.focus,
+        })
+        .await?;
+    output.success(&tab, &file_tab_lines(&tab));
+    Ok(())
+}
+
+async fn run_tabs(
+    client: &Client,
+    rules: PathRules,
+    args: TabsArgs,
+    output: Output,
+) -> Result<(), CliError> {
+    let workspace = args
+        .workspace
+        .as_deref()
+        .map(|ws| rules.selector(ws))
+        .transpose()?;
+    let list = client.file_tabs(&FileTabsParams { workspace }).await?;
+    output.success(&list, &file_tabs_lines(&list));
+    Ok(())
+}
+
+fn file_tab_lines(tab: &FileTab) -> Vec<String> {
+    let kind = match tab.kind {
+        FileTabKind::File => "file",
+        FileTabKind::Diff => "diff",
+        FileTabKind::Unknown => "unknown",
+    };
+    let mut lines = vec![format!("opened {kind} tab {}: {}", tab.id, tab.path)];
+    lines.push(format!("workspace: {}", tab.workspace_id));
+    if let Some(target) = &tab.diff_target {
+        lines.push(format!("diff mode: {}", diff_target_label(target)));
+    }
+    if tab.preview {
+        lines.push("preview: yes".to_owned());
+    }
+    if tab.focus {
+        lines.push("focus: yes".to_owned());
+    }
+    if let Some(btab_id) = &tab.browser_tab_id {
+        lines.push(format!("browser tab: {btab_id}"));
+    }
+    if let Some(url) = &tab.preview_url {
+        lines.push(format!("preview url: {url}"));
+    }
+    lines
+}
+
+fn file_tabs_lines(list: &FileTabsList) -> Vec<String> {
+    if list.tabs.is_empty() {
+        return vec!["(no file tabs)".to_owned()];
+    }
+    let rows = list
+        .tabs
+        .iter()
+        .map(|tab| {
+            let kind = match tab.kind {
+                FileTabKind::File => "file",
+                FileTabKind::Diff => "diff",
+                FileTabKind::Unknown => "unknown",
+            };
+            let mode = tab
+                .diff_target
+                .as_ref()
+                .map(diff_target_label)
+                .unwrap_or_else(|| "-".to_owned());
+            vec![
+                tab.id.clone(),
+                kind.to_owned(),
+                tab.workspace_id.clone(),
+                if tab.active { "yes" } else { "-" }.to_owned(),
+                if tab.preview { "yes" } else { "-" }.to_owned(),
+                tab.path.clone(),
+                mode,
+            ]
+        })
+        .collect();
+    workspace_text::table(
+        &[
+            "ID",
+            "KIND",
+            "WORKSPACE",
+            "ACTIVE",
+            "PREVIEW",
+            "PATH",
+            "MODE",
+        ],
+        rows,
+    )
+}
+
+fn diff_target_label(target: &FileDiffTarget) -> String {
+    match target {
+        FileDiffTarget::Unstaged => "unstaged".to_owned(),
+        FileDiffTarget::Staged => "staged".to_owned(),
+        FileDiffTarget::Head => "head".to_owned(),
+        FileDiffTarget::Range { from, to: Some(to) } => format!("{from}..{to}"),
+        FileDiffTarget::Range { from, to: None } => from.clone(),
+        FileDiffTarget::Unknown => "unknown".to_owned(),
+    }
 }
 
 /// One path per match, a folder's with a trailing `/`, and a note when the answer was cut.

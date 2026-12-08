@@ -85,3 +85,7 @@ worktree at once; parallel children always get their own worktree.
 - *Amended 2026-12-06:* `agent.delegate` accepts `auto: true` (`--auto` on `massorca agent delegate`, capability
   `auto-route/1`) to pick an eligible startable kind from cached `usage/1` quota headroom instead of defaulting to the
   parent's kind (see decision 0247).
+- *Amended 2026-12-08:* `agent.delegate` and `agent.launch` accept optional `bring_back_policy` (`ask`, `auto`, or `full`;
+  capability `agent-bring-back-policy/1`), `agent.bring_back` runs a dry-run conflict pre-check before merging and supports
+  `dry_run: true` (`--dry-run` / `--check`), and completed children trigger automatic bring-back under `auto` and `full`
+  while keeping `ask` as the default (see decision 0251).
