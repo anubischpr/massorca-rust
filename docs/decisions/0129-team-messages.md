@@ -61,8 +61,9 @@ Status: accepted, 2026-11-26.
   `status` message its current run sent its parent and that run's `worker_done` outcome (an optional field, absent when
   empty and from older hosts). A reopened child that has not started again shows none. The desktop's room task card lists each child as `title · state · reported <outcome> · <status>`.
 - **Surfaces.** CLI, only inside a bot's run (refused before any connection otherwise): `massorca team message send
-  --to parent|<child task> --type <t> [--priority p] --subject s --body b [--outcome succeeded|failed] [--reply-to id]`,
+  --to parent|<child task>|<group> --type <t> [--priority p] --subject s --body b [--outcome succeeded|failed] [--reply-to id]`,
   `massorca team inbox [--mark-read]`, `massorca team message reply <id> --body b [--type t] [--priority p]`.
+  *Amended 2026-12-08:* `--to` also accepts `@all`, `@idle`, `@<provider>`, `@worktree[:<name|id>]`, and comma-separated combinations (decision [0257](0257-team-group-mentions.md)).
 
 ## Mapping to AUTO-18
 
@@ -72,7 +73,7 @@ Status: accepted, 2026-11-26.
 | dispatch, merge_ready, decision_gate, heartbeat | Not built; they decode as unknown and are refused |
 | Priorities normal, high, urgent | Built; high and urgent wake a live parent |
 | Addressing a Run, a dispatch, a terminal handle | A delegation edge: `parent` or a child task id |
-| Groups (`@all`, `@idle`, provider groups, `@worktree:<id>`) | Not built |
+| Groups (`@all`, `@idle`, provider groups, `@worktree:<id>`) | Built (decision [0257](0257-team-group-mentions.md)): `@all`, `@idle`, `@<provider>`, `@worktree[:<name|id>]`, and comma-separated target lists expand deterministically and deduplicated over live unsettled delegated children |
 | worker_done settles exactly the named task; typed rejections; duplicates | Built for tasks: unknown task, not your child, already settled, duplicate |
 | Rejections for dispatches (unknown, mismatch, inactive, stale) | Not built: there are no dispatches |
 | check / inbox, reply by id | `team.inbox`, `team.message_reply` |
@@ -80,7 +81,7 @@ Status: accepted, 2026-11-26.
 
 ## Not built (gaps)
 
-- Groups and broadcast, dispatches, the four remaining types, and payloads.
+- *Amended 2026-12-08 (decision [0257](0257-team-group-mentions.md)):* Group mentions (`@all`, `@idle`, `@<provider>`, `@worktree[:<name|id>]`) and comma-separated targets expand deterministically and deduplicated over live unsettled delegated children; `worker_done` cannot target groups, and `TeamMessageSent` returns the first delivered message for wire compatibility. Dispatches, payloads, and the four remaining types (`dispatch`, `merge_ready`, `decision_gate`, `heartbeat`) remain unbuilt.
 - Only task runs message: a bot's reply run in the Conference room cannot, as it cannot delegate (decision 0128).
 - A `worker_done` names only the sender's own task; a lead cannot settle a child on its behalf.
 - A message waiting in the inbox of a parent whose run ended is not delivered when that run is resumed; the lead reads

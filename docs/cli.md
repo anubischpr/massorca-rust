@@ -577,6 +577,16 @@ added to the task's body or the reply's prompt. A typed mention that names nothi
 | `team room resolve <TEAM> <TEXT>` | Shows what each mention of a line names, as a posted line reads it, and refuses an unknown one. |
 | `team room post <TEAM> <TEXT> --route [--no-start]` | Lets one routing query place a person's line that names no bot or team. The query runs the agent `agents.default_kind` names (else `claude`), read-only and without vault variables, and answers `route=bot:<name>`, `route=team:<name>`, `route=conversation` or `route=unclear`. The line goes to that bot as a task (or a one-time routine), to that team's Todo, to a conversation answered by the lead (else the first bot), or gets a choice card. The line waits in the room until the query answers; `team room list` shows where it went. Refused with `--bot`, `--to`, `--ask` and `--reply-to`. |
 
+### Team messages
+
+Inside a bot's task run (with `MASSORCA_AGENT_SESSION` and `MASSORCA_AGENT_TOKEN`), bots exchange typed messages along delegation edges (decision 0129) or broadcast to groups of live, unsettled delegated children (decision 0257). Outside a bot run, these commands refuse before connecting with `team.message_not_a_bot`.
+
+| Command | What it does |
+|---|---|
+| `team message send --to <TARGET> --type <TYPE> [--priority normal\|high\|urgent] --subject <TEXT> --body <TEXT> [--outcome succeeded\|failed] [--reply-to <ID>]` | Sends a `status`, `question`, `worker_done`, `handoff`, or `escalation` message. `TARGET` is `parent`, a delegated child task id, a group mention (`@all`, `@idle`, `@<provider>` such as `@claude` or `@codex`, `@worktree:<name\|id\|branch>`, or `@worktree` for the sender's worktree), or a comma-separated combination. Group deliveries are deduplicated per child task in deterministic delegation order and refuse `worker_done` (`request.invalid_params`). Quote `@...` arguments in PowerShell so `@` is not parsed as splatting. |
+| `team message reply <ID> --body <TEXT> [--type <TYPE>] [--priority normal\|high\|urgent]` | Replies to a message in this run's inbox on its thread (defaults to `status`). |
+| `team inbox [--mark-read]` | Lists unread messages for this run's task, oldest first; `--mark-read` marks the listed messages read. |
+
 ### Automations
 
 Scheduled automations (decision 0123) and their runs (decision 0125). The service runs each enabled automation's

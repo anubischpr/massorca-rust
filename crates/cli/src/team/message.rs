@@ -17,7 +17,7 @@ use crate::target::Target;
 
 #[derive(Debug, Subcommand)]
 pub enum MessageCommand {
-    /// Sends a message to this run's parent task's bot (--to parent) or to a child task's bot (--to <task id>).
+    /// Sends a message to this run's parent (`--to parent`), a child (`--to <task id>`), or a group of live delegated children (`@all`, `@idle`, `@<provider>`, `@worktree[:<name|id>]`).
     Send(SendArgs),
     /// Answers a message in this run's inbox, on its thread.
     Reply(ReplyArgs),
@@ -25,8 +25,8 @@ pub enum MessageCommand {
 
 #[derive(Debug, Args)]
 pub struct SendArgs {
-    /// `parent`, or the id of a child task this run's task delegated.
-    #[arg(long, value_name = "TASK")]
+    /// `parent`, a delegated child task id, a group mention (`@all`, `@idle`, `@<provider>`, `@worktree[:<name|id>]`), or a comma-separated list.
+    #[arg(long, value_name = "TARGET")]
     pub to: String,
     /// What the message is. A worker_done reports this run's task ended and needs --outcome.
     #[arg(long = "type", value_enum, value_name = "TYPE")]
@@ -307,5 +307,43 @@ mod tests {
             duplicate: true,
         };
         assert!(sent_line(&repeat).contains("nothing changed"));
+    }
+
+    #[test]
+    fn send_args_accept_group_mentions_and_comma_lists() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            cmd: MessageCommand,
+        }
+
+        for target in [
+            "@all",
+            "@idle",
+            "@claude",
+            "@codex",
+            "@worktree:parser-wt",
+            "@claude,@idle",
+        ] {
+            let parsed = Wrapper::try_parse_from([
+                "message",
+                "send",
+                "--to",
+                target,
+                "--type",
+                "status",
+                "--subject",
+                "Sync",
+                "--body",
+                "Check status",
+            ])
+            .expect("group target parses");
+            let MessageCommand::Send(args) = parsed.cmd else {
+                panic!("expected send");
+            };
+            assert_eq!(args.to, target);
+        }
     }
 }
