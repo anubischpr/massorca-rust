@@ -397,6 +397,8 @@ struct Inner {
     check_retries: Mutex<crate::check_retry::CheckRetries>,
     /// Extension runtime bridge supplying active contributions, settings, and hook execution.
     extension_runtime: OnceLock<Arc<dyn ExtensionRuntime>>,
+    /// Extra live workspace terminal lister (e.g. `HostProxy` terminals outside `config.terminals`).
+    extra_workspace_terminals: OnceLock<Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>>,
     /// Per-live-session metadata needed to dispatch extension lifecycle hooks without holding `status`.
     hook_meta: Mutex<HashMap<String, HookRunMeta>>,
 }
@@ -582,6 +584,7 @@ impl Agents {
                 check_settings: Mutex::new(crate::check_retry::CheckSettings::default()),
                 check_retries: Mutex::new(crate::check_retry::CheckRetries::default()),
                 extension_runtime: OnceLock::new(),
+                extra_workspace_terminals: OnceLock::new(),
                 hook_meta: Mutex::new(HashMap::new()),
             }),
             caller: None,
@@ -607,6 +610,15 @@ impl Agents {
     /// Only the first call takes effect.
     pub fn set_extension_runtime(&self, runtime: Arc<dyn ExtensionRuntime>) {
         let _ = self.inner.extension_runtime.set(runtime);
+    }
+
+    /// Registers an additional callback returning live terminal ids for a workspace (for standalone
+    /// `terminal-host` proxies whose PTYs are outside `AgentsConfig::terminals`). Only the first call takes effect.
+    pub fn set_extra_workspace_terminals(
+        &self,
+        lister: Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>,
+    ) {
+        let _ = self.inner.extra_workspace_terminals.set(lister);
     }
 
     /// Enabled subagents contributed by installed extension packages.

@@ -417,8 +417,6 @@ impl Service {
 
         let store = open_store(profile.store_path()).await?;
         timings.mark("store");
-        let listener = bind_endpoint_when_released(&profile).await?;
-        timings.mark("endpoint");
 
         let (network_state, acceptor) = network::prepare(&profile, &network, &server_name)?;
         let registries = Registries::default();
@@ -556,6 +554,17 @@ impl Service {
             .await
             .map_err(io::Error::other)?;
         timings.mark("extension points");
+        if terminals.is_host_proxy() {
+            let proxy_terminals = terminals.clone();
+            agents.set_extra_workspace_terminals(Arc::new(move |workspace_id| {
+                proxy_terminals
+                    .list(Some(workspace_id))
+                    .into_iter()
+                    .filter(|terminal| terminal.exit.is_none())
+                    .map(|terminal| terminal.id)
+                    .collect()
+            }));
+        }
         agents.set_extension_runtime(Arc::new(
             features::extension_runtime::ServerExtensionRuntime::new(
                 Arc::clone(&extensions),
@@ -584,6 +593,8 @@ impl Service {
             claude_config_dir: discovery_options.env.claude_config_dir.clone(),
             codex_home: history_options.codex_home,
         };
+        let listener = bind_endpoint_when_released(&profile).await?;
+        timings.mark("endpoint");
         let state = Arc::new(AppState {
             profile: profile.clone(),
             usual_homes,
