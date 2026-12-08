@@ -17,6 +17,7 @@ mod git;
 mod history;
 mod host_sessions;
 mod host_terminal;
+mod hosted_review;
 mod hosted_services;
 mod hosts;
 mod launch;
@@ -72,6 +73,8 @@ pub use host_sessions::{HostAgents, HostSessions, HostSessionsRead};
 #[cfg(test)]
 pub(crate) use host_terminal::{HostAttach, HostWrite};
 pub use host_terminal::{HostTerminal, HostTerminalItem, HostWriter};
+#[cfg(test)]
+pub(crate) use hosted_review::HostedReviewCommand;
 #[cfg(test)]
 pub(crate) use hosted_services::ServicesCommand;
 pub use hosts::{HostLoss, HostRemoval, SshAdded, SshFailed, SshHost, bundled_program};
