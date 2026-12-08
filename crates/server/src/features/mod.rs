@@ -41,6 +41,8 @@ mod skill_bundled;
 mod skill_delete;
 mod skill_placement;
 pub(crate) mod skills;
+#[path = "teams/task_dispatch.rs"]
+mod task_dispatch;
 mod teams;
 mod terminal_attach;
 mod terminals;
@@ -53,6 +55,7 @@ mod workspace_startup_agent;
 mod workspaces;
 
 pub(crate) use agent_restart::resume_after_restart;
+pub(crate) use agents::follow_bring_back;
 pub(crate) use automations::follow_automations;
 pub(crate) use config::{default_workspace_root, stored_terminal_theme};
 pub(crate) use hosted_review::follow_review_refresh;
@@ -132,6 +135,7 @@ const FEATURES: &[(Register, Descriptors)] = &[
     (files::register, files::commands::descriptors),
     (secrets::register, secrets::commands::descriptors),
     (teams::register, teams::commands::descriptors),
+    (task_dispatch::register, task_dispatch::descriptors),
     (automations::register, automations::commands::descriptors),
     (calendar::register, calendar::commands::descriptors),
     (

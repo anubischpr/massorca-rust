@@ -4,18 +4,17 @@ mod text;
 
 use crate::target::Target;
 use clap::{Args, Subcommand, ValueEnum};
-use massorca_protocol::methods::tasks::{
-    Column, TaskCreateParams, TaskListParams, TaskRef, TaskStopParams,
-};
-
 use massorca_protocol::codes;
+use massorca_protocol::methods::tasks::{
+    Column, DispatchTargetKind, Task, TaskCreateParams, TaskDispatchParams, TaskDispatchResult,
+    TaskListParams, TaskRef, TaskStopParams, TaskUpdateParams,
+};
+use massorca_protocol::methods::teams::{TeamAccess, TeamRef};
 
 use crate::connect::connect;
 use crate::error::CliError;
 use crate::output::Output;
 use massorca_client::Client;
-use massorca_protocol::methods::tasks::{Task, TaskUpdateParams};
-use massorca_protocol::methods::teams::{TeamAccess, TeamRef};
 
 #[derive(Debug, Subcommand)]
 pub enum TaskCommand {
@@ -35,6 +34,8 @@ pub enum TaskCommand {
         /// Task id.
         task: String,
     },
+    /// Dispatches a Board task to an existing supervised terminal or spawns a new worker terminal.
+    Dispatch(TaskDispatchArgs),
     /// Marks a task done by hand, for work that finished outside an agent.
     Done {
         /// Task id.
@@ -125,6 +126,47 @@ pub struct TaskUpdateArgs {
     pub project: Option<String>,
 }
 
+#[derive(Debug, Args)]
+pub struct TaskDispatchArgs {
+    /// Task id.
+    pub task: String,
+    /// Existing live supervised terminal id to dispatch into.
+    #[arg(
+        long,
+        alias = "to",
+        value_name = "TERMINAL",
+        conflicts_with = "session"
+    )]
+    pub terminal: Option<String>,
+    /// Existing live agent session id to dispatch into.
+    #[arg(long, value_name = "SESSION", conflicts_with = "terminal")]
+    pub session: Option<String>,
+    /// Agent kind override when spawning a new supervised terminal.
+    #[arg(long = "agent", value_name = "KIND")]
+    pub kind: Option<String>,
+    /// Model override when spawning a new supervised terminal.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Effort level override when spawning a new supervised terminal.
+    #[arg(long, value_name = "LEVEL")]
+    pub effort: Option<String>,
+    /// Permission mode override when spawning a new supervised terminal.
+    #[arg(long = "mode", value_name = "MODE")]
+    pub permission_mode: Option<String>,
+    /// Extra preamble instructions prepended to the dispatch prompt.
+    #[arg(long, value_name = "TEXT")]
+    pub preamble: Option<String>,
+    /// Force prompt delivery when the target supervised terminal is busy or waiting.
+    #[arg(long)]
+    pub force: bool,
+    /// Preview the dispatch target and rendered preamble without mutating state or sending input.
+    #[arg(long, alias = "preview")]
+    pub dry_run: bool,
+    /// Idempotency key for safe retries.
+    #[arg(long, value_name = "ID")]
+    pub request_id: Option<String>,
+}
+
 /// Runs one `task` subcommand against the service of `profile`.
 pub async fn execute(
     target: &Target,
@@ -191,6 +233,29 @@ pub async fn execute(
             lines.extend(no_bypass_notice(&client, &started).await);
             output.success(&started, &lines);
         }
+        TaskCommand::Dispatch(args) => {
+            let dispatched = client
+                .task_dispatch(&TaskDispatchParams {
+                    task: args.task,
+                    terminal: args.terminal,
+                    session: args.session,
+                    kind: args.kind,
+                    model: args.model,
+                    effort: args.effort,
+                    permission_mode: args.permission_mode,
+                    preamble: args.preamble,
+                    force: args.force,
+                    dry_run: args.dry_run,
+                    request_id: args.request_id,
+                })
+                .await
+                .map_err(|error| too_old_to_start(error.into()))?;
+            let mut lines = dispatch_lines(&dispatched);
+            if !dispatched.dry_run && dispatched.target == DispatchTargetKind::SpawnedTerminal {
+                lines.extend(no_bypass_notice(&client, &dispatched.task).await);
+            }
+            output.success(&dispatched, &lines);
+        }
         TaskCommand::Done { task } => {
             let done = client.task_done(&TaskRef { task }).await?;
             output.success(&done, &[text::task_line(&done, "done")]);
@@ -242,6 +307,41 @@ fn too_old_to_start(error: CliError) -> CliError {
         };
     }
     error
+}
+
+fn dispatch_lines(result: &TaskDispatchResult) -> Vec<String> {
+    let verb = if result.dry_run {
+        "dry-run dispatch for"
+    } else if result.replayed {
+        "replayed dispatch for"
+    } else {
+        "dispatched"
+    };
+    let target = match result.target {
+        DispatchTargetKind::ExistingTerminal => "existing_terminal",
+        DispatchTargetKind::SpawnedTerminal => "spawned_terminal",
+        DispatchTargetKind::Unknown => "unknown",
+    };
+    let mut lines = vec![
+        text::task_line(&result.task, verb),
+        format!("target: {target}"),
+    ];
+    if let Some(terminal_id) = &result.terminal_id {
+        lines.push(format!("terminal: {terminal_id}"));
+    }
+    if let Some(session_id) = &result.session_id {
+        lines.push(format!("session: {session_id}"));
+    }
+    if let Some(workspace_id) = &result.workspace_id {
+        lines.push(format!("workspace: {workspace_id}"));
+    }
+    for warning in &result.warnings {
+        lines.push(format!("warning: {warning}"));
+    }
+    if result.dry_run {
+        lines.push(format!("prompt: {}", result.prompt));
+    }
+    lines
 }
 
 #[cfg(test)]

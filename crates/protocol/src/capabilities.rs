@@ -85,6 +85,9 @@ pub const AGENT_ARCHIVE: &str = "agent-archive/1";
 /// `agent.start` without a `workspace`: the session runs in the conversations folder, in a folder of its own (decision
 /// 0094).
 pub const AGENT_NO_PROJECT: &str = "agent-no-project/1";
+/// Unified launch intent (`agent.launch`, decision 0250): combines workspace lookup or creation with starting a
+/// terminal or structured chat session and returns a structured launch receipt with placement and delivery details.
+pub const AGENT_LAUNCH: &str = "agent-launch/1";
 /// `model` and `effort` on `agent.start` (decision 0094): passed to the flags the kind declares for them.
 pub const AGENT_OPTIONS: &str = "agent-options/1";
 /// `attachments` on `agent.prompt` and `agent.queue` (decision 0172): files of the session's workspace sent with a prompt,
@@ -99,6 +102,9 @@ pub const AGENT_SETTINGS: &str = "agent-settings/1";
 /// `fast` on `agent.start` and `fast` on the kinds, models and sessions (decision 0165): fast mode passed to the settings the
 /// kind declares for it.
 pub const AGENT_FAST: &str = "agent-fast/1";
+/// Automatic bring-back policies (`ask`, `auto`, `full`) and dry-run conflict pre-check on
+/// `agent.delegate`, `agent.launch`, and `agent.bring_back` (decision 0251).
+pub const AGENT_BRING_BACK_POLICY: &str = "agent-bring-back-policy/1";
 /// `agent.fork` (decision 0168): a new session from a copy of an exited session's conversation, by the kind's fork form.
 pub const AGENT_FORK: &str = "agent-fork/1";
 /// `model`, `effort` and `fast` on `agent.delegate` (decision 0055, amended 2026-11-30): the child starts with them, checked
@@ -139,6 +145,8 @@ pub const HOSTED_REVIEW_REFRESH: &str = "hosted-review-refresh/1";
 pub const SECRETS: &str = "secrets/1";
 /// Bot Teams methods (`team.*`, `task.*`) and the `team.changed` and `task.changed` topics (decision 0072).
 pub const TEAMS: &str = "teams/1";
+/// Dispatching Board tasks to existing or newly spawned supervised terminals (`task.dispatch`, decision 0252).
+pub const TASK_DISPATCH: &str = "task-dispatch/1";
 /// A team's Conference room (`team.room_list`, `team.room_post`) and the `team.room_changed` topic (decision 0102).
 pub const TEAM_ROOM: &str = "team-room/1";
 /// Choice cards in a team's room: the optional `card` field of a room line and `team.room_answer` (decision 0121). A
@@ -172,6 +180,8 @@ pub const EXTENSION_SETTINGS: &str = "extension-settings/1";
 /// Usage and limits of each agent account, read on the host that runs the agent (`usage.list`, `usage.refresh` and the
 /// `usage.changed` topic, decision 0154).
 pub const USAGE: &str = "usage/1";
+/// Spending one Codex rate-limit reset credit (`usage.codex_reset_credit`, decision 0253).
+pub const USAGE_CODEX_RESET_CREDIT: &str = "usage-codex-reset-credit/1";
 /// Local conversation history of Claude Code and Codex, read from their session logs (`history.list`, `history.show`,
 /// decision 0157).
 pub const HISTORY: &str = "history/1";
