@@ -132,6 +132,11 @@ pub fn resolve_program(name: &str, env: &EnvSnapshot) -> Option<PathBuf> {
         .find(|path| is_file(path))
 }
 
+/// Resolves a shell choice to its executable, mapping `"git-bash"` on Windows to Git for Windows.
+pub fn resolve_shell_program(name: &str, env: &EnvSnapshot) -> Option<PathBuf> {
+    crate::git_bash::resolve_shell_program(name, env)
+}
+
 fn has_separator(name: &str) -> bool {
     name.contains('/') || (cfg!(windows) && name.contains('\\'))
 }

@@ -5,7 +5,8 @@ use massorca_protocol::methods::service::ToolKind;
 use crate::probe::ToolSpec;
 
 /// The forge CLIs and shells the service probes. WSL is never probed: no WSL command runs from the service.
-/// On Windows `bash` is left out: the `bash.exe` on the `PATH` is usually WSL's launcher, not a shell a terminal runs.
+/// On Windows `bash` is left out because `bash.exe` on `PATH` is usually WSL's launcher; `git-bash` is probed
+/// through Git for Windows instead.
 pub fn host_tool_specs() -> Vec<ToolSpec> {
     let mut specs = vec![
         ToolSpec {
@@ -24,6 +25,7 @@ pub fn host_tool_specs() -> Vec<ToolSpec> {
     ];
     if cfg!(windows) {
         specs.push(shell("powershell"));
+        specs.push(shell("git-bash"));
     } else {
         specs.extend(["bash", "zsh", "sh"].map(shell));
     }
@@ -88,9 +90,11 @@ mod tests {
         assert!(!specs.iter().any(|spec| spec.id == "wsl"));
         if cfg!(windows) {
             assert!(specs.iter().any(|spec| spec.id == "powershell"));
+            assert!(specs.iter().any(|spec| spec.id == "git-bash"));
             assert!(!specs.iter().any(|spec| spec.id == "bash"));
         } else {
             assert!(specs.iter().any(|spec| spec.id == "bash"));
+            assert!(!specs.iter().any(|spec| spec.id == "git-bash"));
         }
     }
 

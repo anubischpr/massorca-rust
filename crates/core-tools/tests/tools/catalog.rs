@@ -12,6 +12,7 @@ fn the_catalog_lists_forge_clis_and_shells_but_not_git_or_wsl() {
     assert!(ids.contains(&"glab"), "{ids:?}");
     assert!(ids.contains(&"pwsh"), "{ids:?}");
     assert_eq!(ids.contains(&"bash"), !cfg!(windows), "{ids:?}");
+    assert_eq!(ids.contains(&"git-bash"), cfg!(windows), "{ids:?}");
     assert!(
         !ids.contains(&"git"),
         "git is reported by core-git: {ids:?}"
