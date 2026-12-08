@@ -6,6 +6,7 @@ use std::rc::Rc;
 use super::Shell;
 use super::automations::{self, AutomationsFrame};
 use super::calendar::{self, CalendarFrame};
+use super::history_browser_views::{self, HistoryBrowserFrame};
 use super::home_start::{self, HomeFrame};
 use super::marketplace::{self, MarketplaceFrame};
 use super::pairing::{self, PairingFrame};
@@ -60,6 +61,8 @@ pub(super) struct PageFrames<'a> {
     pub calendar: Option<CalendarFrame>,
     /// The Tasks page's frame, while the Canvas shows that page (SCM-22, STAT-15).
     pub tasks: Option<TasksFrame>,
+    /// The Past Sessions browser page's frame, while the Canvas shows `Page::History` (HIST-01).
+    pub history_browser: Option<HistoryBrowserFrame>,
     /// The Pairing page's state and fields (D-PR-01).
     pub pairing: PairingFrame,
     /// The open session's view, while the Canvas shows a session.
@@ -260,6 +263,11 @@ fn conversation(
         Canvas::Page(Page::Tasks) => match pages.tasks {
             Some(frame) => tasks::page(&frame, cx),
             None => placeholder("Tasks", "This page is not built yet.", theme).into_any_element(),
+        },
+        Canvas::Page(Page::History) => match pages.history_browser {
+            Some(frame) => history_browser_views::page(&frame, cx),
+            None => placeholder("Session history", "This page is not built yet.", theme)
+                .into_any_element(),
         },
         Canvas::Page(page) => {
             placeholder(page.title(), "This page is not built yet.", theme).into_any_element()

@@ -16,6 +16,8 @@ mod diff_image_preview;
 mod diff_page;
 mod display_settings;
 mod git_install;
+mod history_browser;
+mod history_browser_views;
 mod history_import;
 mod history_import_views;
 mod home_start;
@@ -378,6 +380,8 @@ pub struct Shell {
     git_install: Option<git_install::GitInstall>,
     /// The History Import modal on screen, if any (HIST-18 Part 3).
     history_import: Option<history_import::HistoryImportDialog>,
+    /// The dedicated Past Sessions browser full page (`Page::History`, HIST-01).
+    history_browser: history_browser::HistoryBrowserState,
     /// The Services section's reads of the picked host (SKL-35).
     marketplace_services: crate::model::marketplace::HostedServicesView,
     /// The connect dialog of a hosted service, if open.
@@ -840,6 +844,7 @@ impl Shell {
             marketplace_review: None,
             git_install: None,
             history_import: None,
+            history_browser: history_browser::HistoryBrowserState::new(cx),
             marketplace_services: crate::model::marketplace::HostedServicesView::default(),
             marketplace_service_dialog: None,
             marketplace_service_error: None,
@@ -1076,6 +1081,7 @@ impl Render for Shell {
         self.sync_package_settings(window, cx);
         self.ensure_calendar_loaded(cx);
         self.ensure_tasks_loaded(cx);
+        self.ensure_history_browser_loaded(cx);
         self.focus_started_terminal(window, cx);
         self.focus_started_chat(window, cx);
         self.focus_session_rename(window, cx);
@@ -1145,6 +1151,8 @@ impl Render for Shell {
         self.sync_chat_watch(cx);
         let tasks = (self.model.canvas() == Canvas::Page(Page::Tasks))
             .then(|| self.tasks_frame(&shell, cx));
+        let history_browser = (self.model.canvas() == Canvas::Page(Page::History))
+            .then(|| self.history_browser_frame(&shell, cx));
         let session = self.session_frame(cx);
         let remote_session = self.remote_session_frame(cx);
         let room = self.room_frame(window, cx);
@@ -1241,6 +1249,7 @@ impl Render for Shell {
                 calendar: (self.model.canvas() == Canvas::Page(Page::Calendar))
                     .then(|| self.calendar_frame(&shell)),
                 tasks,
+                history_browser,
                 start,
                 home,
                 setup_rows,
