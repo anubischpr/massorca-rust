@@ -16,8 +16,10 @@ mod frames;
 mod items;
 mod launch;
 mod turns;
+pub mod worktree_grant;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use massorca_protocol::methods::chat::{
     Approval, ChatItemBody, MAX_SUMMARY_BYTES, NoticeLevel, ToolUse,
@@ -26,6 +28,7 @@ use serde_json::Value;
 
 pub use self::approvals::{DENIED_MESSAGE, UNREADABLE_REQUEST_MESSAGE};
 pub use self::launch::STREAM_JSON_ARGS;
+pub use self::worktree_grant::{append_design_system_grant, design_system_grant};
 use super::adapter::{ApprovalAnswer, ChatAdapter, JournalOp, PromptImage};
 
 /// The name a kind's `chat.adapter` gives this dialect.
@@ -72,6 +75,7 @@ struct Request {
 /// Claude Code's stream-json adapter. One per run: it follows the run's tool calls, partial messages and requests.
 #[derive(Debug, Default)]
 pub struct ClaudeAdapter {
+    cwd: Option<PathBuf>,
     calls: HashMap<String, Call>,
     requests: HashMap<String, Request>,
     /// The text each streamed block holds so far, by item key.
@@ -88,6 +92,14 @@ pub struct ClaudeAdapter {
 impl ClaudeAdapter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures the launch working directory so linked worktrees receive the main checkout's
+    /// `design/system` folder via `--add-dir`.
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
     }
 
     /// Forgets what the adapter follows within a turn: its partial messages and its unfinished calls.
@@ -165,7 +177,7 @@ const SKIPPED_TYPES: &[&str] = &[
 
 impl ChatAdapter for ClaudeAdapter {
     fn launch_args(&mut self, planned: Vec<String>) -> Vec<String> {
-        launch::launch_args(planned)
+        launch::launch_args(planned, self.cwd.as_deref())
     }
 
     fn encode_prompt(&mut self, text: &str) -> Vec<u8> {
