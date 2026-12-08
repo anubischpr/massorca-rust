@@ -65,6 +65,7 @@ use super::extensions::{self, ExtensionCommand};
 use super::git::{self, Freshness, Watches};
 use super::history::{self, HistoryCommand};
 use super::model_listings::{self, ModelListingCommand};
+use super::tasks::{self, TaskCommand};
 use massorca_core_remote::bootstrap::RemoteMachine;
 
 use super::host_sessions;
@@ -188,6 +189,8 @@ pub(crate) enum Command {
     Automation(AutomationCommand),
     /// A calendar call (decision 0124), answered on its oneshot.
     Calendar(CalendarCommand),
+    /// A Tasks page call (SCM-22, STAT-15), answered on its oneshot.
+    Tasks(TaskCommand),
     /// A local conversation history call (`history/1`, `history-import/1`), answered on its oneshot.
     History(HistoryCommand),
     /// A paired host's Marketplace lists, read on the host's live connection; answered as a store update.
@@ -1384,6 +1387,9 @@ impl Link {
                             Some(Command::Calendar(command)) => {
                                 calendar::spawn_call(client, command);
                             }
+                            Some(Command::Tasks(command)) => {
+                                tasks::spawn_call(client, command, &self.updates, &self.team_reads);
+                            }
                             Some(Command::History(command)) => {
                                 history::spawn_call(client, command, &self.updates);
                             }
@@ -1985,6 +1991,7 @@ fn spawn_call(
         | Command::Routine(_)
         | Command::Automation(_)
         | Command::Calendar(_)
+        | Command::Tasks(_)
         | Command::History(_)
         | Command::Secret(_)
         | Command::HostedServices { .. }
@@ -2062,6 +2069,7 @@ fn refuse_while_down(command: Command) {
         Command::Extension(command) => extensions::refuse_while_down(command, refusal),
         Command::Automation(command) => automations::refuse(command, refusal),
         Command::Calendar(command) => calendar::refuse(command, refusal),
+        Command::Tasks(command) => tasks::refuse(command, &refusal),
         Command::History(command) => history::refuse(command, refusal),
         Command::HostExtension { command, .. } => extensions::refuse_while_down(command, refusal),
         Command::HostRead { .. } => {}
