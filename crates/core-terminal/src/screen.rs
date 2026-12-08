@@ -7,6 +7,8 @@ use std::num::NonZeroU16;
 
 use vt100::{Callbacks, Cell, Color};
 
+use crate::osc7::Osc7Collector;
+
 /// Scrollback rows kept per terminal.
 pub const SCROLLBACK_ROWS: usize = 1000;
 
@@ -124,6 +126,11 @@ impl Screen {
 
     pub fn title(&self) -> Option<&str> {
         self.parser.callbacks().title.as_deref()
+    }
+
+    /// The last valid working directory reported by the program via OSC 7, if any.
+    pub fn cwd(&self) -> Option<&str> {
+        self.modes.cwd.as_deref()
     }
 
     /// Copies what a snapshot needs: cheap next to serializing it, so it can run under a lock.
@@ -628,6 +635,8 @@ struct Modes {
     charsets: Charsets,
     saved_charsets: Charsets,
     autowrap_off: bool,
+    osc7: Osc7Collector,
+    cwd: Option<String>,
 }
 
 impl Modes {
@@ -657,21 +666,34 @@ impl Modes {
                 }
                 BEL if self.state == ParseState::Osc => {
                     self.state = ParseState::Ground;
+                    if let Some(cwd) = self.osc7.finish() {
+                        self.cwd = Some(cwd);
+                    }
                     out.push(byte);
                 }
                 CAN | SUB => {
                     self.state = ParseState::Ground;
+                    self.osc7.abort();
                     out.push(byte);
                 }
-                _ => out.push(byte),
+                _ => {
+                    if self.state == ParseState::Osc {
+                        self.osc7.push(byte);
+                    }
+                    out.push(byte);
+                }
             },
             ParseState::StringEscape if byte == b'\\' => {
                 self.state = ParseState::Ground;
                 self.sequence.clear();
+                if let Some(cwd) = self.osc7.finish() {
+                    self.cwd = Some(cwd);
+                }
                 out.extend_from_slice(&[ESC, b'\\']);
             }
             ParseState::StringEscape => {
                 // Not ST, so the held ESC starts a new sequence.
+                self.osc7.abort();
                 self.state = ParseState::Escape;
                 self.step(byte, out);
             }
@@ -747,7 +769,10 @@ impl Modes {
                 self.sequence.push(byte);
                 return;
             }
-            (None, b']') => self.state = ParseState::Osc,
+            (None, b']') => {
+                self.state = ParseState::Osc;
+                self.osc7.begin();
+            }
             (None, b'P' | b'X' | b'^' | b'_') => self.state = ParseState::Passthrough,
             (None, b'7') => self.save(),
             (None, b'8') => self.restore(),
@@ -831,8 +856,10 @@ impl Modes {
     /// RIS: every mode back to its start. The held sequence is not a mode, so it stays.
     fn reset(&mut self) {
         let sequence = std::mem::take(&mut self.sequence);
+        let cwd = std::mem::take(&mut self.cwd);
         *self = Self {
             sequence,
+            cwd,
             ..Self::default()
         };
     }
@@ -848,4 +875,28 @@ fn dec_graphics(byte: u8) -> char {
         '\u{2260}', '\u{a3}', '\u{b7}',
     ];
     LINE_DRAWING[usize::from(byte - 0x5f)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Screen;
+
+    #[test]
+    fn screen_tracks_osc7_cwd_across_bel_st_and_split_reads() {
+        let mut screen = Screen::new(80, 24);
+        assert_eq!(screen.cwd(), None);
+
+        screen.process(b"\x1b]7;file://localhost/tmp/one\x07");
+        assert_eq!(screen.cwd(), Some("/tmp/one"));
+
+        // Split across chunks and terminated with ST.
+        screen.process(b"out\x1b]7;file:///tmp/");
+        screen.process(b"two%20dir\x1b");
+        screen.process(b"\\more");
+        assert_eq!(screen.cwd(), Some("/tmp/two dir"));
+
+        // Invalid OSC 7 keeps the previous valid cwd, and RIS preserves it.
+        screen.process(b"\x1b]7;https://example.com/nope\x07\x1bc");
+        assert_eq!(screen.cwd(), Some("/tmp/two dir"));
+    }
 }

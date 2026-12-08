@@ -19,13 +19,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::attach::{
     AttachItem, AttachMode, AttachShared, Attachment, MAX_ATTACHMENTS, QueryAnswers,
 };
+use crate::long_path::{self, DirCheckError};
 use crate::process_tree::ProcessTree;
 use crate::pty::{self, ExitInfo, PtyChild, PtyError, PtyMaster, PtyReader, PtySize, SpawnSpec};
 pub use crate::queries::TerminalTheme;
 use crate::queries::{Query, QueryScanner, ThemeCell, capability_reply, colour_reply};
+use crate::readiness::{
+    DEFAULT_READINESS_TIMEOUT, ReadinessScanner, ReadinessState, ReadyWait, StartupBarrier,
+    StartupSpec,
+};
 use crate::ring::{ByteRing, RING_CAPACITY};
 use crate::screen::{FrozenScreen, SCROLLBACK_ROWS, Screen};
-use crate::shell::{EnvSnapshot, TerminalEnv, build_environment, default_shell, resolve_program};
+use crate::shell::{
+    EnvSnapshot, ShellKind, TerminalEnv, build_environment, default_shell, resolve_program,
+};
 use crate::terminal_path::{PathSource, start_environment};
 use massorca_host_stats::{MemorySample, ProcessTable};
 
@@ -397,6 +404,21 @@ impl TerminalManager {
 
     /// Starts a terminal. Blocks while the program is spawned.
     pub fn create(&self, spec: CreateSpec) -> Result<TerminalInfo> {
+        self.create_with_startup(spec, None)
+    }
+
+    /// Starts a terminal and delivers `startup` once its shell readiness barrier opens (TERM-11).
+    pub fn create_with_startup(
+        &self,
+        spec: CreateSpec,
+        startup: Option<StartupSpec>,
+    ) -> Result<TerminalInfo> {
+        if startup
+            .as_ref()
+            .is_some_and(|cmd| cmd.bytes.len() > MAX_INPUT_BYTES)
+        {
+            return Err(TerminalError::InputTooLarge);
+        }
         let _gate = spec
             .request_id
             .as_ref()
@@ -420,7 +442,7 @@ impl TerminalManager {
             registry.next_seq += 1;
             registry.next_seq
         };
-        self.start(spec, program, args, seq, &env, path_source)
+        self.start(spec, program, args, seq, &env, path_source, startup)
             .inspect_err(|_| {
                 let mut registry = lock(&self.inner.registry);
                 registry.live = registry.live.saturating_sub(1);
@@ -442,6 +464,7 @@ impl TerminalManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &self,
         spec: CreateSpec,
@@ -450,6 +473,7 @@ impl TerminalManager {
         seq: u64,
         base: &EnvSnapshot,
         path_source: PathSource,
+        startup: Option<StartupSpec>,
     ) -> Result<TerminalInfo> {
         let config = &self.inner.config;
         let id = uuid::Uuid::now_v7().to_string();
@@ -465,6 +489,7 @@ impl TerminalManager {
                 extra: &spec.env,
             },
         );
+        let initial_readiness = initial_readiness_state(&program, &args, startup.as_ref());
         let spawned = pty::spawn(&SpawnSpec {
             program: program.clone(),
             args,
@@ -473,6 +498,21 @@ impl TerminalManager {
             size: spec.size,
         })
         .map_err(spawn_error)?;
+
+        let mut core = Core::with_readiness(spec.size, initial_readiness);
+        let mut immediate_startup: Option<Vec<u8>> = None;
+        let mut deadline_timeout: Option<Duration> = None;
+        if let Some(cmd) = startup
+            && !cmd.bytes.is_empty()
+        {
+            if initial_readiness == ReadinessState::Pending {
+                core.pending_startup = cmd.bytes;
+                core.hold_input_until_ready = true;
+                deadline_timeout = Some(cmd.timeout.unwrap_or(DEFAULT_READINESS_TIMEOUT));
+            } else {
+                immediate_startup = Some(cmd.bytes);
+            }
+        }
 
         let terminal = Arc::new(Terminal {
             id: id.clone(),
@@ -489,7 +529,7 @@ impl TerminalManager {
             pid: spawned.master.pid(),
             master: Arc::new(spawned.master),
             tree: spawned.tree,
-            core: Mutex::new(Core::new(spec.size)),
+            core: Mutex::new(core),
             changed: Condvar::new(),
             resize_gate: Mutex::new(()),
             theme: Arc::clone(&self.inner.theme),
@@ -522,6 +562,30 @@ impl TerminalManager {
             close_off_thread(&terminal.master);
             drop(lock(&self.inner.registry).forget(&id));
             return Err(TerminalError::Spawn(error.to_string()));
+        }
+        if let Some(timeout) = deadline_timeout {
+            let waiting = Arc::clone(&terminal);
+            if spawn_thread("terminal-ready", move || {
+                wait_for_readiness_deadline(&waiting, timeout);
+            })
+            .is_err()
+            {
+                let flushed = {
+                    let mut core = lock(&terminal.core);
+                    if core.readiness == ReadinessState::Pending {
+                        core.readiness = ReadinessState::TimedOut;
+                        core.take_pending_writes()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                terminal.changed.notify_all();
+                if !flushed.is_empty() {
+                    let _ = terminal.master.write_all(&flushed);
+                }
+            }
+        } else if let Some(bytes) = immediate_startup {
+            let _ = terminal.master.write_all(&bytes);
         }
         Ok(terminal.info())
     }
@@ -557,38 +621,69 @@ impl TerminalManager {
         Ok(self.inner.find(id)?.info())
     }
 
-    /// Writes `bytes` to the terminal's input, in call order.
+    /// Writes `bytes` to the terminal's input, in call order. If a startup readiness barrier is
+    /// still holding a startup command, user input is queued behind it until readiness opens, while
+    /// cursor-position query replies (`ESC [ row ; col R`) still pass through immediately so
+    /// ConPTY and startup probes cannot deadlock.
     pub fn input(&self, id: &str, bytes: &[u8]) -> Result<()> {
         if bytes.len() > MAX_INPUT_BYTES {
             return Err(TerminalError::InputTooLarge);
         }
         let terminal = self.inner.find(id)?;
-        if terminal.is_exited() {
-            return Err(TerminalError::Exited);
-        }
         let reports = cursor_reports(bytes);
-        let mut kept = None;
-        if !reports.is_empty() {
+        let (immediate, held_rest) = {
             let mut core = lock(&terminal.core);
-            let mut filtered = Vec::with_capacity(bytes.len());
-            let mut from = 0;
-            for report in reports {
-                let Some(query) = core.held.pop_front() else {
-                    break;
-                };
-                if query.answered {
-                    filtered.extend_from_slice(&bytes[from..report.start]);
+            if matches!(core.status, Status::Exited(_)) {
+                return Err(TerminalError::Exited);
+            }
+            let hold = core.hold_input_until_ready && core.readiness == ReadinessState::Pending;
+            if reports.is_empty() && !hold {
+                (Some(bytes), None)
+            } else {
+                let mut immediate = Vec::with_capacity(bytes.len());
+                let mut queued = Vec::new();
+                let mut from = 0;
+                for report in reports {
+                    let prefix = &bytes[from..report.start];
+                    if hold {
+                        queued.extend_from_slice(prefix);
+                    } else {
+                        immediate.extend_from_slice(prefix);
+                    }
+                    let Some(query) = core.held.pop_front() else {
+                        if hold {
+                            queued.extend_from_slice(&bytes[report.start..report.end]);
+                        } else {
+                            immediate.extend_from_slice(&bytes[report.start..report.end]);
+                        }
+                        from = report.end;
+                        continue;
+                    };
+                    if !query.answered {
+                        immediate.extend_from_slice(&bytes[report.start..report.end]);
+                    }
                     from = report.end;
                 }
+                let tail = &bytes[from..];
+                if hold {
+                    queued.extend_from_slice(tail);
+                    if !queued.is_empty() {
+                        if core.pending_input.len() + queued.len() > MAX_INPUT_BYTES {
+                            return Err(TerminalError::InputTooLarge);
+                        }
+                        core.pending_input.extend_from_slice(&queued);
+                    }
+                } else {
+                    immediate.extend_from_slice(tail);
+                }
+                (None, Some(immediate))
             }
-            filtered.extend_from_slice(&bytes[from..]);
-            kept = Some(filtered);
-        }
-        let bytes = kept.as_deref().unwrap_or(bytes);
-        if bytes.is_empty() {
+        };
+        let to_write = immediate.unwrap_or_else(|| held_rest.as_deref().unwrap_or(&[]));
+        if to_write.is_empty() {
             return Ok(());
         }
-        terminal.master.write_all(bytes).map_err(|error| {
+        terminal.master.write_all(to_write).map_err(|error| {
             if error.kind() == io::ErrorKind::BrokenPipe || terminal.is_exited() {
                 TerminalError::Exited
             } else {
@@ -692,6 +787,22 @@ impl TerminalManager {
             return Ok(ExitWait::TooManyWaits);
         };
         Ok(terminal.wait_for_exit_or_close(Instant::now() + timeout))
+    }
+
+    /// Current shell startup readiness state of `id` (TERM-11).
+    pub fn readiness(&self, id: &str) -> Result<ReadinessState> {
+        let terminal = self.inner.find(id)?;
+        let state = lock(&terminal.core).readiness;
+        Ok(state)
+    }
+
+    /// Waits up to `timeout` for the terminal's shell readiness barrier to settle (TERM-11).
+    pub fn wait_for_ready(&self, id: &str, timeout: Duration) -> Result<ReadyWait> {
+        let terminal = self.inner.find(id)?;
+        let Some(_slot) = take_wait_slot(&self.inner.waits, self.inner.config.max_waits) else {
+            return Ok(ReadyWait::TooManyWaits);
+        };
+        Ok(terminal.wait_for_ready_or_close(Instant::now() + timeout))
     }
 
     /// Starts following the terminal's output: from `since` when the ring still holds it,
@@ -872,13 +983,31 @@ fn validate_size(size: PtySize) -> Result<()> {
 }
 
 fn check_cwd(cwd: &Path) -> Result<()> {
-    match std::fs::metadata(cwd) {
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(TerminalError::CwdNotDirectory(cwd.to_path_buf())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            Err(TerminalError::CwdNotFound(cwd.to_path_buf()))
+    match long_path::check_dir(cwd) {
+        Ok(()) => Ok(()),
+        Err(DirCheckError::NotFound) => Err(TerminalError::CwdNotFound(cwd.to_path_buf())),
+        Err(DirCheckError::NotDirectory) => Err(TerminalError::CwdNotDirectory(cwd.to_path_buf())),
+        Err(DirCheckError::Io(error)) => Err(TerminalError::Io(error)),
+    }
+}
+
+fn initial_readiness_state(
+    program: &Path,
+    args: &[String],
+    startup: Option<&StartupSpec>,
+) -> ReadinessState {
+    let barrier = startup.map_or(StartupBarrier::Auto, |cmd| cmd.barrier);
+    match barrier {
+        StartupBarrier::Immediate => ReadinessState::Unsupported,
+        StartupBarrier::WaitForSignal => ReadinessState::Pending,
+        StartupBarrier::Auto => {
+            let kind = ShellKind::from_program(program);
+            if kind.supports_readiness_barrier() && kind.is_interactive_invocation(args) {
+                ReadinessState::Pending
+            } else {
+                ReadinessState::Unsupported
+            }
         }
-        Err(error) => Err(TerminalError::Io(error)),
     }
 }
 
@@ -954,6 +1083,19 @@ struct Core {
     held: VecDeque<HeldQuery>,
     /// Set by `close` before the kill, so a waiter reports the terminal gone rather than exited.
     closing: bool,
+    /// Startup readiness barrier state (TERM-11).
+    readiness: ReadinessState,
+    readiness_scanner: ReadinessScanner,
+    pending_startup: Vec<u8>,
+    pending_input: Vec<u8>,
+    hold_input_until_ready: bool,
+}
+
+#[derive(Default)]
+struct IngestOutcome {
+    replies: Vec<u8>,
+    startup_flush: Vec<u8>,
+    notify_ready: bool,
 }
 
 /// A cursor query an attached client may still answer.
@@ -966,7 +1108,12 @@ struct HeldQuery {
 }
 
 impl Core {
+    #[cfg(test)]
     fn new(size: PtySize) -> Self {
+        Self::with_readiness(size, ReadinessState::Unsupported)
+    }
+
+    fn with_readiness(size: PtySize, readiness: ReadinessState) -> Self {
         Self {
             screen: Screen::new(size.cols, size.rows),
             ring: ByteRing::new(RING_CAPACITY),
@@ -977,7 +1124,19 @@ impl Core {
             queries: QueryScanner::default(),
             held: VecDeque::new(),
             closing: false,
+            readiness,
+            readiness_scanner: ReadinessScanner::default(),
+            pending_startup: Vec::new(),
+            pending_input: Vec::new(),
+            hold_input_until_ready: false,
         }
+    }
+
+    fn take_pending_writes(&mut self) -> Vec<u8> {
+        self.hold_input_until_ready = false;
+        let mut out = std::mem::take(&mut self.pending_startup);
+        out.extend(std::mem::take(&mut self.pending_input));
+        out
     }
 
     /// Whether an attached emulator answers queries, so the service must not (0036).
@@ -1010,12 +1169,20 @@ impl Core {
     }
 
     /// Applies one PTY read to the screen, the ring and the attachments. Returns the
-    /// replies to queries no attached emulator can answer, colours from `theme`; they are
-    /// written after the lock is released.
-    fn ingest(&mut self, chunk: &[u8], theme: TerminalTheme) -> Vec<u8> {
-        let mut replies = Vec::new();
+    /// replies to queries no attached emulator can answer, colours from `theme`, and any held
+    /// startup input released by a readiness signal; they are written after the lock is released.
+    fn ingest(&mut self, chunk: &[u8], theme: TerminalTheme) -> IngestOutcome {
+        let mut outcome = IngestOutcome::default();
         let mut fed = 0;
         for (index, &byte) in chunk.iter().enumerate() {
+            if let Some(signal) = self.readiness_scanner.feed(byte)
+                && self.readiness == ReadinessState::Pending
+            {
+                self.readiness = ReadinessState::Ready(signal);
+                outcome.notify_ready = true;
+                let flushed = self.take_pending_writes();
+                outcome.startup_flush.extend_from_slice(&flushed);
+            }
             let Some(query) = self.queries.feed(byte) else {
                 continue;
             };
@@ -1023,7 +1190,9 @@ impl Core {
                 // Never held: the desktop emulator does not answer colours, and the program
                 // must not wait on it. An attached emulator answers, or the program guesses.
                 if !self.emulator_attached() {
-                    replies.extend_from_slice(&colour_reply(slot, st, theme));
+                    outcome
+                        .replies
+                        .extend_from_slice(&colour_reply(slot, st, theme));
                 }
                 continue;
             }
@@ -1033,7 +1202,7 @@ impl Core {
             if let Some(reply) = capability_reply(query, &self.screen) {
                 // Never held, as colours are: an attached emulator answers these itself (0036).
                 if !self.emulator_attached() {
-                    replies.extend_from_slice(&reply);
+                    outcome.replies.extend_from_slice(&reply);
                 }
                 continue;
             }
@@ -1047,7 +1216,7 @@ impl Core {
                 .map(attachment_key)
                 .collect();
             if witnesses.is_empty() {
-                replies.extend_from_slice(reply.as_bytes());
+                outcome.replies.extend_from_slice(reply.as_bytes());
             } else {
                 self.held.push_back(HeldQuery {
                     reply: reply.into_bytes(),
@@ -1065,7 +1234,7 @@ impl Core {
                 bytes: chunk.to_vec(),
             });
         }
-        replies
+        outcome
     }
 }
 
@@ -1188,7 +1357,11 @@ impl Terminal {
             rows: core.size.rows,
             pid: self.pid,
             shell: self.shell.clone(),
-            cwd: self.cwd.clone(),
+            cwd: core
+                .screen
+                .cwd()
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.cwd.clone()),
             created_at_ms: self.created_at_ms,
             exit,
             holds_secrets: self.holds_secrets,
@@ -1238,8 +1411,42 @@ impl Terminal {
 
     /// Set before `close` kills the terminal, so a waiter answers `Gone` rather than the kill's exit.
     fn mark_closing(&self) {
-        lock(&self.core).closing = true;
+        let mut core = lock(&self.core);
+        core.closing = true;
+        core.pending_startup.clear();
+        core.pending_input.clear();
+        core.hold_input_until_ready = false;
+        drop(core);
         self.changed.notify_all();
+    }
+
+    /// Blocks until shell readiness settles, `close` starts, the terminal exits, or `deadline` passes.
+    fn wait_for_ready_or_close(&self, deadline: Instant) -> ReadyWait {
+        let mut core = lock(&self.core);
+        loop {
+            if core.closing {
+                return ReadyWait::Gone;
+            }
+            if matches!(core.status, Status::Exited(_)) {
+                return ReadyWait::Exited;
+            }
+            match core.readiness {
+                ReadinessState::Ready(signal) => return ReadyWait::Ready(signal),
+                ReadinessState::Unsupported => return ReadyWait::Unsupported,
+                ReadinessState::TimedOut => return ReadyWait::TimedOut,
+                ReadinessState::Exited => return ReadyWait::Exited,
+                ReadinessState::Pending => {}
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return ReadyWait::TimedOut;
+            }
+            core = self
+                .changed
+                .wait_timeout(core, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 
     /// Blocks until the exit is recorded, `close` starts, or `deadline` passes, whichever comes first.
@@ -1309,6 +1516,12 @@ impl Terminal {
             reason: core.kill_reason.unwrap_or(ExitReason::Exited),
             at_ms: now_ms(),
         });
+        if core.readiness == ReadinessState::Pending {
+            core.readiness = ReadinessState::Exited;
+        }
+        core.pending_startup.clear();
+        core.pending_input.clear();
+        core.hold_input_until_ready = false;
         let info = self.info_locked(&core);
         for attachment in core.attachments.drain(..) {
             attachment.push(AttachItem::Exited { info: info.clone() });
@@ -1414,11 +1627,46 @@ fn read_output(terminal: &Terminal, mut reader: PtyReader, _done: mpsc::Sender<(
             Err(_) => break,
         };
         let theme = terminal.theme.get();
-        let replies = lock(&terminal.core).ingest(&buffer[..read], theme);
-        if !replies.is_empty() {
-            // A failed reply means the terminal is closing; the waiter records that.
-            let _ = terminal.master.write_all(&replies);
+        let outcome = lock(&terminal.core).ingest(&buffer[..read], theme);
+        if outcome.notify_ready {
+            terminal.changed.notify_all();
         }
+        if !outcome.replies.is_empty() {
+            // A failed reply means the terminal is closing; the waiter records that.
+            let _ = terminal.master.write_all(&outcome.replies);
+        }
+        if !outcome.startup_flush.is_empty() {
+            let _ = terminal.master.write_all(&outcome.startup_flush);
+        }
+    }
+}
+
+fn wait_for_readiness_deadline(terminal: &Terminal, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let flushed = {
+        let mut core = lock(&terminal.core);
+        loop {
+            if core.closing
+                || matches!(core.status, Status::Exited(_))
+                || core.readiness != ReadinessState::Pending
+            {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                core.readiness = ReadinessState::TimedOut;
+                break core.take_pending_writes();
+            }
+            core = terminal
+                .changed
+                .wait_timeout(core, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    };
+    terminal.changed.notify_all();
+    if !flushed.is_empty() {
+        let _ = terminal.master.write_all(&flushed);
     }
 }
 
@@ -1534,23 +1782,28 @@ mod tests {
         use super::{QueryAnswers, TerminalTheme};
         let mut core = core_with(&[]);
         assert_eq!(
-            core.ingest(b"\x1b]11;?\x07", TerminalTheme::Dark),
+            core.ingest(b"\x1b]11;?\x07", TerminalTheme::Dark).replies,
             b"\x1b]11;rgb:1010/1010/1212\x07"
         );
         assert_eq!(
-            core.ingest(b"x\x1b]10;?\x1b\\", TerminalTheme::Light),
+            core.ingest(b"x\x1b]10;?\x1b\\", TerminalTheme::Light)
+                .replies,
             b"\x1b]10;rgb:1f1f/1f1f/2626\x1b\\"
         );
         // Split across reads, the reply follows the read that completes the query.
-        assert!(core.ingest(b"\x1b]12;", TerminalTheme::Dark).is_empty());
+        assert!(
+            core.ingest(b"\x1b]12;", TerminalTheme::Dark)
+                .replies
+                .is_empty()
+        );
         assert_eq!(
-            core.ingest(b"?\x07", TerminalTheme::Dark),
+            core.ingest(b"?\x07", TerminalTheme::Dark).replies,
             b"\x1b]12;rgb:e8e8/e8e8/ecec\x07"
         );
         // A log tail answers nothing, so the service still does.
         let mut core = core_with(&[QueryAnswers::Service]);
         assert_eq!(
-            core.ingest(b"\x1b]11;?\x1b\\", TerminalTheme::Dark),
+            core.ingest(b"\x1b]11;?\x1b\\", TerminalTheme::Dark).replies,
             b"\x1b]11;rgb:1010/1010/1212\x1b\\"
         );
         assert!(core.held.is_empty());
@@ -1562,16 +1815,22 @@ mod tests {
         let mut core = core_with(&[QueryAnswers::Client]);
         assert!(
             core.ingest(b"\x1b]11;?\x07", TerminalTheme::Dark)
+                .replies
                 .is_empty()
         );
         assert!(
             core.ingest(b"\x1b]10;?\x1b\\", TerminalTheme::Dark)
+                .replies
                 .is_empty()
         );
         // Not held: an emulator that ignores colour queries must not stall the program.
         assert!(core.held.is_empty());
         // The cursor query is still held for it.
-        assert!(core.ingest(b"\x1b[6n", TerminalTheme::Dark).is_empty());
+        assert!(
+            core.ingest(b"\x1b[6n", TerminalTheme::Dark)
+                .replies
+                .is_empty()
+        );
         assert_eq!(core.held.len(), 1);
     }
 
@@ -1580,32 +1839,45 @@ mod tests {
         use super::TerminalTheme;
         let mut core = core_with(&[]);
         // Version 0.1.0 packs to 100; bump this literal with the workspace version.
-        assert_eq!(core.ingest(b"\x1b[c", TerminalTheme::Dark), b"\x1b[?62;22c");
         assert_eq!(
-            core.ingest(b"\x1b[0c", TerminalTheme::Dark),
+            core.ingest(b"\x1b[c", TerminalTheme::Dark).replies,
             b"\x1b[?62;22c"
         );
         assert_eq!(
-            core.ingest(b"\x1b[>c", TerminalTheme::Dark),
+            core.ingest(b"\x1b[0c", TerminalTheme::Dark).replies,
+            b"\x1b[?62;22c"
+        );
+        assert_eq!(
+            core.ingest(b"\x1b[>c", TerminalTheme::Dark).replies,
             b"\x1b[>0;100;0c"
         );
         assert_eq!(
-            core.ingest(b"\x1b[>0c", TerminalTheme::Dark),
+            core.ingest(b"\x1b[>0c", TerminalTheme::Dark).replies,
             b"\x1b[>0;100;0c"
         );
         let xtversion = format!("\x1bP>|MassOrca {}\x1b\\", env!("CARGO_PKG_VERSION"));
         assert_eq!(
-            core.ingest(b"\x1b[>q", TerminalTheme::Dark),
+            core.ingest(b"\x1b[>q", TerminalTheme::Dark).replies,
             xtversion.as_bytes()
         );
         assert_eq!(
-            core.ingest(b"\x1b[>0q", TerminalTheme::Dark),
+            core.ingest(b"\x1b[>0q", TerminalTheme::Dark).replies,
             xtversion.as_bytes()
         );
-        assert_eq!(core.ingest(b"\x1b[5n", TerminalTheme::Dark), b"\x1b[0n");
+        assert_eq!(
+            core.ingest(b"\x1b[5n", TerminalTheme::Dark).replies,
+            b"\x1b[0n"
+        );
         // Split across reads, the reply follows the read that completes the query.
-        assert!(core.ingest(b"\x1b[", TerminalTheme::Dark).is_empty());
-        assert_eq!(core.ingest(b"c", TerminalTheme::Dark), b"\x1b[?62;22c");
+        assert!(
+            core.ingest(b"\x1b[", TerminalTheme::Dark)
+                .replies
+                .is_empty()
+        );
+        assert_eq!(
+            core.ingest(b"c", TerminalTheme::Dark).replies,
+            b"\x1b[?62;22c"
+        );
         assert!(core.held.is_empty());
     }
 
@@ -1615,13 +1887,17 @@ mod tests {
         let mut core = core_with(&[QueryAnswers::Client]);
         assert!(
             core.ingest(b"\x1b[c\x1b[>q\x1b[5n", TerminalTheme::Dark)
+                .replies
                 .is_empty()
         );
         // Not held: an emulator that ignores these must not stall the program.
         assert!(core.held.is_empty());
         // A log tail answers nothing, so the service answers each query once.
         let mut core = core_with(&[QueryAnswers::Service]);
-        assert_eq!(core.ingest(b"\x1b[c", TerminalTheme::Dark), b"\x1b[?62;22c");
+        assert_eq!(
+            core.ingest(b"\x1b[c", TerminalTheme::Dark).replies,
+            b"\x1b[?62;22c"
+        );
     }
 
     #[test]
@@ -1630,69 +1906,76 @@ mod tests {
         let mut core = core_with(&[]);
         // Autowrap and the cursor start set; the rest start reset.
         assert_eq!(
-            core.ingest(b"\x1b[?7$p", TerminalTheme::Dark),
+            core.ingest(b"\x1b[?7$p", TerminalTheme::Dark).replies,
             b"\x1b[?7;1$y"
         );
         assert_eq!(
-            core.ingest(b"\x1b[?25$p", TerminalTheme::Dark),
+            core.ingest(b"\x1b[?25$p", TerminalTheme::Dark).replies,
             b"\x1b[?25;1$y"
         );
         assert_eq!(
-            core.ingest(b"\x1b[?1$p", TerminalTheme::Dark),
+            core.ingest(b"\x1b[?1$p", TerminalTheme::Dark).replies,
             b"\x1b[?1;2$y"
         );
         assert_eq!(
-            core.ingest(b"\x1b[?6$p", TerminalTheme::Dark),
+            core.ingest(b"\x1b[?6$p", TerminalTheme::Dark).replies,
             b"\x1b[?6;2$y"
         );
         assert_eq!(
-            core.ingest(b"\x1b[?1049$p", TerminalTheme::Dark),
+            core.ingest(b"\x1b[?1049$p", TerminalTheme::Dark).replies,
             b"\x1b[?1049;2$y"
         );
         assert_eq!(
-            core.ingest(b"\x1b[?2004$p", TerminalTheme::Dark),
+            core.ingest(b"\x1b[?2004$p", TerminalTheme::Dark).replies,
             b"\x1b[?2004;2$y"
         );
         // Split across reads, the reply follows the read that completes the query.
-        assert!(core.ingest(b"\x1b[?20", TerminalTheme::Dark).is_empty());
-        assert_eq!(core.ingest(b"04$p", TerminalTheme::Dark), b"\x1b[?2004;2$y");
+        assert!(
+            core.ingest(b"\x1b[?20", TerminalTheme::Dark)
+                .replies
+                .is_empty()
+        );
+        assert_eq!(
+            core.ingest(b"04$p", TerminalTheme::Dark).replies,
+            b"\x1b[?2004;2$y"
+        );
         // Set and reset change the answer.
         core.ingest(
             b"\x1b[?1h\x1b[?6h\x1b[?25l\x1b[?7l\x1b[?2004h",
             TerminalTheme::Dark,
         );
         assert_eq!(
-            core.ingest(b"\x1b[?1$p", TerminalTheme::Dark),
+            core.ingest(b"\x1b[?1$p", TerminalTheme::Dark).replies,
             b"\x1b[?1;1$y"
         );
         assert_eq!(
-            core.ingest(b"\x1b[?6$p", TerminalTheme::Dark),
+            core.ingest(b"\x1b[?6$p", TerminalTheme::Dark).replies,
             b"\x1b[?6;1$y"
         );
         assert_eq!(
-            core.ingest(b"\x1b[?25$p", TerminalTheme::Dark),
+            core.ingest(b"\x1b[?25$p", TerminalTheme::Dark).replies,
             b"\x1b[?25;2$y"
         );
         assert_eq!(
-            core.ingest(b"\x1b[?7$p", TerminalTheme::Dark),
+            core.ingest(b"\x1b[?7$p", TerminalTheme::Dark).replies,
             b"\x1b[?7;2$y"
         );
         assert_eq!(
-            core.ingest(b"\x1b[?2004$p", TerminalTheme::Dark),
+            core.ingest(b"\x1b[?2004$p", TerminalTheme::Dark).replies,
             b"\x1b[?2004;1$y"
         );
         core.ingest(b"\x1b[?1049h", TerminalTheme::Dark);
         assert_eq!(
-            core.ingest(b"\x1b[?1049$p", TerminalTheme::Dark),
+            core.ingest(b"\x1b[?1049$p", TerminalTheme::Dark).replies,
             b"\x1b[?1049;1$y"
         );
         // A mode the screen does not follow is not recognised, mouse reporting included.
         assert_eq!(
-            core.ingest(b"\x1b[?1000$p", TerminalTheme::Dark),
+            core.ingest(b"\x1b[?1000$p", TerminalTheme::Dark).replies,
             b"\x1b[?1000;0$y"
         );
         assert_eq!(
-            core.ingest(b"\x1b[?99999$p", TerminalTheme::Dark),
+            core.ingest(b"\x1b[?99999$p", TerminalTheme::Dark).replies,
             b"\x1b[?99999;0$y"
         );
         assert!(core.held.is_empty());
@@ -1701,6 +1984,7 @@ mod tests {
         assert!(
             emulator
                 .ingest(b"\x1b[?7$p", TerminalTheme::Dark)
+                .replies
                 .is_empty()
         );
     }
@@ -1919,5 +2203,42 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn core_ingest_releases_startup_and_queued_input_on_readiness_signal_and_tracks_osc7() {
+        use super::{Core, ReadinessState, TerminalTheme};
+        use crate::pty::PtySize;
+        use crate::readiness::ReadySignal;
+
+        let mut core =
+            Core::with_readiness(PtySize { cols: 80, rows: 24 }, ReadinessState::Pending);
+        core.pending_startup = b"echo startup\n".to_vec();
+        core.hold_input_until_ready = true;
+        core.pending_input = b"echo typed\n".to_vec();
+
+        // Unrelated output + OSC 7 updates cwd but keeps the readiness barrier closed.
+        let before = core.ingest(
+            b"welcome\r\n\x1b]7;file://localhost/tmp/work\x07",
+            TerminalTheme::Dark,
+        );
+        assert_eq!(core.readiness, ReadinessState::Pending);
+        assert!(!before.notify_ready);
+        assert!(before.startup_flush.is_empty());
+        assert_eq!(core.screen.cwd(), Some("/tmp/work"));
+
+        // Split readiness marker releases startup command followed by queued user input.
+        let half = core.ingest(b"\x1b]133;", TerminalTheme::Dark);
+        assert_eq!(core.readiness, ReadinessState::Pending);
+        assert!(half.startup_flush.is_empty());
+
+        let ready = core.ingest(b"A\x07", TerminalTheme::Dark);
+        assert_eq!(
+            core.readiness,
+            ReadinessState::Ready(ReadySignal::PromptMarker)
+        );
+        assert!(ready.notify_ready);
+        assert_eq!(ready.startup_flush, b"echo startup\necho typed\n");
+        assert!(!core.hold_input_until_ready);
     }
 }

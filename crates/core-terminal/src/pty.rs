@@ -12,6 +12,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use portable_pty::{CommandBuilder, native_pty_system};
 
+use crate::long_path::{self, DirCheckError};
 use crate::process_tree::ProcessTree;
 
 /// Terminal size in character cells.
@@ -77,8 +78,12 @@ pub fn spawn(spec: &SpawnSpec) -> Result<Spawned, PtyError> {
     if !spec.program.is_absolute() {
         return Err(PtyError::ProgramNotAbsolute(spec.program.clone()));
     }
-    if !spec.cwd.is_dir() {
-        return Err(PtyError::CwdNotFound(spec.cwd.clone()));
+    match long_path::check_dir(&spec.cwd) {
+        Ok(()) => {}
+        Err(DirCheckError::NotFound | DirCheckError::NotDirectory) => {
+            return Err(PtyError::CwdNotFound(spec.cwd.clone()));
+        }
+        Err(DirCheckError::Io(error)) => return Err(PtyError::Io(error)),
     }
     #[cfg(unix)]
     check_executable(&spec.program, &spec.cwd)?;
@@ -86,9 +91,14 @@ pub fn spawn(spec: &SpawnSpec) -> Result<Spawned, PtyError> {
         .openpty(to_pty_size(spec.size))
         .map_err(|error| PtyError::Open(error.to_string()))?;
 
+    #[cfg(target_os = "linux")]
+    let (spawn_cwd, _cwd_guard) = long_path::prepare_spawn_cwd(&spec.cwd)?;
+    #[cfg(not(target_os = "linux"))]
+    let spawn_cwd = spec.cwd.clone();
+
     let mut command = CommandBuilder::new(&spec.program);
     command.args(&spec.args);
-    command.cwd(&spec.cwd);
+    command.cwd(&spawn_cwd);
     command.env_clear();
     // portable-pty copies each value into its own map, which this side cannot zero (decision 0071).
     for (name, value) in &spec.env {
@@ -157,13 +167,8 @@ fn check_executable(program: &Path, cwd: &Path) -> Result<(), PtyError> {
 
 #[cfg(unix)]
 fn check_executable_file(path: &Path) -> Result<(), PtyError> {
-    let refused = |reason: String| PtyError::Spawn(format!("{}: {reason}", path.display()));
-    let metadata = std::fs::metadata(path).map_err(|error| refused(error.to_string()))?;
-    if !metadata.is_file() {
-        return Err(refused("not a regular file".to_owned()));
-    }
-    rustix::fs::access(path, rustix::fs::Access::EXEC_OK)
-        .map_err(|error| refused(format!("not executable ({error})")))
+    long_path::check_executable_file(path)
+        .map_err(|error| PtyError::Spawn(format!("{}: {error}", path.display())))
 }
 
 /// The interpreter of a `#!` line, read the way Linux does (its first 256 bytes).
@@ -172,7 +177,7 @@ fn check_executable_file(path: &Path) -> Result<(), PtyError> {
 fn shebang_interpreter(program: &Path) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut head = Vec::with_capacity(256);
-    std::fs::File::open(program)
+    long_path::open_read(program)
         .ok()?
         .take(256)
         .read_to_end(&mut head)
