@@ -21,6 +21,9 @@ fn command_paths(command: &clap::Command, prefix: &str, out: &mut Vec<String>) {
             format!("{prefix}.{}", sub.get_name())
         };
         if sub.has_subcommands() {
+            if sub.is_args_conflicts_with_subcommands_set() {
+                out.push(path.clone());
+            }
             command_paths(sub, &path, out);
         } else {
             out.push(path);
@@ -255,6 +258,7 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "service.stop",
             "service.tools",
             "usage",
+            "usage.codex-reset-credit",
             "workspace.archive",
             "workspace.check",
             "workspace.create",
