@@ -163,7 +163,7 @@ impl Agents {
         grant: SecretGrant,
         adapter: Box<dyn ChatAdapter>,
     ) -> Result<AgentSession, AgentError> {
-        self.start_session_as(params, None, grant, RunStart::Chat(adapter), None)
+        self.start_session_as(params, None, grant, RunStart::Chat(adapter), None, None)
     }
 
     /// `agent.chat.start` (decision 0101, D1): a session of `params.kind` whose run is a chat, with the adapter its
@@ -174,10 +174,28 @@ impl Agents {
         params: AgentStartParams,
         grant: SecretGrant,
     ) -> Result<AgentSession, AgentError> {
+        self.start_chat_session_with_policy(params, None, grant)
+    }
+
+    /// [`Self::start_chat_session`] with an optional default `bring_back_policy` stored on the session
+    /// for children delegated from it (decision 0251).
+    pub fn start_chat_session_with_policy(
+        &self,
+        params: AgentStartParams,
+        bring_back_policy: Option<massorca_protocol::methods::agents::BringBackPolicy>,
+        grant: SecretGrant,
+    ) -> Result<AgentSession, AgentError> {
         let (decl, program) = self.startable_kind(&params.kind)?;
         // No gate is held yet, so a pending version probe is waited for.
         let adapter = chat_adapter_for(self, &decl, &program, true)?;
-        self.start_chat(params, grant, adapter)
+        self.start_session_as(
+            params,
+            None,
+            grant,
+            RunStart::Chat(adapter),
+            None,
+            bring_back_policy,
+        )
     }
 
     /// Writes a run's files and starts its program with piped standard streams in the workspace root. The run is

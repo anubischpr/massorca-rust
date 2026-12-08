@@ -619,12 +619,15 @@ impl Service {
             started_at_ms,
             activity: Activity::default(),
             first_prompt_titles: Default::default(),
+            browser_tabs: Default::default(),
+            file_tabs: Default::default(),
             usage: Arc::default(),
         });
         let _ = first_prompt_state.set(Arc::downgrade(&state));
         // Subscribed before the first request is served, so no agent change is missed (decision 0072).
         let outcome_changes = state.agent_changes.subscribe();
         let automation_changes = state.agent_changes.subscribe();
+        let bring_back_changes = state.agent_changes.subscribe();
         service_json::write(&profile, &server_version, started_at_ms)?;
 
         // Terminals and chat runs end as soon as shutdown is requested, alongside the connections' grace period.
@@ -647,6 +650,11 @@ impl Service {
         let automations_stop = tokio::spawn(features::follow_automations(
             Arc::clone(&state),
             automation_changes,
+            signal.clone(),
+        ));
+        let bring_back_stop = tokio::spawn(features::follow_bring_back(
+            Arc::clone(&state),
+            bring_back_changes,
             signal.clone(),
         ));
         let routines_stop = tokio::spawn(features::follow_routines(
@@ -679,6 +687,7 @@ impl Service {
             let _ = outcomes_stop.await;
             let _ = routines_stop.await;
             let _ = automations_stop.await;
+            let _ = bring_back_stop.await;
             let _ = usage_stop.await;
             let _ = review_refresh_stop.await;
             let _ = restart_stop.await;
