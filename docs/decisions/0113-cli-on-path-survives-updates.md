@@ -42,3 +42,8 @@ follow the binary that the update left behind.
 - `cli status` has one new state, `stale`.
 - The flag is hidden in help, as the other flags the client sets are (`crates/cli/src/args.rs`). Tests never pass it,
   so no test can repair the developer's command.
+
+## Amendment 2026-12-08: Stable Windows app copy (decision 0259)
+
+- Decision 0259 introduces `%LOCALAPPDATA%\Programs\MassOrca\app\massorca.exe` as the stable Windows CLI location targeted by `bin\massorca.cmd` and the Windows installer.
+- `--repair-command` (`repair_gone`) remains active as a best-effort safeguard for stale commands (for example pre-0259 installs whose source binary moved) and continues to leave commands pointing to any still-existing binary (`DifferentBinary`) untouched.

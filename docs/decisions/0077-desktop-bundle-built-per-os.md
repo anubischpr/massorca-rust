@@ -32,3 +32,8 @@ them.
 - Each desktop job compiles GPUI in release mode, so a cold cache is slow. Caches are kept per OS.
 - The bundle is unsigned and unpackaged. Installers come later.
 - Each bundle artifact repeats the two programs, so the artifacts are large.
+
+## Amendment 2026-12-08: Windows native installer (decision 0259)
+
+- A `windows-installer` CI job on `windows-latest` consumes `massorca-desktop-bundle-Windows`, builds release `massorca.exe`, and compiles an unsigned per-user Inno Setup 6 installer (`massorca-windows-setup.exe`) from `packaging/windows/massorca.iss` via `packaging/windows/build-installer.ps1`.
+- macOS and Linux installers and digital signing remain deferred to v1.1.

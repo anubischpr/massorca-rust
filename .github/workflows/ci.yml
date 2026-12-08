@@ -92,12 +92,13 @@ jobs:
           fi
           files=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}")
           echo "$files"
-          all=false; core=false; ui=false; deps=false; scripts=false; mobile=false; emulator=false
+          all=false; core=false; ui=false; deps=false; scripts=false; packaging=false; mobile=false; emulator=false
           while IFS= read -r f; do
             case "$f" in
               Cargo.toml|Cargo.lock|rust-toolchain.toml|rustfmt.toml|.github/workflows/*) all=true ;;
               mobile/*) mobile=true ;;
               scripts/*) scripts=true ;;
+              packaging/*) packaging=true ;;
               crates/ui/*|crates/desktop/*) ui=true ;;
               crates/protocol/*|crates/client/*|crates/server/*|crates/core-*/*|crates/profile/*|crates/cli/*) core=true; deps=true ;;
               crates/*) core=true ;;
@@ -111,7 +112,7 @@ jobs:
           done <<< "$files"
           if [ "$all" = true ]; then core=true; ui=true; mobile=true; fi
           release=false
-          if [ "$core" = true ] || [ "$ui" = true ] || [ "$scripts" = true ]; then release=true; fi
+          if [ "$core" = true ] || [ "$ui" = true ] || [ "$scripts" = true ] || [ "$packaging" = true ]; then release=true; fi
           echo "core=$core" >> "$GITHUB_OUTPUT"
           echo "ui=$ui" >> "$GITHUB_OUTPUT"
           echo "desktop_deps=$deps" >> "$GITHUB_OUTPUT"
@@ -657,6 +658,46 @@ jobs:
         with:
           name: massorca-desktop-bundle-${{ runner.os }}
           path: bundle
+          if-no-files-found: error
+
+  # Windows native per-user installer (decisions 0077, 0259; PLAT-01 / PLAT-27): no signing, no release, no secrets.
+  windows-installer:
+    name: Windows installer (Inno Setup)
+    needs: [changes, desktop-bundle]
+    if: needs.changes.outputs.release == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-installer
+      - name: Build the massorca CLI in release mode
+        run: cargo build --release --locked -p massorca-cli --bin massorca
+      - name: Download the Windows desktop bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: massorca-desktop-bundle-Windows
+          path: bundle
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+      - name: Build the Windows installer
+        shell: pwsh
+        run: |
+          packaging/windows/build-installer.ps1 `
+            -CliBinary target/release/massorca.exe `
+            -DesktopBinary bundle/massorca-desktop.exe `
+            -ResourcesDir bundle/resources `
+            -StagingDir dist/windows-installer-staging `
+            -OutputDir dist/windows-installer
+      - uses: actions/upload-artifact@v7
+        with:
+          name: massorca-windows-installer
+          path: dist/windows-installer/massorca-windows-setup.exe
           if-no-files-found: error
 
   # The phone app (decision 0080, task A7): TypeScript, lint, the generated tokens and Jest, with no native library.

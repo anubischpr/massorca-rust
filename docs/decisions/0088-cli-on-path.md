@@ -37,3 +37,8 @@ macOS and Linux, and a command wrapper in a per-user folder that PowerShell adds
 - The command is `massorca` on every platform; a development name is not split out yet.
 - Only a link or command file massorca made is ever removed, so another program's `massorca` is never deleted.
 - The PATH change is per user, so each user on a machine runs `cli install` once.
+
+## Amendment 2026-12-08: Stable per-user Windows app location (decision 0259)
+
+- Amends D6 for Windows: `massorca cli install` now stages `massorca.exe` into `%LOCALAPPDATA%\Programs\MassOrca\app\massorca.exe` (swapping via sibling rename so a running service and ADR 0241-relocated `terminal-host` processes are not disrupted) and points `%LOCALAPPDATA%\Programs\MassOrca\bin\massorca.cmd` at that stable location.
+- Unix behavior (D2) and registry/in-memory test isolation (D7) are unchanged.

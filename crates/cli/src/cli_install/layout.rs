@@ -31,6 +31,10 @@ impl Platform {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub platform: Platform,
+    /// `%LOCALAPPDATA%\Programs\MassOrca\app` on Windows; `None` on Unix.
+    pub app_dir: Option<PathBuf>,
+    /// `%LOCALAPPDATA%\Programs\MassOrca\app\massorca.exe` on Windows; `None` on Unix.
+    pub app_executable: Option<PathBuf>,
     pub bin_dir: PathBuf,
     pub command_path: PathBuf,
 }
@@ -42,17 +46,24 @@ impl Layout {
         let command_path = bin_dir.join(COMMAND_NAME);
         Self {
             platform: Platform::Unix,
+            app_dir: None,
+            app_executable: None,
             bin_dir,
             command_path,
         }
     }
 
-    /// `%LOCALAPPDATA%\Programs\MassOrca\bin\massorca.cmd`: a per-user folder, as the reference keeps its command.
+    /// `%LOCALAPPDATA%\Programs\MassOrca\app\massorca.exe` and `...\bin\massorca.cmd`: per-user folders with no admin.
     pub fn windows(local_app_data: &Path) -> Self {
-        let bin_dir = local_app_data.join("Programs").join("MassOrca").join("bin");
+        let base = local_app_data.join("Programs").join("MassOrca");
+        let app_dir = base.join("app");
+        let app_executable = app_dir.join(format!("{COMMAND_NAME}.exe"));
+        let bin_dir = base.join("bin");
         let command_path = bin_dir.join(format!("{COMMAND_NAME}.cmd"));
         Self {
             platform: Platform::Windows,
+            app_dir: Some(app_dir),
+            app_executable: Some(app_executable),
             bin_dir,
             command_path,
         }
@@ -116,6 +127,8 @@ mod tests {
     fn unix_command_is_a_link_in_the_home_local_bin_folder() {
         let layout = Layout::unix(Path::new("home-ana"));
         assert_eq!(layout.platform, Platform::Unix);
+        assert_eq!(layout.app_dir, None);
+        assert_eq!(layout.app_executable, None);
         assert_eq!(
             layout.bin_dir,
             Path::new("home-ana").join(".local").join("bin")
@@ -126,14 +139,14 @@ mod tests {
     #[test]
     fn windows_command_is_a_cmd_file_in_the_per_user_programs_folder() {
         let layout = Layout::windows(Path::new("local-ana"));
+        let base = Path::new("local-ana").join("Programs").join("MassOrca");
         assert_eq!(layout.platform, Platform::Windows);
+        assert_eq!(layout.app_dir, Some(base.join("app")));
         assert_eq!(
-            layout.bin_dir,
-            Path::new("local-ana")
-                .join("Programs")
-                .join("MassOrca")
-                .join("bin")
+            layout.app_executable,
+            Some(base.join("app").join("massorca.exe"))
         );
+        assert_eq!(layout.bin_dir, base.join("bin"));
         assert_eq!(layout.command_path, layout.bin_dir.join("massorca.cmd"));
     }
 
