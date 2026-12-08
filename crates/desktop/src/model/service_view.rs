@@ -11,12 +11,13 @@ use super::preflight::preflight_notice;
 use super::project_icon::ProjectGlyph;
 use super::shell::{
     Agent, AgentState, HostGroup, HostReach, PlaceholderRow, ProjectGroup, ServiceNotice,
-    ServiceStatus, ServiceTone, ShellSnapshot, StatusBarModel, WorkspaceRow,
+    ServiceStatus, ServiceTone, ShellSnapshot, SidebarReview, StatusBarModel, WorkspaceRow,
 };
 use super::teams::{TeamsState, live_teams};
 use super::workspace_flow::NO_PROJECT_LABEL;
 use crate::model::marketplace::DEFAULT_AGENT_KEY;
 use crate::service::{ConnectionState, StoreState};
+use massorca_protocol::methods::hosted_review::HostedReviewForBranch;
 use massorca_protocol::methods::projects::{Project, ProjectKind};
 use massorca_protocol::methods::workspaces::Workspace;
 
@@ -37,42 +38,45 @@ pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
     };
     let shown = |workspace: &Workspace| !hidden_team_folder(state, workspace);
     let shown_id = |id: &str| state.workspace(id).is_none_or(&shown);
-    let mut projects: Vec<ProjectGroup> =
-        state
-            .projects
-            .iter()
-            // The Bot teams folder project shows only while one of its team folders does.
-            .filter(|project| {
-                !is_teams_folder(&project.path)
-                    || state
+    let mut projects: Vec<ProjectGroup> = state
+        .projects
+        .iter()
+        // The Bot teams folder project shows only while one of its team folders does.
+        .filter(|project| {
+            !is_teams_folder(&project.path)
+                || state
+                    .workspaces
+                    .iter()
+                    .any(|workspace| workspace.project_id == project.id && shown(workspace))
+        })
+        .map(|project| ProjectGroup {
+            id: project.id.clone(),
+            name: project.name.clone(),
+            icon: ProjectGlyph::of(project.icon.as_ref()),
+            owner: remote_owner_of(project),
+            plain_folder: project.kind == ProjectKind::Folder,
+            hosts: vec![HostGroup {
+                name: LOCAL_HOST.to_owned(),
+                reach,
+                workspaces: workspace_rows(
+                    state,
+                    state
                         .workspaces
                         .iter()
-                        .any(|workspace| workspace.project_id == project.id && shown(workspace))
-            })
-            .map(|project| ProjectGroup {
-                id: project.id.clone(),
-                name: project.name.clone(),
-                icon: ProjectGlyph::of(project.icon.as_ref()),
-                owner: remote_owner_of(project),
-                plain_folder: project.kind == ProjectKind::Folder,
-                hosts: vec![HostGroup {
-                    name: LOCAL_HOST.to_owned(),
-                    reach,
-                    workspaces: workspace_rows(state.workspaces.iter().filter(|workspace| {
-                        workspace.project_id == project.id && shown(workspace)
-                    })),
-                    sessions: top_session_rows(state, |id| {
-                        shown_id(id)
-                            && state
-                                .workspace(id)
-                                .is_some_and(|workspace| workspace.project_id == project.id)
-                    }),
-                    placeholders: placeholder_rows(state, |workspace| {
-                        workspace.project_id == project.id && shown(workspace)
-                    }),
-                }],
-            })
-            .collect();
+                        .filter(|workspace| workspace.project_id == project.id && shown(workspace)),
+                ),
+                sessions: top_session_rows(state, |id| {
+                    shown_id(id)
+                        && state
+                            .workspace(id)
+                            .is_some_and(|workspace| workspace.project_id == project.id)
+                }),
+                placeholders: placeholder_rows(state, |workspace| {
+                    workspace.project_id == project.id && shown(workspace)
+                }),
+            }],
+        })
+        .collect();
     // A conversation's folder belongs to the hidden project of the conversations folder, which the service never
     // lists (decision 0092). Any workspace whose project is not listed is one of those: it goes under No project, last.
     let conversations = top_session_rows(state, |id| {
@@ -90,7 +94,7 @@ pub fn service_snapshot(state: &StoreState, now: Instant) -> ShellSnapshot {
             hosts: vec![HostGroup {
                 name: LOCAL_HOST.to_owned(),
                 reach,
-                workspaces: workspace_rows(state.workspaces.iter().filter(|w| !listed(w))),
+                workspaces: workspace_rows(state, state.workspaces.iter().filter(|w| !listed(w))),
                 sessions: conversations,
                 placeholders: placeholder_rows(state, |workspace| !listed(workspace)),
             }],
@@ -154,8 +158,11 @@ fn hidden_team_folder(state: &StoreState, workspace: &Workspace) -> bool {
         .any(|record| record.team.id == workspace.name && record.team.workspaces)
 }
 
-/// The rows of `workspaces` for the palette; usage colours cycle over them in order.
-fn workspace_rows<'a>(workspaces: impl Iterator<Item = &'a Workspace>) -> Vec<WorkspaceRow> {
+/// The rows of `workspaces` for the palette and sidebar; usage colours cycle over them in order.
+fn workspace_rows<'a>(
+    state: &StoreState,
+    workspaces: impl Iterator<Item = &'a Workspace>,
+) -> Vec<WorkspaceRow> {
     workspaces
         .enumerate()
         .map(|(index, workspace)| WorkspaceRow {
@@ -165,8 +172,30 @@ fn workspace_rows<'a>(workspaces: impl Iterator<Item = &'a Workspace>) -> Vec<Wo
             usage_slot: u8::try_from(index % USAGE_SLOTS + 1).unwrap_or(1),
             archived: workspace.archived,
             pinned: workspace.pinned,
+            review: sidebar_review(state, workspace),
         })
         .collect()
+}
+
+fn sidebar_review(state: &StoreState, workspace: &Workspace) -> Option<SidebarReview> {
+    workspace.branch.as_ref()?;
+    match state.hosted_review(&workspace.id)? {
+        Ok(HostedReviewForBranch::Review {
+            provider,
+            review,
+            stale,
+        }) => Some(SidebarReview {
+            provider: *provider,
+            number: review.number,
+            title: review.title.clone(),
+            state: review.state,
+            checks: review.checks,
+            url: review.url.clone(),
+            stale: stale.clone(),
+        }),
+        Ok(HostedReviewForBranch::NoReview { .. } | HostedReviewForBranch::Unsupported { .. })
+        | Err(_) => None,
+    }
 }
 
 /// The workspaces `keep` accepts that have no session yet, as placeholder rows (A97). Only a workspace this app saw

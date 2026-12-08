@@ -545,3 +545,94 @@ fn a_pinned_workspace_shows_its_badge_without_reordering_rows(cx: &mut TestAppCo
         assert_eq!(order, vec!["a1", "a2", "a3"]);
     });
 }
+
+#[gpui::test]
+fn review_status_stale_indicator_and_browser_link_render_on_session_and_placeholder_rows(
+    cx: &mut TestAppContext,
+) {
+    use crate::service::HostedReviewCommand;
+    use massorca_protocol::methods::git::remotes::Provider;
+    use massorca_protocol::methods::hosted_review::{
+        HostedReview, HostedReviewChecks, HostedReviewForBranch, HostedReviewStale,
+        HostedReviewStaleReason, HostedReviewState,
+    };
+
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    created_without_a_session(&rig, cx);
+    rig.updates
+        .send(StoreUpdate::HostedReviewRefreshOffered(true))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![agent("a1", "w1", 1)]))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::HostedReview {
+            workspace: "w1".into(),
+            result: Ok(HostedReviewForBranch::Review {
+                provider: Provider::Github,
+                review: HostedReview {
+                    number: 128,
+                    title: "Fix sidebar".into(),
+                    state: HostedReviewState::Open,
+                    url: "https://github.com/acme/widgets/pull/128".into(),
+                    checks: HostedReviewChecks::Failing,
+                },
+                stale: Some(HostedReviewStale {
+                    reason: HostedReviewStaleReason::RateLimited,
+                    answered_at: 100,
+                    retry_at: Some(200),
+                }),
+            }),
+        })
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::HostedReview {
+            workspace: "w2".into(),
+            result: Ok(HostedReviewForBranch::Review {
+                provider: Provider::Gitlab,
+                review: HostedReview {
+                    number: 42,
+                    title: "Draft MR".into(),
+                    state: HostedReviewState::Draft,
+                    url: "https://gitlab.example.com/acme/widgets/-/merge_requests/42".into(),
+                    checks: HostedReviewChecks::None,
+                },
+                stale: None,
+            }),
+        })
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("sidebar-review-w1").is_some());
+    assert!(cx.debug_bounds("sidebar-review-stale-w1").is_some());
+    assert!(cx.debug_bounds("sidebar-review-link-w1").is_some());
+
+    assert!(cx.debug_bounds("sidebar-review-w2").is_some());
+    assert!(cx.debug_bounds("sidebar-review-stale-w2").is_none());
+    assert!(cx.debug_bounds("sidebar-review-link-w2").is_some());
+
+    // Clicking the browser link opens the URL without selecting the session row.
+    click(cx, "sidebar-review-link-w1");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/acme/widgets/pull/128")
+    );
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.model.snapshot().active_session, None);
+    });
+
+    // Clicking the session row selects it and enqueues an active background refresh (decision 0200).
+    click(cx, "sidebar-session-a1");
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.model.snapshot().active_session.as_deref(), Some("a1"));
+    });
+    let Some(Command::HostedReview(HostedReviewCommand::EnqueueRefresh {
+        workspace, active, ..
+    })) = rig.script.next()
+    else {
+        panic!("hosted_review.enqueue_refresh was expected on session click");
+    };
+    assert_eq!(workspace, "w1");
+    assert!(active);
+}

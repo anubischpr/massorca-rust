@@ -6,19 +6,26 @@ use super::change;
 use super::project_mark::decoded_image;
 use super::rail::agent_kind;
 use super::session_tooltip::row_tooltip_lines;
+use super::tooltip::tooltip;
 use crate::model::project_icon::ProjectGlyph;
-use crate::model::shell::{Agent, AgentState, HostReach};
-use crate::model::sidebar::{HOST_INDENT, NavKind, NavRow, TreeRow, session_indent};
+use crate::model::shell::{Agent, AgentState, HostReach, SidebarReview};
+use crate::model::sidebar::{
+    HOST_INDENT, NavKind, NavRow, TreeRow, is_web_url, review_stale_tooltip, review_tooltip,
+    session_indent,
+};
 use crate::model::workspace_flow::NO_PROJECT_LABEL;
-use gpui::{AnyElement, FocusHandle, SharedString, WeakEntity, div, prelude::*, px};
-use massorca_ui::IconName;
+use gpui::{AnyElement, App, FocusHandle, SharedString, WeakEntity, Window, div, prelude::*, px};
+use massorca_protocol::methods::hosted_review::{HostedReviewChecks, HostedReviewState};
 use massorca_ui::components::agent_status::AgentState as GlyphState;
 use massorca_ui::components::badge::{Badge, BadgeTone};
+use massorca_ui::components::button::ButtonSize;
 use massorca_ui::components::icon_button::IconButton;
 use massorca_ui::components::list_row::TREE_INDENT;
 use massorca_ui::components::project_mark::{emoji_mark, image_mark, lucide_icon};
 use massorca_ui::components::sidebar_row::{HostConnection, SidebarRow};
-use massorca_ui::tokens::{SPACE_1, SPACE_2};
+use massorca_ui::style::Surface;
+use massorca_ui::tokens::{DURATION_TOOLTIP_DELAY, SPACE_1, SPACE_2};
+use massorca_ui::{ActiveTheme, Icon, IconName, IconSize};
 
 /// The tree level of each kind, for assistive tech: host 1, session 2, child sessions one deeper.
 const HOST_LEVEL: usize = 1;
@@ -174,6 +181,7 @@ pub(super) fn tree_row(
             pinned,
             local,
             host,
+            review,
         } => {
             let mut row = session_row(id, title, *agent, *state, *depth, *selected);
             row = row.tooltip_lines(row_tooltip_lines(tooltip));
@@ -192,14 +200,30 @@ pub(super) fn tree_row(
                 row = row.title_strong(true);
                 trailing.push(Badge::dot().tone(BadgeTone::Accent).into_any_element());
             }
+            if let Some(review) = review {
+                let row_key = format!("session-{session_id}");
+                push_review_trailing(&mut trailing, &row_key, workspace_id, review, *dimmed);
+            }
             if let Some(trailing) = trailing_items(trailing) {
                 row = row.trailing(trailing);
             }
-            // A click opens the session, and tells the service it was seen when it was unread (WS-33).
-            let (open_shell, open_id) = (shell.clone(), session_id.clone());
+            // A click opens the session, prioritizes its workspace refresh when active, and marks unread seen (WS-33, 0200).
+            let (open_shell, open_id, open_workspace) =
+                (shell.clone(), session_id.clone(), workspace_id.clone());
             let row = row.on_click(move |_, _, cx| {
                 let id = open_id.clone();
+                let workspace = open_workspace.clone();
                 let _ = open_shell.update(cx, |shell, cx| {
+                    let should_enqueue = {
+                        let state = shell.store.read(cx).state();
+                        state.hosted_review_refresh
+                            && state
+                                .workspace(&workspace)
+                                .is_some_and(|ws| ws.branch.is_some())
+                    };
+                    if should_enqueue && let Some(service) = shell.service.as_ref() {
+                        service.enqueue_hosted_review(&workspace, true);
+                    }
                     shell.open_session(&id, cx);
                     cx.notify();
                 });
@@ -233,6 +257,7 @@ pub(super) fn tree_row(
             archived,
             pinned,
             local,
+            review,
         } => {
             let mut row =
                 SidebarRow::session(id, title.clone(), GlyphState::Idle, agent_kind(*agent))
@@ -252,6 +277,10 @@ pub(super) fn tree_row(
             }
             if *archived {
                 trailing.push(archived_marker(workspace_id).into_any_element());
+            }
+            if let Some(review) = review {
+                let row_key = format!("placeholder-{workspace_id}");
+                push_review_trailing(&mut trailing, &row_key, workspace_id, review, *dimmed);
             }
             if let Some(trailing) = trailing_items(trailing) {
                 row = row.trailing(trailing);
@@ -413,4 +442,140 @@ pub(super) fn glyph_state(state: AgentState) -> GlyphState {
         AgentState::Unreachable => GlyphState::Unreachable,
         AgentState::Done => GlyphState::Done,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewTint {
+    Passing,
+    Pending,
+    Failing,
+    Merged,
+    Muted,
+}
+
+// `git-pull-request`, `git-pull-request-draft`, `git-merge` and `git-pull-request-closed` are not bundled in
+// `crates/ui/assets/icons` yet; map each state to the closest bundled icon while keeping state distinction.
+fn review_visual(review: &SidebarReview) -> (IconName, ReviewTint) {
+    match review.state {
+        HostedReviewState::Open => {
+            let tint = match review.checks {
+                HostedReviewChecks::Failing => ReviewTint::Failing,
+                HostedReviewChecks::Pending => ReviewTint::Pending,
+                HostedReviewChecks::Passing
+                | HostedReviewChecks::None
+                | HostedReviewChecks::Unknown => ReviewTint::Passing,
+            };
+            (IconName::GitBranch, tint)
+        }
+        HostedReviewState::Draft => (IconName::CircleDashed, ReviewTint::Muted),
+        HostedReviewState::Merged => (IconName::CircleCheck, ReviewTint::Merged),
+        HostedReviewState::Closed | HostedReviewState::Unknown => {
+            (IconName::Ban, ReviewTint::Muted)
+        }
+    }
+}
+
+#[derive(Debug, IntoElement)]
+struct ReviewGlyph {
+    icon: IconName,
+    tint: ReviewTint,
+    dimmed: bool,
+}
+
+impl RenderOnce for ReviewGlyph {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = &cx.theme().palette;
+        let color = if self.dimmed {
+            p.text.tertiary
+        } else {
+            match self.tint {
+                ReviewTint::Failing => p.status.danger_fg,
+                ReviewTint::Pending => p.status.warning_fg,
+                ReviewTint::Passing => p.status.success_fg,
+                // `review.merged.fg` is not in `tokens.json` yet; `accent.fg` carries the violet merged tint.
+                ReviewTint::Merged => p.accent.fg,
+                ReviewTint::Muted => p.text.tertiary,
+            }
+        };
+        Icon::new(self.icon).size(IconSize::XSmall).color(color)
+    }
+}
+
+#[derive(Debug, IntoElement)]
+struct StaleGlyph {
+    dimmed: bool,
+}
+
+impl RenderOnce for StaleGlyph {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = &cx.theme().palette;
+        let color = if self.dimmed {
+            p.text.tertiary
+        } else {
+            p.status.warning_fg
+        };
+        Icon::new(IconName::Clock)
+            .size(IconSize::XSmall)
+            .color(color)
+    }
+}
+
+/// Appends the browser link, stale indicator, and tinted PR/CI glyph for a branch review (SCM-07, A100).
+fn push_review_trailing(
+    trailing: &mut Vec<AnyElement>,
+    row_key: &str,
+    workspace_id: &str,
+    review: &SidebarReview,
+    dimmed: bool,
+) {
+    if is_web_url(&review.url) {
+        let url = review.url.clone();
+        let selector = format!("sidebar-review-link-{workspace_id}");
+        let link_id = SharedString::from(format!("review-link-{row_key}"));
+        let wrap_id = SharedString::from(format!("review-link-wrap-{row_key}"));
+        let button = IconButton::new(
+            link_id,
+            IconName::ExternalLink,
+            "Open review page in browser",
+        )
+        .size(ButtonSize::Compact)
+        .surface(Surface::Frame)
+        .on_click(move |_, cx| cx.open_url(&url));
+        trailing.push(
+            div()
+                .id(wrap_id)
+                .debug_selector(move || selector)
+                .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+                .tooltip(tooltip("Open review page in browser"))
+                .child(button)
+                .into_any_element(),
+        );
+    }
+    if let Some(stale) = &review.stale {
+        let selector = format!("sidebar-review-stale-{workspace_id}");
+        let stale_id = SharedString::from(format!("review-stale-{row_key}"));
+        let tip = review_stale_tooltip(stale);
+        trailing.push(
+            div()
+                .id(stale_id)
+                .debug_selector(move || selector)
+                .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+                .tooltip(tooltip(tip))
+                .child(StaleGlyph { dimmed })
+                .into_any_element(),
+        );
+    }
+    let (icon, tint) = review_visual(review);
+    let selector = format!("sidebar-review-{workspace_id}");
+    let glyph_id = SharedString::from(format!("review-glyph-{row_key}"));
+    let tip = review_tooltip(review, dimmed);
+    trailing.push(
+        div()
+            .id(glyph_id)
+            .debug_selector(move || selector)
+            .tooltip_show_delay(DURATION_TOOLTIP_DELAY)
+            .tooltip(tooltip(tip))
+            .child(ReviewGlyph { icon, tint, dimmed })
+            .into_any_element(),
+    );
 }
