@@ -3,6 +3,7 @@
 //! turns each into `agent.changed` on the event bus and an item for `agent.watch` (0052).
 
 pub(super) mod commands;
+mod launch;
 
 use std::path::Path;
 
@@ -136,6 +137,17 @@ pub(crate) fn register(registries: &Registries) -> Result<Vec<RegistrationHandle
         registries
             .capabilities
             .register(capabilities::AGENT_RUN_IDENTITY, Owner::Core)?,
+        // Unified launch intent (decision 0250): workspace lookup/create + session start + launch receipt.
+        registries
+            .capabilities
+            .register(capabilities::AGENT_LAUNCH, Owner::Core)?,
+        methods.register(
+            Owner::Core,
+            agents::LAUNCH,
+            capabilities::AGENT_LAUNCH,
+            Permission::Workspace,
+            launch::launch,
+        )?,
         methods.register(
             Owner::Core,
             agents::KINDS,
