@@ -573,6 +573,15 @@ an offer's secret is shown only when it is made. `server status` shows the same 
 
 The service log goes to the profile's log files only unless `--log-stderr` is given.
 
+### Board task dispatch
+
+`massorca task dispatch` dispatches a Board task to an existing live supervised agent terminal or spawns a new
+supervised worker terminal (`task-dispatch/1`, decision 0252).
+
+| Command | What it does |
+|---|---|
+| `task dispatch <TASK> [--terminal <TERMINAL> \| --session <SESSION>] [--agent <KIND>] [--model <MODEL>] [--effort <LEVEL>] [--mode <MODE>] [--preamble <TEXT>] [--force] [--dry-run] [--request-id <ID>]` | Dispatches Board task `TASK` to a supervised terminal. With `--terminal` (alias `--to`) or `--session`, delivers a single-line dispatch preamble (identifying the task, team, project, return path, and keep-open / redispatch guidance) to that live supervised agent session and links the task to it; busy or waiting sessions refuse with `agent.busy` unless `--force` is passed, and exited sessions or plain non-agent shells refuse with `agent.not_live`. Without `--terminal` or `--session`, spawns a new supervised worker terminal in the task's Board workspace (or git worktree) using the task's bot or `--agent` (`--model`, `--effort`, `--mode`, and `--preamble` apply to spawned workers). `--dry-run` (alias `--preview`) resolves the target and prints the rendered prompt without creating workspaces or sending input. `--request-id` makes retries idempotent (`replayed: true`). Shares the three-failure circuit breaker (`task.circuit_broken`) with `task start`; `task reopen` resets it. Inside an agent run, dispatches are scoped to the run's project/workspace and refused for owner shells or `holds_secrets` sessions. |
+
 ### Conference room mentions and routing
 
 A team's Conference room reads typed mentions (AUTO-13): `@Name` names a bot of the team, `@team:Name` another
@@ -662,7 +671,7 @@ again (decision 0189).
 ### Orchestration
 
 Runs and their tasks for coordinator agents (decision 0190). A Run is a lightweight container for coordinated work.
-It is apart from the Bot Teams Board of `massorca task`. Inside a MassOrca terminal a command reads the terminal's id
+It is apart from the Bot Teams Board of `massorca task` (including `massorca task dispatch`, decision 0252). Inside a MassOrca terminal a command reads the terminal's id
 from `MASSORCA_TERMINAL_ID`, which the service sets in every terminal it starts. The id goes only to that service: not
 with `--host`, and not to another profile or home. Elsewhere, `--run` names the Run.
 
