@@ -148,6 +148,15 @@ pub struct AgentSessionArchive {
     pub released_at: i64,
 }
 
+/// Persisted bring-back policy and automatic bring-back state of a session (decision 0251).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentBringBackInfo {
+    pub policy: Option<String>,
+    pub state: Option<String>,
+    pub conflicts_json: Option<String>,
+    pub error: Option<String>,
+}
+
 const SELECT_SESSIONS: &str = "SELECT id, kind, workspace_id, parent_id, title, read_only, agent_ref, terminal_id, request_id, created_at, exit_code, exit_signal, exit_reason, exited_at, activity, activity_outcome, activity_source, activity_at, activity_seen_at, result, brought_back_at, holds_secrets, permission_mode, mode_source, mode_confirmed, pending_permission_mode, retained, released_at FROM agent_sessions";
 
 fn session_from_row(row: &Row<'_>) -> rusqlite::Result<AgentSessionRow> {
@@ -766,5 +775,53 @@ impl Store {
             .lock()
             .execute("DELETE FROM agent_sessions WHERE id = ?1", [id])?;
         Ok(removed > 0)
+    }
+
+    /// Sets a session's bring-back policy (`ask`, `auto`, or `full`), or clears it with `None`.
+    pub fn set_agent_session_bring_back_policy(
+        &self,
+        id: &str,
+        policy: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let changed = self.lock().execute(
+            "UPDATE agent_sessions SET bring_back_policy = ?2 WHERE id = ?1",
+            params![id, policy],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Records a child session's bring-back state (`ready`, `pending`, `merged`, `conflict`, or `blocked`),
+    /// optional JSON-encoded conflicting paths, and optional reason/error (decision 0251).
+    pub fn set_agent_session_bring_back_status(
+        &self,
+        id: &str,
+        state: Option<&str>,
+        conflicts_json: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let changed = self.lock().execute(
+            "UPDATE agent_sessions SET bring_back_state = ?2, bring_back_conflicts = ?3, bring_back_error = ?4 WHERE id = ?1",
+            params![id, state, conflicts_json, error],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Reads the stored bring-back policy and state of `id` (decision 0251); `None` when no row matches.
+    pub fn agent_session_bring_back_info(
+        &self,
+        id: &str,
+    ) -> Result<Option<AgentBringBackInfo>, StoreError> {
+        self.query_optional(
+            "SELECT bring_back_policy, bring_back_state, bring_back_conflicts, bring_back_error FROM agent_sessions WHERE id = ?1",
+            [id],
+            |row| {
+                Ok(AgentBringBackInfo {
+                    policy: row.get(0)?,
+                    state: row.get(1)?,
+                    conflicts_json: row.get(2)?,
+                    error: row.get(3)?,
+                })
+            },
+        )
     }
 }

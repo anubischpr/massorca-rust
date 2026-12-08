@@ -239,6 +239,16 @@ fn dispatch(cli: Cli, output: Output) -> Result<(), CliError> {
             let target = globals.target()?;
             block_on(crate::file::execute(&target, autostart, command, output))
         }
+        Commands::Browser { command } => {
+            let target = globals.target()?;
+            block_on(crate::browser::execute(&target, autostart, command, output))
+        }
+        Commands::Prototype { command } => {
+            let target = globals.target()?;
+            block_on(crate::prototype::execute(
+                &target, autostart, command, output,
+            ))
+        }
         Commands::Secret { command } => {
             let target = globals.target()?;
             block_on(crate::secret::execute(&target, autostart, command, output))

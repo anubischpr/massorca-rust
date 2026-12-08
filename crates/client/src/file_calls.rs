@@ -4,8 +4,8 @@
 use massorca_protocol::capabilities;
 use massorca_protocol::codes;
 use massorca_protocol::methods::files::{
-    self, FileList, FileListParams, FileRead, FileReadParams, FileReadRecordedParams, FileSearch,
-    FileSearchParams,
+    self, FileDiffTabParams, FileList, FileListParams, FileOpenParams, FileRead, FileReadParams,
+    FileReadRecordedParams, FileSearch, FileSearchParams, FileTab, FileTabsList, FileTabsParams,
 };
 
 use crate::client::Client;
@@ -59,5 +59,23 @@ impl Client {
     pub async fn file_search(&self, params: &FileSearchParams) -> Result<FileSearch, ClientError> {
         self.require_file_capability(capabilities::FILE_SEARCH, files::SEARCH)?;
         self.call(files::SEARCH, params).await
+    }
+
+    /// `file.open`: opens or updates a workspace file tab (capability `file-tabs/1`, decision 0254).
+    pub async fn file_open(&self, params: &FileOpenParams) -> Result<FileTab, ClientError> {
+        self.require_file_capability(capabilities::FILE_TABS, files::OPEN)?;
+        self.call(files::OPEN, params).await
+    }
+
+    /// `file.diff`: opens or updates a workspace file diff tab (capability `file-tabs/1`, decision 0254).
+    pub async fn file_diff(&self, params: &FileDiffTabParams) -> Result<FileTab, ClientError> {
+        self.require_file_capability(capabilities::FILE_TABS, files::DIFF)?;
+        self.call(files::DIFF, params).await
+    }
+
+    /// `file.tabs`: lists open file and diff tabs for a workspace or across workspaces (capability `file-tabs/1`, decision 0254).
+    pub async fn file_tabs(&self, params: &FileTabsParams) -> Result<FileTabsList, ClientError> {
+        self.require_file_capability(capabilities::FILE_TABS, files::TABS)?;
+        self.call(files::TABS, params).await
     }
 }

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use massorca_core_git::{Git, GitError, MergeOutcome};
+use massorca_core_git::{Git, GitError, MergeCheckOutcome, MergeOutcome};
 use massorca_protocol::methods::git::status::GitOperation;
 
 use crate::fixture::{
@@ -244,4 +244,67 @@ fn a_stopped_rebase_or_a_merge_in_progress_is_reported() {
         git.operation_in_progress(&repo).expect("state"),
         Some(GitOperation::Merge)
     );
+}
+
+#[test]
+fn dry_run_conflict_precheck_detects_conflicts_without_dirtying_worktree() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    with_identity(&repo);
+    run_git(&repo, &["checkout", "-q", "-b", "feature"]);
+    commit_file(&repo, "README.md", "from feature\n", "feature change");
+    commit_file(&repo, "extra.txt", "from feature\n", "feature extra");
+    run_git(&repo, &["checkout", "-q", "main"]);
+    commit_file(&repo, "README.md", "from main\n", "main change");
+    let head_before = rev(&repo, "HEAD");
+
+    let check = git()
+        .check_merge_conflicts(&repo, "feature")
+        .expect("precheck");
+
+    assert_eq!(
+        check,
+        MergeCheckOutcome::Conflict {
+            paths: vec!["README.md".to_owned()]
+        }
+    );
+    assert_eq!(rev(&repo, "HEAD"), head_before);
+    assert!(!repo.join(".git").join("MERGE_HEAD").exists());
+    assert!(!repo.join("extra.txt").exists());
+    assert!(!git().status_dirty(&repo).expect("status clean"));
+}
+
+#[test]
+fn dry_run_conflict_precheck_reports_clean_and_leaves_tree_untouched() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    with_identity(&repo);
+    commit_on_branch(&repo, "feature", "feature.txt");
+    commit_file(&repo, "main.txt", "main\n", "main commit");
+    let head_before = rev(&repo, "HEAD");
+
+    let check = git()
+        .check_merge_conflicts(&repo, "feature")
+        .expect("precheck");
+
+    assert_eq!(check, MergeCheckOutcome::Clean);
+    assert_eq!(rev(&repo, "HEAD"), head_before);
+    assert!(!repo.join("feature.txt").exists());
+    assert!(!git().status_dirty(&repo).expect("status clean"));
+}
+
+#[test]
+fn dry_run_conflict_precheck_refuses_dash_led_or_missing_branch() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    with_identity(&repo);
+    let git = git();
+    assert!(matches!(
+        git.check_merge_conflicts(&repo, "--all"),
+        Err(GitError::Failed { .. })
+    ));
+    assert!(matches!(
+        git.check_merge_conflicts(&repo, "missing"),
+        Err(GitError::Failed { .. })
+    ));
 }

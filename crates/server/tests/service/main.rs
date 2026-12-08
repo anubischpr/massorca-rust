@@ -52,6 +52,7 @@ mod orchestration;
 mod pairing_offers;
 mod project_avatar;
 mod projects;
+mod prototypes;
 mod reconnect;
 mod registries;
 mod run_identity;

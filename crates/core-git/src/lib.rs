@@ -48,7 +48,7 @@ pub use git::{DEFAULT_TIMEOUT, Git, redact_urls};
 pub use index::{DiscardError, DiscardWaivers, PathSet};
 pub use info_exclude::{WORKTREES_FOLDER, exclude_worktrees_folder};
 pub use log::LogCursor;
-pub use merge::MergeOutcome;
+pub use merge::{MergeCheckOutcome, MergeOutcome};
 pub use rebase::RebaseOutcome;
 pub use remote::{FetchTarget, RemoteError};
 pub use repository::WorktreeChanges;

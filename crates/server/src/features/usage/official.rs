@@ -68,6 +68,19 @@ pub(super) enum Failure {
     Other(String),
 }
 
+/// Why consuming a Codex reset credit did not succeed; messages never contain secrets, account ids, or raw bodies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ConsumeFailure {
+    /// Expired credential or HTTP 401 from the vendor.
+    SignIn(String),
+    /// Vendor refused the spend (400/403/404/409/422).
+    Refused(String),
+    /// Credential access refused by core-agents (preserves its stable error code).
+    Credentials { code: String, message: String },
+    /// Network, redirect, rate-limit, 5xx, unexpected shape, or unreachable in test build.
+    Other(String),
+}
+
 /// The reason [`get`] gives for an HTTP 401, which [`read`] reads as [`Failure::SignIn`].
 const UNAUTHORIZED: &str = "the vendor's usage endpoint refused the sign-in (HTTP 401)";
 
@@ -115,6 +128,47 @@ pub(super) fn read(
     })
 }
 
+/// Spends one Codex rate-limit reset credit via `POST /backend-api/wham/rate-limit-reset-credits/consume` using the
+/// account's lent credential (decision 0176, decision 0253). Refuses before any network when `codex` has no reachable
+/// origin in this build.
+pub(super) fn consume_codex_reset_credit(
+    agents: &Agents,
+    account: &str,
+    now: i64,
+) -> Result<Option<u32>, ConsumeFailure> {
+    let Some(origin) = vendor_endpoint::reachable_origin("codex") else {
+        return Err(ConsumeFailure::Other(
+            FetchFailure::NotReachable.reason().to_owned(),
+        ));
+    };
+    let url = format!("{origin}{}", codex_api::RESET_CREDITS_CONSUME_PATH);
+    let answer = agents.with_account_credential("codex", account, &url, |checked, credential| {
+        if credential.expired(now) {
+            return Err(ConsumeFailure::SignIn(
+                "the codex account's sign-in expired; sign in again before spending a reset credit"
+                    .to_owned(),
+            ));
+        }
+        post_json(checked, &codex_api::consume_headers(credential), b"{}")
+    });
+    match answer {
+        Ok(Ok(body)) => codex_api::parse_consume(&body).map_err(ConsumeFailure::Other),
+        Ok(Err(failure)) => Err(failure),
+        Err(CredentialAccessError::Refused(error)) => Err(ConsumeFailure::Credentials {
+            code: error.code.to_owned(),
+            message: error.message,
+        }),
+        Err(
+            ref error @ (CredentialAccessError::TokenMissing { .. }
+            | CredentialAccessError::AccountIdInvalid { .. }),
+        ) => Err(ConsumeFailure::Credentials {
+            code: massorca_protocol::codes::AGENT_CREDENTIALS_INVALID.to_owned(),
+            message: credential_reason(error).to_owned(),
+        }),
+        Err(ref error) => Err(ConsumeFailure::Other(credential_reason(error).to_owned())),
+    }
+}
+
 /// Why the credential was not lent, in words that name no value, path or account.
 fn credential_reason(error: &CredentialAccessError) -> &'static str {
     match error {
@@ -135,20 +189,46 @@ fn credential_reason(error: &CredentialAccessError) -> &'static str {
 /// One GET of `url` with `headers`: the answer's body on a 2xx, a short reason otherwise. Refuses before any network
 /// when `url` is not reachable from this build.
 pub(super) fn get(url: &CheckedUrl, headers: &[Header]) -> Result<Vec<u8>, String> {
-    match fetch(url, headers, TIMEOUT) {
+    match fetch_with(url, RequestKind::Get, headers, TIMEOUT) {
         Ok(Fetched::Body(body)) => Ok(body),
-        Ok(Fetched::Status(status @ 300..=399)) => Err(format!(
-            "the vendor's usage endpoint answered with a redirect (HTTP {status}), which is not followed"
-        )),
-        Ok(Fetched::Status(401)) => Err(UNAUTHORIZED.to_owned()),
-        Ok(Fetched::Status(429)) => {
-            Err("the vendor's usage endpoint is rate limiting (HTTP 429)".to_owned())
-        }
-        Ok(Fetched::Status(status)) => Err(format!(
-            "the vendor's usage endpoint answered HTTP {status}"
-        )),
+        Ok(Fetched::Status(status)) => Err(status_reason(status)),
         Err(failure) => Err(failure.reason().to_owned()),
     }
+}
+
+/// One POST of `url` with `headers` and JSON `body`: returns the 2xx response bytes, or classifies HTTP/network failures.
+pub(super) fn post_json(
+    url: &CheckedUrl,
+    headers: &[Header],
+    body: &[u8],
+) -> Result<Vec<u8>, ConsumeFailure> {
+    match fetch_with(url, RequestKind::Post(body), headers, TIMEOUT) {
+        Ok(Fetched::Body(bytes)) => Ok(bytes),
+        Ok(Fetched::Status(401)) => Err(ConsumeFailure::SignIn(UNAUTHORIZED.to_owned())),
+        Ok(Fetched::Status(status @ (400 | 403 | 404 | 409 | 422))) => {
+            Err(ConsumeFailure::Refused(format!(
+                "the vendor's reset-credit endpoint refused the request (HTTP {status})"
+            )))
+        }
+        Ok(Fetched::Status(status)) => Err(ConsumeFailure::Other(status_reason(status))),
+        Err(failure) => Err(ConsumeFailure::Other(failure.reason().to_owned())),
+    }
+}
+
+fn status_reason(status: u16) -> String {
+    match status {
+        300..=399 => format!(
+            "the vendor's usage endpoint answered with a redirect (HTTP {status}), which is not followed"
+        ),
+        401 => UNAUTHORIZED.to_owned(),
+        429 => "the vendor's usage endpoint is rate limiting (HTTP 429)".to_owned(),
+        other => format!("the vendor's usage endpoint answered HTTP {other}"),
+    }
+}
+
+enum RequestKind<'a> {
+    Get,
+    Post(&'a [u8]),
 }
 
 /// What a GET answered: the body of a 2xx, or the status of any other answer, whose body is not read.
@@ -186,6 +266,18 @@ pub(super) fn fetch(
     headers: &[Header],
     timeout: Duration,
 ) -> Result<Fetched, FetchFailure> {
+    fetch_with(url, RequestKind::Get, headers, timeout)
+}
+
+/// One request to `url` with `headers` within `timeout`, with no proxy and no redirect followed: the body of a 2xx, at
+/// most 1 MiB, or the status of any other answer. Refuses before any network when `url` is not reachable from this
+/// build.
+fn fetch_with(
+    url: &CheckedUrl,
+    kind: RequestKind<'_>,
+    headers: &[Header],
+    timeout: Duration,
+) -> Result<Fetched, FetchFailure> {
     if !url.reachable() {
         return Err(FetchFailure::NotReachable);
     }
@@ -197,12 +289,24 @@ pub(super) fn fetch(
         .timeout_global(Some(timeout))
         .build();
     let agent = Agent::new_with_config(config);
-    let mut request = agent.get(url.as_str());
-    for (name, value) in headers {
-        request = request.header(*name, value.as_str());
-    }
     // The client's error text is not kept: only that the endpoint could not be reached.
-    let mut response = request.call().map_err(|_| FetchFailure::Unreachable)?;
+    let mut response = match kind {
+        RequestKind::Get => {
+            let mut request = agent.get(url.as_str());
+            for (name, value) in headers {
+                request = request.header(*name, value.as_str());
+            }
+            request.call()
+        }
+        RequestKind::Post(body) => {
+            let mut request = agent.post(url.as_str());
+            for (name, value) in headers {
+                request = request.header(*name, value.as_str());
+            }
+            request.send(body)
+        }
+    }
+    .map_err(|_| FetchFailure::Unreachable)?;
     let status = response.status().as_u16();
     if !(200..=299).contains(&status) {
         return Ok(Fetched::Status(status));
