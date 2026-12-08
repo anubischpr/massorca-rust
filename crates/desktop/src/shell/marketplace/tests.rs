@@ -371,3 +371,24 @@ fn only_discover_has_category_sections(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("marketplace-group-Agents").is_none());
     assert!(cx.debug_bounds("marketplace-group-Extensions").is_none());
 }
+
+#[gpui::test]
+fn agent_item_page_shows_install_docs_link_and_non_agent_does_not(cx: &mut TestAppContext) {
+    let (shell, cx) = open_shell(cx);
+    open_item(&shell, cx, "claude");
+    assert!(
+        shown(cx, "button:marketplace-link-install-docs"),
+        "agent item page shows Install docs link"
+    );
+    click(cx, "button:marketplace-link-install-docs");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://code.claude.com/docs/en/setup")
+    );
+
+    open_item(&shell, cx, "github");
+    assert!(
+        !shown(cx, "button:marketplace-link-install-docs"),
+        "non-agent item does not show Install docs link"
+    );
+}

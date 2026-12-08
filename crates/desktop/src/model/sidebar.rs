@@ -4,12 +4,18 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use massorca_protocol::methods::git::remotes::Provider;
+use massorca_protocol::methods::hosted_review::{
+    HostedReviewChecks, HostedReviewStale, HostedReviewStaleReason, HostedReviewState,
+};
+
 use super::navigation::{Mode, Page};
 use super::project_icon::ProjectGlyph;
 use super::service_view::LOCAL_HOST;
 use super::session_tooltip::{SessionTooltip, session_tooltip};
 use super::shell::{
-    Agent, AgentState, HostReach, ProjectGroup, SessionRow, ShellSnapshot, WorkspaceRow,
+    Agent, AgentState, HostReach, ProjectGroup, SessionRow, ShellSnapshot, SidebarReview,
+    WorkspaceRow,
 };
 use super::workspace_flow::NO_PROJECT_LABEL;
 
@@ -87,6 +93,8 @@ pub enum TreeRow {
         local: bool,
         /// The paired host the session runs on; None for a session of This PC (STAT-16).
         host: Option<String>,
+        /// The pull or merge request on this session's branch, if any (SCM-07, A100).
+        review: Option<SidebarReview>,
     },
     /// A workspace with no session yet: one idle row where its first session will appear (A97).
     Placeholder {
@@ -107,6 +115,8 @@ pub enum TreeRow {
         pinned: bool,
         /// Its host is This PC, so the row's folder can be opened here (Open folder).
         local: bool,
+        /// The pull or merge request on this workspace's branch, if any (SCM-07, A100).
+        review: Option<SidebarReview>,
     },
 }
 
@@ -250,6 +260,7 @@ fn flatten(projects: &[ProjectGroup], active: Option<&str>) -> Vec<TreeRow> {
                     &mut rows,
                     session,
                     &host.workspaces,
+                    None,
                     0,
                     active,
                     dimmed,
@@ -259,6 +270,11 @@ fn flatten(projects: &[ProjectGroup], active: Option<&str>) -> Vec<TreeRow> {
             for placeholder in &host.placeholders {
                 let (ws_archived, ws_pinned) =
                     workspace_flags(&host.workspaces, &placeholder.workspace_id);
+                let review = if placeholder.branch.is_some() {
+                    workspace_review(&host.workspaces, &placeholder.workspace_id)
+                } else {
+                    None
+                };
                 rows.push(TreeRow::Placeholder {
                     workspace_id: placeholder.workspace_id.clone(),
                     in_place: placeholder.in_place,
@@ -272,6 +288,7 @@ fn flatten(projects: &[ProjectGroup], active: Option<&str>) -> Vec<TreeRow> {
                     archived: placeholder.archived || ws_archived,
                     pinned: placeholder.pinned || ws_pinned,
                     local,
+                    review,
                 });
             }
         }
@@ -321,16 +338,80 @@ fn workspace_flags(workspaces: &[WorkspaceRow], workspace_id: &str) -> (bool, bo
         })
 }
 
+fn workspace_review(workspaces: &[WorkspaceRow], workspace_id: &str) -> Option<SidebarReview> {
+    workspaces
+        .iter()
+        .find(|workspace| workspace.id == workspace_id && workspace.branch.is_some())
+        .and_then(|workspace| workspace.review.clone())
+}
+
+/// Tooltip and accessible description of a branch review glyph (SidebarRow.md, A100).
+pub fn review_tooltip(review: &SidebarReview, dimmed: bool) -> String {
+    let (noun, sigil) = match review.provider {
+        Provider::Gitlab => ("Merge request", "!"),
+        _ => ("Pull request", "#"),
+    };
+    let status = match review.state {
+        HostedReviewState::Open => match review.checks {
+            HostedReviewChecks::Failing => "open, checks failing",
+            HostedReviewChecks::Pending => "open, checks running",
+            HostedReviewChecks::Passing => "open, checks passing",
+            HostedReviewChecks::None | HostedReviewChecks::Unknown => "open",
+        },
+        HostedReviewState::Draft => "draft",
+        HostedReviewState::Merged => "merged",
+        HostedReviewState::Closed => "closed",
+        HostedReviewState::Unknown => "unknown",
+    };
+    let mut text = format!("{noun} {sigil}{}: {status}", review.number);
+    if let Some(stale) = &review.stale {
+        match stale.reason {
+            HostedReviewStaleReason::RateLimited => text.push_str("; stale (rate-limited)"),
+            HostedReviewStaleReason::Unavailable => text.push_str("; stale (provider unavailable)"),
+            HostedReviewStaleReason::Unknown => text.push_str("; stale"),
+        }
+    }
+    if dimmed {
+        text.push_str("; last known state");
+    }
+    text
+}
+
+/// Tooltip for the stale review indicator (decision 0189).
+pub fn review_stale_tooltip(stale: &HostedReviewStale) -> &'static str {
+    match stale.reason {
+        HostedReviewStaleReason::RateLimited => "Stale status: rate-limited",
+        HostedReviewStaleReason::Unavailable => "Stale status: provider unavailable",
+        HostedReviewStaleReason::Unknown => "Stale status",
+    }
+}
+
+/// Whether `url` uses an HTTP(S) scheme safe to open in a browser.
+pub fn is_web_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carries parent workspace and row flags without intermediate wrapper"
+)]
 fn push_session(
     rows: &mut Vec<TreeRow>,
     session: &SessionRow,
     workspaces: &[WorkspaceRow],
+    parent_workspace: Option<&str>,
     depth: usize,
     active: Option<&str>,
     dimmed: bool,
     local: bool,
 ) {
     let (archived, pinned) = workspace_flags(workspaces, &session.workspace_id);
+    // A child session working on its parent's branch does not repeat the review glyph (SidebarRow.md, A100).
+    let review = if parent_workspace == Some(session.workspace_id.as_str()) {
+        None
+    } else {
+        workspace_review(workspaces, &session.workspace_id)
+    };
     rows.push(TreeRow::Session {
         id: session.id.clone(),
         title: session.title.clone(),
@@ -347,9 +428,19 @@ fn push_session(
         pinned,
         local,
         host: None,
+        review,
     });
     for child in &session.children {
-        push_session(rows, child, workspaces, depth + 1, active, dimmed, local);
+        push_session(
+            rows,
+            child,
+            workspaces,
+            Some(&session.workspace_id),
+            depth + 1,
+            active,
+            dimmed,
+            local,
+        );
     }
 }
 
@@ -678,6 +769,7 @@ mod tests {
                 archived: false,
                 pinned: false,
                 local: true,
+                review: None,
             }
         );
     }
@@ -851,6 +943,7 @@ mod tests {
                 usage_slot: 1,
                 archived: false,
                 pinned: false,
+                review: None,
             },
             WorkspaceRow {
                 id: "w2".into(),
@@ -859,6 +952,7 @@ mod tests {
                 usage_slot: 2,
                 archived: true,
                 pinned: true,
+                review: None,
             },
             WorkspaceRow {
                 id: "w3".into(),
@@ -867,6 +961,7 @@ mod tests {
                 usage_slot: 3,
                 archived: true,
                 pinned: false,
+                review: None,
             },
             WorkspaceRow {
                 id: "w4".into(),
@@ -875,6 +970,7 @@ mod tests {
                 usage_slot: 4,
                 archived: false,
                 pinned: true,
+                review: None,
             },
         ];
         host.placeholders = vec![ph3, ph4];
@@ -927,5 +1023,149 @@ mod tests {
                 ("w4", false, true),
             ]
         );
+    }
+
+    fn sample_review(provider: Provider, number: u64, state: HostedReviewState) -> SidebarReview {
+        SidebarReview {
+            provider,
+            number,
+            title: "Add feature".into(),
+            state,
+            checks: HostedReviewChecks::Passing,
+            url: format!("https://github.com/acme/widgets/pull/{number}"),
+            stale: None,
+        }
+    }
+
+    #[test]
+    fn review_status_attaches_to_top_sessions_own_worktree_children_and_branch_placeholders() {
+        let mut parent = sample_session("parent");
+        parent.workspace_id = "w1".into();
+        let mut child_same_branch = sample_session("child-same");
+        child_same_branch.workspace_id = "w1".into();
+        let mut child_own_branch = sample_session("child-own");
+        child_own_branch.workspace_id = "w2".into();
+        parent.children = vec![child_same_branch, child_own_branch];
+
+        let ph_branch = placeholder("w3");
+        let mut ph_folder = placeholder("w4");
+        ph_folder.branch = None;
+
+        let mut host = host_with(vec![parent], HostReach::Connected);
+        host.workspaces = vec![
+            WorkspaceRow {
+                id: "w1".into(),
+                name: "one".into(),
+                branch: Some("feat/one".into()),
+                usage_slot: 1,
+                archived: false,
+                pinned: false,
+                review: Some(sample_review(Provider::Github, 11, HostedReviewState::Open)),
+            },
+            WorkspaceRow {
+                id: "w2".into(),
+                name: "two".into(),
+                branch: Some("feat/two".into()),
+                usage_slot: 2,
+                archived: false,
+                pinned: false,
+                review: Some(sample_review(
+                    Provider::Github,
+                    12,
+                    HostedReviewState::Merged,
+                )),
+            },
+            WorkspaceRow {
+                id: "w3".into(),
+                name: "three".into(),
+                branch: Some("feat/three".into()),
+                usage_slot: 3,
+                archived: false,
+                pinned: false,
+                review: Some(sample_review(
+                    Provider::Gitlab,
+                    42,
+                    HostedReviewState::Draft,
+                )),
+            },
+            WorkspaceRow {
+                id: "w4".into(),
+                name: "four".into(),
+                branch: None,
+                usage_slot: 4,
+                archived: false,
+                pinned: false,
+                review: Some(sample_review(Provider::Github, 99, HostedReviewState::Open)),
+            },
+        ];
+        host.placeholders = vec![ph_branch, ph_folder];
+
+        let snapshot = snapshot_of(vec![ProjectGroup {
+            id: "p".into(),
+            name: "p".into(),
+            icon: ProjectGlyph::Folder,
+            owner: None,
+            plain_folder: false,
+            hosts: vec![host],
+        }]);
+
+        let tree = tree_of(&snapshot);
+        let reviews: Vec<(&str, Option<u64>)> = tree
+            .iter()
+            .filter_map(|row| match row {
+                TreeRow::Session { id, review, .. } => {
+                    Some((id.as_str(), review.as_ref().map(|r| r.number)))
+                }
+                TreeRow::Placeholder {
+                    workspace_id,
+                    review,
+                    ..
+                } => Some((workspace_id.as_str(), review.as_ref().map(|r| r.number))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reviews,
+            vec![
+                ("parent", Some(11)),
+                ("child-same", None),
+                ("child-own", Some(12)),
+                ("w3", Some(42)),
+                ("w4", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn review_tooltips_and_web_url_validation_follow_provider_checks_and_stale_state() {
+        let mut gh = sample_review(Provider::Github, 128, HostedReviewState::Open);
+        gh.checks = HostedReviewChecks::Failing;
+        assert_eq!(
+            review_tooltip(&gh, false),
+            "Pull request #128: open, checks failing"
+        );
+
+        gh.checks = HostedReviewChecks::Pending;
+        gh.stale = Some(HostedReviewStale {
+            reason: HostedReviewStaleReason::RateLimited,
+            answered_at: 100,
+            retry_at: Some(200),
+        });
+        assert_eq!(
+            review_tooltip(&gh, true),
+            "Pull request #128: open, checks running; stale (rate-limited); last known state"
+        );
+        assert_eq!(
+            review_stale_tooltip(gh.stale.as_ref().expect("stale")),
+            "Stale status: rate-limited"
+        );
+
+        let gl = sample_review(Provider::Gitlab, 42, HostedReviewState::Draft);
+        assert_eq!(review_tooltip(&gl, false), "Merge request !42: draft");
+
+        assert!(is_web_url("https://github.com/acme/widgets/pull/1"));
+        assert!(is_web_url("http://gitlab.example.local/acme/widgets/mr/2"));
+        assert!(!is_web_url("javascript:alert(1)"));
+        assert!(!is_web_url(""));
     }
 }

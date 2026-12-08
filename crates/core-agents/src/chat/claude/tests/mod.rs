@@ -4,6 +4,7 @@ mod approvals;
 mod messages;
 mod tools;
 mod turns;
+mod worktree_grant;
 
 use massorca_protocol::methods::chat::{ChatItemBody, MessageState, NoticeLevel};
 use serde_json::{Value, json};

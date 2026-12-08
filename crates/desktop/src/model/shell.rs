@@ -97,6 +97,18 @@ pub struct PlaceholderRow {
     pub pinned: bool,
 }
 
+/// Review and check status of a workspace's branch (SCM-07, A100).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidebarReview {
+    pub provider: massorca_protocol::methods::git::remotes::Provider,
+    pub number: u64,
+    pub title: String,
+    pub state: massorca_protocol::methods::hosted_review::HostedReviewState,
+    pub checks: massorca_protocol::methods::hosted_review::HostedReviewChecks,
+    pub url: String,
+    pub stale: Option<massorca_protocol::methods::hosted_review::HostedReviewStale>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkspaceRow {
     pub id: String,
@@ -108,6 +120,8 @@ pub struct WorkspaceRow {
     pub archived: bool,
     /// Whether the workspace is pinned (decision 0187): shown with a badge, without reordering rows.
     pub pinned: bool,
+    /// Pull or merge request status of this workspace's branch, once known (SCM-07).
+    pub review: Option<SidebarReview>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -147,6 +147,8 @@ pub enum RowBody {
     GitAvailability,
     /// A core setting, read from the store and written through `config.set` and `config.reset` (SET-01).
     Setting(Live),
+    /// The active v1 keyboard shortcuts for this platform (SET-11).
+    KeyboardShortcuts,
     Planned(Planned),
 }
 
@@ -351,8 +353,8 @@ const INPUT: &[RowSpec] = &[
     },
     RowSpec {
         label: "Keyboard shortcuts",
-        helper: "View and change the shortcut for each action.",
-        body: RowBody::Planned(Planned::Table(&["Action", "From", "Shortcut"])),
+        helper: "Active keyboard shortcuts for this platform. Changing shortcuts is not available yet.",
+        body: RowBody::KeyboardShortcuts,
     },
     RowSpec {
         label: "Quick commands",
@@ -841,12 +843,8 @@ mod tests {
     }
 
     #[test]
-    fn the_keyboard_table_has_its_columns() {
-        assert!(
-            bodies(SettingsSection::Input).contains(&RowBody::Planned(Planned::Table(&[
-                "Action", "From", "Shortcut",
-            ])))
-        );
+    fn the_keyboard_table_uses_live_shortcuts() {
+        assert!(bodies(SettingsSection::Input).contains(&RowBody::KeyboardShortcuts));
     }
 
     #[test]
