@@ -871,6 +871,16 @@ impl Shell {
                 ComposerEvent::Resume => shell.resume_session(&id, cx),
                 ComposerEvent::AccessChanged(index) => shell.set_session_mode(&id, *index, cx),
                 ComposerEvent::ModelChanged(choice) => shell.set_session_options(&id, choice, cx),
+                ComposerEvent::MentionQuery(query) => {
+                    let target =
+                        super::composer_mentions::ComposerMentionTarget::Session(id.clone());
+                    shell.handle_composer_mention_query(
+                        &target,
+                        composer.clone(),
+                        query.clone(),
+                        cx,
+                    );
+                }
                 _ => {}
             },
         );

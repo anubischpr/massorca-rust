@@ -8,6 +8,7 @@ mod bring_back;
 mod calendar;
 mod canvas;
 mod close_confirm;
+mod composer_mentions;
 mod debug_focus;
 mod debug_page;
 mod delegate;
@@ -123,6 +124,8 @@ mod app_theme_tests;
 mod bring_back_tests;
 #[cfg(test)]
 mod close_confirm_tests;
+#[cfg(test)]
+mod composer_mentions_tests;
 #[cfg(test)]
 mod debug_focus_tests;
 #[cfg(test)]
@@ -282,6 +285,9 @@ pub struct Shell {
     debug_page: Option<DebugPage>,
     /// Each workspace's start page composer, kept so its draft survives redraws.
     start_composers: HashMap<String, start_page::StartComposer>,
+    /// Active `@` mention lookup sequence per composer entity to drop stale async file results.
+    mention_requests: HashMap<gpui::EntityId, (u64, String)>,
+    mention_seq: u64,
     /// The session a start is asking the service for, until the service answers.
     start_pending: Option<crate::model::start_page::StartingSession>,
     /// The start heading's project icon popover, while it is open (decision 0091).
@@ -786,6 +792,8 @@ impl Shell {
             debug_focus: None,
             debug_page: None,
             start_composers: HashMap::new(),
+            mention_requests: HashMap::new(),
+            mention_seq: 0,
             start_pending: None,
             project_icon: None,
             home_project: None,

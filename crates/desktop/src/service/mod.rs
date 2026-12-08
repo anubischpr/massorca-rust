@@ -13,6 +13,7 @@ mod calendar;
 mod chat;
 mod connection;
 mod extensions;
+mod files;
 mod git;
 mod history;
 mod host_sessions;
@@ -67,6 +68,8 @@ pub(crate) use extensions::ExtensionCommand;
 pub use extensions::{
     ExtensionHistory, ExtensionsRead, HostListing, HostLists, HostMarketplaceRead, RollbackAnswer,
 };
+#[cfg(test)]
+pub(crate) use files::FileCommand;
 #[cfg(test)]
 pub(crate) use history::HistoryCommand;
 pub use host_sessions::{HostAgents, HostSessions, HostSessionsRead};

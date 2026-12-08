@@ -808,6 +808,23 @@ impl Shell {
                                 composer.update(cx, |_, cx| cx.notify());
                                 cx.notify();
                             }
+                            ComposerEvent::MentionQuery(query) => {
+                                let target = if workspace == HOME_START {
+                                    super::composer_mentions::ComposerMentionTarget::HomeStart
+                                } else if workspace == super::tasks::TASKS_START {
+                                    super::composer_mentions::ComposerMentionTarget::TasksStart
+                                } else {
+                                    super::composer_mentions::ComposerMentionTarget::Workspace(
+                                        workspace.clone(),
+                                    )
+                                };
+                                shell.handle_composer_mention_query(
+                                    &target,
+                                    composer.clone(),
+                                    query.clone(),
+                                    cx,
+                                );
+                            }
                             _ => {}
                         },
                     );
