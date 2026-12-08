@@ -12,7 +12,9 @@ use crate::components::popover::{OverlayLayer, TriggerBounds};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::style::FocusRing;
 use crate::theme::{ActiveTheme, TextStyled};
-use crate::tokens::{SPACE_1, TYPE_BODY, TYPE_CAPTION, TYPE_MONO};
+use crate::tokens::{
+    RADIUS_FULL, SIZE_TAG_HEIGHT, SPACE_1, SPACE_2, TYPE_BODY, TYPE_CAPTION, TYPE_LABEL, TYPE_MONO,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, InteractiveElement,
@@ -78,6 +80,7 @@ pub struct SelectView {
     bounds: TriggerBounds,
     layer: OverlayLayer,
     mono: bool,
+    chip_trigger: bool,
 }
 
 impl EventEmitter<SelectEvent> for SelectView {}
@@ -114,6 +117,7 @@ impl SelectView {
             bounds: TriggerBounds::default(),
             layer: OverlayLayer::default(),
             mono: false,
+            chip_trigger: false,
         }
     }
 
@@ -157,6 +161,12 @@ impl SelectView {
     /// The value in the monospace face, for a path or an identifier.
     pub fn mono(mut self) -> Self {
         self.mono = true;
+        self
+    }
+
+    /// Renders the trigger as a compact pill chip instead of a full-width select box (e.g. `+ Add skill`).
+    pub fn chip_trigger(mut self, chip: bool) -> Self {
+        self.chip_trigger = chip;
         self
     }
 
@@ -331,14 +341,49 @@ impl Render for SelectView {
             .debug_selector(|| "select-trigger".into())
             .track_focus(&trigger_focus)
             .focus_ring(&theme);
-        let mut trigger = field_trigger(trigger, &theme, open, self.disabled)
-            .when(!self.disabled && self.error.is_some(), |el| {
-                el.border_color(p.status.danger_fg)
-            })
-            .text_style(if self.mono { TYPE_MONO } else { TYPE_BODY })
-            .text_color(text)
-            .child(div().flex_1().min_w_0().truncate().child(shown))
-            .child(field_trigger_chevron(&theme, open));
+        let mut trigger = if self.chip_trigger {
+            let chip_bg = if open {
+                p.fill.selected_canvas
+            } else {
+                p.surface.sunken
+            };
+            let chip_border = if open {
+                p.border.focus
+            } else {
+                p.border.subtle
+            };
+            let hover_bg = p.fill.hover_canvas;
+            let mut chip = trigger
+                .flex()
+                .items_center()
+                .gap(px(SPACE_1))
+                .h(px(SIZE_TAG_HEIGHT.max(24.0)))
+                .px(px(SPACE_2))
+                .rounded(px(RADIUS_FULL))
+                .border_1()
+                .border_color(chip_border)
+                .bg(chip_bg)
+                .text_style(TYPE_LABEL)
+                .text_color(if self.disabled {
+                    p.text.disabled
+                } else {
+                    p.text.primary
+                })
+                .child(shown);
+            if !self.disabled {
+                chip = chip.hover(move |style| style.bg(hover_bg));
+            }
+            chip
+        } else {
+            field_trigger(trigger, &theme, open, self.disabled)
+                .when(!self.disabled && self.error.is_some(), |el| {
+                    el.border_color(p.status.danger_fg)
+                })
+                .text_style(if self.mono { TYPE_MONO } else { TYPE_BODY })
+                .text_color(text)
+                .child(div().flex_1().min_w_0().truncate().child(shown))
+                .child(field_trigger_chevron(&theme, open))
+        };
         if !self.disabled {
             trigger = trigger
                 .cursor_pointer()
