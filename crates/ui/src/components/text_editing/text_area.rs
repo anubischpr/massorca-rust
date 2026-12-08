@@ -109,6 +109,8 @@ pub struct TextArea {
     /// Scroll so the caret row is in view on the next paint; set by edits and caret moves.
     ensure_caret: bool,
     selecting: bool,
+    /// Highlight inline `@agent:`, `@file:`, and `@session:` mention tokens.
+    highlight_mentions: bool,
     /// When true, Up/Down/Tab emit [`TextAreaKey`] events instead of moving the caret or tabbing away.
     intercept_menu_keys: bool,
 }
@@ -137,8 +139,15 @@ impl TextArea {
             scroll: px(0.),
             ensure_caret: false,
             selecting: false,
+            highlight_mentions: false,
             intercept_menu_keys: false,
         }
+    }
+
+    /// Enables or disables inline `@agent:`/`@file:`/`@session:` token styling.
+    pub fn highlight_mentions(mut self, enabled: bool) -> Self {
+        self.highlight_mentions = enabled;
+        self
     }
 
     /// Enables or disables intercepting Up, Down, and Tab as [`TextAreaKey`] events for an open menu.

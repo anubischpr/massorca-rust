@@ -14,6 +14,7 @@ use super::policy::{
     visible_attachments,
 };
 use super::{AccessMode, Attachment, Composer, ComposerEvent, KEY_CONTEXT, OpenModelPicker};
+use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
 use crate::components::badge::{Badge, BadgeTone};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::icon_button::IconButton;
@@ -38,6 +39,7 @@ struct ChipSpec {
     group_name: SharedString,
     chip_selector: Option<String>,
     remove_selector: String,
+    agent: Option<AgentKind>,
     icon: IconName,
     icon_color: gpui::Hsla,
     prefix: Option<&'static str>,
@@ -325,11 +327,15 @@ impl Composer {
             .when_some(spec.chip_selector, |el, selector| {
                 el.debug_selector(move || selector.clone())
             })
-            .child(
-                Icon::new(spec.icon)
+            .child(match spec.agent {
+                Some(agent) => AgentIcon::new(agent)
+                    .size(AgentIconSize::XSmall)
+                    .into_any_element(),
+                None => Icon::new(spec.icon)
                     .size(IconSize::Small)
-                    .color(spec.icon_color),
-            );
+                    .color(spec.icon_color)
+                    .into_any_element(),
+            });
         if let Some(prefix) = spec.prefix {
             chip = chip.child(
                 div()
@@ -384,6 +390,7 @@ impl Composer {
                 group_name: format!("composer-chip-{id}").into(),
                 chip_selector: None,
                 remove_selector: format!("chip-remove-{id}"),
+                agent: None,
                 icon: IconName::File,
                 icon_color: p.text.secondary.into(),
                 prefix: None,
@@ -416,6 +423,7 @@ impl Composer {
                 group_name: format!("composer-mention-chip-{id}").into(),
                 chip_selector: Some(format!("composer-mention-chip-{id}")),
                 remove_selector: format!("composer-mention-remove-{id}"),
+                agent: chip.agent,
                 icon,
                 icon_color,
                 prefix: Some(chip.kind.label()),
@@ -907,7 +915,20 @@ fn mention_menu_row(
 ) -> AnyElement {
     let p = &theme.palette;
     let fills = Surface::Overlay.fills(theme);
-    let (icon, icon_color) = mention_kind_icon(item.kind, p);
+    let leading: AnyElement = match item.agent {
+        Some(agent) => div()
+            .debug_selector(move || format!("composer-mention-agent-icon-{index}"))
+            .flex_none()
+            .child(AgentIcon::new(agent).size(AgentIconSize::Small))
+            .into_any_element(),
+        None => {
+            let (icon, icon_color) = mention_kind_icon(item.kind, p);
+            Icon::new(icon)
+                .size(IconSize::Small)
+                .color(icon_color)
+                .into_any_element()
+        }
+    };
     let pick = composer.clone();
     let hover_bg = fills.hover;
     let mut row = div()
@@ -932,7 +953,7 @@ fn mention_menu_row(
     } else {
         row.hover(move |style| style.bg(hover_bg))
     };
-    row.child(Icon::new(icon).size(IconSize::Small).color(icon_color))
+    row.child(leading)
         .child(
             div()
                 .flex_1()

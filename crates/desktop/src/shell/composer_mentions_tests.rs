@@ -9,7 +9,6 @@ use gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext};
 use massorca_protocol::methods::agents::PackageState;
 use massorca_protocol::methods::chat::RunType;
 use massorca_protocol::methods::files::{FileEntry, FileKind, FileList, FileMatch, FileSearch};
-use massorca_ui::components::composer::MentionKind;
 use massorca_ui::{Appearance, Theme};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -160,12 +159,16 @@ fn start_page_composer_at_menu_lists_agents_files_and_sessions_and_inserts_chips
     draw(cx);
 
     assert!(cx.debug_bounds("composer-mention-menu").is_some());
+    assert!(
+        cx.debug_bounds("composer-mention-agent-icon-0").is_some(),
+        "agent row in mention menu renders its agent icon"
+    );
 
     // Pick first suggestion (Claude Code agent) with Enter.
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
 
-    // Type `@car` to search files via file.search and insert a File chip.
+    // Type `@car` to search files via file.search and insert a File mention inline.
     cx.simulate_input("@car");
     cx.run_until_parked();
     let (_, searches) = drain_file_commands(&mut rig.script, &["Cargo.toml"]);
@@ -182,17 +185,14 @@ fn start_page_composer_at_menu_lists_agents_files_and_sessions_and_inserts_chips
 
     rig.shell.update(cx, |shell, cx| {
         let composer = shell.start_composer("w1", cx);
-        let chips = composer.read(cx).mention_chips();
-        assert_eq!(chips.len(), 2);
-        assert_eq!(chips[0].kind, MentionKind::Agent);
-        assert_eq!(chips[0].key, "claude");
-        assert_eq!(chips[1].kind, MentionKind::File);
-        assert_eq!(chips[1].key, "Cargo.toml");
+        let draft = composer.read(cx).draft(cx);
+        assert_eq!(draft, "check @agent:claude @file:Cargo.toml ");
+        assert!(composer.read(cx).mention_chips().is_empty());
     });
 }
 
 #[gpui::test]
-fn session_composer_at_menu_excludes_current_session_and_inserts_session_chip(
+fn session_composer_at_menu_excludes_current_session_and_inserts_session_inline(
     cx: &mut TestAppContext,
 ) {
     let (mut rig, cx) = rig(cx);
@@ -219,9 +219,10 @@ fn session_composer_at_menu_excludes_current_session_and_inserts_session_chip(
 
     rig.shell.update(cx, |shell, cx| {
         let composer = shell.session_composer("s-active", cx);
-        let chips = composer.read(cx).mention_chips();
-        assert_eq!(chips.len(), 1);
-        assert_eq!(chips[0].kind, MentionKind::Session);
-        assert_eq!(chips[0].key, "s-past");
+        assert_eq!(
+            composer.read(cx).draft(cx),
+            "continue from @session:s-past "
+        );
+        assert!(composer.read(cx).mention_chips().is_empty());
     });
 }

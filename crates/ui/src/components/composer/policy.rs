@@ -6,6 +6,8 @@ use std::ops::Range;
 
 use gpui::SharedString;
 
+use crate::components::agent_icon::AgentKind;
+
 /// Kind of entity referenced by an `@` mention chip in the composer (AG-37).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MentionKind {
@@ -30,6 +32,7 @@ impl MentionKind {
 pub struct MentionItem {
     pub id: SharedString,
     pub kind: MentionKind,
+    pub agent: Option<AgentKind>,
     pub label: SharedString,
     pub detail: Option<SharedString>,
     pub insert: SharedString,
@@ -40,6 +43,7 @@ pub struct MentionItem {
 pub struct MentionChip {
     pub id: u64,
     pub kind: MentionKind,
+    pub agent: Option<AgentKind>,
     pub key: SharedString,
     pub label: SharedString,
     pub insert: SharedString,
@@ -384,6 +388,7 @@ mod tests {
             MentionChip {
                 id: 1,
                 kind: MentionKind::Agent,
+                agent: Some(AgentKind::Claude),
                 key: "agent:claude".into(),
                 label: "Claude".into(),
                 insert: "@agent:claude".into(),
@@ -391,6 +396,7 @@ mod tests {
             MentionChip {
                 id: 2,
                 kind: MentionKind::File,
+                agent: None,
                 key: "file:src/main.rs".into(),
                 label: "src/main.rs".into(),
                 insert: "@file:src/main.rs".into(),

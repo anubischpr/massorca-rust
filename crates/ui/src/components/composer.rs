@@ -197,6 +197,7 @@ impl Composer {
                 .placeholder(PLACEHOLDER)
                 .label("Message to Claude")
                 .heights(SIZE_COMPOSER_MIN_HEIGHT, SIZE_COMPOSER_MAX_HEIGHT)
+                .highlight_mentions(true)
         });
         let picker = cx.new(|cx| ModelPicker::new(picker, cx));
         let text_events = cx.subscribe(&text, |this, _, event: &TextAreaEvent, cx| {
@@ -640,8 +641,18 @@ impl Composer {
             return;
         };
         if let Some((range, _)) = self.mention_query.take() {
+            let replacement = format!("{} ", item.insert);
             self.text.update(cx, |area, cx| {
-                area.replace_range_in_place(range, "", cx);
+                let replace_range = if area
+                    .text()
+                    .get(range.end..)
+                    .is_some_and(|rest| rest.starts_with(' '))
+                {
+                    range.start..range.end + 1
+                } else {
+                    range
+                };
+                area.replace_range_in_place(replace_range, &replacement, cx);
             });
         }
         self.mention_dismissed = None;
@@ -651,24 +662,17 @@ impl Composer {
         self.sync_menu_key_intercept(cx);
         cx.emit(ComposerEvent::MentionQuery(None));
 
-        let key = item.id.clone();
-        if !self
-            .mention_chips
-            .iter()
-            .any(|existing| existing.kind == item.kind && existing.key == key)
-        {
-            let id = self.next_mention_id;
-            self.next_mention_id += 1;
-            let chip = MentionChip {
-                id,
-                kind: item.kind,
-                key,
-                label: item.label,
-                insert: item.insert,
-            };
-            self.mention_chips.push(chip.clone());
-            cx.emit(ComposerEvent::MentionInserted(chip));
-        }
+        let id = self.next_mention_id;
+        self.next_mention_id += 1;
+        let chip = MentionChip {
+            id,
+            kind: item.kind,
+            agent: item.agent,
+            key: item.id,
+            label: item.label,
+            insert: item.insert,
+        };
+        cx.emit(ComposerEvent::MentionInserted(chip));
         cx.notify();
     }
 
@@ -1641,6 +1645,7 @@ mod tests {
             MentionItem {
                 id: "claude".into(),
                 kind: MentionKind::Agent,
+                agent: Some(AgentKind::Claude),
                 label: "Claude".into(),
                 detail: Some("Ready".into()),
                 insert: "@agent:claude".into(),
@@ -1648,6 +1653,7 @@ mod tests {
             MentionItem {
                 id: "src/main.rs".into(),
                 kind: MentionKind::File,
+                agent: None,
                 label: "src/main.rs".into(),
                 detail: Some("Workspace file".into()),
                 insert: "@file:src/main.rs".into(),
@@ -1655,6 +1661,7 @@ mod tests {
             MentionItem {
                 id: "s-1".into(),
                 kind: MentionKind::Session,
+                agent: None,
                 label: "Fix auth".into(),
                 detail: Some("Session · Claude".into()),
                 insert: "@session:s-1".into(),
@@ -1663,9 +1670,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn typing_at_opens_mention_menu_inserts_typed_chips_and_prefixes_sent_prompt(
-        cx: &mut TestAppContext,
-    ) {
+    fn typing_at_opens_mention_menu_shows_agent_icon_and_inserts_inline(cx: &mut TestAppContext) {
         let (composer, cx) = composer_in(cx);
         let events = record(&composer, cx);
         focus_and_draw(&composer, cx);
@@ -1685,20 +1690,21 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("composer-mention-menu").is_some());
+        assert!(
+            cx.debug_bounds("composer-mention-agent-icon-0").is_some(),
+            "agent suggestions render their agent brand icon"
+        );
 
         // Move down to File (`src/main.rs`) and pick with Enter.
         cx.simulate_keystrokes("down enter");
         cx.run_until_parked();
         assert!(!composer.read_with(cx, |composer, _| composer.mention_menu_open()));
-        assert_eq!(draft_of(&composer, cx), "review ");
-        let chips = composer.read_with(cx, |composer, _| composer.mention_chips().to_vec());
-        assert_eq!(chips.len(), 1);
-        assert_eq!(chips[0].kind, MentionKind::File);
-        assert_eq!(chips[0].label, "src/main.rs");
-        assert!(cx.debug_bounds("composer-mention-chip-1").is_some());
+        assert_eq!(draft_of(&composer, cx), "review @file:src/main.rs ");
+        assert!(composer.read_with(cx, |composer, _| composer.mention_chips().is_empty()));
+        assert!(cx.debug_bounds("composer-mention-chip-1").is_none());
 
-        // Insert a Session chip via click as well.
-        cx.simulate_input("@fix");
+        // Insert a Session mention inline via click as well.
+        cx.simulate_input("with @fix");
         composer.update(cx, |composer, cx| {
             composer.set_mention_suggestions(vec![sample_mentions()[2].clone()], cx);
         });
@@ -1709,20 +1715,17 @@ mod tests {
             .center();
         cx.simulate_click(row, gpui::Modifiers::none());
         cx.run_until_parked();
+        assert!(composer.read_with(cx, |composer, _| composer.mention_chips().is_empty()));
         assert_eq!(
-            composer.read_with(cx, |composer, _| composer.mention_chips().len()),
-            2
+            draft_of(&composer, cx),
+            "review @file:src/main.rs with @session:s-1 "
         );
 
-        // Sending combines typed chips and draft text.
+        // Sending keeps the inline mentions in exact sentence order.
         cx.simulate_keystrokes("enter");
         assert!(events.borrow().iter().any(|event| {
-            *event == ComposerEvent::Send("@file:src/main.rs @session:s-1 review".to_owned())
+            *event == ComposerEvent::Send("review @file:src/main.rs with @session:s-1 ".to_owned())
         }));
-
-        // Clearing the draft removes chips.
-        composer.update(cx, |composer, cx| composer.set_draft("", cx));
-        assert!(composer.read_with(cx, |composer, _| composer.mention_chips().is_empty()));
     }
 
     #[gpui::test]

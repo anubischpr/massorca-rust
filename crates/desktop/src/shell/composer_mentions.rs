@@ -10,6 +10,9 @@ use massorca_protocol::methods::files::{FileListParams, FileSearchParams};
 use massorca_protocol::methods::git::status::GitStatus;
 use massorca_ui::components::composer::{Composer, MentionItem, MentionKind};
 
+use super::rail::agent_kind;
+use crate::model::agent_sessions::agent_of_kind;
+
 use super::Shell;
 use crate::model::home_start::{HOME_START, home_choice};
 use crate::model::start_page::first_workspace_of;
@@ -237,6 +240,7 @@ pub(super) fn build_mention_suggestions(
         items.push(MentionItem {
             id: kind.id.clone().into(),
             kind: MentionKind::Agent,
+            agent: Some(agent_kind(agent_of_kind(&kind.id))),
             label: kind.name.clone().into(),
             detail: Some(format!("{} · {status}", kind.id).into()),
             insert: format!("@agent:{}", kind.id).into(),
@@ -265,6 +269,7 @@ pub(super) fn build_mention_suggestions(
         items.push(MentionItem {
             id: path.to_owned().into(),
             kind: MentionKind::File,
+            agent: None,
             label: path.to_owned().into(),
             detail: Some(origin.into()),
             insert: format!("@file:{path}").into(),
@@ -308,6 +313,7 @@ pub(super) fn build_mention_suggestions(
         items.push(MentionItem {
             id: session.id.clone().into(),
             kind: MentionKind::Session,
+            agent: None,
             label: label.to_owned().into(),
             detail: Some(format!("{kind_label} · {}", session.workspace_id).into()),
             insert: format!("@session:{}", session.id).into(),
@@ -346,10 +352,9 @@ mod tests {
             Some("s-current"),
             "",
         );
-        assert!(
-            all.iter()
-                .any(|item| item.kind == MentionKind::Agent && item.id == "claude")
-        );
+        assert!(all.iter().any(|item| item.kind == MentionKind::Agent
+            && item.id == "claude"
+            && item.agent == Some(massorca_ui::components::agent_icon::AgentKind::Claude)));
         assert!(
             all.iter()
                 .any(|item| item.kind == MentionKind::File && item.id == "src/auth.rs")
