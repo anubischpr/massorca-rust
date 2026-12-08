@@ -246,6 +246,8 @@ pub enum ExitReason {
     Killed,
     /// The service stopped, which kills every terminal.
     ServiceStopped,
+    /// The standalone terminal host exited unexpectedly (crashed or rebooted).
+    HostLost,
     /// A value from a newer peer that this build does not know; never sent by this build.
     #[serde(other)]
     Unknown,

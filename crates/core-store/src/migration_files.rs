@@ -58,7 +58,7 @@ pub(crate) fn apply_all_in(
     transaction: &Transaction<'_>,
     steps: &[FileMigration],
 ) -> Result<Option<StoreError>, StoreError> {
-    if steps.is_empty() || steps.iter().any(|step| step.foreign_keys_off) {
+    if steps.is_empty() {
         return Ok(None);
     }
     transaction.execute_batch(CREATE_TRACKING_TABLE)?;
@@ -73,9 +73,20 @@ pub(crate) fn apply_all_in(
                 params![step.id, applied_at],
             )
         });
-        match applied {
-            Ok(_) => transaction.execute_batch("RELEASE file_step")?,
-            Err(error) => {
+        let fk_violation = match &applied {
+            Ok(_) if step.foreign_keys_off => first_foreign_key_violation(transaction)?,
+            _ => None,
+        };
+        match (applied, fk_violation) {
+            (Ok(_), None) => transaction.execute_batch("RELEASE file_step")?,
+            (Ok(_), Some(table)) => {
+                transaction.execute_batch("ROLLBACK TO file_step; RELEASE file_step")?;
+                return Ok(Some(StoreError::FileMigrationForeignKeyViolation {
+                    id: step.id.to_owned(),
+                    table,
+                }));
+            }
+            (Err(error), _) => {
                 transaction.execute_batch("ROLLBACK TO file_step; RELEASE file_step")?;
                 return Ok(Some(error.into()));
             }

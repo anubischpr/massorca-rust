@@ -74,6 +74,9 @@ pub fn ended_offer(session: &AgentSession, resumable: bool, conversation_gone: b
 fn exit_line(exit: Option<ExitReason>, resumable: bool) -> String {
     match exit {
         Some(ExitReason::ServiceStopped) => SERVICE_STOPPED.to_owned(),
+        Some(ExitReason::HostLost) => {
+            "The session ended because the terminal host stopped unexpectedly.".to_owned()
+        }
         Some(ExitReason::Killed) => KILLED.to_owned(),
         _ if resumable => ENDED.to_owned(),
         _ => ENDED_NOT_RESUMABLE.to_owned(),

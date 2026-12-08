@@ -310,6 +310,31 @@ fn the_startup_sweep_marks_only_runs_not_seen_to_end() {
 }
 
 #[test]
+fn host_lost_exit_reason_round_trips_in_store() {
+    let (store, workspace) = store_with_workspace();
+    let mut row = session_row(&workspace, 10);
+    let terminal = new_id();
+    row.terminal_id = Some(terminal.clone());
+    store.insert_agent_session(&row).unwrap();
+
+    let host_lost = RunExit {
+        code: None,
+        signal: None,
+        reason: RunExitReason::HostLost,
+        at: 55,
+    };
+    assert!(
+        store
+            .set_agent_session_exit(&row.id, &terminal, &host_lost)
+            .unwrap()
+    );
+    assert_eq!(
+        store.get_agent_session(&row.id).unwrap().unwrap().exit,
+        Some(host_lost)
+    );
+}
+
+#[test]
 fn prefixes_match_literally() {
     let (store, workspace) = store_with_workspace();
     let row = session_row(&workspace, 10);
