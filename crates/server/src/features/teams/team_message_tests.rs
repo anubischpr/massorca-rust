@@ -3,8 +3,12 @@
 
 use std::cell::RefCell;
 
-use massorca_core_store::{TaskOrigin, TeamRow};
-use massorca_protocol::methods::agents::{AgentSession, Execution};
+use massorca_core_store::{
+    ProjectKind, ProjectRow, TaskOrigin, TeamRow, WorkspaceKind, WorkspaceRow, WorkspaceState,
+};
+use massorca_protocol::methods::agents::{
+    Activity, ActivitySource, ActivityState, AgentSession, Execution,
+};
 use massorca_protocol::methods::terminals::TerminalState;
 
 use super::*;
@@ -118,14 +122,30 @@ fn send_as(
     woken: bool,
     wakes: &RefCell<Vec<String>>,
 ) -> Result<TeamMessageSent, ErrorBody> {
-    let bot = if task.id == tree.parent.id {
-        &tree.lead
+    send_with_sessions(tree, task, draft, &|_| Ok(Session::Forgotten), woken, wakes)
+}
+
+fn send_with_sessions(
+    tree: &Tree,
+    task: &TaskRow,
+    draft: Draft,
+    session_of: &dyn Fn(&TaskRow) -> Result<Session, ErrorBody>,
+    woken: bool,
+    wakes: &RefCell<Vec<String>>,
+) -> Result<TeamMessageSent, ErrorBody> {
+    let bot = task
+        .bot_id
+        .as_deref()
+        .and_then(|id| tree.store.get_bot(id).expect("read bot"));
+    let fallback = if task.id == tree.parent.id {
+        tree.lead.clone()
     } else {
-        &tree.worker
+        tree.worker.clone()
     };
+    let bot = bot.unwrap_or(fallback);
     let from = SenderRun {
         task,
-        bot,
+        bot: &bot,
         session: task.session_id.as_deref().unwrap_or_default(),
     };
     let wake = |parent: &TaskRow, text: &str, _: &str| {
@@ -133,7 +153,14 @@ fn send_as(
         wakes.borrow_mut().push(parent.id.clone());
         woken
     };
-    deliver(&tree.store, &from, draft, &wake, &mut Touched::default())
+    deliver(
+        &tree.store,
+        &from,
+        draft,
+        session_of,
+        &wake,
+        &mut Touched::default(),
+    )
 }
 
 fn code(result: Result<TeamMessageSent, ErrorBody>) -> String {

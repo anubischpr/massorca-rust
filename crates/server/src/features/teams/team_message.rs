@@ -31,6 +31,9 @@ use super::task_state::{self, Session};
 use super::team_delegate::bot_run;
 use super::{blocking, invalid, non_blank, optional_text, store_error};
 
+#[path = "team_message_mentions.rs"]
+mod mentions;
+
 /// The request id a message's prompt is queued under, so a retried wake queues it once.
 const QUEUE_REQUEST_PREFIX: &str = "team-message-";
 
@@ -180,6 +183,7 @@ fn send_as_run(
         store,
         &from,
         draft,
+        &|row| task_state::load(agents, row),
         &|parent, text, id| wake(agents, parent, text, id),
         touched,
     )
@@ -209,6 +213,7 @@ fn reply_as_run(
         store,
         &from,
         draft,
+        &|row| task_state::load(agents, row),
         &|parent, text, id| wake(agents, parent, text, id),
         touched,
     )
@@ -246,12 +251,13 @@ pub(super) fn reply_draft(
     })
 }
 
-/// Stores a message along one delegation edge, settles the task a `worker_done` names, and wakes a live parent. `wake`
-/// queues a prompt into the parent's run and says whether it took it.
+/// Stores a message along one delegation edge or a group of delegated children, settles the task a `worker_done`
+/// names, and wakes a live parent. `wake` queues a prompt into the parent's run and says whether it took it.
 pub(super) fn deliver(
     store: &Store,
     from: &SenderRun<'_>,
     draft: Draft,
+    session_of: &dyn Fn(&TaskRow) -> Result<Session, ErrorBody>,
     wake: &dyn Fn(&TaskRow, &str, &str) -> bool,
     touched: &mut Touched,
 ) -> Result<TeamMessageSent, ErrorBody> {
@@ -261,33 +267,50 @@ pub(super) fn deliver(
     }
     let subject = checked_subject(&draft.subject)?;
     let body = checked_body(&draft.body)?;
-    let (recipient, upward) = recipient(store, from.task, &draft.to)?;
     let outcome = checked_outcome(kind, draft.outcome)?;
+    let tokens = mentions::parse_targets(&draft.to)?;
+    if tokens.len() == 1
+        && let mentions::TargetToken::Direct(to) = &tokens[0]
+    {
+        return deliver_single(
+            store, from, &draft, kind, subject, body, outcome, to, wake, touched,
+        );
+    }
+    if kind == MessageType::WorkerDone {
+        return Err(invalid(
+            "a worker_done settles one task and cannot target a group or multiple recipients",
+        ));
+    }
+    let recipients =
+        mentions::resolve_group_or_multi(store, from.task, &tokens, &draft.to, session_of)?;
+    deliver_many(
+        store, from, &draft, kind, &subject, &body, recipients, wake, touched,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_single(
+    store: &Store,
+    from: &SenderRun<'_>,
+    draft: &Draft,
+    kind: MessageType,
+    subject: String,
+    body: String,
+    outcome: Option<WorkerOutcome>,
+    to: &str,
+    wake: &dyn Fn(&TaskRow, &str, &str) -> bool,
+    touched: &mut Touched,
+) -> Result<TeamMessageSent, ErrorBody> {
+    let (recipient, upward) = recipient(store, from.task, to)?;
     let id = new_id();
-    let thread = thread_of(store, from.task, &recipient, &draft, &id)?;
-    let mut row = TeamMessageRow {
-        id,
-        from_task_id: from.task.id.clone(),
-        to_task_id: recipient.id.clone(),
-        from_bot_id: Some(from.bot.id.clone()),
-        to_bot_id: recipient.bot_id.clone(),
-        kind: wire_name(&kind),
-        priority: wire_name(&draft.priority),
-        subject,
-        body,
-        thread_id: thread,
-        reply_to: optional_text(draft.reply_to),
-        outcome: outcome.as_ref().map(wire_name),
-        settles_task_id: None,
-        from_session_id: Some(from.session.to_owned()),
-        delivery: wire_name(&MessageDelivery::Inbox),
-        read_at: None,
-        created_at: now_ms(),
-    };
+    let thread = thread_of(store, from.task, &recipient, draft, &id)?;
+    let mut row = new_row(
+        from, &recipient, kind, draft, subject, body, id, thread, outcome,
+    );
     // A report matching an outcome the task's own run already latched was told in the room by that latch.
     let mut matched = false;
     if let Some(outcome) = outcome {
-        let settles = settled_task(store, from.task, &recipient, draft.task)?;
+        let settles = settled_task(store, from.task, &recipient, draft.task.clone())?;
         row.settles_task_id = Some(settles.id.clone());
         match store
             .insert_worker_done(&row, &settles.id, from.session, task_outcome(outcome))
@@ -308,19 +331,148 @@ pub(super) fn deliver(
     } else {
         store.insert_team_message(&row).map_err(store_error)?;
     }
-    touched
-        .tasks
-        .extend([from.task.id.clone(), recipient.id.clone()]);
+    record_touched(touched, from, &recipient, upward);
+    maybe_wake(
+        store,
+        from,
+        &recipient,
+        &mut row,
+        kind,
+        draft.priority,
+        outcome,
+        upward,
+        matched,
+        wake,
+    )?;
+    Ok(TeamMessageSent {
+        message: view(store, &row)?,
+        duplicate: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_many(
+    store: &Store,
+    from: &SenderRun<'_>,
+    draft: &Draft,
+    kind: MessageType,
+    subject: &str,
+    body: &str,
+    recipients: Vec<(TaskRow, bool)>,
+    wake: &dyn Fn(&TaskRow, &str, &str) -> bool,
+    touched: &mut Touched,
+) -> Result<TeamMessageSent, ErrorBody> {
+    // Validate every thread/reply_to before inserting any row so a partial group failure stores nothing.
+    let mut planned = Vec::with_capacity(recipients.len());
+    for (recipient, upward) in recipients {
+        let id = new_id();
+        let thread = thread_of(store, from.task, &recipient, draft, &id)?;
+        planned.push((id, thread, recipient, upward));
+    }
+    let mut first = None;
+    for (id, thread, recipient, upward) in planned {
+        let mut row = new_row(
+            from,
+            &recipient,
+            kind,
+            draft,
+            subject.to_owned(),
+            body.to_owned(),
+            id,
+            thread,
+            None,
+        );
+        store.insert_team_message(&row).map_err(store_error)?;
+        record_touched(touched, from, &recipient, upward);
+        maybe_wake(
+            store,
+            from,
+            &recipient,
+            &mut row,
+            kind,
+            draft.priority,
+            None,
+            upward,
+            false,
+            wake,
+        )?;
+        let sent = view(store, &row)?;
+        if first.is_none() {
+            first = Some(sent);
+        }
+    }
+    Ok(TeamMessageSent {
+        message: first.expect("non-empty recipient list produces at least one message"),
+        duplicate: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn new_row(
+    from: &SenderRun<'_>,
+    recipient: &TaskRow,
+    kind: MessageType,
+    draft: &Draft,
+    subject: String,
+    body: String,
+    id: String,
+    thread: String,
+    outcome: Option<WorkerOutcome>,
+) -> TeamMessageRow {
+    TeamMessageRow {
+        id,
+        from_task_id: from.task.id.clone(),
+        to_task_id: recipient.id.clone(),
+        from_bot_id: Some(from.bot.id.clone()),
+        to_bot_id: recipient.bot_id.clone(),
+        kind: wire_name(&kind),
+        priority: wire_name(&draft.priority),
+        subject,
+        body,
+        thread_id: thread,
+        reply_to: optional_text(draft.reply_to.clone()),
+        outcome: outcome.as_ref().map(wire_name),
+        settles_task_id: None,
+        from_session_id: Some(from.session.to_owned()),
+        delivery: wire_name(&MessageDelivery::Inbox),
+        read_at: None,
+        created_at: now_ms(),
+    }
+}
+
+fn record_touched(touched: &mut Touched, from: &SenderRun<'_>, recipient: &TaskRow, upward: bool) {
+    for task_id in [&from.task.id, &recipient.id] {
+        if !touched.tasks.contains(task_id) {
+            touched.tasks.push(task_id.clone());
+        }
+    }
     // The room re-reads its task cards' delegation trees, which show each child's report.
     let parent_team = if upward {
         &recipient.team_id
     } else {
         &from.task.team_id
     };
-    touched.rooms.push(parent_team.clone());
-    if upward && wakes(kind, draft.priority) {
-        let text = prompt_text(store, &row)?;
-        if wake(&recipient, &text, &row.id) {
+    if !touched.rooms.contains(parent_team) {
+        touched.rooms.push(parent_team.clone());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_wake(
+    store: &Store,
+    from: &SenderRun<'_>,
+    recipient: &TaskRow,
+    row: &mut TeamMessageRow,
+    kind: MessageType,
+    priority: MessagePriority,
+    outcome: Option<WorkerOutcome>,
+    upward: bool,
+    matched: bool,
+    wake: &dyn Fn(&TaskRow, &str, &str) -> bool,
+) -> Result<(), ErrorBody> {
+    if upward && wakes(kind, priority) {
+        let text = prompt_text(store, row)?;
+        if wake(recipient, &text, &row.id) {
             row.delivery = wire_name(&MessageDelivery::Run);
             store
                 .set_team_message_delivery(&row.id, &row.delivery)
@@ -328,13 +480,10 @@ pub(super) fn deliver(
         }
         let delivered = row.delivery == wire_name(&MessageDelivery::Run);
         if !matched {
-            tell_room(store, from, &recipient, &row, outcome, delivered)?;
+            tell_room(store, from, recipient, row, outcome, delivered)?;
         }
     }
-    Ok(TeamMessageSent {
-        message: view(store, &row)?,
-        duplicate: false,
-    })
+    Ok(())
 }
 
 /// A child wakes its parent with a `worker_done`, or with a high or urgent message.
@@ -498,7 +647,11 @@ fn thread_of(
 
 /// The task a message goes to, and whether it goes up to the sender's parent. Only the sender's parent and the children
 /// its task delegated are reachable.
-fn recipient(store: &Store, sender: &TaskRow, to: &str) -> Result<(TaskRow, bool), ErrorBody> {
+pub(super) fn recipient(
+    store: &Store,
+    sender: &TaskRow,
+    to: &str,
+) -> Result<(TaskRow, bool), ErrorBody> {
     let to = non_blank(to, "the recipient")?;
     let parent = store
         .task_delegation_parent(&sender.id)
@@ -744,7 +897,7 @@ impl UnknownValue for MessageDelivery {
     }
 }
 
-fn no_edge(message: &str) -> ErrorBody {
+pub(super) fn no_edge(message: &str) -> ErrorBody {
     ErrorBody::new(codes::TEAM_MESSAGE_NO_EDGE, message)
 }
 
