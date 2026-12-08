@@ -17,6 +17,7 @@ use massorca_protocol::methods::extensions::{
 };
 use massorca_protocol::methods::git::log::GitLog;
 use massorca_protocol::methods::git::status::GitStatus;
+use massorca_protocol::methods::hosted_review::HostedReviewForBranch;
 use massorca_protocol::methods::projects::Project;
 use massorca_protocol::methods::secrets::{SecretEntry, SecretRequest, SecretStatus};
 use massorca_protocol::methods::service::GitStatus as ServiceGitStatus;
@@ -143,6 +144,15 @@ pub enum StoreUpdate {
     ProgramReinstallOffered(bool),
     /// Whether the service offers automatic quota-headroom routing on delegation (`auto-route/1`, decision 0247).
     AutoRouteOffered(bool),
+    /// Whether the service offers `hosted-review/1` (`hosted_review.for_branch`, `create`, `creation_eligibility`).
+    HostedReviewOffered(bool),
+    /// Whether the service offers `hosted-review-refresh/1` (`enqueue_refresh`, `refresh_now`, `hosted_review.changed`).
+    HostedReviewRefreshOffered(bool),
+    /// The latest branch review lookup or refusal for `workspace` (decisions 0186, 0189, 0200).
+    HostedReview {
+        workspace: String,
+        result: Result<HostedReviewForBranch, Refusal>,
+    },
     /// Each agent kind's chat support as `agent.kinds` lists it, by kind id, after a connect. Replaces what was held.
     AgentKindChatResync(BTreeMap<String, KindChat>),
     /// What the git watch and the git calls learned about one workspace.
@@ -335,6 +345,8 @@ pub struct StoreState {
     pub agents: Vec<AgentSession>,
     /// Every agent kind the service declares, built-ins first, as it lists them (`agent.kinds`).
     pub agent_kinds: Vec<AgentKind>,
+    /// True once `agent.kinds` answered on this connection, so preflight can tell "none detected" from "not read yet".
+    pub agent_kinds_answered: bool,
     /// The kinds as `agent.kinds` declares them, before the listed models are added to their choices.
     pub declared_agent_kinds: Vec<AgentKind>,
     /// Each kind's model listing by kind id, as the last `agent.models` read answered it (decision 0166).
@@ -453,6 +465,12 @@ pub struct StoreState {
     pub program_reinstall: bool,
     /// Whether the service offers `auto-route/1` on `agent.delegate`; without it automatic routing stays hidden.
     pub auto_route_offered: bool,
+    /// Whether the service offers `hosted-review/1`.
+    pub hosted_review_offered: bool,
+    /// Whether the service offers `hosted-review-refresh/1` (decision 0200).
+    pub hosted_review_refresh: bool,
+    /// The latest hosted-review lookup per workspace id, once answered.
+    pub hosted_reviews: BTreeMap<String, Result<HostedReviewForBranch, Refusal>>,
     /// Each agent kind's chat support by kind id (decision 0101, D10); a kind absent from it cannot chat.
     pub agent_kind_chat: BTreeMap<String, KindChat>,
     /// The transcript of each followed chat session, by session id (decision 0101).
@@ -477,6 +495,7 @@ impl Default for StoreState {
             terminals: Vec::new(),
             agents: Vec::new(),
             agent_kinds: Vec::new(),
+            agent_kinds_answered: false,
             declared_agent_kinds: Vec::new(),
             agent_model_listings: BTreeMap::new(),
             agent_model_reading: BTreeSet::new(),
@@ -534,6 +553,9 @@ impl Default for StoreState {
             program_update: false,
             program_reinstall: false,
             auto_route_offered: false,
+            hosted_review_offered: false,
+            hosted_review_refresh: false,
+            hosted_reviews: BTreeMap::new(),
             agent_kind_chat: BTreeMap::new(),
             chat: BTreeMap::new(),
             chat_refused: BTreeMap::new(),
@@ -567,6 +589,7 @@ impl StoreState {
                     self.extensions = None;
                     self.extension_settings = false;
                     self.package_settings.clear();
+                    self.agent_kinds_answered = false;
                 }
                 self.connection = state;
             }
@@ -579,6 +602,8 @@ impl StoreState {
                 self.projects.sort_by(project_order);
                 self.workspaces.sort_by(workspace_order);
                 self.git
+                    .retain(|id, _| self.workspaces.iter().any(|w| &w.id == id));
+                self.hosted_reviews
                     .retain(|id, _| self.workspaces.iter().any(|w| &w.id == id));
                 self.awaiting_session
                     .retain(|id, _| self.workspaces.iter().any(|w| &w.id == id));
@@ -606,6 +631,7 @@ impl StoreState {
             StoreUpdate::WorkspaceGone(id) => {
                 self.workspaces.retain(|w| w.id != id);
                 self.git.remove(&id);
+                self.hosted_reviews.remove(&id);
                 self.awaiting_session.remove(&id);
             }
             StoreUpdate::TerminalsResync(mut terminals) => {
@@ -643,6 +669,7 @@ impl StoreState {
             StoreUpdate::AgentKindsResync(kinds) => {
                 self.declared_agent_kinds = kinds;
                 self.agent_kinds = self.listed_kinds();
+                self.agent_kinds_answered = true;
             }
             StoreUpdate::AgentModelsRead { kind, listing } => {
                 self.agent_model_reading.remove(&kind);
@@ -700,6 +727,15 @@ impl StoreState {
             StoreUpdate::ProgramUpdateOffered(offered) => self.program_update = offered,
             StoreUpdate::ProgramReinstallOffered(offered) => self.program_reinstall = offered,
             StoreUpdate::AutoRouteOffered(offered) => self.auto_route_offered = offered,
+            StoreUpdate::HostedReviewOffered(offered) => self.hosted_review_offered = offered,
+            StoreUpdate::HostedReviewRefreshOffered(offered) => {
+                self.hosted_review_refresh = offered;
+            }
+            StoreUpdate::HostedReview { workspace, result } => {
+                if self.workspace(&workspace).is_some() {
+                    self.hosted_reviews.insert(workspace, result);
+                }
+            }
             StoreUpdate::AgentKindChatResync(chats) => self.agent_kind_chat = chats,
             StoreUpdate::Chat { session, event } => {
                 self.chat_refused.remove(&session);
@@ -953,6 +989,11 @@ impl StoreState {
     /// The git state of workspace `id`, once the store has heard of it.
     pub fn git(&self, id: &str) -> Option<&WorkspaceGit> {
         self.git.get(id)
+    }
+
+    /// The hosted review answer of workspace `id`, once answered.
+    pub fn hosted_review(&self, id: &str) -> Option<&Result<HostedReviewForBranch, Refusal>> {
+        self.hosted_reviews.get(id)
     }
 
     pub fn workspace(&self, id: &str) -> Option<&Workspace> {

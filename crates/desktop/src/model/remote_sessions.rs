@@ -154,6 +154,7 @@ fn push_tree_row(
         pinned: false,
         local: false,
         host: Some(host.to_owned()),
+        review: None,
     });
     for child in &row.children {
         push_tree_row(rows, host, child, depth + 1, active, dimmed);

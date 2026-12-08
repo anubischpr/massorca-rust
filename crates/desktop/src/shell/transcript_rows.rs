@@ -1,15 +1,21 @@
 //! The rows a chat session's transcript draws, mapped from the items the desktop holds (decision 0101, D3-D6).
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::SharedString;
 use massorca_protocol::methods::chat as wire;
 use massorca_ui::components::diff_view::{DiffModel, FileStatus};
 use massorca_ui::components::plan_view::{Plan, PlanStep, StepStatus};
+use massorca_ui::components::session_summary_card::{ResultItem, SessionSummary};
 use massorca_ui::components::transcript::{
-    ApprovalRow, ApprovalState, NoticeLevel, StepRow, StepState, TranscriptRow, TurnState,
+    ApprovalRow, ApprovalState, ChecklistEntryRow, ChecklistRow, NoticeLevel, QuestionOptionRow,
+    QuestionRow, QuestionRowState, StepRow, StepState, TranscriptRow, TurnState,
 };
 
+use crate::model::chat_cards::{
+    ExtractedResult, SharedChecklistState, extract_session_results, latest_checklist_in_items,
+};
 use crate::model::chat_transcript::ChatTranscript;
 use crate::model::source_control_diff::parse_patch;
 use crate::model::transcript_secret_cards::SecretCard;
@@ -17,28 +23,116 @@ use crate::model::transcript_secret_cards::SecretCard;
 /// The rows of a transcript in timeline order, with the session's secret cards placed by their time: each comes before
 /// the first item made after it. The session's newest turn is added last when the page does not hold it and it still
 /// runs, so a long turn keeps its footer.
+#[cfg(test)]
 pub(super) fn transcript_rows(
     transcript: &ChatTranscript,
     secrets: &[SecretCard],
 ) -> Vec<TranscriptRow> {
+    transcript_rows_with_cards(transcript, secrets, None, None)
+}
+
+/// Maps a transcript into [`TranscriptRow`]s while merging host-side shared checklist edits,
+/// locally answered questions, and live Results items.
+pub(super) fn transcript_rows_with_cards(
+    transcript: &ChatTranscript,
+    secrets: &[SecretCard],
+    checklist: Option<&SharedChecklistState>,
+    answered_questions: Option<&HashMap<String, String>>,
+) -> Vec<TranscriptRow> {
     let mut cards = secrets.iter().peekable();
+    let checklist_anchor = latest_checklist_in_items(transcript.items());
     let mut rows: Vec<TranscriptRow> = Vec::new();
     for item in transcript.items() {
         while let Some(card) = cards.next_if(|card| card.at_ms < item.at_ms) {
             rows.push(card.row.clone());
         }
-        rows.extend(item_row(item));
+        rows.extend(item_row(item, answered_questions));
+        if let Some((anchor_id, parsed)) = checklist_anchor.as_ref()
+            && item.id == *anchor_id
+        {
+            let fallback;
+            let state = match checklist {
+                Some(host_state) => host_state,
+                None => {
+                    let mut tmp = SharedChecklistState::default();
+                    tmp.sync_from_source(anchor_id, parsed);
+                    fallback = tmp;
+                    &fallback
+                }
+            };
+            rows.push(checklist_row(anchor_id, state));
+        }
     }
     rows.extend(cards.map(|card| card.row.clone()));
     if let Some(turn) = transcript.latest_turn()
         && !transcript.items().iter().any(|item| item.id == turn.id)
     {
-        rows.extend(item_row(turn));
+        rows.extend(item_row(turn, answered_questions));
     }
+
+    let results = extract_session_results(transcript.items());
+    if !results.is_empty() {
+        let summary_row = results_row(results);
+        if matches!(rows.last(), Some(TranscriptRow::Turn { .. })) {
+            rows.insert(rows.len() - 1, summary_row);
+        } else {
+            rows.push(summary_row);
+        }
+    }
+
     rows
 }
 
-fn item_row(item: &wire::ChatItem) -> Option<TranscriptRow> {
+fn checklist_row(anchor_id: &str, state: &SharedChecklistState) -> TranscriptRow {
+    TranscriptRow::Checklist {
+        id: format!("{anchor_id}-checklist").into(),
+        checklist: ChecklistRow {
+            title: state.title.clone().map(SharedString::from),
+            entries: state
+                .entries
+                .iter()
+                .map(|entry| ChecklistEntryRow {
+                    id: entry.id.clone().into(),
+                    text: entry.text.clone().into(),
+                    done: entry.done,
+                    note: entry.note.clone().map(SharedString::from),
+                    updated_by: entry.updated_by.clone().map(SharedString::from),
+                    updated_at: entry.updated_at.clone().map(SharedString::from),
+                })
+                .collect(),
+            unseen_updates: state.unseen_update_count(),
+        },
+    }
+}
+
+fn results_row(results: Vec<ExtractedResult>) -> TranscriptRow {
+    let items = results
+        .into_iter()
+        .map(|entry| match entry {
+            ExtractedResult::Url { url, remote } => ResultItem::Url {
+                url: url.into(),
+                remote,
+            },
+            ExtractedResult::File { path } => ResultItem::File { path: path.into() },
+            ExtractedResult::Artifact { name, kind } => ResultItem::Artifact {
+                name: name.into(),
+                kind: kind.into(),
+            },
+        })
+        .collect();
+    TranscriptRow::Results {
+        id: "session-results".into(),
+        summary: Rc::new(SessionSummary {
+            results: items,
+            ..SessionSummary::default()
+        }),
+    }
+}
+
+fn item_row(
+    item: &wire::ChatItem,
+    answered_questions: Option<&HashMap<String, String>>,
+) -> Option<TranscriptRow> {
     let id = SharedString::from(item.id.clone());
     Some(match &item.body {
         wire::ChatItemBody::UserMessage { text } => TranscriptRow::UserMessage {
@@ -118,6 +212,43 @@ fn item_row(item: &wire::ChatItem) -> Option<TranscriptRow> {
                 suggestions: suggestion_lines(&approval.suggestions),
             },
         },
+        wire::ChatItemBody::QuestionCard(question) => {
+            let local_summary = answered_questions.and_then(|map| map.get(&question.request_id));
+            let state = match question.state {
+                wire::QuestionState::Pending if local_summary.is_some() => {
+                    QuestionRowState::Answered
+                }
+                wire::QuestionState::Pending => QuestionRowState::Pending,
+                wire::QuestionState::Answered => QuestionRowState::Answered,
+                wire::QuestionState::Cancelled | wire::QuestionState::Unknown => {
+                    QuestionRowState::Cancelled
+                }
+            };
+            let answer_summary = question
+                .answer_summary
+                .as_ref()
+                .map(|summary| SharedString::from(summary.clone()))
+                .or_else(|| local_summary.cloned().map(SharedString::from));
+            TranscriptRow::Question {
+                id,
+                question: QuestionRow {
+                    request_id: question.request_id.clone().into(),
+                    question: question.question.clone().into(),
+                    options: question
+                        .options
+                        .iter()
+                        .map(|opt| QuestionOptionRow {
+                            label: opt.label.clone().into(),
+                            description: opt.description.clone().map(SharedString::from),
+                        })
+                        .collect(),
+                    multi_select: question.multi_select,
+                    allow_free_text: question.allow_free_text,
+                    state,
+                    answer_summary,
+                },
+            }
+        }
         wire::ChatItemBody::Notice { level, text } => TranscriptRow::Notice {
             id,
             level: notice_level(*level),
@@ -129,7 +260,9 @@ fn item_row(item: &wire::ChatItem) -> Option<TranscriptRow> {
                 turn_state(turn.state).or(usage.is_some().then_some(TurnState::Completed))?;
             TranscriptRow::Turn { id, state, usage }
         }
-        wire::ChatItemBody::Unknown => return None,
+        wire::ChatItemBody::Checklist { .. }
+        | wire::ChatItemBody::Results { .. }
+        | wire::ChatItemBody::Unknown => return None,
     })
 }
 
@@ -801,5 +934,113 @@ mod tests {
                 "Edit in this project's local settings",
             ]
         );
+    }
+
+    #[test]
+    fn renders_results_card_before_trailing_turn_when_urls_or_diffs_exist() {
+        let transcript = transcript(
+            vec![
+                item(
+                    "d-1",
+                    1,
+                    wire::ChatItemBody::Diff {
+                        path: "src/app.rs".to_owned(),
+                        status: wire::DiffStatus::Modified,
+                        old_path: None,
+                        patch: String::new(),
+                        truncated: false,
+                    },
+                ),
+                item(
+                    "m-1",
+                    2,
+                    wire::ChatItemBody::AssistantMessage {
+                        text: "Preview at https://preview.example.test/app".to_owned(),
+                        state: wire::MessageState::Completed,
+                    },
+                ),
+            ],
+            Some(turn("t-1", 3, wire::TurnState::Running)),
+        );
+
+        let rows = transcript_rows(&transcript, &[]);
+        assert_eq!(ids(&rows), ["d-1", "m-1", "session-results", "t-1"]);
+        let TranscriptRow::Results { summary, .. } = &rows[2] else {
+            panic!("expected results row");
+        };
+        assert_eq!(summary.results.len(), 2);
+    }
+
+    #[test]
+    fn renders_interactive_checklist_and_merges_host_edits() {
+        let transcript = transcript(
+            vec![item(
+                "m-1",
+                1,
+                wire::ChatItemBody::AssistantMessage {
+                    text: "Checklist:\n```orca-checklist\ntitle: Release\n- [ ] Verify lint\n```"
+                        .to_owned(),
+                    state: wire::MessageState::Completed,
+                },
+            )],
+            None,
+        );
+        let parsed = crate::model::chat_cards::parse_orca_checklist(
+            "```orca-checklist\ntitle: Release\n- [ ] Verify lint\n```",
+        )
+        .expect("parses");
+        let mut host_state = crate::model::chat_cards::SharedChecklistState::default();
+        host_state.sync_from_source("m-1", &parsed);
+        host_state.toggle("item-1", true);
+        host_state.set_note("item-1", "Green".to_owned());
+
+        let rows = transcript_rows_with_cards(&transcript, &[], Some(&host_state), None);
+        assert_eq!(ids(&rows), ["m-1", "m-1-checklist"]);
+        let TranscriptRow::Checklist { checklist, .. } = &rows[1] else {
+            panic!("expected checklist row");
+        };
+        assert_eq!(checklist.title.as_deref(), Some("Release"));
+        assert!(checklist.entries[0].done);
+        assert_eq!(checklist.entries[0].note.as_deref(), Some("Green"));
+        assert_eq!(checklist.unseen_updates, 2);
+    }
+
+    #[test]
+    fn renders_question_card_and_reflects_local_answered_summary() {
+        let transcript = transcript(
+            vec![item(
+                "q-item",
+                1,
+                wire::ChatItemBody::QuestionCard(wire::Question {
+                    request_id: "q-1".to_owned(),
+                    question: "Pick target".to_owned(),
+                    options: vec![wire::QuestionOption {
+                        label: "Staging".to_owned(),
+                        description: Some("Preview".to_owned()),
+                    }],
+                    multi_select: false,
+                    allow_free_text: true,
+                    state: wire::QuestionState::Pending,
+                    answer_summary: None,
+                    settled_at_ms: None,
+                }),
+            )],
+            None,
+        );
+
+        let rows = transcript_rows(&transcript, &[]);
+        let TranscriptRow::Question { question, .. } = &rows[0] else {
+            panic!("expected question row");
+        };
+        assert_eq!(question.state, QuestionRowState::Pending);
+
+        let mut answered = HashMap::new();
+        answered.insert("q-1".to_owned(), "Staging".to_owned());
+        let settled_rows = transcript_rows_with_cards(&transcript, &[], None, Some(&answered));
+        let TranscriptRow::Question { question, .. } = &settled_rows[0] else {
+            panic!("expected settled question row");
+        };
+        assert_eq!(question.state, QuestionRowState::Answered);
+        assert_eq!(question.answer_summary.as_deref(), Some("Staging"));
     }
 }

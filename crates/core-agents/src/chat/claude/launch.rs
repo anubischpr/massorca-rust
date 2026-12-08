@@ -1,8 +1,11 @@
 //! How a Claude chat run starts, and the message a prompt becomes.
 
+use std::path::Path;
+
 use serde_json::json;
 
 use super::line_of;
+use super::worktree_grant::append_design_system_grant;
 use crate::chat::adapter::PromptImage;
 
 /// The arguments a chat run of Claude Code starts with, before the kind's own: print mode with stream-json on both
@@ -19,13 +22,18 @@ pub const STREAM_JSON_ARGS: &[&str] = &[
     "stdio",
 ];
 
-/// [`STREAM_JSON_ARGS`], then the arguments the kind's launch plan built.
-pub(super) fn launch_args(planned: Vec<String>) -> Vec<String> {
-    STREAM_JSON_ARGS
+/// [`STREAM_JSON_ARGS`], then the arguments the kind's launch plan built, and any linked-worktree
+/// `design/system` `--add-dir` grant when `cwd` is provided.
+pub(super) fn launch_args(planned: Vec<String>, cwd: Option<&Path>) -> Vec<String> {
+    let mut args: Vec<String> = STREAM_JSON_ARGS
         .iter()
         .map(|&arg| arg.to_owned())
         .chain(planned)
-        .collect()
+        .collect();
+    if let Some(cwd) = cwd {
+        append_design_system_grant(cwd, &mut args);
+    }
+    args
 }
 
 /// The person's `text` as one stream-json user message line.

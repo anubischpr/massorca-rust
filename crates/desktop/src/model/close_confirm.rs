@@ -1,21 +1,23 @@
-//! What closing the main window would leave running (PLAT-10). The service keeps running after the window closes,
-//! so a close asks first only when sessions are running or waiting for the person. Plain functions over the store's
-//! sessions, so tests call them without GPUI (decision 0028).
+//! What closing the main window would put at stake (PLAT-10). The service keeps running after the window closes,
+//! so a close asks first when sessions are running or waiting for the person, or when unsaved files are open.
+//! Plain functions over the store's sessions and unsaved file count, so tests call them without GPUI (decision 0028).
 
 use massorca_protocol::methods::agents::AgentSession;
 
 use super::agent_sessions::session_state;
 use super::shell::AgentState;
 
-/// What a close would leave running in the service.
+/// What a close would leave running or discard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloseRisk {
     /// Sessions running or waiting for the person, children included.
     pub running_sessions: usize,
+    /// Open files with unsaved changes in the desktop window.
+    pub unsaved_files: usize,
 }
 
-/// What closing now would put at stake, or None when no session is running or waiting and the window closes at once.
-pub fn close_check(sessions: &[AgentSession]) -> Option<CloseRisk> {
+/// What closing now would put at stake, or `None` when no session is running or waiting and no file has unsaved changes.
+pub fn close_check(sessions: &[AgentSession], unsaved_files: usize) -> Option<CloseRisk> {
     let running_sessions = sessions
         .iter()
         .filter(|session| {
@@ -25,7 +27,10 @@ pub fn close_check(sessions: &[AgentSession]) -> Option<CloseRisk> {
             )
         })
         .count();
-    (running_sessions > 0).then_some(CloseRisk { running_sessions })
+    (running_sessions > 0 || unsaved_files > 0).then_some(CloseRisk {
+        running_sessions,
+        unsaved_files,
+    })
 }
 
 #[cfg(test)]
@@ -49,7 +54,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_at_stake_when_no_session_is_running_or_waiting() {
+    fn nothing_is_at_stake_when_no_session_is_running_and_no_file_is_unsaved() {
         let mut exited_while_working = reporting("x", ActivityState::Working, None);
         exited_while_working.execution.state = TerminalState::Exited;
         let mut unreachable = agent("u", "w1", 10);
@@ -61,8 +66,8 @@ mod tests {
             exited_while_working,
             unreachable,
         ];
-        assert_eq!(close_check(&sessions), None);
-        assert_eq!(close_check(&[]), None);
+        assert_eq!(close_check(&sessions, 0), None);
+        assert_eq!(close_check(&[], 0), None);
     }
 
     #[test]
@@ -76,9 +81,29 @@ mod tests {
             reporting("idle", ActivityState::Idle, None),
         ];
         assert_eq!(
-            close_check(&sessions),
+            close_check(&sessions, 0),
             Some(CloseRisk {
-                running_sessions: 3
+                running_sessions: 3,
+                unsaved_files: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn unsaved_files_alone_and_with_sessions_put_close_at_risk() {
+        assert_eq!(
+            close_check(&[], 2),
+            Some(CloseRisk {
+                running_sessions: 0,
+                unsaved_files: 2,
+            })
+        );
+        let sessions = [reporting("a", ActivityState::Working, None)];
+        assert_eq!(
+            close_check(&sessions, 1),
+            Some(CloseRisk {
+                running_sessions: 1,
+                unsaved_files: 1,
             })
         );
     }

@@ -25,7 +25,9 @@ pub use crate::queries::TerminalTheme;
 use crate::queries::{Query, QueryScanner, ThemeCell, capability_reply, colour_reply};
 use crate::ring::{ByteRing, RING_CAPACITY};
 use crate::screen::{FrozenScreen, SCROLLBACK_ROWS, Screen};
-use crate::shell::{EnvSnapshot, TerminalEnv, build_environment, default_shell, resolve_program};
+use crate::shell::{
+    EnvSnapshot, TerminalEnv, build_environment, default_shell, resolve_shell_program,
+};
 use crate::terminal_path::{PathSource, start_environment};
 use massorca_host_stats::{MemorySample, ProcessTable};
 
@@ -433,7 +435,7 @@ impl TerminalManager {
         env: &EnvSnapshot,
     ) -> Result<(PathBuf, Vec<String>)> {
         match shell {
-            Some(choice) => resolve_program(&choice.program, env)
+            Some(choice) => resolve_shell_program(&choice.program, env)
                 .map(|program| (program, choice.args.clone()))
                 .ok_or_else(|| TerminalError::ShellNotFound(choice.program.clone())),
             None => default_shell(env)

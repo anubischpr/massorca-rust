@@ -1435,3 +1435,54 @@ fn the_accent_row_writes_presets_custom_hex_and_reset(cx: &mut TestAppContext) {
         "reset button disappears once back at default lavender"
     );
 }
+
+#[gpui::test]
+fn input_section_shows_active_v1_keyboard_shortcuts_table(cx: &mut TestAppContext) {
+    let (_rig, cx) = settings_rig(cx);
+    click(cx, "settings-nav-Input");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("settings-keyboard-shortcuts").is_some(),
+        "live shortcuts table renders in Input settings"
+    );
+    assert!(
+        cx.debug_bounds("settings-keyboard-shortcut-0").is_some(),
+        "active v1 shortcuts render rows"
+    );
+}
+
+#[gpui::test]
+fn vault_scope_card_renders_custom_project_mark(cx: &mut TestAppContext) {
+    let (rig, cx) = settings_rig(cx);
+    let mut custom = project("p1", "alpha");
+    custom.icon = Some(massorca_protocol::methods::projects::ProjectIcon::Emoji {
+        emoji: "🚀".to_owned(),
+    });
+    rig._updates
+        .send(StoreUpdate::Resync {
+            projects: vec![custom],
+            workspaces: vec![workspace("w1", "p1", "fix-login", 1)],
+        })
+        .expect("the store listens");
+    rig._updates
+        .send(StoreUpdate::Secrets(SecretsUpdate::Status(Ok(
+            SecretStatus {
+                ..crate::service::fixtures::base_secret_status()
+            },
+        ))))
+        .expect("the store listens");
+    rig._updates
+        .send(StoreUpdate::Secrets(SecretsUpdate::List(Ok(vec![
+            owned_secret("project:p1", "OPENAI_API_KEY"),
+        ]))))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    click(cx, "settings-nav-Vault");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("settings-vault-project-mark-project:p1")
+            .is_some(),
+        "vault scope card renders the project mark"
+    );
+}

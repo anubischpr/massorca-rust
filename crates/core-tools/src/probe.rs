@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use massorca_core_terminal::shell::{EnvSnapshot, resolve_program};
+use massorca_core_terminal::shell::{EnvSnapshot, resolve_program, resolve_shell_program};
 use massorca_protocol::methods::service::{ToolInfo, ToolKind, ToolState};
 
 /// Output past this many bytes is discarded: a version line is short.
@@ -29,7 +29,11 @@ pub struct ToolSpec {
 /// did not answer in time, failed, or printed no version. A shell is never started, because a shell may load the
 /// user's profile.
 pub fn probe_tool(spec: &ToolSpec, env: &EnvSnapshot, timeout: Duration) -> ToolInfo {
-    let Some(path) = resolve_program(spec.program, env) else {
+    let resolved = match spec.kind {
+        ToolKind::Shell => resolve_shell_program(spec.program, env),
+        _ => resolve_program(spec.program, env),
+    };
+    let Some(path) = resolved else {
         return tool_info(spec, ToolState::Missing, None, None);
     };
     let path_text = Some(path.to_string_lossy().into_owned());

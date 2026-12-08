@@ -1,6 +1,8 @@
 //! The shell's state without GPUI: the page the user is on, the regions they opened, the
 //! command palette and the snapshot the views draw. Actions change it through plain methods.
 
+use std::collections::BTreeSet;
+
 use super::canvas::Canvas;
 use super::hosts::HostState;
 use super::marketplace::MarketplaceSnapshot;
@@ -76,6 +78,8 @@ pub struct ShellModel {
     pending_session: Option<String>,
     /// The preflight notice the person dismissed on this connection; a lost link or a different problem clears it.
     preflight_dismissed: Option<PreflightNotice>,
+    /// Open files with unsaved changes in this window (PLAT-10).
+    unsaved_files: BTreeSet<String>,
 }
 
 impl ShellModel {
@@ -108,6 +112,7 @@ impl ShellModel {
             terminal_selection: TerminalSelection::default(),
             pending_session: None,
             preflight_dismissed: None,
+            unsaved_files: BTreeSet::new(),
         }
     }
 
@@ -463,6 +468,34 @@ impl ShellModel {
     /// Hides the preflight notice for this connection.
     pub fn dismiss_preflight(&mut self) {
         self.preflight_dismissed = self.snapshot.preflight.clone();
+    }
+
+    /// Open files currently marked with unsaved changes (PLAT-10).
+    pub fn unsaved_files(&self) -> &BTreeSet<String> {
+        &self.unsaved_files
+    }
+
+    /// Number of open files with unsaved changes in this window (PLAT-10).
+    pub fn unsaved_files_count(&self) -> usize {
+        self.unsaved_files.len()
+    }
+
+    /// Marks `path` as having unsaved changes in this window.
+    pub fn mark_file_unsaved(&mut self, path: impl Into<String>) {
+        let path = path.into();
+        if !path.is_empty() {
+            self.unsaved_files.insert(path);
+        }
+    }
+
+    /// Clears the unsaved marker for `path` once saved or closed cleanly.
+    pub fn mark_file_saved(&mut self, path: &str) {
+        self.unsaved_files.remove(path);
+    }
+
+    /// Clears all tracked unsaved file markers.
+    pub fn clear_unsaved_files(&mut self) {
+        self.unsaved_files.clear();
     }
 
     /// A click on a workspace opens its start page, leaving any full page first (D-WS-01).
