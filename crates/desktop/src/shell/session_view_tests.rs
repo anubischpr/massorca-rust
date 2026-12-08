@@ -1295,3 +1295,58 @@ fn a_parent_waits_on_a_child_that_writes_in_its_worktree_and_can_open_it(cx: &mu
         .read_with(cx, |shell, _| shell.model.snapshot().active_session.clone());
     assert_eq!(open.as_deref(), Some("c"), "Open child opens the child");
 }
+
+#[gpui::test]
+fn live_chat_mode_switch_updates_composer_chip_immediately_without_pending_resume(
+    cx: &mut TestAppContext,
+) {
+    use massorca_protocol::methods::agents::ModeApplied;
+
+    let mut session = chat_s1(false);
+    session.mode_source = Some(ModeSource::VendorDefault);
+    let (mut rig, cx) = session_rig(cx, vec![kind_with_modes()], vec![session.clone()]);
+
+    let composer = rig
+        .shell
+        .read_with(cx, |shell, _| shell.session_composers["s1"].entity.clone());
+    assert_eq!(
+        composer.read_with(cx, |c, _| c.access_index()),
+        0,
+        "starts on The CLI's default (Plan)"
+    );
+
+    // Pick Bypass permissions (index 2: [The CLI's default (Plan), Plan, Bypass permissions]).
+    composer.update(cx, |_, cx| cx.emit(ComposerEvent::AccessChanged(2)));
+    cx.run_until_parked();
+    let (params, reply) =
+        set_mode_call(&mut rig.script).expect("the switch is sent to the service");
+    assert_eq!(params.session, "s1");
+    assert_eq!(params.permission_mode, "bypassPermissions");
+
+    session.permission_mode = Some("bypassPermissions".into());
+    session.mode_source = Some(ModeSource::Chosen);
+    session.mode_confirmed = false;
+    session.pending_permission_mode = None;
+    reply
+        .send(Ok(AgentModeSet {
+            applied: ModeApplied::Live,
+            session,
+        }))
+        .expect("the shell waits for the answer");
+    cx.run_until_parked();
+    draw(cx);
+
+    // Chip updates immediately from finish_set_mode without needing a separate AgentChanged message or resume.
+    // Once permission_mode is Some("bypassPermissions"), choices are ["Plan", "Bypass permissions"], so index is 1.
+    let (modes, selected) = composer.read_with(cx, |c, _| {
+        (
+            c.access_modes()
+                .iter()
+                .map(|m| m.name.to_string())
+                .collect::<Vec<_>>(),
+            c.access_index(),
+        )
+    });
+    assert_eq!(modes, vec!["Plan", "Bypass permissions"]);
+    assert_eq!(selected, 1);
+}

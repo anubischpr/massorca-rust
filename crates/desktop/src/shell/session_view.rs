@@ -58,7 +58,7 @@ use crate::model::session_ended::{
 };
 use crate::model::shell::AgentState;
 use crate::model::start_page::{VOICE_LATER, start_again_params};
-use crate::service::{Refusal, ServiceHandle};
+use crate::service::{Refusal, ServiceHandle, StoreUpdate};
 
 /// What the composer of a session waits for. A session has at most one call in flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1306,11 +1306,18 @@ impl Shell {
         answer: Result<AgentModeSet, Refusal>,
         cx: &mut Context<Self>,
     ) {
-        if let Err(refusal) = answer {
-            self.session_notices.insert(
-                session.to_owned(),
-                format!("Could not change the mode: {}", refusal.sentence()),
-            );
+        match answer {
+            Ok(set) => {
+                self.store.update(cx, |store, cx| {
+                    store.apply(vec![StoreUpdate::AgentChanged(Box::new(set.session))], cx);
+                });
+            }
+            Err(refusal) => {
+                self.session_notices.insert(
+                    session.to_owned(),
+                    format!("Could not change the mode: {}", refusal.sentence()),
+                );
+            }
         }
         cx.notify();
     }
