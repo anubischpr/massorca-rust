@@ -34,6 +34,7 @@ mod project_icon;
 mod project_mark;
 mod project_remove;
 mod project_sidebar;
+mod prototypes;
 mod rail;
 mod remote_session_view;
 mod remote_terminal;
@@ -162,6 +163,8 @@ mod preflight_banner_tests;
 mod project_base_tests;
 #[cfg(test)]
 mod project_remove_tests;
+#[cfg(test)]
+mod prototypes_tests;
 #[cfg(test)]
 mod rail_tests;
 #[cfg(test)]
@@ -384,6 +387,8 @@ pub struct Shell {
     history_import: Option<history_import::HistoryImportDialog>,
     /// The dedicated Past Sessions browser full page (`Page::History`, HIST-01).
     history_browser: history_browser::HistoryBrowserState,
+    /// The Prototypes list and direction-set full page (`Page::Prototypes`, PROTO-04).
+    prototypes: prototypes::PrototypesPageState,
     /// The Services section's reads of the picked host (SKL-35).
     marketplace_services: crate::model::marketplace::HostedServicesView,
     /// The connect dialog of a hosted service, if open.
@@ -596,6 +601,7 @@ impl Shell {
                 shell.model.refresh_teams(teams);
             }
             shell.follow_bot_skills(cx);
+            shell.sync_prototypes_from_store(cx);
             if !store.read(cx).is_sample() {
                 let state = store.read(cx).state();
                 shell.marketplace.follow_agent_kinds(&state.agent_kinds);
@@ -852,6 +858,7 @@ impl Shell {
             git_install: None,
             history_import: None,
             history_browser: history_browser::HistoryBrowserState::new(cx),
+            prototypes: prototypes::PrototypesPageState::new(cx),
             marketplace_services: crate::model::marketplace::HostedServicesView::default(),
             marketplace_service_dialog: None,
             marketplace_service_error: None,
@@ -1092,6 +1099,7 @@ impl Render for Shell {
         self.ensure_calendar_loaded(cx);
         self.ensure_tasks_loaded(cx);
         self.ensure_history_browser_loaded(cx);
+        self.ensure_prototypes_loaded(cx);
         self.focus_started_terminal(window, cx);
         self.focus_started_chat(window, cx);
         self.focus_session_rename(window, cx);
@@ -1164,6 +1172,8 @@ impl Render for Shell {
             .then(|| self.tasks_frame(&shell, cx));
         let history_browser = (self.model.canvas() == Canvas::Page(Page::History))
             .then(|| self.history_browser_frame(&shell, cx));
+        let prototypes = (self.model.canvas() == Canvas::Page(Page::Prototypes))
+            .then(|| self.prototypes_frame(&shell, cx));
         let session = self.session_frame(cx);
         let remote_session = self.remote_session_frame(cx);
         let room = self.room_frame(window, cx);
@@ -1444,6 +1454,7 @@ impl Render for Shell {
                     .then(|| self.calendar_frame(&shell)),
                 tasks,
                 history_browser,
+                prototypes,
                 start,
                 home,
                 setup_rows,
