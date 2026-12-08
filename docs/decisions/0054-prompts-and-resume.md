@@ -133,3 +133,11 @@ auto-resume under the same creator grant rule.
 External Claude Code and Codex conversations imported via `history.import` (`history-import/1`, decision 0246) are
 stored as exited `chat` sessions with their `agent_ref` and `imported_from` set, so `agent.resume` resumes them
 through the same chat resume flow and `agent.forget` removes only MassOrca's session and journal.
+
+## Amendment 2026-12-07: terminal-host reattach and `host_lost` fallback (decision 0242)
+
+When running under the standalone per-profile `terminal-host` (`terminal-host/1`), agent PTY runs are hosted inside
+`terminal-host` rather than in-process, so live terminal agent runs reattach across `service restart` and compatible
+`self_update` without marking stale or respawning. If `terminal-host` is lost while the service is down (crash or
+OS reboot), unreachable previously live runs record `host_lost` and fall back to `resume_after_restart` under the
+same `starts_as_admin` vault grant rule.

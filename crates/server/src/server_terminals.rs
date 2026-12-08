@@ -1,19 +1,23 @@
 //! Service terminal backend wiring: connects to or spawns the per-profile `terminal-host`
-//! (`TerminalBackend::HostProxy`) for real service runs, or runs `TerminalBackend::Embedded`
-//! for isolated in-process tests (decision 0240).
+//! (`TerminalBackend::LazyHost`) for real service runs, or runs `TerminalBackend::Embedded`
+//! for isolated in-process tests (decisions 0240, 0241).
 
+use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use massorca_core_terminal::host::{HOST_PROTOCOL_NAME, HostTerminalClient, read_manifest};
+use massorca_core_terminal::host::{
+    HOST_PROTOCOL_NAME, HostTerminalClient, connect_authenticated_any_protocol, read_manifest,
+    send_request,
+};
 use massorca_core_terminal::pty::PtySize;
 use massorca_core_terminal::{
-    BackendAttachment, CreateSpec, ExitWait, QueryAnswers, TerminalBackend, TerminalError,
-    TerminalInfo, TerminalInventoryItem, TerminalManager, TerminalMembers, TerminalSample,
-    TerminalTheme,
+    BackendAttachment, CreateSpec, ExitWait, LazyHostBackend, QueryAnswers, TerminalBackend,
+    TerminalError, TerminalInfo, TerminalInventoryItem, TerminalManager, TerminalMembers,
+    TerminalSample, TerminalState, TerminalTheme,
 };
 use massorca_host_stats::ProcessTable;
 use massorca_profile::Profile;
@@ -21,7 +25,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::error::ServiceError;
 
-/// Environment override (`embedded` or `host`) for how `massorca-server` hosts plain terminals.
+/// Environment override (`embedded` or `host`) for how `massorca-server` hosts terminals.
 pub const TERMINAL_HOST_ENV: &str = "MASSORCA_TERMINAL_HOST";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -30,7 +34,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const ALREADY_RUNNING_EXIT_CODE: i32 = 3;
 
-/// Selects how the service hosts plain terminals (decision 0240).
+/// Selects how the service hosts terminals (decision 0240).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TerminalHostOptions {
     /// Host terminals in-process via `TerminalManager` (isolated tests).
@@ -65,23 +69,15 @@ impl TerminalHostOptions {
     }
 }
 
-/// The service's terminal facade: delegates plain terminals to [`TerminalBackend`] (`HostProxy` in
-/// real service runs, `Embedded` in unit tests) while keeping an optional embedded
-/// [`TerminalManager`] for `core-agents` until `I5-6` migrates agents onto `TerminalBackend`.
+/// The service's terminal facade: wraps a shared [`TerminalBackend`] (`LazyHost` in real service
+/// runs, `Embedded` in unit tests) used by both plain terminals and `core-agents`.
 ///
 /// In `HostProxy` mode, startup reattaches eagerly when a live per-profile `terminal-host` is
 /// already running, and otherwise spawns it lazily on the first terminal `create`.
 #[derive(Debug, Clone)]
 pub struct ServerTerminals {
-    primary: PrimaryBackend,
-    agent_embedded: Option<TerminalManager>,
+    backend: TerminalBackend,
     reattached_inventory: Arc<Vec<TerminalInventoryItem>>,
-}
-
-#[derive(Debug, Clone)]
-enum PrimaryBackend {
-    Embedded(TerminalManager),
-    HostProxy(Arc<LazyHostProxy>),
 }
 
 #[derive(Debug)]
@@ -98,7 +94,7 @@ struct LazyHostProxy {
 #[derive(Debug)]
 struct LazyHostState {
     client: Option<HostTerminalClient>,
-    theme: Option<TerminalTheme>,
+    theme: TerminalTheme,
 }
 
 impl LazyHostProxy {
@@ -110,17 +106,29 @@ impl LazyHostProxy {
             spawn_guard: Mutex::new(()),
             state: Mutex::new(LazyHostState {
                 client,
-                theme: None,
+                theme: TerminalTheme::Dark,
             }),
         }
     }
+}
 
+impl LazyHostBackend for LazyHostProxy {
     fn current_client(&self) -> Option<HostTerminalClient> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.client.as_ref().is_some_and(|c| !c.is_connected()) {
+            state.client = None;
+        }
+        state.client.clone()
+    }
+
+    fn cached_theme(&self) -> TerminalTheme {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .client
-            .clone()
+            .theme
     }
 
     fn set_theme(&self, theme: TerminalTheme) {
@@ -129,11 +137,14 @@ impl LazyHostProxy {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.theme = Some(theme);
+            state.theme = theme;
+            if state.client.as_ref().is_some_and(|c| !c.is_connected()) {
+                state.client = None;
+            }
             state.client.clone()
         };
         if let Some(client) = client {
-            TerminalBackend::HostProxy(client).set_theme(theme);
+            client.queue_theme(theme);
         }
     }
 
@@ -160,9 +171,7 @@ impl LazyHostProxy {
             state.client = Some(client.clone());
             state.theme
         };
-        if let Some(theme) = theme {
-            TerminalBackend::HostProxy(client.clone()).set_theme(theme);
-        }
+        client.queue_theme(theme);
         Ok(client)
     }
 }
@@ -172,18 +181,16 @@ impl ServerTerminals {
     #[must_use]
     pub fn embedded(manager: TerminalManager) -> Self {
         Self {
-            primary: PrimaryBackend::Embedded(manager),
-            agent_embedded: None,
+            backend: TerminalBackend::Embedded(manager),
             reattached_inventory: Arc::new(Vec::new()),
         }
     }
 
-    /// Reattaches immediately if a live `terminal-host` already exists for `profile`, or configures
-    /// lazy spawn via `massorca_process` on the first terminal `create`.
+    /// Reattaches immediately if a live compatible `terminal-host` already exists for `profile`,
+    /// or configures lazy spawn via `massorca_process` on the first terminal `create`.
     pub async fn connect_or_spawn(
         profile: &Profile,
         host_exe: &Path,
-        agent_embedded: TerminalManager,
     ) -> std::result::Result<Self, ServiceError> {
         let (client, inventory) =
             if let Some((client, inventory)) = try_connect_live(profile, None).await {
@@ -194,19 +201,23 @@ impl ServerTerminals {
                 (None, Vec::new())
             };
         Ok(Self {
-            primary: PrimaryBackend::HostProxy(Arc::new(LazyHostProxy::new(
+            backend: TerminalBackend::lazy_host(Arc::new(LazyHostProxy::new(
                 profile.clone(),
                 host_exe.to_path_buf(),
                 client,
             ))),
-            agent_embedded: Some(agent_embedded),
             reattached_inventory: Arc::new(inventory),
         })
     }
 
     #[must_use]
+    pub fn backend(&self) -> &TerminalBackend {
+        &self.backend
+    }
+
+    #[must_use]
     pub fn is_host_proxy(&self) -> bool {
-        matches!(self.primary, PrimaryBackend::HostProxy(_))
+        self.backend.is_host_proxy()
     }
 
     #[must_use]
@@ -214,90 +225,33 @@ impl ServerTerminals {
         &self.reattached_inventory
     }
 
-    fn primary_backend(&self) -> Option<TerminalBackend> {
-        match &self.primary {
-            PrimaryBackend::Embedded(mgr) => Some(TerminalBackend::Embedded(mgr.clone())),
-            PrimaryBackend::HostProxy(lazy) => {
-                lazy.current_client().map(TerminalBackend::HostProxy)
-            }
-        }
-    }
-
     // ---- Sync API (safe from non-async / `spawn_blocking` threads) ----
 
     pub fn create(&self, spec: CreateSpec) -> std::result::Result<TerminalInfo, TerminalError> {
-        let backend = match &self.primary {
-            PrimaryBackend::Embedded(mgr) => TerminalBackend::Embedded(mgr.clone()),
-            PrimaryBackend::HostProxy(lazy) => TerminalBackend::HostProxy(lazy.ensure_connected()?),
-        };
-        backend.create(spec)
+        self.backend.create(spec)
     }
 
     pub fn set_theme(&self, theme: TerminalTheme) {
-        match &self.primary {
-            PrimaryBackend::Embedded(mgr) => mgr.set_theme(theme),
-            PrimaryBackend::HostProxy(lazy) => lazy.set_theme(theme),
-        }
-        if let Some(mgr) = &self.agent_embedded {
-            mgr.set_theme(theme);
-        }
+        self.backend.set_theme(theme);
     }
 
     pub fn list(&self, workspace_id: Option<&str>) -> Vec<TerminalInfo> {
-        let mut items = self
-            .primary_backend()
-            .map_or_else(Vec::new, |backend| backend.list(workspace_id));
-        if let Some(mgr) = &self.agent_embedded {
-            items.extend(mgr.list(workspace_id));
-            items.sort_by(|a, b| {
-                a.created_at_ms
-                    .cmp(&b.created_at_ms)
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-        }
-        items
+        self.backend.list(workspace_id)
     }
 
     pub fn inventory(
         &self,
         workspace_id: Option<&str>,
     ) -> std::result::Result<Vec<TerminalInventoryItem>, TerminalError> {
-        let mut items = match self.primary_backend() {
-            Some(backend) => backend.inventory(workspace_id)?,
-            None => Vec::new(),
-        };
-        if let Some(mgr) = &self.agent_embedded {
-            items.extend(mgr.inventory(workspace_id));
-            items.sort_by(|a, b| {
-                a.info
-                    .created_at_ms
-                    .cmp(&b.info.created_at_ms)
-                    .then_with(|| a.info.id.cmp(&b.info.id))
-            });
-        }
-        Ok(items)
+        self.backend.inventory(workspace_id)
     }
 
     pub fn get(&self, id: &str) -> std::result::Result<TerminalInfo, TerminalError> {
-        if let Some(mgr) = &self.agent_embedded
-            && let Ok(info) = mgr.get(id)
-        {
-            return Ok(info);
-        }
-        self.primary_backend()
-            .ok_or(TerminalError::NotFound)?
-            .get(id)
+        self.backend.get(id)
     }
 
     pub fn input(&self, id: &str, bytes: &[u8]) -> std::result::Result<(), TerminalError> {
-        if let Some(mgr) = &self.agent_embedded
-            && mgr.get(id).is_ok()
-        {
-            return mgr.input(id, bytes);
-        }
-        self.primary_backend()
-            .ok_or(TerminalError::NotFound)?
-            .input(id, bytes)
+        self.backend.input(id, bytes)
     }
 
     pub fn resize(
@@ -305,36 +259,15 @@ impl ServerTerminals {
         id: &str,
         size: PtySize,
     ) -> std::result::Result<TerminalInfo, TerminalError> {
-        if let Some(mgr) = &self.agent_embedded
-            && mgr.get(id).is_ok()
-        {
-            return mgr.resize(id, size);
-        }
-        self.primary_backend()
-            .ok_or(TerminalError::NotFound)?
-            .resize(id, size)
+        self.backend.resize(id, size)
     }
 
     pub fn kill(&self, id: &str, force: bool) -> std::result::Result<TerminalInfo, TerminalError> {
-        if let Some(mgr) = &self.agent_embedded
-            && mgr.get(id).is_ok()
-        {
-            return mgr.kill(id, force);
-        }
-        self.primary_backend()
-            .ok_or(TerminalError::NotFound)?
-            .kill(id, force)
+        self.backend.kill(id, force)
     }
 
     pub fn close(&self, id: &str) -> std::result::Result<TerminalInfo, TerminalError> {
-        if let Some(mgr) = &self.agent_embedded
-            && mgr.get(id).is_ok()
-        {
-            return mgr.close(id);
-        }
-        self.primary_backend()
-            .ok_or(TerminalError::NotFound)?
-            .close(id)
+        self.backend.close(id)
     }
 
     pub fn wait_for_exit(
@@ -342,14 +275,7 @@ impl ServerTerminals {
         id: &str,
         duration: Duration,
     ) -> std::result::Result<ExitWait, TerminalError> {
-        if let Some(mgr) = &self.agent_embedded
-            && mgr.get(id).is_ok()
-        {
-            return mgr.wait_for_exit(id, duration);
-        }
-        self.primary_backend()
-            .ok_or(TerminalError::NotFound)?
-            .wait_for_exit(id, duration)
+        self.backend.wait_for_exit(id, duration)
     }
 
     pub fn attach(
@@ -358,76 +284,32 @@ impl ServerTerminals {
         since: Option<u64>,
         answers: QueryAnswers,
     ) -> std::result::Result<BackendAttachment, TerminalError> {
-        if let Some(mgr) = &self.agent_embedded
-            && mgr.get(id).is_ok()
-        {
-            return mgr
-                .attach(id, since, answers)
-                .map(BackendAttachment::Embedded);
-        }
-        self.primary_backend()
-            .ok_or(TerminalError::NotFound)?
-            .attach(id, since, answers)
+        self.backend.attach(id, since, answers)
     }
 
     pub fn text(&self, id: &str) -> std::result::Result<String, TerminalError> {
-        if let Some(mgr) = &self.agent_embedded
-            && mgr.get(id).is_ok()
-        {
-            return mgr.text(id);
-        }
-        self.primary_backend()
-            .ok_or(TerminalError::NotFound)?
-            .text(id)
+        self.backend.text(id)
     }
 
     pub fn live_count(&self) -> usize {
-        self.primary_backend()
-            .map_or(0, |backend| backend.live_count())
-            + self
-                .agent_embedded
-                .as_ref()
-                .map_or(0, TerminalManager::live_count)
+        self.backend.live_count()
     }
 
     pub fn memory(&self, table: &ProcessTable) -> Vec<TerminalSample> {
-        let mut samples = self
-            .primary_backend()
-            .map_or_else(Vec::new, |backend| backend.memory(table));
-        if let Some(mgr) = &self.agent_embedded {
-            samples.extend(mgr.memory(table));
-        }
-        samples
+        self.backend.memory(table)
     }
 
     pub fn member_pids(&self, table: &ProcessTable) -> Vec<TerminalMembers> {
-        let mut members = self
-            .primary_backend()
-            .map_or_else(Vec::new, |backend| backend.member_pids(table));
-        if let Some(mgr) = &self.agent_embedded {
-            members.extend(mgr.member_pids(table));
-        }
-        members
+        self.backend.member_pids(table)
     }
 
     pub fn still_members(&self, terminal_id: &str, pids: &[u32]) -> Vec<u32> {
-        if let Some(mgr) = &self.agent_embedded
-            && mgr.get(terminal_id).is_ok()
-        {
-            return mgr.still_members(terminal_id, pids);
-        }
-        self.primary_backend()
-            .map_or_else(Vec::new, |backend| backend.still_members(terminal_id, pids))
+        self.backend.still_members(terminal_id, pids)
     }
 
-    /// Shuts down embedded terminal managers; leaves a `HostProxy` external host untouched.
+    /// Shuts down an embedded terminal manager; leaves a `HostProxy` external host untouched.
     pub fn shutdown(&self) {
-        if let PrimaryBackend::Embedded(mgr) = &self.primary {
-            mgr.shutdown();
-        }
-        if let Some(mgr) = &self.agent_embedded {
-            mgr.shutdown();
-        }
+        self.backend.shutdown();
     }
 
     // ---- Async API (safe from tokio runtime worker threads) ----
@@ -436,53 +318,22 @@ impl ServerTerminals {
         &self,
         workspace_id: Option<&str>,
     ) -> std::result::Result<Vec<TerminalInfo>, TerminalError> {
-        let mut items = match self.primary_backend() {
-            Some(backend) => backend.list_async(workspace_id).await?,
-            None => Vec::new(),
-        };
-        if let Some(mgr) = &self.agent_embedded {
-            items.extend(mgr.list(workspace_id));
-            items.sort_by(|a, b| {
-                a.created_at_ms
-                    .cmp(&b.created_at_ms)
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-        }
-        Ok(items)
+        self.backend.list_async(workspace_id).await
     }
 
     pub async fn get_async(&self, id: &str) -> std::result::Result<TerminalInfo, TerminalError> {
-        if let Some(mgr) = &self.agent_embedded
-            && let Ok(info) = mgr.get(id)
-        {
-            return Ok(info);
-        }
-        self.primary_backend()
-            .ok_or(TerminalError::NotFound)?
-            .get_async(id)
-            .await
+        self.backend.get_async(id).await
     }
 
     pub async fn live_count_async(&self) -> usize {
-        let primary = match self.primary_backend() {
-            Some(TerminalBackend::Embedded(mgr)) => mgr.live_count(),
-            Some(TerminalBackend::HostProxy(client)) => client.live_count().await.unwrap_or(0),
-            None => 0,
-        };
-        primary
-            + self
-                .agent_embedded
-                .as_ref()
-                .map_or(0, TerminalManager::live_count)
+        self.backend.live_count_async().await
     }
 
     /// On shutdown: in `HostProxy` mode, calls `shutdown_if_empty` when attached so idle hosts exit
     /// cleanly while hosts with live terminals stay alive across `service restart`; embedded
     /// managers still shut down in-process terminals.
     pub async fn shutdown_async(&self) {
-        if let PrimaryBackend::HostProxy(lazy) = &self.primary
-            && let Some(client) = lazy.current_client()
-        {
+        if let Some(client) = self.backend.current_host_client() {
             match timeout(SHUTDOWN_TIMEOUT, client.shutdown_if_empty()).await {
                 Ok(Ok(reply)) => {
                     tracing::info!(%reply, "terminal host shutdown_if_empty completed");
@@ -628,6 +479,15 @@ async fn try_connect_live(
 ) -> Option<(HostTerminalClient, Vec<TerminalInventoryItem>)> {
     let manifest = read_manifest(profile).ok()?;
     if manifest.protocol != HOST_PROTOCOL_NAME {
+        if expected_pid.is_none() {
+            tracing::info!(
+                profile = %profile.name(),
+                found_protocol = %manifest.protocol,
+                expected_protocol = HOST_PROTOCOL_NAME,
+                "shutting down incompatible terminal host"
+            );
+            shutdown_incompatible_host(profile).await;
+        }
         return None;
     }
     if let Some(pid) = expected_pid
@@ -647,7 +507,49 @@ async fn try_connect_live(
         .await
         .ok()?
         .ok()?;
+    let has_live = inventory
+        .iter()
+        .any(|item| item.info.state != TerminalState::Exited);
+    if expected_pid.is_none() && !has_live && manifest.version != env!("CARGO_PKG_VERSION") {
+        tracing::info!(
+            profile = %profile.name(),
+            host_version = %manifest.version,
+            service_version = env!("CARGO_PKG_VERSION"),
+            "replacing empty terminal host from previous version"
+        );
+        let _ = timeout(SHUTDOWN_TIMEOUT, client.shutdown_host()).await;
+        wait_for_host_lock_release(profile).await;
+        return None;
+    }
     Some((client, inventory))
+}
+
+async fn shutdown_incompatible_host(profile: &Profile) {
+    if let Ok(Ok(mut stream)) =
+        timeout(CONNECT_TIMEOUT, connect_authenticated_any_protocol(profile)).await
+    {
+        let _ = timeout(SHUTDOWN_TIMEOUT, send_request(&mut stream, "shutdown")).await;
+        wait_for_host_lock_release(profile).await;
+    }
+}
+
+async fn wait_for_host_lock_release(profile: &Profile) {
+    let lock_path = profile.dir().join("terminal-host.lock");
+    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+    while Instant::now() < deadline {
+        let p = lock_path.clone();
+        let free =
+            tokio::task::spawn_blocking(move || match OpenOptions::new().read(true).open(p) {
+                Ok(file) => file.try_lock().is_ok(),
+                Err(_) => true,
+            })
+            .await
+            .unwrap_or(true);
+        if free {
+            return;
+        }
+        sleep(POLL_INTERVAL).await;
+    }
 }
 
 #[cfg(windows)]

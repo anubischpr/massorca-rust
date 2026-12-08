@@ -1,5 +1,8 @@
-//! Unified terminal backend: embedded in-process [`TerminalManager`] or remote [`HostTerminalClient`].
+//! Unified terminal backend: embedded in-process [`TerminalManager`], connected
+//! [`HostTerminalClient`], or lazy [`LazyHostBackend`] connector.
 
+use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use massorca_host_stats::ProcessTable;
@@ -7,10 +10,23 @@ use massorca_host_stats::ProcessTable;
 use crate::attach::{AttachItem, Attachment, QueryAnswers};
 use crate::host::{HostAttachment, HostTerminalClient};
 use crate::manager::{
-    CreateSpec, ExitWait, Result, TerminalInfo, TerminalInventoryItem, TerminalManager,
-    TerminalMembers, TerminalSample, TerminalTheme,
+    CreateSpec, ExitWait, Result, TerminalError, TerminalInfo, TerminalInventoryItem,
+    TerminalManager, TerminalMembers, TerminalSample, TerminalTheme,
 };
 use crate::pty::PtySize;
+
+/// Lazy host proxy connector used by [`TerminalBackend::LazyHost`] so `terminal-host` is
+/// attached eagerly when already live and spawned lazily on the first `create`.
+pub trait LazyHostBackend: fmt::Debug + Send + Sync {
+    /// Returns the active host client when connected, or `None` if no host has been spawned yet.
+    fn current_client(&self) -> Option<HostTerminalClient>;
+    /// Connects to a live host or spawns one on demand (sync/blocking thread safe).
+    fn ensure_connected(&self) -> Result<HostTerminalClient>;
+    /// Returns the last requested or observed theme before any host connection exists.
+    fn cached_theme(&self) -> TerminalTheme;
+    /// Stores the theme and forwards it immediately when a host connection exists.
+    fn set_theme(&self, theme: TerminalTheme);
+}
 
 /// Attachment stream over either an embedded [`TerminalManager`] or a proxied host connection.
 #[derive(Debug)]
@@ -36,11 +52,13 @@ impl BackendAttachment {
     }
 }
 
-/// Terminal backend exposed to the service (`Embedded` for fast unit tests, `HostProxy` for host IPC).
+/// Terminal backend exposed to the service and core-agents (`Embedded` for fast unit tests,
+/// `HostProxy` / `LazyHost` for host IPC).
 #[derive(Debug, Clone)]
 pub enum TerminalBackend {
     Embedded(TerminalManager),
     HostProxy(HostTerminalClient),
+    LazyHost(Arc<dyn LazyHostBackend>),
 }
 
 impl From<TerminalManager> for TerminalBackend {
@@ -55,6 +73,12 @@ impl From<HostTerminalClient> for TerminalBackend {
     }
 }
 
+enum ResolvedBackend<'a> {
+    Embedded(&'a TerminalManager),
+    Host(HostTerminalClient),
+    Disconnected,
+}
+
 impl TerminalBackend {
     pub fn embedded(manager: TerminalManager) -> Self {
         Self::Embedded(manager)
@@ -64,22 +88,61 @@ impl TerminalBackend {
         Self::HostProxy(client)
     }
 
+    pub fn lazy_host(connector: Arc<dyn LazyHostBackend>) -> Self {
+        Self::LazyHost(connector)
+    }
+
     pub fn as_embedded(&self) -> Option<&TerminalManager> {
         match self {
             Self::Embedded(m) => Some(m),
-            Self::HostProxy(_) => None,
+            Self::HostProxy(_) | Self::LazyHost(_) => None,
         }
     }
 
     pub fn as_host_proxy(&self) -> Option<&HostTerminalClient> {
         match self {
-            Self::Embedded(_) => None,
             Self::HostProxy(c) => Some(c),
+            Self::Embedded(_) | Self::LazyHost(_) => None,
+        }
+    }
+
+    pub fn current_host_client(&self) -> Option<HostTerminalClient> {
+        match self {
+            Self::Embedded(_) => None,
+            Self::HostProxy(c) => Some(c.clone()),
+            Self::LazyHost(l) => l.current_client(),
         }
     }
 
     pub fn is_host_proxy(&self) -> bool {
-        matches!(self, Self::HostProxy(_))
+        matches!(self, Self::HostProxy(_) | Self::LazyHost(_))
+    }
+
+    /// Whether a `HostProxy` / `LazyHost` backend currently holds a live connection to the host.
+    pub fn has_live_host(&self) -> bool {
+        match self {
+            Self::Embedded(_) => true,
+            Self::HostProxy(c) => c.is_connected(),
+            Self::LazyHost(l) => l.current_client().is_some_and(|c| c.is_connected()),
+        }
+    }
+
+    fn resolve(&self) -> ResolvedBackend<'_> {
+        match self {
+            Self::Embedded(m) => ResolvedBackend::Embedded(m),
+            Self::HostProxy(c) => ResolvedBackend::Host(c.clone()),
+            Self::LazyHost(l) => l
+                .current_client()
+                .map_or(ResolvedBackend::Disconnected, ResolvedBackend::Host),
+        }
+    }
+
+    fn ensure_host_client(&self) -> Result<Option<HostTerminalClient>> {
+        match self {
+            Self::Embedded(_) => Ok(None),
+            Self::HostProxy(c) => Ok(Some(c.clone())),
+            Self::LazyHost(l) => l.ensure_connected().map(Some),
+        }
     }
 
     // ---- Sync API (safe from non-async / `spawn_blocking` threads) ----
@@ -88,6 +151,10 @@ impl TerminalBackend {
         match self {
             Self::Embedded(m) => m.theme(),
             Self::HostProxy(c) => c.block_on(c.theme()).unwrap_or_else(|_| c.cached_theme()),
+            Self::LazyHost(l) => l
+                .current_client()
+                .and_then(|c| c.block_on(c.theme()).ok())
+                .unwrap_or_else(|| l.cached_theme()),
         }
     }
 
@@ -95,104 +162,121 @@ impl TerminalBackend {
         match self {
             Self::Embedded(m) => m.set_theme(theme),
             Self::HostProxy(c) => c.queue_theme(theme),
+            Self::LazyHost(l) => l.set_theme(theme),
         }
     }
 
     pub fn create(&self, spec: CreateSpec) -> Result<TerminalInfo> {
-        match self {
-            Self::Embedded(m) => m.create(spec),
-            Self::HostProxy(c) => c.block_on(c.create(&spec)),
+        match self.ensure_host_client()? {
+            None => match self {
+                Self::Embedded(m) => m.create(spec),
+                _ => Err(TerminalError::NotFound),
+            },
+            Some(c) => c.block_on(c.create(&spec)),
         }
     }
 
     pub fn list(&self, workspace_id: Option<&str>) -> Vec<TerminalInfo> {
-        match self {
-            Self::Embedded(m) => m.list(workspace_id),
-            Self::HostProxy(c) => c.block_on(c.list(workspace_id)).unwrap_or_default(),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.list(workspace_id),
+            ResolvedBackend::Host(c) => c.block_on(c.list(workspace_id)).unwrap_or_default(),
+            ResolvedBackend::Disconnected => Vec::new(),
         }
     }
 
     pub fn try_list(&self, workspace_id: Option<&str>) -> Result<Vec<TerminalInfo>> {
-        match self {
-            Self::Embedded(m) => Ok(m.list(workspace_id)),
-            Self::HostProxy(c) => c.block_on(c.list(workspace_id)),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => Ok(m.list(workspace_id)),
+            ResolvedBackend::Host(c) => c.block_on(c.list(workspace_id)),
+            ResolvedBackend::Disconnected => Ok(Vec::new()),
         }
     }
 
     pub fn inventory(&self, workspace_id: Option<&str>) -> Result<Vec<TerminalInventoryItem>> {
-        match self {
-            Self::Embedded(m) => Ok(m.inventory(workspace_id)),
-            Self::HostProxy(c) => c.block_on(c.inventory(workspace_id)),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => Ok(m.inventory(workspace_id)),
+            ResolvedBackend::Host(c) => c.block_on(c.inventory(workspace_id)),
+            ResolvedBackend::Disconnected => Ok(Vec::new()),
         }
     }
 
     pub fn get(&self, id: &str) -> Result<TerminalInfo> {
-        match self {
-            Self::Embedded(m) => m.get(id),
-            Self::HostProxy(c) => c.block_on(c.get(id)),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.get(id),
+            ResolvedBackend::Host(c) => c.block_on(c.get(id)),
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub fn input(&self, id: &str, bytes: &[u8]) -> Result<()> {
-        match self {
-            Self::Embedded(m) => m.input(id, bytes),
-            Self::HostProxy(c) => c.block_on(c.input(id, bytes)),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.input(id, bytes),
+            ResolvedBackend::Host(c) => c.block_on(c.input(id, bytes)),
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub fn query_reply(&self, id: &str, bytes: &[u8]) -> Result<()> {
-        match self {
-            Self::Embedded(m) => m.input(id, bytes),
-            Self::HostProxy(c) => c.block_on(c.query_reply(id, bytes)),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.input(id, bytes),
+            ResolvedBackend::Host(c) => c.block_on(c.query_reply(id, bytes)),
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub fn resize(&self, id: &str, size: PtySize) -> Result<TerminalInfo> {
-        match self {
-            Self::Embedded(m) => m.resize(id, size),
-            Self::HostProxy(c) => c.block_on(c.resize(id, size)),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.resize(id, size),
+            ResolvedBackend::Host(c) => c.block_on(c.resize(id, size)),
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub fn kill(&self, id: &str, force: bool) -> Result<TerminalInfo> {
-        match self {
-            Self::Embedded(m) => m.kill(id, force),
-            Self::HostProxy(c) => c.block_on(c.kill(id, force)),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.kill(id, force),
+            ResolvedBackend::Host(c) => c.block_on(c.kill(id, force)),
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub fn pin(&self, id: &str, pinned: bool) -> Result<()> {
-        match self {
-            Self::Embedded(m) => m.pin(id, pinned),
-            Self::HostProxy(c) => c.block_on(c.pin(id, pinned)),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.pin(id, pinned),
+            ResolvedBackend::Host(c) => c.block_on(c.pin(id, pinned)),
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub fn text(&self, id: &str) -> Result<String> {
-        match self {
-            Self::Embedded(m) => m.text(id),
-            Self::HostProxy(c) => c.block_on(c.text(id)),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.text(id),
+            ResolvedBackend::Host(c) => c.block_on(c.text(id)),
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub fn visible_text(&self, id: &str) -> Result<String> {
-        match self {
-            Self::Embedded(m) => m.visible_text(id),
-            Self::HostProxy(c) => c.block_on(c.visible_text(id)),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.visible_text(id),
+            ResolvedBackend::Host(c) => c.block_on(c.visible_text(id)),
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub fn close(&self, id: &str) -> Result<TerminalInfo> {
-        match self {
-            Self::Embedded(m) => m.close(id),
-            Self::HostProxy(c) => c.block_on(c.close(id)),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.close(id),
+            ResolvedBackend::Host(c) => c.block_on(c.close(id)),
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub fn wait_for_exit(&self, id: &str, timeout: Duration) -> Result<ExitWait> {
-        match self {
-            Self::Embedded(m) => m.wait_for_exit(id, timeout),
-            Self::HostProxy(c) => c.block_on(c.wait_for_exit(id, timeout)),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.wait_for_exit(id, timeout),
+            ResolvedBackend::Host(c) => c.block_on(c.wait_for_exit(id, timeout)),
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
@@ -202,13 +286,14 @@ impl TerminalBackend {
         since: Option<u64>,
         answers: QueryAnswers,
     ) -> Result<BackendAttachment> {
-        match self {
-            Self::Embedded(m) => m
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m
                 .attach(id, since, answers)
                 .map(BackendAttachment::Embedded),
-            Self::HostProxy(c) => c
+            ResolvedBackend::Host(c) => c
                 .block_on(c.attach(id, since, answers))
                 .map(BackendAttachment::HostProxy),
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
@@ -220,32 +305,36 @@ impl TerminalBackend {
     }
 
     pub fn live_count(&self) -> usize {
-        match self {
-            Self::Embedded(m) => m.live_count(),
-            Self::HostProxy(c) => c.block_on(c.live_count()).unwrap_or(0),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.live_count(),
+            ResolvedBackend::Host(c) => c.block_on(c.live_count()).unwrap_or(0),
+            ResolvedBackend::Disconnected => 0,
         }
     }
 
     pub fn memory(&self, table: &ProcessTable) -> Vec<TerminalSample> {
-        match self {
-            Self::Embedded(m) => m.memory(table),
-            Self::HostProxy(c) => c.block_on(c.memory()).unwrap_or_default(),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.memory(table),
+            ResolvedBackend::Host(c) => c.block_on(c.memory()).unwrap_or_default(),
+            ResolvedBackend::Disconnected => Vec::new(),
         }
     }
 
     pub fn member_pids(&self, table: &ProcessTable) -> Vec<TerminalMembers> {
-        match self {
-            Self::Embedded(m) => m.member_pids(table),
-            Self::HostProxy(c) => c.block_on(c.member_pids()).unwrap_or_default(),
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.member_pids(table),
+            ResolvedBackend::Host(c) => c.block_on(c.member_pids()).unwrap_or_default(),
+            ResolvedBackend::Disconnected => Vec::new(),
         }
     }
 
     pub fn still_members(&self, terminal_id: &str, pids: &[u32]) -> Vec<u32> {
-        match self {
-            Self::Embedded(m) => m.still_members(terminal_id, pids),
-            Self::HostProxy(c) => c
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.still_members(terminal_id, pids),
+            ResolvedBackend::Host(c) => c
                 .block_on(c.still_members(terminal_id, pids))
                 .unwrap_or_default(),
+            ResolvedBackend::Disconnected => Vec::new(),
         }
     }
 
@@ -258,13 +347,19 @@ impl TerminalBackend {
                 on_blocking(move || m.create(spec)).await
             }
             Self::HostProxy(c) => c.create(&spec).await,
+            Self::LazyHost(l) => {
+                let l = Arc::clone(l);
+                let c = on_blocking(move || l.ensure_connected()).await?;
+                c.create(&spec).await
+            }
         }
     }
 
     pub async fn list_async(&self, workspace_id: Option<&str>) -> Result<Vec<TerminalInfo>> {
-        match self {
-            Self::Embedded(m) => Ok(m.list(workspace_id)),
-            Self::HostProxy(c) => c.list(workspace_id).await,
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => Ok(m.list(workspace_id)),
+            ResolvedBackend::Host(c) => c.list(workspace_id).await,
+            ResolvedBackend::Disconnected => Ok(Vec::new()),
         }
     }
 
@@ -272,76 +367,84 @@ impl TerminalBackend {
         &self,
         workspace_id: Option<&str>,
     ) -> Result<Vec<TerminalInventoryItem>> {
-        match self {
-            Self::Embedded(m) => Ok(m.inventory(workspace_id)),
-            Self::HostProxy(c) => c.inventory(workspace_id).await,
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => Ok(m.inventory(workspace_id)),
+            ResolvedBackend::Host(c) => c.inventory(workspace_id).await,
+            ResolvedBackend::Disconnected => Ok(Vec::new()),
         }
     }
 
     pub async fn get_async(&self, id: &str) -> Result<TerminalInfo> {
-        match self {
-            Self::Embedded(m) => m.get(id),
-            Self::HostProxy(c) => c.get(id).await,
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.get(id),
+            ResolvedBackend::Host(c) => c.get(id).await,
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub async fn input_async(&self, id: &str, bytes: &[u8]) -> Result<()> {
-        match self {
-            Self::Embedded(m) => {
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => {
                 let (m, id, bytes) = (m.clone(), id.to_owned(), bytes.to_vec());
                 on_blocking(move || m.input(&id, &bytes)).await
             }
-            Self::HostProxy(c) => c.input(id, bytes).await,
+            ResolvedBackend::Host(c) => c.input(id, bytes).await,
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub async fn query_reply_async(&self, id: &str, bytes: &[u8]) -> Result<()> {
-        match self {
-            Self::Embedded(m) => {
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => {
                 let (m, id, bytes) = (m.clone(), id.to_owned(), bytes.to_vec());
                 on_blocking(move || m.input(&id, &bytes)).await
             }
-            Self::HostProxy(c) => c.query_reply(id, bytes).await,
+            ResolvedBackend::Host(c) => c.query_reply(id, bytes).await,
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub async fn resize_async(&self, id: &str, size: PtySize) -> Result<TerminalInfo> {
-        match self {
-            Self::Embedded(m) => {
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => {
                 let (m, id) = (m.clone(), id.to_owned());
                 on_blocking(move || m.resize(&id, size)).await
             }
-            Self::HostProxy(c) => c.resize(id, size).await,
+            ResolvedBackend::Host(c) => c.resize(id, size).await,
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub async fn kill_async(&self, id: &str, force: bool) -> Result<TerminalInfo> {
-        match self {
-            Self::Embedded(m) => {
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => {
                 let (m, id) = (m.clone(), id.to_owned());
                 on_blocking(move || m.kill(&id, force)).await
             }
-            Self::HostProxy(c) => c.kill(id, force).await,
+            ResolvedBackend::Host(c) => c.kill(id, force).await,
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub async fn close_async(&self, id: &str) -> Result<TerminalInfo> {
-        match self {
-            Self::Embedded(m) => {
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => {
                 let (m, id) = (m.clone(), id.to_owned());
                 on_blocking(move || m.close(&id)).await
             }
-            Self::HostProxy(c) => c.close(id).await,
+            ResolvedBackend::Host(c) => c.close(id).await,
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
     pub async fn wait_for_exit_async(&self, id: &str, timeout: Duration) -> Result<ExitWait> {
-        match self {
-            Self::Embedded(m) => {
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => {
                 let (m, id) = (m.clone(), id.to_owned());
                 on_blocking(move || m.wait_for_exit(&id, timeout)).await
             }
-            Self::HostProxy(c) => c.wait_for_exit(id, timeout).await,
+            ResolvedBackend::Host(c) => c.wait_for_exit(id, timeout).await,
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
         }
     }
 
@@ -349,6 +452,10 @@ impl TerminalBackend {
         match self {
             Self::Embedded(m) => Ok(m.theme()),
             Self::HostProxy(c) => c.theme().await,
+            Self::LazyHost(l) => match l.current_client() {
+                Some(c) => c.theme().await,
+                None => Ok(l.cached_theme()),
+            },
         }
     }
 
@@ -359,6 +466,13 @@ impl TerminalBackend {
                 Ok(())
             }
             Self::HostProxy(c) => c.set_theme(theme).await,
+            Self::LazyHost(l) => {
+                l.set_theme(theme);
+                if let Some(c) = l.current_client() {
+                    c.set_theme(theme).await?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -368,17 +482,26 @@ impl TerminalBackend {
         since: Option<u64>,
         answers: QueryAnswers,
     ) -> Result<BackendAttachment> {
-        match self {
-            Self::Embedded(m) => {
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => {
                 let (m, id) = (m.clone(), id.to_owned());
                 on_blocking(move || m.attach(&id, since, answers))
                     .await
                     .map(BackendAttachment::Embedded)
             }
-            Self::HostProxy(c) => c
+            ResolvedBackend::Host(c) => c
                 .attach(id, since, answers)
                 .await
                 .map(BackendAttachment::HostProxy),
+            ResolvedBackend::Disconnected => Err(TerminalError::NotFound),
+        }
+    }
+
+    pub async fn live_count_async(&self) -> usize {
+        match self.resolve() {
+            ResolvedBackend::Embedded(m) => m.live_count(),
+            ResolvedBackend::Host(c) => c.live_count().await.unwrap_or(0),
+            ResolvedBackend::Disconnected => 0,
         }
     }
 }

@@ -56,6 +56,7 @@ pub fn exit_text(status: TerminalStatus) -> Option<String> {
     Some(match (reason, code) {
         (ExitReason::Killed, _) => "Process was killed".to_owned(),
         (ExitReason::ServiceStopped, _) => "The service stopped and ended this terminal".to_owned(),
+        (ExitReason::HostLost, _) => "The terminal host stopped unexpectedly".to_owned(),
         (ExitReason::Exited | ExitReason::Unknown, Some(0)) => "Process finished".to_owned(),
         (ExitReason::Exited | ExitReason::Unknown, Some(code)) => {
             format!("Process exited with code {code}")

@@ -787,24 +787,27 @@ fn create_in_one_transaction(
     steps: &[Migration],
     files: &[FileMigration],
 ) -> Result<bool, StoreError> {
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if user_version(&transaction)? != 0 || backup::holds_objects(&transaction)? {
-        return Ok(false);
-    }
-    for step in steps {
-        transaction.execute_batch(step.sql)?;
-    }
-    let failed_file_step = migration_files::apply_all_in(&transaction, files)?;
-    let version = i64::try_from(steps.len()).unwrap_or(i64::MAX);
-    if let Some(table) = first_foreign_key_violation(&transaction)? {
-        return Err(StoreError::ForeignKeyViolation { version, table });
-    }
-    transaction.execute_batch(&format!("PRAGMA user_version = {version}"))?;
-    transaction.commit()?;
-    match failed_file_step {
-        Some(error) => Err(error),
-        None => Ok(true),
-    }
+    let fk_off = files.iter().any(|step| step.foreign_keys_off);
+    with_foreign_keys_off(connection, fk_off, |connection| {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if user_version(&transaction)? != 0 || backup::holds_objects(&transaction)? {
+            return Ok(false);
+        }
+        for step in steps {
+            transaction.execute_batch(step.sql)?;
+        }
+        let failed_file_step = migration_files::apply_all_in(&transaction, files)?;
+        let version = i64::try_from(steps.len()).unwrap_or(i64::MAX);
+        if let Some(table) = first_foreign_key_violation(&transaction)? {
+            return Err(StoreError::ForeignKeyViolation { version, table });
+        }
+        transaction.execute_batch(&format!("PRAGMA user_version = {version}"))?;
+        transaction.commit()?;
+        match failed_file_step {
+            Some(error) => Err(error),
+            None => Ok(true),
+        }
+    })
 }
 
 /// Runs one frozen step, with foreign keys switched off around its transaction when the step asks for that.

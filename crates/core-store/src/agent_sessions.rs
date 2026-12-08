@@ -13,6 +13,7 @@ pub enum RunExitReason {
     Exited,
     Killed,
     ServiceStopped,
+    HostLost,
 }
 
 impl RunExitReason {
@@ -21,6 +22,7 @@ impl RunExitReason {
             Self::Exited => "exited",
             Self::Killed => "killed",
             Self::ServiceStopped => "service_stopped",
+            Self::HostLost => "host_lost",
         }
     }
 }
@@ -37,6 +39,7 @@ impl FromSql for RunExitReason {
             "exited" => Ok(Self::Exited),
             "killed" => Ok(Self::Killed),
             "service_stopped" => Ok(Self::ServiceStopped),
+            "host_lost" => Ok(Self::HostLost),
             other => Err(FromSqlError::Other(
                 format!("unknown run exit reason {other:?}").into(),
             )),
@@ -746,6 +749,15 @@ impl Store {
             [at],
         )?;
         Ok(u64::try_from(changed).unwrap_or(u64::MAX))
+    }
+
+    /// Marks one live session as ended by the service stopping (0051). Returns whether it changed.
+    pub fn mark_agent_run_service_stopped(&self, id: &str, at: i64) -> Result<bool, StoreError> {
+        let changed = self.lock().execute(
+            "UPDATE agent_sessions SET exit_code = NULL, exit_signal = NULL, exit_reason = 'service_stopped', exited_at = ?2 WHERE id = ?1 AND exit_reason IS NULL",
+            params![id, at],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Returns whether a row was removed. Children keep their rows with no parent.

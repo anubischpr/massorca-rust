@@ -62,6 +62,7 @@ fn spawn_service(sandbox: &Sandbox, user_home: &Path) -> ChildGuard {
     let mut command = massorca_in(sandbox.home());
     command
         .args(["--profile", "default", "service", "run"])
+        .env("MASSORCA_TERMINAL_HOST", "embedded")
         .env("HOME", user_home)
         .env("USERPROFILE", user_home)
         .stdin(Stdio::null())

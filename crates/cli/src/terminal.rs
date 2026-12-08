@@ -564,6 +564,7 @@ pub fn exit_text(exit: &TerminalExit) -> String {
         ExitReason::Exited => "exited",
         ExitReason::Killed => "killed",
         ExitReason::ServiceStopped => "service stopped",
+        ExitReason::HostLost => "host lost",
         ExitReason::Unknown => "unknown",
     };
     match (exit.code, &exit.signal) {

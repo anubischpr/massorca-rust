@@ -342,6 +342,7 @@ fn states_and_reasons_use_snake_case_names() {
         &terminals::ExitReason::ServiceStopped,
         &json!("service_stopped"),
     );
+    assert_wire(&terminals::ExitReason::HostLost, &json!("host_lost"));
     assert_wire(&terminals::AttachMode::Resume, &json!("resume"));
     assert_wire(&terminals::AttachMode::Snapshot, &json!("snapshot"));
 }

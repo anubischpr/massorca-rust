@@ -255,7 +255,7 @@ impl Agents {
             .filter(|id| Some(id.as_str()) != except)
             .collect();
         let (teams, tasks) = self.store().teams_and_tasks_of_workspace(workspace)?;
-        let mut terminals: Vec<String> = self
+        let terminals: Vec<String> = self
             .inner
             .config
             .terminals
@@ -264,13 +264,6 @@ impl Agents {
             .filter(|terminal| terminal.exit.is_none())
             .map(|terminal| terminal.id)
             .collect();
-        if let Some(extra) = self.inner.extra_workspace_terminals.get() {
-            for id in extra(workspace) {
-                if !terminals.contains(&id) {
-                    terminals.push(id);
-                }
-            }
-        }
         Ok(Users {
             sessions,
             teams,

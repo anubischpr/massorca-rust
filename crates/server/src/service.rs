@@ -427,25 +427,26 @@ impl Service {
         let git = Git::from_env();
         let default_root = PathBuf::from(features::default_workspace_root()?);
         let workspaces = Arc::new(Workspaces::new(store.clone(), git.clone(), default_root));
-        // A run identity the service inherited belongs to another session: no terminal of this service carries it
-        // (decision 0160). Each agent run gets its own from its launch.
-        let base_env = EnvSnapshot::from_pairs(std::env::vars_os().filter_map(|(name, value)| {
-            let name = name.into_string().ok()?;
-            // A vendor's session marker (an inherited CLAUDE_CODE_CHILD_SESSION, say) is dropped too, so no run reads it.
-            (!massorca_core_agents::launch::is_run_identity(&name)
-                && !massorca_core_agents::launch::is_inherited_vendor_marker(&name))
-            .then_some((name, value.into_string().ok()?))
-        }));
-        let mut terminal_config = ManagerConfig::new(base_env, server_version.clone());
-        terminal_config.massorca_home = profile.home().to_str().map(str::to_owned);
-        terminal_config.massorca_profile = Some(profile.name().to_owned());
-        let agent_terminals = TerminalManager::new(terminal_config);
         let terminals = match terminal_host {
             TerminalHostOptions::HostProxy { host_exe } => {
-                ServerTerminals::connect_or_spawn(&profile, &host_exe, agent_terminals.clone())
-                    .await?
+                ServerTerminals::connect_or_spawn(&profile, &host_exe).await?
             }
-            TerminalHostOptions::Embedded => ServerTerminals::embedded(agent_terminals.clone()),
+            TerminalHostOptions::Embedded => {
+                // A run identity the service inherited belongs to another session: no terminal of this service carries
+                // it (decision 0160). Each agent run gets its own from its launch.
+                let base_env =
+                    EnvSnapshot::from_pairs(std::env::vars_os().filter_map(|(name, value)| {
+                        let name = name.into_string().ok()?;
+                        // A vendor's session marker (an inherited CLAUDE_CODE_CHILD_SESSION, say) is dropped too, so no run reads it.
+                        (!massorca_core_agents::launch::is_run_identity(&name)
+                            && !massorca_core_agents::launch::is_inherited_vendor_marker(&name))
+                        .then_some((name, value.into_string().ok()?))
+                    }));
+                let mut terminal_config = ManagerConfig::new(base_env, server_version.clone());
+                terminal_config.massorca_home = profile.home().to_str().map(str::to_owned);
+                terminal_config.massorca_profile = Some(profile.name().to_owned());
+                ServerTerminals::embedded(TerminalManager::new(terminal_config))
+            }
         };
         let theme_store = store.clone();
         let theme =
@@ -466,7 +467,7 @@ impl Service {
         ));
         let agents = Agents::new(AgentsConfig {
             store: store.clone(),
-            terminals: agent_terminals,
+            terminals: terminals.backend().clone(),
             workspaces: Arc::clone(&workspaces),
             profile_dir: profile.dir().to_path_buf(),
             massorca_bin: std::env::current_exe()?,
@@ -520,9 +521,12 @@ impl Service {
             }
             Err(error) => tracing::warn!(%error, "the skill recovery did not finish"),
         }
-        // No run survives the previous service (0051); nothing has started one yet in this service.
+        // Reattach live runs in terminal-host and mark unreachable/embedded runs stale before serving (0051, 0240).
         let marker = agents.clone();
-        tokio::task::spawn_blocking(move || marker.mark_stale_on_startup())
+        let reattached = terminals
+            .is_host_proxy()
+            .then(|| terminals.reattached_inventory().to_vec());
+        tokio::task::spawn_blocking(move || marker.reconcile_on_startup(reattached.as_deref()))
             .await
             .map_err(io::Error::other)?
             .map_err(|error| io::Error::other(error.to_string()))?;
@@ -554,17 +558,6 @@ impl Service {
             .await
             .map_err(io::Error::other)?;
         timings.mark("extension points");
-        if terminals.is_host_proxy() {
-            let proxy_terminals = terminals.clone();
-            agents.set_extra_workspace_terminals(Arc::new(move |workspace_id| {
-                proxy_terminals
-                    .list(Some(workspace_id))
-                    .into_iter()
-                    .filter(|terminal| terminal.exit.is_none())
-                    .map(|terminal| terminal.id)
-                    .collect()
-            }));
-        }
         agents.set_extension_runtime(Arc::new(
             features::extension_runtime::ServerExtensionRuntime::new(
                 Arc::clone(&extensions),

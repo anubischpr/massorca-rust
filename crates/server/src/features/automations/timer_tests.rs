@@ -10,7 +10,7 @@ use massorca_core_store::{
     AutomationRow, AutomationRunRow, OwnerHost, ProjectKind, ProjectRow, Store, new_id, run_state,
 };
 use massorca_core_terminal::shell::EnvSnapshot;
-use massorca_core_terminal::{ManagerConfig, TerminalManager};
+use massorca_core_terminal::{ManagerConfig, TerminalBackend, TerminalManager};
 use massorca_core_workspace::Workspaces;
 use massorca_protocol::codes;
 
@@ -224,7 +224,10 @@ fn an_automation_that_becomes_an_orphan_after_it_was_read_is_never_claimed() {
 fn idle_agents(store: &Store, workspaces: &Arc<Workspaces>, profile: &std::path::Path) -> Agents {
     Agents::new(AgentsConfig {
         store: store.clone(),
-        terminals: TerminalManager::new(ManagerConfig::new(EnvSnapshot::current(), "test")),
+        terminals: TerminalBackend::Embedded(TerminalManager::new(ManagerConfig::new(
+            EnvSnapshot::current(),
+            "test",
+        ))),
         workspaces: Arc::clone(workspaces),
         profile_dir: profile.to_path_buf(),
         massorca_bin: PathBuf::from("massorca"),

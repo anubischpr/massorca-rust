@@ -227,6 +227,7 @@ fn kinds_that_cannot_start_are_refused() {
 #[test]
 fn a_service_restart_leaves_the_session_exited_by_the_service_stopping() {
     let sandbox = Sandbox::new();
+    sandbox.set_env("MASSORCA_TERMINAL_HOST", "embedded");
     // Without a resume form the session cannot start again at the restart; one that can is resumed at that start
     // instead (agent_auto_resume.rs), which would leave the exit this test reads.
     let mut kind = fake_kind();

@@ -466,6 +466,7 @@ impl Drop for Sandbox {
         let profiles = std::mem::take(self.profiles.get_mut());
         for profile in &profiles {
             self.stop_service(profile);
+            stop_terminal_host(self.home(), profile);
         }
         self.release(&profiles, Instant::now() + RELEASE_TIMEOUT);
     }
@@ -492,6 +493,62 @@ fn lock_is_held(dir: &Path) -> bool {
         return false;
     };
     matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+/// `true` while a process holds the terminal-host lock of the profile in `dir`.
+fn host_lock_is_held(dir: &Path) -> bool {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .open(dir.join("terminal-host.lock"))
+    else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+/// Stops any lingering `terminal-host` for this sandbox's own profile on teardown so tests
+/// that leave a live terminal/agent running do not stall or leak background processes.
+fn stop_terminal_host(home: &Path, profile_name: &str) {
+    let Ok(profile) = Profile::resolve_with(
+        Some(home.to_path_buf()),
+        Some(profile_name.to_owned()),
+        |_| None,
+    ) else {
+        return;
+    };
+    let dir = profile.dir().to_path_buf();
+    if !host_lock_is_held(&dir) {
+        return;
+    }
+    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        rt.block_on(async {
+            if let Ok(Ok(mut stream)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                massorca_core_terminal::host::connect_authenticated_any_protocol(&profile),
+            )
+            .await
+            {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    massorca_core_terminal::host::send_request(&mut stream, "shutdown"),
+                )
+                .await;
+            }
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while host_lock_is_held(&dir) && Instant::now() < deadline {
+        thread::sleep(POLL);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if host_lock_is_held(&dir)
+        && let Ok(manifest) = massorca_core_terminal::host::read_manifest(&profile)
+    {
+        kill(manifest.pid);
+    }
 }
 
 /// Kills the process that the profile's `service.json` names. Only a pid this sandbox's own service recorded is trusted.
