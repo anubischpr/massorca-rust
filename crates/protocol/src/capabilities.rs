@@ -102,6 +102,9 @@ pub const AGENT_SETTINGS: &str = "agent-settings/1";
 /// `fast` on `agent.start` and `fast` on the kinds, models and sessions (decision 0165): fast mode passed to the settings the
 /// kind declares for it.
 pub const AGENT_FAST: &str = "agent-fast/1";
+/// Automatic bring-back policies (`ask`, `auto`, `full`) and dry-run conflict pre-check on
+/// `agent.delegate`, `agent.launch`, and `agent.bring_back` (decision 0251).
+pub const AGENT_BRING_BACK_POLICY: &str = "agent-bring-back-policy/1";
 /// `agent.fork` (decision 0168): a new session from a copy of an exited session's conversation, by the kind's fork form.
 pub const AGENT_FORK: &str = "agent-fork/1";
 /// `model`, `effort` and `fast` on `agent.delegate` (decision 0055, amended 2026-11-30): the child starts with them, checked

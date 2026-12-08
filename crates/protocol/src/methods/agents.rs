@@ -955,6 +955,105 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Automatic bring-back policy for a delegated child session (AUTO-32, decision 0251).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BringBackPolicy {
+    /// Record readiness and notify parent when the child finishes; bring-back stays explicit.
+    #[default]
+    Ask,
+    /// Run dry-run conflict pre-check and merge automatically when clean and parent is idle/clean;
+    /// otherwise abort cleanly and notify the parent.
+    Auto,
+    /// Run dry-run conflict pre-check and merge automatically when the child finishes, waiting for
+    /// the parent's current turn to finish if busy; on conflicts, abort cleanly and notify parent.
+    Full,
+    /// A value from a newer peer that this build does not know; treated like `ask` by clients.
+    #[serde(other)]
+    Unknown,
+}
+
+impl BringBackPolicy {
+    /// Wire / storage string name (`ask`, `auto`, `full`), or `None` for `Unknown`.
+    #[must_use]
+    pub const fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Ask => Some("ask"),
+            Self::Auto => Some("auto"),
+            Self::Full => Some("full"),
+            Self::Unknown => None,
+        }
+    }
+
+    /// Parses a stored policy name; returns `None` for unrecognized values.
+    #[must_use]
+    pub fn from_stored(raw: &str) -> Option<Self> {
+        match raw {
+            "ask" => Some(Self::Ask),
+            "auto" => Some(Self::Auto),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle state of a delegated child's bring-back (decision 0251).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BringBackState {
+    /// Child completed under `ask`; ready for explicit `agent.bring_back`.
+    Ready,
+    /// Child completed under `auto`/`full`; automatic bring-back is pending execution or parent idle.
+    Pending,
+    /// Child was brought back (merged or marked brought back).
+    Merged,
+    /// Automatic bring-back stopped on dry-run or merge conflicts; `bring_back_conflicts` lists paths.
+    Conflict,
+    /// Automatic bring-back did not merge (parent busy/dirty, child failed/stopped, etc.).
+    Blocked,
+    /// A value from a newer peer that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl BringBackState {
+    /// Wire / storage string name.
+    #[must_use]
+    pub const fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Ready => Some("ready"),
+            Self::Pending => Some("pending"),
+            Self::Merged => Some("merged"),
+            Self::Conflict => Some("conflict"),
+            Self::Blocked => Some("blocked"),
+            Self::Unknown => None,
+        }
+    }
+
+    /// Parses a stored state name.
+    #[must_use]
+    pub fn from_stored(raw: &str) -> Option<Self> {
+        match raw {
+            "ready" => Some(Self::Ready),
+            "pending" => Some(Self::Pending),
+            "merged" => Some(Self::Merged),
+            "conflict" => Some(Self::Conflict),
+            "blocked" => Some(Self::Blocked),
+            _ => None,
+        }
+    }
+}
+
+/// Wire request envelope for `agent.delegate` carrying additive `bring_back_policy` (decision 0251).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDelegateRequest {
+    #[serde(flatten)]
+    pub params: AgentDelegateParams,
+    /// Automatic bring-back policy (`ask`, `auto`, or `full`) for the delegated child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bring_back_policy: Option<BringBackPolicy>,
+}
+
 /// Params of `agent.bring_back`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentBringBackParams {
@@ -967,6 +1066,16 @@ pub struct AgentBringBackParams {
     pub prompt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+}
+
+/// Wire request envelope for `agent.bring_back` carrying additive `dry_run` (decision 0251).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentBringBackRequest {
+    #[serde(flatten)]
+    pub params: AgentBringBackParams,
+    /// Run conflict pre-check only without merging, dirtying the worktree, or marking brought back.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dry_run: bool,
 }
 
 /// Result of `agent.bring_back`.
@@ -1327,6 +1436,18 @@ pub struct SessionMeta {
     /// The session this one was forked from with `agent.fork` (decision 0168).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<String>,
+    /// Automatic bring-back policy for this session or inherited by its delegated children (decision 0251).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bring_back_policy: Option<BringBackPolicy>,
+    /// Current automatic/readiness bring-back state of a delegated child (decision 0251).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bring_back_state: Option<BringBackState>,
+    /// Conflicting paths from the last automatic bring-back conflict pre-check/merge (decision 0251).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bring_back_conflicts: Vec<String>,
+    /// Plain-language reason when automatic bring-back was blocked or aborted (decision 0251).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bring_back_error: Option<String>,
 }
 
 /// The children a session could delegate now (decision 0161).
@@ -2132,6 +2253,10 @@ pub struct AgentLaunchParams {
     pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_vendor_home: Option<bool>,
+    /// Default automatic bring-back policy (`ask`, `auto`, or `full`) for children delegated from this session
+    /// (capability `agent-bring-back-policy/1`, decision 0251).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bring_back_policy: Option<BringBackPolicy>,
 }
 
 impl std::fmt::Debug for AgentLaunchParams {
@@ -2158,6 +2283,7 @@ impl std::fmt::Debug for AgentLaunchParams {
             .field("fast", &self.fast)
             .field("account", &self.account)
             .field("trust_vendor_home", &self.trust_vendor_home)
+            .field("bring_back_policy", &self.bring_back_policy)
             .finish()
     }
 }
