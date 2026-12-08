@@ -35,6 +35,7 @@ pub mod project_add;
 pub mod project_base;
 pub mod project_icon;
 pub mod project_remove;
+pub mod prototypes;
 pub mod rail;
 pub mod region_cycle;
 pub mod regions;
