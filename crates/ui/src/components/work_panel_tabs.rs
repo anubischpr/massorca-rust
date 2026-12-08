@@ -49,7 +49,7 @@ impl WorkTabKind {
         }
     }
 
-    fn icon(self) -> IconName {
+    pub fn icon(self) -> IconName {
         match self {
             Self::Terminal => IconName::SquareTerminal,
             Self::Browser => IconName::Globe,
