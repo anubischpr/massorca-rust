@@ -335,6 +335,18 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   start again when the kind still takes them (decision 0168); one it no longer takes is left out, and the run's `notes` say
   so. The session shows the model and effort its latest run used, as `model:` and `effort:`, with `branch:` and a
   one-line `preview:` of its result.
+- `agent launch KIND` combines workspace lookup or creation with launching an agent and prints a
+  structured launch receipt (`placement`, `launch mode`, and `delivery`; `--json` returns the full
+  `AgentLaunchReceipt`, capability `agent-launch/1`, decision 0250). Use `--workspace WORKSPACE`
+  for an existing workspace, `--project PROJECT` (with optional `--name`, `--branch`, `--base`,
+  `--existing-branch`, `--refresh-base`, `--path`, `--no-setup`, `--unique`, `--in-place`) to
+  create one, `--project PROJECT --workspace WORKSPACE --create-if-missing` to reuse a matching
+  workspace in that project or create it if absent, or neither to launch in a dedicated no-project
+  conversation folder. Choose the execution surface with `--surface terminal|chat|auto` or `--chat`,
+  adding `--fallback` when `--chat` should fall back to a terminal if structured chat is
+  unsupported (`--surface auto` always allows fallback and records the reason in the receipt).
+  `--mode` keeps selecting the agent's permission mode, and `--request-id ID` makes the launch
+  idempotent (`replayed: true`, `delivery.status: unconfirmed` on replay when a prompt was given).
 - `agent start` runs the kind's program directly in a new terminal of the workspace (no
   shell in between), with the first prompt as the kind declares. A worktree workspace holds one
   live session that is not `--read-only`; a second writing start there fails with
