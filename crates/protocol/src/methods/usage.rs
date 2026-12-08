@@ -12,6 +12,9 @@ pub const LIST: &str = "usage.list";
 /// Params: [`UsageParams`]. Result: [`UsageList`], after one fetch of each selected account. A fetch is skipped for an
 /// account read in the last few seconds, and concurrent refreshes of one account share one fetch.
 pub const REFRESH: &str = "usage.refresh";
+/// Params: [`CodexResetCreditParams`]. Result: [`CodexResetCreditResult`]. Spends one Codex rate-limit reset credit
+/// when `confirm` is true and `dry_run` is false (capability `usage-codex-reset-credit/1`, decision 0253).
+pub const CODEX_RESET_CREDIT: &str = "usage.codex_reset_credit";
 /// Event topic: an account's usage reading changed, or was dropped because the account is gone. The id is
 /// `<kind>/<account id>`.
 pub const TOPIC_USAGE_CHANGED: &str = "usage.changed";
@@ -28,6 +31,39 @@ pub struct UsageParams {
     /// An account id, or [`HOST_ACCOUNT`] for a host-level row; the kind is then optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+}
+
+/// Params of `usage.codex_reset_credit` (capability `usage-codex-reset-credit/1`, decision 0253).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexResetCreditParams {
+    /// Codex account id; defaults to the active Codex account on this host when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Must be `true` to spend a reset credit; `false` returns a refusal without contacting the vendor.
+    #[serde(default)]
+    pub confirm: bool,
+    /// When `true`, validates the target Codex account and previews the action without spending a credit.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of `usage.codex_reset_credit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexResetCreditResult {
+    pub account: String,
+    pub label: String,
+    /// Whether one reset credit was spent by this call.
+    #[serde(default)]
+    pub spent: bool,
+    /// Whether the call ran in preview mode without spending.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Reset credits remaining after the call (or cached count in dry-run), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits_available: Option<u32>,
+    /// Human-readable summary of what happened or why nothing was spent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// Result of `usage.list` and `usage.refresh`: one entry per account, by kind then account creation.
@@ -272,7 +308,8 @@ impl UsageWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        AccountUsage, HOST_ACCOUNT, UsageList, UsageSource, UsageState, UsageWindow, WindowKind,
+        AccountUsage, CodexResetCreditParams, CodexResetCreditResult, HOST_ACCOUNT, UsageList,
+        UsageSource, UsageState, UsageWindow, WindowKind,
     };
     use serde_json::json;
 
@@ -342,6 +379,39 @@ mod tests {
         assert_eq!(
             serde_json::to_value(UsageList::off()).unwrap(),
             json!({ "collection": "off", "accounts": [] })
+        );
+    }
+
+    #[test]
+    fn codex_reset_credit_types_default_optional_fields() {
+        let params: CodexResetCreditParams = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(params, CodexResetCreditParams::default());
+        assert!(!params.confirm);
+        assert!(!params.dry_run);
+        assert_eq!(params.account, None);
+
+        let result: CodexResetCreditResult = serde_json::from_value(json!({
+            "account": "a-1",
+            "label": "work"
+        }))
+        .unwrap();
+        assert!(!result.spent);
+        assert!(!result.dry_run);
+        assert_eq!(result.reset_credits_available, None);
+        assert_eq!(result.message, None);
+
+        let full = CodexResetCreditResult {
+            account: "a-1".to_owned(),
+            label: "work".to_owned(),
+            spent: true,
+            dry_run: false,
+            reset_credits_available: Some(1),
+            message: Some("spent 1 Codex reset credit".to_owned()),
+        };
+        let encoded = serde_json::to_value(&full).unwrap();
+        assert_eq!(
+            serde_json::from_value::<CodexResetCreditResult>(encoded).unwrap(),
+            full
         );
     }
 }

@@ -45,7 +45,9 @@ use massorca_protocol::methods::terminals::{
     TerminalRefRemoved, TerminalRefTargetParams, TerminalReference, TerminalResizeParams,
     TerminalWait, TerminalWaitParams,
 };
-use massorca_protocol::methods::usage::{self, UsageList, UsageParams};
+use massorca_protocol::methods::usage::{
+    self, CodexResetCreditParams, CodexResetCreditResult, UsageList, UsageParams,
+};
 use massorca_protocol::methods::workspaces::{
     self, Workspace, WorkspaceCheck, WorkspaceCreateParams, WorkspaceCurrentParams, WorkspaceList,
     WorkspaceListParams, WorkspaceRef, WorkspaceRemoveParams, WorkspaceRemoved,
@@ -153,6 +155,20 @@ impl Client {
             usage::REFRESH,
         )?;
         self.call(usage::REFRESH, params).await
+    }
+
+    /// `usage.codex_reset_credit`: spends one Codex rate-limit reset credit for the selected or active Codex account
+    /// (capability `usage-codex-reset-credit/1`, decision 0253). Refuses hosts without the capability before sending.
+    pub async fn usage_codex_reset_credit(
+        &self,
+        params: &CodexResetCreditParams,
+    ) -> Result<CodexResetCreditResult, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::USAGE_CODEX_RESET_CREDIT),
+            capabilities::USAGE_CODEX_RESET_CREDIT,
+            usage::CODEX_RESET_CREDIT,
+        )?;
+        self.call(usage::CODEX_RESET_CREDIT, params).await
     }
 
     /// `history.list`: the Claude Code and Codex conversations this host kept, newest first (capability `history/1`,
@@ -1457,5 +1473,30 @@ mod require_offered_tests {
             other => panic!("unexpected refusal: {other}"),
         }
         assert!(require_offered(true, capabilities::TASK_DISPATCH, "task.dispatch").is_ok());
+    }
+
+    #[test]
+    fn codex_reset_credit_needs_usage_codex_reset_credit_capability() {
+        let refused = require_offered(
+            false,
+            capabilities::USAGE_CODEX_RESET_CREDIT,
+            massorca_protocol::methods::usage::CODEX_RESET_CREDIT,
+        )
+        .expect_err("refused without usage-codex-reset-credit/1");
+        match refused {
+            ClientError::CapabilityMissing { what, capability } => {
+                assert_eq!(what, "usage.codex_reset_credit");
+                assert_eq!(capability, "usage-codex-reset-credit/1");
+            }
+            other => panic!("unexpected refusal: {other}"),
+        }
+        assert!(
+            require_offered(
+                true,
+                capabilities::USAGE_CODEX_RESET_CREDIT,
+                massorca_protocol::methods::usage::CODEX_RESET_CREDIT,
+            )
+            .is_ok()
+        );
     }
 }

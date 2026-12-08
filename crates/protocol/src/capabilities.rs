@@ -180,6 +180,8 @@ pub const EXTENSION_SETTINGS: &str = "extension-settings/1";
 /// Usage and limits of each agent account, read on the host that runs the agent (`usage.list`, `usage.refresh` and the
 /// `usage.changed` topic, decision 0154).
 pub const USAGE: &str = "usage/1";
+/// Spending one Codex rate-limit reset credit (`usage.codex_reset_credit`, decision 0253).
+pub const USAGE_CODEX_RESET_CREDIT: &str = "usage-codex-reset-credit/1";
 /// Local conversation history of Claude Code and Codex, read from their session logs (`history.list`, `history.show`,
 /// decision 0157).
 pub const HISTORY: &str = "history/1";
