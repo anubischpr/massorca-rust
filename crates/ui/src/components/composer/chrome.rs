@@ -17,6 +17,7 @@ use super::{AccessMode, Attachment, Composer, ComposerEvent, KEY_CONTEXT, OpenMo
 use crate::components::agent_icon::{AgentIcon, AgentIconSize, AgentKind};
 use crate::components::badge::{Badge, BadgeTone};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
+use crate::components::file_icon;
 use crate::components::icon_button::IconButton;
 use crate::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuOrigin, MenuView, menu_overlay};
 use crate::components::popover::{OverlayLayer, overlay_surface};
@@ -915,19 +916,24 @@ fn mention_menu_row(
 ) -> AnyElement {
     let p = &theme.palette;
     let fills = Surface::Overlay.fills(theme);
-    let leading: AnyElement = match item.agent {
-        Some(agent) => div()
+    let leading: AnyElement = if let Some(agent) = item.agent {
+        div()
             .debug_selector(move || format!("composer-mention-agent-icon-{index}"))
             .flex_none()
             .child(AgentIcon::new(agent).size(AgentIconSize::Small))
-            .into_any_element(),
-        None => {
-            let (icon, icon_color) = mention_kind_icon(item.kind, p);
-            Icon::new(icon)
-                .size(IconSize::Small)
-                .color(icon_color)
-                .into_any_element()
-        }
+            .into_any_element()
+    } else if item.kind == MentionKind::File {
+        div()
+            .debug_selector(move || format!("composer-mention-file-icon-{index}"))
+            .flex_none()
+            .child(file_icon::file_glyph(&item.label, p))
+            .into_any_element()
+    } else {
+        let (icon, icon_color) = mention_kind_icon(item.kind, p);
+        Icon::new(icon)
+            .size(IconSize::Small)
+            .color(icon_color)
+            .into_any_element()
     };
     let pick = composer.clone();
     let hover_bg = fills.hover;

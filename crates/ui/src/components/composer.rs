@@ -1694,6 +1694,12 @@ mod tests {
             cx.debug_bounds("composer-mention-agent-icon-0").is_some(),
             "agent suggestions render their agent brand icon"
         );
+        assert!(
+            cx.debug_bounds("composer-mention-file-icon-1").is_some(),
+            "file suggestions render their file-type icon"
+        );
+        assert!(cx.debug_bounds("composer-mention-file-icon-2").is_none());
+        assert!(cx.debug_bounds("composer-mention-agent-icon-2").is_none());
 
         // Move down to File (`src/main.rs`) and pick with Enter.
         cx.simulate_keystrokes("down enter");
@@ -1745,5 +1751,87 @@ mod tests {
         assert!(!composer.read_with(cx, |composer, _| composer.mention_menu_open()));
         assert!(cx.debug_bounds("composer-mention-menu").is_none());
         assert_eq!(draft_of(&composer, cx), "ask @cl");
+    }
+
+    #[gpui::test]
+    fn file_mention_rows_render_file_type_icons_for_paths_and_leave_sessions_alone(
+        cx: &mut TestAppContext,
+    ) {
+        let (composer, cx) = composer_in(cx);
+        focus_and_draw(&composer, cx);
+
+        cx.simulate_input("@");
+        cx.run_until_parked();
+
+        let suggestions = vec![
+            MentionItem {
+                id: "docs/guide.html".into(),
+                kind: MentionKind::File,
+                agent: None,
+                label: "docs/guide.html".into(),
+                detail: Some("Workspace file".into()),
+                insert: "@file:docs/guide.html".into(),
+            },
+            MentionItem {
+                id: "reports\\annual.pdf".into(),
+                kind: MentionKind::File,
+                agent: None,
+                label: "reports\\annual.pdf".into(),
+                detail: Some("Workspace file".into()),
+                insert: "@file:reports\\annual.pdf".into(),
+            },
+            MentionItem {
+                id: "CLAUDE.md".into(),
+                kind: MentionKind::File,
+                agent: None,
+                label: "CLAUDE.md".into(),
+                detail: Some("Workspace file".into()),
+                insert: "@file:CLAUDE.md".into(),
+            },
+            MentionItem {
+                id: ".env".into(),
+                kind: MentionKind::File,
+                agent: None,
+                label: ".env".into(),
+                detail: Some("Workspace file".into()),
+                insert: "@file:.env".into(),
+            },
+            MentionItem {
+                id: ".atl".into(),
+                kind: MentionKind::File,
+                agent: None,
+                label: ".atl".into(),
+                detail: Some("Workspace file".into()),
+                insert: "@file:.atl".into(),
+            },
+            MentionItem {
+                id: "s-1".into(),
+                kind: MentionKind::Session,
+                agent: None,
+                label: "Fix auth".into(),
+                detail: Some("Session · Claude".into()),
+                insert: "@session:s-1".into(),
+            },
+        ];
+
+        composer.update(cx, |composer, cx| {
+            composer.set_mention_suggestions(suggestions, cx);
+        });
+        cx.run_until_parked();
+
+        for selector in [
+            "composer-mention-file-icon-0",
+            "composer-mention-file-icon-1",
+            "composer-mention-file-icon-2",
+            "composer-mention-file-icon-3",
+            "composer-mention-file-icon-4",
+        ] {
+            assert!(
+                cx.debug_bounds(selector).is_some(),
+                "file mention row must render {selector}"
+            );
+        }
+        assert!(cx.debug_bounds("composer-mention-file-icon-5").is_none());
+        assert!(cx.debug_bounds("composer-mention-agent-icon-5").is_none());
     }
 }
