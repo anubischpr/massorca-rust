@@ -60,6 +60,7 @@ interprocess = { version = "2.4.9", features = ["tokio"] }
 # Bundled zone data on every target, Android included (decision 0082).
 jiff = { version = "1.0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 portable-pty = "0.9.0"
+raw-window-handle = "0.6.2"
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 ring = "0.17.14"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
@@ -88,6 +89,7 @@ vt100 = "0.18.1"
 widestring = "1.2.1"
 x509-parser = "0.18.1"
 win32job = "2.1.0"
+wry = "0.58.2"
 zeroize = "1.9.2"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
 

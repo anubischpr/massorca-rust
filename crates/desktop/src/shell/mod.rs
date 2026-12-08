@@ -8,6 +8,7 @@ mod bring_back;
 mod calendar;
 mod canvas;
 mod close_confirm;
+mod composer_mentions;
 mod debug_focus;
 mod debug_page;
 mod delegate;
@@ -15,6 +16,8 @@ mod diff_image_preview;
 mod diff_page;
 mod display_settings;
 mod git_install;
+mod history_browser;
+mod history_browser_views;
 mod history_import;
 mod history_import_views;
 mod home_start;
@@ -57,6 +60,7 @@ mod source_control_sync;
 mod start_page;
 mod start_placement;
 mod status_bar;
+mod tasks;
 mod teams;
 mod title_bar;
 mod tooltip;
@@ -123,6 +127,8 @@ mod bring_back_tests;
 #[cfg(test)]
 mod close_confirm_tests;
 #[cfg(test)]
+mod composer_mentions_tests;
+#[cfg(test)]
 mod debug_focus_tests;
 #[cfg(test)]
 mod debug_page_tests;
@@ -134,6 +140,8 @@ mod diff_image_preview_tests;
 mod display_settings_tests;
 #[cfg(test)]
 mod git_install_tests;
+#[cfg(test)]
+mod history_browser_tests;
 #[cfg(test)]
 mod history_import_tests;
 #[cfg(test)]
@@ -194,6 +202,8 @@ mod source_control_tests;
 mod start_page_tests;
 #[cfg(test)]
 mod status_bar_tests;
+#[cfg(test)]
+mod tasks_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -279,6 +289,9 @@ pub struct Shell {
     debug_page: Option<DebugPage>,
     /// Each workspace's start page composer, kept so its draft survives redraws.
     start_composers: HashMap<String, start_page::StartComposer>,
+    /// Active `@` mention lookup sequence per composer entity to drop stale async file results.
+    mention_requests: HashMap<gpui::EntityId, (u64, String)>,
+    mention_seq: u64,
     /// The session a start is asking the service for, until the service answers.
     start_pending: Option<crate::model::start_page::StartingSession>,
     /// The start heading's project icon popover, while it is open (decision 0091).
@@ -369,6 +382,8 @@ pub struct Shell {
     git_install: Option<git_install::GitInstall>,
     /// The History Import modal on screen, if any (HIST-18 Part 3).
     history_import: Option<history_import::HistoryImportDialog>,
+    /// The dedicated Past Sessions browser full page (`Page::History`, HIST-01).
+    history_browser: history_browser::HistoryBrowserState,
     /// The Services section's reads of the picked host (SKL-35).
     marketplace_services: crate::model::marketplace::HostedServicesView,
     /// The connect dialog of a hosted service, if open.
@@ -402,6 +417,8 @@ pub struct Shell {
     calendar: crate::model::calendar::CalendarState,
     /// Whether the Calendar was on screen at the last render, so opening it reads the week again.
     calendar_on_screen: bool,
+    /// The Tasks page's composer switches, selects, open tasks table, and review state.
+    tasks: tasks::TasksPageState,
     /// The Marketplace's host picker, and the subscription that picks the host chosen in it.
     marketplace_host_select: Entity<SelectView>,
     _marketplace_host_changes: Subscription,
@@ -415,6 +432,8 @@ pub struct Shell {
     marketplace_placement_review: Option<marketplace::PlacementReview>,
     /// The terminal views of the Work panel, by terminal id; a view exists while its pane does.
     terminal_views: BTreeMap<String, work_panel::TerminalView>,
+    /// The Work panel's browser tabs and their `wry` child WebView hosts.
+    browser: work_panel::BrowserTabsState,
     /// The terminal of the open remote session, attached over its paired host's own connection (STAT-16).
     remote_terminal: Option<remote_terminal::RemoteTerminal>,
     /// The Work panel's terminal pane size in pixels as it last painted, for the grid a new terminal opens at.
@@ -781,6 +800,8 @@ impl Shell {
             debug_focus: None,
             debug_page: None,
             start_composers: HashMap::new(),
+            mention_requests: HashMap::new(),
+            mention_seq: 0,
             start_pending: None,
             project_icon: None,
             home_project: None,
@@ -827,6 +848,7 @@ impl Shell {
             marketplace_review: None,
             git_install: None,
             history_import: None,
+            history_browser: history_browser::HistoryBrowserState::new(cx),
             marketplace_services: crate::model::marketplace::HostedServicesView::default(),
             marketplace_service_dialog: None,
             marketplace_service_error: None,
@@ -850,6 +872,7 @@ impl Shell {
                 calendar
             },
             calendar_on_screen: false,
+            tasks: tasks::TasksPageState::new(cx),
             marketplace_host_select,
             _marketplace_host_changes: marketplace_host_changes,
             marketplace_skills_request: 0,
@@ -857,6 +880,7 @@ impl Shell {
             marketplace_placement_request: 0,
             marketplace_placement_review: None,
             terminal_views: BTreeMap::new(),
+            browser: work_panel::BrowserTabsState::default(),
             remote_terminal: None,
             work_panel_size: Rc::default(),
             work_panel_applied: None,
@@ -923,6 +947,7 @@ impl Shell {
             self.palette_input = None;
             self.palette_events = None;
         } else {
+            self.hide_browser_webviews_for_overlay();
             self.palette_restore = window.focused(cx);
         }
         self.model.open_palette(mode);
@@ -1061,6 +1086,8 @@ impl Render for Shell {
         self.ensure_package_settings(cx);
         self.sync_package_settings(window, cx);
         self.ensure_calendar_loaded(cx);
+        self.ensure_tasks_loaded(cx);
+        self.ensure_history_browser_loaded(cx);
         self.focus_started_terminal(window, cx);
         self.focus_started_chat(window, cx);
         self.focus_session_rename(window, cx);
@@ -1128,6 +1155,10 @@ impl Render for Shell {
         .then(|| self.home_frame(cx))
         .flatten();
         self.sync_chat_watch(cx);
+        let tasks = (self.model.canvas() == Canvas::Page(Page::Tasks))
+            .then(|| self.tasks_frame(&shell, cx));
+        let history_browser = (self.model.canvas() == Canvas::Page(Page::History))
+            .then(|| self.history_browser_frame(&shell, cx));
         let session = self.session_frame(cx);
         let remote_session = self.remote_session_frame(cx);
         let room = self.room_frame(window, cx);
@@ -1195,154 +1226,6 @@ impl Render for Shell {
             self.store.read(cx).state(),
             if theme.is_dark() { "Dark" } else { "Light" },
         );
-        let work_panel = self
-            .model
-            .region_visible(Region::WorkPanel)
-            .then(|| self.work_frame(shell.clone(), cx));
-        let diff = self
-            .source_control
-            .open
-            .is_some()
-            .then(|| diff_page::diff_page(self, &shell, cx));
-        let project = self
-            .model
-            .region_visible(Region::ProjectSidebar)
-            .then(|| project_sidebar::project_body(self, &shell, cx));
-        let marketplace = match self.model.canvas() {
-            Canvas::Page(Page::Marketplace(page)) => {
-                Some(marketplace::frame(self, page, shell.clone(), cx))
-            }
-            _ => None,
-        };
-        let canvas = canvas::canvas(
-            &self.model,
-            &self.zones,
-            canvas::PageFrames {
-                settings,
-                automations: (self.model.canvas() == Canvas::Page(Page::Automations))
-                    .then(|| self.automations_frame(&shell)),
-                calendar: (self.model.canvas() == Canvas::Page(Page::Calendar))
-                    .then(|| self.calendar_frame(&shell)),
-                start,
-                home,
-                setup_rows,
-                work_panel,
-                project,
-                diff,
-                marketplace,
-                pairing,
-                session,
-                remote_session,
-                room,
-                routine_form: self.routine_form.as_ref(),
-            },
-            self.conversation_size.clone(),
-            window,
-            cx,
-        );
-        let status = status_bar::status_bar(
-            &self.model.snapshot().status,
-            self.model.snapshot().service_status.as_ref(),
-            self.model.status_items(),
-            self.model.navigation().mode,
-            &shell,
-            &theme,
-            &status_bar::ShortcutListState {
-                open: self.model.shortcut_list_open(),
-                search: &self.shortcut_search,
-                query: &self.shortcut_query,
-            },
-        )
-        .track_focus(self.zones.get(Zone::StatusBar));
-        let banner = self
-            .model
-            .snapshot()
-            .service_notice
-            .as_ref()
-            .map(|notice| service_banner::service_banner(notice, &shell));
-        let preflight = self
-            .model
-            .preflight()
-            .map(|notice| preflight_banner::preflight_banner(notice, &shell));
-        let theme_banner = self
-            .theme_notice
-            .as_deref()
-            .map(|notice| app_theme::theme_notice_banner(notice, &shell));
-        let host_remove_banner = self
-            .host_remove_notice
-            .as_deref()
-            .map(|notice| host_remove::removal_banner(notice, &shell));
-        // Inline Sidebar, canvas, then an overlay Sidebar on top. A click on the body outside
-        // an overlay closes it; the overlays stop their own clicks from reaching the body.
-        let archive = {
-            let state = self.store.read(cx).state();
-            (state.agent_archive || state.workspace_archive).then(|| self.model.show_archived())
-        };
-        let body = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_row()
-            .when(self.model.sidebar_inline(), |el| {
-                el.child(
-                    sidebar::sidebar(
-                        &self.model,
-                        sidebar::SidebarView {
-                            collapsed: &self.collapsed_projects,
-                            renaming: self.session_rename.as_ref(),
-                            archive,
-                        },
-                        &self.search,
-                        false,
-                        self.rail.morph_generation(),
-                        window,
-                        cx,
-                    )
-                    .track_focus(self.zones.get(Zone::Sidebar)),
-                )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .when_some(banner, |el, banner| el.child(banner))
-                    .when_some(preflight, |el, banner| el.child(banner))
-                    .when_some(theme_banner, |el, banner| el.child(banner))
-                    .when_some(host_remove_banner, |el, banner| el.child(banner))
-                    .child(canvas)
-                    .child(status),
-            )
-            .when(self.model.sidebar_overlay(), |el| {
-                el.child(
-                    sidebar::sidebar(
-                        &self.model,
-                        sidebar::SidebarView {
-                            collapsed: &self.collapsed_projects,
-                            renaming: self.session_rename.as_ref(),
-                            archive,
-                        },
-                        &self.search,
-                        true,
-                        self.rail.morph_generation(),
-                        window,
-                        cx,
-                    )
-                    .track_focus(self.zones.get(Zone::Sidebar)),
-                )
-            })
-            .when(self.model.overlay().is_some(), |el| {
-                el.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|shell, _: &MouseDownEvent, _, cx| {
-                        shell.model.close_overlay();
-                        cx.notify();
-                    }),
-                )
-            });
         let palette = match (self.model.palette(), self.palette_input.clone()) {
             (Some(palette), Some(input)) => Some(palette::palette(palette, &input, cx)),
             _ => None,
@@ -1456,6 +1339,227 @@ impl Render for Shell {
             .stop_prompt
             .is_some()
             .then(|| work_panel::stop_dialog(&shell, cx));
+
+        let palette_open = palette.is_some();
+        let modal_dialog_open = add_project.is_some()
+            || remove.is_some()
+            || delete_session.is_some()
+            || base_dialog.is_some()
+            || remove_project.is_some()
+            || discard.is_some()
+            || team_dialog.is_some()
+            || team_confirm.is_some()
+            || automation_editor.is_some()
+            || automation_delete.is_some()
+            || routine_confirm.is_some()
+            || revoke.is_some()
+            || add_host.is_some()
+            || host_remove.is_some()
+            || vault_dialog.is_some()
+            || vault_remove.is_some()
+            || marketplace_dialog.is_some()
+            || git_install_dialog.is_some()
+            || history_import_dialog.is_some()
+            || bring_back_dialog.is_some()
+            || delegate_dialog.is_some()
+            || stop_terminal.is_some()
+            || close_dialog.is_some();
+        let popover_over_page = menu.is_some()
+            || team_menu.is_some()
+            || team_switch.is_some()
+            || memory_menu.is_some()
+            || routine_menu.is_some()
+            || receiver_menu.is_some()
+            || filter_menu.is_some()
+            || self.model.shortcut_list_open();
+        let occluding_region_overlay = matches!(
+            self.model.overlay(),
+            Some(Region::ProjectSidebar | Region::SessionSummary)
+        );
+        let active_browser_id = self.has_active_browser_tab(cx);
+        let browser_occluded =
+            palette_open || modal_dialog_open || popover_over_page || occluding_region_overlay;
+        Self::sync_browser_visibility(
+            &mut self.browser,
+            active_browser_id.as_deref(),
+            browser_occluded,
+        );
+
+        let left_clearance = if self.model.overlay() == Some(Region::WorkPanel) {
+            self.conversation_size
+                .get()
+                .map(|(w, _)| (w - massorca_ui::tokens::LAYOUT_WORKPANEL_DEFAULT).max(0.0))
+        } else {
+            self.conversation_size.get().map(|(w, _)| w)
+        };
+        let toast_placement = crate::model::work_panel::toast_placement(
+            active_browser_id.is_some() && !palette_open && !modal_dialog_open,
+            left_clearance,
+            massorca_ui::tokens::LAYOUT_TOAST_WIDTH_DEFAULT,
+            massorca_ui::tokens::LAYOUT_TOAST_WIDTH_MIN,
+            massorca_ui::tokens::SPACE_4,
+        );
+        let overlay_visibility = crate::model::work_panel::WebViewVisibilityInput {
+            work_panel_visible: self.model.region_visible(Region::WorkPanel),
+            browser_tab_selected: active_browser_id.is_some(),
+            palette_open,
+            modal_dialog_open,
+            occluding_region_overlay,
+            popover_over_page,
+            toast_overlaps_page: false,
+            bounds_non_empty: true,
+        };
+        let work_panel = self
+            .model
+            .region_visible(Region::WorkPanel)
+            .then(|| self.work_frame(shell.clone(), overlay_visibility, cx));
+        let diff = self
+            .source_control
+            .open
+            .is_some()
+            .then(|| diff_page::diff_page(self, &shell, cx));
+        let project = self
+            .model
+            .region_visible(Region::ProjectSidebar)
+            .then(|| project_sidebar::project_body(self, &shell, cx));
+        let marketplace = match self.model.canvas() {
+            Canvas::Page(Page::Marketplace(page)) => {
+                Some(marketplace::frame(self, page, shell.clone(), cx))
+            }
+            _ => None,
+        };
+        let canvas = canvas::canvas(
+            &self.model,
+            &self.zones,
+            canvas::PageFrames {
+                settings,
+                automations: (self.model.canvas() == Canvas::Page(Page::Automations))
+                    .then(|| self.automations_frame(&shell)),
+                calendar: (self.model.canvas() == Canvas::Page(Page::Calendar))
+                    .then(|| self.calendar_frame(&shell)),
+                tasks,
+                history_browser,
+                start,
+                home,
+                setup_rows,
+                work_panel,
+                project,
+                diff,
+                marketplace,
+                pairing,
+                session,
+                remote_session,
+                room,
+                routine_form: self.routine_form.as_ref(),
+                toast_placement,
+            },
+            self.conversation_size.clone(),
+            window,
+            cx,
+        );
+        let status = status_bar::status_bar(
+            &self.model.snapshot().status,
+            self.model.snapshot().service_status.as_ref(),
+            self.model.status_items(),
+            self.model.navigation().mode,
+            &shell,
+            &theme,
+            &status_bar::ShortcutListState {
+                open: self.model.shortcut_list_open(),
+                search: &self.shortcut_search,
+                query: &self.shortcut_query,
+            },
+        )
+        .track_focus(self.zones.get(Zone::StatusBar));
+        let banner = self
+            .model
+            .snapshot()
+            .service_notice
+            .as_ref()
+            .map(|notice| service_banner::service_banner(notice, &shell));
+        let preflight = self
+            .model
+            .preflight()
+            .map(|notice| preflight_banner::preflight_banner(notice, &shell));
+        let theme_banner = self
+            .theme_notice
+            .as_deref()
+            .map(|notice| app_theme::theme_notice_banner(notice, &shell));
+        let host_remove_banner = self
+            .host_remove_notice
+            .as_deref()
+            .map(|notice| host_remove::removal_banner(notice, &shell));
+        // Inline Sidebar, canvas, then an overlay Sidebar on top. A click on the body outside
+        // an overlay closes it; the overlays stop their own clicks from reaching the body.
+        let archive = {
+            let state = self.store.read(cx).state();
+            (state.agent_archive || state.workspace_archive).then(|| self.model.show_archived())
+        };
+        let body = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .when(self.model.sidebar_inline(), |el| {
+                el.child(
+                    sidebar::sidebar(
+                        &self.model,
+                        sidebar::SidebarView {
+                            collapsed: &self.collapsed_projects,
+                            renaming: self.session_rename.as_ref(),
+                            archive,
+                        },
+                        &self.search,
+                        false,
+                        self.rail.morph_generation(),
+                        window,
+                        cx,
+                    )
+                    .track_focus(self.zones.get(Zone::Sidebar)),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .when_some(banner, |el, banner| el.child(banner))
+                    .when_some(preflight, |el, banner| el.child(banner))
+                    .when_some(theme_banner, |el, banner| el.child(banner))
+                    .when_some(host_remove_banner, |el, banner| el.child(banner))
+                    .child(canvas)
+                    .child(status),
+            )
+            .when(self.model.sidebar_overlay(), |el| {
+                el.child(
+                    sidebar::sidebar(
+                        &self.model,
+                        sidebar::SidebarView {
+                            collapsed: &self.collapsed_projects,
+                            renaming: self.session_rename.as_ref(),
+                            archive,
+                        },
+                        &self.search,
+                        true,
+                        self.rail.morph_generation(),
+                        window,
+                        cx,
+                    )
+                    .track_focus(self.zones.get(Zone::Sidebar)),
+                )
+            })
+            .when(self.model.overlay().is_some(), |el| {
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|shell, _: &MouseDownEvent, _, cx| {
+                        shell.model.close_overlay();
+                        cx.notify();
+                    }),
+                )
+            });
         div()
             .size_full()
             .flex()
@@ -1464,6 +1568,9 @@ impl Render for Shell {
             .text_color(theme.palette.text.primary)
             .text_body()
             .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(|shell, event: &MouseDownEvent, window, cx| {
+                shell.handle_window_mouse_down(event.position, window, cx);
+            }))
             // Tab moves focus after the focused widget had the key, so a dialog, sheet, menu or
             // terminal that handles Tab keeps it. A key binding would run before them.
             .on_key_down(|event: &KeyDownEvent, window, cx| {

@@ -89,6 +89,17 @@ fn dialog_body(dialog: &HistoryImportDialog, shell: &WeakEntity<Shell>, cx: &App
             shell.set_history_import_filter(AgentFilter::from_index(index), cx);
         });
     });
+    let browse_shell = shell.clone();
+    let browse = Button::new("history-import-open-browser", "Open history browser")
+        .variant(ButtonVariant::Ghost)
+        .size(ButtonSize::Compact)
+        .leading_icon(IconName::History)
+        .on_click(move |_, cx| {
+            let _ = browse_shell.update(cx, |shell, cx| {
+                shell.close_history_import(cx);
+                shell.open_history_browser(cx);
+            });
+        });
 
     div()
         .debug_selector(|| "history-import-body".to_owned())
@@ -104,7 +115,8 @@ fn dialog_body(dialog: &HistoryImportDialog, shell: &WeakEntity<Shell>, cx: &App
                 .justify_between()
                 .gap(px(SPACE_2))
                 .child(div().flex_1().min_w(px(180.0)).child(dialog.search.clone()))
-                .child(filter),
+                .child(filter)
+                .child(browse),
         )
         .child(list_box(model, shell, &theme))
         .when(model.list_truncated, |col| {
@@ -115,7 +127,12 @@ fn dialog_body(dialog: &HistoryImportDialog, shell: &WeakEntity<Shell>, cx: &App
                     .child("Showing the newest conversations within the host read bounds."),
             )
         })
-        .child(preview_box(model, &theme))
+        .child(preview_panel(
+            "history-import",
+            model.preview.as_ref(),
+            Some(PREVIEW_HEIGHT),
+            &theme,
+        ))
         .child(dialog.title.clone())
         .into_any_element()
 }
@@ -194,13 +211,18 @@ fn list_box(model: &HistoryImportModel, shell: &WeakEntity<Shell>, theme: &Theme
         div().flex().flex_col().p(px(SPACE_1)).gap(px(SPACE_1)),
         |col, (index, conv)| {
             let is_selected = selected == Some(conv.id.as_str());
+            let click_shell = shell.clone();
             col.child(conversation_row(
+                "history-import-row",
                 index,
                 conv,
                 is_selected,
                 now,
-                shell,
                 theme,
+                move |id, cx| {
+                    let _ = click_shell
+                        .update(cx, |shell, cx| shell.select_history_conversation(id, cx));
+                },
             ))
         },
     );
@@ -211,17 +233,18 @@ fn list_box(model: &HistoryImportModel, shell: &WeakEntity<Shell>, theme: &Theme
         .into_any_element()
 }
 
-fn conversation_row(
+/// Renders one selectable conversation row used by both the History Import modal and History Browser.
+pub(super) fn conversation_row(
+    id_prefix: &'static str,
     index: usize,
     conv: &Conversation,
     selected: bool,
     now: i64,
-    shell: &WeakEntity<Shell>,
     theme: &Theme,
+    on_select: impl Fn(String, &mut App) + 'static,
 ) -> AnyElement {
     let p = &theme.palette;
     let id = conv.id.clone();
-    let shell = shell.clone();
     let folder = conv
         .project
         .as_deref()
@@ -235,8 +258,8 @@ fn conversation_row(
         BadgeTone::Neutral
     };
     let mut row = div()
-        .id(("history-import-row", index))
-        .debug_selector(move || format!("history-import-row-{index}"))
+        .id((id_prefix, index))
+        .debug_selector(move || format!("{id_prefix}-{index}"))
         .flex()
         .flex_col()
         .gap(px(SPACE_1))
@@ -245,8 +268,7 @@ fn conversation_row(
         .rounded(px(RADIUS_MD))
         .cursor_pointer()
         .on_click(move |_, _, cx| {
-            let id = id.clone();
-            let _ = shell.update(cx, |shell, cx| shell.select_history_conversation(id, cx));
+            on_select(id.clone(), cx);
         });
     row = if selected {
         row.bg(p.fill.selected_raised)
@@ -309,17 +331,26 @@ fn conversation_row(
     .into_any_element()
 }
 
-fn preview_box(model: &HistoryImportModel, theme: &Theme) -> AnyElement {
+/// Renders the preview box for a selected conversation (shared by the import modal and browser page).
+pub(super) fn preview_panel(
+    id_prefix: &'static str,
+    preview: Option<&PreviewState>,
+    fixed_height: Option<f32>,
+    theme: &Theme,
+) -> AnyElement {
     let p = &theme.palette;
-    let frame = div()
-        .h(px(PREVIEW_HEIGHT))
+    let mut frame = div()
         .w_full()
         .bg(p.surface.raised)
         .border_1()
         .border_color(p.border.subtle)
         .rounded(px(RADIUS_MD));
+    frame = match fixed_height {
+        Some(h) => frame.h(px(h)),
+        None => frame.flex_1().min_h(px(PREVIEW_HEIGHT)),
+    };
 
-    let Some(preview) = &model.preview else {
+    let Some(preview) = preview else {
         return frame
             .flex()
             .items_center()
@@ -340,7 +371,7 @@ fn preview_box(model: &HistoryImportModel, theme: &Theme) -> AnyElement {
             .justify_center()
             .child(
                 div()
-                    .debug_selector(|| "history-import-preview-loading".to_owned())
+                    .debug_selector(move || format!("{id_prefix}-preview-loading"))
                     .text_style(TYPE_BODY_SM)
                     .text_color(p.text.secondary)
                     .child("Loading message preview…"),
@@ -353,7 +384,7 @@ fn preview_box(model: &HistoryImportModel, theme: &Theme) -> AnyElement {
             .justify_center()
             .child(
                 div()
-                    .debug_selector(|| "history-import-preview-error".to_owned())
+                    .debug_selector(move || format!("{id_prefix}-preview-error"))
                     .text_style(TYPE_BODY_SM)
                     .text_color(p.status.danger_fg)
                     .child(message.clone()),
@@ -377,7 +408,7 @@ fn preview_box(model: &HistoryImportModel, theme: &Theme) -> AnyElement {
                     )
                     .child(
                         div()
-                            .debug_selector(|| "history-import-antigravity-ref".to_owned())
+                            .debug_selector(move || format!("{id_prefix}-antigravity-ref"))
                             .text_style(TYPE_LABEL)
                             .text_color(p.text.primary)
                             .child(antigravity_reference_note(conv)),
@@ -397,7 +428,7 @@ fn preview_box(model: &HistoryImportModel, theme: &Theme) -> AnyElement {
             }
             let messages = shown.messages.iter().fold(
                 div()
-                    .debug_selector(|| "history-import-preview-messages".to_owned())
+                    .debug_selector(move || format!("{id_prefix}-preview-messages"))
                     .flex()
                     .flex_col()
                     .gap(px(SPACE_2))
@@ -447,7 +478,7 @@ fn preview_box(model: &HistoryImportModel, theme: &Theme) -> AnyElement {
                     div()
                         .flex_1()
                         .min_h_0()
-                        .child(ScrollArea::new("history-import-preview").child(messages)),
+                        .child(ScrollArea::new(format!("{id_prefix}-preview")).child(messages)),
                 )
                 .into_any_element()
         }

@@ -259,6 +259,15 @@ pub fn remember_calendar_show_done(cx: &mut App, show: bool) {
     remember(cx, move |state| state.calendar_show_done = show);
 }
 
+/// The active profile's embedded-browser storage directory, or `None` when no profile is installed (`--sample` / tests).
+pub fn browser_data_dir(cx: &App) -> Option<std::path::PathBuf> {
+    cx.has_global::<UiStateStore>()
+        .then(|| {
+            massorca_profile::ensure_desktop_browser_dir(&cx.global::<UiStateStore>().profile).ok()
+        })
+        .flatten()
+}
+
 fn save(profile: &Profile, state: &UiState) -> io::Result<()> {
     let folder = open_desktop_state_dir(profile).map_err(io::Error::other)?;
     folder.write_file(UI_STATE_FILE, encode(state).as_bytes())

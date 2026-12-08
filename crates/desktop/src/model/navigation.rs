@@ -55,6 +55,7 @@ pub enum Page {
     Home,
     Tasks,
     Calendar,
+    History,
     /// Opened from the rail. Every Marketplace view is a full page.
     Marketplace(MarketplacePage),
     Settings,
@@ -79,6 +80,7 @@ impl Page {
             Page::Home => "",
             Page::Tasks => "Tasks",
             Page::Calendar => "Calendar",
+            Page::History => "Session history",
             Page::Marketplace(_) => "Marketplace",
             Page::Settings => "Settings",
             Page::Pairing => "Pairing",

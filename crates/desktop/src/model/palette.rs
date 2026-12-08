@@ -301,8 +301,9 @@ fn push_session(items: &mut Vec<PaletteItem>, session: &SessionRow, location: &s
 }
 
 fn command_items() -> Vec<PaletteItem> {
-    let commands: [(&str, Option<&'static str>, Command); 10] = [
+    let commands: [(&str, Option<&'static str>, Command); 11] = [
         ("Toggle theme", None, Command::ToggleTheme),
+        ("Open session history", None, Command::Open(Page::History)),
         ("Import local conversation", None, Command::ImportHistory),
         (
             "Open settings",
@@ -493,7 +494,7 @@ mod tests {
         let count = |group| items.iter().filter(|item| item.group == group).count();
         assert_eq!(count(PaletteGroup::Workspaces), 4);
         assert_eq!(count(PaletteGroup::Sessions), 6);
-        assert_eq!(count(PaletteGroup::Commands), 10);
+        assert_eq!(count(PaletteGroup::Commands), 11);
         assert_eq!(
             items.first().map(|item| item.group),
             Some(PaletteGroup::Workspaces)
