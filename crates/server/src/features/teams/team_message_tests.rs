@@ -770,3 +770,648 @@ fn a_thread_or_reply_must_be_shared_with_the_recipient() {
     let joined = send_as(&tree, &tree.parent, shared, false, &wakes).expect("shared thread");
     assert_eq!(joined.message.thread, asked.message.thread);
 }
+
+struct GroupTree {
+    tree: Tree,
+    codex_bot: BotRow,
+    codex_child: TaskRow,
+    idle_child: TaskRow,
+    settled_child: TaskRow,
+    exited_child: TaskRow,
+    wt_lexer: WorkspaceRow,
+    wt_parser: WorkspaceRow,
+    folder_ws: WorkspaceRow,
+}
+
+fn bot_of(team: &TeamRow, name: &str, kind: &str) -> BotRow {
+    BotRow {
+        id: new_id(),
+        team_id: team.id.clone(),
+        name: name.to_owned(),
+        job: String::new(),
+        kind: kind.to_owned(),
+        model: None,
+        effort: None,
+        lead: false,
+        created_at: 1,
+    }
+}
+
+fn workspace_row(
+    project: &ProjectRow,
+    name: &str,
+    kind: WorkspaceKind,
+    branch: Option<&str>,
+) -> WorkspaceRow {
+    let id = new_id();
+    WorkspaceRow {
+        id: id.clone(),
+        project_id: project.id.clone(),
+        kind,
+        name: name.to_owned(),
+        path: format!("/tmp/{name}-{id}"),
+        path_key: format!("key-{name}-{id}"),
+        branch: branch.map(str::to_owned),
+        base_ref: None,
+        created_branch: branch.is_some(),
+        state: WorkspaceState::Ready,
+        request_id: None,
+        created_at: 1,
+        comment: None,
+        name_generated: false,
+        in_place: false,
+    }
+}
+
+fn session_with(
+    id: &str,
+    kind: &str,
+    state: TerminalState,
+    activity: Option<ActivityState>,
+) -> Session {
+    Session::Known(Box::new(AgentSession {
+        id: id.to_owned(),
+        kind: kind.to_owned(),
+        execution: Execution { state, exit: None },
+        activity: activity.map(|state| Activity {
+            state,
+            outcome: None,
+            source: ActivitySource::Hook,
+            at_ms: 1,
+            seen_at_ms: None,
+        }),
+        ..Default::default()
+    }))
+}
+
+fn group_tree() -> GroupTree {
+    let mut base = tree();
+    let project = ProjectRow {
+        id: new_id(),
+        kind: ProjectKind::Git,
+        path: "/tmp/repo".to_owned(),
+        path_key: "key-repo".to_owned(),
+        name: "repo".to_owned(),
+        workspaces_root: "/tmp/ws".to_owned(),
+        added_at: 1,
+        base_ref: Some("main".to_owned()),
+        icon: None,
+    };
+    base.store.insert_project(&project).expect("project");
+
+    let wt_lexer = workspace_row(
+        &project,
+        "lexer-wt",
+        WorkspaceKind::Worktree,
+        Some("feat/lexer"),
+    );
+    let wt_parser = workspace_row(
+        &project,
+        "parser-wt",
+        WorkspaceKind::Worktree,
+        Some("feat/parser"),
+    );
+    let folder_ws = workspace_row(&project, "bot-teams", WorkspaceKind::Folder, None);
+    for ws in [&wt_lexer, &wt_parser, &folder_ws] {
+        base.store.insert_workspace(ws).expect("workspace");
+    }
+
+    base.store
+        .set_task_place(&base.parent.id, &wt_lexer.id, wt_lexer.branch.as_deref(), 2)
+        .expect("parent place");
+    base.store
+        .set_task_place(&base.child.id, &wt_lexer.id, wt_lexer.branch.as_deref(), 2)
+        .expect("child place");
+    base.store
+        .set_task_place(
+            &base.sibling.id,
+            &wt_parser.id,
+            wt_parser.branch.as_deref(),
+            2,
+        )
+        .expect("sibling place");
+    base.parent = base.store.get_task(&base.parent.id).unwrap().unwrap();
+    base.child = base.store.get_task(&base.child.id).unwrap().unwrap();
+    base.sibling = base.store.get_task(&base.sibling.id).unwrap().unwrap();
+
+    let codex_bot = bot_of(&base.team, "Sora", "codex");
+    base.store.insert_bot(&codex_bot).expect("codex bot");
+
+    let mut codex_child = task(&base.team, &codex_bot, "Write the parser", "codex-run");
+    codex_child.workspace_id = Some(wt_parser.id.clone());
+    codex_child.branch = wt_parser.branch.clone();
+    codex_child.created_at = 2;
+    base.store
+        .insert_delegated_task(&codex_child, &base.parent.id, false, None, 2)
+        .expect("codex link");
+
+    let mut idle_child = task(&base.team, &base.worker, "Idle helper", "idle-run");
+    idle_child.workspace_id = Some(folder_ws.id.clone());
+    idle_child.created_at = 3;
+    base.store
+        .insert_delegated_task(&idle_child, &base.parent.id, false, None, 3)
+        .expect("idle link");
+
+    let mut settled_child = task(&base.team, &codex_bot, "Already settled", "settled-run");
+    settled_child.outcome = Some(TaskOutcome::Success);
+    settled_child.workspace_id = Some(wt_lexer.id.clone());
+    settled_child.created_at = 4;
+    base.store
+        .insert_delegated_task(&settled_child, &base.parent.id, false, None, 4)
+        .expect("settled link");
+
+    let mut exited_child = task(&base.team, &codex_bot, "Exited run", "exited-run");
+    exited_child.workspace_id = Some(wt_parser.id.clone());
+    exited_child.created_at = 5;
+    base.store
+        .insert_delegated_task(&exited_child, &base.parent.id, false, None, 5)
+        .expect("exited link");
+
+    GroupTree {
+        tree: base,
+        codex_bot,
+        codex_child,
+        idle_child,
+        settled_child,
+        exited_child,
+        wt_lexer,
+        wt_parser,
+        folder_ws,
+    }
+}
+
+fn group_sessions(gt: &GroupTree) -> impl Fn(&TaskRow) -> Result<Session, ErrorBody> + '_ {
+    move |row: &TaskRow| {
+        let session = match row.id.as_str() {
+            id if id == gt.tree.parent.id => session_with(
+                "lead-run",
+                "claude",
+                TerminalState::Live,
+                Some(ActivityState::Working),
+            ),
+            id if id == gt.tree.child.id => session_with(
+                "child-run",
+                "claude",
+                TerminalState::Live,
+                Some(ActivityState::Working),
+            ),
+            id if id == gt.tree.sibling.id => session_with(
+                "sibling-run",
+                "claude",
+                TerminalState::Live,
+                Some(ActivityState::Done),
+            ),
+            id if id == gt.codex_child.id => session_with(
+                "codex-run",
+                "codex",
+                TerminalState::Live,
+                Some(ActivityState::Waiting),
+            ),
+            id if id == gt.idle_child.id => session_with(
+                "idle-run",
+                "claude",
+                TerminalState::Live,
+                Some(ActivityState::Idle),
+            ),
+            id if id == gt.settled_child.id => session_with(
+                "settled-run",
+                "codex",
+                TerminalState::Live,
+                Some(ActivityState::Idle),
+            ),
+            id if id == gt.exited_child.id => session_with(
+                "exited-run",
+                "codex",
+                TerminalState::Exited,
+                Some(ActivityState::Idle),
+            ),
+            _ => Session::Forgotten,
+        };
+        Ok(session)
+    }
+}
+
+#[test]
+fn group_mentions_expand_deterministically_and_exclude_settled_and_exited_children() {
+    let gt = group_tree();
+    let wakes = RefCell::new(Vec::new());
+    let sessions = group_sessions(&gt);
+
+    let sent = send_with_sessions(
+        &gt.tree,
+        &gt.tree.parent,
+        draft("@all", MessageType::Status),
+        &sessions,
+        true,
+        &wakes,
+    )
+    .expect("@all");
+
+    // First returned view matches the earliest active child in delegation order (`child`).
+    assert_eq!(sent.message.to_task, gt.tree.child.id);
+    assert!(wakes.borrow().is_empty());
+
+    // Live unsettled children receive one message each; settled and exited children receive none.
+    for active in [
+        &gt.tree.child,
+        &gt.tree.sibling,
+        &gt.codex_child,
+        &gt.idle_child,
+    ] {
+        assert_eq!(
+            gt.tree.store.team_inbox(&active.id, true).unwrap().len(),
+            1,
+            "active child {} should receive @all",
+            active.id
+        );
+    }
+    for inactive in [&gt.settled_child, &gt.exited_child, &gt.tree.parent] {
+        assert!(
+            gt.tree
+                .store
+                .team_inbox(&inactive.id, true)
+                .unwrap()
+                .is_empty(),
+            "inactive/sender task {} must not receive @all",
+            inactive.id
+        );
+    }
+}
+
+#[test]
+fn idle_mention_reaches_only_idle_or_between_turn_live_children() {
+    let gt = group_tree();
+    let wakes = RefCell::new(Vec::new());
+    let sessions = group_sessions(&gt);
+
+    let sent = send_with_sessions(
+        &gt.tree,
+        &gt.tree.parent,
+        draft("@idle", MessageType::Handoff),
+        &sessions,
+        false,
+        &wakes,
+    )
+    .expect("@idle");
+
+    // `sibling` is Done (between turns) and `idle_child` is Idle; `child` (Working) and `codex_child` (Waiting) are excluded.
+    assert_eq!(sent.message.to_task, gt.tree.sibling.id);
+    assert_eq!(
+        gt.tree
+            .store
+            .team_inbox(&gt.tree.sibling.id, true)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        gt.tree
+            .store
+            .team_inbox(&gt.idle_child.id, true)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        gt.tree
+            .store
+            .team_inbox(&gt.tree.child.id, true)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        gt.tree
+            .store
+            .team_inbox(&gt.codex_child.id, true)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn provider_mention_matches_bot_kind_case_insensitively() {
+    let gt = group_tree();
+    let wakes = RefCell::new(Vec::new());
+    let sessions = group_sessions(&gt);
+
+    let codex_sent = send_with_sessions(
+        &gt.tree,
+        &gt.tree.parent,
+        draft("@Codex", MessageType::Status),
+        &sessions,
+        false,
+        &wakes,
+    )
+    .expect("@Codex");
+    assert_eq!(codex_sent.message.to_task, gt.codex_child.id);
+    assert_eq!(
+        codex_sent.message.to_bot.as_deref(),
+        Some(gt.codex_bot.name.as_str())
+    );
+    assert_eq!(
+        gt.tree
+            .store
+            .team_inbox(&gt.codex_child.id, true)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        gt.tree
+            .store
+            .team_inbox(&gt.tree.child.id, true)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn worktree_mention_matches_by_name_id_branch_and_sender_worktree_excluding_plain_folders() {
+    let gt = group_tree();
+    let wakes = RefCell::new(Vec::new());
+    let sessions = group_sessions(&gt);
+
+    // By worktree name (`parser-wt` holds `sibling` and `codex_child`).
+    let by_name = send_with_sessions(
+        &gt.tree,
+        &gt.tree.parent,
+        draft("@worktree:PARSER-WT", MessageType::Status),
+        &sessions,
+        false,
+        &wakes,
+    )
+    .expect("@worktree:parser-wt");
+    assert_eq!(by_name.message.to_task, gt.tree.sibling.id);
+    assert_eq!(
+        gt.tree
+            .store
+            .team_inbox(&gt.tree.sibling.id, true)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        gt.tree
+            .store
+            .team_inbox(&gt.codex_child.id, true)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        gt.tree
+            .store
+            .team_inbox(&gt.tree.child.id, true)
+            .unwrap()
+            .is_empty()
+    );
+
+    // By worktree id (`wt_lexer`) and bare `@worktree` (sender `parent` runs in `wt_lexer`, which holds `child`).
+    let by_id = send_with_sessions(
+        &gt.tree,
+        &gt.tree.parent,
+        draft(
+            &format!("@worktree:{}", gt.wt_lexer.id),
+            MessageType::Status,
+        ),
+        &sessions,
+        false,
+        &wakes,
+    )
+    .expect("@worktree:<id>");
+    assert_eq!(by_id.message.to_task, gt.tree.child.id);
+    assert_eq!(
+        gt.tree
+            .store
+            .team_inbox(&gt.tree.child.id, true)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let bare = send_with_sessions(
+        &gt.tree,
+        &gt.tree.parent,
+        draft("@worktree", MessageType::Status),
+        &sessions,
+        false,
+        &wakes,
+    )
+    .expect("@worktree");
+    assert_eq!(bare.message.to_task, gt.tree.child.id);
+    assert_eq!(
+        gt.tree
+            .store
+            .team_inbox(&gt.tree.child.id, true)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let by_branch = send_with_sessions(
+        &gt.tree,
+        &gt.tree.parent,
+        draft("@worktree:feat/lexer", MessageType::Status),
+        &sessions,
+        false,
+        &wakes,
+    )
+    .expect("@worktree:feat/lexer");
+    assert_eq!(by_branch.message.to_task, gt.tree.child.id);
+    assert_eq!(
+        gt.tree
+            .store
+            .team_inbox(&gt.tree.child.id, true)
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // A plain folder (`bot-teams`) is not a worktree, so `@worktree:<folder>` matches nothing.
+    let plain_folder = send_with_sessions(
+        &gt.tree,
+        &gt.tree.parent,
+        draft(
+            &format!("@worktree:{}", gt.folder_ws.name),
+            MessageType::Status,
+        ),
+        &sessions,
+        false,
+        &wakes,
+    );
+    assert_eq!(code(plain_folder), codes::TEAM_MESSAGE_NO_EDGE);
+}
+
+#[test]
+fn combined_group_mentions_are_deduplicated_and_ordered_deterministically() {
+    let gt = group_tree();
+    let wakes = RefCell::new(Vec::new());
+    let sessions = group_sessions(&gt);
+
+    // `sibling` matches both `@idle` and `@claude` and `@worktree:parser-wt`, and `codex_child` matches both `@codex` and `@worktree:parser-wt`.
+    let sent = send_with_sessions(
+        &gt.tree,
+        &gt.tree.parent,
+        draft(
+            &format!(
+                "@codex,@idle,@worktree:{},{}",
+                gt.wt_parser.id, gt.codex_child.id
+            ),
+            MessageType::Status,
+        ),
+        &sessions,
+        false,
+        &wakes,
+    )
+    .expect("combined");
+
+    // Canonical delegation order puts `sibling` (created_at 1) before `codex_child` (created_at 2) and `idle_child` (3).
+    assert_eq!(sent.message.to_task, gt.tree.sibling.id);
+    assert_eq!(
+        gt.tree
+            .store
+            .team_inbox(&gt.tree.sibling.id, true)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        gt.tree
+            .store
+            .team_inbox(&gt.codex_child.id, true)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        gt.tree
+            .store
+            .team_inbox(&gt.idle_child.id, true)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        gt.tree
+            .store
+            .team_inbox(&gt.tree.child.id, true)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn group_mention_refusals_cover_worker_done_malformed_syntax_and_empty_matches() {
+    let gt = group_tree();
+    let wakes = RefCell::new(Vec::new());
+    let sessions = group_sessions(&gt);
+
+    // `worker_done` cannot target a group.
+    assert_eq!(
+        code(send_with_sessions(
+            &gt.tree,
+            &gt.tree.parent,
+            Draft {
+                to: "@all".to_owned(),
+                ..done(WorkerOutcome::Succeeded)
+            },
+            &sessions,
+            false,
+            &wakes,
+        )),
+        codes::REQUEST_INVALID_PARAMS
+    );
+
+    // Malformed group mentions fail validation.
+    for bad in ["@", "@worktree:", "@team:alpha", "@all,", " @ all "] {
+        assert_eq!(
+            code(send_with_sessions(
+                &gt.tree,
+                &gt.tree.parent,
+                draft(bad, MessageType::Status),
+                &sessions,
+                false,
+                &wakes,
+            )),
+            codes::REQUEST_INVALID_PARAMS,
+            "bad target {bad:?}"
+        );
+    }
+
+    // Bare `@worktree` when sender is in a plain folder (not a worktree) is invalid.
+    assert_eq!(
+        code(send_with_sessions(
+            &gt.tree,
+            &gt.idle_child,
+            draft("@worktree", MessageType::Status),
+            &sessions,
+            false,
+            &wakes,
+        )),
+        codes::REQUEST_INVALID_PARAMS
+    );
+
+    // Unknown provider or a child with no delegated children matches zero edges.
+    assert_eq!(
+        code(send_with_sessions(
+            &gt.tree,
+            &gt.tree.parent,
+            draft("@gemini", MessageType::Status),
+            &sessions,
+            false,
+            &wakes,
+        )),
+        codes::TEAM_MESSAGE_NO_EDGE
+    );
+    assert_eq!(
+        code(send_with_sessions(
+            &gt.tree,
+            &gt.tree.child,
+            draft("@all", MessageType::Status),
+            &sessions,
+            false,
+            &wakes,
+        )),
+        codes::TEAM_MESSAGE_NO_EDGE
+    );
+
+    // A bad `reply_to` on a group send stores nothing at all (atomic pre-validation).
+    let asked = send_with_sessions(
+        &gt.tree,
+        &gt.tree.child,
+        draft(TO_PARENT, MessageType::Question),
+        &sessions,
+        false,
+        &wakes,
+    )
+    .expect("question");
+    let partial_reply = Draft {
+        reply_to: Some(asked.message.id),
+        ..draft("@all", MessageType::Status)
+    };
+    assert_eq!(
+        code(send_with_sessions(
+            &gt.tree,
+            &gt.tree.parent,
+            partial_reply,
+            &sessions,
+            false,
+            &wakes,
+        )),
+        codes::TEAM_MESSAGE_UNKNOWN
+    );
+    assert!(
+        gt.tree
+            .store
+            .team_inbox(&gt.tree.child.id, true)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        gt.tree
+            .store
+            .team_inbox(&gt.tree.sibling.id, true)
+            .unwrap()
+            .is_empty()
+    );
+}
