@@ -24,6 +24,7 @@ pub struct SessionDeleteFlow {
     pub title: String,
     /// Whether the dialog offers the worktree option. A plain folder has no worktree or branch to remove.
     offers_workspace: bool,
+    running: bool,
     remove_workspace: bool,
     force: bool,
     stage: SessionDeleteStage,
@@ -41,12 +42,23 @@ impl SessionDeleteFlow {
             session_id: session_id.into(),
             title: title.into(),
             offers_workspace,
+            running: false,
             remove_workspace: false,
             force: false,
             stage: SessionDeleteStage::Confirm,
             busy: false,
             error: None,
         }
+    }
+
+    /// Marks the session as currently running, so confirmation warns it will stop before deleting.
+    pub fn with_running(mut self, running: bool) -> Self {
+        self.running = running;
+        self
+    }
+
+    pub fn running(&self) -> bool {
+        self.running
     }
 
     pub fn stage(&self) -> &SessionDeleteStage {
@@ -138,6 +150,18 @@ impl SessionDeleteFlow {
     pub fn copy(&self) -> DialogCopy {
         let title = &self.title;
         match &self.stage {
+            SessionDeleteStage::Confirm if self.remove_workspace && self.running => DialogCopy {
+                kind: DialogKind::Destructive,
+                title: format!("Delete session {title}?"),
+                body: "This stops the running session and removes it, its worktree and its branch from This PC. \
+                       The agent's own saved conversation in its account home is never deleted."
+                    .to_owned(),
+                loss: vec![
+                    "The running session is stopped.".to_owned(),
+                    "The worktree folder and its branch are deleted.".to_owned(),
+                ],
+                action: DELETE_ACTION,
+            },
             SessionDeleteStage::Confirm if self.remove_workspace => DialogCopy {
                 kind: DialogKind::Destructive,
                 title: format!("Delete session {title}?"),
@@ -145,6 +169,15 @@ impl SessionDeleteFlow {
                        conversation in its account home is never deleted."
                     .to_owned(),
                 loss: vec!["The worktree folder and its branch are deleted.".to_owned()],
+                action: DELETE_ACTION,
+            },
+            SessionDeleteStage::Confirm if self.running => DialogCopy {
+                kind: DialogKind::Destructive,
+                title: format!("Delete session {title}?"),
+                body: "This stops the running session and removes it from This PC. Its worktree and branch stay \
+                       where they are. The agent's own saved conversation in its account home is never deleted."
+                    .to_owned(),
+                loss: vec!["The running session is stopped.".to_owned()],
                 action: DELETE_ACTION,
             },
             SessionDeleteStage::Confirm => DialogCopy {
@@ -271,5 +304,24 @@ mod tests {
         assert_eq!(flow.stage(), &SessionDeleteStage::Confirm);
         assert_eq!(flow.error(), Some("The service is not reachable."));
         assert!(!flow.busy());
+    }
+
+    #[test]
+    fn a_running_confirm_warns_that_the_session_will_be_stopped_first() {
+        let plain = flow(true).with_running(true).copy();
+        assert!(plain.body.contains("stops the running session"));
+        assert_eq!(plain.loss, ["The running session is stopped."]);
+
+        let mut with_worktree = flow(true).with_running(true);
+        assert!(with_worktree.set_remove_workspace(true));
+        let copy = with_worktree.copy();
+        assert!(copy.body.contains("stops the running session"));
+        assert_eq!(
+            copy.loss,
+            [
+                "The running session is stopped.",
+                "The worktree folder and its branch are deleted.",
+            ]
+        );
     }
 }
