@@ -919,7 +919,9 @@ impl Shell {
                 .clone()
                 .or_else(|| workspace.branch.clone())
                 .unwrap_or_else(|| workspace.name.clone());
+            let running = agent.execution.state != TerminalState::Exited;
             SessionDeleteFlow::new(session, title, workspace.kind != WorkspaceKind::Folder)
+                .with_running(running)
         };
         if self.dialogs.delete_session.is_none() {
             self.dialogs.delete_session = Some(flow);
@@ -955,6 +957,7 @@ impl Shell {
         else {
             return;
         };
+        let stop_first = flow.running() && matches!(flow.stage(), SessionDeleteStage::Confirm);
         if !flow.confirm() {
             if matches!(flow.stage(), SessionDeleteStage::Refused { .. }) {
                 self.close_session_delete(cx);
@@ -964,7 +967,29 @@ impl Shell {
         let params = flow.params();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = handle.agent_forget(params).await.map(|_| ());
+            let result = async {
+                if stop_first {
+                    handle.agent_stop(&params.session).await?;
+                }
+                let mut attempt = 0u8;
+                loop {
+                    match handle.agent_forget(params.clone()).await {
+                        Ok(_) => return Ok(()),
+                        Err(Refusal::Failed { ref code, .. })
+                            if stop_first
+                                && code == massorca_protocol::codes::AGENT_BUSY
+                                && attempt < 20 =>
+                        {
+                            attempt += 1;
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(150))
+                                .await;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            .await;
             this.update(cx, |shell, cx| shell.finish_session_delete(result, cx))
                 .ok();
         })

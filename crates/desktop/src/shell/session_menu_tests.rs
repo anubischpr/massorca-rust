@@ -534,3 +534,92 @@ fn workspace_pin_and_archive_actions_send_workspace_commands(cx: &mut TestAppCon
         Some(("w1".to_owned(), false))
     );
 }
+
+#[gpui::test]
+fn a_running_session_offers_delete_and_confirming_stops_before_forgetting(cx: &mut TestAppContext) {
+    setup(cx);
+    let (mut rig, cx) = session_rig(cx, kinds(), vec![running_s1()]);
+    offer_archive(&rig, cx);
+    assert_eq!(
+        open_menu(&rig, cx, Some("s1"), true),
+        [
+            item(SessionMenuId::Stop),
+            item(SessionMenuId::CopyPath),
+            item(SessionMenuId::OpenFolder),
+            item(SessionMenuId::RevealInWorkPanel),
+            item(SessionMenuId::Rename),
+            SessionMenuRow::Divider,
+            item(SessionMenuId::Delete),
+        ]
+    );
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.run_session_action(Some("s1"), "w1", SessionMenuId::Delete, cx);
+    });
+    let copy = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .dialogs
+            .delete_session
+            .as_ref()
+            .expect("delete confirm opens")
+            .copy()
+    });
+    assert!(copy.body.contains("stops the running session"));
+
+    rig.shell
+        .update(cx, |shell, cx| shell.confirm_session_delete(cx));
+    cx.run_until_parked();
+    let (stopped_session, stop_reply) = stop_call(&mut rig.script).expect("stop is called first");
+    assert_eq!(stopped_session, "s1");
+    assert!(
+        forget_call(&mut rig.script).is_none(),
+        "forget waits until stop completes"
+    );
+    stop_reply.send(Ok(ended_s1())).expect("shell listens");
+    cx.run_until_parked();
+
+    let (params, forget_reply) = forget_call(&mut rig.script).expect("forget runs after stop");
+    assert_eq!(params.session, "s1");
+    forget_reply.send(Ok(ended_s1())).expect("shell listens");
+    cx.run_until_parked();
+    assert_eq!(delete_title(&rig, cx), None);
+}
+
+#[gpui::test]
+fn a_running_session_delete_retries_forget_briefly_when_stop_is_still_exiting(
+    cx: &mut TestAppContext,
+) {
+    setup(cx);
+    let (mut rig, cx) = session_rig(cx, kinds(), vec![running_s1()]);
+    offer_archive(&rig, cx);
+    rig.shell.update(cx, |shell, cx| {
+        shell.run_session_action(Some("s1"), "w1", SessionMenuId::Delete, cx);
+        shell.confirm_session_delete(cx);
+    });
+    cx.run_until_parked();
+    let (_, stop_reply) = stop_call(&mut rig.script).expect("stop is called first");
+    stop_reply.send(Ok(running_s1())).expect("shell listens");
+    cx.run_until_parked();
+
+    let (_, first_forget) = forget_call(&mut rig.script).expect("first forget call");
+    first_forget
+        .send(Err(Refusal::Failed {
+            code: massorca_protocol::codes::AGENT_BUSY.to_owned(),
+            message: "session s1 is still running; stop it first".to_owned(),
+        }))
+        .expect("shell listens");
+    cx.run_until_parked();
+    assert!(
+        delete_title(&rig, cx).is_some(),
+        "dialog stays open while retrying"
+    );
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    let (params, second_forget) = forget_call(&mut rig.script).expect("retry forget call");
+    assert_eq!(params.session, "s1");
+    second_forget.send(Ok(ended_s1())).expect("shell listens");
+    cx.run_until_parked();
+    assert_eq!(delete_title(&rig, cx), None);
+}

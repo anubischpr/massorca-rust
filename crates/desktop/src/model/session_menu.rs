@@ -94,8 +94,8 @@ pub fn session_menu(facts: SessionMenuFacts) -> Vec<SessionMenuRow> {
             SessionMenuId::ArchiveWorkspace
         }));
     }
-    // The service forgets only a session whose run has ended, so Delete waits for that.
-    if facts.delete_offered && session.is_some_and(|session| !session.running) {
+    // Active sessions offer Delete too; confirming stops the session before forgetting it.
+    if facts.delete_offered && session.is_some() {
         rows.push(SessionMenuRow::Divider);
         rows.push(SessionMenuRow::Item(SessionMenuId::Delete));
     }
@@ -209,8 +209,18 @@ mod tests {
     }
 
     #[test]
-    fn a_running_session_offers_no_delete_until_its_run_ends() {
-        assert!(!session_menu(facts(RUNNING, true, true)).contains(&item(Delete)));
+    fn a_running_session_offers_delete_after_a_divider_when_the_service_offers_it() {
+        assert_eq!(
+            session_menu(facts(RUNNING, true, true)),
+            [
+                item(Stop),
+                item(CopyPath),
+                item(OpenFolder),
+                item(RevealInWorkPanel),
+                SessionMenuRow::Divider,
+                item(Delete),
+            ]
+        );
     }
 
     #[test]
@@ -235,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn a_running_session_renames_but_does_not_archive_until_its_run_ends() {
+    fn a_running_session_renames_and_deletes_but_does_not_archive_until_its_run_ends() {
         assert_eq!(
             session_menu(offered(RUNNING)),
             [
@@ -244,6 +254,8 @@ mod tests {
                 item(OpenFolder),
                 item(RevealInWorkPanel),
                 item(Rename),
+                SessionMenuRow::Divider,
+                item(Delete),
             ]
         );
     }
