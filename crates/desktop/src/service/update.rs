@@ -9,12 +9,14 @@ use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
     AccountSummary, AgentKind, AgentModels, AgentQueueList, AgentSession, QueuedPrompt,
 };
+use massorca_protocol::methods::browser::{BrowserClosed, BrowserList, BrowserTab};
 use massorca_protocol::methods::chat::{ChatEvent, ChatHistoryPage};
 use massorca_protocol::methods::config::{ConfigValue, DEFAULT_OWNER};
 use massorca_protocol::methods::devices::{DeviceInfo, NetworkStatus};
 use massorca_protocol::methods::extensions::{
     ExtensionItem, ExtensionSettingValue, ExtensionSettings,
 };
+use massorca_protocol::methods::files::{FileTab, FileTabsList};
 use massorca_protocol::methods::git::log::GitLog;
 use massorca_protocol::methods::git::status::GitStatus;
 use massorca_protocol::methods::projects::Project;
@@ -123,6 +125,30 @@ pub enum StoreUpdate {
     FilesOffered(bool),
     /// Whether the service offers `file.search` (`file-search/1`), read on each connect.
     FileSearchOffered(bool),
+    /// Whether the service offers `browser-tabs/1` (`browser.*`), read on each connect.
+    BrowserTabsOffered(bool),
+    /// Whether the service offers `file-tabs/1` (`file.open`, `file.diff`, `file.tabs`), read on each connect.
+    FileTabsOffered(bool),
+    /// Every browser tab across workspaces after a connect or overflow. Replaces what was held.
+    BrowserTabsResync(Vec<BrowserTab>),
+    /// Every browser tab of one workspace after `browser.tabs_changed`. Replaces that workspace's tabs.
+    BrowserTabsWorkspace {
+        workspace_id: String,
+        list: BrowserList,
+    },
+    /// One browser tab opened or switched via `browser.open` / `browser.switch`.
+    BrowserTabChanged(BrowserTab),
+    /// One browser tab closed via `browser.close`.
+    BrowserTabClosed(BrowserClosed),
+    /// Every file and diff tab across workspaces after a connect or overflow. Replaces what was held.
+    FileTabsResync(Vec<FileTab>),
+    /// Every file and diff tab of one workspace after `file.tabs_changed`. Replaces that workspace's tabs.
+    FileTabsWorkspace {
+        workspace_id: String,
+        list: FileTabsList,
+    },
+    /// One file or diff tab opened or focused via `file.open` / `file.diff`.
+    FileTabChanged(FileTab),
     /// Whether the service reports usage (`usage/1`), read on each connect.
     UsageOffered(bool),
     /// The usage readings the service holds for this computer, read again after a change; replaces what was held.
@@ -335,6 +361,10 @@ pub struct StoreState {
     pub workspaces: Vec<Workspace>,
     /// Terminals of every workspace, oldest first (decision 0033).
     pub terminals: Vec<Terminal>,
+    /// Browser tabs of every workspace (`browser-tabs/1`, decision 0254).
+    pub browser_tabs: Vec<BrowserTab>,
+    /// Open file and diff tabs of every workspace (`file-tabs/1`, decision 0254).
+    pub file_tabs: Vec<FileTab>,
     /// Agent sessions of every workspace, oldest first, children included (decision 0055).
     pub agents: Vec<AgentSession>,
     /// Every agent kind the service declares, built-ins first, as it lists them (`agent.kinds`).
@@ -439,6 +469,10 @@ pub struct StoreState {
     pub files_offered: bool,
     /// Whether the service offers `file-search/1` (`file.search`).
     pub file_search_offered: bool,
+    /// Whether the service offers `browser-tabs/1`.
+    pub browser_tabs_offered: bool,
+    /// Whether the service offers `file-tabs/1`.
+    pub file_tabs_offered: bool,
     /// Whether the service reports usage (`usage/1`); without it the rail says that it needs a newer MassOrca.
     pub usage_offered: bool,
     /// The usage this computer's service last reported; `None` until the first read.
@@ -483,6 +517,8 @@ impl Default for StoreState {
             projects: Vec::new(),
             workspaces: Vec::new(),
             terminals: Vec::new(),
+            browser_tabs: Vec::new(),
+            file_tabs: Vec::new(),
             agents: Vec::new(),
             agent_kinds: Vec::new(),
             declared_agent_kinds: Vec::new(),
@@ -533,6 +569,8 @@ impl Default for StoreState {
             history_import_offered: false,
             files_offered: false,
             file_search_offered: false,
+            browser_tabs_offered: false,
+            file_tabs_offered: false,
             usage_offered: false,
             usage: None,
             tools: None,
@@ -590,6 +628,10 @@ impl StoreState {
                 self.workspaces.sort_by(workspace_order);
                 self.git
                     .retain(|id, _| self.workspaces.iter().any(|w| &w.id == id));
+                self.browser_tabs
+                    .retain(|tab| self.workspaces.iter().any(|w| w.id == tab.workspace_id));
+                self.file_tabs
+                    .retain(|tab| self.workspaces.iter().any(|w| w.id == tab.workspace_id));
                 self.awaiting_session
                     .retain(|id, _| self.workspaces.iter().any(|w| &w.id == id));
                 self.loaded = true;
@@ -616,6 +658,8 @@ impl StoreState {
             StoreUpdate::WorkspaceGone(id) => {
                 self.workspaces.retain(|w| w.id != id);
                 self.git.remove(&id);
+                self.browser_tabs.retain(|tab| tab.workspace_id != id);
+                self.file_tabs.retain(|tab| tab.workspace_id != id);
                 self.awaiting_session.remove(&id);
             }
             StoreUpdate::TerminalsResync(mut terminals) => {
@@ -698,6 +742,62 @@ impl StoreState {
             StoreUpdate::HistoryImportOffered(offered) => self.history_import_offered = offered,
             StoreUpdate::FilesOffered(offered) => self.files_offered = offered,
             StoreUpdate::FileSearchOffered(offered) => self.file_search_offered = offered,
+            StoreUpdate::BrowserTabsOffered(offered) => self.browser_tabs_offered = offered,
+            StoreUpdate::FileTabsOffered(offered) => self.file_tabs_offered = offered,
+            StoreUpdate::BrowserTabsResync(tabs) => self.browser_tabs = tabs,
+            StoreUpdate::BrowserTabsWorkspace { workspace_id, list } => {
+                self.browser_tabs
+                    .retain(|tab| tab.workspace_id != workspace_id);
+                let active_id = list.active_tab_id;
+                self.browser_tabs
+                    .extend(list.tabs.into_iter().map(|mut tab| {
+                        if let Some(active) = active_id.as_deref() {
+                            tab.active = tab.id == active;
+                        }
+                        tab
+                    }));
+            }
+            StoreUpdate::BrowserTabChanged(tab) => {
+                if tab.active {
+                    for existing in &mut self.browser_tabs {
+                        if existing.workspace_id == tab.workspace_id {
+                            existing.active = existing.id == tab.id;
+                        }
+                    }
+                }
+                replace_by(&mut self.browser_tabs, tab, |t| t.id.clone());
+            }
+            StoreUpdate::BrowserTabClosed(closed) => {
+                self.browser_tabs.retain(|tab| tab.id != closed.tab_id);
+                for existing in &mut self.browser_tabs {
+                    if existing.workspace_id == closed.workspace_id {
+                        existing.active =
+                            closed.active_tab_id.as_deref() == Some(existing.id.as_str());
+                    }
+                }
+            }
+            StoreUpdate::FileTabsResync(tabs) => self.file_tabs = tabs,
+            StoreUpdate::FileTabsWorkspace { workspace_id, list } => {
+                self.file_tabs
+                    .retain(|tab| tab.workspace_id != workspace_id);
+                let active_id = list.active_tab_id;
+                self.file_tabs.extend(list.tabs.into_iter().map(|mut tab| {
+                    if let Some(active) = active_id.as_deref() {
+                        tab.active = tab.id == active;
+                    }
+                    tab
+                }));
+            }
+            StoreUpdate::FileTabChanged(tab) => {
+                if tab.active {
+                    for existing in &mut self.file_tabs {
+                        if existing.workspace_id == tab.workspace_id {
+                            existing.active = existing.id == tab.id;
+                        }
+                    }
+                }
+                replace_by(&mut self.file_tabs, tab, |t| t.id.clone());
+            }
             StoreUpdate::UsageOffered(offered) => self.usage_offered = offered,
             StoreUpdate::UsageResync(list) => self.usage = Some(list),
             StoreUpdate::UsageRefreshed(list) => {

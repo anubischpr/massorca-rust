@@ -26,12 +26,12 @@ use massorca_protocol::methods::devices::{
 };
 use massorca_protocol::methods::events::{
     ChangeEvent, TOPIC_ACCOUNTS_CHANGED, TOPIC_AGENT_CHANGED, TOPIC_AGENT_QUEUE_CHANGED,
-    TOPIC_CONFIG_CHANGED, TOPIC_EXTENSION_DISABLED, TOPIC_EXTENSION_ENABLED,
-    TOPIC_EXTENSION_INSTALLED, TOPIC_EXTENSION_REMOVED, TOPIC_PROJECT_ADDED, TOPIC_PROJECT_CHANGED,
-    TOPIC_PROJECT_REMOVED, TOPIC_SECRET_CHANGED, TOPIC_SECRET_REQUEST_CHANGED,
-    TOPIC_SECRET_REQUESTED, TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED,
-    TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED, TOPIC_WORKSPACE_REMOVING,
-    TOPIC_WORKSPACE_UPDATED,
+    TOPIC_BROWSER_TABS_CHANGED, TOPIC_CONFIG_CHANGED, TOPIC_EXTENSION_DISABLED,
+    TOPIC_EXTENSION_ENABLED, TOPIC_EXTENSION_INSTALLED, TOPIC_EXTENSION_REMOVED,
+    TOPIC_FILE_TABS_CHANGED, TOPIC_PROJECT_ADDED, TOPIC_PROJECT_CHANGED, TOPIC_PROJECT_REMOVED,
+    TOPIC_SECRET_CHANGED, TOPIC_SECRET_REQUEST_CHANGED, TOPIC_SECRET_REQUESTED, TOPIC_TASK_CHANGED,
+    TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED, TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED,
+    TOPIC_WORKSPACE_REMOVING, TOPIC_WORKSPACE_UPDATED,
 };
 use massorca_protocol::methods::git::commit::{GitCommitParams, GitCommitted};
 use massorca_protocol::methods::git::diff::{GitDiffFile, GitDiffFileParams};
@@ -58,6 +58,7 @@ use super::agent_forget::{self, ForgetSessionParams};
 use super::agent_queue::{self, QueueCommand};
 use super::agents;
 use super::automations::{self, AutomationCommand};
+use super::browser::{self, BrowserCommand};
 use super::calendar::{self, CalendarCommand};
 use super::chat::{self, ChatCommand, ChatMirrors, ChatWatches};
 use super::connection::{Backoff, ConnectionState, after_failed_attempt, after_loss, backoff};
@@ -194,8 +195,10 @@ pub(crate) enum Command {
     Tasks(TaskCommand),
     /// A local conversation history call (`history/1`, `history-import/1`), answered on its oneshot.
     History(HistoryCommand),
-    /// A workspace file list/search call (`files/1`, `file-search/1`), answered on its oneshot.
+    /// A workspace file list/search/tab call (`files/1`, `file-search/1`, `file-tabs/1`), answered on its oneshot.
     Files(FileCommand),
+    /// A browser tab call (`browser-tabs/1`), answered on its oneshot.
+    Browser(BrowserCommand),
     /// A paired host's Marketplace lists, read on the host's live connection; answered as a store update.
     HostRead {
         host: String,
@@ -1246,6 +1249,15 @@ impl Link {
         self.emit(StoreUpdate::FileSearchOffered(
             client.has_capability(massorca_protocol::capabilities::FILE_SEARCH),
         ));
+        let browser_tabs_offered =
+            client.has_capability(massorca_protocol::capabilities::BROWSER_TABS);
+        let file_tabs_offered = client.has_capability(massorca_protocol::capabilities::FILE_TABS);
+        self.emit(StoreUpdate::BrowserTabsOffered(browser_tabs_offered));
+        self.emit(StoreUpdate::FileTabsOffered(file_tabs_offered));
+        let browser_tabs = browser::list_all(client).await?;
+        self.emit(StoreUpdate::BrowserTabsResync(browser_tabs));
+        let file_tabs = files::list_all_tabs(client).await?;
+        self.emit(StoreUpdate::FileTabsResync(file_tabs));
         self.emit(StoreUpdate::UsageOffered(
             client.has_capability(massorca_protocol::capabilities::USAGE),
         ));
@@ -1403,7 +1415,10 @@ impl Link {
                                 history::spawn_call(client, command, &self.updates);
                             }
                             Some(Command::Files(command)) => {
-                                files::spawn_call(client, command);
+                                files::spawn_call(client, &self.updates, command);
+                            }
+                            Some(Command::Browser(command)) => {
+                                browser::spawn_call(client, &self.updates, command);
                             }
                             Some(Command::HostedServices { command, .. }) => {
                                 hosted_services::spawn_local(client, command);
@@ -1618,6 +1633,8 @@ impl Link {
                     })
                 }),
             TOPIC_AGENT_QUEUE_CHANGED => agent_queue::read_one(client, &id).await,
+            TOPIC_BROWSER_TABS_CHANGED => browser::list_workspace(client, &id).await,
+            TOPIC_FILE_TABS_CHANGED => files::list_workspace_tabs(client, &id).await,
             _ => return Outcome::Continue,
         };
         match refetched {
@@ -2006,6 +2023,7 @@ fn spawn_call(
         | Command::Tasks(_)
         | Command::History(_)
         | Command::Files(_)
+        | Command::Browser(_)
         | Command::Secret(_)
         | Command::HostedServices { .. }
         | Command::Account(_)
@@ -2085,6 +2103,7 @@ fn refuse_while_down(command: Command) {
         Command::Tasks(command) => tasks::refuse(command, &refusal),
         Command::History(command) => history::refuse(command, refusal),
         Command::Files(command) => files::refuse(command, refusal),
+        Command::Browser(command) => browser::refuse(command, refusal),
         Command::HostExtension { command, .. } => extensions::refuse_while_down(command, refusal),
         Command::HostRead { .. } => {}
         Command::HostAgentStop { reply, .. } => {

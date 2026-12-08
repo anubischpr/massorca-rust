@@ -9,6 +9,7 @@ mod agent_queue;
 mod agents;
 mod automations;
 mod bridge;
+mod browser;
 mod calendar;
 mod chat;
 mod connection;
@@ -55,6 +56,8 @@ pub(crate) use agent_queue::QueueCommand;
 #[cfg(test)]
 pub(crate) use bridge::{Command, Script};
 pub use bridge::{LinkCloser, ServiceBridge, ServiceHandle, connect_options};
+#[cfg(test)]
+pub(crate) use browser::BrowserCommand;
 pub use calendar::CAPABILITY_MISSING;
 #[cfg(test)]
 pub(crate) use chat::ChatCommand;
