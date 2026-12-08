@@ -628,3 +628,27 @@ fn a_new_terminal_starts_the_shell_the_settings_name_and_the_host_default_when_e
         })
     );
 }
+
+#[gpui::test]
+fn opening_a_session_enables_work_panel_terminal_for_its_workspace(cx: &mut TestAppContext) {
+    let (mut rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let session = crate::service::fixtures::agent("s1", "w1", 10);
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![session]))
+        .expect("the store listens");
+    cx.run_until_parked();
+
+    rig.shell.update(cx, |shell, cx| {
+        shell.open_session("s1", cx);
+        shell.model.show_region(Region::WorkPanel);
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    click(cx, "New terminal");
+    for _ in 0..PANE_WAIT_FRAMES {
+        frame(cx);
+    }
+    let (params, _reply) = create_call(&mut rig.script).expect("terminal.create is sent");
+    assert_eq!(params.workspace, "w1");
+}
