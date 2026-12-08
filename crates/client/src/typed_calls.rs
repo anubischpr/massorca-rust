@@ -36,6 +36,9 @@ use massorca_protocol::methods::skill_delete::{
     SkillsDeleteResult, SkillsTrashListParams, SkillsTrashListResult, SkillsTrashPurgeParams,
     SkillsTrashPurgeResult, SkillsTrashRestoreParams, SkillsTrashRestoreResult,
 };
+use massorca_protocol::methods::tasks::{
+    self as task_methods, TaskDispatchParams, TaskDispatchResult,
+};
 use massorca_protocol::methods::terminals::{
     self, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalDetails,
     TerminalInputParams, TerminalKillParams, TerminalList, TerminalListParams, TerminalRef,
@@ -1205,6 +1208,20 @@ impl Client {
         self.skill_delete_call(skill_delete::TRASH_PURGE, params)
             .await
     }
+
+    /// `task.dispatch`: dispatches a Board task to an existing supervised terminal or spawns a new worker terminal
+    /// (capability `task-dispatch/1`, decision 0252).
+    pub async fn task_dispatch(
+        &self,
+        params: &TaskDispatchParams,
+    ) -> Result<TaskDispatchResult, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::TASK_DISPATCH),
+            capabilities::TASK_DISPATCH,
+            task_methods::DISPATCH,
+        )?;
+        self.call(task_methods::DISPATCH, params).await
+    }
 }
 
 fn kind_ref(kind: &str) -> CredentialsKindRef {
@@ -1426,5 +1443,19 @@ mod require_offered_tests {
             }
             assert!(require_offered(true, capabilities::TERMINAL_REFERENCE, what).is_ok());
         }
+    }
+
+    #[test]
+    fn task_dispatch_needs_task_dispatch_capability() {
+        let refused = require_offered(false, capabilities::TASK_DISPATCH, "task.dispatch")
+            .expect_err("refused without task-dispatch/1");
+        match refused {
+            ClientError::CapabilityMissing { what, capability } => {
+                assert_eq!(what, "task.dispatch");
+                assert_eq!(capability, "task-dispatch/1");
+            }
+            other => panic!("unexpected refusal: {other}"),
+        }
+        assert!(require_offered(true, capabilities::TASK_DISPATCH, "task.dispatch").is_ok());
     }
 }

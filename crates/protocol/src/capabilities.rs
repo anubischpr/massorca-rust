@@ -145,6 +145,8 @@ pub const HOSTED_REVIEW_REFRESH: &str = "hosted-review-refresh/1";
 pub const SECRETS: &str = "secrets/1";
 /// Bot Teams methods (`team.*`, `task.*`) and the `team.changed` and `task.changed` topics (decision 0072).
 pub const TEAMS: &str = "teams/1";
+/// Dispatching Board tasks to existing or newly spawned supervised terminals (`task.dispatch`, decision 0252).
+pub const TASK_DISPATCH: &str = "task-dispatch/1";
 /// A team's Conference room (`team.room_list`, `team.room_post`) and the `team.room_changed` topic (decision 0102).
 pub const TEAM_ROOM: &str = "team-room/1";
 /// Choice cards in a team's room: the optional `card` field of a room line and `team.room_answer` (decision 0121). A
