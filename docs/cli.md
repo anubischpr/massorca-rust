@@ -154,9 +154,9 @@ machine.
 | `agent archive <SESSION>` | Prints the archived output of a released session. Withheld for a run that holds vault secrets, unless the caller is host-admin. |
 | `agent attach <SESSION>` | Interactive: `terminal attach` on the session's run. `Ctrl+]` detaches. |
 | `agent hook <EVENT> [PAYLOAD]` | Called by an agent's hooks inside its run: reports the event to the service. Always exits 0. |
-| `agent delegate [--from SESSION] --prompt TEXT [--kind K \| --auto] [--name N] [--title T] [--read-only] [--same-workspace] [--mode MODE]` | Starts a child session of SESSION with TEXT as its first prompt, in a new workspace of its own unless `--read-only` or `--same-workspace`, or in the parent's folder when that is a plain folder workspace. While a writing child works in the parent's own workspace, the parent waits. When the child's turn or run ends, the parent's queue gets a one-line notice. The child's title is T, or the first line of TEXT (at most 80 characters). The child runs in MODE, or its vendor's own default: never in its parent's mode. Inside an agent run (where the run's token goes with the call) a bypass MODE is refused with `agent.mode_unavailable`: a person chooses one with `agent start`. `--auto` (capability `auto-route/1`) picks the child's kind from cached `usage/1` headroom (`5h`/`weekly`, else `30d`, `60%` stale/absent fallback, `>=90%` ineligible -> `agent.no_eligible_agent`). Prints the child. |
+| `agent delegate [--from SESSION] --prompt TEXT [--kind K \| --auto] [--name N] [--title T] [--read-only] [--same-workspace] [--mode MODE] [--bring-back-policy ask\|auto\|full]` | Starts a child session of SESSION with TEXT as its first prompt, in a new workspace of its own unless `--read-only` or `--same-workspace`, or in the parent's folder when that is a plain folder workspace. While a writing child works in the parent's own workspace, the parent waits. When the child's turn or run ends, the parent's queue gets a one-line notice (or runs automatic bring-back under `auto`/`full`). The child's title is T, or the first line of TEXT (at most 80 characters). The child runs in MODE, or its vendor's own default: never in its parent's mode. Inside an agent run (where the run's token goes with the call) a bypass MODE is refused with `agent.mode_unavailable`: a person chooses one with `agent start`. `--auto` (capability `auto-route/1`) picks the child's kind from cached `usage/1` headroom (`5h`/`weekly`, else `30d`, `60%` stale/absent fallback, `>=90%` ineligible -> `agent.no_eligible_agent`). `--bring-back-policy` (capability `agent-bring-back-policy/1`) sets `ask` (default, or inherited from the parent's `--bring-back-policy`), `auto`, or `full`. Prints the child. |
 | `agent tree <SESSION>` | Shows the session's delegation tree: its root, then the root's children. |
-| `agent bring-back <CHILD> [--no-merge] [--no-prompt]` | Merges a finished child's branch into its parent's worktree with a merge commit, and tells the parent's run. |
+| `agent bring-back <CHILD> [--no-merge] [--no-prompt] [--dry-run]` | Merges a finished child's branch into its parent's worktree with a merge commit after a dry-run conflict pre-check, and tells the parent's run. `--dry-run` (alias `--check`) runs only the conflict pre-check without merging or marking the child brought back. |
 | `agent credentials import <KIND> --from <DIR> [--replace]` | Copies the kind's declared login files from `DIR` into the profile's home for the kind. Prints file names and sizes only, and says to stop using the source login. |
 | `agent credentials show <KIND>` | Shows whether the profile has a home for the kind, and which declared files are in it, with sizes. |
 | `agent credentials remove <KIND>` | Deletes the profile's home for the kind; its runs use the agent's usual home again. |
@@ -335,6 +335,18 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   start again when the kind still takes them (decision 0168); one it no longer takes is left out, and the run's `notes` say
   so. The session shows the model and effort its latest run used, as `model:` and `effort:`, with `branch:` and a
   one-line `preview:` of its result.
+- `agent launch KIND` combines workspace lookup or creation with launching an agent and prints a
+  structured launch receipt (`placement`, `launch mode`, and `delivery`; `--json` returns the full
+  `AgentLaunchReceipt`, capability `agent-launch/1`, decision 0250). Use `--workspace WORKSPACE`
+  for an existing workspace, `--project PROJECT` (with optional `--name`, `--branch`, `--base`,
+  `--existing-branch`, `--refresh-base`, `--path`, `--no-setup`, `--unique`, `--in-place`) to
+  create one, `--project PROJECT --workspace WORKSPACE --create-if-missing` to reuse a matching
+  workspace in that project or create it if absent, or neither to launch in a dedicated no-project
+  conversation folder. Choose the execution surface with `--surface terminal|chat|auto` or `--chat`,
+  adding `--fallback` when `--chat` should fall back to a terminal if structured chat is
+  unsupported (`--surface auto` always allows fallback and records the reason in the receipt).
+  `--mode` keeps selecting the agent's permission mode, `--bring-back-policy ask|auto|full` sets the default automatic bring-back policy inherited by delegated children (capability `agent-bring-back-policy/1`), and `--request-id ID` makes the launch
+  idempotent (`replayed: true`, `delivery.status: unconfirmed` on replay when a prompt was given).
 - `agent start` runs the kind's program directly in a new terminal of the workspace (no
   shell in between), with the first prompt as the kind declares. A worktree workspace holds one
   live session that is not `--read-only`; a second writing start there fails with
@@ -506,7 +518,7 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   is merged into the parent's worktree with `git merge --no-ff --no-edit`, unless
   `--no-merge`: the parent must not be `working` (`agent.parent_busy`), no other session may
   write in its workspace (`agent.workspace_busy`), and its worktree must be clean with no
-  rebase or merge stopped in it (`agent.parent_dirty`). While the merge runs, a start in that
+  rebase or merge stopped in it (`agent.parent_dirty`). Before merging, a dry-run conflict pre-check runs (`git merge-tree`); if conflicts are predicted, the merge is not started and the call fails with `agent.merge_conflict` (`data.paths`) leaving the parent worktree clean. `--dry-run` (alias `--check`) runs only that conflict pre-check without merging, prompting, or marking the child brought back. While the merge runs, a start in that
   workspace and any prompt to its sessions, even with `--force`, fail with `agent.busy`. A merge that stops on conflicts is aborted, the parent is
   left as it was, and the call fails with `agent.merge_conflict`, the conflicting paths in
   the error's `data.paths`. Unless `--no-prompt`, a live parent run then gets one prompt, by
@@ -514,7 +526,7 @@ Agents run as programs in service-owned terminals (`docs/architecture/agents.md`
   child's result on one line. A prompt the parent cannot take does not fail the call: the
   result says `prompt delivered: no` with a note. The child is marked brought back; a second
   bring-back fails with `agent.already_brought_back`. The child's workspace is kept, and
-  nothing is ever pushed.
+  nothing is ever pushed. Under `--bring-back-policy ask` (default), finishing records `bring_back_state: ready` and notifies the parent. Under `auto`, clean completion automatically runs the conflict pre-check and merges when the parent is idle and clean (aborting cleanly with `conflict` or `blocked` and notifying the parent otherwise). Under `full`, clean completion waits if the parent is working, then automatically pre-checks and merges (aborting cleanly on conflict and notifying the parent to resolve).
 - `agent credentials import KIND --from DIR` copies only the files the kind declares
   (`credentials.files`) into `<profile>/agents/homes/<KIND>/`; from then on every run of the
   kind in the profile gets the kind's home variable pointing there (decision 0056). Every

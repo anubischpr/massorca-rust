@@ -67,6 +67,7 @@ const SCOPED: &[&str] = &[
     "agent.forget",
     "agent.fork",
     "agent.hook",
+    "agent.launch",
     "agent.mark_seen",
     "agent.prompt",
     "agent.queue",
@@ -696,11 +697,23 @@ fn guard_with_member(
         }
         return Err(no_place(run, method));
     }
+    let may_create_workspace = method == "agent.launch"
+        && params
+            .get("create_if_missing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        && places
+            .iter()
+            .any(|place| matches!(place, Place::Project(_)));
     for place in &places {
         if MEMBER_READS.contains(&method) && own_team(place) {
             continue;
         }
         let Some(located) = locate(place) else {
+            // `agent.launch` with `create_if_missing` may name a workspace to create inside a verified-in-scope project.
+            if may_create_workspace && matches!(place, Place::Workspace(_)) {
+                continue;
+            }
             return Err(no_place(run, method));
         };
         require_run_scope(
@@ -1148,6 +1161,63 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    #[test]
+    fn agent_launch_is_scoped_by_workspace_and_project() {
+        assert_eq!(run_guard("agent.launch"), Some(RunGuard::Scoped));
+        assert!(
+            guard(
+                "agent.launch",
+                serde_json::json!({ "kind": "claude", "workspace": "ws-9" })
+            )
+            .is_ok()
+        );
+        assert!(
+            guard(
+                "agent.launch",
+                serde_json::json!({ "kind": "claude", "project": "proj-1" })
+            )
+            .is_ok()
+        );
+        assert!(
+            guard(
+                "agent.launch",
+                serde_json::json!({
+                    "kind": "claude",
+                    "project": "proj-1",
+                    "workspace": "future-ws",
+                    "create_if_missing": true
+                })
+            )
+            .is_ok()
+        );
+        // Existing out-of-scope workspace is still refused even with create_if_missing.
+        assert_eq!(
+            refused(
+                "agent.launch",
+                serde_json::json!({
+                    "kind": "claude",
+                    "project": "proj-1",
+                    "workspace": "ws-2",
+                    "create_if_missing": true
+                })
+            )
+            .code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+        assert_eq!(
+            refused(
+                "agent.launch",
+                serde_json::json!({ "kind": "claude", "project": "proj-2" })
+            )
+            .code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+        assert_eq!(
+            refused("agent.launch", serde_json::json!({ "kind": "claude" })).code,
+            codes::PERMISSION_RUN_SCOPE
+        );
     }
 
     /// Every core method, reads included, is classified: scoped by its params, checked by its handler, refused, or open

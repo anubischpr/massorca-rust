@@ -69,8 +69,9 @@ pub use resolve::{SearchEnv, VendorSearch};
 pub use resume_state::VendorEnv;
 pub use run_scope::RunIdentity;
 pub use sessions::{
-    AgentError, Agents, AgentsConfig, ArchivedOutput, Change, ChatOpened, DELEGATION_DEPTH_DEFAULT,
-    DELEGATION_DEPTH_MAX, DELEGATION_DEPTH_MIN, DELEGATION_DEPTH_SETTING, DelegableKind,
-    DelegationPool, Listener, MergeResult, PromptDelivered, PromptListener, RepoOps,
+    AgentError, Agents, AgentsConfig, ArchivedOutput, AutoBringBackOutcome, Change, ChatOpened,
+    DELEGATION_DEPTH_DEFAULT, DELEGATION_DEPTH_MAX, DELEGATION_DEPTH_MIN, DELEGATION_DEPTH_SETTING,
+    DelegableKind, DelegationPool, Listener, MergeCheckResult, MergeResult, PromptDelivered,
+    PromptListener, RepoOps,
 };
 pub use vendor_endpoint::{CheckedUrl, EndpointRefused};

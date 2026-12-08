@@ -85,6 +85,9 @@ pub const AGENT_ARCHIVE: &str = "agent-archive/1";
 /// `agent.start` without a `workspace`: the session runs in the conversations folder, in a folder of its own (decision
 /// 0094).
 pub const AGENT_NO_PROJECT: &str = "agent-no-project/1";
+/// Unified launch intent (`agent.launch`, decision 0250): combines workspace lookup or creation with starting a
+/// terminal or structured chat session and returns a structured launch receipt with placement and delivery details.
+pub const AGENT_LAUNCH: &str = "agent-launch/1";
 /// `model` and `effort` on `agent.start` (decision 0094): passed to the flags the kind declares for them.
 pub const AGENT_OPTIONS: &str = "agent-options/1";
 /// `attachments` on `agent.prompt` and `agent.queue` (decision 0172): files of the session's workspace sent with a prompt,
@@ -99,6 +102,9 @@ pub const AGENT_SETTINGS: &str = "agent-settings/1";
 /// `fast` on `agent.start` and `fast` on the kinds, models and sessions (decision 0165): fast mode passed to the settings the
 /// kind declares for it.
 pub const AGENT_FAST: &str = "agent-fast/1";
+/// Automatic bring-back policies (`ask`, `auto`, `full`) and dry-run conflict pre-check on
+/// `agent.delegate`, `agent.launch`, and `agent.bring_back` (decision 0251).
+pub const AGENT_BRING_BACK_POLICY: &str = "agent-bring-back-policy/1";
 /// `agent.fork` (decision 0168): a new session from a copy of an exited session's conversation, by the kind's fork form.
 pub const AGENT_FORK: &str = "agent-fork/1";
 /// `model`, `effort` and `fast` on `agent.delegate` (decision 0055, amended 2026-11-30): the child starts with them, checked
