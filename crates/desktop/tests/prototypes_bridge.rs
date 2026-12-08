@@ -1,6 +1,7 @@
 //! Bridge integration tests for `prototypes/1` (`prototype.list`, `prototype.get`,
 //! `prototypes.changed`, and `service_snapshot` / sidebar counts) against a real Service.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -300,6 +301,176 @@ async fn prototypes_bridge_syncs_sidebar_count_sets_detail_and_change_events() {
             .sets
             .iter()
             .any(|set| set.id == "20261208-010000-set001" && set.pin_count == 1)
+    })
+    .await;
+
+    stop_service(service).await;
+}
+
+#[tokio::test]
+async fn prototypes_bridge_round_trips_pin_create_update_and_delete() {
+    let home = temp_home();
+    let repo_dir = home.path().join("repo-pins");
+    init_repo(&repo_dir);
+
+    let service = start_service(home.path()).await;
+    let client = client_of(home.path()).await;
+
+    let project = client
+        .project_add(&ProjectAddParams {
+            path: repo_dir.to_string_lossy().into_owned(),
+            name: Some("Pins".to_owned()),
+            workspaces_root: Some(home.path().join("worktrees").to_string_lossy().into_owned()),
+            kind: None,
+            icon: None,
+        })
+        .await
+        .expect("project_add succeeds");
+    let workspace = client
+        .workspace_create(&WorkspaceCreateParams {
+            project: project.id.clone(),
+            name: "pins-ws".to_owned(),
+            branch: None,
+            base: None,
+            existing_branch: false,
+            refresh_base: false,
+            path: None,
+            request_id: None,
+            no_setup: true,
+            unique_name: false,
+            name_generated: false,
+            startup_agent: None,
+            in_place: true,
+        })
+        .await
+        .expect("workspace_create succeeds");
+
+    let ws_path = PathBuf::from(&workspace.path);
+    let set_dir = ws_path.join("prototypes/20261208-030000-pins01");
+    write_file(
+        &set_dir.join("request.json"),
+        &json!({
+            "title": "Checkout Pins",
+            "agent": "claude",
+            "created_at_ms": 2_000,
+            "main_direction": "A"
+        })
+        .to_string(),
+    );
+    write_file(
+        &set_dir.join("A.html"),
+        "<html><body><button class=\"cta\">Checkout</button></body></html>",
+    );
+
+    let (_bridge, handle, mut updates) = bridge_for(home.path());
+    let mut state = StoreState::default();
+    wait_for(&mut updates, &mut state, |s| {
+        s.connection.is_connected()
+            && s.loaded
+            && s.prototypes_offered
+            && s.prototypes
+                .sets
+                .iter()
+                .any(|set| set.id == "20261208-030000-pins01")
+    })
+    .await;
+
+    // 1. Create pin via ServiceHandle::prototype_annotate.
+    let created = handle
+        .prototype_annotate(PrototypeAnnotateParams {
+            id: "20261208-030000-pins01".to_owned(),
+            workspace: Some(workspace.id.clone()),
+            action: PrototypeAnnotationAction::Upsert,
+            direction: Some("A".to_owned()),
+            version: Some(1),
+            selector: Some("button.cta".to_owned()),
+            element_kind: Some("button".to_owned()),
+            label: Some("Checkout".to_owned()),
+            note: Some("Use brand blue".to_owned()),
+            edits: BTreeMap::from([
+                ("fill".to_owned(), "#1d4ed8".to_owned()),
+                ("radius".to_owned(), "8px".to_owned()),
+            ]),
+            replace_edits: true,
+            viewport: Some("phone".to_owned()),
+            x: Some(0.5),
+            y: Some(0.75),
+            ..Default::default()
+        })
+        .await
+        .expect("create pin via bridge succeeds");
+    let created_pin = created.pin.expect("created pin returned");
+    assert_eq!(created_pin.id, "pin-1");
+    assert_eq!(created_pin.viewport.as_deref(), Some("phone"));
+    assert_eq!(created_pin.x, Some(0.5));
+    assert_eq!(created_pin.y, Some(0.75));
+    assert_eq!(created.pins.len(), 1);
+
+    wait_for(&mut updates, &mut state, |s| {
+        s.prototypes
+            .sets
+            .iter()
+            .any(|set| set.id == "20261208-030000-pins01" && set.pin_count == 1)
+    })
+    .await;
+
+    // 2. Update pin with replace_edits=true -> drops `radius` and updates `fill` and `note`.
+    let updated = handle
+        .prototype_annotate(PrototypeAnnotateParams {
+            id: "20261208-030000-pins01".to_owned(),
+            workspace: Some(workspace.id.clone()),
+            action: PrototypeAnnotationAction::Upsert,
+            pin_id: Some("pin-1".to_owned()),
+            direction: Some("A".to_owned()),
+            selector: Some("button.cta".to_owned()),
+            note: Some("Updated contrast".to_owned()),
+            edits: BTreeMap::from([("fill".to_owned(), "#2563eb".to_owned())]),
+            replace_edits: true,
+            viewport: Some("desktop".to_owned()),
+            x: Some(0.4),
+            y: Some(0.6),
+            ..Default::default()
+        })
+        .await
+        .expect("update pin via bridge succeeds");
+    let updated_pin = updated.pin.expect("updated pin returned");
+    assert_eq!(updated_pin.note.as_deref(), Some("Updated contrast"));
+    assert_eq!(updated_pin.viewport.as_deref(), Some("desktop"));
+    assert_eq!(updated_pin.edits.len(), 1);
+    assert_eq!(
+        updated_pin.edits.get("fill").map(String::as_str),
+        Some("#2563eb")
+    );
+
+    let detail = handle
+        .prototype_get(PrototypeGetParams {
+            id: "20261208-030000-pins01".to_owned(),
+            workspace: Some(workspace.id.clone()),
+            include_html: true,
+        })
+        .await
+        .expect("prototype_get returns persisted pin");
+    assert_eq!(detail.pins.len(), 1);
+    assert_eq!(detail.pins[0].note.as_deref(), Some("Updated contrast"));
+
+    // 3. Delete pin via ServiceHandle::prototype_annotate and verify StoreState resyncs to 0.
+    let deleted = handle
+        .prototype_annotate(PrototypeAnnotateParams {
+            id: "20261208-030000-pins01".to_owned(),
+            workspace: Some(workspace.id.clone()),
+            action: PrototypeAnnotationAction::Delete,
+            pin_id: Some("pin-1".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("delete pin via bridge succeeds");
+    assert!(deleted.pins.is_empty());
+
+    wait_for(&mut updates, &mut state, |s| {
+        s.prototypes
+            .sets
+            .iter()
+            .any(|set| set.id == "20261208-030000-pins01" && set.pin_count == 0)
     })
     .await;
 
