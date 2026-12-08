@@ -9,9 +9,11 @@ use super::fake_user_path::FakeUserPath;
 use super::*;
 
 fn windows_env(root: &Path, store: &FakeUserPath) -> Environment {
+    let source = root.join("source").join("massorca.exe");
+    write_binary(&source);
     Environment::Windows {
         layout: Layout::windows(root),
-        target: PathBuf::from("/opt/massorca/massorca.exe"),
+        target: source,
         store: Box::new(store.clone()),
         variables: Vec::new(),
     }
@@ -46,18 +48,46 @@ fn windows_install_writes_the_command_file_and_adds_its_folder_to_the_user_path_
     let root = tempdir().expect("temp dir");
     let store = FakeUserPath::with_text(r"C:\Windows");
     let env = windows_env(root.path(), &store);
+    let layout = Layout::windows(root.path());
+    let app_exe = layout.app_executable.expect("windows app exe");
     let first = install(&env).expect("install");
     assert_eq!(first.state, State::Installed);
     assert!(first.changed);
     assert_eq!(first.bin_dir_on_path, Some(true));
     assert_eq!(
         first.points_to.as_deref(),
-        Some("/opt/massorca/massorca.exe")
+        Some(app_exe.to_str().expect("UTF-8 path"))
     );
+    assert!(app_exe.is_file());
     assert_eq!(store.writes(), 1);
     let second = install(&env).expect("second install");
     assert!(!second.changed);
     assert_eq!(store.writes(), 1);
+}
+
+#[test]
+fn windows_install_upgrades_app_binary_without_rewriting_path_or_command_file() {
+    let root = tempdir().expect("temp dir");
+    let store = FakeUserPath::with_text(r"C:\Windows");
+    let layout = Layout::windows(root.path());
+    let app_exe = layout.app_executable.clone().expect("windows app exe");
+    let v1 = root.path().join("v1").join("massorca.exe");
+    let v2 = root.path().join("v2").join("massorca.exe");
+    fs::create_dir_all(v1.parent().expect("dir")).expect("dir");
+    fs::create_dir_all(v2.parent().expect("dir")).expect("dir");
+    fs::write(&v1, b"version-1").expect("v1");
+    fs::write(&v2, b"version-2").expect("v2");
+
+    let first = install(&windows_env_for(root.path(), &store, &v1)).expect("install v1");
+    assert!(first.changed);
+    assert_eq!(store.writes(), 1);
+    assert_eq!(fs::read(&app_exe).expect("app"), b"version-1");
+
+    let second = install(&windows_env_for(root.path(), &store, &v2)).expect("upgrade v2");
+    assert!(second.changed);
+    assert_eq!(second.state, State::Installed);
+    assert_eq!(store.writes(), 1);
+    assert_eq!(fs::read(&app_exe).expect("app"), b"version-2");
 }
 
 #[test]
@@ -85,9 +115,12 @@ fn windows_install_refuses_a_foreign_command_file_before_touching_the_user_path(
 fn install_refuses_a_target_that_cmd_would_misread_before_anything_is_written() {
     let root = tempdir().expect("temp dir");
     let store = FakeUserPath::with_text(r"C:\Windows");
+    let bad_local = root.path().join("a%b");
+    let source = root.path().join("src").join("massorca.exe");
+    write_binary(&source);
     let env = Environment::Windows {
-        layout: Layout::windows(root.path()),
-        target: PathBuf::from("/opt/a%b/massorca.exe"),
+        layout: Layout::windows(&bad_local),
+        target: source,
         store: Box::new(store.clone()),
         variables: Vec::new(),
     };
@@ -95,7 +128,7 @@ fn install_refuses_a_target_that_cmd_would_misread_before_anything_is_written() 
         install(&env).expect_err("refused").code,
         "cli.invalid_target"
     );
-    assert!(!Layout::windows(root.path()).command_path.exists());
+    assert!(!Layout::windows(&bad_local).command_path.exists());
     assert_eq!(store.writes(), 0);
 }
 
@@ -147,26 +180,34 @@ fn windows_status_reports_not_on_path_then_a_different_binary() {
     write_binary(&first);
     write_binary(&other);
     let store = FakeUserPath::with_text(r"C:\Windows");
-    let env = windows_env_for(root.path(), &store, &first);
-    install(&env).expect("install");
+    let layout = Layout::windows(root.path());
+    let app_exe = layout.app_executable.expect("windows app exe");
+    install(&windows_env_for(root.path(), &store, &first)).expect("install");
     store.set_text(r"C:\Windows");
-    assert_eq!(status(&env).expect("status").state, State::NotOnPath);
+    assert_eq!(
+        status(&windows_env_for(root.path(), &store, &app_exe))
+            .expect("status")
+            .state,
+        State::NotOnPath
+    );
     let report = status(&windows_env_for(root.path(), &store, &other)).expect("status");
     assert_eq!(report.state, State::DifferentBinary);
     assert_eq!(
         report.points_to.as_deref(),
-        Some(first.to_str().expect("a UTF-8 path"))
+        Some(app_exe.to_str().expect("a UTF-8 path"))
     );
 }
 
 #[test]
 fn a_command_whose_binary_an_update_moved_is_stale_until_repair_points_it_at_the_new_binary() {
     let root = tempdir().expect("temp dir");
+    let layout = Layout::windows(root.path());
     let old = root.path().join("old").join("massorca.exe");
     let new = root.path().join("new").join("massorca.exe");
     write_binary(&old);
     let store = FakeUserPath::with_text(r"C:\Windows");
-    install(&windows_env_for(root.path(), &store, &old)).expect("install");
+    command_file::place(&layout, &old).expect("legacy command");
+    store.set_text(&format!(r"C:\Windows;{}", layout.bin_dir.display()));
     // The update moves the binary: the old copy goes and the new one is in place.
     fs::remove_dir_all(old.parent().expect("a folder")).expect("old folder");
     write_binary(&new);
@@ -212,11 +253,13 @@ fn repair_leaves_a_foreign_command_file_alone() {
 #[test]
 fn uninstall_removes_a_stale_command_its_folder_and_its_path_entry() {
     let root = tempdir().expect("temp dir");
+    let layout = Layout::windows(root.path());
     let old = root.path().join("old").join("massorca.exe");
     let new = root.path().join("new").join("massorca.exe");
     write_binary(&old);
     let store = FakeUserPath::with_text(r"C:\Windows");
-    install(&windows_env_for(root.path(), &store, &old)).expect("install");
+    command_file::place(&layout, &old).expect("legacy command");
+    store.set_text(&format!(r"C:\Windows;{}", layout.bin_dir.display()));
     fs::remove_dir_all(old.parent().expect("a folder")).expect("old folder");
     write_binary(&new);
     let current = windows_env_for(root.path(), &store, &new);

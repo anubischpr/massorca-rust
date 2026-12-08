@@ -1,5 +1,6 @@
 //! `massorca cli install|uninstall|status`: puts the `massorca` command on this user's PATH and nothing else (decision 0088).
 
+pub mod app_binary;
 pub mod command_file;
 #[cfg(test)]
 pub mod fake_user_path;
@@ -137,23 +138,29 @@ pub enum Operation {
     Status,
 }
 
-/// Points the command at this binary and makes sure its folder is on PATH. Running it again changes nothing.
+/// Points the command at the stable installed binary (`%LOCALAPPDATA%\Programs\MassOrca\app\massorca.exe` on
+/// Windows, staging it there first; or this binary on Unix) and makes sure its folder is on PATH.
 pub fn install(environment: &Environment) -> Result<Report, CliError> {
     let location = environment.layout();
-    let target = environment.target();
-    if location.platform == Platform::Windows && layout::command_file_text(target).is_none() {
-        return Err(invalid_target(target));
+    let source = environment.target();
+    let command_target = location.app_executable.as_deref().unwrap_or(source);
+    if location.platform == Platform::Windows && layout::command_file_text(command_target).is_none()
+    {
+        return Err(invalid_target(command_target));
     }
     // Read before anything changes: a PATH that cannot be read stops the install.
     let user_path = environment.user_path()?;
-    let observed = observe_command(location, target)?;
-    let step = plan::install_step(&observed, target, location.platform);
+    let observed = observe_command(location, command_target)?;
+    let step = plan::install_step(&observed, command_target, location.platform);
     if step == InstallStep::Refuse {
         return Err(conflict(location, Operation::Install));
     }
     let mut changed = false;
+    if let Some(app_exe) = location.app_executable.as_deref() {
+        changed |= app_binary::stage(source, app_exe)?;
+    }
     if step != InstallStep::Keep {
-        command_file::place(location, target)?;
+        command_file::place(location, command_target)?;
         changed = true;
     }
     if let (
@@ -165,7 +172,7 @@ pub fn install(environment: &Environment) -> Result<Report, CliError> {
     {
         changed |= add_bin_dir_to_user_path(&**store, variables, &value, location)?;
     }
-    report(environment, changed)
+    report_for(environment, command_target, changed)
 }
 
 /// Removes the command this install made, and its PATH entry once nothing else is in its folder.
@@ -180,6 +187,9 @@ pub fn uninstall(environment: &Environment) -> Result<Report, CliError> {
             changed = true;
         }
         UninstallStep::Nothing => {}
+    }
+    if let Some(app_dir) = location.app_dir.as_deref() {
+        app_binary::cleanup_stale_files(app_dir);
     }
     if let Environment::Windows {
         store, variables, ..
@@ -311,8 +321,12 @@ fn observe_command(location: &Layout, target: &Path) -> io::Result<Observed> {
 
 /// The state of the command as it is now, and whether this run changed anything.
 fn report(environment: &Environment, changed: bool) -> Result<Report, CliError> {
+    report_for(environment, environment.target(), changed)
+}
+
+fn report_for(environment: &Environment, target: &Path, changed: bool) -> Result<Report, CliError> {
     let location = environment.layout();
-    let observed = observe_command(location, environment.target())?;
+    let observed = observe_command(location, target)?;
     let on_path = environment.bin_dir_on_path();
     let points_to = match &observed {
         Observed::Ours { points_to } | Observed::Gone { points_to } => {
@@ -321,13 +335,13 @@ fn report(environment: &Environment, changed: bool) -> Result<Report, CliError> 
         Observed::Missing | Observed::Foreign => None,
     };
     Ok(Report {
-        state: plan::classify(&observed, environment.target(), location.platform, on_path),
+        state: plan::classify(&observed, target, location.platform, on_path),
         method: match location.platform {
             Platform::Unix => "symlink",
             Platform::Windows => "command_file",
         },
         command: location.command_path.display().to_string(),
-        target: environment.target().display().to_string(),
+        target: target.display().to_string(),
         points_to,
         bin_dir: location.bin_dir.display().to_string(),
         bin_dir_on_path: on_path,
