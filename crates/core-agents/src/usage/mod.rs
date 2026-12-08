@@ -33,6 +33,24 @@ pub struct UsageReading {
     pub observed_at_ms: Option<i64>,
 }
 
+/// Token counts observed for one finished agent run (AUTO-07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunTokenUsage {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
+
+/// Identifies the vendor logs and time window of one finished agent run.
+#[derive(Debug, Clone, Copy)]
+pub struct RunUsageQuery<'a> {
+    pub kind: &'a str,
+    pub home: &'a Path,
+    pub agent_ref: Option<&'a str>,
+    pub workspace_path: Option<&'a Path>,
+    pub since_ms: i64,
+    pub until_ms: i64,
+}
+
 /// Whether `kind` has a usage reader.
 pub fn supports(kind: &str) -> bool {
     !sources(kind).is_empty()
@@ -71,11 +89,35 @@ pub fn read(kind: &str, home: &Path, now_ms: i64) -> io::Result<Option<UsageRead
     failure.map_or(Ok(None), Err)
 }
 
+/// Reads token counts for one finished run of `query.kind` from `query.home` within
+/// `[query.since_ms, query.until_ms]`. Returns `Ok(None)` when the kind is unsupported, no logs match, or
+/// multiple sessions match ambiguously.
+pub fn read_run_usage(query: &RunUsageQuery<'_>) -> io::Result<Option<RunTokenUsage>> {
+    match query.kind {
+        claude::KIND => claude::read_run(query),
+        codex::KIND => codex::read_run(query),
+        _ => Ok(None),
+    }
+}
+
 /// The `.jsonl` files under `root`, at most `depth` folders down, modified since `LOOKBACK` before `now_ms`, newest
 /// first and at most `MAX_FILES`. Links are not followed, `root` included. `None` when `root` does not exist or is not a
 /// plain folder.
 fn recent_logs(root: &Path, depth: usize, now_ms: i64) -> io::Result<Option<Vec<PathBuf>>> {
     let since = system_time(now_ms).checked_sub(LOOKBACK);
+    logs_since(root, depth, since)
+}
+
+/// The `.jsonl` files under `root`, at most `depth` folders down, newest first and at most `MAX_FILES`.
+fn all_logs(root: &Path, depth: usize) -> io::Result<Option<Vec<PathBuf>>> {
+    logs_since(root, depth, None)
+}
+
+fn logs_since(
+    root: &Path,
+    depth: usize,
+    since: Option<SystemTime>,
+) -> io::Result<Option<Vec<PathBuf>>> {
     let found = log_files::walk(root, depth, since)?;
     Ok(found.map(|found| {
         found
@@ -84,6 +126,29 @@ fn recent_logs(root: &Path, depth: usize, now_ms: i64) -> io::Result<Option<Vec<
             .map(|(_, path)| path)
             .collect()
     }))
+}
+
+fn same_folder(logged: &str, workspace: &Path) -> bool {
+    normal_folder(logged) == normal_folder(&workspace.to_string_lossy())
+}
+
+fn normal_folder(path: &str) -> String {
+    let path = path
+        .strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .trim_end_matches(['\\', '/']);
+    if cfg!(windows) {
+        path.replace('/', "\\").to_lowercase()
+    } else {
+        path.to_owned()
+    }
+}
+
+fn tokens_to_i64(input: u64, output: u64) -> RunTokenUsage {
+    RunTokenUsage {
+        input_tokens: i64::try_from(input).unwrap_or(i64::MAX),
+        output_tokens: i64::try_from(output).unwrap_or(i64::MAX),
+    }
 }
 
 fn system_time(ms: i64) -> SystemTime {

@@ -4,7 +4,7 @@ use massorca_protocol::methods::usage::WindowKind;
 use serde_json::json;
 
 use super::{NOW, iso, write_lines};
-use crate::usage::{HOUR_MS, MINUTE_MS, read};
+use crate::usage::{HOUR_MS, MINUTE_MS, RunTokenUsage, RunUsageQuery, read, read_run_usage};
 use std::fs;
 
 fn reply(at_ms: i64, id: &str, input: u64, output: u64) -> serde_json::Value {
@@ -111,4 +111,100 @@ fn claude_limit_notices_mark_their_window_until_the_reset() {
         .unwrap()
         .unwrap();
     assert!(!later.windows[0].limited);
+}
+
+#[test]
+fn claude_run_usage_sums_replies_in_window_and_deduplicates_content_blocks() {
+    let home = tempfile::tempdir().unwrap();
+    let session_id = "0195c0de-0000-7000-8000-0000000000a1";
+    let log = home
+        .path()
+        .join("projects")
+        .join("-work-app")
+        .join(format!("{session_id}.jsonl"));
+    write_lines(
+        &log,
+        &[
+            // Before window (previous turn in reused session).
+            reply(NOW - 20 * MINUTE_MS, "old", 500, 99),
+            // Two blocks of one reply inside the window: counted once, including cache input tokens.
+            json!({
+                "type": "assistant", "timestamp": iso(NOW - 5 * MINUTE_MS),
+                "sessionId": session_id, "requestId": "req_1",
+                "message": {
+                    "id": "msg_1", "role": "assistant", "content": [],
+                    "usage": {
+                        "input_tokens": 100,
+                        "cache_creation_input_tokens": 20,
+                        "cache_read_input_tokens": 30,
+                        "output_tokens": 40
+                    }
+                }
+            }),
+            json!({
+                "type": "assistant", "timestamp": iso(NOW - 5 * MINUTE_MS),
+                "sessionId": session_id, "requestId": "req_1",
+                "message": {
+                    "id": "msg_1", "role": "assistant", "content": [],
+                    "usage": {
+                        "input_tokens": 100,
+                        "cache_creation_input_tokens": 20,
+                        "cache_read_input_tokens": 30,
+                        "output_tokens": 40
+                    }
+                }
+            }),
+            reply(NOW - MINUTE_MS, "b", 10, 5),
+        ],
+    );
+
+    let found = read_run_usage(&RunUsageQuery {
+        kind: "claude",
+        home: home.path(),
+        agent_ref: Some(session_id),
+        workspace_path: None,
+        since_ms: NOW - 10 * MINUTE_MS,
+        until_ms: NOW,
+    })
+    .unwrap();
+    assert_eq!(
+        found,
+        Some(RunTokenUsage {
+            input_tokens: 160,
+            output_tokens: 45,
+        })
+    );
+}
+
+#[test]
+fn claude_run_usage_returns_none_when_ambiguous_without_ref() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("app");
+    write_lines(
+        &home.path().join("projects").join("p1").join("s1.jsonl"),
+        &[json!({
+            "type": "assistant", "timestamp": iso(NOW - MINUTE_MS),
+            "cwd": workspace, "sessionId": "s1", "requestId": "r1",
+            "message": { "id": "m1", "usage": { "input_tokens": 10, "output_tokens": 2 } }
+        })],
+    );
+    write_lines(
+        &home.path().join("projects").join("p2").join("s2.jsonl"),
+        &[json!({
+            "type": "assistant", "timestamp": iso(NOW - MINUTE_MS),
+            "cwd": workspace, "sessionId": "s2", "requestId": "r2",
+            "message": { "id": "m2", "usage": { "input_tokens": 20, "output_tokens": 3 } }
+        })],
+    );
+
+    let ambiguous = read_run_usage(&RunUsageQuery {
+        kind: "claude",
+        home: home.path(),
+        agent_ref: None,
+        workspace_path: Some(&workspace),
+        since_ms: NOW - 5 * MINUTE_MS,
+        until_ms: NOW,
+    })
+    .unwrap();
+    assert_eq!(ambiguous, None);
 }

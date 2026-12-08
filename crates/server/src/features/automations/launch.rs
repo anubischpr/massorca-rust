@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
+use massorca_core_agents::history::UsualHomes;
 use massorca_core_agents::{Agents, SecretGrant};
 use massorca_core_store::{AutomationRow, AutomationRunRow, Store, destination, now_ms};
 use massorca_core_workspace::Workspaces;
@@ -67,6 +68,7 @@ pub(super) fn dispatch(
     store: &Store,
     agents: &Agents,
     workspaces: &Workspaces,
+    usual_homes: &UsualHomes,
     automation: &AutomationRow,
     run: &AutomationRunRow,
     revision: i64,
@@ -76,7 +78,7 @@ pub(super) fn dispatch(
     // A Done that landed before the run named its session would never reach the listener otherwise.
     if let Some(session) = &dispatched.session
         && let Ok(view) = agents.show(session)
-        && let Err(error) = settle_session(store, &view)
+        && let Err(error) = settle_session(store, agents, usual_homes, &view)
     {
         tracing::warn!(code = %error.code, "a run that ended at once could not be settled: {}", error.message);
     }

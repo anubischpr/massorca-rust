@@ -149,3 +149,166 @@ fn run_without_now_is_refused_and_starts_nothing() {
     );
     assert_eq!(runs(&sandbox, &id)["runs"], json!([]));
 }
+
+fn configure_vendor_fake(sandbox: &Sandbox, package: &str, kind: &str) {
+    sandbox.json_ok("default", &["extension", "install", package, "--yes"]);
+    sandbox.json_ok(
+        "default",
+        &[
+            "agent",
+            "settings",
+            "set",
+            kind,
+            "--program",
+            env!("CARGO_BIN_EXE_massorca-fake-agent"),
+        ],
+    );
+}
+
+fn add_folder_project(sandbox: &Sandbox) {
+    let folder = sandbox.home().join("app");
+    std::fs::create_dir_all(&folder).expect("create the folder");
+    sandbox.json_ok(
+        "default",
+        &[
+            "project",
+            "add",
+            folder.to_str().expect("utf-8 path"),
+            "--name",
+            "app",
+            "--folder",
+        ],
+    );
+}
+
+#[test]
+fn a_claude_run_captures_and_displays_real_token_usage_from_a_temporary_home() {
+    let sandbox = Sandbox::new();
+    let claude_dir = sandbox.home().join("claude-home");
+    sandbox.set_env(
+        "CLAUDE_CONFIG_DIR",
+        claude_dir.to_str().expect("utf-8 path"),
+    );
+    sandbox.set_env("FAKE_AGENT_USAGE_TOKENS", "120,45");
+    configure_vendor_fake(&sandbox, "catalogue:massorca.claude", "claude");
+    add_folder_project(&sandbox);
+
+    let created = sandbox.json_ok(
+        "default",
+        &[
+            "automations",
+            "create",
+            "Claude PRs",
+            "--project",
+            "app",
+            "--agent",
+            "claude",
+            "--prompt",
+            "Summarise the open pull requests",
+            "--time",
+            "09:00",
+            "--zone",
+            "UTC",
+        ],
+    );
+    let id = created["id"].as_str().expect("an id").to_owned();
+
+    let run = sandbox.json_ok("default", &["automations", "run", &id, "--now"]);
+    assert_eq!(run["number"], 1, "{run}");
+
+    let completed = eventually("the claude run completes with usage", || {
+        let listed = runs(&sandbox, &id);
+        let first = listed["runs"][0].clone();
+        (first["state"] == "completed").then_some(first)
+    });
+    assert_eq!(completed["outcome"], "success", "{completed}");
+    assert_eq!(completed["usage"]["status"], "known", "{completed}");
+    assert_eq!(completed["usage"]["input_tokens"], 120, "{completed}");
+    assert_eq!(completed["usage"]["output_tokens"], 45, "{completed}");
+    assert!(completed["usage"].get("reason").is_none(), "{completed}");
+
+    let text = stdout_text(
+        &sandbox
+            .run("default", &["automations", "runs", &id])
+            .success(),
+    );
+    assert!(text.contains("run 1 completed for "), "{text}");
+    assert!(text.contains("120 in, 45 out tokens"), "{text}");
+}
+
+#[test]
+fn a_codex_run_captures_token_usage_from_a_temporary_home_and_windows_reused_runs() {
+    let sandbox = Sandbox::new();
+    let codex_dir = sandbox.home().join("codex-home");
+    sandbox.set_env("CODEX_HOME", codex_dir.to_str().expect("utf-8 path"));
+    sandbox.set_env("FAKE_AGENT_USAGE_TOKENS", "200,75");
+    configure_vendor_fake(&sandbox, "catalogue:massorca.codex", "codex");
+    add_folder_project(&sandbox);
+
+    let ws_dir = sandbox.home().join("feature");
+    std::fs::create_dir_all(&ws_dir).expect("create workspace dir");
+    let workspace = sandbox.json_ok(
+        "default",
+        &[
+            "workspace",
+            "create",
+            "app",
+            "feature",
+            "--path",
+            ws_dir.to_str().expect("utf-8 path"),
+        ],
+    );
+    let ws_id = workspace["id"].as_str().expect("workspace id").to_owned();
+
+    let created = sandbox.json_ok(
+        "default",
+        &[
+            "automations",
+            "create",
+            "Codex Check",
+            "--project",
+            "app",
+            "--agent",
+            "codex",
+            "--prompt",
+            "Check changes",
+            "--time",
+            "09:00",
+            "--zone",
+            "UTC",
+            "--workspace",
+            &ws_id,
+            "--reuse-session",
+        ],
+    );
+    let id = created["id"].as_str().expect("an id").to_owned();
+
+    let first = sandbox.json_ok("default", &["automations", "run", &id, "--now"]);
+    let session_id = first["session_id"].as_str().expect("session id").to_owned();
+    let run1 = eventually("first codex run completes", || {
+        let listed = runs(&sandbox, &id);
+        let row = listed["runs"][0].clone();
+        (row["state"] == "completed").then_some(row)
+    });
+    assert_eq!(run1["usage"]["status"], "known", "{run1}");
+    assert_eq!(run1["usage"]["input_tokens"], 200, "{run1}");
+    assert_eq!(run1["usage"]["output_tokens"], 75, "{run1}");
+
+    let second = sandbox.json_ok("default", &["automations", "run", &id, "--now"]);
+    assert_eq!(second["session_id"], session_id.as_str(), "{second}");
+    let run2 = eventually("reused codex run completes", || {
+        let listed = runs(&sandbox, &id);
+        let row = listed["runs"][0].clone();
+        (row["number"] == 2 && row["state"] == "completed").then_some(row)
+    });
+    assert_eq!(run2["usage"]["status"], "known", "{run2}");
+    assert_eq!(run2["usage"]["input_tokens"], 200, "{run2}");
+    assert_eq!(run2["usage"]["output_tokens"], 75, "{run2}");
+
+    let text = stdout_text(
+        &sandbox
+            .run("default", &["automations", "runs", &id])
+            .success(),
+    );
+    assert!(text.contains("200 in, 75 out tokens"), "{text}");
+}

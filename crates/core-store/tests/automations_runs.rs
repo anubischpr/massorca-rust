@@ -346,17 +346,32 @@ fn a_reused_run_completes_only_on_a_done_after_its_prompt_was_recorded() {
     );
     assert!(
         store
-            .complete_automation_run_by_session("s1", "success", Some("stale"), 10, 12)
+            .complete_automation_run_by_session("s1", "success", Some("stale"), None, None, 10, 12)
             .unwrap()
             .is_none()
     );
     let ended = store
-        .complete_automation_run_by_session("s1", "success", Some("done"), 11, 13)
+        .complete_automation_run_by_session(
+            "s1",
+            "success",
+            Some("done"),
+            Some(120),
+            Some(45),
+            11,
+            13,
+        )
         .unwrap()
         .expect("a Done after the prompt ends the run");
     assert_eq!(ended.state, run_state::COMPLETED);
     assert_eq!(ended.result.as_deref(), Some("done"));
+    assert_eq!(ended.input_tokens, Some(120));
+    assert_eq!(ended.output_tokens, Some(45));
     assert_eq!(ended.reuse_baseline_ms, Some(10));
+    let listed = store
+        .list_automation_runs(&automation.id, 10, None)
+        .unwrap();
+    assert_eq!(listed[0].input_tokens, Some(120));
+    assert_eq!(listed[0].output_tokens, Some(45));
 }
 
 #[test]
@@ -442,7 +457,7 @@ fn a_session_serves_one_run_in_progress_and_a_claim_after_it_ends_succeeds() {
     );
     assert!(
         store
-            .complete_automation_run_by_session("s1", "success", Some("done"), 13, 14)
+            .complete_automation_run_by_session("s1", "success", Some("done"), None, None, 13, 14)
             .unwrap()
             .is_some()
     );

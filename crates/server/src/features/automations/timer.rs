@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use massorca_core_agents::history::UsualHomes;
 use massorca_core_agents::{Agents, Change};
 use massorca_core_schedule::{ClaimDecision, decide_claim, runs_within_grace};
 use massorca_core_store::{AutomationRow, AutomationRunRow, Store, now_ms, run_state};
@@ -67,8 +68,9 @@ async fn follow_schedule(state: Arc<AppState>, mut signal: ShutdownSignal) {
 
 async fn sweep(state: &Arc<AppState>) -> bool {
     let started_at = state.started_at_ms;
+    let usual_homes = state.usual_homes.clone();
     let settled = blocking_state(state, move |store, agents| {
-        let ended = reattach(store, agents, started_at)?;
+        let ended = reattach(store, agents, &usual_homes, started_at)?;
         let settled = store
             .settle_dispatching_automation_runs(
                 started_at,
@@ -102,14 +104,19 @@ async fn sweep(state: &Arc<AppState>) -> bool {
 
 /// Attaches the runs whose agent started before the stop saved it, and ends those whose session already ended. Returns
 /// the automations whose runs ended.
-fn reattach(store: &Store, agents: &Agents, started_at: i64) -> Result<Vec<String>, ErrorBody> {
+fn reattach(
+    store: &Store,
+    agents: &Agents,
+    usual_homes: &UsualHomes,
+    started_at: i64,
+) -> Result<Vec<String>, ErrorBody> {
     let mut ended = Vec::new();
     for session in store
         .reattach_dispatching_automation_runs(started_at, RUN_REQUEST_PREFIX)
         .map_err(store_error)?
     {
         let settled = match agents.show(&session) {
-            Ok(view) => settle_session(store, &view)?,
+            Ok(view) => settle_session(store, agents, usual_homes, &view)?,
             Err(error) if error.code == codes::AGENT_NOT_FOUND => {
                 settle_forgotten(store, &session)?
             }
@@ -128,7 +135,7 @@ fn reattach(store: &Store, agents: &Agents, started_at: i64) -> Result<Vec<Strin
                 store
                     .mark_automation_run_dispatched(&run, &session, &view.workspace_id, now_ms())
                     .map_err(store_error)?;
-                ended.extend(settle_session(store, &view)?);
+                ended.extend(settle_session(store, agents, usual_homes, &view)?);
             }
             Ok(_) => {}
             Err(error) if error.code == codes::AGENT_NOT_FOUND => {}
@@ -142,6 +149,7 @@ fn reattach(store: &Store, agents: &Agents, started_at: i64) -> Result<Vec<Strin
 async fn check(state: &Arc<AppState>) {
     let now = now_ms();
     let workspaces = Arc::clone(&state.workspaces);
+    let usual_homes = state.usual_homes.clone();
     let outcome = blocking_state(state, move |store, agents| {
         tick(
             store,
@@ -151,7 +159,15 @@ async fn check(state: &Arc<AppState>) {
                     .or_else(|| session_refusal(store, agents, automation))
             },
             &mut |automation, run, revision| {
-                dispatch(store, agents, &workspaces, automation, run, revision)
+                dispatch(
+                    store,
+                    agents,
+                    &workspaces,
+                    &usual_homes,
+                    automation,
+                    run,
+                    revision,
+                )
             },
         )
     })

@@ -4,7 +4,8 @@
 use massorca_protocol::methods::automations::{
     Automation, AutomationCadence, AutomationDestination, AutomationDestinationKind,
     AutomationList, AutomationOwnerHost, AutomationOwnerState, AutomationOwnership, AutomationRun,
-    AutomationRunList, AutomationRunState, AutomationWeekday,
+    AutomationRunList, AutomationRunState, AutomationRunUsage, AutomationUsageStatus,
+    AutomationWeekday,
 };
 
 use crate::time_text::utc_minute;
@@ -200,7 +201,7 @@ fn weekday_word(day: Option<AutomationWeekday>) -> &'static str {
     }
 }
 
-/// One line for a run: its number, state, when it stands for, and why it did not run when it did not.
+/// One line for a run: its number, state, when it stands for, token usage when known, and why it did not run when it did not.
 pub fn run_line(run: &AutomationRun) -> String {
     let mut line = format!(
         "run {} {} for {}",
@@ -211,10 +212,25 @@ pub fn run_line(run: &AutomationRun) -> String {
     if run.occurrences > 1 {
         line.push_str(&format!(" ({} occurrences)", run.occurrences));
     }
+    if let Some(usage) = usage_text(&run.usage) {
+        line.push_str(&format!(" ({usage})"));
+    }
     if let Some(reason) = &run.reason {
         line.push_str(&format!(": {reason}"));
     }
     line
+}
+
+fn usage_text(usage: &AutomationRunUsage) -> Option<String> {
+    if usage.status != AutomationUsageStatus::Known {
+        return None;
+    }
+    match (usage.input_tokens, usage.output_tokens) {
+        (Some(input), Some(output)) => Some(format!("{input} in, {output} out tokens")),
+        (Some(input), None) => Some(format!("{input} in tokens")),
+        (None, Some(output)) => Some(format!("{output} out tokens")),
+        (None, None) => None,
+    }
 }
 
 /// One row per run, newest first, then the cursor of the next page when there is one.
@@ -241,5 +257,59 @@ fn run_state_text(state: AutomationRunState) -> &'static str {
         AutomationRunState::SkippedNeedsInteractiveAuth => "skipped (needs sign-in)",
         AutomationRunState::DispatchFailed => "failed",
         AutomationRunState::Unknown => "unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use massorca_protocol::methods::automations::{
+        AutomationRun, AutomationRunState, AutomationRunTrigger, AutomationRunUsage,
+        AutomationUsageStatus,
+    };
+
+    use super::run_line;
+
+    #[test]
+    fn run_line_includes_known_token_counts_and_omits_unavailable_usage() {
+        let base = AutomationRun {
+            id: "r1".to_owned(),
+            automation_id: "a1".to_owned(),
+            number: 1,
+            trigger: AutomationRunTrigger::Manual,
+            state: AutomationRunState::Completed,
+            scheduled_for_ms: 0,
+            occurrences: 1,
+            outcome: None,
+            session_id: None,
+            workspace_id: None,
+            reason: None,
+            reason_code: None,
+            result: None,
+            usage: AutomationRunUsage {
+                status: AutomationUsageStatus::Unavailable,
+                reason: Some("the agent session reports no token usage".to_owned()),
+                input_tokens: None,
+                output_tokens: None,
+            },
+            started_at_ms: None,
+            ended_at_ms: None,
+            created_at_ms: 0,
+            fallback_from_session: None,
+        };
+        assert_eq!(run_line(&base), "run 1 completed for 1970-01-01 00:00 UTC");
+
+        let known = AutomationRun {
+            usage: AutomationRunUsage {
+                status: AutomationUsageStatus::Known,
+                reason: None,
+                input_tokens: Some(120),
+                output_tokens: Some(45),
+            },
+            ..base
+        };
+        assert_eq!(
+            run_line(&known),
+            "run 1 completed for 1970-01-01 00:00 UTC (120 in, 45 out tokens)"
+        );
     }
 }

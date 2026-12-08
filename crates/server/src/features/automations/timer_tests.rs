@@ -267,7 +267,15 @@ fn a_run_whose_owner_changes_after_its_claim_is_failed_and_starts_nothing() {
                 .set_automation_owner(&automation.id, &OwnerHost::ThisHost)
                 .unwrap();
             launched += 1;
-            dispatch(&store, &agents, &workspaces, automation, run, revision)
+            dispatch(
+                &store,
+                &agents,
+                &workspaces,
+                &massorca_core_agents::history::UsualHomes::default(),
+                automation,
+                run,
+                revision,
+            )
         },
     )
     .unwrap();
