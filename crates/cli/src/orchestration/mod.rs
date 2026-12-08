@@ -1,5 +1,5 @@
 //! `massorca orchestration ...`: Runs, their tasks and request receipts for coordinator agents (CLI-12, decision 0190).
-//! Apart from `massorca task`, the Bot Teams Board.
+//! Apart from `massorca task` (including `massorca task dispatch`, decision 0252) on the Bot Teams Board.
 //!
 //! A command run inside a MassOrca terminal reads the terminal's id from `MASSORCA_TERMINAL_ID`, which the service sets
 //! in every terminal it starts with its `MASSORCA_HOME` and `MASSORCA_PROFILE`. The id is sent only to that service:

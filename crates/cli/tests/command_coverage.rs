@@ -318,6 +318,7 @@ fn every_cli_command_with_a_service_request_has_a_core_descriptor() {
             "team.update",
             "team.show",
             "task.create",
+            "task.dispatch",
             "task.done",
             "task.start",
             "task.list",

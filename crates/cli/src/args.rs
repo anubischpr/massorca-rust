@@ -179,7 +179,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: TeamCommand,
     },
-    /// Creates, lists, shows, finishes and removes the tasks on a team's Board.
+    /// Creates, lists, shows, starts, dispatches, finishes and removes the tasks on a team's Board.
     Task {
         #[command(subcommand)]
         command: TaskCommand,
