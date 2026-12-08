@@ -244,3 +244,7 @@ pub const ORCHESTRATION: &str = "orchestration/1";
 pub const AGENT_RUN_IDENTITY: &str = "agent-run-identity/1";
 /// `marketplace.catalog.audit` (SKL-43): every Marketplace row on the host, with whether its page opens. Read only.
 pub const MARKETPLACE_AUDIT: &str = "marketplace-audit/1";
+/// Per-workspace browser tabs (`browser.open`, `browser.list`, `browser.switch`, `browser.close`, decision 0254).
+pub const BROWSER_TABS: &str = "browser-tabs/1";
+/// Per-workspace file and diff tabs (`file.open`, `file.diff`, `file.tabs`, decision 0254).
+pub const FILE_TABS: &str = "file-tabs/1";

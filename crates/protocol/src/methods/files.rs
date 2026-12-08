@@ -13,6 +13,15 @@ pub const READ: &str = "file.read";
 pub const READ_RECORDED: &str = "file.read_recorded";
 /// Params: [`FileSearchParams`]. Result: [`FileSearch`].
 pub const SEARCH: &str = "file.search";
+/// Params: [`FileOpenParams`]. Result: [`FileTab`]. Offered with [`crate::capabilities::FILE_TABS`].
+pub const OPEN: &str = "file.open";
+/// Params: [`FileDiffTabParams`]. Result: [`FileTab`]. Offered with [`crate::capabilities::FILE_TABS`].
+pub const DIFF: &str = "file.diff";
+/// Params: [`FileTabsParams`]. Result: [`FileTabsList`]. Offered with [`crate::capabilities::FILE_TABS`].
+pub const TABS: &str = "file.tabs";
+
+/// Maximum file/diff tabs kept per workspace in the service's in-memory registry.
+pub const MAX_TABS_PER_WORKSPACE: usize = 64;
 
 /// Matches returned when the caller sets no limit.
 pub const DEFAULT_SEARCH_LIMIT: u32 = 20;
@@ -170,6 +179,106 @@ pub fn looks_binary(bytes: &[u8]) -> bool {
     bytes.contains(&0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileTabKind {
+    File,
+    Diff,
+    /// A tab kind this client does not know, sent by a newer service.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Which git comparison a `file.diff` tab displays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum FileDiffTarget {
+    Unstaged,
+    Staged,
+    Head,
+    Range {
+        from: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTab {
+    pub id: String,
+    pub workspace_id: String,
+    pub kind: FileTabKind,
+    /// Workspace-relative portable path (`/` separators).
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub preview: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focus: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub active: bool,
+    /// Comparison mode when `kind` is [`FileTabKind::Diff`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_target: Option<FileDiffTarget>,
+    /// Linked browser tab id when `file.open --preview` opened an HTML preview in the browser pane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_tab_id: Option<String>,
+    /// Preview URL when `preview` opened a browser preview tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileOpenParams {
+    pub workspace: String,
+    /// Workspace-relative path, with `/` separators.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub preview: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focus: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiffTabParams {
+    pub workspace: String,
+    /// Workspace-relative path, with `/` separators.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub staged: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub head: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub preview: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focus: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTabsParams {
+    /// Optional workspace selector; absent lists across workspaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTabsList {
+    pub tabs: Vec<FileTab>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab_id: Option<String>,
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -183,8 +292,10 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        FileEntry, FileKind, FileList, FileListParams, FileMatch, FileRead, FileReadParams,
-        FileReadRecordedParams, FileSearch, FileSearchParams, READ_RECORDED,
+        DIFF, FileDiffTabParams, FileDiffTarget, FileEntry, FileKind, FileList, FileListParams,
+        FileMatch, FileOpenParams, FileRead, FileReadParams, FileReadRecordedParams, FileSearch,
+        FileSearchParams, FileTab, FileTabKind, FileTabsList, FileTabsParams, OPEN, READ_RECORDED,
+        TABS,
     };
 
     #[test]
@@ -279,5 +390,73 @@ mod tests {
         .unwrap();
         assert_eq!(bytes.decoded(), Some(vec![0]));
         assert!(bytes.binary);
+    }
+
+    #[test]
+    fn file_and_diff_tabs_keep_their_wire_shape_and_decode_from_older_or_newer_peers() {
+        assert_eq!(OPEN, "file.open");
+        assert_eq!(DIFF, "file.diff");
+        assert_eq!(TABS, "file.tabs");
+
+        let open: FileOpenParams =
+            serde_json::from_value(json!({ "workspace": "w", "path": "index.html" })).unwrap();
+        assert!(!open.preview);
+        assert!(!open.focus);
+        assert_eq!(
+            serde_json::to_value(&open).unwrap(),
+            json!({ "workspace": "w", "path": "index.html" })
+        );
+
+        let diff: FileDiffTabParams = serde_json::from_value(
+            json!({ "workspace": "w", "path": "src/lib.rs", "staged": true, "preview": true }),
+        )
+        .unwrap();
+        assert!(diff.staged);
+        assert!(diff.preview);
+        assert!(!diff.head);
+
+        let tab: FileTab = serde_json::from_value(json!({
+            "id": "ftab-1",
+            "workspace_id": "w",
+            "kind": "notebook_v2",
+            "path": "src/lib.rs",
+            "diff_target": { "mode": "range", "from": "HEAD~1" }
+        }))
+        .unwrap();
+        assert_eq!(tab.kind, FileTabKind::Unknown);
+        assert_eq!(
+            tab.diff_target,
+            Some(FileDiffTarget::Range {
+                from: "HEAD~1".to_owned(),
+                to: None
+            })
+        );
+
+        let list = FileTabsList {
+            tabs: vec![FileTab {
+                id: "ftab-2".to_owned(),
+                workspace_id: "w".to_owned(),
+                kind: FileTabKind::Diff,
+                path: "README.md".to_owned(),
+                title: Some("README.md".to_owned()),
+                preview: true,
+                focus: true,
+                active: true,
+                diff_target: Some(FileDiffTarget::Unstaged),
+                browser_tab_id: None,
+                preview_url: None,
+                created_at_ms: 10,
+                updated_at_ms: 10,
+            }],
+            active_tab_id: Some("ftab-2".to_owned()),
+        };
+        let encoded = serde_json::to_value(&list).unwrap();
+        assert_eq!(
+            serde_json::from_value::<FileTabsList>(encoded).unwrap(),
+            list
+        );
+
+        let tabs_params: FileTabsParams = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(tabs_params.workspace, None);
     }
 }

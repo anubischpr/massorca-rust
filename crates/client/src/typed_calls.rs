@@ -18,6 +18,10 @@ use massorca_protocol::methods::agents::{
     ImportCandidatesParams, KindSettings, KindSettingsCleared, KindSettingsRef,
     KindSettingsSetParams, PromptReceipt, QueuedPrompt,
 };
+use massorca_protocol::methods::browser::{
+    self, BrowserCloseParams, BrowserClosed, BrowserList, BrowserListParams, BrowserOpenParams,
+    BrowserSwitchParams, BrowserTab,
+};
 use massorca_protocol::methods::chat;
 use massorca_protocol::methods::commands::{self, CommandTable};
 use massorca_protocol::methods::config::{self, ConfigKey, ConfigList, ConfigSet, ConfigValue};
@@ -1237,6 +1241,51 @@ impl Client {
             task_methods::DISPATCH,
         )?;
         self.call(task_methods::DISPATCH, params).await
+    }
+
+    async fn browser_call<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, ClientError> {
+        require_offered(
+            self.has_capability(capabilities::BROWSER_TABS),
+            capabilities::BROWSER_TABS,
+            method,
+        )?;
+        self.call(method, params).await
+    }
+
+    /// `browser.open`: opens a browser tab in a workspace (capability `browser-tabs/1`, decision 0254).
+    pub async fn browser_open(
+        &self,
+        params: &BrowserOpenParams,
+    ) -> Result<BrowserTab, ClientError> {
+        self.browser_call(browser::OPEN, params).await
+    }
+
+    /// `browser.list`: lists browser tabs in a workspace or across workspaces (capability `browser-tabs/1`, decision 0254).
+    pub async fn browser_list(
+        &self,
+        params: &BrowserListParams,
+    ) -> Result<BrowserList, ClientError> {
+        self.browser_call(browser::LIST, params).await
+    }
+
+    /// `browser.switch`: switches the active browser tab in its workspace (capability `browser-tabs/1`, decision 0254).
+    pub async fn browser_switch(
+        &self,
+        params: &BrowserSwitchParams,
+    ) -> Result<BrowserTab, ClientError> {
+        self.browser_call(browser::SWITCH, params).await
+    }
+
+    /// `browser.close`: closes a browser tab in its workspace (capability `browser-tabs/1`, decision 0254).
+    pub async fn browser_close(
+        &self,
+        params: &BrowserCloseParams,
+    ) -> Result<BrowserClosed, ClientError> {
+        self.browser_call(browser::CLOSE, params).await
     }
 }
 
