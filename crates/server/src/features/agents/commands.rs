@@ -420,7 +420,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
         ),
         command(
             "agent.accounts.import-electron",
-            "Preview importing the Electron app's agent accounts",
+            "Preview importing the Electron app's agent accounts and saved API keys",
             "agent.accounts.electron_preview",
             json!({
                 "type": "object",
@@ -433,7 +433,7 @@ pub(crate) fn descriptors() -> Vec<CommandDescriptor> {
         ),
         command(
             "agent.accounts.import-electron-apply",
-            "Import the Electron app's agent accounts",
+            "Import the Electron app's agent accounts and seal saved API keys into the vault",
             "agent.accounts.electron_import",
             json!({
                 "type": "object",
