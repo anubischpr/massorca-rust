@@ -38,6 +38,7 @@ pub mod pair;
 pub mod profile_secure;
 pub mod project;
 pub mod project_icon;
+pub mod prototype;
 pub mod qr;
 pub mod readiness;
 pub mod review;

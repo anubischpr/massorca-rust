@@ -208,6 +208,8 @@ const READS: &[&str] = &[
     "project.list",
     "project.scripts",
     "project.show",
+    "prototype.get",
+    "prototype.list",
     "secret.list",
     "secret.requests",
     "secret.status",
@@ -285,6 +287,10 @@ const HANDLER: &[(&str, &str)] = &[
     (
         "orchestration.run_create",
         "the handler checks the terminal it binds, when it names one",
+    ),
+    (
+        "prototype.annotate",
+        "the handler checks the prototype set's workspace scope",
     ),
     (
         "task.done",
@@ -1259,6 +1265,37 @@ mod tests {
             shell.message.contains("shell terminal of the owner"),
             "{}",
             shell.message
+        );
+    }
+
+    #[test]
+    fn prototype_methods_follow_read_and_handler_run_guard_rules() {
+        assert_eq!(run_guard("prototype.list"), Some(RunGuard::Scoped));
+        assert_eq!(run_guard("prototype.get"), Some(RunGuard::Scoped));
+        assert!(matches!(
+            run_guard("prototype.annotate"),
+            Some(RunGuard::Handler(_))
+        ));
+
+        let read = |method: &str, params: Value| {
+            guard_with(&run_principal(), method, Permission::Read, &params, host)
+        };
+        assert!(read("prototype.list", serde_json::json!({})).is_ok());
+        assert!(read("prototype.list", serde_json::json!({ "workspace": "ws-9" })).is_ok());
+        assert_eq!(
+            read("prototype.list", serde_json::json!({ "workspace": "ws-2" }))
+                .unwrap_err()
+                .code,
+            codes::PERMISSION_RUN_SCOPE
+        );
+        assert_eq!(
+            read(
+                "prototype.get",
+                serde_json::json!({ "id": "set-1", "workspace": "ws-2" })
+            )
+            .unwrap_err()
+            .code,
+            codes::PERMISSION_RUN_SCOPE
         );
     }
 

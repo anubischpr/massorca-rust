@@ -24,6 +24,7 @@ pub mod hosted_services;
 pub mod marketplace_audit;
 pub mod orchestration;
 pub mod projects;
+pub mod prototypes;
 pub mod secrets;
 pub mod self_update;
 pub mod service;

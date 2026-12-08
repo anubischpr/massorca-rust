@@ -248,3 +248,6 @@ pub const MARKETPLACE_AUDIT: &str = "marketplace-audit/1";
 pub const BROWSER_TABS: &str = "browser-tabs/1";
 /// Per-workspace file and diff tabs (`file.open`, `file.diff`, `file.tabs`, decision 0254).
 pub const FILE_TABS: &str = "file-tabs/1";
+/// Prototype capture catalog and persistent element annotations (`prototype.list`, `prototype.get`,
+/// `prototype.annotate`, decision 0255).
+pub const PROTOTYPES: &str = "prototypes/1";
