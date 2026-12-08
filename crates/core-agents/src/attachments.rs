@@ -698,4 +698,21 @@ mod tests {
         let error = image_data(&file).expect_err("a FIFO");
         assert_eq!(error.code, codes::AGENT_ATTACHMENT_INVALID);
     }
+
+    #[test]
+    fn prototype_request_manifest_resolves_as_prompt_attachment() {
+        let rel = "prototypes/20261208-031619-k3f9q2/request.json";
+        let root = workspace(&[(rel, 64)]);
+        let files = resolve(root.path(), &names(&[rel])).expect("valid prototype manifest");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].relative, rel);
+        assert_eq!(files[0].kind, Kind::File);
+        let mentioned = with_mentions(
+            "Create a prototype\n\n[massorca-prototype-request]\nProduce 2 distinct design directions.",
+            Some("@{path}"),
+            &files,
+        );
+        assert!(mentioned.ends_with(&format!("@{rel}")));
+        crate::launch::check_prompt(&mentioned).expect("prototype prompt stays valid");
+    }
 }

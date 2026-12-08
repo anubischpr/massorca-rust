@@ -6,7 +6,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, SharedString, Subscription, WeakEntity, Window, div, px,
+    AnyElement, App, Context, Entity, Global, SharedString, Subscription, WeakEntity, Window, div,
+    px,
 };
 use massorca_protocol::methods::agents::AgentKind;
 use massorca_protocol::methods::extensions::ExtensionItem;
@@ -27,10 +28,17 @@ use massorca_ui::tokens::{
     LAYOUT_CONVERSATION_READING, SPACE_2, SPACE_6, SPACE_8, TYPE_CAPTION, TYPE_HEADING,
 };
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
+use std::path::Path;
 
 use super::Shell;
+use super::session_view::composer_mentions::{
+    PendingPrototypeRequest, PrototypeManifestInput, PrototypeRequestMatch,
+    build_prototype_agent_prompt, create_prototype_request_folder, detect_prototype_request,
+    generate_request_id, needs_count_card, prototype_count_card, prototype_count_settings,
+    strip_hidden_prototype_instruction,
+};
 use super::start_placement::{host_pill, pill_focus, placement_card, readonly_pill};
 use super::workspace_dialogs::{MenuTarget, project_menu};
 use crate::launch_options::DebugFocus;
@@ -73,6 +81,18 @@ pub(super) struct StartFrame {
     pub profile_unsafe: bool,
     /// Whether the service offers `history/1` and `history-import/1`.
     pub history_import_offered: bool,
+}
+
+#[derive(Default)]
+struct StartPrototypeGlobal(HashMap<String, PendingPrototypeRequest>);
+
+impl Global for StartPrototypeGlobal {}
+
+fn ensure_start_prototypes(cx: &mut App) -> &mut StartPrototypeGlobal {
+    if !cx.has_global::<StartPrototypeGlobal>() {
+        cx.set_global(StartPrototypeGlobal::default());
+    }
+    cx.global_mut::<StartPrototypeGlobal>()
 }
 
 /// The banner a data folder that is not secured gets: the service refuses every call until the
@@ -252,6 +272,9 @@ pub(super) fn start_page(frame: StartFrame, window: &mut Window, cx: &mut App) -
         ))
         .row(fact_row("start-state", "State", page.state.to_owned()));
 
+    let pending_prototype = cx
+        .try_global::<StartPrototypeGlobal>()
+        .and_then(|pending| pending.0.get(&page.id).cloned());
     let mut column = div()
         .debug_selector(|| "start-column".to_owned())
         .w_full()
@@ -263,6 +286,27 @@ pub(super) fn start_page(frame: StartFrame, window: &mut Window, cx: &mut App) -
         .child(heading)
         .when(frame.profile_unsafe, |column| {
             column.child(profile_banner())
+        })
+        .when_some(pending_prototype, |column, pending| {
+            let pick_shell = frame.shell.clone();
+            let pick_ws = page.id.clone();
+            let dismiss_shell = frame.shell.clone();
+            let dismiss_ws = page.id.clone();
+            column.child(prototype_count_card(
+                "start-prototype",
+                &pending,
+                move |count, cx| {
+                    let _ = pick_shell.update(cx, |shell, cx| {
+                        shell.confirm_start_prototype(&pick_ws, count, cx);
+                    });
+                },
+                move |cx| {
+                    let _ = dismiss_shell.update(cx, |shell, cx| {
+                        shell.dismiss_start_prototype(&dismiss_ws, cx);
+                    });
+                },
+                cx,
+            ))
         })
         .child(composer);
     if page.missing {
@@ -748,78 +792,79 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<Composer> {
         let log_drafts = self.debug_focus == Some(DebugFocus::Composer);
-        let entity =
-            self.start_composers
-                .entry(workspace_id.to_owned())
-                .or_insert_with(|| {
-                    let workspace = workspace_id.to_owned();
-                    let switch = start_mode_switch(cx.entity().downgrade(), workspace.clone());
-                    let picker = PickerState::new(
-                        Vec::new(),
-                        Choice {
-                            model: SharedString::default(),
-                            effort: None,
-                            fast: false,
-                        },
-                    );
-                    let entity = cx.new(|cx| {
-                        Composer::new(picker, Vec::new(), cx)
-                            .leading_control(switch)
-                            .voice_unavailable(VOICE_LATER)
-                            .sends_empty()
-                            .joined_top(true)
-                    });
-                    let events = cx.subscribe(
-                        &entity,
-                        move |shell, composer, event: &ComposerEvent, cx| match event {
-                            ComposerEvent::DraftChanged if log_drafts => {
-                                let draft = composer.read(cx).draft(cx);
-                                let _ = writeln!(
-                                    std::io::stderr(),
-                                    "massorca-desktop: debug composer draft={draft:?}"
-                                );
-                            }
-                            ComposerEvent::Send(prompt) => {
+        let entity = self
+            .start_composers
+            .entry(workspace_id.to_owned())
+            .or_insert_with(|| {
+                let workspace = workspace_id.to_owned();
+                let switch = start_mode_switch(cx.entity().downgrade(), workspace.clone());
+                let picker = PickerState::new(
+                    Vec::new(),
+                    Choice {
+                        model: SharedString::default(),
+                        effort: None,
+                        fast: false,
+                    },
+                );
+                let entity = cx.new(|cx| {
+                    Composer::new(picker, Vec::new(), cx)
+                        .leading_control(switch)
+                        .voice_unavailable(VOICE_LATER)
+                        .sends_empty()
+                        .joined_top(true)
+                });
+                let events = cx.subscribe(
+                    &entity,
+                    move |shell, composer, event: &ComposerEvent, cx| match event {
+                        ComposerEvent::DraftChanged if log_drafts => {
+                            let draft = composer.read(cx).draft(cx);
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "massorca-desktop: debug composer draft={draft:?}"
+                            );
+                        }
+                        ComposerEvent::Send(prompt) => {
+                            if workspace == HOME_START {
                                 // The start page clears the prompt as it sends and gives it back on a refusal.
                                 composer.update(cx, |composer, cx| composer.set_draft("", cx));
-                                if workspace == HOME_START {
-                                    shell.start_from_home(prompt, composer.clone(), cx);
-                                } else {
-                                    shell.start_session(&workspace, prompt, composer.clone(), cx);
-                                }
+                                shell.start_from_home(prompt, composer.clone(), cx);
+                            } else {
+                                shell.submit_start_prompt(&workspace, prompt, composer.clone(), cx);
                             }
-                            ComposerEvent::ErrorAction => shell.open_general_settings(cx),
-                            ComposerEvent::OpenMarketplace => shell
-                                .open_marketplace(MarketplacePage::Category(ItemKind::Agent), cx),
-                            ComposerEvent::AccessChanged(index) => {
-                                shell.record_start_pick(&workspace, *index, composer.clone(), cx);
-                                shell.remember_start_mode(&composer, *index, cx);
-                            }
-                            ComposerEvent::RefreshModels(agent) => {
-                                shell.refresh_agent_models(*agent, cx);
-                            }
-                            ComposerEvent::ListingOpened(agent) => {
-                                shell.open_agent_listing(*agent, cx);
-                            }
-                            ComposerEvent::ModelChanged(_) => {
-                                // Chat follows the picked agent: the page refreshes it, the composer redraws.
-                                composer.update(cx, |_, cx| cx.notify());
-                                cx.notify();
-                            }
-                            _ => {}
-                        },
-                    );
-                    StartComposer {
-                        entity,
-                        mode: StartMode::default(),
-                        picked: None,
-                        // Set by `refresh_start_composer`, which runs right after this composer is created.
-                        chat: ChatAvailability::Available,
-                        _events: events,
-                    }
-                })
-                .entity
-                .clone();
+                        }
+                        ComposerEvent::ErrorAction => shell.open_general_settings(cx),
+                        ComposerEvent::OpenMarketplace => {
+                            shell.open_marketplace(MarketplacePage::Category(ItemKind::Agent), cx)
+                        }
+                        ComposerEvent::AccessChanged(index) => {
+                            shell.record_start_pick(&workspace, *index, composer.clone(), cx);
+                            shell.remember_start_mode(&composer, *index, cx);
+                        }
+                        ComposerEvent::RefreshModels(agent) => {
+                            shell.refresh_agent_models(*agent, cx);
+                        }
+                        ComposerEvent::ListingOpened(agent) => {
+                            shell.open_agent_listing(*agent, cx);
+                        }
+                        ComposerEvent::ModelChanged(_) => {
+                            // Chat follows the picked agent: the page refreshes it, the composer redraws.
+                            composer.update(cx, |_, cx| cx.notify());
+                            cx.notify();
+                        }
+                        _ => {}
+                    },
+                );
+                StartComposer {
+                    entity,
+                    mode: StartMode::default(),
+                    picked: None,
+                    // Set by `refresh_start_composer`, which runs right after this composer is created.
+                    chat: ChatAvailability::Available,
+                    _events: events,
+                }
+            })
+            .entity
+            .clone();
         self.refresh_start_composer(&entity, workspace_id, cx);
         entity
     }
@@ -972,6 +1017,103 @@ impl Shell {
             .or_else(|| no_project.then(|| ADD_A_PROJECT.to_owned()))
             .map(SharedString::from);
         composer.update(cx, |composer, cx| composer.set_send_unavailable(reason, cx));
+    }
+
+    fn submit_start_prompt(
+        &mut self,
+        workspace: &str,
+        prompt: &str,
+        composer: Entity<Composer>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(matched) = detect_prototype_request(prompt) {
+            let (mode, default_count) =
+                prototype_count_settings(&self.store.read(cx).state().config);
+            if needs_count_card(&matched, mode) {
+                ensure_start_prototypes(cx).0.insert(
+                    workspace.to_owned(),
+                    PendingPrototypeRequest {
+                        matched,
+                        queueing: false,
+                        default_count,
+                    },
+                );
+                cx.notify();
+                return;
+            }
+            let count = matched.explicit_count.unwrap_or(default_count);
+            self.dispatch_start_prototype(workspace, matched, count, composer, cx);
+            return;
+        }
+        composer.update(cx, |composer, cx| composer.set_draft("", cx));
+        self.start_session(workspace, prompt, composer, cx);
+    }
+
+    fn confirm_start_prototype(&mut self, workspace: &str, count: u32, cx: &mut Context<Self>) {
+        let Some(pending) = ensure_start_prototypes(cx).0.remove(workspace) else {
+            return;
+        };
+        let composer = self.start_composer(workspace, cx);
+        self.dispatch_start_prototype(workspace, pending.matched, count, composer, cx);
+    }
+
+    fn dismiss_start_prototype(&mut self, workspace: &str, cx: &mut Context<Self>) {
+        let Some(pending) = ensure_start_prototypes(cx).0.remove(workspace) else {
+            return;
+        };
+        let composer = self.start_composer(workspace, cx);
+        composer.update(cx, |composer, cx| composer.set_draft("", cx));
+        self.start_session(workspace, &pending.matched.raw_prompt, composer, cx);
+    }
+
+    fn dispatch_start_prototype(
+        &mut self,
+        workspace: &str,
+        matched: PrototypeRequestMatch,
+        count: u32,
+        composer: Entity<Composer>,
+        cx: &mut Context<Self>,
+    ) {
+        let agent_kind = self
+            .chosen_start(&composer, cx)
+            .ok()
+            .map(|(kind, _)| kind.id);
+        let (ws_path, project_id, project_name) = {
+            let state = self.store.read(cx).state();
+            let ws = state.workspace(workspace);
+            let project = ws.and_then(|w| state.projects.iter().find(|p| p.id == w.project_id));
+            (
+                ws.map(|w| w.path.clone()),
+                ws.map(|w| w.project_id.clone()),
+                project.map(|p| p.name.clone()),
+            )
+        };
+        let ts = crate::model::pairing::now_ms();
+        let request_id = generate_request_id(ts);
+        let mut folder_rel = format!("prototypes/{request_id}");
+        if let Some(path) = ws_path.as_deref()
+            && Path::new(path).is_dir()
+            && let Ok(created) = create_prototype_request_folder(
+                Path::new(path),
+                &PrototypeManifestInput {
+                    request_id: &request_id,
+                    prompt: &matched.clean_prompt,
+                    agent: agent_kind.as_deref(),
+                    session_id: None,
+                    project_id: project_id.as_deref(),
+                    project_name: project_name.as_deref(),
+                    workspace_id: Some(workspace),
+                    count,
+                    now_ms: ts,
+                },
+            )
+        {
+            folder_rel = created.folder_rel;
+        }
+        let agent_prompt =
+            build_prototype_agent_prompt(&matched, &folder_rel, count, agent_kind.as_deref());
+        composer.update(cx, |composer, cx| composer.set_draft("", cx));
+        self.start_session(workspace, &agent_prompt, composer, cx);
     }
 
     /// Sends the first prompt of a new session with the chosen kind. Nothing shows as started until the
@@ -1169,7 +1311,8 @@ impl Shell {
                 self.model.open_started_session(session.id);
             }
             Err(refusal) => composer.update(cx, |composer, cx| {
-                composer.set_draft(prompt, cx);
+                let visible_prompt = strip_hidden_prototype_instruction(prompt);
+                composer.set_draft(&visible_prompt, cx);
                 composer.set_error(Some(start_refusal_sentence(&refusal).into()), cx);
                 if matches!(refusal, Refusal::PathTooLong { .. }) {
                     composer.set_error_action(Some(CHANGE_FOLDER_ACTION.into()), cx);
