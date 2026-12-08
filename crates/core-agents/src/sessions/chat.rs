@@ -34,7 +34,7 @@ use crate::chat::{
     ApprovalAnswer, ChatAdapter, ChatChanged, ClaudeAdapter, CodexAdapter, JournalOp, KILL_GRACE,
     approval_key, claude, codex,
 };
-use crate::kind::KindDecl;
+use crate::kind::{KindDecl, PermissionModeDecl};
 use crate::launch::LaunchPlan;
 use crate::provided_env::SecretGrant;
 
@@ -633,6 +633,28 @@ impl Agents {
         })
     }
 
+    /// Switches a live chat session's permission mode via its adapter when the run is still alive
+    /// and its dialect supports live mode switching. Returns `Ok(None)` if no live chat run exists
+    /// or the adapter returns `None` (falling back to `NextResume`).
+    pub(super) fn set_chat_mode(
+        &self,
+        session: &str,
+        mode: &PermissionModeDecl,
+    ) -> Result<Option<()>, AgentError> {
+        let Some(run) = self.chat_run(session).filter(|run| !run.pipe.has_exited()) else {
+            return Ok(None);
+        };
+        let Some(bytes) = lock(&run.adapter).encode_set_mode(mode) else {
+            return Ok(None);
+        };
+        if !bytes.is_empty() {
+            run.pipe.write(&bytes).map_err(|_| not_live(session))?;
+        } else if run.pipe.has_exited() {
+            return Err(not_live(session));
+        }
+        Ok(Some(()))
+    }
+
     /// One line of a chat run's standard output, into the journal through the run's adapter.
     fn on_chat_line(&self, session: &str, run_id: &str, line: Line) {
         let Some(run) = self.chat_run(session).filter(|run| run.run_id == run_id) else {
@@ -977,5 +999,55 @@ fn chat_adapter_for(
         Some(claude::ADAPTER_NAME) => Ok(Box::new(ClaudeAdapter::new())),
         Some(codex::ADAPTER_NAME) => Ok(Box::new(CodexAdapter::new())),
         _ => Err(chat_unsupported(decl, Some(&chat))),
+    }
+}
+
+#[cfg(test)]
+impl Agents {
+    /// Registers a live chat run for tests with explicit process args (bypassing `adapter.launch_args`).
+    pub(super) fn spawn_test_chat_run(
+        &self,
+        session: &str,
+        program: std::path::PathBuf,
+        args: Vec<String>,
+        cwd: std::path::PathBuf,
+        adapter: Box<dyn ChatAdapter>,
+    ) -> Arc<ChatRun> {
+        let run_id = uuid::Uuid::now_v7().to_string();
+        let (on_line, on_exit) = {
+            let (lines, ends) = (Arc::downgrade(&self.inner), Arc::downgrade(&self.inner));
+            let (line_session, end_session) = (session.to_owned(), session.to_owned());
+            let (line_run, end_run) = (run_id.clone(), run_id.clone());
+            (
+                move |line: Line| {
+                    if let Some(inner) = lines.upgrade() {
+                        Self::owner_of(inner).on_chat_line(&line_session, &line_run, line);
+                    }
+                },
+                move |exit: RunExit| {
+                    if let Some(inner) = ends.upgrade() {
+                        Self::owner_of(inner).on_chat_exit(&end_session, &end_run, exit);
+                    }
+                },
+            )
+        };
+        let spec = PipeSpec {
+            program,
+            args,
+            cwd,
+            env: Vec::new(),
+            remove_env: Vec::new(),
+        };
+        let pipe = pipe::spawn(&spec, on_line, on_exit).expect("test chat pipe spawns");
+        let run = Arc::new(ChatRun {
+            run_id,
+            pipe,
+            adapter: Mutex::new(adapter),
+            delivering: AtomicBool::new(false),
+            mention: None,
+        });
+        lock(&self.inner.chat_runs).insert(session.to_owned(), Arc::clone(&run));
+        run.pipe.release();
+        run
     }
 }

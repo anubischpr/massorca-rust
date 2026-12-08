@@ -24,6 +24,7 @@ pub use self::launch::APP_SERVER_ARG;
 use self::launch::ThreadPlan;
 use super::adapter::{ApprovalAnswer, ChatAdapter, JournalOp};
 use super::claude::bounded_name;
+use crate::kind::PermissionModeDecl;
 
 /// The name a kind's `chat.adapter` gives this dialect.
 pub const ADAPTER_NAME: &str = "codex-app-server";
@@ -90,6 +91,8 @@ pub struct CodexAdapter {
     error_shown: bool,
     /// Notification methods and item types already noted as unknown.
     warned: HashSet<String>,
+    /// Whether a live permission mode switch overrides the opened thread's policy on subsequent turns.
+    mode_override: bool,
 }
 
 impl Default for CodexAdapter {
@@ -116,6 +119,7 @@ impl CodexAdapter {
             requests: HashMap::new(),
             error_shown: false,
             warned: HashSet::new(),
+            mode_override: false,
         }
     }
 
@@ -132,11 +136,12 @@ impl CodexAdapter {
             Thread::Open(thread) => thread.clone(),
             _ => String::new(),
         };
-        self.send(
-            Sent::TurnStart,
-            "turn/start",
-            launch::turn_params(&thread, text),
-        )
+        let params = if self.mode_override {
+            launch::turn_params_with_mode(&thread, text, &self.plan)
+        } else {
+            launch::turn_params(&thread, text)
+        };
+        self.send(Sent::TurnStart, "turn/start", params)
     }
 
     /// Whether prompts wait: the thread is still opening, or an interrupted turn has not ended yet.
@@ -308,6 +313,18 @@ impl ChatAdapter for CodexAdapter {
 
     fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
         Some(self.interrupt_bytes())
+    }
+
+    fn encode_set_mode(&mut self, mode: &PermissionModeDecl) -> Option<Vec<u8>> {
+        if self.thread == Thread::Failed || !self.plan.apply_mode(&mode.args) {
+            return None;
+        }
+        if self.thread != Thread::Opening
+            || self.sent.values().any(|sent| *sent == Sent::OpenThread)
+        {
+            self.mode_override = true;
+        }
+        Some(Vec::new())
     }
 }
 

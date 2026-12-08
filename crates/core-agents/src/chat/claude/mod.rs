@@ -27,6 +27,7 @@ use serde_json::Value;
 pub use self::approvals::{DENIED_MESSAGE, UNREADABLE_REQUEST_MESSAGE};
 pub use self::launch::STREAM_JSON_ARGS;
 use super::adapter::{ApprovalAnswer, ChatAdapter, JournalOp, PromptImage};
+use crate::kind::PermissionModeDecl;
 
 /// The name a kind's `chat.adapter` gives this dialect.
 pub const ADAPTER_NAME: &str = "claude-stream-json";
@@ -152,7 +153,6 @@ fn parent_of(frame: &Value) -> Option<String> {
 
 /// Frame types of the vocabulary that carry nothing for the journal.
 const SKIPPED_TYPES: &[&str] = &[
-    "control_response",
     "keep_alive",
     "rate_limit_event",
     "tool_use_summary",
@@ -198,6 +198,7 @@ impl ChatAdapter for ClaudeAdapter {
             Some("system") => self.system(&frame),
             Some("tool_progress") => self.tool_progress(&frame),
             Some("control_request") => self.control_request(&frame),
+            Some("control_response") => self.control_response(&frame),
             Some("control_cancel_request") => self.control_cancel(&frame),
             Some("auth_status") => match text_of(&frame["error"]) {
                 Some(_) => vec![notice(
@@ -231,6 +232,10 @@ impl ChatAdapter for ClaudeAdapter {
 
     fn encode_interrupt(&mut self) -> Option<Vec<u8>> {
         Some(self.interrupt_line())
+    }
+
+    fn encode_set_mode(&mut self, mode: &PermissionModeDecl) -> Option<Vec<u8>> {
+        (!mode.id.is_empty()).then(|| self.set_mode_line(&mode.id))
     }
 }
 
