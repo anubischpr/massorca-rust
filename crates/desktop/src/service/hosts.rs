@@ -3,6 +3,8 @@
 //! computer's service is doing; pairing and an SSH add open their own connection, then hand the host to its link.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use massorca_client::{
@@ -22,6 +24,7 @@ use tokio::time::MissedTickBehavior;
 use super::bridge::{BRIDGE_STOPPED, Command, ServiceHandle};
 use super::live_hosts::LiveHosts;
 use super::refusal::{Refusal, sentence};
+use super::ssh_prompt::SshPromptCoordinator;
 use super::update::{HostLink, StoreUpdate};
 
 /// Who this desktop says it is to a host it connects to.
@@ -85,6 +88,7 @@ pub(super) fn spawn(
     command: Command,
     updates: mpsc::UnboundedSender<StoreUpdate>,
     live: &LiveHosts,
+    ssh_prompts: &SshPromptCoordinator,
 ) {
     match command {
         Command::RefreshHosts => follow_paired(&profile, live, &updates),
@@ -93,8 +97,9 @@ pub(super) fn spawn(
         }
         Command::AddSshHost { host, reply } => {
             let live = live.clone();
+            let ssh_prompts = ssh_prompts.clone();
             tokio::spawn(async move {
-                let result = add_ssh(&profile, host, &updates, &live).await;
+                let result = add_ssh(&profile, host, &updates, &live, Some(&ssh_prompts)).await;
                 let _ = reply.send(result);
             });
         }
@@ -347,6 +352,7 @@ async fn add_ssh(
     host: SshHost,
     updates: &mpsc::UnboundedSender<StoreUpdate>,
     live: &LiveHosts,
+    ssh_prompts: Option<&SshPromptCoordinator>,
 ) -> Result<SshAdded, SshFailed> {
     let device_name = host.device_name.clone().unwrap_or_else(default_device_name);
     let plan = BootstrapPlan::for_ssh_host(
@@ -387,7 +393,16 @@ async fn add_ssh(
         log.push(format!(
             "host {name} is already paired: no new pairing needed; the offer made for this run expires unused"
         ));
-        let client = Client::connect_host(&hosts, &name, &peer())
+        let prompts = match (hosts.route(&name), ssh_prompts) {
+            (Ok(Some(route)), Some(prompts)) => {
+                let suppressed = Arc::new(AtomicBool::new(false));
+                prompts
+                    .prompt_setup_for_host(name.clone(), route.ssh_target, suppressed)
+                    .await
+            }
+            _ => None,
+        };
+        let client = Client::connect_host_with_prompts(&hosts, &name, &peer(), prompts.as_ref())
             .await
             .map_err(|error| SshFailed {
                 refusal: Refusal::from(&error),

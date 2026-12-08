@@ -30,6 +30,7 @@ use super::extensions::{ExtensionsRead, HostMarketplaceRead};
 use super::host_sessions::{HostSessions, HostSessionsRead};
 use super::refusal::Refusal;
 use super::skills::{PlacementAnswer, PlacementOutcome, SkillsRead};
+use super::ssh_prompt::{SshPromptNotice, SshPromptRequest};
 use super::team_room::{TeamRoomRead, TeamRooms, keep_newest};
 use super::teams::{TeamIds, TeamRecord, TeamsRead};
 use crate::model::agent_models::with_listed_models;
@@ -193,6 +194,12 @@ pub enum StoreUpdate {
         name: String,
         result: Result<Option<ServiceGitStatus>, Refusal>,
     },
+    /// An interactive SSH askpass prompt waiting for the user's answer (REM-03).
+    SshPromptRequested(SshPromptRequest),
+    /// The active SSH askpass prompt `id` was answered, declined, or cancelled.
+    SshPromptCleared(u64),
+    /// A non-blocking SSH askpass notice (such as a security-key touch prompt).
+    SshPromptNotice(SshPromptNotice),
     /// The devices paired with this computer's service, after a list or a revoke.
     Devices(Result<Vec<DeviceInfo>, Refusal>),
     /// The listeners and counts of this computer's service, after a read.
@@ -484,6 +491,10 @@ pub struct StoreState {
     pub awaiting_session: BTreeMap<String, Option<String>>,
     /// How many `automation.changed` events arrived; the Automations page reads again when it grows (decision 0125).
     pub automation_changes: u64,
+    /// The active SSH askpass prompt waiting for the user, if any (REM-03).
+    pub ssh_prompt: Option<SshPromptRequest>,
+    /// The latest non-blocking SSH askpass notice, if any (REM-03).
+    pub ssh_prompt_notice: Option<SshPromptNotice>,
 }
 
 impl Default for StoreState {
@@ -562,6 +573,8 @@ impl Default for StoreState {
             config: Vec::new(),
             awaiting_session: BTreeMap::new(),
             automation_changes: 0,
+            ssh_prompt: None,
+            ssh_prompt_notice: None,
         }
     }
 }
@@ -796,11 +809,33 @@ impl StoreState {
                 {
                     if matches!(link, HostLink::Connected { .. }) {
                         entry.last_connected = Some(now);
+                        if self
+                            .ssh_prompt_notice
+                            .as_ref()
+                            .is_some_and(|notice| notice.host == name)
+                        {
+                            self.ssh_prompt_notice = None;
+                        }
                     } else {
                         entry.git = None;
                     }
                     entry.link = link;
                 }
+            }
+            StoreUpdate::SshPromptRequested(request) => {
+                self.ssh_prompt = Some(request);
+            }
+            StoreUpdate::SshPromptCleared(id) => {
+                if self
+                    .ssh_prompt
+                    .as_ref()
+                    .is_some_and(|current| current.id == id)
+                {
+                    self.ssh_prompt = None;
+                }
+            }
+            StoreUpdate::SshPromptNotice(notice) => {
+                self.ssh_prompt_notice = Some(notice);
             }
             StoreUpdate::HostGit { name, result } => {
                 if let Some(entry) = self

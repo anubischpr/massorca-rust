@@ -76,6 +76,7 @@ use super::live_hosts::LiveHosts;
 use super::refusal::Refusal;
 use super::secrets::{self, SecretCommand, SecretsFreshness};
 use super::skills;
+use super::ssh_prompt::{SshPromptCoordinator, SshPromptResponse};
 use super::team_room::{self, RoomCommand};
 use super::team_routines::{self, RoutineCommand};
 use super::teams::{self, Sequence, TeamCommand};
@@ -431,6 +432,11 @@ pub(crate) enum Command {
         name: Option<String>,
         reply: oneshot::Sender<Result<HostRecord, Refusal>>,
     },
+    /// Answers or declines the active SSH askpass prompt `id`. Needs no connection to this computer's service.
+    RespondSshPrompt {
+        id: u64,
+        response: SshPromptResponse,
+    },
     ListDevices {
         reply: oneshot::Sender<Result<DeviceList, Refusal>>,
     },
@@ -779,6 +785,11 @@ impl ServiceHandle {
         self.ask(|reply| Command::NetworkStatus { reply }).await
     }
 
+    /// Sends the user's answer (or decline) for the active SSH askpass prompt `id`.
+    pub fn respond_ssh_prompt(&self, id: u64, response: SshPromptResponse) {
+        self.send(Command::RespondSshPrompt { id, response });
+    }
+
     /// Sends one command without waiting for an answer. A bridge that has stopped takes it nowhere.
     pub(super) fn send(&self, command: Command) {
         let _ = self.commands.send(command);
@@ -819,7 +830,9 @@ impl ServiceBridge {
         let (connection_tx, connection) = watch::channel(ConnectionState::Connecting);
         let (closing, _) = watch::channel(false);
         let (finished_tx, finished) = watch::channel(false);
-        let live_hosts = LiveHosts::new(&profile, updates_tx.clone());
+        let ssh_prompts = SshPromptCoordinator::new(updates_tx.clone());
+        let live_hosts =
+            LiveHosts::with_prompts(&profile, updates_tx.clone(), Some(ssh_prompts.clone()));
         let link = Link {
             profile,
             options,
@@ -838,6 +851,7 @@ impl ServiceBridge {
             hosted_review_order: Arc::new(HostedReviewFreshness::default()),
             closing: closing.subscribe(),
             live_hosts,
+            ssh_prompts,
         };
         thread::Builder::new()
             .name("massorca-service".to_owned())
@@ -953,6 +967,8 @@ struct Link {
     closing: watch::Receiver<bool>,
     /// One live link per paired host, kept whatever this computer's service is doing (REM-07).
     live_hosts: LiveHosts,
+    /// Coordinates interactive SSH askpass prompts across route dials (REM-03).
+    ssh_prompts: SshPromptCoordinator,
 }
 
 impl Link {
@@ -1020,7 +1036,12 @@ impl Link {
                     command,
                     self.updates.clone(),
                     &self.live_hosts,
+                    &self.ssh_prompts,
                 );
+                None
+            }
+            Command::RespondSshPrompt { id, response } => {
+                self.ssh_prompts.resolve(id, response);
                 None
             }
             Command::HostAgentStop {

@@ -4,45 +4,110 @@
 //! that is forgotten has its link stopped, and its borrowers with it.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use massorca_client::{
-    Backoff, Client, ClientError, HostDial, Hosts, LiveHost, LiveState, LiveWatch,
+    Backoff, Client, ClientError, Connect, Hosts, LiveHost, LiveState, LiveWatch,
 };
 use massorca_profile::Profile;
+use massorca_protocol::PeerInfo;
 use massorca_protocol::methods::service::GitStatus as ServiceGitStatus;
 use tokio::sync::{mpsc, watch};
 
 use super::host_sessions;
 use super::hosts::peer;
 use super::refusal::Refusal;
+use super::ssh_prompt::SshPromptCoordinator;
 use super::update::{HostLink, StoreUpdate};
 
+#[cfg(test)]
 type Start = Arc<dyn Fn(&str) -> LiveHost + Send + Sync>;
+type StartWithGate = Arc<dyn Fn(&str, Arc<AtomicBool>) -> LiveHost + Send + Sync>;
+
+struct ManagedHost {
+    live: LiveHost,
+    suppressed_retry: Arc<AtomicBool>,
+}
+
+/// Dials a paired host over its SSH route with interactive askpass prompts unless suppressed after
+/// an explicit decline/timeout on an earlier attempt (re-armed by `reconnect`).
+struct InteractiveHostDial {
+    hosts: Hosts,
+    name: String,
+    peer: PeerInfo,
+    prompts: Option<SshPromptCoordinator>,
+    suppressed_retry: Arc<AtomicBool>,
+}
+
+impl Connect for InteractiveHostDial {
+    async fn connect(&mut self) -> Result<Client, ClientError> {
+        let setup = if !self.suppressed_retry.load(Ordering::SeqCst) {
+            match (self.hosts.route(&self.name), &self.prompts) {
+                (Ok(Some(route)), Some(prompts)) => {
+                    prompts
+                        .prompt_setup_for_host(
+                            self.name.clone(),
+                            route.ssh_target,
+                            Arc::clone(&self.suppressed_retry),
+                        )
+                        .await
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Client::connect_host_with_prompts(&self.hosts, &self.name, &self.peer, setup.as_ref()).await
+    }
+}
 
 /// The live links of the paired hosts, by name. Clones share them.
 #[derive(Clone)]
 pub(super) struct LiveHosts {
-    links: Arc<Mutex<BTreeMap<String, LiveHost>>>,
-    start: Start,
+    links: Arc<Mutex<BTreeMap<String, ManagedHost>>>,
+    start: StartWithGate,
     updates: mpsc::UnboundedSender<StoreUpdate>,
 }
 
 impl LiveHosts {
     /// Links that connect to the hosts of `profile` as this desktop, with the network backoff.
+    #[cfg(test)]
     pub(super) fn new(profile: &Profile, updates: mpsc::UnboundedSender<StoreUpdate>) -> Self {
-        let hosts = Hosts::of(profile);
-        let start: Start = Arc::new(move |name: &str| {
-            LiveHost::start(
-                HostDial::new(hosts.clone(), name, peer()),
-                Backoff::default(),
-            )
-        });
-        Self::with_start(start, updates)
+        Self::with_prompts(profile, updates, None)
     }
 
+    /// Links that connect to the hosts of `profile`, wiring interactive SSH askpass prompts on route dials.
+    pub(super) fn with_prompts(
+        profile: &Profile,
+        updates: mpsc::UnboundedSender<StoreUpdate>,
+        prompts: Option<SshPromptCoordinator>,
+    ) -> Self {
+        let hosts = Hosts::of(profile);
+        let start: StartWithGate =
+            Arc::new(move |name: &str, suppressed_retry: Arc<AtomicBool>| {
+                LiveHost::start(
+                    InteractiveHostDial {
+                        hosts: hosts.clone(),
+                        name: name.to_owned(),
+                        peer: peer(),
+                        prompts: prompts.clone(),
+                        suppressed_retry,
+                    },
+                    Backoff::default(),
+                )
+            });
+        Self::with_gated_start(start, updates)
+    }
+
+    #[cfg(test)]
     fn with_start(start: Start, updates: mpsc::UnboundedSender<StoreUpdate>) -> Self {
+        let gated: StartWithGate = Arc::new(move |name, _gate| start(name));
+        Self::with_gated_start(gated, updates)
+    }
+
+    fn with_gated_start(start: StartWithGate, updates: mpsc::UnboundedSender<StoreUpdate>) -> Self {
         Self {
             links: Arc::new(Mutex::new(BTreeMap::new())),
             start,
@@ -60,19 +125,26 @@ impl LiveHosts {
             if links.contains_key(&name) {
                 continue;
             }
-            let link = (self.start)(&name);
+            let suppressed_retry = Arc::new(AtomicBool::new(false));
+            let live = (self.start)(&name, Arc::clone(&suppressed_retry));
             tokio::spawn(forward(
                 name.clone(),
-                link.subscribe(),
+                live.subscribe(),
                 self.updates.clone(),
             ));
             tokio::spawn(host_sessions::follow(
                 name.clone(),
-                link.watch(),
+                live.watch(),
                 self.updates.clone(),
             ));
-            tokio::spawn(follow_git(name.clone(), link.watch(), self.updates.clone()));
-            links.insert(name, link);
+            tokio::spawn(follow_git(name.clone(), live.watch(), self.updates.clone()));
+            links.insert(
+                name,
+                ManagedHost {
+                    live,
+                    suppressed_retry,
+                },
+            );
         }
     }
 
@@ -83,16 +155,22 @@ impl LiveHosts {
         self.reconnect(name);
     }
 
-    /// Tries host `name` again at once. `false` when it has no link.
+    /// Tries host `name` again at once, re-arming interactive SSH prompts if an earlier prompt was declined.
+    /// `false` when it has no link.
     pub(super) fn reconnect(&self, name: &str) -> bool {
         let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
-        links.get(name).map(LiveHost::reconnect).is_some()
+        let Some(managed) = links.get(name) else {
+            return false;
+        };
+        managed.suppressed_retry.store(false, Ordering::SeqCst);
+        managed.live.reconnect();
+        true
     }
 
     /// A view of host `name`'s link for a borrower of its connection. `None` when the host has no link.
     pub(super) fn watch(&self, name: &str) -> Option<LiveWatch> {
         let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
-        links.get(name).map(LiveHost::watch)
+        links.get(name).map(|managed| managed.live.watch())
     }
 
     /// Host `name`'s connection once its link's attempt under way has settled, or why there is none. A host this

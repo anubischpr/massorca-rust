@@ -29,6 +29,7 @@ mod quit;
 mod refusal;
 mod secrets;
 mod skills;
+mod ssh_prompt;
 mod team_room;
 mod team_routines;
 mod teams;
@@ -85,6 +86,9 @@ pub use refusal::Refusal;
 #[cfg(test)]
 pub(crate) use secrets::SecretCommand;
 pub use skills::{PlacementAnswer, PlacementCall, PlacementOutcome, SkillsListing, SkillsRead};
+#[cfg(test)]
+pub(crate) use ssh_prompt::SshPromptCoordinator;
+pub use ssh_prompt::{SshPromptNotice, SshPromptRequest, SshPromptResponse};
 #[cfg(test)]
 pub(crate) use team_room::RoomCommand;
 pub use team_room::{NO_CARDS, NO_ROOM, TeamRoomRead, TeamRooms};
