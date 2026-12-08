@@ -2559,4 +2559,319 @@ then report"
         );
     }
 
+    struct StubRepo {
+        dirty: bool,
+        check: MergeCheckResult,
+        merge_result: MergeResult,
+        merge_called: std::sync::atomic::AtomicBool,
+    }
+
+    impl RepoOps for StubRepo {
+        fn is_dirty(&self, _dir: &Path) -> Result<bool, AgentError> {
+            Ok(self.dirty)
+        }
+        fn operation_in_progress(&self, _dir: &Path) -> Result<Option<String>, AgentError> {
+            Ok(None)
+        }
+        fn check_merge_conflicts(
+            &self,
+            _dir: &Path,
+            _branch: &str,
+        ) -> Result<MergeCheckResult, AgentError> {
+            Ok(self.check.clone())
+        }
+        fn merge_no_ff(&self, _dir: &Path, _branch: &str) -> Result<MergeResult, AgentError> {
+            self.merge_called
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.merge_result.clone())
+        }
+    }
+
+    fn git_project_and_workspaces(
+        agents: &super::Agents,
+        root: &Path,
+    ) -> (
+        massorca_protocol::methods::workspaces::Workspace,
+        massorca_protocol::methods::workspaces::Workspace,
+    ) {
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "initial"]);
+        let workspaces = &agents.inner.config.workspaces;
+        let project = workspaces
+            .add_project(ProjectAddParams {
+                icon: None,
+                path: repo.to_string_lossy().into_owned(),
+                name: Some("repo".to_owned()),
+                kind: None,
+                workspaces_root: Some(root.join("ws").to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        let lead = workspaces
+            .create_workspace(WorkspaceCreateParams {
+                startup_agent: None,
+                in_place: false,
+                project: project.id.clone(),
+                name: "lead".to_owned(),
+                branch: None,
+                base: None,
+                existing_branch: false,
+                refresh_base: false,
+                path: None,
+                request_id: None,
+                no_setup: false,
+                unique_name: false,
+                name_generated: false,
+            })
+            .unwrap();
+        let child_ws = workspaces
+            .create_workspace(WorkspaceCreateParams {
+                startup_agent: None,
+                in_place: false,
+                project: project.id,
+                name: "lead-1".to_owned(),
+                branch: None,
+                base: Some(lead.branch.clone().unwrap()),
+                existing_branch: false,
+                refresh_base: false,
+                path: None,
+                request_id: None,
+                no_setup: false,
+                unique_name: false,
+                name_generated: false,
+            })
+            .unwrap();
+        (lead, child_ws)
+    }
+
+    #[test]
+    fn ask_policy_sets_ready_and_auto_full_set_pending_or_blocked_on_finish() {
+        let (agents, workspace_id, _profile) = service();
+        let parent = claude_row(&workspace_id, None);
+        agents.store().insert_agent_session(&parent).unwrap();
+
+        let ask_child = session_row(&workspace_id, Some(&parent.id));
+        agents.store().insert_agent_session(&ask_child).unwrap();
+        agents
+            .store()
+            .set_agent_session_bring_back_policy(&ask_child.id, Some("ask"))
+            .unwrap();
+        assert_eq!(
+            agents.queue_child_notice(&lock(&agents.inner.status), &ask_child, "done", "done:1"),
+            Some(parent.id.clone())
+        );
+        assert_eq!(
+            agents.show(&ask_child.id).unwrap().meta.bring_back_state,
+            Some(massorca_protocol::methods::agents::BringBackState::Ready)
+        );
+        assert_eq!(agents.queue_list(&parent.id).unwrap().items.len(), 1);
+
+        let auto_child = session_row(&workspace_id, Some(&parent.id));
+        agents.store().insert_agent_session(&auto_child).unwrap();
+        agents
+            .store()
+            .set_agent_session_bring_back_policy(&auto_child.id, Some("auto"))
+            .unwrap();
+        assert_eq!(
+            agents.queue_child_notice(&lock(&agents.inner.status), &auto_child, "done", "done:2"),
+            None
+        );
+        assert_eq!(
+            agents.show(&auto_child.id).unwrap().meta.bring_back_state,
+            Some(massorca_protocol::methods::agents::BringBackState::Pending)
+        );
+        // Premature child_notice was suppressed so parent stays idle until merge runs.
+        assert_eq!(agents.queue_list(&parent.id).unwrap().items.len(), 1);
+
+        let failed_full = session_row(&workspace_id, Some(&parent.id));
+        agents.store().insert_agent_session(&failed_full).unwrap();
+        agents
+            .store()
+            .set_agent_session_bring_back_policy(&failed_full.id, Some("full"))
+            .unwrap();
+        assert_eq!(
+            agents.queue_child_notice(
+                &lock(&agents.inner.status),
+                &failed_full,
+                "failed",
+                "done:3"
+            ),
+            Some(parent.id.clone())
+        );
+        let view = agents.show(&failed_full.id).unwrap();
+        assert_eq!(
+            view.meta.bring_back_state,
+            Some(massorca_protocol::methods::agents::BringBackState::Blocked)
+        );
+        assert!(view.meta.bring_back_error.is_some());
+        assert_eq!(agents.queue_list(&parent.id).unwrap().items.len(), 2);
+    }
+
+    #[test]
+    fn dry_run_and_auto_bring_back_precheck_conflicts_without_dirtying_or_merging() {
+        let (agents, _ws, _profile) = service();
+        let root = tempfile::tempdir().unwrap();
+        let (lead, child_ws) = git_project_and_workspaces(&agents, root.path());
+        let parent = claude_row(&lead.id, None);
+        let child = AgentSessionRow {
+            read_only: false,
+            ..session_row(&child_ws.id, Some(&parent.id))
+        };
+        agents.store().insert_agent_session(&parent).unwrap();
+        agents.store().insert_agent_session(&child).unwrap();
+        agents
+            .store()
+            .set_agent_session_bring_back_policy(&child.id, Some("auto"))
+            .unwrap();
+
+        let conflict_repo = StubRepo {
+            dirty: false,
+            check: MergeCheckResult::Conflict {
+                paths: vec!["src/lib.rs".to_owned()],
+            },
+            merge_result: MergeResult::Merged {
+                commit: "should-not-run".to_owned(),
+            },
+            merge_called: std::sync::atomic::AtomicBool::new(false),
+        };
+        let dry_err = agents
+            .bring_back_with_dry_run(
+                &AgentBringBackParams {
+                    child: child.id.clone(),
+                    merge: true,
+                    prompt: false,
+                    token: None,
+                },
+                true,
+                &conflict_repo,
+            )
+            .unwrap_err();
+        assert_eq!(dry_err.code, codes::AGENT_MERGE_CONFLICT);
+        assert!(
+            !conflict_repo
+                .merge_called
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert!(agents.show(&child.id).unwrap().brought_back_at_ms.is_none());
+
+        // Now mark pending (as completion under auto does) and run automatic bring-back.
+        agents
+            .store()
+            .set_agent_session_bring_back_status(&child.id, Some("pending"), None, None)
+            .unwrap();
+        let outcome = agents
+            .run_auto_bring_back(&child.id, &conflict_repo)
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            super::AutoBringBackOutcome::Aborted {
+                state: massorca_protocol::methods::agents::BringBackState::Conflict,
+                ..
+            }
+        ));
+        assert!(
+            !conflict_repo
+                .merge_called
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "conflict pre-check must prevent calling merge_no_ff"
+        );
+        let view = agents.show(&child.id).unwrap();
+        assert_eq!(
+            view.meta.bring_back_state,
+            Some(massorca_protocol::methods::agents::BringBackState::Conflict)
+        );
+        assert_eq!(
+            view.meta.bring_back_conflicts,
+            vec!["src/lib.rs".to_owned()]
+        );
+        let notices = agents.queue_list(&parent.id).unwrap();
+        assert_eq!(notices.items.len(), 1);
+        assert!(notices.items[0].text.contains("src/lib.rs"), "{notices:?}");
+    }
+
+    #[test]
+    fn full_policy_waits_when_parent_is_working_and_merges_once_idle() {
+        let (agents, _ws, _profile) = service();
+        let root = tempfile::tempdir().unwrap();
+        let (lead, child_ws) = git_project_and_workspaces(&agents, root.path());
+        let parent = AgentSessionRow {
+            exit: None,
+            terminal_id: None,
+            activity: Some(massorca_core_store::StoredActivity {
+                state: "working".to_owned(),
+                outcome: None,
+                source: "hook".to_owned(),
+                at: now_ms(),
+                seen_at: None,
+            }),
+            ..claude_row(&lead.id, None)
+        };
+        let child = AgentSessionRow {
+            read_only: false,
+            ..session_row(&child_ws.id, Some(&parent.id))
+        };
+        agents.store().insert_agent_session(&parent).unwrap();
+        agents.store().insert_agent_session(&child).unwrap();
+        live_run(&agents, &parent.id, "parent-token");
+        agents
+            .store()
+            .set_agent_session_bring_back_policy(&child.id, Some("full"))
+            .unwrap();
+        agents
+            .store()
+            .set_agent_session_bring_back_status(&child.id, Some("pending"), None, None)
+            .unwrap();
+
+        let clean_repo = StubRepo {
+            dirty: false,
+            check: MergeCheckResult::Clean,
+            merge_result: MergeResult::Merged {
+                commit: "abc1234".to_owned(),
+            },
+            merge_called: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert_eq!(
+            agents.run_auto_bring_back(&child.id, &clean_repo).unwrap(),
+            super::AutoBringBackOutcome::WaitForParent
+        );
+        assert!(
+            !clean_repo
+                .merge_called
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+
+        // Parent becomes done: full policy retries and merges.
+        agents
+            .store()
+            .set_agent_session_status(
+                &parent.id,
+                Some(&massorca_core_store::StoredActivity {
+                    state: "done".to_owned(),
+                    outcome: Some("success".to_owned()),
+                    source: "hook".to_owned(),
+                    at: now_ms(),
+                    seen_at: None,
+                }),
+                None,
+                None,
+            )
+            .unwrap();
+        let outcome = agents.run_auto_bring_back(&child.id, &clean_repo).unwrap();
+        assert!(matches!(
+            outcome,
+            super::AutoBringBackOutcome::BroughtBack(_)
+        ));
+        assert!(
+            clean_repo
+                .merge_called
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        let view = agents.show(&child.id).unwrap();
+        assert!(view.brought_back_at_ms.is_some());
+        assert_eq!(
+            view.meta.bring_back_state,
+            Some(massorca_protocol::methods::agents::BringBackState::Merged)
+        );
+    }
 }
