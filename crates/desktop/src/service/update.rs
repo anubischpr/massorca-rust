@@ -345,6 +345,8 @@ pub struct StoreState {
     pub agents: Vec<AgentSession>,
     /// Every agent kind the service declares, built-ins first, as it lists them (`agent.kinds`).
     pub agent_kinds: Vec<AgentKind>,
+    /// True once `agent.kinds` answered on this connection, so preflight can tell "none detected" from "not read yet".
+    pub agent_kinds_answered: bool,
     /// The kinds as `agent.kinds` declares them, before the listed models are added to their choices.
     pub declared_agent_kinds: Vec<AgentKind>,
     /// Each kind's model listing by kind id, as the last `agent.models` read answered it (decision 0166).
@@ -493,6 +495,7 @@ impl Default for StoreState {
             terminals: Vec::new(),
             agents: Vec::new(),
             agent_kinds: Vec::new(),
+            agent_kinds_answered: false,
             declared_agent_kinds: Vec::new(),
             agent_model_listings: BTreeMap::new(),
             agent_model_reading: BTreeSet::new(),
@@ -586,6 +589,7 @@ impl StoreState {
                     self.extensions = None;
                     self.extension_settings = false;
                     self.package_settings.clear();
+                    self.agent_kinds_answered = false;
                 }
                 self.connection = state;
             }
@@ -665,6 +669,7 @@ impl StoreState {
             StoreUpdate::AgentKindsResync(kinds) => {
                 self.declared_agent_kinds = kinds;
                 self.agent_kinds = self.listed_kinds();
+                self.agent_kinds_answered = true;
             }
             StoreUpdate::AgentModelsRead { kind, listing } => {
                 self.agent_model_reading.remove(&kind);
