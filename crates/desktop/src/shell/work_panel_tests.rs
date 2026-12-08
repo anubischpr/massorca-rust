@@ -9,7 +9,8 @@ use massorca_client::AttachUpdate;
 use massorca_protocol::methods::terminals::{
     AttachMode, Terminal, TerminalAttachParams, TerminalCreateParams, TerminalExit, TerminalState,
 };
-use massorca_ui::components::work_panel_tabs::WorkTabsAction;
+use massorca_ui::components::menu::MenuEntry;
+use massorca_ui::components::work_panel_tabs::{WorkTabKind, WorkTabsAction};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
@@ -227,7 +228,7 @@ fn a_new_work_panel_terminal_opens_at_the_grid_its_pane_applies_without_a_resize
 
     cx.update(|window, cx| {
         rig.shell.update(cx, |shell, cx| {
-            shell.work_action(WorkTabsAction::Add, window, cx)
+            shell.work_action(WorkTabsAction::New(WorkTabKind::Terminal), window, cx)
         })
     });
     cx.run_until_parked();
@@ -314,7 +315,7 @@ fn a_pane_that_never_paints_opens_its_terminal_at_the_fixed_size(cx: &mut TestAp
     // The Work panel stays hidden, so its pane never paints and no size arrives: the wait runs out.
     cx.update(|window, cx| {
         rig.shell.update(cx, |shell, cx| {
-            shell.work_action(WorkTabsAction::Add, window, cx)
+            shell.work_action(WorkTabsAction::New(WorkTabKind::Terminal), window, cx)
         })
     });
     cx.run_until_parked();
@@ -626,5 +627,84 @@ fn a_new_terminal_starts_the_shell_the_settings_name_and_the_host_default_when_e
             program: "pwsh".into(),
             args: Vec::new(),
         })
+    );
+}
+
+#[test]
+fn work_add_menu_entries_list_all_four_kinds_with_unavailable_reasons() {
+    let unavailable = vec![
+        (
+            WorkTabKind::Browser,
+            crate::model::work_panel::BROWSER_LATER,
+        ),
+        (
+            WorkTabKind::Markdown,
+            crate::model::work_panel::MARKDOWN_LATER,
+        ),
+        (
+            WorkTabKind::MobileEmulator,
+            crate::model::work_panel::MOBILE_LATER,
+        ),
+    ];
+    let entries = super::work_panel::work_add_menu_entries(&unavailable);
+    let rows: Vec<(&str, bool)> = entries
+        .iter()
+        .map(|entry| match entry {
+            MenuEntry::Item(item) => (item.label().as_ref(), item.is_disabled()),
+            _ => panic!("expected MenuEntry::Item"),
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("New terminal", false),
+            ("New browser tab", true),
+            ("New Markdown", true),
+            ("New mobile emulator", true),
+        ]
+    );
+}
+
+#[gpui::test]
+fn add_action_opens_tab_kind_menu_and_choosing_terminal_creates_one(cx: &mut TestAppContext) {
+    let (mut rig, cx) = start_page(cx);
+    let _items = open_and_show(&mut rig, cx);
+    while rig.script.next().is_some() {}
+
+    cx.update(|window, cx| {
+        rig.shell.update(cx, |shell, cx| {
+            shell.work_action(WorkTabsAction::Add, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(
+        create_call(&mut rig.script).is_none(),
+        "opening the + menu does not create a terminal yet"
+    );
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(
+            shell.work_add_menu.is_some(),
+            "WorkTabsAction::Add opens the Work panel + menu"
+        );
+    });
+    for selector in ["menu-item-0", "menu-item-1", "menu-item-2", "menu-item-3"] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "{selector} should be rendered"
+        );
+    }
+
+    click(cx, "menu-item-0");
+    rig.shell.read_with(cx, |shell, _| {
+        assert!(
+            shell.work_add_menu.is_none(),
+            "choosing a row closes the + menu"
+        );
+    });
+    assert!(
+        create_call(&mut rig.script).is_some(),
+        "choosing New terminal creates a terminal"
     );
 }

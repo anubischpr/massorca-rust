@@ -340,6 +340,8 @@ pub struct Shell {
     room_page: teams::RoomPage,
     /// The menu of a Board's Filter or of the Sidebar's Filters, if one is open.
     filter_menu: Option<teams::OpenFilterMenu>,
+    /// The "+" menu of the Work panel's tab strip, if open.
+    work_add_menu: Option<work_panel::OpenWorkAddMenu>,
     /// The Add or Rotate secret dialog on screen, if any (X-VT-01, decision 0071).
     vault_dialog: Option<settings_secret_dialog::VaultDialog>,
     /// The delete confirm for an owned secret on screen, if any (D-VT-02, decision 0071).
@@ -812,6 +814,7 @@ impl Shell {
             routine_confirm: None,
             room_page: teams::RoomPage::default(),
             filter_menu: None,
+            work_add_menu: None,
             vault_dialog: None,
             vault_remove: None,
             request_notice: None,
@@ -1426,6 +1429,10 @@ impl Render for Shell {
             .filter_menu
             .as_ref()
             .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
+        let work_add_menu = self
+            .work_add_menu
+            .as_ref()
+            .map(|open| menu_overlay(&open.menu, MenuOrigin::At(open.at), cx));
         let revoke = self
             .revoke
             .as_ref()
@@ -1551,6 +1558,7 @@ impl Render for Shell {
             .when_some(routine_menu, |el, menu| el.child(menu))
             .when_some(receiver_menu, |el, menu| el.child(menu))
             .when_some(filter_menu, |el, menu| el.child(menu))
+            .when_some(work_add_menu, |el, menu| el.child(menu))
             .when_some(team_dialog, |el, dialog| el.child(dialog))
             .when_some(automation_editor, |el, dialog| el.child(dialog))
             .when_some(automation_delete, |el, dialog| el.child(dialog))

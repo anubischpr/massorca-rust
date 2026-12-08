@@ -8,12 +8,17 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, App, AsyncApp, Context, Entity, Task, WeakEntity, Window, div, px};
+use gpui::{
+    AnyElement, App, AsyncApp, Context, Entity, Pixels, Point, Subscription, Task, WeakEntity,
+    Window, div, px,
+};
 use massorca_client::AttachUpdate;
 use massorca_protocol::methods::terminals::Terminal;
 use massorca_ui::components::banner::{Banner, BannerVariant};
 use massorca_ui::components::button::{Button, ButtonVariant};
 use massorca_ui::components::dialog::{Dialog, DialogVariant};
+use massorca_ui::components::menu::{MenuEntry, MenuEvent, MenuItem, MenuView};
+use massorca_ui::components::popover::OverlayLayer;
 use massorca_ui::components::terminal_surface::TerminalSurface;
 use massorca_ui::components::terminal_surface::feed::FeedOutcome;
 use massorca_ui::components::terminal_surface::grid_paint;
@@ -61,6 +66,15 @@ pub(super) struct WorkFrame {
     body: WorkBody,
     /// A refused call, under the strip: its title and its reason.
     notice: Option<(String, String)>,
+}
+
+/// The "+" menu on the Work panel's strip: the core tab kinds and where it opened.
+#[derive(Debug)]
+pub(in crate::shell) struct OpenWorkAddMenu {
+    pub(in crate::shell) menu: Entity<MenuView>,
+    pub(in crate::shell) at: Point<Pixels>,
+    kinds: Vec<WorkTabKind>,
+    _subscription: Subscription,
 }
 
 /// How many frames a new terminal waits for the Work panel's pane to paint before it opens at the fixed size.
@@ -115,17 +129,8 @@ impl Shell {
             Some(id) => terminal_strip(state, id, self.model.terminal_selection()),
             None => TerminalStrip::default(),
         };
-        let mut unavailable = Vec::new();
-        if let Some(reason) =
-            terminal_unavailable(workspace.is_some(), state.connection.is_connected())
-        {
-            unavailable.push((WorkTabKind::Terminal, reason));
-        }
-        unavailable.extend([
-            (WorkTabKind::Browser, BROWSER_LATER),
-            (WorkTabKind::Markdown, MARKDOWN_LATER),
-            (WorkTabKind::MobileEmulator, MOBILE_LATER),
-        ]);
+        let unavailable =
+            work_tab_unavailable(workspace.is_some(), state.connection.is_connected());
         let body = if self.pane_waits > 0 {
             WorkBody::Measuring {
                 size: self.work_panel_size.clone(),
@@ -386,12 +391,38 @@ impl Shell {
                     }
                 }
             }
-            WorkTabsAction::Add | WorkTabsAction::New(WorkTabKind::Terminal) => {
+            WorkTabsAction::Add => {
+                self.open_work_add_menu(window, cx);
+            }
+            WorkTabsAction::New(WorkTabKind::Terminal) => {
                 self.create_terminal(workspace, window, cx);
             }
             WorkTabsAction::New(_) | WorkTabsAction::Move { .. } => {}
         }
         cx.notify();
+    }
+
+    /// Opens the "+" menu of core Work panel tab kinds anchored at the pointer.
+    fn open_work_add_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let connected = self.store.read(cx).state().connection.is_connected();
+        let entries = work_add_menu_entries(&work_tab_unavailable(true, connected));
+        let menu = cx.new(|cx| MenuView::new(entries, window, cx).with_layer(OverlayLayer::Page));
+        let subscription =
+            cx.subscribe_in(&menu, window, |shell, _, event: &MenuEvent, window, cx| {
+                let open = shell.work_add_menu.take();
+                if let (MenuEvent::Chosen(choice), Some(open)) = (event, open)
+                    && let Some(kind) = open.kinds.get(choice.row).copied()
+                {
+                    shell.work_action(WorkTabsAction::New(kind), window, cx);
+                }
+                cx.notify();
+            });
+        self.work_add_menu = Some(OpenWorkAddMenu {
+            menu,
+            at: window.mouse_position(),
+            kinds: WorkTabKind::ALL.to_vec(),
+            _subscription: subscription,
+        });
     }
 
     /// `terminal.close`: the process ends and the terminal is forgotten, so its tab and view go.
@@ -859,6 +890,34 @@ fn unreachable_banner(message: &'static str) -> impl IntoElement {
             BannerVariant::Unreachable,
             message,
         ))
+}
+
+/// The stop dialog for a running terminal.
+fn work_tab_unavailable(has_workspace: bool, connected: bool) -> Vec<(WorkTabKind, &'static str)> {
+    let mut unavailable = Vec::new();
+    if let Some(reason) = terminal_unavailable(has_workspace, connected) {
+        unavailable.push((WorkTabKind::Terminal, reason));
+    }
+    unavailable.extend([
+        (WorkTabKind::Browser, BROWSER_LATER),
+        (WorkTabKind::Markdown, MARKDOWN_LATER),
+        (WorkTabKind::MobileEmulator, MOBILE_LATER),
+    ]);
+    unavailable
+}
+
+/// Builds the "+" menu rows in `WorkTabKind::ALL` order, disabling any unavailable kinds with their reason.
+pub(super) fn work_add_menu_entries(unavailable: &[(WorkTabKind, &'static str)]) -> Vec<MenuEntry> {
+    WorkTabKind::ALL
+        .iter()
+        .map(|&kind| {
+            let mut item = MenuItem::new(kind.label()).icon(kind.icon());
+            if let Some((_, reason)) = unavailable.iter().find(|(k, _)| *k == kind) {
+                item = item.disabled(*reason);
+            }
+            MenuEntry::from(item)
+        })
+        .collect()
 }
 
 /// The question before closing a terminal that may still run (X-DLG-01, D-TM-04).
