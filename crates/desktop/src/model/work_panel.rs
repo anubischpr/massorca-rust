@@ -4,6 +4,9 @@
 
 use std::collections::BTreeMap;
 
+use massorca_protocol::methods::browser::BrowserTab;
+use massorca_protocol::methods::files::{FileDiffTarget, FileTab, FileTabKind};
+use massorca_protocol::methods::git::diff::DiffTarget;
 use massorca_ui::components::browser_chrome::{AddressIntent, SiteSecurity};
 
 use super::terminals::{
@@ -272,6 +275,11 @@ pub struct BrowserTabModel {
     pub can_forward: bool,
     pub zoom_percent: u32,
     pub error: Option<String>,
+    pub preview: bool,
+    pub preview_host: Option<String>,
+    pub target_url: Option<String>,
+    pub source_path: Option<String>,
+    pub service_synced: bool,
     history: Vec<String>,
     history_index: Option<usize>,
 }
@@ -287,8 +295,88 @@ impl BrowserTabModel {
             can_forward: false,
             zoom_percent: 100,
             error: None,
+            preview: false,
+            preview_host: None,
+            target_url: None,
+            source_path: None,
+            service_synced: false,
             history: Vec::new(),
             history_index: None,
+        }
+    }
+
+    /// Builds a Work panel browser tab model from a service-tracked `BrowserTab` (`browser-tabs/1`).
+    pub fn from_service(tab: &BrowserTab) -> Self {
+        let mut model = Self::new(tab.id.clone());
+        model.service_synced = true;
+        model.preview = tab.preview;
+        model.preview_host = tab.preview_host.clone();
+        model.target_url = tab.target_url.clone();
+        model.source_path = tab.source_path.clone();
+        if !tab.url.trim().is_empty() && !tab.url.trim().eq_ignore_ascii_case("about:blank") {
+            model.navigate(&tab.url);
+            model.loading = false;
+        } else {
+            model.url = tab.url.clone();
+        }
+        model.title = service_browser_title(tab);
+        model
+    }
+
+    /// Reconciles metadata and server-initiated URL changes onto an existing browser tab model.
+    pub fn sync_from_service(&mut self, tab: &BrowserTab) {
+        self.service_synced = true;
+        self.preview = tab.preview;
+        self.preview_host = tab.preview_host.clone();
+        self.target_url = tab.target_url.clone();
+        self.source_path = tab.source_path.clone();
+        if let Some(title) = tab
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            self.title = title.to_owned();
+        } else if self.title == "New browser tab" || self.title.is_empty() {
+            self.title = service_browser_title(tab);
+        }
+        let trimmed = tab.url.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("about:blank")
+            && trimmed != self.url
+        {
+            self.record_engine_navigation(trimmed);
+        }
+    }
+
+    /// Stable worktree preview label shown as a badge when `preview` is enabled (BRW-07, CLI-09).
+    pub fn preview_badge_text(&self) -> Option<String> {
+        if !self.preview {
+            return None;
+        }
+        if let Some(host) = &self.preview_host {
+            return Some(host.clone());
+        }
+        if let Some(path) = &self.source_path {
+            return Some(format!("Preview · {path}"));
+        }
+        Some("Worktree preview".to_owned())
+    }
+
+    /// Tooltip text shown on tab hover.
+    pub fn tooltip_text(&self) -> String {
+        if self.preview {
+            if let Some(target) = &self.target_url {
+                return format!("{} (preview for {target})", self.url);
+            }
+            if let Some(path) = &self.source_path {
+                return format!("{path} ({})", self.url);
+            }
+        }
+        if self.url.is_empty() {
+            self.title.clone()
+        } else {
+            self.url.clone()
         }
     }
 
@@ -394,11 +482,133 @@ impl BrowserTabModel {
     }
 }
 
+/// Plain state of one file or diff tab in the Work panel (`file-tabs/1`, decision 0254).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileTabModel {
+    pub id: String,
+    pub workspace_id: String,
+    pub kind: FileTabKind,
+    pub path: String,
+    pub title: String,
+    pub preview: bool,
+    pub focus: bool,
+    pub active: bool,
+    pub diff_target: Option<FileDiffTarget>,
+    pub browser_tab_id: Option<String>,
+    pub preview_url: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+impl FileTabModel {
+    pub fn from_service(tab: &FileTab) -> Self {
+        let base = tab
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| file_name_segment(&tab.path));
+        let title = match tab.kind {
+            FileTabKind::Diff => format!("{base} (diff)"),
+            FileTabKind::File | FileTabKind::Unknown => base,
+        };
+        Self {
+            id: tab.id.clone(),
+            workspace_id: tab.workspace_id.clone(),
+            kind: tab.kind,
+            path: tab.path.clone(),
+            title,
+            preview: tab.preview,
+            focus: tab.focus,
+            active: tab.active,
+            diff_target: tab.diff_target.clone(),
+            browser_tab_id: tab.browser_tab_id.clone(),
+            preview_url: tab.preview_url.clone(),
+            updated_at_ms: tab.updated_at_ms,
+        }
+    }
+
+    pub fn tooltip_text(&self) -> String {
+        match self.kind {
+            FileTabKind::Diff => match &self.diff_target {
+                Some(target) => format!("{} ({})", self.path, diff_target_label(target)),
+                None => format!("{} (diff)", self.path),
+            },
+            FileTabKind::File | FileTabKind::Unknown => {
+                if self.preview {
+                    format!("{} (preview)", self.path)
+                } else {
+                    self.path.clone()
+                }
+            }
+        }
+    }
+
+    pub fn diff_mode_label(&self) -> Option<String> {
+        self.diff_target.as_ref().map(diff_target_label)
+    }
+
+    pub fn git_diff_target(&self) -> Option<DiffTarget> {
+        match self.diff_target.as_ref()? {
+            FileDiffTarget::Unstaged => Some(DiffTarget::Worktree),
+            FileDiffTarget::Staged => Some(DiffTarget::Staged),
+            FileDiffTarget::Head => Some(DiffTarget::Head),
+            FileDiffTarget::Range { from, to } => Some(DiffTarget::Range {
+                from: from.clone(),
+                to: to.clone(),
+            }),
+            FileDiffTarget::Unknown => None,
+        }
+    }
+}
+
+fn service_browser_title(tab: &BrowserTab) -> String {
+    if let Some(title) = tab
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        return title.to_owned();
+    }
+    if let Some(path) = tab.source_path.as_deref() {
+        return file_name_segment(path);
+    }
+    if let Some(host) = tab.preview_host.as_deref() {
+        return host.to_owned();
+    }
+    let trimmed = tab.url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        "New browser tab".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn file_name_segment(path: &str) -> String {
+    path.rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(path)
+        .to_owned()
+}
+
+pub fn diff_target_label(target: &FileDiffTarget) -> String {
+    match target {
+        FileDiffTarget::Unstaged => "unstaged".to_owned(),
+        FileDiffTarget::Staged => "staged".to_owned(),
+        FileDiffTarget::Head => "head".to_owned(),
+        FileDiffTarget::Range { from, to: Some(to) } => format!("{from}..{to}"),
+        FileDiffTarget::Range { from, to: None } => from.clone(),
+        FileDiffTarget::Unknown => "unknown".to_owned(),
+    }
+}
+
 /// Identifies a tab in the combined Work panel strip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkTabId {
     Terminal(String),
     Browser(String),
+    File(String),
 }
 
 /// One item in the combined Work panel strip.
@@ -406,24 +616,36 @@ pub enum WorkTabId {
 pub enum WorkPanelTab {
     Terminal(TerminalTab),
     Browser(BrowserTabModel),
+    File(FileTabModel),
 }
 
-/// Combined strip of terminal and browser tabs for the selected workspace.
+/// Combined strip of terminal, browser, and file/diff tabs for the selected workspace.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkPanelStrip {
     pub tabs: Vec<WorkPanelTab>,
     pub selected: Option<usize>,
 }
 
-/// Builds the combined Work panel tab strip from terminal tabs and browser tabs.
+/// Builds the combined Work panel tab strip from terminal and browser tabs.
 pub fn work_panel_strip(
     terminals: &TerminalStrip,
     browsers: &[BrowserTabModel],
     selected: Option<&WorkTabId>,
 ) -> WorkPanelStrip {
-    let mut tabs = Vec::with_capacity(terminals.tabs.len() + browsers.len());
+    work_panel_strip_with_files(terminals, browsers, &[], selected)
+}
+
+/// Builds the combined Work panel tab strip from terminal, browser, and file/diff tabs.
+pub fn work_panel_strip_with_files(
+    terminals: &TerminalStrip,
+    browsers: &[BrowserTabModel],
+    files: &[FileTabModel],
+    selected: Option<&WorkTabId>,
+) -> WorkPanelStrip {
+    let mut tabs = Vec::with_capacity(terminals.tabs.len() + browsers.len() + files.len());
     tabs.extend(terminals.tabs.iter().cloned().map(WorkPanelTab::Terminal));
     tabs.extend(browsers.iter().cloned().map(WorkPanelTab::Browser));
+    tabs.extend(files.iter().cloned().map(WorkPanelTab::File));
 
     let chosen = selected.and_then(|id| match id {
         WorkTabId::Terminal(term_id) => terminals.tabs.iter().position(|tab| tab.id == *term_id),
@@ -431,14 +653,72 @@ pub fn work_panel_strip(
             .iter()
             .position(|tab| tab.id == *browser_id)
             .map(|idx| terminals.tabs.len() + idx),
+        WorkTabId::File(file_id) => files
+            .iter()
+            .position(|tab| tab.id == *file_id)
+            .map(|idx| terminals.tabs.len() + browsers.len() + idx),
     });
     let fallback = terminals
         .selected
-        .or_else(|| (!browsers.is_empty()).then_some(terminals.tabs.len()));
+        .or_else(|| (!browsers.is_empty()).then_some(terminals.tabs.len()))
+        .or_else(|| (!files.is_empty()).then_some(terminals.tabs.len() + browsers.len()));
     WorkPanelStrip {
         tabs,
         selected: chosen.or(fallback),
     }
+}
+
+/// Browser tabs belonging to `workspace`, in store order.
+pub fn workspace_browser_tabs(state: &StoreState, workspace: &str) -> Vec<BrowserTabModel> {
+    state
+        .browser_tabs
+        .iter()
+        .filter(|tab| tab.workspace_id == workspace)
+        .map(BrowserTabModel::from_service)
+        .collect()
+}
+
+/// File and diff tabs belonging to `workspace`, in store order.
+pub fn workspace_file_tabs(state: &StoreState, workspace: &str) -> Vec<FileTabModel> {
+    state
+        .file_tabs
+        .iter()
+        .filter(|tab| tab.workspace_id == workspace)
+        .map(FileTabModel::from_service)
+        .collect()
+}
+
+/// Active service-reported browser tab id for `workspace`, if any.
+pub fn active_service_browser_tab_id<'a>(
+    state: &'a StoreState,
+    workspace: &str,
+) -> Option<&'a str> {
+    state
+        .browser_tabs
+        .iter()
+        .find(|tab| tab.workspace_id == workspace && tab.active)
+        .map(|tab| tab.id.as_str())
+}
+
+/// Active service-reported file/diff tab id for `workspace`, if any.
+pub fn active_service_file_tab_id<'a>(state: &'a StoreState, workspace: &str) -> Option<&'a str> {
+    state
+        .file_tabs
+        .iter()
+        .find(|tab| tab.workspace_id == workspace && tab.active)
+        .map(|tab| tab.id.as_str())
+}
+
+/// Chooses the file tab to keep selected after closing the selected file tab at `closed_index`.
+pub fn next_selection_after_file_close(
+    remaining_files: &[FileTabModel],
+    closed_index: usize,
+) -> Option<WorkTabId> {
+    if remaining_files.is_empty() {
+        return None;
+    }
+    let next_index = closed_index.min(remaining_files.len() - 1);
+    Some(WorkTabId::File(remaining_files[next_index].id.clone()))
 }
 
 /// Maps a URL to the `BrowserChrome` security indicator.
@@ -461,7 +741,10 @@ pub fn site_security(url: &str) -> SiteSecurity {
         } else {
             authority.split(':').next().unwrap_or("")
         };
-        if matches!(host, "localhost" | "127.0.0.1" | "::1") {
+        if host == "localhost"
+            || host.ends_with(".localhost")
+            || matches!(host, "127.0.0.1" | "::1")
+        {
             return SiteSecurity::Local;
         }
         return SiteSecurity::NotSecure;
@@ -1000,5 +1283,84 @@ mod tests {
         let b = std::path::Path::new("/tmp/profiles/work/desktop/browser");
         assert_eq!(profile_data_store_id(a), profile_data_store_id(a));
         assert_ne!(profile_data_store_id(a), profile_data_store_id(b));
+    }
+
+    #[test]
+    fn worktree_preview_urls_are_local_and_carry_stable_preview_badge() {
+        assert_eq!(
+            site_security("http://feature.orca.localhost:5173/"),
+            SiteSecurity::Local
+        );
+        let tab = BrowserTab {
+            id: "btab-1".to_owned(),
+            workspace_id: "w1".to_owned(),
+            url: "http://feature.orca.localhost:5173/".to_owned(),
+            title: None,
+            active: true,
+            preview: true,
+            target_url: Some("http://localhost:5173/".to_owned()),
+            preview_host: Some("feature.orca.localhost".to_owned()),
+            source_path: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let model = BrowserTabModel::from_service(&tab);
+        assert!(model.preview);
+        assert!(model.service_synced);
+        assert_eq!(model.title, "feature.orca.localhost");
+        assert_eq!(
+            model.preview_badge_text().as_deref(),
+            Some("feature.orca.localhost")
+        );
+        assert!(model.tooltip_text().contains("http://localhost:5173/"));
+    }
+
+    #[test]
+    fn file_and_diff_tabs_join_strip_and_map_diff_targets() {
+        let file = FileTab {
+            id: "ftab-1".to_owned(),
+            workspace_id: "w1".to_owned(),
+            kind: FileTabKind::File,
+            path: "out/report.html".to_owned(),
+            title: None,
+            preview: true,
+            focus: false,
+            active: false,
+            diff_target: None,
+            browser_tab_id: Some("btab-1".to_owned()),
+            preview_url: Some("file:///tmp/report.html".to_owned()),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let diff = FileTab {
+            id: "ftab-2".to_owned(),
+            workspace_id: "w1".to_owned(),
+            kind: FileTabKind::Diff,
+            path: "src/lib.rs".to_owned(),
+            title: Some("lib.rs".to_owned()),
+            preview: true,
+            focus: true,
+            active: true,
+            diff_target: Some(FileDiffTarget::Staged),
+            browser_tab_id: None,
+            preview_url: None,
+            created_at_ms: 2,
+            updated_at_ms: 2,
+        };
+        let file_model = FileTabModel::from_service(&file);
+        let diff_model = FileTabModel::from_service(&diff);
+        assert_eq!(file_model.title, "report.html");
+        assert_eq!(diff_model.title, "lib.rs (diff)");
+        assert_eq!(diff_model.git_diff_target(), Some(DiffTarget::Staged));
+        assert_eq!(diff_model.diff_mode_label().as_deref(), Some("staged"));
+
+        let strip = work_panel_strip_with_files(
+            &TerminalStrip::default(),
+            &[],
+            &[file_model, diff_model],
+            Some(&WorkTabId::File("ftab-2".to_owned())),
+        );
+        assert_eq!(strip.tabs.len(), 2);
+        assert_eq!(strip.selected, Some(1));
     }
 }
