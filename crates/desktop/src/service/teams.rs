@@ -160,6 +160,10 @@ pub(crate) enum TeamCommand {
         brief: String,
         reply: oneshot::Sender<Result<TeamProject, Refusal>>,
     },
+    UpdateProject {
+        params: TeamProjectUpdateParams,
+        reply: oneshot::Sender<Result<TeamProject, Refusal>>,
+    },
     DeleteProject {
         team: String,
         project: String,
@@ -373,6 +377,11 @@ pub(super) fn spawn_call(
                     .await
             });
         }
+        TeamCommand::UpdateProject { params, reply } => {
+            spawn_write(client, updates, sequence, reply, move |client| async move {
+                client.team_project_update(&params).await
+            });
+        }
         TeamCommand::SetAccess {
             team,
             access,
@@ -457,6 +466,7 @@ pub(super) fn refuse(command: TeamCommand, refusal: Refusal) {
             let _ = reply.send(Err(refusal));
         }
         TeamCommand::SaveBrief { reply, .. }
+        | TeamCommand::UpdateProject { reply, .. }
         | TeamCommand::DeleteProject { reply, .. }
         | TeamCommand::SetCodeSource { reply, .. }
         | TeamCommand::SetSourceProject { reply, .. }
@@ -669,6 +679,15 @@ impl ServiceHandle {
             })
         })
         .await
+    }
+
+    /// `team.project_update`. Updates project fields such as name and goal.
+    pub async fn update_team_project(
+        &self,
+        params: TeamProjectUpdateParams,
+    ) -> Result<TeamProject, Refusal> {
+        self.ask(|reply| Command::Team(TeamCommand::UpdateProject { params, reply }))
+            .await
     }
 
     /// `team.bot_update`. The bot shows its change when the read that follows the answer lands.

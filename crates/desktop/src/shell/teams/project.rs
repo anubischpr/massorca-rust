@@ -371,6 +371,9 @@ mod tests {
             project: TeamProject {
                 id: "tp1".into(),
                 team_id: "t1".into(),
+                owner_team_id: "t1".into(),
+                linked_team_ids: Vec::new(),
+                archived: false,
                 name: "Checkout".into(),
                 goal: String::new(),
                 brief: String::new(),

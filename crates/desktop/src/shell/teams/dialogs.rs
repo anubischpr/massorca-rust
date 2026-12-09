@@ -213,9 +213,12 @@ pub(in crate::shell) struct EditProjectDialog {
     team: TeamId,
     project: ProjectId,
     name: Entity<TextField>,
+    opened_name: String,
     goal: Entity<TextField>,
+    opened_goal: String,
     owner_team_id: String,
     linked_team_ids: Vec<String>,
+    opened_linked_team_ids: Vec<String>,
     link_team_picker: Entity<PickerView>,
     workspaces: bool,
     reach: HostReach,
@@ -1387,9 +1390,12 @@ impl Shell {
             team: owner_team_id,
             project,
             name,
+            opened_name: project_snapshot.name,
             goal,
+            opened_goal: project_snapshot.goal,
             owner_team_id: owner_wire_id,
-            linked_team_ids,
+            linked_team_ids: linked_team_ids.clone(),
+            opened_linked_team_ids: linked_team_ids,
             link_team_picker,
             workspaces,
             reach,
@@ -1480,7 +1486,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// Toggles `archived` on `project` locally (and ready for service RPC wiring at the seam).
+    /// Toggles `archived` on `project` locally and on a connected service.
     pub(super) fn toggle_project_archived(
         &mut self,
         team: TeamId,
@@ -1493,12 +1499,36 @@ impl Shell {
         };
         let owner_id = owner_team.id;
         let next_archived = !project_data.archived;
-        // Integration seam: when `w6-backend` exposes `service.set_project_archived`, invoke it here when `self.service.is_some()`.
         let _ = self
             .model
             .teams_mut()
             .set_project_archived(owner_id, project, next_archived);
         cx.notify();
+
+        let (Some(service), Some(team_key), Some(project_key)) = (
+            self.service.clone(),
+            self.team_key(owner_id, cx),
+            self.service_key(project.0, cx),
+        ) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let answer = service
+                .set_project_archived(team_key, project_key, next_archived)
+                .await;
+            if answer.is_err() {
+                this.update(cx, |shell, cx| {
+                    let _ = shell.model.teams_mut().set_project_archived(
+                        owner_id,
+                        project,
+                        !next_archived,
+                    );
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     fn project_team_wire_key(&self, team: TeamId, cx: &App) -> String {
@@ -1700,7 +1730,7 @@ impl Shell {
             );
         };
 
-        // Apply local updates ready for backend wire sync (`team.project_update`, `team.project_link_team`, `team.project_unlink_team`).
+        // Apply optimistic local updates while syncing modified fields to the service.
         let _ = self.model.teams_mut().save_project_details(
             dialog.team,
             dialog.project,
@@ -1720,18 +1750,55 @@ impl Shell {
             Some(dialog.code_source),
         );
 
+        let name_changed = checked_name != dialog.opened_name;
+        let goal_changed = goal != dialog.opened_goal;
+        let linked_added: Vec<String> = dialog
+            .linked_team_ids
+            .iter()
+            .filter(|id| !dialog.opened_linked_team_ids.contains(id))
+            .cloned()
+            .collect();
+        let linked_removed: Vec<String> = dialog
+            .opened_linked_team_ids
+            .iter()
+            .filter(|id| !dialog.linked_team_ids.contains(id))
+            .cloned()
+            .collect();
         let source_changed = dialog.source_project != dialog.opened_source_project;
         let next_source = dialog.source_project.clone();
         let code_changed = Some(dialog.code_source) != dialog.opened_code_source
             && !(dialog.opened_code_source.is_none() && dialog.code_source == CodeSource::None);
         let next_code = dialog.code_source;
         let form = TeamDialog::EditProject(Box::new(dialog));
-        if !source_changed && !code_changed {
+        if !name_changed
+            && !goal_changed
+            && linked_added.is_empty()
+            && linked_removed.is_empty()
+            && !source_changed
+            && !code_changed
+        {
             return cx.notify();
         }
+        let next_name = checked_name;
+        let next_goal = goal;
         cx.spawn(async move |this, cx| {
             let mut err = None;
-            if source_changed
+            if name_changed || goal_changed {
+                let params = massorca_protocol::methods::teams::TeamProjectUpdateParams {
+                    team: team_key.clone(),
+                    project: project_key.clone(),
+                    name: name_changed.then_some(next_name),
+                    goal: goal_changed.then_some(next_goal),
+                    brief: None,
+                    source_project: None,
+                    code_source: None,
+                };
+                if let Err(refusal) = service.update_team_project(params).await {
+                    err = Some(refusal.message().into());
+                }
+            }
+            if err.is_none()
+                && source_changed
                 && let Err(refusal) = service
                     .set_project_source_project(team_key.clone(), project_key.clone(), next_source)
                     .await
@@ -1741,10 +1808,32 @@ impl Shell {
             if err.is_none()
                 && code_changed
                 && let Err(refusal) = service
-                    .set_project_code_source(team_key, project_key, next_code)
+                    .set_project_code_source(team_key.clone(), project_key.clone(), next_code)
                     .await
             {
                 err = Some(refusal.message().into());
+            }
+            for target_team in linked_added {
+                if err.is_some() {
+                    break;
+                }
+                if let Err(refusal) = service
+                    .link_project_team(team_key.clone(), project_key.clone(), target_team)
+                    .await
+                {
+                    err = Some(refusal.message().into());
+                }
+            }
+            for target_team in linked_removed {
+                if err.is_some() {
+                    break;
+                }
+                if let Err(refusal) = service
+                    .unlink_project_team(team_key.clone(), project_key.clone(), target_team)
+                    .await
+                {
+                    err = Some(refusal.message().into());
+                }
             }
             this.update(cx, |shell, cx| {
                 shell.finish_team_dialog(form, err, cx);
@@ -1765,20 +1854,42 @@ impl Shell {
 
     fn send_link_team(
         &mut self,
-        _service: ServiceHandle,
+        service: ServiceHandle,
         dialog: LinkTeamDialog,
         cx: &mut Context<Self>,
     ) {
-        // Integration seam: call `service.link_project_team(...)` when `w6-backend` lands.
-        let mut dialog = dialog;
-        match self.save_link_team_locally(&dialog) {
-            Ok(()) => self.finish_team_dialog(TeamDialog::LinkTeam(dialog), None, cx),
-            Err(error) => {
-                dialog.error = Some(error.message().into());
-                self.team_dialog = Some(TeamDialog::LinkTeam(dialog));
-                cx.notify();
-            }
-        }
+        let Some(target_team_key) = dialog.selected_team_key.clone() else {
+            return self.finish_team_dialog(
+                TeamDialog::LinkTeam(dialog),
+                Some(TeamError::Missing.message().into()),
+                cx,
+            );
+        };
+        let (Some(team_key), Some(project_key)) = (
+            self.team_key(dialog.team, cx),
+            self.service_key(dialog.project.0, cx),
+        ) else {
+            return self.finish_team_dialog(
+                TeamDialog::LinkTeam(dialog),
+                Some(TeamError::Missing.message().into()),
+                cx,
+            );
+        };
+        let _ = self.save_link_team_locally(&dialog);
+        cx.notify();
+        let form = TeamDialog::LinkTeam(dialog);
+        cx.spawn(async move |this, cx| {
+            let err = service
+                .link_project_team(team_key, project_key, target_team_key)
+                .await
+                .err()
+                .map(|refusal| refusal.message().into());
+            this.update(cx, |shell, cx| {
+                shell.finish_team_dialog(form, err, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// "Edit team" on a team card: the form opens with the team's name, purpose, shape and Workspaces flag.

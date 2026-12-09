@@ -1751,6 +1751,9 @@ pub(crate) mod fixtures {
         massorca_protocol::methods::teams::TeamProject {
             id: "p1".into(),
             team_id: "t1".into(),
+            owner_team_id: "t1".into(),
+            linked_team_ids: Vec::new(),
+            archived: false,
             name: "Checkout".into(),
             goal: String::new(),
             brief: "Old".into(),
@@ -1776,6 +1779,7 @@ pub(crate) mod fixtures {
             card: None,
             reply_to: None,
             quoted: None,
+            source_team_name: None,
             created_at_ms: 1_700_000_000_000,
         }
     }

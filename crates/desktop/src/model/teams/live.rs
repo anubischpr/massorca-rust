@@ -94,6 +94,14 @@ fn live_team(
         projects: record
             .projects
             .iter()
+            .filter(|project| {
+                let owner = if project.project.owner_team_id.is_empty() {
+                    project.project.team_id.as_str()
+                } else {
+                    project.project.owner_team_id.as_str()
+                };
+                owner == record.team.id
+            })
             .filter_map(|project| live_project(ids, project, swarm))
             .collect(),
         routines: record
@@ -175,15 +183,19 @@ fn live_project(
     record: &ProjectRecord,
     swarm: Option<&TeamSwarmState>,
 ) -> Option<Project> {
+    let owner_team_id = if record.project.owner_team_id.is_empty() {
+        record.project.team_id.clone()
+    } else {
+        record.project.owner_team_id.clone()
+    };
     Some(Project {
         id: ProjectId(ids.get(&record.project.id)?),
         name: record.project.name.clone(),
         goal: record.project.goal.clone(),
         brief: record.project.brief.clone(),
-        owner_team_id: record.project.team_id.clone(),
-        // Integration seam: wire `record.project.linked_team_ids` and `record.project.archived` when backend fields land.
-        linked_team_ids: Vec::new(),
-        archived: false,
+        owner_team_id,
+        linked_team_ids: record.project.linked_team_ids.clone(),
+        archived: record.project.archived,
         source_project: record.project.source_project.clone(),
         link: record
             .project
@@ -531,6 +543,9 @@ mod tests {
             project: WireProject {
                 id: "p1".into(),
                 team_id: "t1".into(),
+                owner_team_id: "t1".into(),
+                linked_team_ids: Vec::new(),
+                archived: false,
                 name: "Checkout".into(),
                 goal: "Ship checkout".into(),
                 brief: "Checkout copy".into(),
@@ -572,6 +587,9 @@ mod tests {
             project: WireProject {
                 id: "p1".into(),
                 team_id: "t1".into(),
+                owner_team_id: "t1".into(),
+                linked_team_ids: Vec::new(),
+                archived: false,
                 name: "Checkout".into(),
                 goal: String::new(),
                 brief: String::new(),
@@ -873,5 +891,50 @@ mod tests {
             done.bring_back.as_ref().map(|b| b.status),
             Some(BringBackStatus::Conflict)
         );
+    }
+
+    #[test]
+    fn linked_projects_returned_in_sibling_records_deduplicate_and_keep_owner() {
+        let shared = ProjectRecord {
+            project: WireProject {
+                id: "p1".into(),
+                team_id: "t1".into(),
+                owner_team_id: "t1".into(),
+                linked_team_ids: vec!["t2".into()],
+                archived: true,
+                name: "Billing".into(),
+                goal: "Invoicing".into(),
+                brief: "Handle billing".into(),
+                created_at_ms: 1,
+                source_project: None,
+                source_project_name: None,
+                source_kind: None,
+                code_source: None,
+            },
+            board: Board {
+                project_id: Some("p1".into()),
+                ..crate::service::fixtures::base_board()
+            },
+        };
+        let mut t1 = record("t1", Vec::new());
+        t1.projects.push(shared.clone());
+        let mut t2 = record("t2", Vec::new());
+        // Simulate server `team.project_list` including linked project under sibling record `t2`.
+        t2.projects.push(shared);
+        let records = [t1, t2];
+
+        let state = live_teams(&numbered(&records), "This PC", &records, &[]);
+        assert_eq!(state.teams()[0].projects.len(), 1);
+        assert!(
+            state.teams()[1].projects.is_empty(),
+            "linked project must stay owned only under owner team `t1`"
+        );
+        let project = &state.teams()[0].projects[0];
+        assert_eq!(project.owner_team_id, "t1");
+        assert_eq!(project.linked_team_ids, vec!["t2".to_owned()]);
+        assert!(project.archived);
+        let t2_id = state.teams()[1].id;
+        assert_eq!(state.team_projects(t2_id).len(), 1);
+        assert_eq!(state.team_projects(t2_id)[0].0, state.teams()[0].id);
     }
 }

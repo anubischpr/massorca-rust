@@ -212,8 +212,7 @@ fn room_line(
         quote_text: quote_text_body,
         quote: message.quoted.as_ref().map(quote_text),
         session_id,
-        // Seam: wired from `TeamRoomMessage.source_team_name` once the protocol field lands.
-        source_team_name: None,
+        source_team_name: message.source_team_name.clone(),
     }
 }
 
@@ -1070,11 +1069,12 @@ mod tests {
             Some(("b1", "Mara")),
             "Completed analysis [session: sess-ref-99]",
         );
-        let direct_msg = message(
+        let mut direct_msg = message(
             RoomAuthor::Bot,
             Some(("b1", "Mara")),
             "Detailed summary (session `sess-direct-77`)",
         );
+        direct_msg.source_team_name = Some("Marketing".to_owned());
 
         let read = TeamRoomRead {
             team: "t".to_owned(),
@@ -1103,5 +1103,6 @@ mod tests {
         assert_eq!(lines[3].session_id.as_deref(), Some("sess-ref-99"));
         assert_eq!(lines[4].session_id.as_deref(), Some("sess-direct-77"));
         assert_eq!(lines[0].source_team_name, None);
+        assert_eq!(lines[4].source_team_name.as_deref(), Some("Marketing"));
     }
 }
