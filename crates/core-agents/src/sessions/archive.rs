@@ -163,7 +163,7 @@ impl Agents {
     /// What deleting a session with its workspace would meet (decision 0163), from the checks `agent.forget` with
     /// `remove_workspace` runs, without `force`. Nothing changes. The path is the service's to show or withhold.
     pub fn forget_preview(&self, selector: &str) -> Result<AgentForgetPreview, AgentError> {
-        let reading = self.deletion_reading(selector, RemovalWaivers::NONE)?;
+        let reading = self.deletion_reading(selector, RemovalWaivers::NONE, false)?;
         let blocker = reading.workspace_refusal();
         let workspace = &reading.workspace.workspace;
         Ok(AgentForgetPreview {
@@ -194,17 +194,18 @@ impl Agents {
 
     /// Runs every check of forgetting a session with its workspace, with the removal's `waivers` as `workspace.remove`
     /// takes them, and returns the workspace's id. Nothing changes: a refusal here leaves the session and the workspace
-    /// as they were. Refusals: the forget's own (`agent.busy` for a live run); `agent.busy` naming the other sessions of
-    /// the workspace; `workspace.busy` naming its teams, tasks and running terminals; with `expect_clean`, a worktree
-    /// that has changes now (`workspace.dirty`); then the removal's codes (`workspace.dirty`, `workspace.main_worktree`,
-    /// `workspace.ignored_files`, ...).
+    /// as they were. Refusals: the forget's own (`agent.busy` for a live run, skipped when `stop_if_running` is set);
+    /// `agent.busy` naming the other sessions of the workspace; `workspace.busy` naming its teams, tasks and running
+    /// terminals; with `expect_clean`, a worktree that has changes now (`workspace.dirty`); then the removal's codes
+    /// (`workspace.dirty`, `workspace.main_worktree`, `workspace.ignored_files`, ...).
     pub fn check_forget_with_workspace(
         &self,
         selector: &str,
         waivers: RemovalWaivers,
         expect_clean: bool,
+        stop_if_running: bool,
     ) -> Result<String, AgentError> {
-        let reading = self.deletion_reading(selector, waivers)?;
+        let reading = self.deletion_reading(selector, waivers, stop_if_running)?;
         if expect_clean && (reading.workspace.dirty || reading.workspace.untracked) {
             return Err(AgentError::new(
                 codes::WORKSPACE_DIRTY,
@@ -238,21 +239,31 @@ impl Agents {
             workspace,
             waivers,
             expect_clean,
-            |found: &Workspace| match self.users_of(&found.id, None)?.refusal(&found.id) {
+            |found: &Workspace| match self.users_of(&found.id, None, false)?.refusal(&found.id) {
                 Some(error) => Err(error),
                 None => Ok(()),
             },
         )
     }
 
-    /// What uses workspace `workspace` besides session `except`.
-    fn users_of(&self, workspace: &str, except: Option<&str>) -> Result<Users, AgentError> {
+    /// What uses workspace `workspace` besides session `except`. When `stop_if_running` is set, the target session's
+    /// own running terminal is excluded because stopping the session closes it.
+    fn users_of(
+        &self,
+        workspace: &str,
+        except: Option<&AgentSession>,
+        stop_if_running: bool,
+    ) -> Result<Users, AgentError> {
+        let except_id = except.map(|session| session.id.as_str());
+        let except_terminal = stop_if_running
+            .then(|| except.and_then(|session| session.terminal_id.as_deref()))
+            .flatten();
         let sessions = self
             .store()
             .list_agent_sessions(Some(workspace))?
             .into_iter()
             .map(|row| row.id)
-            .filter(|id| Some(id.as_str()) != except)
+            .filter(|id| Some(id.as_str()) != except_id)
             .collect();
         let (teams, tasks) = self.store().teams_and_tasks_of_workspace(workspace)?;
         let terminals: Vec<String> = self
@@ -262,6 +273,7 @@ impl Agents {
             .list(Some(workspace))
             .into_iter()
             .filter(|terminal| terminal.exit.is_none())
+            .filter(|terminal| Some(terminal.id.as_str()) != except_terminal)
             .map(|terminal| terminal.id)
             .collect();
         Ok(Users {
@@ -276,11 +288,12 @@ impl Agents {
         &self,
         selector: &str,
         waivers: RemovalWaivers,
+        stop_if_running: bool,
     ) -> Result<DeletionReading, AgentError> {
         let session = self.show(selector)?;
-        let forget_refusal =
-            (session.execution.state != TerminalState::Exited).then(|| still_running(&session.id));
-        let users = self.users_of(&session.workspace_id, Some(&session.id))?;
+        let forget_refusal = (!stop_if_running && session.execution.state != TerminalState::Exited)
+            .then(|| still_running(&session.id));
+        let users = self.users_of(&session.workspace_id, Some(&session), stop_if_running)?;
         let workspace = self
             .inner
             .config
@@ -419,7 +432,7 @@ mod tests {
         assert!(alone.workspace.other_sessions.is_empty());
         assert_eq!(
             agents
-                .check_forget_with_workspace(&mine.id, RemovalWaivers::NONE, false)
+                .check_forget_with_workspace(&mine.id, RemovalWaivers::NONE, false, false)
                 .unwrap(),
             workspace
         );
@@ -442,7 +455,7 @@ mod tests {
             Some(codes::AGENT_BUSY)
         );
         let refused = agents
-            .check_forget_with_workspace(&mine.id, RemovalWaivers::FORCE, false)
+            .check_forget_with_workspace(&mine.id, RemovalWaivers::FORCE, false, false)
             .unwrap_err();
         assert_eq!(refused.code, codes::AGENT_BUSY);
         assert!(refused.message.contains(&other.id), "{refused}");
@@ -451,6 +464,85 @@ mod tests {
             2,
             "a check changes nothing"
         );
+    }
+
+    #[test]
+    fn stop_if_running_allows_a_live_terminal_session_unless_another_user_remains() {
+        use massorca_core_terminal::CreateSpec;
+        use massorca_core_terminal::pty::PtySize;
+        use std::collections::BTreeMap;
+
+        let (agents, workspace, profile) = service();
+        let live_terminal = agents
+            .inner
+            .config
+            .terminals
+            .create(CreateSpec {
+                workspace_id: workspace.clone(),
+                cwd: profile.path().to_path_buf(),
+                shell: None,
+                env: BTreeMap::new(),
+                size: PtySize { cols: 80, rows: 24 },
+                title: None,
+                request_id: None,
+                holds_secrets: false,
+            })
+            .expect("create live terminal")
+            .id;
+
+        let mut live_row = exited_row(&workspace);
+        live_row.terminal_id = Some(live_terminal.clone());
+        live_row.exit = None;
+        agents.store().insert_agent_session(&live_row).unwrap();
+
+        let busy = agents
+            .check_forget_with_workspace(&live_row.id, RemovalWaivers::NONE, false, false)
+            .unwrap_err();
+        assert_eq!(busy.code, codes::AGENT_BUSY);
+
+        assert_eq!(
+            agents
+                .check_forget_with_workspace(&live_row.id, RemovalWaivers::NONE, false, true)
+                .unwrap(),
+            workspace
+        );
+
+        let extra_terminal = agents
+            .inner
+            .config
+            .terminals
+            .create(CreateSpec {
+                workspace_id: workspace.clone(),
+                cwd: profile.path().to_path_buf(),
+                shell: None,
+                env: BTreeMap::new(),
+                size: PtySize { cols: 80, rows: 24 },
+                title: None,
+                request_id: None,
+                holds_secrets: false,
+            })
+            .expect("create extra terminal")
+            .id;
+        let refused_terminal = agents
+            .check_forget_with_workspace(&live_row.id, RemovalWaivers::NONE, false, true)
+            .unwrap_err();
+        assert_eq!(refused_terminal.code, codes::WORKSPACE_BUSY);
+        assert!(
+            refused_terminal.message.contains(&extra_terminal),
+            "{refused_terminal}"
+        );
+        let _ = agents.inner.config.terminals.close(&extra_terminal);
+
+        let mut child = exited_row(&workspace);
+        child.parent_id = Some(live_row.id.clone());
+        agents.store().insert_agent_session(&child).unwrap();
+        let refused_child = agents
+            .check_forget_with_workspace(&live_row.id, RemovalWaivers::NONE, false, true)
+            .unwrap_err();
+        assert_eq!(refused_child.code, codes::AGENT_BUSY);
+        assert!(refused_child.message.contains(&child.id), "{refused_child}");
+
+        let _ = agents.inner.config.terminals.close(&live_terminal);
     }
 }
 
@@ -497,7 +589,7 @@ mod removal_race_tests {
         let mine = exited_row(&workspace);
         agents.store().insert_agent_session(&mine).unwrap();
         let checked = agents
-            .check_forget_with_workspace(&mine.id, RemovalWaivers::NONE, false)
+            .check_forget_with_workspace(&mine.id, RemovalWaivers::NONE, false, false)
             .unwrap();
         agents.forget(&mine.id).unwrap();
         // A session that starts after the check and before the removal begins.

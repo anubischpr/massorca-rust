@@ -22,6 +22,8 @@ pub enum SessionDeleteStage {
 pub struct SessionDeleteFlow {
     pub session_id: String,
     pub title: String,
+    /// Whether the session is running, so deleting stops it first.
+    running: bool,
     /// Whether the dialog offers the worktree option. A plain folder has no worktree or branch to remove.
     offers_workspace: bool,
     remove_workspace: bool,
@@ -35,11 +37,13 @@ impl SessionDeleteFlow {
     pub fn new(
         session_id: impl Into<String>,
         title: impl Into<String>,
+        running: bool,
         offers_workspace: bool,
     ) -> Self {
         Self {
             session_id: session_id.into(),
             title: title.into(),
+            running,
             offers_workspace,
             remove_workspace: false,
             force: false,
@@ -47,6 +51,10 @@ impl SessionDeleteFlow {
             busy: false,
             error: None,
         }
+    }
+
+    pub fn running(&self) -> bool {
+        self.running
     }
 
     pub fn stage(&self) -> &SessionDeleteStage {
@@ -84,6 +92,7 @@ impl SessionDeleteFlow {
             session: self.session_id.clone(),
             remove_workspace: self.remove_workspace,
             force: self.force,
+            stop_if_running: self.running,
         }
     }
 
@@ -138,6 +147,27 @@ impl SessionDeleteFlow {
     pub fn copy(&self) -> DialogCopy {
         let title = &self.title;
         match &self.stage {
+            SessionDeleteStage::Confirm if self.running && self.remove_workspace => DialogCopy {
+                kind: DialogKind::Destructive,
+                title: format!("Delete session {title}?"),
+                body: "This stops the active session and removes it, its worktree and its branch from This PC. \
+                       The agent's own saved conversation in its account home is never deleted."
+                    .to_owned(),
+                loss: vec![
+                    "The active session is stopped.".to_owned(),
+                    "The worktree folder and its branch are deleted.".to_owned(),
+                ],
+                action: STOP_AND_DELETE_ACTION,
+            },
+            SessionDeleteStage::Confirm if self.running => DialogCopy {
+                kind: DialogKind::Destructive,
+                title: format!("Delete session {title}?"),
+                body: "This stops the active session and removes it from This PC. Its worktree and branch stay \
+                       where they are. The agent's own saved conversation in its account home is never deleted."
+                    .to_owned(),
+                loss: vec!["The active session is stopped.".to_owned()],
+                action: STOP_AND_DELETE_ACTION,
+            },
             SessionDeleteStage::Confirm if self.remove_workspace => DialogCopy {
                 kind: DialogKind::Destructive,
                 title: format!("Delete session {title}?"),
@@ -155,6 +185,17 @@ impl SessionDeleteFlow {
                     .to_owned(),
                 loss: Vec::new(),
                 action: DELETE_ACTION,
+            },
+            SessionDeleteStage::Dirty if self.running => DialogCopy {
+                kind: DialogKind::Destructive,
+                title: format!("Delete session {title}?"),
+                body: "The worktree has changes that are not committed, so nothing is stopped or removed yet."
+                    .to_owned(),
+                loss: vec![
+                    "The active session is stopped.".to_owned(),
+                    "Uncommitted and untracked changes in the worktree are deleted.".to_owned(),
+                ],
+                action: DISCARD_ACTION,
             },
             SessionDeleteStage::Dirty => DialogCopy {
                 kind: DialogKind::Destructive,
@@ -175,6 +216,7 @@ impl SessionDeleteFlow {
 }
 
 const DELETE_ACTION: &str = "Delete session";
+const STOP_AND_DELETE_ACTION: &str = "Stop and delete session";
 const DISCARD_ACTION: &str = "Discard changes and delete";
 
 #[cfg(test)]
@@ -182,7 +224,11 @@ mod tests {
     use super::*;
 
     fn flow(offers_workspace: bool) -> SessionDeleteFlow {
-        SessionDeleteFlow::new("s1", "feat/billing", offers_workspace)
+        SessionDeleteFlow::new("s1", "feat/billing", false, offers_workspace)
+    }
+
+    fn running_flow(offers_workspace: bool) -> SessionDeleteFlow {
+        SessionDeleteFlow::new("s1", "feat/billing", true, offers_workspace)
     }
 
     #[test]
@@ -226,6 +272,7 @@ mod tests {
                 session: "s1".into(),
                 remove_workspace: false,
                 force: false,
+                stop_if_running: false,
             }
         );
     }
@@ -271,5 +318,39 @@ mod tests {
         assert_eq!(flow.stage(), &SessionDeleteStage::Confirm);
         assert_eq!(flow.error(), Some("The service is not reachable."));
         assert!(!flow.busy());
+    }
+
+    #[test]
+    fn a_running_session_sends_stop_if_running_and_warns_that_it_will_be_stopped() {
+        let mut flow = running_flow(true);
+        assert!(flow.running());
+        let plain = flow.copy();
+        assert!(plain.body.contains("stops the active session"));
+        assert_eq!(plain.loss, ["The active session is stopped."]);
+        assert_eq!(plain.action, "Stop and delete session");
+        assert!(flow.params().stop_if_running);
+
+        assert!(flow.set_remove_workspace(true));
+        let with_ws = flow.copy();
+        assert!(with_ws.body.contains("stops the active session"));
+        assert_eq!(
+            with_ws.loss,
+            [
+                "The active session is stopped.",
+                "The worktree folder and its branch are deleted.",
+            ]
+        );
+        assert!(flow.confirm());
+        assert!(!flow.answered(Err(Refusal::Dirty)));
+        let dirty = flow.copy();
+        assert!(dirty.body.contains("nothing is stopped or removed yet"));
+        assert_eq!(
+            dirty.loss,
+            [
+                "The active session is stopped.",
+                "Uncommitted and untracked changes in the worktree are deleted.",
+            ]
+        );
+        assert!(flow.params().stop_if_running);
     }
 }

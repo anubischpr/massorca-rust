@@ -956,6 +956,7 @@ async fn a_forget_with_the_archive_options_reaches_the_service_that_offers_the_c
             session: "no-such-session".to_owned(),
             remove_workspace: true,
             force: false,
+            stop_if_running: false,
         })
         .await;
     match refused {

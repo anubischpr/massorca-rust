@@ -494,10 +494,11 @@ async fn mark_seen(
     Ok(for_caller(&ctx, session))
 }
 
-/// Forgets an exited session; with `remove_workspace`, also removes its workspace (decision 0163). Every check runs
-/// before anything changes: the forget's, that no other session uses the workspace, and the removal's own refusals. The
-/// session is then forgotten and the workspace removed through `workspace.remove`'s path; a removal that fails after
-/// the forget is reported in `workspace_error`, never dropped.
+/// Forgets an exited session (or stops a live session first when `stop_if_running` is set); with `remove_workspace`,
+/// also removes its workspace (decision 0163). Every check runs before anything is stopped or changed: the forget's,
+/// that no other session uses the workspace, and the removal's own refusals. Only when all checks pass is a live
+/// session stopped, then forgotten and the workspace removed through `workspace.remove`'s path; a removal that fails
+/// after the forget is reported in `workspace_error`, never dropped.
 async fn forget(ctx: RequestCtx, params: AgentForgetParams) -> Result<AgentForgotten, ErrorBody> {
     let AgentForgetParams {
         session,
@@ -506,6 +507,7 @@ async fn forget(ctx: RequestCtx, params: AgentForgetParams) -> Result<AgentForgo
         discard_ignored,
         expect_dirty,
         allow_failed_archive,
+        stop_if_running,
     } = params;
     let waivers = massorca_core_workspace::RemovalWaivers {
         force,
@@ -517,13 +519,22 @@ async fn forget(ctx: RequestCtx, params: AgentForgetParams) -> Result<AgentForgo
         let selector = session.clone();
         Some(
             on_agents(&ctx, move |agents| {
-                agents.check_forget_with_workspace(&selector, waivers, expect_clean)
+                agents.check_forget_with_workspace(
+                    &selector,
+                    waivers,
+                    expect_clean,
+                    stop_if_running,
+                )
             })
             .await?,
         )
     } else {
         None
     };
+    if stop_if_running {
+        let selector = session.clone();
+        on_agents(&ctx, move |agents| agents.stop(&selector, false)).await?;
+    }
     let forgotten = on_agents(&ctx, move |agents| agents.forget(&session)).await?;
     let mut result = AgentForgotten {
         session: for_caller(&ctx, forgotten),

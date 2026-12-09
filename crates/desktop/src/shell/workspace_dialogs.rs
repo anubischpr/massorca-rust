@@ -935,7 +935,13 @@ impl Shell {
                 .clone()
                 .or_else(|| workspace.branch.clone())
                 .unwrap_or_else(|| workspace.name.clone());
-            SessionDeleteFlow::new(session, title, workspace.kind != WorkspaceKind::Folder)
+            let running = agent.execution.state != TerminalState::Exited;
+            SessionDeleteFlow::new(
+                session,
+                title,
+                running,
+                workspace.kind != WorkspaceKind::Folder,
+            )
         };
         if self.dialogs.delete_session.is_none() {
             self.dialogs.delete_session = Some(flow);

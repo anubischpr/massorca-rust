@@ -2,7 +2,8 @@
 //! before anything is stopped or removed, only once its content is trusted. A failure refuses the removal unless it is
 //! waived; a folder workspace has no archive script.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use massorca_client::Client;
 use massorca_core_store::{
@@ -10,12 +11,14 @@ use massorca_core_store::{
 };
 use massorca_protocol::codes;
 use massorca_protocol::methods::agents::{
-    self, AgentForgetParams, AgentForgotten, AgentSession, AgentSessionRef,
+    self, AgentForgetParams, AgentForgotten, AgentSession, AgentSessionRef, AgentStartParams,
 };
+use massorca_protocol::methods::chat;
 use massorca_protocol::methods::projects::{
     self, Project, ProjectAddParams, ProjectKind, ProjectScript, ProjectScripts,
     ProjectScriptsParams, ProjectTrustScriptParams, ScriptKind,
 };
+use massorca_protocol::methods::terminals::TerminalState;
 use massorca_protocol::methods::workspaces::{
     self, Workspace, WorkspaceArchive, WorkspaceCreateParams, WorkspaceKind, WorkspaceRemoveParams,
     WorkspaceRemoved, WorkspaceState,
@@ -350,6 +353,7 @@ fn forget_params(session: &str) -> AgentForgetParams {
         discard_ignored: false,
         expect_dirty: None,
         allow_failed_archive: false,
+        stop_if_running: false,
     }
 }
 
@@ -508,5 +512,233 @@ async fn agent_forget_with_failed_archive_script_forgets_the_session_and_keeps_t
         Some(WorkspaceArchive::Failed { .. })
     ));
     assert!(!Path::new(&created.path).exists());
+    stop(running).await;
+}
+
+fn declare_terminal_fake_kind(home: &Path, id: &str) {
+    let dir = profile(home, "default").dir().join("agents").join("kinds");
+    std::fs::create_dir_all(&dir).expect("the kinds folder");
+    let program = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+    let kind = format!(r#"{{"id":"{id}","name":"Fake {id}","program":["{program}"]}}"#);
+    std::fs::write(dir.join(format!("{id}.json")), kind).expect("the kind file");
+}
+
+fn write_fake_chat_binary(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let ps_path = dir.join("fake-chat.ps1");
+        std::fs::write(
+            &ps_path,
+            "if ($args -contains '--version') { Write-Output '2.1.300 (Fake Claude)'; exit 0 }\n\
+             if ($args -contains '--help') { Write-Output 'usage: claude --permission-mode --append-system-prompt'; exit 0 }\n\
+             while (($l = [Console]::In.ReadLine()) -ne $null) { }",
+        )
+        .expect("write fake chat ps1");
+        let cmd_path = dir.join("fake-chat.cmd");
+        std::fs::write(
+            &cmd_path,
+            format!(
+                "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                ps_path.display()
+            ),
+        )
+        .expect("write fake chat cmd");
+        cmd_path
+    }
+    #[cfg(not(windows))]
+    {
+        let sh_path = dir.join("fake-chat.sh");
+        std::fs::write(
+            &sh_path,
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--version\" ]; then echo '2.1.300 (Fake Claude)'; exit 0; fi\n  if [ \"$a\" = \"--help\" ]; then echo 'usage: claude --permission-mode --append-system-prompt'; exit 0; fi\ndone\nwhile IFS= read -r l; do :; done\n",
+        )
+        .expect("write fake chat sh");
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&sh_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&sh_path, perms).unwrap();
+        sh_path
+    }
+}
+
+fn declare_chat_fake_kind(home: &Path, id: &str, prog: &Path) {
+    let dir = profile(home, "default").dir().join("agents").join("kinds");
+    std::fs::create_dir_all(&dir).expect("the kinds folder");
+    std::fs::write(
+        dir.join(format!("{id}.json")),
+        serde_json::json!({
+            "id": id,
+            "name": format!("Fake Chat {id}"),
+            "program": [prog.to_string_lossy()],
+            "args": [],
+            "prompt": { "mode": "argv", "mention": "@{path}" },
+            "chat": { "adapter": "claude-stream-json", "min_version": "2.1.258", "max_major": 2 },
+        })
+        .to_string(),
+    )
+    .expect("write chat kind");
+}
+
+#[tokio::test]
+async fn agent_forget_rejects_live_session_without_stop_if_running_and_deletes_when_set() {
+    let home = temp_home();
+    let repo = home.path().join("repo");
+    repo_with_archive(&repo, copy_script());
+    declare_terminal_fake_kind(home.path(), "fake-term");
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let project = add_project(&client, home.path(), &repo).await;
+    let created = create(&client, &project.id, "feature").await;
+
+    let session = client
+        .agent_start(&AgentStartParams {
+            workspace: Some(created.id.clone()),
+            kind: "fake-term".to_owned(),
+            prompt: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            read_only: false,
+            title: None,
+            cols: None,
+            rows: None,
+            request_id: None,
+            permission_mode: None,
+            model: None,
+            effort: None,
+            fast: None,
+            account: None,
+            trust_vendor_home: None,
+        })
+        .await
+        .expect("start live terminal session");
+    assert_eq!(session.execution.state, TerminalState::Live);
+
+    // Without stop_if_running, a live session is still refused with agent.busy.
+    let busy = client
+        .call::<_, AgentForgotten>(
+            agents::FORGET,
+            &AgentForgetParams {
+                remove_workspace: false,
+                ..forget_params(&session.id)
+            },
+        )
+        .await
+        .expect_err("live session without stop_if_running is refused");
+    assert_eq!(remote_code(&busy), codes::AGENT_BUSY);
+
+    // Dirty worktree rejects with workspace.dirty BEFORE stopping the live session.
+    std::fs::write(Path::new(&created.path).join("dirty.txt"), "uncommitted\n")
+        .expect("make worktree dirty");
+    let dirty = client
+        .call::<_, AgentForgotten>(
+            agents::FORGET,
+            &AgentForgetParams {
+                stop_if_running: true,
+                ..forget_params(&session.id)
+            },
+        )
+        .await
+        .expect_err("dirty worktree rejects before stopping");
+    assert_eq!(remote_code(&dirty), codes::WORKSPACE_DIRTY);
+
+    let still_live: AgentSession = client
+        .call(
+            agents::SHOW,
+            &AgentSessionRef {
+                session: session.id.clone(),
+            },
+        )
+        .await
+        .expect("live session was not killed");
+    assert_eq!(still_live.execution.state, TerminalState::Live);
+
+    // With force + stop_if_running, the live session stops, is forgotten, and the worktree is removed.
+    let forgotten: AgentForgotten = client
+        .call(
+            agents::FORGET,
+            &AgentForgetParams {
+                force: true,
+                stop_if_running: true,
+                ..forget_params(&session.id)
+            },
+        )
+        .await
+        .expect("live terminal session is stopped and forgotten");
+    assert_eq!(forgotten.session.id, session.id);
+    assert_eq!(forgotten.workspace_error, None);
+    assert!(forgotten.workspace_removed.is_some());
+    assert!(!Path::new(&created.path).exists());
+
+    let gone = client
+        .call::<_, AgentSession>(
+            agents::SHOW,
+            &AgentSessionRef {
+                session: session.id.clone(),
+            },
+        )
+        .await
+        .expect_err("the session is gone");
+    assert_eq!(remote_code(&gone), codes::AGENT_NOT_FOUND);
+    stop(running).await;
+}
+
+#[tokio::test]
+async fn agent_forget_with_stop_if_running_stops_and_deletes_a_live_chat_session() {
+    let home = temp_home();
+    let repo = home.path().join("repo");
+    repo_with_archive(&repo, copy_script());
+    let prog = write_fake_chat_binary(home.path());
+    massorca_core_agents::chat::version::allow_test_version_probe(&prog);
+    declare_chat_fake_kind(home.path(), "fake-chat", &prog);
+    let running = start(home.path(), "default").await;
+    let client = connect(home.path(), "default").await;
+    let project = add_project(&client, home.path(), &repo).await;
+    let created = create(&client, &project.id, "chat-feature").await;
+
+    let session: AgentSession = client
+        .call(
+            chat::START,
+            &serde_json::json!({
+                "workspace": created.id,
+                "kind": "fake-chat",
+            }),
+        )
+        .await
+        .expect("start live chat session");
+    assert_eq!(session.execution.state, TerminalState::Live);
+
+    // Without stop_if_running, live chat is refused with agent.busy.
+    let busy = client
+        .call::<_, AgentForgotten>(agents::FORGET, &forget_params(&session.id))
+        .await
+        .expect_err("live chat without stop_if_running is refused");
+    assert_eq!(remote_code(&busy), codes::AGENT_BUSY);
+
+    // With stop_if_running, live chat is stopped, forgotten, and its clean worktree is removed.
+    let forgotten: AgentForgotten = client
+        .call(
+            agents::FORGET,
+            &AgentForgetParams {
+                stop_if_running: true,
+                ..forget_params(&session.id)
+            },
+        )
+        .await
+        .expect("live chat session is stopped and forgotten");
+    assert_eq!(forgotten.session.id, session.id);
+    assert_eq!(forgotten.workspace_error, None);
+    assert!(forgotten.workspace_removed.is_some());
+    assert!(!Path::new(&created.path).exists());
+
+    let gone = client
+        .call::<_, AgentSession>(
+            agents::SHOW,
+            &AgentSessionRef {
+                session: session.id.clone(),
+            },
+        )
+        .await
+        .expect_err("the chat session is gone");
+    assert_eq!(remote_code(&gone), codes::AGENT_NOT_FOUND);
     stop(running).await;
 }

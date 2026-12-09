@@ -18,6 +18,8 @@ pub struct ForgetSessionParams {
     pub remove_workspace: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub force: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_if_running: bool,
 }
 
 /// Sends `agent.forget`. The answer is the forgotten record as the service had it.

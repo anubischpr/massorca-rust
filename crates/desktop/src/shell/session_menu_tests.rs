@@ -166,6 +166,64 @@ fn an_ended_session_offers_delete_after_a_divider_once_the_service_offers_it(
 }
 
 #[gpui::test]
+fn a_running_session_offers_delete_after_a_divider_once_the_service_offers_it(
+    cx: &mut TestAppContext,
+) {
+    setup(cx);
+    let (rig, cx) = session_rig(cx, kinds(), vec![running_s1()]);
+    offer_archive(&rig, cx);
+    assert_eq!(
+        open_menu(&rig, cx, Some("s1"), true),
+        [
+            item(SessionMenuId::Stop),
+            item(SessionMenuId::CopyPath),
+            item(SessionMenuId::OpenFolder),
+            item(SessionMenuId::RevealInWorkPanel),
+            item(SessionMenuId::Rename),
+            SessionMenuRow::Divider,
+            item(SessionMenuId::Delete),
+        ]
+    );
+}
+
+#[gpui::test]
+fn confirm_on_a_running_session_sends_stop_if_running(cx: &mut TestAppContext) {
+    setup(cx);
+    let (mut rig, cx) = session_rig(cx, kinds(), vec![running_s1()]);
+    offer_archive(&rig, cx);
+    rig.shell.update(cx, |shell, cx| {
+        shell.run_session_action(Some("s1"), "w1", SessionMenuId::Delete, cx);
+    });
+    let copy = rig.shell.read_with(cx, |shell, _| {
+        shell
+            .dialogs
+            .delete_session
+            .as_ref()
+            .expect("the delete confirm is open")
+            .copy()
+    });
+    assert!(copy.body.contains("stops the active session"));
+    assert_eq!(copy.action, "Stop and delete session");
+
+    rig.shell
+        .update(cx, |shell, cx| shell.confirm_session_delete(cx));
+    cx.run_until_parked();
+    let (params, reply) = forget_call(&mut rig.script).expect("a forget call");
+    assert_eq!(
+        params,
+        ForgetSessionParams {
+            session: "s1".to_owned(),
+            remove_workspace: false,
+            force: false,
+            stop_if_running: true,
+        }
+    );
+    reply.send(Ok(ended_s1())).expect("the shell listens");
+    cx.run_until_parked();
+    assert_eq!(delete_title(&rig, cx), None);
+}
+
+#[gpui::test]
 fn stop_sends_agent_stop_for_the_session(cx: &mut TestAppContext) {
     setup(cx);
     let (mut rig, cx) = session_rig(cx, kinds(), vec![running_s1()]);
@@ -258,6 +316,7 @@ fn confirm_sends_a_plain_forget_for_the_session(cx: &mut TestAppContext) {
             session: "s1".to_owned(),
             remove_workspace: false,
             force: false,
+            stop_if_running: false,
         }
     );
     reply.send(Ok(ended_s1())).expect("the shell listens");

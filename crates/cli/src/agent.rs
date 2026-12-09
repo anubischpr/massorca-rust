@@ -779,6 +779,7 @@ pub async fn execute(
                     discard_ignored,
                     expect_dirty: None,
                     allow_failed_archive,
+                    stop_if_running: false,
                 })
                 .await?;
             let mut lines = vec![format!("forgot agent session {}", forgotten.session.id)];

@@ -23,8 +23,9 @@ pub const LIST: &str = "agent.list";
 pub const SHOW: &str = "agent.show";
 /// Params: [`AgentStopParams`]. Result: [`AgentSession`].
 pub const STOP: &str = "agent.stop";
-/// Params: [`AgentForgetParams`] (an [`AgentSessionRef`] with optional `remove_workspace` and `force`). Result:
-/// [`AgentForgotten`], the forgotten record with what became of its workspace. The session must be exited.
+/// Params: [`AgentForgetParams`] (an [`AgentSessionRef`] with optional `remove_workspace`, `force`, and
+/// `stop_if_running`). Result: [`AgentForgotten`], the forgotten record with what became of its workspace. The session
+/// must be exited unless `stop_if_running` is set.
 pub const FORGET: &str = "agent.forget";
 /// Params: [`AgentSessionRef`]. Result: [`AgentForgetPreview`]: what `agent.forget` with `remove_workspace` would meet,
 /// read without changing anything. Capability `agent-archive/1` (decision 0163).
@@ -1934,6 +1935,10 @@ pub struct AgentForgetParams {
     /// Remove the workspace even when its archive script fails or times out, as `workspace.remove`'s `allow_failed_archive`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_failed_archive: bool,
+    /// Stop the session (and its delegated tree) first if it is still running; without this, a live session is
+    /// refused with `agent.busy`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_if_running: bool,
 }
 
 /// Result of `agent.forget`: the forgotten session, with what became of its workspace when one was to be removed.

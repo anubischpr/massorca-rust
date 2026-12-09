@@ -1326,7 +1326,9 @@ fn archive_and_list_params_and_the_archived_flag() {
 #[test]
 fn forget_takes_optional_workspace_removal_and_answers_with_the_session_flattened() {
     let older: AgentForgetParams = serde_json::from_value(json!({ "session": "s1" })).unwrap();
-    assert!(!older.remove_workspace && !older.force && !older.discard_ignored);
+    assert!(
+        !older.remove_workspace && !older.force && !older.discard_ignored && !older.stop_if_running
+    );
     assert_eq!(older.expect_dirty, None);
     assert_wire(
         &AgentForgetParams {
@@ -1336,10 +1338,11 @@ fn forget_takes_optional_workspace_removal_and_answers_with_the_session_flattene
             discard_ignored: true,
             expect_dirty: Some(false),
             allow_failed_archive: true,
+            stop_if_running: true,
         },
         &json!({
             "session": "s1", "remove_workspace": true, "force": true, "discard_ignored": true,
-            "expect_dirty": false, "allow_failed_archive": true
+            "expect_dirty": false, "allow_failed_archive": true, "stop_if_running": true
         }),
     );
     let forgotten = AgentForgotten {
