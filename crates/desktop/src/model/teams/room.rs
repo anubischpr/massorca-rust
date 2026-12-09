@@ -8,9 +8,11 @@ use massorca_protocol::methods::tasks::Column as WireColumn;
 use massorca_protocol::methods::team_room::{
     RoomAuthor, RoomCard, RoomQuote, TeamRoomMessage, WorkerOutcome,
 };
-use massorca_protocol::methods::teams::{DelegationLink, Routine, RoutineCadence, TeamCharacter};
+use massorca_protocol::methods::teams::{
+    DelegationLink, Routine, RoutineCadence, SwarmSenderKind, SystemRoleKind, TeamCharacter,
+};
 
-use super::types::{BotId, Team};
+use super::types::{BotId, Team, swarm_to_team_character};
 use crate::service::{TeamIds, TeamRoomRead};
 
 /// What the room says while it has no line.
@@ -60,8 +62,16 @@ pub enum Speaker {
     Person,
     /// A bot of the team; `lead` draws the Lead chip.
     Bot {
+        bot_id: Option<BotId>,
         name: String,
         lead: bool,
+        character: TeamCharacter,
+    },
+    /// A Swarm system role (`Coordinator`, `Monitor`) or ephemeral dynamic worker.
+    Swarm {
+        kind: SwarmSenderKind,
+        sender_id: Option<String>,
+        name: String,
         character: TeamCharacter,
     },
     /// The room itself, which asks on a choice card who takes a request.
@@ -149,12 +159,13 @@ fn room_line(
                     .and_then(|bot_id| team.bot(bot_id))
                     .map_or(team.character, |bot| bot.character);
                 Speaker::Bot {
+                    bot_id,
                     name: name.clone(),
                     lead: team.lead.is_some() && bot_id == team.lead,
                     character,
                 }
             }
-            _ => Speaker::Gone,
+            _ => swarm_speaker(message, team).unwrap_or(Speaker::Gone),
         },
         RoomAuthor::Unknown => Speaker::Gone,
     };
@@ -176,6 +187,47 @@ fn room_line(
         card: message.card.clone(),
         quote: message.quoted.as_ref().map(quote_text),
     }
+}
+
+/// Resolves Swarm sender attribution (`Coordinator`, `Monitor`, or ephemeral worker) for a room line.
+fn swarm_speaker(message: &TeamRoomMessage, team: &Team) -> Option<Speaker> {
+    if let Some(sender) = team.swarm.as_ref().and_then(|swarm| {
+        swarm
+            .room_senders
+            .iter()
+            .find(|s| s.message_id == message.id)
+    }) {
+        return Some(Speaker::Swarm {
+            kind: sender.kind,
+            sender_id: sender.sender_id.clone(),
+            name: sender.name.clone(),
+            character: swarm_to_team_character(sender.character),
+        });
+    }
+    let name = message.bot_name.as_deref()?;
+    if name.eq_ignore_ascii_case("coordinator") {
+        let role = team.system_role(SystemRoleKind::Coordinator);
+        return Some(Speaker::Swarm {
+            kind: SwarmSenderKind::Coordinator,
+            sender_id: role.map(|r| r.id.clone()),
+            name: "Coordinator".to_owned(),
+            character: role.map_or(TeamCharacter::Triangle, |r| {
+                swarm_to_team_character(r.character)
+            }),
+        });
+    }
+    if name.eq_ignore_ascii_case("monitor") {
+        let role = team.system_role(SystemRoleKind::Monitor);
+        return Some(Speaker::Swarm {
+            kind: SwarmSenderKind::Monitor,
+            sender_id: role.map(|r| r.id.clone()),
+            name: "Monitor".to_owned(),
+            character: role.map_or(TeamCharacter::Diamond, |r| {
+                swarm_to_team_character(r.character)
+            }),
+        });
+    }
+    None
 }
 
 /// A quoted line as a reply shows it: who wrote it, then its text.
@@ -428,6 +480,7 @@ mod tests {
         assert_eq!(
             lines[1].speaker,
             Speaker::Bot {
+                bot_id: None,
                 name: "Mara".to_owned(),
                 lead: false,
                 character: TeamCharacter::Triangle,
@@ -594,5 +647,86 @@ mod tests {
         assert_eq!(receiver(&team, None), Some(first), "the only bot");
         team.bots.clear();
         assert_eq!(receiver(&team, None), None);
+    }
+
+    #[test]
+    fn swarm_room_senders_resolve_coordinator_monitor_and_ephemeral_workers() {
+        use massorca_protocol::methods::teams::{
+            MonitorState, SwarmCharacter, TeamLaneQueue, TeamRoomSwarmSender, TeamSwarmConfig,
+            TeamSwarmState,
+        };
+
+        let mut team = team();
+        team.swarm = Some(TeamSwarmState {
+            team_id: "t1".into(),
+            config: TeamSwarmConfig {
+                team_id: "t1".into(),
+                max_concurrent_workers: 5,
+                updated_at_ms: 1,
+            },
+            system_roles: Vec::new(),
+            monitor_state: MonitorState::Awake,
+            missions: Vec::new(),
+            active_workers: Vec::new(),
+            queue: TeamLaneQueue {
+                capacity: 5,
+                running_count: 0,
+                queued_count: 0,
+                running: Vec::new(),
+                queued: Vec::new(),
+            },
+            room_senders: vec![
+                TeamRoomSwarmSender {
+                    message_id: "coord-line".into(),
+                    kind: SwarmSenderKind::Coordinator,
+                    sender_id: Some("t1:coordinator".into()),
+                    name: "Coordinator".into(),
+                    character: SwarmCharacter::Square,
+                },
+                TeamRoomSwarmSender {
+                    message_id: "worker-line".into(),
+                    kind: SwarmSenderKind::Worker,
+                    sender_id: Some("w1".into()),
+                    name: "parser-worker".into(),
+                    character: SwarmCharacter::Hexagon,
+                },
+            ],
+        });
+
+        let read = TeamRoomRead {
+            team: "t".to_owned(),
+            number: 1,
+            answers_cards: true,
+            answers_replies: true,
+            typing: Vec::new(),
+            delegations: Vec::new(),
+            room: Ok(vec![
+                message(RoomAuthor::Bot, None, "coord-line"),
+                message(RoomAuthor::Bot, None, "worker-line"),
+            ]),
+        };
+        let RoomView::Lines(lines) =
+            room_view(Some(&read), &team, &TeamIds::default(), &TimeZone::UTC)
+        else {
+            panic!("the room has lines");
+        };
+        assert_eq!(
+            lines[0].speaker,
+            Speaker::Swarm {
+                kind: SwarmSenderKind::Coordinator,
+                sender_id: Some("t1:coordinator".into()),
+                name: "Coordinator".into(),
+                character: TeamCharacter::Square,
+            }
+        );
+        assert_eq!(
+            lines[1].speaker,
+            Speaker::Swarm {
+                kind: SwarmSenderKind::Worker,
+                sender_id: Some("w1".into()),
+                name: "parser-worker".into(),
+                character: TeamCharacter::Hexagon,
+            }
+        );
     }
 }

@@ -84,6 +84,7 @@ fn task(id: u32, title: &str, column: Column, bot: Option<BotId>, time: Option<&
         time: time.map(Into::into),
         reach: HostReach::Connected,
         note: None,
+        swarm: None,
     }
 }
 
@@ -274,6 +275,7 @@ fn desarrollo() -> Team {
                 linked_project: Some("oppm".into()),
             },
         ],
+        swarm: None,
     }
 }
 

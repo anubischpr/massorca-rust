@@ -1,7 +1,36 @@
 //! The plain data of Bot Teams: teams and what each one holds, as the pages show it (screens 4).
 
 use crate::model::shell::{Agent, HostReach};
-use massorca_protocol::methods::teams::{CodeSource, TeamAccess, TeamCharacter};
+use massorca_protocol::methods::teams::{
+    BringBackReport, CodeSource, MissionStatus, MissionTaskQueueState, SwarmCharacter,
+    SwarmWorkerStatus, SystemRoleKind, TeamAccess, TeamCharacter, TeamSwarmState, TeamSystemRole,
+};
+
+/// Maps a protocol `SwarmCharacter` to its `TeamCharacter` visual shape.
+pub fn swarm_to_team_character(character: SwarmCharacter) -> TeamCharacter {
+    match character {
+        SwarmCharacter::Square => TeamCharacter::Square,
+        SwarmCharacter::Circle => TeamCharacter::Circle,
+        SwarmCharacter::Triangle => TeamCharacter::Triangle,
+        SwarmCharacter::Hexagon => TeamCharacter::Hexagon,
+        SwarmCharacter::Diamond => TeamCharacter::Diamond,
+        SwarmCharacter::Blob => TeamCharacter::Blob,
+        SwarmCharacter::Unknown => TeamCharacter::Unknown,
+    }
+}
+
+/// Maps a `TeamCharacter` back to its protocol `SwarmCharacter`.
+pub fn team_to_swarm_character(character: TeamCharacter) -> SwarmCharacter {
+    match character {
+        TeamCharacter::Square => SwarmCharacter::Square,
+        TeamCharacter::Circle => SwarmCharacter::Circle,
+        TeamCharacter::Triangle => SwarmCharacter::Triangle,
+        TeamCharacter::Hexagon => SwarmCharacter::Hexagon,
+        TeamCharacter::Diamond => SwarmCharacter::Diamond,
+        TeamCharacter::Blob => SwarmCharacter::Blob,
+        TeamCharacter::Unknown => SwarmCharacter::Unknown,
+    }
+}
 
 macro_rules! ids {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
@@ -113,6 +142,23 @@ pub struct Bot {
     pub character: TeamCharacter,
 }
 
+/// Swarm execution metadata linked to a Board task card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskSwarmInfo {
+    pub mission_task_id: String,
+    pub mission_id: String,
+    pub role: String,
+    pub read_only: bool,
+    pub worker_id: Option<String>,
+    pub worker_name: Option<String>,
+    pub worker_character: Option<TeamCharacter>,
+    pub worker_status: Option<SwarmWorkerStatus>,
+    pub queue_state: MissionTaskQueueState,
+    pub queue_position: i64,
+    pub branch: Option<String>,
+    pub bring_back: Option<BringBackReport>,
+}
+
 /// A task on a Board. Its card shows the column's status word, the bot and the time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Task {
@@ -126,6 +172,8 @@ pub struct Task {
     pub reach: HostReach,
     /// A line the card shows after the bot, such as "Needs your reply in the Conference room".
     pub note: Option<String>,
+    /// Linked Swarm mission task metadata when created or managed by Swarm Mode.
+    pub swarm: Option<TaskSwarmInfo>,
 }
 
 /// A Bot Teams project: a brief, its own Board and an optional link to a Workspaces project.
@@ -329,6 +377,8 @@ pub struct Team {
     pub addresses: Vec<WebAddress>,
     pub memory: Vec<MemoryEntry>,
     pub files: Vec<TeamFile>,
+    /// Full Swarm Mode snapshot (`team.swarm_show`), when Swarm Mode is available for this team.
+    pub swarm: Option<TeamSwarmState>,
 }
 
 impl Team {
@@ -345,5 +395,43 @@ impl Team {
         self.lead
             .and_then(|id| self.bot(id))
             .map(|bot| bot.name.as_str())
+    }
+
+    /// Fixed system role (`Coordinator` or `Monitor`), if Swarm state has loaded.
+    pub fn system_role(&self, kind: SystemRoleKind) -> Option<&TeamSystemRole> {
+        self.swarm
+            .as_ref()?
+            .system_roles
+            .iter()
+            .find(|role| role.role == kind)
+    }
+
+    /// Whether this team currently has any active or planning Swarm mission or running worker.
+    pub fn has_active_swarm(&self) -> bool {
+        self.swarm.as_ref().is_some_and(|swarm| {
+            swarm.queue.running_count > 0
+                || swarm
+                    .missions
+                    .iter()
+                    .any(|m| matches!(m.status, MissionStatus::Planning | MissionStatus::Active))
+                || swarm
+                    .active_workers
+                    .iter()
+                    .any(|w| matches!(w.status, SwarmWorkerStatus::Running))
+        })
+    }
+
+    /// Number of currently running Swarm lanes.
+    pub fn swarm_running_count(&self) -> u32 {
+        self.swarm
+            .as_ref()
+            .map_or(0, |swarm| swarm.queue.running_count)
+    }
+
+    /// Number of queued Swarm subtasks waiting for a free lane.
+    pub fn swarm_queued_count(&self) -> u32 {
+        self.swarm
+            .as_ref()
+            .map_or(0, |swarm| swarm.queue.queued_count)
     }
 }

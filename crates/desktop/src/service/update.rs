@@ -30,6 +30,7 @@ use super::host_sessions::{HostSessions, HostSessionsRead};
 use super::refusal::Refusal;
 use super::skills::{PlacementAnswer, PlacementOutcome, SkillsRead};
 use super::team_room::{TeamRoomRead, TeamRooms, keep_newest};
+use super::team_swarm::{TeamSwarmRead, TeamSwarms, keep_newest as keep_newest_swarm};
 use super::teams::{TeamIds, TeamRecord, TeamsRead};
 use crate::model::agent_models::with_listed_models;
 use crate::model::chat_transcript::ChatTranscript;
@@ -143,6 +144,8 @@ pub enum StoreUpdate {
     ProgramReinstallOffered(bool),
     /// Whether the service offers automatic quota-headroom routing on delegation (`auto-route/1`, decision 0247).
     AutoRouteOffered(bool),
+    /// Whether the service offers Bot Teams Swarm Mode (`team-swarm/1`, decision 0250).
+    TeamSwarmOffered(bool),
     /// Each agent kind's chat support as `agent.kinds` lists it, by kind id, after a connect. Replaces what was held.
     AgentKindChatResync(BTreeMap<String, KindChat>),
     /// What the git watch and the git calls learned about one workspace.
@@ -151,6 +154,8 @@ pub enum StoreUpdate {
     Teams(TeamsRead),
     /// What a read of one team's Conference room answered; the newest answer per team is kept.
     TeamRoom(TeamRoomRead),
+    /// What a read of one team's Swarm Mode state answered; the newest answer per team is kept.
+    TeamSwarm(TeamSwarmRead),
     /// What the extension reads learned: the installed packages and the catalogue, each replaced as a whole.
     Extensions(ExtensionsRead),
     /// One installed extension package's settings, read or updated via `extension-settings/1`.
@@ -357,6 +362,10 @@ pub struct StoreState {
     pub team_ids: TeamIds,
     /// The Conference rooms read so far, by the service's team id (decision 0102).
     pub team_rooms: TeamRooms,
+    /// Whether the service offers Bot Teams Swarm Mode (`team-swarm/1`, decision 0250).
+    pub team_swarm_offered: bool,
+    /// The Swarm Mode state read so far, by the service's team id.
+    pub team_swarms: TeamSwarms,
     /// The hosts this computer paired with, by name.
     pub hosts: Vec<HostEntry>,
     /// The devices paired with this computer's service, once listed.
@@ -488,6 +497,8 @@ impl Default for StoreState {
             team_read: 0,
             team_ids: TeamIds::default(),
             team_rooms: TeamRooms::new(),
+            team_swarm_offered: false,
+            team_swarms: TeamSwarms::new(),
             hosts: Vec::new(),
             devices: None,
             network: None,
@@ -564,6 +575,8 @@ impl StoreState {
                 }
                 if !state.is_connected() {
                     self.teams = None;
+                    self.team_swarm_offered = false;
+                    self.team_swarms.clear();
                     self.extensions = None;
                     self.extension_settings = false;
                     self.package_settings.clear();
@@ -700,6 +713,7 @@ impl StoreState {
             StoreUpdate::ProgramUpdateOffered(offered) => self.program_update = offered,
             StoreUpdate::ProgramReinstallOffered(offered) => self.program_reinstall = offered,
             StoreUpdate::AutoRouteOffered(offered) => self.auto_route_offered = offered,
+            StoreUpdate::TeamSwarmOffered(offered) => self.team_swarm_offered = offered,
             StoreUpdate::AgentKindChatResync(chats) => self.agent_kind_chat = chats,
             StoreUpdate::Chat { session, event } => {
                 self.chat_refused.remove(&session);
@@ -732,6 +746,7 @@ impl StoreState {
                 self.automation_changes = self.automation_changes.wrapping_add(1);
             }
             StoreUpdate::TeamRoom(read) => keep_newest(&mut self.team_rooms, read),
+            StoreUpdate::TeamSwarm(read) => keep_newest_swarm(&mut self.team_swarms, read),
             StoreUpdate::Extensions(read) => self.apply_extensions(read),
             StoreUpdate::ExtensionSettings(settings) => {
                 self.package_settings.insert(settings.id.clone(), settings);

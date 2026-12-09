@@ -30,8 +30,8 @@ use massorca_protocol::methods::events::{
     TOPIC_EXTENSION_INSTALLED, TOPIC_EXTENSION_REMOVED, TOPIC_PROJECT_ADDED, TOPIC_PROJECT_CHANGED,
     TOPIC_PROJECT_REMOVED, TOPIC_SECRET_CHANGED, TOPIC_SECRET_REQUEST_CHANGED,
     TOPIC_SECRET_REQUESTED, TOPIC_TASK_CHANGED, TOPIC_TEAM_CHANGED, TOPIC_TEAM_ROOM_CHANGED,
-    TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED, TOPIC_WORKSPACE_REMOVING,
-    TOPIC_WORKSPACE_UPDATED,
+    TOPIC_TEAM_SWARM_CHANGED, TOPIC_WORKSPACE_CREATED, TOPIC_WORKSPACE_REMOVED,
+    TOPIC_WORKSPACE_REMOVING, TOPIC_WORKSPACE_UPDATED,
 };
 use massorca_protocol::methods::git::commit::{GitCommitParams, GitCommitted};
 use massorca_protocol::methods::git::diff::{GitDiffFile, GitDiffFileParams};
@@ -77,6 +77,7 @@ use super::secrets::{self, SecretCommand, SecretsFreshness};
 use super::skills;
 use super::team_room::{self, RoomCommand};
 use super::team_routines::{self, RoutineCommand};
+use super::team_swarm::{self, SwarmCommand};
 use super::teams::{self, Sequence, TeamCommand};
 use super::terminals::{self, TerminalCommand};
 use super::update::StoreUpdate;
@@ -182,6 +183,8 @@ pub(crate) enum Command {
     Room(RoomCommand),
     /// A team routine call: a write answered on its oneshot, or a run history read.
     Routine(RoutineCommand),
+    /// A Bot Teams Swarm Mode call (`team-swarm/1`).
+    Swarm(SwarmCommand),
     /// A Marketplace extension call, answered on its oneshot.
     Extension(ExtensionCommand),
     /// A scheduled automation call (decision 0123), answered on its oneshot.
@@ -829,6 +832,7 @@ impl ServiceBridge {
             freshness: Arc::new(Freshness::default()),
             team_reads: Arc::new(Sequence::default()),
             room_reads: Arc::new(Sequence::default()),
+            swarm_reads: Arc::new(Sequence::default()),
             extension_reads: Arc::new(Sequence::default()),
             secrets_order: Arc::new(SecretsFreshness::default()),
             accounts_order: Arc::new(AccountsFreshness::default()),
@@ -937,6 +941,8 @@ struct Link {
     team_reads: Arc<Sequence>,
     /// Numbers the Conference room reads, so a stale answer never replaces a newer one.
     room_reads: Arc<Sequence>,
+    /// Numbers the Swarm Mode reads, so a stale answer never replaces a newer one.
+    swarm_reads: Arc<Sequence>,
     /// Numbers the extension reads across the connections of this bridge.
     extension_reads: Arc<Sequence>,
     /// Orders the vault reads across the connections of this bridge.
@@ -1173,6 +1179,17 @@ impl Link {
             workspaces,
         });
         let teams = teams::read(client, &self.team_reads).await?;
+        let swarm_offered = client.has_capability(massorca_protocol::capabilities::TEAM_SWARM);
+        self.emit(StoreUpdate::TeamSwarmOffered(swarm_offered));
+        if swarm_offered && let Ok(records) = &teams.teams {
+            for record in records {
+                if let Ok(swarm) =
+                    team_swarm::read(client, &self.swarm_reads, record.team.id.clone()).await
+                {
+                    self.emit(StoreUpdate::TeamSwarm(swarm));
+                }
+            }
+        }
         self.emit(StoreUpdate::Teams(teams));
         let terminals = terminals::list_terminals(client).await?;
         self.emit(StoreUpdate::TerminalsResync(terminals));
@@ -1370,6 +1387,15 @@ impl Link {
                             Some(Command::Room(command)) => {
                                 team_room::spawn_call(client, command, &self.updates, &self.room_reads);
                             }
+                            Some(Command::Swarm(command)) => {
+                                team_swarm::spawn_call(
+                                    client,
+                                    command,
+                                    &self.updates,
+                                    &self.swarm_reads,
+                                    &self.team_reads,
+                                );
+                            }
                             Some(Command::Extension(command)) => {
                                 extensions::spawn_call(
                                     client,
@@ -1527,6 +1553,16 @@ impl Link {
             TOPIC_TEAM_ROOM_CHANGED => team_room::read(client, &self.room_reads, id.clone())
                 .await
                 .map(StoreUpdate::TeamRoom),
+            TOPIC_TEAM_SWARM_CHANGED => match team_swarm::read(client, &self.swarm_reads, id).await
+            {
+                Ok(swarm) => {
+                    self.emit(StoreUpdate::TeamSwarm(swarm));
+                    teams::read(client, &self.team_reads)
+                        .await
+                        .map(StoreUpdate::Teams)
+                }
+                Err(error) => Err(error),
+            },
             // The events carry only the package id, so both lists are read again (decision 0062). A package can
             // carry an agent kind, and there is no kind event, so the kinds are read again too.
             TOPIC_EXTENSION_INSTALLED
@@ -1983,6 +2019,7 @@ fn spawn_call(
         Command::Terminal(_)
         | Command::Team(_)
         | Command::Routine(_)
+        | Command::Swarm(_)
         | Command::Automation(_)
         | Command::Calendar(_)
         | Command::History(_)
@@ -2059,6 +2096,7 @@ fn refuse_while_down(command: Command) {
         Command::Team(command) => teams::refuse(command, refusal),
         Command::Room(command) => team_room::refuse(command, refusal),
         Command::Routine(command) => team_routines::refuse(command, refusal),
+        Command::Swarm(command) => team_swarm::refuse(command, refusal),
         Command::Extension(command) => extensions::refuse_while_down(command, refusal),
         Command::Automation(command) => automations::refuse(command, refusal),
         Command::Calendar(command) => calendar::refuse(command, refusal),
