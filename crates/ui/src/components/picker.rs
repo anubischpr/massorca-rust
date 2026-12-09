@@ -10,7 +10,8 @@ use crate::components::empty_state::{EmptyState, EmptyStateVariant};
 use crate::components::error_state::{ErrorState, ErrorStateVariant};
 use crate::components::file_tree::matches_query;
 use crate::components::list_row::{ListMove, move_index};
-use crate::components::popover::{Popover, PopoverVariant, PopoverWidth};
+use crate::components::popover::{OverlayLayer, Popover, PopoverVariant, PopoverWidth};
+use crate::components::project_mark::emoji_mark;
 use crate::components::search_field::{SearchField, SearchFieldEvent};
 use crate::components::skeleton::{LineWidth, Skeleton};
 use crate::components::tooltip::{Tooltip, tooltip_view};
@@ -18,8 +19,8 @@ use crate::icon::{Icon, IconName, IconSize};
 use crate::style::{FocusRing, StateFill, Surface};
 use crate::theme::{ActiveTheme, TextStyled, Theme};
 use crate::tokens::{
-    Color, RADIUS_MD, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, TYPE_BODY,
-    TYPE_CAPTION, TYPE_MONO_SM, TYPE_OVERLINE,
+    Color, RADIUS_FULL, RADIUS_MD, SIZE_CONTROL_COMPACT, SIZE_CONTROL_DEFAULT, SIZE_TAG_HEIGHT,
+    SPACE_1, SPACE_2, TYPE_BODY, TYPE_CAPTION, TYPE_LABEL, TYPE_MONO_SM, TYPE_OVERLINE,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -34,11 +35,21 @@ use std::ops::Range;
 /// Folder crumbs shown in full; a longer path collapses its middle into "...".
 const CRUMBS_SHOWN: usize = 4;
 
+/// An optional leading mark drawn beside a picker item's label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickerMark {
+    Icon(IconName),
+    Emoji(SharedString),
+}
+
 /// One choice. `key` is what the owner gets back; `group` is the overline it sits under.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickerItem {
     pub key: SharedString,
     pub label: SharedString,
+    pub detail: Option<SharedString>,
+    pub keywords: Option<SharedString>,
+    pub mark: Option<PickerMark>,
     pub group: Option<SharedString>,
     /// In folder mode, whether Right can enter it.
     pub folder: bool,
@@ -49,9 +60,36 @@ impl PickerItem {
         Self {
             key: key.into(),
             label: label.into(),
+            detail: None,
+            keywords: None,
+            mark: None,
             group: None,
             folder: false,
         }
+    }
+
+    /// Secondary detail line shown beneath `label` and included in search matching.
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    /// Extra searchable keywords not shown directly in the label.
+    pub fn keywords(mut self, keywords: impl Into<SharedString>) -> Self {
+        self.keywords = Some(keywords.into());
+        self
+    }
+
+    /// Draws an icon beside the item's label.
+    pub fn icon(mut self, icon: IconName) -> Self {
+        self.mark = Some(PickerMark::Icon(icon));
+        self
+    }
+
+    /// Draws an emoji mark beside the item's label.
+    pub fn emoji(mut self, emoji: impl Into<SharedString>) -> Self {
+        self.mark = Some(PickerMark::Emoji(emoji.into()));
+        self
     }
 
     /// The overline this item sits under. Items of one group are drawn together.
@@ -95,6 +133,8 @@ pub enum PickerRow {
     Entry {
         entry: PickerEntry,
         label: SharedString,
+        detail: Option<SharedString>,
+        mark: Option<PickerMark>,
         /// Byte ranges of the label that the query matches.
         matches: Vec<Range<usize>>,
         /// The keyboard's row. After a query it is the top match.
@@ -130,6 +170,7 @@ pub struct PickerState {
     active: usize,
     status: PickerStatus,
     note: Option<SharedString>,
+    empty_match_title: Option<SharedString>,
 }
 
 impl PickerState {
@@ -146,6 +187,7 @@ impl PickerState {
             active: 0,
             status: PickerStatus::Ready,
             note: None,
+            empty_match_title: None,
         }
     }
 
@@ -174,6 +216,19 @@ impl PickerState {
     pub fn note(mut self, note: impl Into<SharedString>) -> Self {
         self.note = Some(note.into());
         self
+    }
+
+    /// Custom title shown when a search query matches zero items.
+    pub fn empty_match_title(mut self, title: impl Into<SharedString>) -> Self {
+        self.empty_match_title = Some(title.into());
+        self
+    }
+
+    /// Updates or clears the currently selected item key.
+    pub fn set_selected(&mut self, key: Option<&str>) {
+        self.selected = key
+            .filter(|k| self.items.iter().any(|item| text(&item.key) == *k))
+            .map(|k| k.into());
     }
 
     pub fn noun(&self) -> &SharedString {
@@ -262,7 +317,7 @@ impl PickerState {
             entries.push(PickerEntry::Parent);
         }
         let matching: Vec<usize> = (0..self.items.len())
-            .filter(|&index| self.matches(&self.items[index].label))
+            .filter(|&index| self.matches(&self.items[index]))
             .collect();
         entries.extend(matching.iter().map(|&index| PickerEntry::Item(index)));
         if matching.is_empty() && !self.query.is_empty() && self.creatable.is_some() {
@@ -284,8 +339,8 @@ impl PickerState {
         let mut rows = Vec::with_capacity(entries.len());
         let mut group: Option<&SharedString> = None;
         for (position, entry) in entries.iter().enumerate() {
-            let (label, matches, selected, folder) = match entry {
-                PickerEntry::Parent => ("..".into(), Vec::new(), false, true),
+            let (label, detail, mark, matches, selected, folder) = match entry {
+                PickerEntry::Parent => ("..".into(), None, None, Vec::new(), false, true),
                 PickerEntry::Item(index) => {
                     let item = &self.items[*index];
                     if let Some(name) = &item.group
@@ -296,13 +351,24 @@ impl PickerState {
                     group = item.group.as_ref();
                     let selected = self.selected.as_ref() == Some(&item.key);
                     let matches = self.match_ranges(&item.label);
-                    (item.label.clone(), matches, selected, item.folder)
+                    (
+                        item.label.clone(),
+                        item.detail.clone(),
+                        item.mark.clone(),
+                        matches,
+                        selected,
+                        item.folder,
+                    )
                 }
-                PickerEntry::Create(name) => (self.create_text(name), Vec::new(), false, false),
+                PickerEntry::Create(name) => {
+                    (self.create_text(name), None, None, Vec::new(), false, false)
+                }
             };
             rows.push(PickerRow::Entry {
                 entry: entry.clone(),
                 label,
+                detail,
+                mark,
                 matches,
                 active: position == self.active,
                 selected,
@@ -380,6 +446,8 @@ impl PickerState {
             "This folder is empty".into()
         } else if self.query.is_empty() {
             format!("No {} yet", self.noun).into()
+        } else if let Some(custom) = &self.empty_match_title {
+            custom.clone()
         } else {
             format!("No {} match \"{}\"", self.noun, self.query).into()
         }
@@ -401,15 +469,26 @@ impl PickerState {
         format!("Loading {}", self.noun).into()
     }
 
-    fn matches(&self, label: &SharedString) -> bool {
-        self.query.is_empty() || !matches_query(text(label), &self.query).is_empty()
+    fn matches(&self, item: &PickerItem) -> bool {
+        let query = self.query.trim();
+        query.is_empty()
+            || !matches_query(text(&item.label), query).is_empty()
+            || item
+                .detail
+                .as_ref()
+                .is_some_and(|detail| !matches_query(text(detail), query).is_empty())
+            || item
+                .keywords
+                .as_ref()
+                .is_some_and(|keywords| !matches_query(text(keywords), query).is_empty())
     }
 
     fn match_ranges(&self, label: &SharedString) -> Vec<Range<usize>> {
-        if self.query.is_empty() {
+        let query = self.query.trim();
+        if query.is_empty() {
             Vec::new()
         } else {
-            matches_query(text(label), &self.query)
+            matches_query(text(label), query)
         }
     }
 
@@ -445,6 +524,10 @@ pub fn parent_location(location: &str) -> Option<String> {
 
 /// Rows the list shows before it scrolls.
 const MAX_VISIBLE_ROWS: usize = 8;
+/// Height of a row that draws a secondary detail caption beneath the label.
+const DETAIL_ROW_HEIGHT: f32 = 42.0;
+/// Overhead height inside a capped picker panel (padding + search field + gaps).
+const PANEL_CHROME_HEIGHT: f32 = 84.0;
 /// Skeleton rows under the search field while the items load.
 const LOADING_ROWS: usize = 3;
 /// Fully transparent: no fill at rest, and no ring unless the row is active.
@@ -477,8 +560,18 @@ pub struct PickerView {
     state: PickerState,
     footer: Option<SharedString>,
     disabled: bool,
+    disabled_reason: Option<SharedString>,
     open: bool,
+    layer: OverlayLayer,
+    width: PopoverWidth,
+    max_height: Option<f32>,
+    chip_trigger: bool,
+    searchable: bool,
+    clear_on_open: bool,
+    trigger_selector: Option<SharedString>,
     trigger_focus: FocusHandle,
+    return_focus: bool,
+    clear_query_pending: bool,
     search: Entity<SearchField>,
     scroll: UniformListScrollHandle,
     _search_events: Subscription,
@@ -517,8 +610,18 @@ impl PickerView {
             state,
             footer: None,
             disabled: false,
+            disabled_reason: None,
             open: false,
+            layer: OverlayLayer::default(),
+            width: PopoverWidth::Medium,
+            max_height: None,
+            chip_trigger: false,
+            searchable: true,
+            clear_on_open: false,
+            trigger_selector: None,
             trigger_focus: cx.focus_handle(),
+            return_focus: false,
+            clear_query_pending: false,
             search,
             scroll: UniformListScrollHandle::new(),
             _search_events: search_events,
@@ -536,10 +639,66 @@ impl PickerView {
         self
     }
 
+    /// Tooltip explanation shown on the trigger when disabled.
+    pub fn disabled_reason(mut self, reason: Option<SharedString>) -> Self {
+        self.disabled_reason = reason;
+        self
+    }
+
+    /// Overlay layer for the anchored popover (`OverlayLayer::Dialog` inside a dialog).
+    pub fn layer(mut self, layer: OverlayLayer) -> Self {
+        self.layer = layer;
+        self
+    }
+
+    /// Width tier of the popover panel.
+    pub fn width(mut self, width: PopoverWidth) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// Maximum height in pixels for the popover panel.
+    pub fn max_height(mut self, max_height: f32) -> Self {
+        self.max_height = Some(max_height);
+        self
+    }
+
+    /// Draws the trigger as a compact pill chip instead of a full-width select box.
+    pub fn chip_trigger(mut self) -> Self {
+        self.chip_trigger = true;
+        self
+    }
+
+    /// Controls whether the panel shows a search input (defaults to `true`).
+    pub fn searchable(mut self, searchable: bool) -> Self {
+        self.searchable = searchable;
+        self
+    }
+
+    /// Clears the search query whenever the picker opens.
+    pub fn clear_on_open(mut self) -> Self {
+        self.clear_on_open = true;
+        self
+    }
+
+    /// Overrides the trigger element's debug selector (defaults to `"picker-trigger"`).
+    pub fn trigger_selector(mut self, selector: impl Into<SharedString>) -> Self {
+        self.trigger_selector = Some(selector.into());
+        self
+    }
+
     /// Starts with the panel open, for the gallery and visual checks.
     pub fn open_at_start(mut self) -> Self {
         self.open = true;
         self
+    }
+
+    pub fn overlay_layer(&self) -> OverlayLayer {
+        self.layer
+    }
+
+    pub fn search_field(&self) -> &Entity<SearchField> {
+        &self.search
     }
 
     pub fn state(&self) -> &PickerState {
@@ -555,6 +714,25 @@ impl PickerView {
         cx.notify();
     }
 
+    pub fn set_disabled(
+        &mut self,
+        disabled: bool,
+        reason: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.disabled = disabled;
+        self.disabled_reason = reason;
+        if disabled {
+            self.open = false;
+        }
+        cx.notify();
+    }
+
+    pub fn set_selected(&mut self, key: Option<&str>, cx: &mut Context<Self>) {
+        self.state.set_selected(key);
+        cx.notify();
+    }
+
     pub fn set_status(&mut self, status: PickerStatus, cx: &mut Context<Self>) {
         self.state.set_status(status);
         cx.notify();
@@ -567,10 +745,34 @@ impl PickerView {
     }
 
     fn on_search(&mut self, event: &SearchFieldEvent, cx: &mut Context<Self>) {
-        if let SearchFieldEvent::Search(query) = event {
-            self.state.set_query(query);
-            cx.emit(PickerEvent::Query(query.clone()));
-            cx.notify();
+        match event {
+            SearchFieldEvent::Search(query) => {
+                self.state.set_query(query);
+                cx.emit(PickerEvent::Query(query.clone()));
+                cx.notify();
+            }
+            SearchFieldEvent::Submitted if self.open => {
+                if let Some(choice) = self.state.choose_active() {
+                    match choice {
+                        PickerChoice::Item(key) => {
+                            cx.emit(PickerEvent::Chosen(key));
+                            self.dismiss(cx);
+                            self.return_focus = true;
+                        }
+                        PickerChoice::Create(name) => {
+                            cx.emit(PickerEvent::Created(name));
+                            self.dismiss(cx);
+                            self.return_focus = true;
+                        }
+                        PickerChoice::Navigate(path) => {
+                            self.clear_query_pending = true;
+                            cx.emit(PickerEvent::Navigate(path));
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            SearchFieldEvent::Submitted => {}
         }
     }
 
@@ -579,8 +781,12 @@ impl PickerView {
             .update(cx, |search, cx| search.set_query("", window, cx));
     }
 
-    fn open_panel(&mut self, cx: &mut Context<Self>) {
+    fn open_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.disabled && !self.open {
+            if self.clear_on_open && (!self.state.query().is_empty() || self.state.active() != 0) {
+                self.clear_search(window, cx);
+                self.state.set_query("");
+            }
             self.open = true;
             cx.notify();
         }
@@ -603,7 +809,7 @@ impl PickerView {
         if self.open {
             self.close(window, cx);
         } else {
-            self.open_panel(cx);
+            self.open_panel(window, cx);
         }
     }
 
@@ -690,9 +896,15 @@ impl PickerView {
         }
     }
 
-    fn on_trigger_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if event.keystroke.key == "down" {
-            self.open_panel(cx);
+    fn on_trigger_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if key == "down" || (self.chip_trigger && matches!(key, "enter" | "space")) {
+            self.open_panel(window, cx);
             cx.stop_propagation();
         }
     }
@@ -720,7 +932,9 @@ impl PickerView {
                     .child(note.clone()),
             );
         }
-        panel = panel.child(self.search.clone());
+        if self.searchable {
+            panel = panel.child(self.search.clone());
+        }
         if self.state.is_folder() {
             let crumbs = self
                 .state
@@ -806,7 +1020,26 @@ impl PickerView {
 
     fn list(&self, entity: &Entity<Self>, theme: &Theme, rows: Vec<PickerRow>) -> AnyElement {
         let count = rows.len();
-        let height = count.min(MAX_VISIBLE_ROWS) as f32 * SIZE_CONTROL_COMPACT;
+        let has_detail = rows.iter().any(|row| {
+            matches!(
+                row,
+                PickerRow::Entry {
+                    detail: Some(_),
+                    ..
+                }
+            )
+        });
+        let row_height = if has_detail {
+            DETAIL_ROW_HEIGHT
+        } else {
+            SIZE_CONTROL_COMPACT
+        };
+        let max_list_height = self
+            .max_height
+            .map_or(MAX_VISIBLE_ROWS as f32 * row_height, |max| {
+                (max - PANEL_CHROME_HEIGHT).max(row_height * 3.0)
+            });
+        let height = (count as f32 * row_height).min(max_list_height);
         let (view, theme) = (entity.clone(), *theme);
         div()
             .id((self.id.clone(), "listbox"))
@@ -816,7 +1049,7 @@ impl PickerView {
             .child(
                 uniform_list((self.id.clone(), "rows"), count, move |range, _, _| {
                     range
-                        .map(|index| render_row(&view, &theme, index, &rows[index]))
+                        .map(|index| render_row(&view, &theme, index, &rows[index], row_height))
                         .collect()
                 })
                 .track_scroll(&self.scroll)
@@ -835,80 +1068,158 @@ impl PickerView {
 }
 
 impl Render for PickerView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.return_focus) {
+            window.focus(&self.trigger_focus, cx);
+        }
+        if std::mem::take(&mut self.clear_query_pending) {
+            self.clear_search(window, cx);
+        }
         let theme = *cx.theme();
         let p = theme.palette;
         let entity = cx.entity();
-        let value = self.state.selected_item().map(|item| item.label.clone());
+        let selected_item = self.state.selected_item().cloned();
+        let value = selected_item.as_ref().map(|item| item.label.clone());
         let shown = value.clone().unwrap_or_else(|| self.placeholder.clone());
-        let (fill, ink, edge) = if self.disabled {
-            (p.fill.disabled, p.text.disabled, p.border.disabled)
-        } else {
-            let ink = if value.is_some() {
-                p.text.primary
-            } else {
-                p.text.tertiary
-            };
-            let edge = if self.open {
-                p.border.focus
-            } else {
-                p.border.strong
-            };
-            (p.surface.sunken, ink, edge)
-        };
+        let trigger_selector = self
+            .trigger_selector
+            .clone()
+            .unwrap_or_else(|| "picker-trigger".into());
         let trigger_focus = self.trigger_focus.clone().tab_stop(!self.disabled);
-        let mut trigger = div()
+        let base = div()
             .id((self.id.clone(), "trigger"))
-            .debug_selector(|| "picker-trigger".into())
+            .debug_selector(move || trigger_selector.to_string())
             .track_focus(&trigger_focus)
             .focus_ring(&theme)
             .role(Role::ComboBox)
             .aria_label(self.label.clone())
-            .aria_expanded(self.open)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(SPACE_2))
-            .h(px(SIZE_CONTROL_DEFAULT))
-            .px(px(SPACE_2))
-            .rounded(px(RADIUS_MD))
-            .bg(fill)
-            .border_color(edge)
-            .when(self.open, |el| el.border_2())
-            .when(!self.open, |el| el.border_1())
-            .text_style(TYPE_BODY)
-            .text_color(ink)
-            .child(div().flex_1().min_w_0().truncate().child(shown))
-            .child(
-                Icon::new(IconName::ChevronsUpDown)
-                    .size(IconSize::Small)
-                    .color(if self.open {
-                        p.accent.fg
-                    } else {
-                        p.text.secondary
-                    }),
-            );
+            .aria_expanded(self.open);
+
+        let mut trigger = if self.chip_trigger {
+            let chip_bg = if self.open {
+                p.fill.selected_canvas
+            } else {
+                p.surface.sunken
+            };
+            let chip_border = if self.open {
+                p.border.focus
+            } else {
+                p.border.subtle
+            };
+            let hover_bg = p.fill.hover_canvas;
+            let mut chip = base
+                .flex()
+                .items_center()
+                .gap(px(SPACE_1))
+                .h(px(SIZE_TAG_HEIGHT.max(24.0)))
+                .px(px(SPACE_2))
+                .rounded(px(RADIUS_FULL))
+                .border_1()
+                .border_color(chip_border)
+                .bg(chip_bg)
+                .text_style(TYPE_LABEL)
+                .text_color(if self.disabled {
+                    p.text.disabled
+                } else {
+                    p.text.primary
+                })
+                .child(shown);
+            if !self.disabled {
+                chip = chip.cursor_pointer().hover(move |style| style.bg(hover_bg));
+            }
+            chip
+        } else {
+            let (fill, ink, edge) = if self.disabled {
+                (p.fill.disabled, p.text.disabled, p.border.disabled)
+            } else {
+                let ink = if value.is_some() {
+                    p.text.primary
+                } else {
+                    p.text.tertiary
+                };
+                let edge = if self.open {
+                    p.border.focus
+                } else {
+                    p.border.strong
+                };
+                (p.surface.sunken, ink, edge)
+            };
+            let mut field = base
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_2))
+                .h(px(SIZE_CONTROL_DEFAULT))
+                .px(px(SPACE_2))
+                .rounded(px(RADIUS_MD))
+                .bg(fill)
+                .border_color(edge)
+                .when(self.open, |el| el.border_2())
+                .when(!self.open, |el| el.border_1())
+                .text_style(TYPE_BODY)
+                .text_color(ink);
+            if let Some(mark) = selected_item.as_ref().and_then(|item| item.mark.as_ref()) {
+                field = field.child(render_mark(mark, p.text.secondary));
+            }
+            field = field
+                .child(div().flex_1().min_w_0().truncate().child(shown))
+                .child(
+                    Icon::new(IconName::ChevronsUpDown)
+                        .size(IconSize::Small)
+                        .color(if self.open {
+                            p.accent.fg
+                        } else {
+                            p.text.secondary
+                        }),
+                );
+            if !self.disabled {
+                field = field.cursor_pointer().state_fills(&theme, Surface::Raised);
+            }
+            field
+        };
+
+        if let Some(reason) = self.disabled_reason.as_ref().filter(|_| self.disabled) {
+            trigger = trigger.tooltip(tooltip_view(Tooltip::new(reason.clone())));
+        }
         if !self.disabled {
             trigger = trigger
-                .cursor_pointer()
-                .state_fills(&theme, Surface::Raised)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.toggle(window, cx);
                 }))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    this.on_trigger_key(event, cx);
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    this.on_trigger_key(event, window, cx);
                 }));
         }
         let dismiss = entity.clone();
         let panel = self.panel(&entity, &theme, cx);
-        Popover::new((self.id.clone(), "popover"), trigger)
+        let mut popover = Popover::new((self.id.clone(), "popover"), trigger)
             .open(self.open)
-            .variant(PopoverVariant::Picker)
-            .width(PopoverWidth::Medium)
+            .variant(if self.searchable {
+                PopoverVariant::Picker
+            } else {
+                PopoverVariant::Form
+            })
+            .width(self.width)
+            .layer(self.layer)
             .trigger_focus(self.trigger_focus.clone())
-            .initial_focus(self.search.read(cx).focus_handle(cx))
-            .on_dismiss(move |_, cx| dismiss.update(cx, |this, cx| this.dismiss(cx)))
-            .child(panel)
+            .on_dismiss(move |_, cx| dismiss.update(cx, |this, cx| this.dismiss(cx)));
+        if let Some(max) = self.max_height {
+            popover = popover.max_height(max);
+        }
+        if self.searchable {
+            popover = popover.initial_focus(self.search.read(cx).focus_handle(cx));
+        }
+        popover.child(panel)
+    }
+}
+
+fn render_mark(mark: &PickerMark, color: Color) -> AnyElement {
+    match mark {
+        PickerMark::Icon(icon) => Icon::new(*icon)
+            .size(IconSize::Small)
+            .color(color)
+            .into_any_element(),
+        PickerMark::Emoji(emoji) => emoji_mark(emoji.clone()).into_any_element(),
     }
 }
 
@@ -918,12 +1229,13 @@ fn render_row(
     theme: &Theme,
     index: usize,
     row: &PickerRow,
+    row_height: f32,
 ) -> AnyElement {
     let p = theme.palette;
     match row {
         PickerRow::Group(name) => div()
             .id(("picker-group", index))
-            .h(px(SIZE_CONTROL_COMPACT))
+            .h(px(row_height))
             .px(px(SPACE_2))
             .flex()
             .items_center()
@@ -934,6 +1246,8 @@ fn render_row(
         PickerRow::Entry {
             entry,
             label,
+            detail,
+            mark,
             matches,
             active,
             selected,
@@ -965,7 +1279,7 @@ fn render_row(
                 .flex()
                 .items_center()
                 .gap(px(SPACE_2))
-                .h(px(SIZE_CONTROL_COMPACT))
+                .h(px(row_height))
                 .px(px(SPACE_2))
                 .rounded(px(RADIUS_MD))
                 .border_2()
@@ -978,27 +1292,48 @@ fn render_row(
                 .on_click(move |_, window, cx| {
                     click_view.update(cx, |this, cx| this.choose_entry(&chosen, window, cx));
                 });
-            let glyph = match entry {
-                PickerEntry::Parent => Some(IconName::ArrowLeft),
-                PickerEntry::Item(_) if *folder => Some(IconName::Folder),
-                PickerEntry::Item(_) => None,
-                PickerEntry::Create(_) => Some(IconName::Plus),
-            };
-            if let Some(glyph) = glyph {
-                line = line.child(
-                    Icon::new(glyph)
-                        .size(IconSize::Small)
-                        .color(p.text.secondary),
-                );
+            if let Some(mark) = mark {
+                line = line.child(render_mark(mark, p.text.secondary));
+            } else {
+                let glyph = match entry {
+                    PickerEntry::Parent => Some(IconName::ArrowLeft),
+                    PickerEntry::Item(_) if *folder => Some(IconName::Folder),
+                    PickerEntry::Item(_) => None,
+                    PickerEntry::Create(_) => Some(IconName::Plus),
+                };
+                if let Some(glyph) = glyph {
+                    line = line.child(
+                        Icon::new(glyph)
+                            .size(IconSize::Small)
+                            .color(p.text.secondary),
+                    );
+                }
             }
-            line = line.child(
+            let title = div()
+                .min_w_0()
+                .truncate()
+                .text_color(p.text.primary)
+                .child(StyledText::new(label.clone()).with_highlights(highlights));
+            let content = if let Some(detail) = detail {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_color(p.text.primary)
-                    .child(StyledText::new(label.clone()).with_highlights(highlights)),
-            );
+                    .flex()
+                    .flex_col()
+                    .child(title)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_style(TYPE_CAPTION)
+                            .text_color(p.text.tertiary)
+                            .child(detail.clone()),
+                    )
+                    .into_any_element()
+            } else {
+                title.flex_1().into_any_element()
+            };
+            line = line.child(content);
             if *selected {
                 line = line.child(
                     Icon::new(IconName::Check)
@@ -1438,6 +1773,78 @@ mod element_tests {
         assert_eq!(
             events.borrow().last(),
             Some(&PickerEvent::Created("feat/x".into()))
+        );
+    }
+
+    #[gpui::test]
+    fn chip_trigger_dialog_layer_max_height_and_detail_search_work(cx: &mut TestAppContext) {
+        let mut items = vec![
+            PickerItem::new("review", "review")
+                .detail("Claude home · Audit PR diffs")
+                .keywords("diff audit"),
+            PickerItem::new("deploy", "deploy")
+                .icon(IconName::Folder)
+                .detail("Workspace · Ship release"),
+        ];
+        for idx in 0..20 {
+            items.push(PickerItem::new(
+                format!("extra-{idx:02}"),
+                format!("extra-{idx:02}"),
+            ));
+        }
+        let state = PickerState::new("skills", items).empty_match_title("No matching skills");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            PickerView::new("skills", "Add skill", "+ Add skill", state, cx)
+                .layer(OverlayLayer::Dialog)
+                .chip_trigger()
+                .clear_on_open()
+                .max_height(280.0)
+                .trigger_selector("chip-picker-trigger")
+        });
+        draw(cx);
+
+        assert_eq!(
+            view.read_with(cx, |picker, _| picker.overlay_layer()),
+            OverlayLayer::Dialog
+        );
+        let trigger = centre(cx, "chip-picker-trigger");
+        cx.simulate_click(trigger, Modifiers::none());
+        draw(cx);
+        assert!(is_open(&view, cx));
+        let panel_bounds = cx
+            .debug_bounds("popover-panel")
+            .expect("popover-panel renders");
+        assert!(f32::from(panel_bounds.size.height) <= 280.0);
+
+        // Matches detail & keywords case-insensitively and sets custom empty title.
+        let search = view.read_with(cx, |picker, _| picker.search_field().clone());
+        search.update_in(cx, |field, window, cx| {
+            field.set_query("AUDIT PR", window, cx)
+        });
+        draw(cx);
+        assert_eq!(
+            view.read_with(cx, |picker, _| picker.state().entries().len()),
+            1
+        );
+        search.update_in(cx, |field, window, cx| {
+            field.set_query("no-match", window, cx)
+        });
+        draw(cx);
+        assert_eq!(
+            view.read_with(cx, |picker, _| picker.state().empty_title()),
+            "No matching skills"
+        );
+        assert!(cx.debug_bounds("picker-empty").is_some());
+
+        // Reopening clears the previous query when clear_on_open() is set.
+        press_key(cx, "escape");
+        assert!(!is_open(&view, cx));
+        let trigger = centre(cx, "chip-picker-trigger");
+        cx.simulate_click(trigger, Modifiers::none());
+        draw(cx);
+        assert_eq!(
+            view.read_with(cx, |picker, _| picker.state().query().to_owned()),
+            ""
         );
     }
 }

@@ -2733,7 +2733,7 @@ mod tests {
         name.update_in(cx, |field, window, cx| field.set_text("Ada", window, cx));
         click(cx, "bot-skill-add-trigger");
         draw(cx);
-        click(cx, "bot-skill-option-1");
+        click(cx, "picker-row-1");
         draw(cx);
         assert_eq!(
             bot_form(&rig.shell, cx, |form| form.skills.chosen.clone()),
@@ -2768,7 +2768,7 @@ mod tests {
         draw(cx);
         click(cx, "bot-skill-add-trigger");
         draw(cx);
-        click(cx, "bot-skill-option-0");
+        click(cx, "picker-row-0");
         draw(cx);
         rig.shell
             .update(cx, |shell, cx| shell.submit_team_dialog(cx));
