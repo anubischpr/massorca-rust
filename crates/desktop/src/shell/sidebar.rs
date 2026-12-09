@@ -9,6 +9,7 @@ use super::sidebar_rows::{nav_row, tree_item};
 use super::teams;
 use super::tooltip::with_tooltip;
 use crate::model::morph::ease;
+use crate::model::regions::{RAIL_WIDTH, Region};
 use crate::model::shell_state::ShellModel;
 use crate::model::sidebar::{NavRow, SidebarContent, TreeRow, collapse_projects, session_indent};
 use gpui::{
@@ -18,10 +19,13 @@ use gpui::{
 use massorca_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use massorca_ui::components::icon_button::IconButton;
 use massorca_ui::components::search_field::SearchField;
+use massorca_ui::components::splitter::{
+    Extent, RegionSide, Splitter, SplitterLimits, SplitterModel, room_beside_conversation,
+};
 use massorca_ui::theme::box_shadows;
 use massorca_ui::tokens::{
-    DURATION_FAST, EASE_STANDARD, LAYOUT_SIDEBAR_DEFAULT, RADIUS_LG, SIZE_CONTROL_DEFAULT, SPACE_1,
-    SPACE_2, SPACE_HALF, TYPE_BODY_SM, TYPE_OVERLINE,
+    DURATION_FAST, EASE_STANDARD, LAYOUT_SIDEBAR_DEFAULT, LAYOUT_SIDEBAR_MAX, LAYOUT_SIDEBAR_MIN,
+    RADIUS_LG, SIZE_CONTROL_DEFAULT, SPACE_1, SPACE_2, SPACE_HALF, TYPE_BODY_SM, TYPE_OVERLINE,
 };
 use massorca_ui::{ActiveTheme, IconName, TextStyled, Theme};
 
@@ -48,32 +52,32 @@ pub(super) fn sidebar(
 ) -> Div {
     let theme = *cx.theme();
     let shell = cx.entity().downgrade();
+    let other_regions: f32 = model
+        .inline_regions()
+        .into_iter()
+        .map(Region::default_width)
+        .sum();
+    let limits = SplitterLimits {
+        default: LAYOUT_SIDEBAR_DEFAULT,
+        min: LAYOUT_SIDEBAR_MIN,
+        max: LAYOUT_SIDEBAR_MAX,
+        room: room_beside_conversation(model.window_width() - RAIL_WIDTH, other_regions),
+    };
+    let width = if overlay {
+        LAYOUT_SIDEBAR_DEFAULT
+    } else {
+        model.sidebar_width().clamp(limits.min, limits.ceiling())
+    };
     let column = div()
         .flex()
         .flex_col()
         .flex_none()
         .gap(px(SPACE_HALF))
-        .w(px(LAYOUT_SIDEBAR_DEFAULT))
+        .w(px(width))
         .h_full()
         .pt(px(SPACE_1))
         .px(px(SPACE_2))
         .pb(px(SPACE_2));
-    let column = if overlay {
-        column
-            .absolute()
-            .top_0()
-            .left_0()
-            .bottom_0()
-            .bg(theme.palette.surface.overlay)
-            .border_1()
-            .border_color(theme.palette.border.default)
-            .rounded_r(px(RADIUS_LG))
-            .shadow(box_shadows(theme.shadows.e2))
-            // A click on the overlay itself must not close it (the Canvas click does).
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    } else {
-        column.bg(theme.palette.surface.frame)
-    };
     let content = div()
         .flex()
         .flex_col()
@@ -89,6 +93,7 @@ pub(super) fn sidebar(
                 .child(projects_header(&theme, archive))
                 .child(tree_list(
                     &collapse_projects(tree, view.collapsed),
+                    model,
                     &shell,
                     window,
                     cx,
@@ -102,7 +107,52 @@ pub(super) fn sidebar(
             teams::teams_list(content, &model.bot_teams_sidebar(), &shell, window, cx)
         }
     };
-    column.child(fade_in(content, switch, cx))
+    if overlay {
+        return column
+            .absolute()
+            .top_0()
+            .left_0()
+            .bottom_0()
+            .bg(theme.palette.surface.overlay)
+            .border_1()
+            .border_color(theme.palette.border.default)
+            .rounded_r(px(RADIUS_LG))
+            .shadow(box_shadows(theme.shadows.e2))
+            // A click on the overlay itself must not close it (the Canvas click does).
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(fade_in(content, switch, cx));
+    }
+
+    let sidebar_column = column
+        .bg(theme.palette.surface.frame)
+        .debug_selector(|| "sidebar-panel".to_owned())
+        .child(fade_in(content, switch, cx));
+    let splitter_model = SplitterModel::new(RegionSide::Left, limits, Extent::Open(width));
+    let splitter_shell = shell.clone();
+    div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .h_full()
+        .bg(theme.palette.surface.frame)
+        .child(sidebar_column)
+        .child(
+            Splitter::new("sidebar-splitter", "Sidebar", splitter_model).on_change(
+                move |extent, _, cx| {
+                    let _ = splitter_shell.update(cx, |shell, cx| {
+                        match extent {
+                            Extent::Open(next_width) => shell.model.set_sidebar_width(next_width),
+                            Extent::Collapsed => {
+                                if shell.model.sidebar_inline() {
+                                    shell.model.toggle_sidebar();
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                },
+            ),
+        )
 }
 
 /// The content of a Sidebar fades in over `duration.fast` when a mode switch starts (screens 3).
@@ -255,6 +305,7 @@ fn rename_row(rename: &SessionRename, depth: usize, shell: &gpui::WeakEntity<She
 /// The project tree, scrollable on its own. Empty, it says so (A10). A session being renamed shows its field.
 fn tree_list(
     tree: &[TreeRow],
+    model: &ShellModel,
     shell: &gpui::WeakEntity<Shell>,
     window: &mut Window,
     cx: &mut App,
@@ -286,8 +337,12 @@ fn tree_list(
             list = list.child(rename_row(rename, *depth, shell));
             continue;
         }
+        let team_character = match row {
+            TreeRow::Session { id, .. } => model.session_team_character(id),
+            _ => None,
+        };
         let focus = row_focus(window, cx, format!("tree-{index}"));
-        list = list.child(tree_item(row, index, &focus, shell));
+        list = list.child(tree_item(row, index, &focus, shell, team_character));
     }
     list
 }
@@ -323,5 +378,115 @@ impl Shell {
         if !self.collapsed_projects.remove(id) {
             self.collapsed_projects.insert(id.to_owned());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::SampleDataSource;
+    use crate::model::teams::SampleTeamsSource;
+    use crate::shell::bind_keys;
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext, point, size};
+    use massorca_ui::Appearance;
+
+    #[gpui::test]
+    fn inline_sidebar_resizes_on_drag_clamps_to_limits_and_resets_on_double_click(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            Theme::set(Appearance::Dark, cx);
+            bind_keys(cx);
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+        });
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let initial_bounds = cx
+            .debug_bounds("sidebar-panel")
+            .expect("inline sidebar panel is drawn");
+        assert_eq!(f32::from(initial_bounds.size.width), LAYOUT_SIDEBAR_DEFAULT);
+
+        let hit = cx
+            .debug_bounds("splitter-hit")
+            .expect("inline sidebar draws the splitter")
+            .center();
+        let at = |dx: f32| hit + point(px(dx), px(0.));
+
+        cx.simulate_mouse_down(hit, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(20.0), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(64.0), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at(64.0), MouseButton::Left, Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let grown_width = shell.read_with(cx, |shell, _| shell.model().sidebar_width());
+        assert_eq!(grown_width, 320.0);
+        assert_eq!(
+            f32::from(cx.debug_bounds("sidebar-panel").unwrap().size.width),
+            320.0
+        );
+
+        let hit = cx.debug_bounds("splitter-hit").unwrap().center();
+        let at = |dx: f32| hit + point(px(dx), px(0.));
+        cx.simulate_mouse_down(hit, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(20.0), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(200.0), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at(200.0), MouseButton::Left, Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.model().sidebar_width()),
+            LAYOUT_SIDEBAR_MAX
+        );
+
+        let hit = cx.debug_bounds("splitter-hit").unwrap().center();
+        cx.simulate_event(MouseDownEvent {
+            position: hit,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            position: hit,
+            modifiers: Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert_eq!(
+            shell.read_with(cx, |shell, _| shell.model().sidebar_width()),
+            LAYOUT_SIDEBAR_DEFAULT
+        );
+        assert_eq!(
+            f32::from(cx.debug_bounds("sidebar-panel").unwrap().size.width),
+            LAYOUT_SIDEBAR_DEFAULT
+        );
+    }
+
+    #[gpui::test]
+    fn overlay_sidebar_on_narrow_window_has_no_splitter(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            Theme::set(Appearance::Dark, cx);
+            bind_keys(cx);
+        });
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            Shell::new(&SampleDataSource, &SampleTeamsSource, window, cx)
+        });
+        cx.simulate_resize(size(px(900.), px(600.)));
+        shell.update(cx, |shell, cx| {
+            shell.model.toggle_sidebar();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(shell.read_with(cx, |shell, _| shell.model().sidebar_overlay()));
+        assert!(
+            cx.debug_bounds("splitter-hit").is_none(),
+            "overlay sidebar must never render a splitter"
+        );
     }
 }

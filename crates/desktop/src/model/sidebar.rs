@@ -12,6 +12,14 @@ use super::shell::{
     Agent, AgentState, HostReach, ProjectGroup, SessionRow, ShellSnapshot, WorkspaceRow,
 };
 use super::workspace_flow::NO_PROJECT_LABEL;
+use massorca_protocol::methods::teams::TeamCharacter;
+
+/// The Bot Teams character controlling a session shown in the Workspaces sidebar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionTeamCharacter {
+    pub character: TeamCharacter,
+    pub label: String,
+}
 
 /// The icon of a navigation row. The view maps each kind to a Lucide icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

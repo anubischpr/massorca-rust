@@ -545,3 +545,309 @@ fn a_pinned_workspace_shows_its_badge_without_reordering_rows(cx: &mut TestAppCo
         assert_eq!(order, vec!["a1", "a2", "a3"]);
     });
 }
+
+#[gpui::test]
+fn workspaces_sessions_keep_agent_icon_and_render_no_team_character_mark(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![agent("a1", "w1", 1)]))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("sidebar-session-a1").is_some());
+    assert!(
+        cx.debug_bounds("sidebar-session-character-a1").is_none(),
+        "a Workspaces session must keep AgentIcon instead of TeamCharacterMark"
+    );
+    assert!(
+        cx.debug_bounds("team-character").is_none(),
+        "no TeamCharacterMark should be rendered when only Workspaces sessions are shown"
+    );
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.model.session_team_character("a1"), None);
+    });
+}
+
+#[gpui::test]
+fn bot_teams_sessions_render_team_character_marks_for_roles_bots_and_workers(
+    cx: &mut TestAppContext,
+) {
+    use crate::model::sidebar::SessionTeamCharacter;
+    use crate::service::fixtures::{base_board, base_board_card, project, team};
+    use crate::service::{TeamSwarmRead, TeamsRead};
+    use massorca_protocol::methods::tasks::Column as WireColumn;
+    use massorca_protocol::methods::teams::{
+        Board, BoardColumn, Bot as WireBot, MissionStatus, MissionTask, MissionTaskQueueState,
+        MonitorState, SwarmCharacter, SwarmWorker, SwarmWorkerStatus, SystemRoleKind,
+        TeamCharacter, TeamLaneQueue, TeamMission, TeamSwarmConfig, TeamSwarmState, TeamSystemRole,
+    };
+
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let mut teams_project = project("pt", "Bot teams");
+    teams_project.path = "/ws/bot-teams".into();
+    let mut team_folder = workspace("wt", "pt", "t1", 2);
+    team_folder.branch = None;
+    team_folder.path = "/ws/bot-teams/t1".into();
+
+    rig.updates
+        .send(StoreUpdate::Resync {
+            projects: vec![project("p1", "alpha"), teams_project],
+            workspaces: vec![workspace("w1", "p1", "fix-login", 1), team_folder],
+        })
+        .expect("the store listens");
+
+    let mut team_record = team("t1", "Desarrollo");
+    team_record.team.workspaces = true;
+    team_record.team.character = TeamCharacter::Triangle;
+    team_record.bots = vec![
+        WireBot {
+            id: "b1".into(),
+            team_id: "t1".into(),
+            name: "Mara".into(),
+            job: "Lead".into(),
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            lead: true,
+            created_at_ms: 1,
+            skills: Vec::new(),
+            character: TeamCharacter::Square,
+        },
+        WireBot {
+            id: "b2".into(),
+            team_id: "t1".into(),
+            name: "Bruno".into(),
+            job: "API".into(),
+            kind: "codex".into(),
+            model: None,
+            effort: None,
+            lead: false,
+            created_at_ms: 2,
+            skills: Vec::new(),
+            character: TeamCharacter::Circle,
+        },
+    ];
+    team_record.board = Board {
+        team_id: "t1".into(),
+        columns: vec![BoardColumn {
+            column: WireColumn::Running,
+            cards: vec![massorca_protocol::methods::teams::BoardCard {
+                id: "card-1".into(),
+                title: "Build auth".into(),
+                bot_id: Some("b1".into()),
+                bot: Some("Mara".into()),
+                ..base_board_card()
+            }],
+        }],
+        ..base_board()
+    };
+
+    let swarm_state = TeamSwarmState {
+        team_id: "t1".into(),
+        config: TeamSwarmConfig {
+            team_id: "t1".into(),
+            max_concurrent_workers: 5,
+            updated_at_ms: 1,
+        },
+        system_roles: vec![
+            TeamSystemRole {
+                id: "t1:coordinator".into(),
+                team_id: "t1".into(),
+                role: SystemRoleKind::Coordinator,
+                character: SwarmCharacter::Triangle,
+                kind: "claude".into(),
+                model: None,
+                effort: None,
+                enabled: true,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+            TeamSystemRole {
+                id: "t1:monitor".into(),
+                team_id: "t1".into(),
+                role: SystemRoleKind::Monitor,
+                character: SwarmCharacter::Diamond,
+                kind: "claude".into(),
+                model: None,
+                effort: None,
+                enabled: true,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+        ],
+        monitor_state: MonitorState::Awake,
+        missions: vec![TeamMission {
+            id: "m1".into(),
+            team_id: "t1".into(),
+            room_message_id: None,
+            title: "Ship auth".into(),
+            goal: "Ship auth".into(),
+            status: MissionStatus::Active,
+            coordinator_session_id: Some("s-coord".into()),
+            monitor_state: MonitorState::Awake,
+            monitor_last_check_at_ms: None,
+            tasks: vec![MissionTask {
+                id: "mt1".into(),
+                mission_id: "m1".into(),
+                team_id: "t1".into(),
+                task_id: None,
+                bot_id: None,
+                bot_name: None,
+                worker_id: Some("worker-1".into()),
+                worker_name: Some("implementer".into()),
+                worker_character: Some(SwarmCharacter::Blob),
+                role: "Implementer".into(),
+                brief: "@alpha fix bug".into(),
+                read_only: false,
+                queue_state: MissionTaskQueueState::Running,
+                queue_position: 1,
+                workspace_id: None,
+                branch: None,
+                bring_back: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            }],
+            workers: Vec::new(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            closed_at_ms: None,
+        }],
+        active_workers: vec![SwarmWorker {
+            id: "worker-1".into(),
+            team_id: "t1".into(),
+            mission_id: "m1".into(),
+            name: "implementer".into(),
+            role: "Implementer".into(),
+            brief: "@alpha fix bug".into(),
+            character: SwarmCharacter::Blob,
+            kind: "claude".into(),
+            model: None,
+            effort: None,
+            read_only: false,
+            status: SwarmWorkerStatus::Running,
+            task_id: None,
+            session_id: Some("s-worker".into()),
+            workspace_id: None,
+            branch: None,
+            bring_back: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            closed_at_ms: None,
+        }],
+        queue: TeamLaneQueue {
+            capacity: 5,
+            running_count: 1,
+            queued_count: 0,
+            running: Vec::new(),
+            queued: Vec::new(),
+        },
+        room_senders: Vec::new(),
+    };
+
+    rig.updates
+        .send(StoreUpdate::TeamSwarmOffered(true))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+            team: "t1".into(),
+            number: 1,
+            state: Ok(swarm_state),
+        }))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::Teams(TeamsRead {
+            number: 1,
+            teams: Ok(vec![team_record]),
+        }))
+        .expect("the store listens");
+
+    let titled = |id: &str, ws: &str, title: &str, ts: i64| AgentSession {
+        title: Some(title.into()),
+        ..agent(id, ws, ts)
+    };
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![
+            titled("s-ws", "w1", "Fix login", 1),
+            titled("s-bot", "w1", "Build auth", 2),
+            titled("s-route", "wt", "Routing a Conference room request", 3),
+            titled(
+                "s-coord",
+                "wt",
+                "Coordinator classifying Conference room request",
+                4,
+            ),
+            titled("s-reply", "wt", "Bruno replies in the Conference room", 5),
+            titled("s-worker", "wt", "[Implementer] @alpha fix bug", 6),
+            titled("s-mon", "wt", "Monitor", 7),
+        ]))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("sidebar-session-s-ws").is_some());
+    assert!(
+        cx.debug_bounds("sidebar-session-character-s-ws").is_none(),
+        "Workspaces session keeps AgentIcon"
+    );
+    for (id, selector) in [
+        ("s-bot", "sidebar-session-character-s-bot"),
+        ("s-route", "sidebar-session-character-s-route"),
+        ("s-coord", "sidebar-session-character-s-coord"),
+        ("s-reply", "sidebar-session-character-s-reply"),
+        ("s-worker", "sidebar-session-character-s-worker"),
+        ("s-mon", "sidebar-session-character-s-mon"),
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "Bot Teams session {id} must render TeamCharacterMark"
+        );
+    }
+    assert!(cx.debug_bounds("team-character").is_some());
+
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(shell.model.session_team_character("s-ws"), None);
+        assert_eq!(
+            shell.model.session_team_character("s-bot"),
+            Some(SessionTeamCharacter {
+                character: TeamCharacter::Square,
+                label: "Mara".into(),
+            })
+        );
+        assert_eq!(
+            shell.model.session_team_character("s-route"),
+            Some(SessionTeamCharacter {
+                character: TeamCharacter::Triangle,
+                label: "Coordinator".into(),
+            })
+        );
+        assert_eq!(
+            shell.model.session_team_character("s-coord"),
+            Some(SessionTeamCharacter {
+                character: TeamCharacter::Triangle,
+                label: "Coordinator".into(),
+            })
+        );
+        assert_eq!(
+            shell.model.session_team_character("s-reply"),
+            Some(SessionTeamCharacter {
+                character: TeamCharacter::Circle,
+                label: "Bruno".into(),
+            })
+        );
+        assert_eq!(
+            shell.model.session_team_character("s-worker"),
+            Some(SessionTeamCharacter {
+                character: TeamCharacter::Blob,
+                label: "implementer".into(),
+            })
+        );
+        assert_eq!(
+            shell.model.session_team_character("s-mon"),
+            Some(SessionTeamCharacter {
+                character: TeamCharacter::Diamond,
+                label: "Monitor".into(),
+            })
+        );
+    });
+}

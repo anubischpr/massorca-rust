@@ -8,11 +8,13 @@ use massorca_ui::text_preferences::{self, TextPreferences};
 use serde_json::{Value, json};
 
 use super::app_theme_tests::{Rig, rig};
+use crate::model::display_settings::DisplaySettings;
 use crate::model::regions::Region;
 use crate::model::status_items::StatusItem;
 use crate::model::title_bar::title_bar;
 use crate::service::StoreUpdate;
 use massorca_ui::components::list_row::{self, RowDensity};
+use massorca_ui::tokens::LAYOUT_SIDEBAR_DEFAULT;
 
 /// Reports `value` for `key` as a change event carries it, and lets the shell follow it.
 fn changed(rig: &Rig, cx: &mut VisualTestContext, key: &str, value: Value) {
@@ -156,4 +158,27 @@ fn a_session_summary_turned_off_hides_its_region_and_its_toggle_until_turned_on(
 
     changed(&rig, cx, "appearance.session_summary", json!(true));
     assert_eq!(summary(&rig, cx), (true, true));
+}
+
+#[gpui::test]
+fn sidebar_width_setting_parses_within_range_and_ignores_invalid_values(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(cx);
+    let read_width = |rig: &Rig, cx: &mut VisualTestContext| {
+        rig.shell.read_with(cx, |shell, cx| {
+            let state = shell.store.read(cx).state();
+            DisplaySettings::from_lookup(|key| state.config_value(key).map(|c| &c.value))
+                .sidebar_width
+        })
+    };
+
+    assert_eq!(read_width(&rig, cx), LAYOUT_SIDEBAR_DEFAULT);
+
+    changed(&rig, cx, "appearance.sidebar_width", json!(312));
+    assert_eq!(read_width(&rig, cx), 312.0);
+
+    changed(&rig, cx, "appearance.sidebar_width", json!(120));
+    assert_eq!(read_width(&rig, cx), LAYOUT_SIDEBAR_DEFAULT);
+
+    changed(&rig, cx, "appearance.sidebar_width", json!("wide"));
+    assert_eq!(read_width(&rig, cx), LAYOUT_SIDEBAR_DEFAULT);
 }

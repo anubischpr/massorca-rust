@@ -11,12 +11,16 @@ use super::preflight::PreflightNotice;
 use super::region_cycle::Zone;
 use super::regions::{Placement, Region, RegionState};
 use super::remote_sessions::{RemoteSessions, remote_row, session_tree_rows};
+use massorca_protocol::methods::teams::{SystemRoleKind, TeamCharacter};
 use massorca_protocol::methods::usage::UsageParams;
+use massorca_ui::tokens::{LAYOUT_SIDEBAR_DEFAULT, LAYOUT_SIDEBAR_MAX, LAYOUT_SIDEBAR_MIN};
 
-use super::shell::{SessionRow, ShellSnapshot, find_session};
-use super::sidebar::{SidebarContent, TreeRow, sidebar_content};
+use super::shell::{ProjectGroup, SessionRow, ShellSnapshot, find_session};
+use super::sidebar::{SessionTeamCharacter, SidebarContent, TreeRow, sidebar_content};
 use super::status_items::{StatusItem, StatusItemVisibility};
-use super::teams::{TeamPage, TeamsSidebar, TeamsState, teams_sidebar};
+use super::teams::{
+    Team, TeamPage, TeamsSidebar, TeamsState, swarm_to_team_character, teams_sidebar,
+};
 use super::work_panel::TerminalSelection;
 
 /// The regions that sit inline beside the Conversation, in the order A5 gives them.
@@ -31,6 +35,8 @@ const INLINE_ORDER: [Region; 3] = [
 pub struct ShellModel {
     /// Whether the Session summary is offered (`appearance.session_summary`); the person's open choice is kept apart.
     session_summary_offered: bool,
+    /// Preferred inline left sidebar width in logical pixels.
+    sidebar_width: f32,
     /// The paired remote hosts and their states, listed under the projects in the Sidebar (D-HO-01).
     remote_hosts: Vec<(String, HostState)>,
     /// The agent sessions each paired host runs, listed under its row (STAT-16).
@@ -83,6 +89,7 @@ impl ShellModel {
     pub fn new(snapshot: ShellSnapshot, window_width: f32) -> Self {
         Self {
             session_summary_offered: true,
+            sidebar_width: LAYOUT_SIDEBAR_DEFAULT,
             snapshot,
             navigation: Navigation::default(),
             regions: RegionState::default(),
@@ -216,6 +223,23 @@ impl ShellModel {
         self.window_width = width;
     }
 
+    /// The preferred inline left sidebar width in logical pixels.
+    pub fn sidebar_width(&self) -> f32 {
+        self.sidebar_width
+    }
+
+    /// Sets the preferred inline left sidebar width, clamped to `LAYOUT_SIDEBAR_MIN..=LAYOUT_SIDEBAR_MAX`.
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        if width.is_finite() {
+            self.sidebar_width = width.clamp(LAYOUT_SIDEBAR_MIN, LAYOUT_SIDEBAR_MAX);
+        }
+    }
+
+    /// Resets the preferred inline left sidebar width to `LAYOUT_SIDEBAR_DEFAULT`.
+    pub fn reset_sidebar_width(&mut self) {
+        self.sidebar_width = LAYOUT_SIDEBAR_DEFAULT;
+    }
+
     pub fn placement(&self, region: Region) -> Placement {
         self.regions.placement(region, self.window_width)
     }
@@ -328,6 +352,13 @@ impl ShellModel {
     /// The Sidebar toggle: shows or hides the Sidebar, inline or as the overlay.
     pub fn toggle_sidebar(&mut self) {
         self.toggle_region(Region::Sidebar);
+    }
+
+    /// Resolves the Bot Teams character controlling `session_id` in the Workspaces sessions sidebar,
+    /// or `None` when the session is a normal Workspaces session.
+    pub fn session_team_character(&self, session_id: &str) -> Option<SessionTeamCharacter> {
+        let ctx = find_session_context(&self.snapshot.projects, session_id)?;
+        resolve_session_team_character(&self.teams, ctx)
     }
 
     pub fn open_page(&mut self, page: Page) {
@@ -731,6 +762,356 @@ impl ShellModel {
     }
 }
 
+struct SessionLookupContext<'a> {
+    session: &'a SessionRow,
+    workspace_name: Option<&'a str>,
+    project_id: &'a str,
+    project_name: &'a str,
+}
+
+fn find_session_context<'a>(
+    projects: &'a [ProjectGroup],
+    session_id: &str,
+) -> Option<SessionLookupContext<'a>> {
+    for project in projects {
+        for host in &project.hosts {
+            if let Some(session) = find_session_in_slice(&host.sessions, session_id) {
+                let workspace_name = host
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.id == session.workspace_id)
+                    .map(|ws| ws.name.as_str());
+                return Some(SessionLookupContext {
+                    session,
+                    workspace_name,
+                    project_id: &project.id,
+                    project_name: &project.name,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn find_session_in_slice<'a>(sessions: &'a [SessionRow], id: &str) -> Option<&'a SessionRow> {
+    for session in sessions {
+        if session.id == id {
+            return Some(session);
+        }
+        if let Some(child) = find_session_in_slice(&session.children, id) {
+            return Some(child);
+        }
+    }
+    None
+}
+
+fn team_folder_id(path: Option<&str>) -> Option<&str> {
+    let mut parts = path?
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty());
+    let last = parts.next_back()?;
+    let parent = parts.next_back()?;
+    (parent == "bot-teams").then_some(last)
+}
+
+fn team_matches_key(team: &Team, key: &str) -> bool {
+    team.swarm.as_ref().is_some_and(|s| s.team_id == key)
+        || team.id.0.to_string() == key
+        || team.name == key
+}
+
+fn coordinator_character(team: &Team) -> SessionTeamCharacter {
+    let character = team
+        .system_role(SystemRoleKind::Coordinator)
+        .map(|role| swarm_to_team_character(role.character))
+        .filter(|character| *character != TeamCharacter::Unknown)
+        .unwrap_or(team.character);
+    SessionTeamCharacter {
+        character,
+        label: "Coordinator".to_owned(),
+    }
+}
+
+fn monitor_character(team: &Team) -> SessionTeamCharacter {
+    let character = team
+        .system_role(SystemRoleKind::Monitor)
+        .map(|role| swarm_to_team_character(role.character))
+        .filter(|character| *character != TeamCharacter::Unknown)
+        .unwrap_or(TeamCharacter::Diamond);
+    SessionTeamCharacter {
+        character,
+        label: "Monitor".to_owned(),
+    }
+}
+
+fn is_coordinator_session_title(title: &str) -> bool {
+    matches!(
+        title,
+        "Routing a Conference room request"
+            | "Coordinator classifying Conference room request"
+            | "Coordinator"
+    )
+}
+
+fn is_monitor_session_title(title: &str, in_bot_teams_project: bool) -> bool {
+    title == "Monitor" || (in_bot_teams_project && title.starts_with("Monitor "))
+}
+
+fn resolve_session_team_character(
+    teams: &TeamsState,
+    ctx: SessionLookupContext<'_>,
+) -> Option<SessionTeamCharacter> {
+    let all_teams = teams.teams();
+    if all_teams.is_empty() {
+        return None;
+    }
+    let session = ctx.session;
+    let folder_key = team_folder_id(session.path.as_deref());
+    let in_bot_teams_project = folder_key.is_some()
+        || ctx.project_name.eq_ignore_ascii_case("Bot teams")
+        || ctx.project_name.eq_ignore_ascii_case("bot-teams");
+    let folder_team = folder_key
+        .or_else(|| in_bot_teams_project.then_some(ctx.workspace_name).flatten())
+        .and_then(|key| all_teams.iter().find(|team| team_matches_key(team, key)))
+        .or_else(|| (in_bot_teams_project && all_teams.len() == 1).then_some(&all_teams[0]));
+
+    // 1. Exact ephemeral Swarm worker session id match.
+    for team in all_teams {
+        if let Some(swarm) = &team.swarm
+            && let Some(worker) = swarm
+                .active_workers
+                .iter()
+                .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
+                .find(|w| w.session_id.as_deref() == Some(session.id.as_str()))
+        {
+            return Some(SessionTeamCharacter {
+                character: swarm_to_team_character(worker.character),
+                label: worker.name.clone(),
+            });
+        }
+    }
+
+    // 2. Exact Swarm mission coordinator session id match.
+    for team in all_teams {
+        if let Some(swarm) = &team.swarm
+            && swarm
+                .missions
+                .iter()
+                .any(|m| m.coordinator_session_id.as_deref() == Some(session.id.as_str()))
+        {
+            return Some(coordinator_character(team));
+        }
+    }
+
+    // 3. Swarm task / mission subtask metadata match (branch, workspace, or title).
+    for team in all_teams {
+        for task in team
+            .tasks
+            .iter()
+            .chain(team.projects.iter().flat_map(|p| p.tasks.iter()))
+        {
+            let Some(swarm_info) = &task.swarm else {
+                continue;
+            };
+            let branch_matches = swarm_info
+                .branch
+                .as_deref()
+                .is_some_and(|branch| session.branch.as_deref() == Some(branch));
+            if branch_matches || task.title == session.title {
+                if let Some(character) = swarm_info.worker_character {
+                    let label = swarm_info
+                        .worker_name
+                        .clone()
+                        .unwrap_or_else(|| swarm_info.role.clone());
+                    return Some(SessionTeamCharacter { character, label });
+                }
+                if let Some(bot) = task.bot.and_then(|id| team.bot(id)) {
+                    return Some(SessionTeamCharacter {
+                        character: bot.character,
+                        label: bot.name.clone(),
+                    });
+                }
+                return Some(SessionTeamCharacter {
+                    character: team.character,
+                    label: swarm_info.role.clone(),
+                });
+            }
+        }
+        if let Some(swarm) = &team.swarm {
+            for mt in swarm
+                .missions
+                .iter()
+                .flat_map(|m| m.tasks.iter())
+                .chain(swarm.queue.running.iter())
+                .chain(swarm.queue.queued.iter())
+            {
+                let branch_matches = mt
+                    .branch
+                    .as_deref()
+                    .is_some_and(|branch| session.branch.as_deref() == Some(branch));
+                let workspace_matches = !in_bot_teams_project
+                    && mt.workspace_id.as_deref() == Some(session.workspace_id.as_str());
+                if branch_matches || workspace_matches {
+                    if let Some(character) = mt.worker_character {
+                        let label = mt.worker_name.clone().unwrap_or_else(|| mt.role.clone());
+                        return Some(SessionTeamCharacter {
+                            character: swarm_to_team_character(character),
+                            label,
+                        });
+                    }
+                    if let Some(bot_name) = mt.bot_name.as_deref()
+                        && let Some(bot) = team.bots.iter().find(|b| b.name == bot_name)
+                    {
+                        return Some(SessionTeamCharacter {
+                            character: bot.character,
+                            label: bot.name.clone(),
+                        });
+                    }
+                    return Some(SessionTeamCharacter {
+                        character: team.character,
+                        label: mt.role.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Conference room routing, Coordinator classification, Monitor, or "<Bot> replies in the Conference room".
+    if is_coordinator_session_title(&session.title) {
+        let team = folder_team
+            .or_else(|| {
+                all_teams
+                    .iter()
+                    .find(|t| t.system_role(SystemRoleKind::Coordinator).is_some())
+            })
+            .unwrap_or(&all_teams[0]);
+        return Some(coordinator_character(team));
+    }
+    if is_monitor_session_title(&session.title, in_bot_teams_project) {
+        let team = folder_team
+            .or_else(|| {
+                all_teams
+                    .iter()
+                    .find(|t| t.system_role(SystemRoleKind::Monitor).is_some())
+            })
+            .unwrap_or(&all_teams[0]);
+        return Some(monitor_character(team));
+    }
+    if let Some(bot_name) = session
+        .title
+        .strip_suffix(" replies in the Conference room")
+    {
+        let candidate_teams = folder_team.into_iter().chain(
+            all_teams
+                .iter()
+                .filter(move |t| folder_team.is_none_or(|ft| ft.id != t.id)),
+        );
+        for team in candidate_teams {
+            if let Some(bot) = team.bots.iter().find(|bot| bot.name == bot_name) {
+                return Some(SessionTeamCharacter {
+                    character: bot.character,
+                    label: bot.name.clone(),
+                });
+            }
+        }
+    }
+
+    // 5. Permanent user bot Board task or routine match.
+    for team in all_teams {
+        for task in &team.tasks {
+            if task.title == session.title
+                && let Some(bot) = task.bot.and_then(|id| team.bot(id))
+            {
+                return Some(SessionTeamCharacter {
+                    character: bot.character,
+                    label: bot.name.clone(),
+                });
+            }
+        }
+        for project in &team.projects {
+            let project_matches = project.source_project.as_deref() == Some(ctx.project_id)
+                || project.link.as_deref() == Some(ctx.project_name)
+                || in_bot_teams_project
+                || (project.source_project.is_none() && project.link.is_none());
+            if !project_matches {
+                continue;
+            }
+            for task in &project.tasks {
+                if task.title == session.title
+                    && let Some(bot) = task.bot.and_then(|id| team.bot(id))
+                {
+                    return Some(SessionTeamCharacter {
+                        character: bot.character,
+                        label: bot.name.clone(),
+                    });
+                }
+            }
+        }
+        if in_bot_teams_project || folder_team.is_some() {
+            for routine in &team.routines {
+                if routine.name == session.title
+                    && let Some(bot) = routine.bot.and_then(|id| team.bot(id))
+                {
+                    return Some(SessionTeamCharacter {
+                        character: bot.character,
+                        label: bot.name.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 6. Bracketed Swarm role prefix ("[Role] ...") or generic bot-teams folder fallback.
+    if let Some(rest) = session.title.strip_prefix('[')
+        && let Some((role, _)) = rest.split_once("] ")
+    {
+        for team in all_teams {
+            if let Some(swarm) = &team.swarm {
+                if let Some(worker) = swarm
+                    .active_workers
+                    .iter()
+                    .chain(swarm.missions.iter().flat_map(|m| m.workers.iter()))
+                    .find(|w| w.role.eq_ignore_ascii_case(role))
+                {
+                    return Some(SessionTeamCharacter {
+                        character: swarm_to_team_character(worker.character),
+                        label: worker.name.clone(),
+                    });
+                }
+                if let Some(mt) = swarm
+                    .missions
+                    .iter()
+                    .flat_map(|m| m.tasks.iter())
+                    .chain(swarm.queue.running.iter())
+                    .chain(swarm.queue.queued.iter())
+                    .find(|mt| mt.role.eq_ignore_ascii_case(role))
+                    && let Some(character) = mt.worker_character
+                {
+                    return Some(SessionTeamCharacter {
+                        character: swarm_to_team_character(character),
+                        label: mt.worker_name.clone().unwrap_or_else(|| mt.role.clone()),
+                    });
+                }
+            }
+        }
+        if in_bot_teams_project && let Some(team) = folder_team.or_else(|| all_teams.first()) {
+            return Some(SessionTeamCharacter {
+                character: coordinator_character(team).character,
+                label: role.to_owned(),
+            });
+        }
+    }
+
+    if in_bot_teams_project && let Some(team) = folder_team {
+        return Some(SessionTeamCharacter {
+            character: coordinator_character(team).character,
+            label: team.name.clone(),
+        });
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1082,5 +1463,266 @@ mod tests {
         assert!(!model.usage_refreshing(None));
         model.finish_usage_refresh(&kind);
         assert!(!model.usage_refreshing(Some(&kind)));
+    }
+
+    #[test]
+    fn sidebar_width_clamps_to_limits_and_resets_to_default() {
+        let mut model = shell(1440.0);
+        assert_eq!(model.sidebar_width(), LAYOUT_SIDEBAR_DEFAULT);
+
+        model.set_sidebar_width(320.0);
+        assert_eq!(model.sidebar_width(), 320.0);
+
+        model.set_sidebar_width(50.0);
+        assert_eq!(model.sidebar_width(), LAYOUT_SIDEBAR_MIN);
+
+        model.set_sidebar_width(900.0);
+        assert_eq!(model.sidebar_width(), LAYOUT_SIDEBAR_MAX);
+
+        model.set_sidebar_width(f32::NAN);
+        assert_eq!(model.sidebar_width(), LAYOUT_SIDEBAR_MAX);
+
+        model.reset_sidebar_width();
+        assert_eq!(model.sidebar_width(), LAYOUT_SIDEBAR_DEFAULT);
+    }
+
+    #[test]
+    fn session_team_character_distinguishes_workspaces_and_bot_teams_sessions() {
+        use crate::model::shell::{Agent, AgentState, HostGroup, HostReach, WorkspaceRow};
+        use massorca_protocol::methods::teams::{
+            MissionStatus, MissionTask, MissionTaskQueueState, MonitorState, SwarmCharacter,
+            SwarmWorker, SwarmWorkerStatus, TeamLaneQueue, TeamMission, TeamSwarmConfig,
+            TeamSwarmState, TeamSystemRole,
+        };
+
+        let mut teams = SampleTeamsSource.teams();
+        let team_id = teams.teams()[0].id;
+        let mut team = teams.teams()[0].clone();
+        team.swarm = Some(TeamSwarmState {
+            team_id: "team-1".into(),
+            config: TeamSwarmConfig {
+                team_id: "team-1".into(),
+                max_concurrent_workers: 5,
+                updated_at_ms: 1,
+            },
+            system_roles: vec![
+                TeamSystemRole {
+                    id: "team-1:coordinator".into(),
+                    team_id: "team-1".into(),
+                    role: SystemRoleKind::Coordinator,
+                    character: SwarmCharacter::Triangle,
+                    kind: "claude".into(),
+                    model: None,
+                    effort: None,
+                    enabled: true,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+                TeamSystemRole {
+                    id: "team-1:monitor".into(),
+                    team_id: "team-1".into(),
+                    role: SystemRoleKind::Monitor,
+                    character: SwarmCharacter::Diamond,
+                    kind: "claude".into(),
+                    model: None,
+                    effort: None,
+                    enabled: true,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+            ],
+            monitor_state: MonitorState::Awake,
+            missions: vec![TeamMission {
+                id: "m1".into(),
+                team_id: "team-1".into(),
+                room_message_id: None,
+                title: "Build".into(),
+                goal: "Build it".into(),
+                status: MissionStatus::Active,
+                coordinator_session_id: Some("s-coord".into()),
+                monitor_state: MonitorState::Awake,
+                monitor_last_check_at_ms: None,
+                tasks: vec![MissionTask {
+                    id: "mt1".into(),
+                    mission_id: "m1".into(),
+                    team_id: "team-1".into(),
+                    task_id: None,
+                    bot_id: None,
+                    bot_name: None,
+                    worker_id: Some("w-imp".into()),
+                    worker_name: Some("implementer".into()),
+                    worker_character: Some(SwarmCharacter::Blob),
+                    role: "Implementer".into(),
+                    brief: "@project fix bug".into(),
+                    read_only: false,
+                    queue_state: MissionTaskQueueState::Running,
+                    queue_position: 1,
+                    workspace_id: None,
+                    branch: None,
+                    bring_back: None,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                }],
+                workers: Vec::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                closed_at_ms: None,
+            }],
+            active_workers: vec![SwarmWorker {
+                id: "w-imp".into(),
+                team_id: "team-1".into(),
+                mission_id: "m1".into(),
+                name: "implementer".into(),
+                role: "Implementer".into(),
+                brief: "@project fix bug".into(),
+                character: SwarmCharacter::Blob,
+                kind: "claude".into(),
+                model: None,
+                effort: None,
+                read_only: false,
+                status: SwarmWorkerStatus::Running,
+                task_id: None,
+                session_id: Some("s-worker".into()),
+                workspace_id: None,
+                branch: None,
+                bring_back: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                closed_at_ms: None,
+            }],
+            queue: TeamLaneQueue {
+                capacity: 5,
+                running_count: 1,
+                queued_count: 0,
+                running: Vec::new(),
+                queued: Vec::new(),
+            },
+            room_senders: Vec::new(),
+        });
+        teams = TeamsState::connected(teams.hosts().to_vec(), vec![team]);
+        teams.select(team_id);
+
+        let make_session = |id: &str, title: &str, ws_id: &str, path: &str| SessionRow {
+            id: id.into(),
+            title: title.into(),
+            agent: Agent::Claude,
+            state: AgentState::Running,
+            workspace_id: ws_id.into(),
+            terminal_id: None,
+            branch: None,
+            path: Some(path.into()),
+            place: None,
+            own_worktree: false,
+            can_bring_back: false,
+            unread: false,
+            archived: false,
+            last_activity_ms: None,
+            agent_name: "Claude".into(),
+            model_label: None,
+            preview: None,
+            children: Vec::new(),
+        };
+
+        let mut snapshot = SampleDataSource.snapshot();
+        snapshot.projects.push(ProjectGroup {
+            id: "pt".into(),
+            name: "Bot teams".into(),
+            icon: crate::model::project_icon::ProjectGlyph::Folder,
+            owner: None,
+            plain_folder: true,
+            hosts: vec![HostGroup {
+                name: "This PC".into(),
+                reach: HostReach::Connected,
+                workspaces: vec![WorkspaceRow {
+                    id: "wt".into(),
+                    name: "team-1".into(),
+                    branch: None,
+                    usage_slot: 1,
+                    archived: false,
+                    pinned: false,
+                }],
+                sessions: vec![
+                    make_session(
+                        "s-coord",
+                        "Coordinator classifying Conference room request",
+                        "wt",
+                        "/ws/bot-teams/team-1",
+                    ),
+                    make_session(
+                        "s-route",
+                        "Routing a Conference room request",
+                        "wt",
+                        "/ws/bot-teams/team-1",
+                    ),
+                    make_session("s-mon", "Monitor", "wt", "/ws/bot-teams/team-1"),
+                    make_session(
+                        "s-bot",
+                        "Magic link sign-in for oppm",
+                        "wt",
+                        "/ws/bot-teams/team-1",
+                    ),
+                    make_session(
+                        "s-reply",
+                        "Bruno replies in the Conference room",
+                        "wt",
+                        "/ws/bot-teams/team-1",
+                    ),
+                    make_session(
+                        "s-worker",
+                        "[Implementer] @project fix bug",
+                        "wt",
+                        "/ws/bot-teams/team-1",
+                    ),
+                ],
+                placeholders: Vec::new(),
+            }],
+        });
+
+        let mut model = ShellModel::new(snapshot, 1440.0);
+        model.set_teams(teams);
+
+        assert_eq!(model.session_team_character("s1"), None);
+        assert_eq!(
+            model.session_team_character("s-coord"),
+            Some(SessionTeamCharacter {
+                character: TeamCharacter::Triangle,
+                label: "Coordinator".into(),
+            })
+        );
+        assert_eq!(
+            model.session_team_character("s-route"),
+            Some(SessionTeamCharacter {
+                character: TeamCharacter::Triangle,
+                label: "Coordinator".into(),
+            })
+        );
+        assert_eq!(
+            model.session_team_character("s-mon"),
+            Some(SessionTeamCharacter {
+                character: TeamCharacter::Diamond,
+                label: "Monitor".into(),
+            })
+        );
+        assert_eq!(
+            model.session_team_character("s-bot"),
+            Some(SessionTeamCharacter {
+                character: TeamCharacter::Square,
+                label: "Mara".into(),
+            })
+        );
+        assert_eq!(
+            model.session_team_character("s-reply"),
+            Some(SessionTeamCharacter {
+                character: TeamCharacter::Circle,
+                label: "Bruno".into(),
+            })
+        );
+        assert_eq!(
+            model.session_team_character("s-worker"),
+            Some(SessionTeamCharacter {
+                character: TeamCharacter::Blob,
+                label: "implementer".into(),
+            })
+        );
     }
 }

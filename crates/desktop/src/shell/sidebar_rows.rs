@@ -8,17 +8,23 @@ use super::rail::agent_kind;
 use super::session_tooltip::row_tooltip_lines;
 use crate::model::project_icon::ProjectGlyph;
 use crate::model::shell::{Agent, AgentState, HostReach};
-use crate::model::sidebar::{HOST_INDENT, NavKind, NavRow, TreeRow, session_indent};
+use crate::model::sidebar::{
+    HOST_INDENT, NavKind, NavRow, SessionTeamCharacter, TreeRow, session_indent,
+};
 use crate::model::workspace_flow::NO_PROJECT_LABEL;
 use gpui::{AnyElement, FocusHandle, SharedString, WeakEntity, div, prelude::*, px};
+use massorca_protocol::methods::teams::TeamCharacter;
 use massorca_ui::IconName;
-use massorca_ui::components::agent_status::AgentState as GlyphState;
+use massorca_ui::components::agent_status::{AgentState as GlyphState, AgentStatusSize};
 use massorca_ui::components::badge::{Badge, BadgeTone};
 use massorca_ui::components::icon_button::IconButton;
-use massorca_ui::components::list_row::TREE_INDENT;
+use massorca_ui::components::list_row::{ListRow, RowLeading, TREE_INDENT};
 use massorca_ui::components::project_mark::{emoji_mark, image_mark, lucide_icon};
+use massorca_ui::components::row_tooltip::RowTooltipLine;
 use massorca_ui::components::sidebar_row::{HostConnection, SidebarRow};
-use massorca_ui::tokens::{SPACE_1, SPACE_2};
+use massorca_ui::components::team_character::{CharacterState, TeamCharacterMark, TeamShape};
+use massorca_ui::style::Surface;
+use massorca_ui::tokens::{SIZE_ICON_SM, SPACE_1, SPACE_2};
 
 /// The tree level of each kind, for assistive tech: host 1, session 2, child sessions one deeper.
 const HOST_LEVEL: usize = 1;
@@ -115,13 +121,114 @@ fn trailing_items(items: Vec<AnyElement>) -> Option<AnyElement> {
     Some(row.into_any_element())
 }
 
+/// Uniform builder over `SidebarRow` and `ListRow` so session rows with `TeamCharacterMark`
+/// share all row behaviors without duplicating setup logic.
+enum RowKind {
+    Sidebar(SidebarRow),
+    List(ListRow),
+}
+
+impl RowKind {
+    fn dimmed(self, dimmed: bool) -> Self {
+        match self {
+            Self::Sidebar(r) => Self::Sidebar(r.dimmed(dimmed)),
+            Self::List(r) => Self::List(r.dimmed(dimmed)),
+        }
+    }
+
+    fn title_strong(self, strong: bool) -> Self {
+        match self {
+            Self::Sidebar(r) => Self::Sidebar(r.title_strong(strong)),
+            Self::List(r) => Self::List(r.title_strong(strong)),
+        }
+    }
+
+    fn trailing(self, element: impl IntoElement) -> Self {
+        match self {
+            Self::Sidebar(r) => Self::Sidebar(r.trailing(element)),
+            Self::List(r) => Self::List(r.trailing(element)),
+        }
+    }
+
+    fn hover_action(self, element: impl IntoElement) -> Self {
+        match self {
+            Self::Sidebar(r) => Self::Sidebar(r.hover_action(element)),
+            Self::List(r) => Self::List(r.hover_action(element)),
+        }
+    }
+
+    fn tooltip_lines(self, lines: Vec<RowTooltipLine>) -> Self {
+        match self {
+            Self::Sidebar(r) => Self::Sidebar(r.tooltip_lines(lines)),
+            Self::List(r) => Self::List(r.tooltip_lines(lines)),
+        }
+    }
+
+    fn focus_handle(self, handle: FocusHandle) -> Self {
+        match self {
+            Self::Sidebar(r) => Self::Sidebar(r.focus_handle(handle)),
+            Self::List(r) => Self::List(r.focus_handle(handle)),
+        }
+    }
+
+    fn tab_stop(self, tab_stop: bool) -> Self {
+        match self {
+            Self::Sidebar(r) => Self::Sidebar(r.tab_stop(tab_stop)),
+            Self::List(r) => Self::List(r.tab_stop(tab_stop)),
+        }
+    }
+
+    fn on_click(
+        self,
+        listener: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> Self {
+        match self {
+            Self::Sidebar(r) => Self::Sidebar(r.on_click(listener)),
+            Self::List(r) => Self::List(r.on_click(listener)),
+        }
+    }
+
+    fn on_context_menu(
+        self,
+        listener: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> Self {
+        match self {
+            Self::Sidebar(r) => Self::Sidebar(r.on_context_menu(listener)),
+            Self::List(r) => Self::List(r.on_context_menu(listener)),
+        }
+    }
+
+    fn into_any_element(self) -> AnyElement {
+        match self {
+            Self::Sidebar(r) => r.into_any_element(),
+            Self::List(r) => r.into_any_element(),
+        }
+    }
+}
+
 /// One row of the project tree, identified by its position in the list.
+#[cfg(test)]
 pub(super) fn tree_row(
     row: &TreeRow,
     index: usize,
     focus: &FocusHandle,
     shell: &WeakEntity<Shell>,
 ) -> SidebarRow {
+    match build_tree_row(row, index, focus, shell, None) {
+        RowKind::Sidebar(row) => row,
+        RowKind::List(_) => {
+            unreachable!("without a team character, tree_row always builds SidebarRow")
+        }
+    }
+}
+
+fn build_tree_row(
+    row: &TreeRow,
+    index: usize,
+    focus: &FocusHandle,
+    shell: &WeakEntity<Shell>,
+    team_character: Option<SessionTeamCharacter>,
+) -> RowKind {
     let id = SharedString::from(format!("tree-row-{index}"));
     let item = match row {
         TreeRow::Project {
@@ -151,13 +258,13 @@ pub(super) fn tree_row(
                 row
             };
             // The owner or org reads after the name, in the secondary text (A10).
-            match owner {
+            RowKind::Sidebar(match owner {
                 Some(owner) => row.secondary(owner.clone()),
                 None => row,
-            }
+            })
         }
-        TreeRow::Host { name, reach } => host_row(id, name, *reach),
-        TreeRow::RemoteHost { name, state } => remote_host_row(id, name, state),
+        TreeRow::Host { name, reach } => RowKind::Sidebar(host_row(id, name, *reach)),
+        TreeRow::RemoteHost { name, state } => RowKind::Sidebar(remote_host_row(id, name, state)),
         TreeRow::Session {
             id: session_id,
             title,
@@ -175,9 +282,15 @@ pub(super) fn tree_row(
             local,
             host,
         } => {
-            let mut row = session_row(id, title, *agent, *state, *depth, *selected);
+            let row_dimmed = *dimmed || *archived;
+            let mut row = match team_character {
+                Some(team_char) => RowKind::List(team_session_row(
+                    id, session_id, title, *state, *depth, *selected, row_dimmed, team_char,
+                )),
+                None => RowKind::Sidebar(session_row(id, title, *agent, *state, *depth, *selected)),
+            };
             row = row.tooltip_lines(row_tooltip_lines(tooltip));
-            if *dimmed || *archived {
+            if row_dimmed {
                 row = row.dimmed(true);
             }
             let mut trailing = Vec::new();
@@ -259,12 +372,12 @@ pub(super) fn tree_row(
             // Right click opens the workspace's menu while it has no session, as a session row does (A97).
             let (menu_shell, menu_workspace) = (shell.clone(), workspace_id.clone());
             let local = *local;
-            row.on_context_menu(move |window, cx| {
+            RowKind::Sidebar(row.on_context_menu(move |window, cx| {
                 let workspace = menu_workspace.clone();
                 let _ = menu_shell.update(cx, |shell, cx| {
                     shell.open_session_menu(None, workspace, local, window, cx);
                 });
-            })
+            }))
         }
     };
     item.focus_handle(focus.clone()).tab_stop(true)
@@ -277,8 +390,9 @@ pub(super) fn tree_item(
     index: usize,
     focus: &FocusHandle,
     shell: &WeakEntity<Shell>,
+    team_character: Option<SessionTeamCharacter>,
 ) -> AnyElement {
-    let item = tree_row(row, index, focus, shell);
+    let item = build_tree_row(row, index, focus, shell, team_character).into_any_element();
     let wrapper = div().pl(px(indent_padding(row)));
     // A project with an owner draws its owner line inside a selector of its own, so a rig can see the line.
     let item = match owner_selector(row) {
@@ -286,7 +400,7 @@ pub(super) fn tree_item(
             .debug_selector(move || selector)
             .child(item)
             .into_any_element(),
-        None => item.into_any_element(),
+        None => item,
     };
     match row_selector(row) {
         Some(selector) => wrapper
@@ -390,6 +504,68 @@ fn session_row(
     SidebarRow::session(id, title.to_owned(), glyph_state(state), agent_kind(agent))
         .level(SESSION_LEVEL + depth)
         .selected(selected)
+}
+
+/// A Bot Teams session row: its status glyph, its controlling bot/role character mark, then its title.
+#[allow(clippy::too_many_arguments)]
+fn team_session_row(
+    id: SharedString,
+    session_id: &str,
+    title: &str,
+    state: AgentState,
+    depth: usize,
+    selected: bool,
+    dimmed: bool,
+    team_char: SessionTeamCharacter,
+) -> ListRow {
+    let selector = format!("sidebar-session-character-{session_id}");
+    let mark = div()
+        .flex_none()
+        .size(px(SIZE_ICON_SM))
+        .debug_selector(move || selector.clone())
+        .child(
+            TeamCharacterMark::new(team_shape(team_char.character), team_char.label)
+                .id(SharedString::from(format!(
+                    "sidebar-session-char-{session_id}"
+                )))
+                .size(SIZE_ICON_SM)
+                .state(character_state(state, dimmed)),
+        )
+        .into_any_element();
+    ListRow::new(id, title.to_owned())
+        .surface(Surface::Frame)
+        .leading(RowLeading::Status(
+            glyph_state(state),
+            AgentStatusSize::XSmall,
+        ))
+        .leading(RowLeading::Element(mark))
+        .level(SESSION_LEVEL + depth)
+        .selected(selected)
+}
+
+fn team_shape(character: TeamCharacter) -> TeamShape {
+    match character {
+        TeamCharacter::Square => TeamShape::Square,
+        TeamCharacter::Circle => TeamShape::Circle,
+        TeamCharacter::Triangle | TeamCharacter::Unknown => TeamShape::Triangle,
+        TeamCharacter::Hexagon => TeamShape::Hexagon,
+        TeamCharacter::Diamond => TeamShape::Diamond,
+        TeamCharacter::Blob => TeamShape::Blob,
+    }
+}
+
+fn character_state(state: AgentState, dimmed: bool) -> CharacterState {
+    if dimmed {
+        return CharacterState::Unreachable;
+    }
+    match state {
+        AgentState::Running => CharacterState::Working,
+        AgentState::Waiting => CharacterState::Waiting,
+        AgentState::Idle => CharacterState::Idle,
+        AgentState::Error => CharacterState::Stuck,
+        AgentState::Unreachable => CharacterState::Unreachable,
+        AgentState::Done => CharacterState::Done,
+    }
 }
 
 /// The icon of each navigation row. Two Lucide names are not bundled yet and use the nearest

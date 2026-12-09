@@ -6,6 +6,7 @@ use massorca_ui::components::list_row::RowDensity;
 use massorca_ui::text_preferences::{
     SCROLLBACK_MAX, SCROLLBACK_MIN, SIZE_PERCENT_MAX, SIZE_PERCENT_MIN, TextPreferences,
 };
+use massorca_ui::tokens::{LAYOUT_SIDEBAR_DEFAULT, LAYOUT_SIDEBAR_MAX, LAYOUT_SIDEBAR_MIN};
 use serde_json::Value;
 
 use super::status_items::StatusItem;
@@ -18,6 +19,7 @@ const TERMINAL_FONT_KEY: &str = "terminal.font";
 const SCROLLBACK_KEY: &str = "terminal.scrollback";
 const DENSITY_KEY: &str = "appearance.density";
 const SESSION_SUMMARY_KEY: &str = "appearance.session_summary";
+const SIDEBAR_WIDTH_KEY: &str = "appearance.sidebar_width";
 
 /// The settings the window draws with.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +32,8 @@ pub struct DisplaySettings {
     pub density: RowDensity,
     /// Whether the Session summary region and its Title bar toggle are offered.
     pub session_summary: bool,
+    /// Preferred inline left sidebar width in logical pixels.
+    pub sidebar_width: f32,
 }
 
 impl Default for DisplaySettings {
@@ -39,6 +43,7 @@ impl Default for DisplaySettings {
             text: TextPreferences::default(),
             density: RowDensity::Default,
             session_summary: true,
+            sidebar_width: LAYOUT_SIDEBAR_DEFAULT,
         }
     }
 }
@@ -69,6 +74,9 @@ impl DisplaySettings {
             session_summary: value(SESSION_SUMMARY_KEY)
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+            sidebar_width: value(SIDEBAR_WIDTH_KEY)
+                .and_then(sidebar_width)
+                .unwrap_or(LAYOUT_SIDEBAR_DEFAULT),
         }
     }
 }
@@ -121,6 +129,12 @@ fn scrollback_lines(value: &Value) -> Option<usize> {
     (SCROLLBACK_MIN..=SCROLLBACK_MAX)
         .contains(&rows)
         .then_some(rows)
+}
+
+fn sidebar_width(value: &Value) -> Option<f32> {
+    let width = value.as_f64()? as f32;
+    (width.is_finite() && (LAYOUT_SIDEBAR_MIN..=LAYOUT_SIDEBAR_MAX).contains(&width))
+        .then_some(width)
 }
 
 /// The family the value names, or `default` when it names none.
@@ -185,7 +199,24 @@ mod tests {
             (TERMINAL_FONT_KEY, json!(7)),
             (SCROLLBACK_KEY, json!("many")),
             (STATUS_BAR_KEY, json!("hosts")),
+            (SIDEBAR_WIDTH_KEY, json!(999)),
         ]);
         assert_eq!(kept, DisplaySettings::default());
+    }
+
+    #[test]
+    fn sidebar_width_in_range_applies_and_invalid_keeps_default() {
+        assert_eq!(
+            settings(&[(SIDEBAR_WIDTH_KEY, json!(320))]).sidebar_width,
+            320.0
+        );
+        assert_eq!(
+            settings(&[(SIDEBAR_WIDTH_KEY, json!(100))]).sidebar_width,
+            LAYOUT_SIDEBAR_DEFAULT
+        );
+        assert_eq!(
+            settings(&[(SIDEBAR_WIDTH_KEY, json!("wide"))]).sidebar_width,
+            LAYOUT_SIDEBAR_DEFAULT
+        );
     }
 }
