@@ -697,6 +697,7 @@ fn bot_teams_sessions_render_team_character_marks_for_roles_bots_and_workers(
                 worker_id: Some("worker-1".into()),
                 worker_name: Some("implementer".into()),
                 worker_character: Some(SwarmCharacter::Blob),
+                session_id: Some("s-worker".into()),
                 role: "Implementer".into(),
                 brief: "@alpha fix bug".into(),
                 read_only: false,
@@ -849,5 +850,189 @@ fn bot_teams_sessions_render_team_character_marks_for_roles_bots_and_workers(
                 label: "Monitor".into(),
             })
         );
+    });
+}
+
+#[gpui::test]
+fn shared_workspace_and_branch_render_agent_icon_for_manual_session_and_child(
+    cx: &mut TestAppContext,
+) {
+    use crate::model::sidebar::SessionTeamCharacter;
+    use crate::service::fixtures::{base_board, base_board_card, project, team};
+    use crate::service::{TeamSwarmRead, TeamsRead};
+    use massorca_protocol::methods::tasks::Column as WireColumn;
+    use massorca_protocol::methods::teams::{
+        Board, BoardColumn, Bot as WireBot, MissionStatus, MissionTask, MissionTaskQueueState,
+        MonitorState, TeamCharacter, TeamLaneQueue, TeamMission, TeamSwarmConfig, TeamSwarmState,
+    };
+
+    let (rig, cx) = rig(cx, &[("p1", "alpha")]);
+    let mut shared_ws = workspace("w-shared", "p1", "main", 1);
+    shared_ws.branch = Some("main".into());
+    rig.updates
+        .send(StoreUpdate::Resync {
+            projects: vec![project("p1", "alpha")],
+            workspaces: vec![shared_ws],
+        })
+        .expect("the store listens");
+
+    let mut team_record = team("t1", "Desarrollo");
+    team_record.bots = vec![WireBot {
+        id: "b2".into(),
+        team_id: "t1".into(),
+        name: "Bruno".into(),
+        job: "API".into(),
+        kind: "claude".into(),
+        model: None,
+        effort: None,
+        lead: false,
+        created_at_ms: 1,
+        skills: Vec::new(),
+        character: TeamCharacter::Circle,
+    }];
+    team_record.board = Board {
+        team_id: "t1".into(),
+        columns: vec![BoardColumn {
+            column: WireColumn::Running,
+            cards: vec![massorca_protocol::methods::teams::BoardCard {
+                id: "card-shared".into(),
+                title: "Build API".into(),
+                bot_id: Some("b2".into()),
+                bot: Some("Bruno".into()),
+                session_id: Some("s-bot-shared".into()),
+                workspace_id: Some("w-shared".into()),
+                branch: Some("main".into()),
+                ..base_board_card()
+            }],
+        }],
+        ..base_board()
+    };
+
+    let swarm_state = TeamSwarmState {
+        team_id: "t1".into(),
+        config: TeamSwarmConfig {
+            team_id: "t1".into(),
+            max_concurrent_workers: 5,
+            updated_at_ms: 1,
+        },
+        system_roles: Vec::new(),
+        monitor_state: MonitorState::Awake,
+        missions: vec![TeamMission {
+            id: "m1".into(),
+            team_id: "t1".into(),
+            room_message_id: None,
+            title: "Shared mission".into(),
+            goal: "Build API".into(),
+            status: MissionStatus::Active,
+            coordinator_session_id: None,
+            monitor_state: MonitorState::Awake,
+            monitor_last_check_at_ms: None,
+            tasks: vec![MissionTask {
+                id: "mt-shared".into(),
+                mission_id: "m1".into(),
+                team_id: "t1".into(),
+                task_id: Some("card-shared".into()),
+                bot_id: Some("b2".into()),
+                bot_name: Some("Bruno".into()),
+                worker_id: None,
+                worker_name: None,
+                worker_character: None,
+                session_id: Some("s-bot-shared".into()),
+                role: "API".into(),
+                brief: "@alpha build API".into(),
+                read_only: false,
+                queue_state: MissionTaskQueueState::Running,
+                queue_position: 1,
+                workspace_id: Some("w-shared".into()),
+                branch: Some("main".into()),
+                bring_back: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            }],
+            workers: Vec::new(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            closed_at_ms: None,
+        }],
+        active_workers: Vec::new(),
+        queue: TeamLaneQueue {
+            capacity: 5,
+            running_count: 1,
+            queued_count: 0,
+            running: Vec::new(),
+            queued: Vec::new(),
+        },
+        room_senders: Vec::new(),
+    };
+
+    rig.updates
+        .send(StoreUpdate::TeamSwarmOffered(true))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::TeamSwarm(TeamSwarmRead {
+            team: "t1".into(),
+            number: 1,
+            state: Ok(swarm_state),
+        }))
+        .expect("the store listens");
+    rig.updates
+        .send(StoreUpdate::Teams(TeamsRead {
+            number: 1,
+            teams: Ok(vec![team_record]),
+        }))
+        .expect("the store listens");
+
+    let bot_session = AgentSession {
+        title: Some("Build API".into()),
+        ..agent("s-bot-shared", "w-shared", 1)
+    };
+    let manual_parent = AgentSession {
+        title: Some("explora-el-proyecto...".into()),
+        ..agent("s-manual", "w-shared", 2)
+    };
+    let manual_child = AgentSession {
+        title: Some("Explore submodules".into()),
+        parent_id: Some("s-manual".into()),
+        ..agent("s-manual-child", "w-shared", 3)
+    };
+    rig.updates
+        .send(StoreUpdate::AgentsResync(vec![
+            bot_session,
+            manual_parent,
+            manual_child,
+        ]))
+        .expect("the store listens");
+    cx.run_until_parked();
+    draw(cx);
+
+    assert!(cx.debug_bounds("sidebar-session-s-bot-shared").is_some());
+    assert!(
+        cx.debug_bounds("sidebar-session-character-s-bot-shared")
+            .is_some(),
+        "Bot Teams session matched by session_id must render TeamCharacterMark"
+    );
+    assert!(cx.debug_bounds("sidebar-session-s-manual").is_some());
+    assert!(
+        cx.debug_bounds("sidebar-session-character-s-manual")
+            .is_none(),
+        "manual Workspaces session on shared workspace/branch must keep AgentIcon"
+    );
+    assert!(cx.debug_bounds("sidebar-session-s-manual-child").is_some());
+    assert!(
+        cx.debug_bounds("sidebar-session-character-s-manual-child")
+            .is_none(),
+        "delegated child of manual Workspaces session must keep AgentIcon"
+    );
+
+    rig.shell.read_with(cx, |shell, _| {
+        assert_eq!(
+            shell.model.session_team_character("s-bot-shared"),
+            Some(SessionTeamCharacter {
+                character: TeamCharacter::Circle,
+                label: "Bruno".into(),
+            })
+        );
+        assert_eq!(shell.model.session_team_character("s-manual"), None);
+        assert_eq!(shell.model.session_team_character("s-manual-child"), None);
     });
 }

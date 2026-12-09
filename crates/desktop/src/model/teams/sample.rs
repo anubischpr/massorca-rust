@@ -84,6 +84,7 @@ fn task(id: u32, title: &str, column: Column, bot: Option<BotId>, time: Option<&
         time: time.map(Into::into),
         reach: HostReach::Connected,
         note: None,
+        session_id: None,
         swarm: None,
     }
 }

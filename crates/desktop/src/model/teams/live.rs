@@ -240,6 +240,10 @@ fn task_swarm_info(card_id: &str, swarm: Option<&TeamSwarmState>) -> Option<Task
             .or_else(|| worker.map(|w| w.character))
             .map(swarm_to_team_character),
         worker_status: worker.map(|w| w.status),
+        session_id: mt
+            .session_id
+            .clone()
+            .or_else(|| worker.and_then(|w| w.session_id.clone())),
         queue_state: mt.queue_state,
         queue_position: mt.queue_position,
         branch: mt
@@ -275,6 +279,7 @@ fn live_tasks(ids: &TeamIds, board: &Board, swarm: Option<&TeamSwarmState>) -> V
                     time: None,
                     reach: HostReach::Connected,
                     note: card.error.clone(),
+                    session_id: card.session_id.clone(),
                     swarm: task_swarm_info(&card.id, swarm),
                 });
             }
@@ -730,7 +735,10 @@ mod tests {
             vec![
                 (
                     WireColumn::Open,
-                    vec![card("k1", "Queued subtask", None, None)],
+                    vec![BoardCard {
+                        session_id: Some("s-k1".into()),
+                        ..card("k1", "Queued subtask", None, None)
+                    }],
                 ),
                 (
                     WireColumn::Done,
@@ -754,7 +762,7 @@ mod tests {
             read_only: false,
             status: SwarmWorkerStatus::Queued,
             task_id: Some("k1".into()),
-            session_id: None,
+            session_id: Some("s-w1".into()),
             workspace_id: None,
             branch: Some("swarm/parser".into()),
             bring_back: None,
@@ -772,6 +780,7 @@ mod tests {
             worker_id: Some("w1".into()),
             worker_name: Some("parser-worker".into()),
             worker_character: Some(SwarmCharacter::Diamond),
+            session_id: None,
             role: "Parser".into(),
             brief: "Parse inputs".into(),
             read_only: false,
@@ -793,6 +802,7 @@ mod tests {
             worker_id: Some("w2".into()),
             worker_name: Some("writer-worker".into()),
             worker_character: Some(SwarmCharacter::Blob),
+            session_id: None,
             role: "Writer".into(),
             brief: "Write docs".into(),
             read_only: false,
@@ -883,8 +893,10 @@ mod tests {
         assert!(team.has_active_swarm());
         assert_eq!(team.swarm_queued_count(), 1);
         let queued = team.tasks[0].swarm.as_ref().expect("queued swarm task");
+        assert_eq!(team.tasks[0].session_id.as_deref(), Some("s-k1"));
         assert_eq!(queued.worker_name.as_deref(), Some("parser-worker"));
         assert_eq!(queued.worker_character, Some(TeamCharacter::Diamond));
+        assert_eq!(queued.session_id.as_deref(), Some("s-w1"));
         assert_eq!(queued.queue_position, 1);
         let done = team.tasks[1].swarm.as_ref().expect("done swarm task");
         assert_eq!(

@@ -1740,6 +1740,7 @@ pub(crate) mod fixtures {
             last_known: false,
             error: None,
             error_code: None,
+            session_id: None,
             workspace_id: None,
             branch: None,
             at_ms: 1,

@@ -153,6 +153,7 @@ pub struct TaskSwarmInfo {
     pub worker_name: Option<String>,
     pub worker_character: Option<TeamCharacter>,
     pub worker_status: Option<SwarmWorkerStatus>,
+    pub session_id: Option<String>,
     pub queue_state: MissionTaskQueueState,
     pub queue_position: i64,
     pub branch: Option<String>,
@@ -172,6 +173,8 @@ pub struct Task {
     pub reach: HostReach,
     /// A line the card shows after the bot, such as "Needs your reply in the Conference room".
     pub note: Option<String>,
+    /// The agent session id of the task's current or last run, when one has started.
+    pub session_id: Option<String>,
     /// Linked Swarm mission task metadata when created or managed by Swarm Mode.
     pub swarm: Option<TaskSwarmInfo>,
 }

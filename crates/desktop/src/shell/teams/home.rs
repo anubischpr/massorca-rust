@@ -510,6 +510,7 @@ mod tests {
             time: None,
             reach: HostReach::Connected,
             note: None,
+            session_id: None,
             swarm: None,
         };
         team.tasks.push(waiting_task.clone());
